@@ -19,6 +19,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use solidcore::error::nurbs::nlib_number;
 use solidcore::nurbs::crv_adv::p1::BARE_FLAG_REASON;
 use solidcore::nurbs::crv_approx::{
     approx_circ_arc_with_crv_data, approx_nurbs_with_non_rat_crv, arc_cpts_function,
@@ -34,6 +35,7 @@ use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::util::v3;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 1500;
@@ -168,7 +170,7 @@ fn to_curve(c: &InlineCrv) -> Result<Curve, HarnessError> {
 /// axes as given, as the runner's default end points; identical on both sides).
 fn circle_pt(cen: [f64; 3], x: [f64; 3], y: [f64; 3], rad: f64, ang: f64) -> [f64; 3] {
     let t = ang.to_radians();
-    let (s, c) = t.sin_cos();
+    let (s, c) = det::sin_cos(t);
     let nx = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
     let ny = (y[0] * y[0] + y[1] * y[1] + y[2] * y[2]).sqrt();
     let (nx, ny) = (if nx > 0.0 { nx } else { 1.0 }, if ny > 0.0 { ny } else { 1.0 });
@@ -248,7 +250,7 @@ fn to_output(i: &Inputs, flat: &[f64]) -> Result<Output, HarnessError> {
 /// (the recursion limit of the Bezier arc length), `-1` for anything else.
 fn status(e: &SolidError) -> f64 {
     match e {
-        SolidError::Nlib { code, .. } => f64::from(code.code()),
+        e if nlib_number(e).is_some() => f64::from(nlib_number(e).unwrap_or_default()),
         SolidError::NotConverged { operation, .. } if operation.starts_with("nurbs::bezier") => {
             1000.0
         }
@@ -335,7 +337,7 @@ fn rust(i: &Inputs) -> Result<Output, HarnessError> {
 // ---- generator --------------------------------------------------------------------
 
 fn log_uniform(rng: &mut Rng, lo: f64, hi: f64) -> f64 {
-    (rng.uniform(lo.ln(), hi.ln())).exp()
+    det::exp(rng.uniform(det::ln(lo), det::ln(hi)))
 }
 
 /// A random clamped curve: degree `1..=4`, interior knots possibly repeated (up to

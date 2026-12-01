@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{CurveKind, Sketch};
+use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::Session;
 
@@ -94,6 +94,91 @@ fn construction_line_methods_make_infinite_lines_with_direction_constraints() {
         assert_eq!(out["constraints"].as_array().unwrap().len(), 1);
     }
     assert!(s.execute("sketch.construction_line", &json!({"mode": "parallel", "at": [0, 0], "curve": "missing"})).is_err());
+}
+
+fn line_anchor(s: &Session, id: &str) -> Vec2 {
+    let sk = sketch(s);
+    let CurveKind::Line { a, .. } = curve(&sk, id).kind else { panic!("line") };
+    sk.point(a).unwrap()
+}
+
+#[test]
+fn construction_offset_is_a_driving_constraint_on_the_chosen_side() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name":"gap","expression":"5 mm"}));
+    run(&mut s, "sketch.line", json!({"points":[[0, 0],[20, 0]],"ids":["a"],"infer":false}));
+    let through = run(&mut s, "sketch.construction_line.parallel", json!({"curve":"a","at":[4, 1]}));
+    assert!((line_anchor(&s, through["curves"][0].as_str().unwrap()).y - 1.0).abs() < 1e-6);
+    assert!(sketch(&s).constraints.iter().all(|c| !matches!(c.kind, ConstraintKind::PointLineDistance { .. })));
+
+    let parallel = run(&mut s, "sketch.construction_line.parallel", json!({"curve":"a","at":[4, 1],"offset":"gap"}));
+    let id = parallel["curves"][0].as_str().unwrap();
+    assert!(curve(&sketch(&s), id).infinite, "an offset stays infinite");
+    assert!((line_anchor(&s, id).y - 5.0).abs() < 1e-6);
+    let distance = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::PointLineDistance { .. })).unwrap().clone();
+    assert!((distance.kind.value().unwrap() - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.param(distance.param.as_deref().unwrap()).unwrap().expr, "gap");
+    assert!(sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { .. })));
+    run(&mut s, "parameters.change", json!({"name":"gap","expression":"9 mm"}));
+    let sk = sketch(&s);
+    let CurveKind::Line { a, b } = curve(&sk, id).kind else { panic!("line") };
+    let (pa, pb) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+    assert!((pa.y - 9.0).abs() < 1e-6 && (pb.y - 9.0).abs() < 1e-6, "the distance follows the parameter: {pa:?} -> {pb:?}");
+    let CurveKind::Line { a, b } = curve(&sk, "a").kind else { panic!("reference") };
+    let (ra, rb) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+    assert!(ra.dist(Vec2::new(0.0, 0.0)) < 1e-6 && rb.dist(Vec2::new(20.0, 0.0)) < 1e-6, "the reference stays: {ra:?} -> {rb:?}");
+
+    let below = run(&mut s, "sketch.construction_line.parallel", json!({"curve":"a","at":[4, -2],"offset":3}));
+    assert!((line_anchor(&s, below["curves"][0].as_str().unwrap()).y + 3.0).abs() < 1e-6);
+
+    let horizontal = run(&mut s, "sketch.construction_line.horizontal", json!({"at":[2, -4],"offset":6}));
+    let hid = horizontal["curves"][0].as_str().unwrap();
+    assert!(curve(&sketch(&s), hid).infinite && curve(&sketch(&s), hid).construction, "a horizontal offset stays an infinite construction line");
+    assert!((line_anchor(&s, hid).y + 6.0).abs() < 1e-6);
+    assert!((line_anchor(&s, hid).x - 2.0).abs() < 1e-6);
+    assert!(sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::DistanceY { value, .. } if (value - 6.0).abs() < 1e-6)));
+
+    let vertical = run(&mut s, "sketch.construction_line.vertical", json!({"at":[-1, 3],"offset":"span = 4"}));
+    let vid = vertical["curves"][0].as_str().unwrap();
+    assert!(curve(&sketch(&s), vid).infinite, "a vertical offset stays infinite");
+    assert!((line_anchor(&s, vid).x + 4.0).abs() < 1e-6);
+    assert!(s.doc.param("span").is_some());
+    assert!(sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::DistanceX { value, .. } if (value - 4.0).abs() < 1e-6)));
+    run(&mut s, "parameters.change", json!({"name":"span","expression":"7 mm"}));
+    assert!((line_anchor(&s, vid).x + 7.0).abs() < 1e-6);
+
+    let through_null = run(&mut s, "sketch.construction_line.horizontal", json!({"at":[3, 5], "offset": null}));
+    let nid = through_null["curves"][0].as_str().unwrap();
+    assert!(curve(&sketch(&s), nid).infinite);
+    assert!((line_anchor(&s, nid).y - 5.0).abs() < 1e-6, "a null offset is through the click");
+    run(&mut s, "sketch.construction_line.perpendicular", json!({"curve":"a","at":[4, 1],"offset":null}));
+
+    let before = s.doc.to_json();
+    for p in [
+        json!({"mode":"parallel","curve":"a","at":[4, 1],"offset":0}),
+        json!({"mode":"parallel","curve":"a","at":[4, 1],"offset":-2}),
+        json!({"mode":"horizontal","at":[1, 1],"offset":"not a length"}),
+        json!({"mode":"perpendicular","curve":"a","at":[4, 1],"offset":2}),
+    ] {
+        assert!(s.execute("sketch.construction_line", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+    }
+}
+
+#[test]
+fn an_offset_and_a_length_shift_a_segment_off_the_click() {
+    let mut s = new_sketch();
+    let out = run(&mut s, "sketch.construction_line.horizontal", json!({"at":[2, -4], "offset": 6, "length": 10, "near": [12, -4]}));
+    let sk = sketch(&s);
+    let c = curve(&sk, out["curves"][0].as_str().unwrap());
+    assert!(c.construction && !c.infinite, "length still makes a segment");
+    let CurveKind::Line { a, b } = c.kind else { panic!("a line") };
+    let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+    assert!((a.y + 6.0).abs() < 1e-6 && (b.y + 6.0).abs() < 1e-6, "the offset shifts it: {a:?} {b:?}");
+    assert!((a.dist(b) - 10.0).abs() < 1e-6, "{a:?} {b:?}");
+    assert!(a.dist(Vec2::new(2.0, -4.0)) > 1.0, "the click is not the segment start: {a:?}");
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::DistanceY { .. })));
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Length { .. })));
 }
 
 #[test]
@@ -470,6 +555,58 @@ fn fillets_and_chamfers_refuse_it_and_mirrors_copy_it() {
     assert!(made.iter().any(|id| curve(&sk, id).infinite), "{r}");
 }
 
+/// #23688: an infinite construction line anchored at a corner is not one of that corner's sides, so
+/// the point form rounds the two ordinary lines that meet there, as naming them as `a` and `b` does.
+/// The guide keeps its start on the virtual sharp corner (#1026).
+#[test]
+fn a_corner_an_infinite_construction_line_starts_at_is_rounded_either_way() {
+    let mut centres = Vec::new();
+    for how in ["point", "lines"] {
+        let mut s = new_sketch();
+        let guide = run(&mut s, "sketch.construction_line", json!({"at": [0, 0], "through": [0, 200]}));
+        let guide = guide["curves"][0].as_str().unwrap().to_string();
+        let made = run(&mut s, "sketch.line", json!({"points": [[200, 200], format!("{guide}.start"), [300, 0]]}));
+        let made: Vec<String> = made["curves"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        let mut p = if how == "point" { json!({"point": format!("{guide}.start")}) } else { json!({"a": made[0], "b": made[1]}) };
+        p["radius"] = json!(100);
+        let f = run(&mut s, "sketch.fillet", p);
+        let sk = sketch(&s);
+        let arc = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+        assert!((sk.radius(arc).unwrap() - 100.0).abs() < 1e-7, "{how}: {f}");
+        centres.push(sk.center(arc).unwrap());
+        let gi = sk.curve_index(&guide).unwrap();
+        assert!(sk.curves[gi].infinite, "{how}: the guide stays infinite");
+        let CurveKind::Line { a, .. } = sk.curves[gi].kind else { panic!("{how}: the guide is a line") };
+        assert!(sk.point(a).unwrap().dist(Vec2::ZERO) < 1e-9, "{how}: the guide's start moved to {:?}", sk.point(a));
+        assert_eq!(run(&mut s, "sketch.inspect", json!({}))["status"], "solved", "{how}");
+    }
+    let want = Vec2::new(100.0 * (1.0 + 2.0_f64.sqrt()), 100.0);
+    assert!(centres.iter().all(|c| c.dist(want) < 1e-6), "{centres:?} vs {want:?}");
+}
+
+/// A corner still refuses an infinite line that is one of its sides, however many other curves meet
+/// there: rounding it would round a line with no end there (#1359). A saved sketch may hold a line
+/// marked infinite and not construction, and only a construction guide is left out of the sides
+/// (#23688).
+#[test]
+fn a_corner_refuses_an_infinite_side_among_other_curves() {
+    let mut s = new_sketch();
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.start", [0, 20]], "ids": ["b"]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 20], "end": "a.start", "through": [15, 5]}));
+    let sk = s.doc_mut().sketch_mut(id).unwrap();
+    let a = sk.curve_index("a").unwrap();
+    sk.curves[a].infinite = true;
+    s.refresh();
+    for (cmd, p) in
+        [("sketch.fillet", json!({"point": "a.start", "radius": 2})), ("sketch.chamfer.equal_distance", json!({"point": "a.start", "distance": 2}))]
+    {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("infinite"), "{cmd}: {e}");
+    }
+}
+
 #[test]
 fn an_offset_of_it_is_infinite_too() {
     let mut s = new_sketch();
@@ -484,4 +621,33 @@ fn an_offset_of_it_is_infinite_too() {
     run(&mut s, "parameters.change", json!({"name": param, "expression": "8 mm"}));
     let sk = sketch(&s);
     assert!(made.iter().all(|id| curve(&sk, id).infinite));
+}
+
+/// Coordinate Crosshairs (#22234): one command adds an infinite horizontal and vertical
+/// construction line through the sketch's origin, both fixed, so the sketch keeps no degrees of
+/// freedom; one Undo takes both away. Outside a sketch it is refused.
+#[test]
+fn coordinate_crosshairs_add_two_fixed_construction_lines_through_the_origin() {
+    let mut s = new_sketch();
+    let before = sketch(&s).curves.len();
+    let out = run(&mut s, "sketch.crosshairs", json!({}));
+    let made: Vec<String> = out["curves"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    assert_eq!(made.len(), 2, "{out}");
+    let sk = sketch(&s);
+    let origin = sk.point_index("origin").unwrap();
+    let mut directions = Vec::new();
+    for id in &made {
+        let c = curve(&sk, id);
+        assert!(c.infinite && c.construction && c.fixed, "{id}: infinite, construction and fixed");
+        let CurveKind::Line { a, b } = c.kind else { panic!("{id} is a line") };
+        assert_eq!(a, origin, "{id} starts on the origin");
+        let (p, q) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        directions.push((q - p).normalized().unwrap());
+    }
+    assert!(directions.iter().any(|d| (d.y).abs() < 1e-9) && directions.iter().any(|d| (d.x).abs() < 1e-9), "{directions:?}");
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "the crosshairs add no degrees of freedom");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s).curves.len(), before, "one Undo takes both away");
+    let mut outside = Session::default();
+    assert!(outside.execute("sketch.crosshairs", &json!({})).is_err(), "refused outside a sketch");
 }

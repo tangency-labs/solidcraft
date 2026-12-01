@@ -3,7 +3,6 @@
 #
 #   $DIST/solidcraft-<version>-linux-<arch>.AppImage        any distro with glibc >= the build host's
 #   $DIST/solidcraft-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)
-#   $DIST/solvecraft-<version>-linux-<arch>.AppImage.zsync  the same, for pre-rename AppImages
 #   $DIST/solidcraft-<version>-linux-<arch>.deb             Debian, Ubuntu, Mint, Pop!_OS, ...
 #   $DIST/solidcraft-<version>-linux-<arch>.rpm             Fedora, openSUSE, RHEL, ...
 #   $DIST/solidcraft-<version>-linux-<arch>.tar.gz          plain FHS-style tree (bin/, share/)
@@ -38,7 +37,7 @@ case "$ARCH" in
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
-export SOLIDCRAFT_MAINTAINER="${SOLIDCRAFT_MAINTAINER:-${SOLVECRAFT_MAINTAINER:-SolidCraft contributors <https://github.com/bherbruck/solidcraft>}}"  # SOLVECRAFT_*: compatibility shim, see docs/compatibility.md
+export SOLIDCRAFT_MAINTAINER="${SOLIDCRAFT_MAINTAINER:-SolidCraft contributors <https://github.com/bherbruck/solidcraft>}"
 BASENAME="solidcraft-$VERSION-linux-$ARCH"
 
 echo "==> SolidCraft $VERSION for Linux $ARCH ($FORMATS)"
@@ -62,25 +61,43 @@ WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
 
+# The crash symbol index: the app ships stripped, so its frame names live here
+# (docs/crash-reports.md). Written from the unstripped binary; strip does not move addresses.
+(cd "$ROOT" && cargo xtask symbols "$BIN/solidcraft" --out "$WORK/index/SolidCraft.sym.gz")
+
 # ---- stage an FHS tree (shared by every format) -------------------------------------------------
+# One engine binary per package: solidcraft-cli is the launcher that starts solidcraft as the CLI
+# (apps/solidcraft-cli/src/bundle_stub.rs). The real CLI ships on its own for headless use, in
+# solidcraft-cli-<version>-linux-<arch>.tar.gz below.
 install -Dm755 "$BIN/solidcraft" "$STAGE/usr/bin/solidcraft"
-install -Dm755 "$BIN/solidcraft-cli" "$STAGE/usr/bin/solidcraft-cli"
-# Compatibility shim (docs/compatibility.md): the old CLI name forwards to solidcraft-cli.
-install -Dm755 "$BIN/solvecraft-cli" "$STAGE/usr/bin/solvecraft-cli"
-strip "$STAGE/usr/bin/solidcraft" "$STAGE/usr/bin/solidcraft-cli" "$STAGE/usr/bin/solvecraft-cli" 2>/dev/null || true
+install -Dm755 "$BIN/solidcraft-cli-bundle" "$STAGE/usr/bin/solidcraft-cli"
+strip "$STAGE/usr/bin/solidcraft" "$STAGE/usr/bin/solidcraft-cli" 2>/dev/null || true
+install -Dm644 "$WORK/index/SolidCraft.sym.gz" "$STAGE/usr/lib/solidcraft/SolidCraft.sym.gz"
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
+# solidcraft:// links: a hidden entry of their own, so the visible one opens files as it always has.
+install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.workshop-links.desktop" "$STAGE/usr/share/applications/$APP_ID.workshop-links.desktop"
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.mime.xml" "$STAGE/usr/share/mime/packages/$APP_ID.xml"
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$SOLIDCRAFT_BUILD_DATE/g" \
   "$ROOT/assets/platforms/linux/$APP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
-make_icons "$STAGE/usr/bin/solidcraft-cli" "$WORK/icons"
+make_icons "$BIN/solidcraft-cli" "$WORK/icons"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$WORK/icons/hicolor" "$STAGE/usr/share/icons/"
 mkdir -p "$STAGE/usr/share/doc/solidcraft"
 copy_docs "$STAGE/usr/share/doc/solidcraft"
 
+# The real CLI alone, for headless use and the Python client (packaging/python/wheels.sh): the
+# package above carries the launcher, so the CLI is published beside it, with the licence files.
+CLI_DIR="$WORK/cli/solidcraft-cli-$VERSION-linux-$ARCH"
+mkdir -p "$CLI_DIR"
+install -m 755 "$BIN/solidcraft-cli" "$CLI_DIR/solidcraft-cli"
+strip "$CLI_DIR/solidcraft-cli" 2>/dev/null || true
+copy_docs "$CLI_DIR"
+tar -C "$WORK/cli" -czf "$DIST/solidcraft-cli-$VERSION-linux-$ARCH.tar.gz" "solidcraft-cli-$VERSION-linux-$ARCH"
+echo "wrote $DIST/solidcraft-cli-$VERSION-linux-$ARCH.tar.gz"
+
 if command -v desktop-file-validate >/dev/null; then
-  desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"
+  desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.workshop-links.desktop"
 fi
 if command -v appstreamcli >/dev/null; then
   appstreamcli validate --no-net --explain "$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
@@ -144,12 +161,6 @@ if has appimage; then
   echo "wrote $OUT"
   if [ -s "$OUT.zsync" ]; then
     echo "wrote $OUT.zsync"
-    # Compatibility shim (docs/compatibility.md): AppImages from before the rename look for
-    # `solvecraft-*-linux-$ARCH.AppImage.zsync` in the latest release. The same .zsync under that
-    # name (its URL is the new AppImage's file name, relative to the release) updates them to
-    # SolidCraft.
-    cp "$OUT.zsync" "$DIST/solvecraft-$VERSION-linux-$ARCH.AppImage.zsync"
-    echo "wrote $DIST/solvecraft-$VERSION-linux-$ARCH.AppImage.zsync (legacy update alias)"
   else
     warn "zsyncmake not found, so $OUT.zsync was not written; AppImage delta updates need it"
   fi

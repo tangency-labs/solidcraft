@@ -23,12 +23,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use solidcore::error::nurbs::nlib_number;
 use solidcore::nurbs::spiral::{self as sp, Hand, SpiralSpec, Volume};
-use solidcore::{Result as SolidResult, SolidError};
+use solidcore::{Result as SolidResult};
 
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 2000;
@@ -142,7 +144,7 @@ fn to_output(i: &Inputs, flat: &[f64]) -> Result<Output, HarnessError> {
 fn status<T>(r: &SolidResult<T>) -> f64 {
     match r {
         Ok(_) => 0.0,
-        Err(SolidError::Nlib { code, .. }) => f64::from(code.code()),
+        Err(e) if nlib_number(e).is_some() => f64::from(nlib_number(e).unwrap_or_default()),
         Err(_) => -1.0,
     }
 }
@@ -230,7 +232,7 @@ fn rust(i: &Inputs) -> Result<Output, HarnessError> {
 // ---- generator --------------------------------------------------------------------
 
 fn log_uniform(rng: &mut Rng, lo: f64, hi: f64) -> f64 {
-    (lo.ln() + (hi.ln() - lo.ln()) * rng.unit()).exp()
+    det::exp(det::ln(lo) + (det::ln(hi) - det::ln(lo)) * rng.unit())
 }
 
 fn gen_radius(rng: &mut Rng) -> f64 {

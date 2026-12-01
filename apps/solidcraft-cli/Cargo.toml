@@ -9,15 +9,20 @@ default-run = "solidcraft-cli"
 [lints]
 workspace = true
 
+[lib]
+name = "solidcraft_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "solidcraft-cli"
 path = "src/main.rs"
 
-# Compatibility alias for the CLI's former name: forwards to solidcraft-cli with a deprecation
-# note on stderr. Shipped in every package for at least one release.
+# The `solidcraft-cli` each package installs beside the app: it starts the app's own executable as
+# the CLI, so a package holds one copy of the engine (packaging/*/package.*). The CLI-only
+# downloads and the Python client get the real CLI, which the package scripts build beside it.
 [[bin]]
-name = "solvecraft-cli"
-path = "src/alias.rs"
+name = "solidcraft-cli-bundle"
+path = "src/bundle_stub.rs"
 
 [features]
 default = ["raytrace-cpu", "profile"]
@@ -26,13 +31,19 @@ raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
 # The profiler, compiled in so any build can say where its time goes (`--profile`,
 # SOLIDCRAFT_PROFILE=1); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
+# Solidcore's own profiler, dumped to the file SOLIDCRAFT_KERNEL_PROFILE names.
+solidcore-profile = ["solidcraft-engine/solidcore-profile"]
 
 [dependencies]
+solidcraft-viewport-gpu = { workspace = true }
+solidcraft-viewport = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-exchange = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-mcp = { workspace = true }
 log = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
@@ -40,3 +51,4 @@ serde_json = { workspace = true }
 image = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
+wat = "1"

@@ -21,6 +21,7 @@
 //! `2^usize::BITS` bound, checks dimension and payload arithmetic and available
 //! tokens before constructing the net, and grows storage incrementally. Valid
 //! point order, weights, knots and eager float parsing are unchanged.
+use solidcore::math::det;
 
 #[path = "fixtures/trim_srf_cache_sms.rs"]
 mod sms;
@@ -305,7 +306,9 @@ fn link(i: i64) -> Option<NodeId> {
 fn status(e: &SolidError) -> f64 {
     match e {
         SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. } => 1007.0,
-        SolidError::Upstream { code, .. } => f64::from(*code),
+        e if solidcore::error::upstream_status(e).is_some() => {
+            f64::from(solidcore::error::upstream_status(e).unwrap_or(-1))
+        }
         _ => -1.0,
     }
 }
@@ -736,8 +739,8 @@ fn gen_srf(rng: &mut Rng, max_deg: usize) -> InlineSrf {
                         1 => z = 0.0,
                         2 => {
                             let t = i as f64 / n as f64 * 2.5;
-                            x = t.cos() * 3.0;
-                            z = t.sin() * 3.0;
+                            x = det::cos(t) * 3.0;
+                            z = det::sin(t) * 3.0;
                             y = j as f64;
                         }
                         3 if i == 0 => {

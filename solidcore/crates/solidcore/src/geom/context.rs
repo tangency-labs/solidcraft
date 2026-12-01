@@ -34,7 +34,7 @@
 //! | [`MarkType`]                              | `SmMarkType`                                    |
 //! | [`MarkLock`]                              | `SmNewMarkAndLock`                              |
 //! | [`MarkLock::new`]                         | `SmNewMarkAndLock(const SmContext*, SmBitArray)` |
-//! | [`MarkLock::new_pair`], [`MarkLock::new_pair_with_fixes`] | `SmNewMarkAndLock(SmContext*, SmContext*)` |
+//! | [`MarkLock::new_pair`] | `SmNewMarkAndLock(SmContext*, SmContext*)` |
 //! | [`MarkLock::unbound`], [`MarkLock::default`] | `SmNewMarkAndLock()`                         |
 //! | [`MarkLock::release`]                     | `SmNewMarkAndLock::~SmNewMarkAndLock`           |
 //! | [`MarkLock::mark_type`], [`MarkLock::mark_type1`], [`MarkLock::mark_type2`] | `GetMarkType`, `GetMarkType1`, `GetMarkType2` |
@@ -66,11 +66,10 @@
 //!   single-threaded: the accesses happen in program order.
 //! - In `SmNewMarkAndLock(SmContext*, SmContext*)`, when `ctx1 != ctx2`, pinned v1.0.1
 //!   picks `mark_type2` from the second context but increments the first context's mark
-//!   twice and locks `mark_type1` in the second context (`WR-1`,
-//!   `plan/findings/geom.context--notes.md`). [`MarkLock::new_pair`] (and
-//!   [`MarkLock::new_pair_with_fixes`] with default [`UpstreamFixes`]) reproduces this;
-//!   [`UpstreamFixes::mark_lock_pair_advances_and_locks_second_context`] opts into
-//!   advancing and locking `(ctx2, mark_type2)`.
+//!   twice and locks `mark_type1` in the second context, while the destructor unlocks
+//!   `mark_type2` there (`WR-1`, `plan/findings/geom.context--notes.md`).
+//!   [`MarkLock::new_pair`] advances and locks `(ctx2, mark_type2)`, so releasing every
+//!   lock leaves no mark locked.
 //! - `SM_ASSERT*`, `SM_ASSERT_MSG_BREAK` and `SM_DBG_WARN` only print messages in the
 //!   release build and are not ported. `SmBoolean` flags are `bool`; `ULONG` marks are
 //!   `u64` incremented with wrapping arithmetic, as in C.
@@ -86,15 +85,93 @@
 //!   `Dump`, `GetTypeString` and `IsLockedMark` are unused upstream and not ported.
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 
 use crate::error::{Result, SolidError};
 use crate::geom::attribute::ObjectKey;
 use crate::geom::object;
 use crate::geom::tol;
-use crate::kernel::{Kernel, UpstreamFixes};
+use crate::kernel::Kernel;
+
+/// One operation-owned optional metadata allowance. All query copies share it.
+/// Canonical units are architecture-independent; exhaustion is permanently unknown.
+#[derive(Clone, Debug)]
+pub(crate) struct ProofWork {
+    state: Arc<ProofWorkState>,
+}
+
+#[derive(Debug)]
+struct ProofWorkState {
+    remaining: AtomicUsize,
+    disabled: AtomicBool,
+    limit: usize,
+}
+
+impl ProofWork {
+    /// Creates the existing observer allowance, including its fixed owner storage.
+    pub(crate) fn new(limit: usize) -> Self {
+        const OWNER_WORK: usize = 64;
+        Self {
+            state: Arc::new(ProofWorkState {
+                remaining: AtomicUsize::new(limit.saturating_sub(OWNER_WORK)),
+                disabled: AtomicBool::new(limit < OWNER_WORK),
+                limit,
+            }),
+        }
+    }
+
+    /// Debits checked canonical work before optional computation or allocation.
+    pub(crate) fn charge(&self, amount: Option<u64>) -> bool {
+        let Some(amount) = amount.and_then(|n| usize::try_from(n).ok()) else {
+            self.disable();
+            return false;
+        };
+        if self.is_disabled() {
+            return false;
+        }
+        // As in geometry_key: preserve MSRV 1.85 while 1.99 renames this API.
+        #[allow(deprecated, reason = "try_update is newer than 1.85 (#14360)")]
+        let charged =
+            self.state
+                .remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(amount)
+                });
+        if charged.is_ok() {
+            return !self.is_disabled();
+        }
+        self.disable();
+        false
+    }
+
+    /// Stops only the optional proof; it never changes a geometry operation.
+    pub(crate) fn disable(&self) {
+        self.state.disabled.store(true, Ordering::Relaxed);
+        self.state.remaining.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether a prior decline permanently discarded this operation's evidence.
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.state.disabled.load(Ordering::Relaxed)
+    }
+
+    /// Retains the existing opaque certificate-owner equality.
+    pub(crate) fn same_operation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// The real optional allowance is spent; caught only at its query boundary.
+    pub(crate) fn stopped(&self, operation: &'static str) -> SolidError {
+        let remaining = self.state.remaining.load(Ordering::Relaxed);
+        SolidError::OutOfFuel {
+            operation,
+            spent: self.state.limit.saturating_sub(remaining) as u64,
+            limit: self.state.limit as u64,
+        }
+    }
+}
 
 /// Which traversal mark of a context to use (`SmMarkType`). The discriminants are the
 /// upstream bit values.
@@ -163,6 +240,240 @@ const MARK_IO: usize = 3;
 /// An installed notify callback, or none (what a [`NotifyLease`] carries).
 pub type BoxedCallback = Option<Box<dyn NotifyCallback>>;
 
+/// One call to each installed observer. Owner links and notifications share their order.
+#[derive(Debug)]
+pub(super) enum CallbackEvent {
+    Notify(
+        object::NotifyOperation,
+        object::ObjectRef,
+        [Option<object::ObjectRef>; 3],
+    ),
+    OwnerLink(ObjectKey, Option<object::ObjectRef>),
+    BoundaryEdit(Box<object::BoundaryEdit>, [bool; 2]),
+}
+
+impl CallbackEvent {
+    fn send(&self, callback: &mut dyn NotifyCallback, observer: usize) {
+        match self {
+            Self::Notify(operation, caller, [a, b, c]) => {
+                let _status = callback.execute(*operation, *caller, *a, *b, *c);
+            }
+            Self::OwnerLink(object, owner) => callback.owner_link(*object, *owner),
+            Self::BoundaryEdit(event, admitted) => {
+                if admitted.get(observer).copied().unwrap_or(false) {
+                    callback.boundary_edit(**event);
+                }
+            }
+        }
+    }
+}
+
+/// Operation-local metadata events, separate from original callback ownership.
+/// Both operands share this stream; no object identity is allocated by the relay.
+#[derive(Clone, Debug)]
+pub(crate) struct MetadataRelay {
+    work: ProofWork,
+    state: Arc<Mutex<MetadataRelayState>>,
+}
+
+#[derive(Debug, Default)]
+struct MetadataRelayState {
+    events: Vec<CallbackEvent>,
+    capacity: usize,
+    rejected: bool,
+}
+
+impl MetadataRelay {
+    /// Reserves fixed relay ownership before allocating its shared state.
+    pub(crate) fn new(work: ProofWork) -> Option<Self> {
+        work.charge(Some(128)).then(|| Self {
+            work,
+            state: Arc::new(Mutex::new(MetadataRelayState::default())),
+        })
+    }
+
+    fn same_stream(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    fn reject(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.rejected = true;
+            state.events.clear();
+        } else {
+            self.work.disable();
+        }
+    }
+
+    fn disable(&self) {
+        self.work.disable();
+        if let Ok(mut state) = self.state.lock() {
+            // Every retained slot prepaid its later move/drop work.
+            state.events.clear();
+        }
+    }
+
+    fn record(&self, event: &CallbackEvent) {
+        if self.work.is_disabled() {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            self.work.disable();
+            return;
+        };
+        if state.rejected {
+            return;
+        }
+        // A fixed event copy includes the boxed typed payload, when present.
+        if !self.work.charge(Some(object::BOUNDARY_EVENT_WORK as u64)) {
+            state.events.clear();
+            return;
+        }
+        if state.events.len() == state.capacity {
+            let capacity = state.capacity.max(4).checked_mul(2);
+            let cost = capacity
+                .and_then(|n| n.checked_mul(object::BOUNDARY_EVENT_WORK))
+                .and_then(|n| n.checked_add(state.events.len()));
+            if !self.work.charge(cost.and_then(|n| u64::try_from(n).ok())) {
+                state.events.clear();
+                return;
+            }
+            let Some(capacity) = capacity else {
+                state.events.clear();
+                return;
+            };
+            let additional = capacity - state.events.len();
+            if state.events.try_reserve_exact(additional).is_err() {
+                self.work.disable();
+                state.events.clear();
+                return;
+            }
+            state.capacity = capacity;
+        }
+        let copied = match event {
+            CallbackEvent::Notify(operation, caller, data) => {
+                CallbackEvent::Notify(*operation, *caller, *data)
+            }
+            CallbackEvent::OwnerLink(object, owner) => CallbackEvent::OwnerLink(*object, *owner),
+            CallbackEvent::BoundaryEdit(edit, _) => {
+                // Original callback admission never leases destination admission.
+                CallbackEvent::BoundaryEdit(Box::new(**edit), [false; 2])
+            }
+        };
+        state.events.push(copied);
+    }
+
+    /// Delivery uses Context's existing pending/callback pipeline, outside locks.
+    pub(crate) fn drain_into(&self, context: &mut Context) {
+        if !context
+            .proof_work()
+            .is_some_and(|work| work.same_operation(&self.work))
+        {
+            self.disable();
+            return;
+        }
+        let events = {
+            let Ok(mut state) = self.state.lock() else {
+                self.work.disable();
+                return;
+            };
+            if state.rejected {
+                return;
+            }
+            if !self.work.charge(
+                u64::try_from(state.events.len())
+                    .ok()
+                    .and_then(|n| n.checked_mul(2)),
+            ) {
+                state.events.clear();
+                return;
+            }
+            if let Some(pending) = &mut context.pending_notifications {
+                // The moved events must not cause uncharged growth in the destination.
+                let cost = pending
+                    .len()
+                    .checked_add(state.events.len())
+                    .and_then(|n| n.checked_mul(object::BOUNDARY_EVENT_WORK))
+                    .and_then(|n| n.checked_add(pending.len()));
+                if !self.work.charge(cost.and_then(|n| u64::try_from(n).ok()))
+                    || pending.try_reserve_exact(state.events.len()).is_err()
+                {
+                    self.work.disable();
+                    state.events.clear();
+                    return;
+                }
+            }
+            state.capacity = 0;
+            core::mem::take(&mut state.events)
+        };
+        // No relay/Work lock is held across callbacks. These were already recorded
+        // on emission; forwarding/replay must never record them a second time.
+        for event in events {
+            let event = match event {
+                CallbackEvent::BoundaryEdit(edit, _) => {
+                    let storage = object::BOUNDARY_EVENT_WORK;
+                    let user = context
+                        .user_notify_callback_mut()
+                        .is_some_and(|c| c.reserve_boundary_edit(storage));
+                    let system = context
+                        .sys_notify_callback_mut()
+                        .is_some_and(|c| c.reserve_boundary_edit(storage));
+                    if !user && !system {
+                        continue;
+                    }
+                    CallbackEvent::BoundaryEdit(edit, [user, system])
+                }
+                event => event,
+            };
+            context.deliver_observers(event);
+        }
+    }
+}
+
+/// A failed/unwound atomic edit invalidates optional evidence, without refunds.
+struct MetadataCheckpoint {
+    relay: MetadataRelay,
+    committed: bool,
+}
+
+impl MetadataCheckpoint {
+    fn new(relay: MetadataRelay) -> Self {
+        Self {
+            relay,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for MetadataCheckpoint {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.relay.disable();
+        }
+    }
+}
+
+/// Restores only the optional relay after all inner notification leases restore.
+struct MetadataRelayScope<'a> {
+    kernel: &'a mut Kernel,
+    previous: Option<MetadataRelay>,
+    relay: MetadataRelay,
+    committed: bool,
+}
+
+impl Drop for MetadataRelayScope<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.relay.disable();
+        }
+        self.kernel.context.metadata_relay = self.previous.take();
+    }
+}
+
 /// Receiver of topology-change notifications (`SmNotifyCallback`).
 pub trait NotifyCallback: std::fmt::Debug + Send {
     /// `SmNotifyCallback::Execute`: called once for every [`object::notify`] of an
@@ -190,6 +501,21 @@ pub trait NotifyCallback: std::fmt::Debug + Send {
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         None
     }
+
+    /// Mutable downcast for an owning observer. The default imposes no Any or
+    /// static bound on existing callback implementations.
+    fn as_any_mut(&mut self) -> Option<&mut dyn core::any::Any> {
+        None
+    }
+
+    /// Reserves canonical architecture-independent producer-event work/storage
+    /// before a deferred allocation. Old observers opt out without state changes.
+    fn reserve_boundary_edit(&mut self, _logical_work: usize) -> bool {
+        false
+    }
+
+    /// Observes only a successful producer's typed coverage construction.
+    fn boundary_edit(&mut self, _event: object::BoundaryEdit) {}
 
     /// Records the object `object` is owned by (`SmCurve::GetOwner`,
     /// `SmSurface::GetOwner`, `SmEdgeuse::GetEdge`; `None` for a null owner) for the
@@ -228,6 +554,12 @@ pub struct Context {
     user_notify_callback: Option<Box<dyn NotifyCallback>>,
     /// `m_pSysNotifyCallBack`.
     sys_notify_callback: Option<Box<dyn NotifyCallback>>,
+    /// Calls awaiting the outcome of an atomic edit, lent alongside the callbacks.
+    pending_notifications: Option<Vec<CallbackEvent>>,
+    /// Optional observed operation fuel, without borrowing its callback.
+    proof_work: Option<ProofWork>,
+    /// Optional operation observer, lent with callbacks but never query metadata.
+    metadata_relay: Option<MetadataRelay>,
     /// This context's notification identity domain (`Context::geometry_key`,
     /// `Context::brep_serial`), lent with the callbacks ([`NotifyLease`]).
     identities: IdentityDomain,
@@ -342,6 +674,8 @@ impl IdentitySlot {
 pub struct NotifyLease {
     user: BoxedCallback,
     sys: BoxedCallback,
+    pending: Option<Vec<CallbackEvent>>,
+    relay: Option<MetadataRelay>,
     identities: IdentityDomain,
 }
 
@@ -411,6 +745,9 @@ impl Context {
             }
         }
         // Only key uniqueness is shared, not model data.
+        // Rust 1.99 deprecates `fetch_update` as a rename of `try_update`, which rust-version
+        // 1.85 doesn't have yet, so it stays (#14360).
+        #[allow(deprecated, reason = "try_update is newer than 1.85 (#14360)")]
         let n = self
             .identities
             .geometry_issued
@@ -497,7 +834,15 @@ impl Context {
         k: &mut Kernel,
         action: impl FnOnce(&mut Kernel, &mut Context) -> T,
     ) -> Result<T> {
-        let mut notifications = k.context.metadata_copy();
+        Self::with_lent_notifications(k, k.context.metadata_copy(), action)
+    }
+
+    /// Lend the callbacks to the given stand-in, returning them on unwind as well.
+    pub(crate) fn with_lent_notifications<T>(
+        k: &mut Kernel,
+        mut notifications: Self,
+        action: impl FnOnce(&mut Kernel, &mut Self) -> T,
+    ) -> Result<T> {
         notifications.install_lease(k.context.lend_notify()?);
         let mut scope = NotificationScope {
             kernel: k,
@@ -542,6 +887,9 @@ impl Context {
             zone_tol_3d: self.zone_tol_3d,
             user_notify_callback: None,
             sys_notify_callback: None,
+            pending_notifications: None,
+            proof_work: None,
+            metadata_relay: None,
             identities: IdentityDomain::new(),
         }
     }
@@ -561,6 +909,9 @@ impl Context {
             zone_tol_3d: tol::size_estimate_to_zone_tol_3d(model_size_estimate),
             user_notify_callback: None,
             sys_notify_callback: None,
+            pending_notifications: None,
+            proof_work: None,
+            metadata_relay: None,
             identities: IdentityDomain::new(),
         }
     }
@@ -579,6 +930,72 @@ impl Context {
     /// Sets the Boolean flag (`SetDoingBoolean`).
     pub fn set_doing_boolean(&mut self, doing_boolean: bool) {
         self.doing_boolean = doing_boolean;
+    }
+
+    /// Attaches the same optional owner without moving a notification callback.
+    pub(crate) fn set_proof_work(&mut self, work: Option<ProofWork>) {
+        self.proof_work = work;
+    }
+
+    /// The observed operation's allowance; metadata copies deliberately omit it.
+    pub(crate) fn proof_work(&self) -> Option<&ProofWork> {
+        self.proof_work.as_ref()
+    }
+
+    /// Producer opt-in while original Kernel callbacks remain installed.
+    pub(crate) fn reserve_relay_boundary_edit(&self, work: usize) -> bool {
+        self.metadata_relay
+            .as_ref()
+            .is_some_and(|relay| relay.work.charge(u64::try_from(work).ok()))
+    }
+
+    /// A relay-only producer must not notify original callbacks that opted out.
+    pub(super) fn notify_relay_boundary_edit(&mut self, event: object::BoundaryEdit) {
+        if let Some(relay) = &self.metadata_relay {
+            if !relay.work.is_disabled() {
+                // Producer storage was reserved before this temporary payload.
+                relay.record(&CallbackEvent::BoundaryEdit(Box::new(event), [false; 2]));
+            }
+        }
+    }
+
+    /// The actual planar operation borrows this metadata stream, not callbacks.
+    pub(crate) fn with_metadata_relay<T>(
+        k: &mut Kernel,
+        relay: Option<MetadataRelay>,
+        edit: impl FnOnce(&mut Kernel) -> Result<T>,
+    ) -> Result<T> {
+        let Some(relay) = relay else {
+            return edit(k);
+        };
+        if k.context
+            .metadata_relay
+            .as_ref()
+            .is_some_and(|old| !old.same_stream(&relay))
+        {
+            // A different nested observer cannot replace the outer operation.
+            if k.context
+                .metadata_relay
+                .as_ref()
+                .is_some_and(|old| old.work.same_operation(&relay.work))
+            {
+                // Reject only this stream: the outer stream owns the same fuel.
+                relay.reject();
+            } else {
+                relay.disable();
+            }
+            return edit(k);
+        }
+        let previous = k.context.metadata_relay.replace(relay.clone());
+        let mut scope = MetadataRelayScope {
+            kernel: k,
+            previous,
+            relay,
+            committed: false,
+        };
+        let result = edit(scope.kernel);
+        scope.committed = result.is_ok();
+        result
     }
 
     /// The application's notify callback (`GetUserNotifyCallback`).
@@ -614,6 +1031,65 @@ impl Context {
     /// in debug builds when one is already set).
     pub fn set_sys_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.sys_notify_callback = callback;
+    }
+
+    pub(super) fn notify_observers(&mut self, event: CallbackEvent) {
+        if let Some(relay) = &self.metadata_relay {
+            relay.record(&event);
+        }
+        self.deliver_observers(event);
+    }
+
+    /// Existing callback delivery, also used for replay of already-recorded events.
+    fn deliver_observers(&mut self, event: CallbackEvent) {
+        if let Some(pending) = &mut self.pending_notifications {
+            pending.push(event);
+            return;
+        }
+        if let Some(user) = self.user_notify_callback_mut() {
+            event.send(user, 0);
+        }
+        if let Some(system) = self.sys_notify_callback_mut() {
+            event.send(system, 1);
+        }
+    }
+
+    /// Run an atomic edit with its usual identity domain, topology records and attributes.
+    /// Publish its observer calls in order only after it commits. A refused or unwound
+    /// edit discards its calls and returns the enclosing notification scope, if any.
+    pub(crate) fn with_committed_notifications<T>(
+        k: &mut Kernel,
+        edit: impl FnOnce(&mut Kernel) -> Result<T>,
+    ) -> Result<T> {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        let checkpoint = k
+            .context
+            .metadata_relay
+            .clone()
+            .map(MetadataCheckpoint::new);
+        if k.context.user_notify_callback.is_none() && k.context.sys_notify_callback.is_none() {
+            let result = edit(k);
+            if result.is_ok() {
+                if let Some(checkpoint) = checkpoint {
+                    checkpoint.commit();
+                }
+            }
+            return result;
+        }
+        let outer = k.context.pending_notifications.replace(Vec::new());
+        let outcome = catch_unwind(AssertUnwindSafe(|| edit(k)));
+        let events = std::mem::replace(&mut k.context.pending_notifications, outer);
+        let value = match outcome {
+            Ok(result) => result?,
+            Err(panic) => resume_unwind(panic),
+        };
+        for event in events.into_iter().flatten() {
+            k.context.deliver_observers(event);
+        }
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.commit();
+        }
+        Ok(value)
     }
 
     /// Takes the user and the system notify callbacks out with this context's identity
@@ -660,6 +1136,8 @@ impl Context {
         NotifyLease {
             user: self.user_notify_callback.take(),
             sys: self.sys_notify_callback.take(),
+            pending: self.pending_notifications.take(),
+            relay: self.metadata_relay.take(),
             identities: core::mem::replace(&mut self.identities, IdentityDomain::new()),
         }
     }
@@ -670,6 +1148,8 @@ impl Context {
     pub(crate) fn install_lease(&mut self, lease: NotifyLease) {
         self.user_notify_callback = lease.user;
         self.sys_notify_callback = lease.sys;
+        self.pending_notifications = lease.pending;
+        self.metadata_relay = lease.relay;
         self.identities = lease.identities;
     }
 
@@ -954,35 +1434,13 @@ impl MarkLock {
     }
 
     /// Claims a mark in each of two contexts, e.g. the two operands of a Boolean
-    /// (`SmNewMarkAndLock(SmContext*, SmContext*)`), with pinned SMLib compatibility
-    /// ([`UpstreamFixes::default`]).
-    ///
-    /// When `ctx1 == ctx2` both marks are the same. Otherwise, as upstream (`WR-1`),
-    /// the second mark type is picked from `contexts[ctx2]` but the first mark is
-    /// advanced again in `contexts[ctx1]` and the *first* mark type is locked in
-    /// `contexts[ctx2]`. See [`MarkLock::new_pair_with_fixes`] for the opt-in fix.
-    pub fn new_pair(contexts: &mut [Context], ctx1: usize, ctx2: usize) -> Result<Self> {
-        Self::new_pair_with_fixes(contexts, ctx1, ctx2, &UpstreamFixes::default())
-    }
-
-    /// Claims a mark in each of two contexts (`SmNewMarkAndLock(SmContext*, SmContext*)`),
-    /// honoring [`UpstreamFixes::mark_lock_pair_advances_and_locks_second_context`].
+    /// (`SmNewMarkAndLock(SmContext*, SmContext*)`).
     ///
     /// When `ctx1 == ctx2` both marks are `mark_type1`, advanced once in `contexts[ctx1]`.
-    /// When `ctx1 != ctx2`:
-    /// - With `fixes.mark_lock_pair_advances_and_locks_second_context` off (default),
-    ///   reproduces upstream (`WR-1`): picks `mark_type2` from `contexts[ctx2]` but
-    ///   advances `mark_type1` a second time in `contexts[ctx1]` and locks `mark_type1`
-    ///   in `contexts[ctx2]`.
-    /// - With `fixes.mark_lock_pair_advances_and_locks_second_context` on, advances and
-    ///   locks `mark_type2` in `contexts[ctx2]` so each context is advanced once on its
-    ///   own claimed mark and [`MarkLock::release`] leaves no stray lock.
-    pub fn new_pair_with_fixes(
-        contexts: &mut [Context],
-        ctx1: usize,
-        ctx2: usize,
-        fixes: &UpstreamFixes,
-    ) -> Result<Self> {
+    /// Otherwise `mark_type2` is picked from `contexts[ctx2]` and advanced and locked
+    /// there, so each context is advanced once on its own claimed mark and
+    /// [`MarkLock::release`] leaves no stray lock (`WR-1`).
+    pub fn new_pair(contexts: &mut [Context], ctx1: usize, ctx2: usize) -> Result<Self> {
         const OP: &str = "geom::context::MarkLock::new_pair";
         check_index(contexts, ctx2, OP)?;
         let c1 = ctx_at(contexts, ctx1, OP)?;
@@ -991,16 +1449,11 @@ impl MarkLock {
         lock_mark(c1, mark_type1);
         let mark_type2 = if ctx1 == ctx2 {
             mark_type1
-        } else if fixes.mark_lock_pair_advances_and_locks_second_context {
+        } else {
             let c2 = ctx_at(contexts, ctx2, OP)?;
             let m2 = unlocked_mark(c2, ALL_MARKS);
             c2.new_mark(m2);
             lock_mark(c2, m2);
-            m2
-        } else {
-            let m2 = unlocked_mark(ctx_at(contexts, ctx2, OP)?, ALL_MARKS);
-            ctx_at(contexts, ctx1, OP)?.new_mark(mark_type1);
-            lock_mark(ctx_at(contexts, ctx2, OP)?, mark_type1);
             m2
         };
         Ok(Self {
@@ -1317,18 +1770,20 @@ mod tests {
     }
 
     #[test]
-    fn pair_lock_upstream_quirk() {
+    fn pair_lock_claims_each_context_once() {
         let mut cs = [Context::default(), Context::default()];
         let _first = MarkLock::new(&mut cs, 1, ALL_MARKS).unwrap();
         let mut p = MarkLock::new_pair(&mut cs, 0, 1).unwrap();
         assert_eq!(p.mark_type1(), MarkType::Mark);
         assert_eq!(p.mark_type2(), MarkType::Mark2);
-        // context 0's mark advanced twice; context 1 gets mark type 1 locked
-        assert_eq!(cs[0].current_mark(MarkType::Mark), 5);
+        // each context advanced once and locked on its own mark (WR-1)
+        assert_eq!(cs[0].current_mark(MarkType::Mark), 3);
+        assert_eq!(cs[1].current_mark(MarkType::Mark2), 3);
         assert!(cs[1].is_mark_locked(MarkType::Mark));
-        assert!(!cs[1].is_mark_locked(MarkType::Mark2));
+        assert!(cs[1].is_mark_locked(MarkType::Mark2));
         p.release(&mut cs).unwrap();
         assert!(!cs[0].is_mark_locked(MarkType::Mark));
+        assert!(!cs[1].is_mark_locked(MarkType::Mark2));
         assert!(cs[1].is_mark_locked(MarkType::Mark));
         let same = MarkLock::new_pair(&mut cs, 0, 0).unwrap();
         assert_eq!(same.mark_type2(), same.mark_type1());
@@ -1377,45 +1832,18 @@ mod tests {
     }
 
     #[test]
-    fn wr1_two_contexts_differing_free_marks_default_vs_opt_in() {
-        let default_fixes = UpstreamFixes::default();
-        let opt_in_fixes = UpstreamFixes {
-            mark_lock_pair_advances_and_locks_second_context: true,
-            ..UpstreamFixes::default()
-        };
-
+    fn wr1_two_contexts_each_advance_and_lock_their_own_mark() {
         // Case A: context 0 already holds `Mark`, so context 0 picks `Mark2` while
-        // context 1 picks `Mark`.
+        // context 1 picks `Mark`. Pinned v1.0.1 advanced context 0's `Mark2` twice,
+        // left context 1's `Mark` unadvanced and unlocked, and locked context 1's
+        // `Mark2`, which `release` then left locked.
         {
             let mut cs = [Context::default(), Context::default()];
             let mut outer0 = MarkLock::new(&mut cs, 0, ALL_MARKS).unwrap();
-            assert_eq!(outer0.mark_type(), MarkType::Mark);
-            let mut pair = MarkLock::new_pair_with_fixes(&mut cs, 0, 1, &default_fixes).unwrap();
+            let mut pair = MarkLock::new_pair(&mut cs, 0, 1).unwrap();
             assert_eq!(pair.mark_type1(), MarkType::Mark2);
             assert_eq!(pair.mark_type2(), MarkType::Mark);
-            // Default reproduces WR-1: context 0's `Mark2` advanced twice (1 -> 5),
-            // context 1's `Mark` unadvanced (1) and unlocked, context 1's `Mark2` locked.
-            assert_eq!(cs[0].current_mark(MarkType::Mark2), 5);
-            assert!(cs[0].is_mark_locked(MarkType::Mark2));
-            assert_eq!(cs[1].current_mark(MarkType::Mark), 1);
-            assert!(!cs[1].is_mark_locked(MarkType::Mark));
-            assert!(cs[1].is_mark_locked(MarkType::Mark2));
-            pair.release(&mut cs).unwrap();
-            outer0.release(&mut cs).unwrap();
-            for m in ALL {
-                assert!(!cs[0].is_mark_locked(m));
-            }
-            // Stray lock left on context 1 (`Mark2`) because `release` unlocked `Mark`
-            // (which was never locked).
-            assert!(cs[1].is_mark_locked(MarkType::Mark2));
-        }
-        {
-            let mut cs = [Context::default(), Context::default()];
-            let mut outer0 = MarkLock::new(&mut cs, 0, ALL_MARKS).unwrap();
-            let mut pair = MarkLock::new_pair_with_fixes(&mut cs, 0, 1, &opt_in_fixes).unwrap();
-            assert_eq!(pair.mark_type1(), MarkType::Mark2);
-            assert_eq!(pair.mark_type2(), MarkType::Mark);
-            // Opt-in advances each context once on its own claimed mark and locks
+            // Each context is advanced once on its own claimed mark and locks
             // `(ctx2, mark_type2)`.
             assert_eq!(cs[0].current_mark(MarkType::Mark2), 3);
             assert!(cs[0].is_mark_locked(MarkType::Mark2));
@@ -1435,30 +1863,12 @@ mod tests {
         }
 
         // Case B (vice versa): context 1 already holds `Mark`, so context 0 picks `Mark`
-        // while context 1 picks `Mark2`.
+        // while context 1 picks `Mark2`. Pinned v1.0.1 left `(1, Mark2)` unlocked, so a
+        // nested claim on context 1 collided with `pair.mark_type2()`.
         {
             let mut cs = [Context::default(), Context::default()];
             let mut outer1 = MarkLock::new(&mut cs, 1, ALL_MARKS).unwrap();
-            assert_eq!(outer1.mark_type(), MarkType::Mark);
-            let mut pair = MarkLock::new_pair_with_fixes(&mut cs, 0, 1, &default_fixes).unwrap();
-            assert_eq!(pair.mark_type1(), MarkType::Mark);
-            assert_eq!(pair.mark_type2(), MarkType::Mark2);
-            assert_eq!(cs[0].current_mark(MarkType::Mark), 5);
-            assert_eq!(cs[1].current_mark(MarkType::Mark2), 1);
-            assert!(!cs[1].is_mark_locked(MarkType::Mark2));
-            // Because `(1, Mark2)` is left unlocked under WR-1, a nested claim on
-            // context 1 collides with `pair.mark_type2()`.
-            let mut colliding = MarkLock::new(&mut cs, 1, ALL_MARKS).unwrap();
-            assert_eq!(colliding.mark_type(), MarkType::Mark2);
-            colliding.release(&mut cs).unwrap();
-            pair.release(&mut cs).unwrap();
-            assert!(cs[1].is_mark_locked(MarkType::Mark));
-            outer1.release(&mut cs).unwrap();
-        }
-        {
-            let mut cs = [Context::default(), Context::default()];
-            let mut outer1 = MarkLock::new(&mut cs, 1, ALL_MARKS).unwrap();
-            let mut pair = MarkLock::new_pair_with_fixes(&mut cs, 0, 1, &opt_in_fixes).unwrap();
+            let mut pair = MarkLock::new_pair(&mut cs, 0, 1).unwrap();
             assert_eq!(pair.mark_type1(), MarkType::Mark);
             assert_eq!(pair.mark_type2(), MarkType::Mark2);
             assert_eq!(cs[0].current_mark(MarkType::Mark), 3);
@@ -1482,18 +1892,13 @@ mod tests {
     }
 
     #[test]
-    fn wr1_same_context_and_out_of_bounds_identical_in_both_modes() {
-        for opt_in in [false, true] {
-            let fixes = UpstreamFixes {
-                mark_lock_pair_advances_and_locks_second_context: opt_in,
-                ..UpstreamFixes::default()
-            };
-
+    fn wr1_same_context_and_out_of_bounds() {
+        {
             let mut cs = [Context::default(), Context::default()];
             let mut held = MarkLock::new(&mut cs, 1, ALL_MARKS).unwrap();
             assert_eq!(held.mark_type(), MarkType::Mark);
 
-            let mut same0 = MarkLock::new_pair_with_fixes(&mut cs, 0, 0, &fixes).unwrap();
+            let mut same0 = MarkLock::new_pair(&mut cs, 0, 0).unwrap();
             assert_eq!(same0.mark_type1(), MarkType::Mark);
             assert_eq!(same0.mark_type2(), MarkType::Mark);
             assert_eq!(same0.context(), Some(0));
@@ -1503,7 +1908,7 @@ mod tests {
             same0.release(&mut cs).unwrap();
             assert!(!cs[0].is_mark_locked(MarkType::Mark));
 
-            let mut same1 = MarkLock::new_pair_with_fixes(&mut cs, 1, 1, &fixes).unwrap();
+            let mut same1 = MarkLock::new_pair(&mut cs, 1, 1).unwrap();
             assert_eq!(same1.mark_type1(), MarkType::Mark2);
             assert_eq!(same1.mark_type2(), MarkType::Mark2);
             assert_eq!(cs[1].current_mark(MarkType::Mark2), 3);
@@ -1515,11 +1920,11 @@ mod tests {
                 assert!(!cs[1].is_mark_locked(m));
             }
 
-            // Out-of-bounds indices fail without mutating any context in either mode.
+            // Out-of-bounds indices fail without mutating any context.
             let mut fresh = [Context::default(), Context::default()];
             for (c1, c2) in [(0, 2), (2, 0), (2, 2)] {
                 assert!(matches!(
-                    MarkLock::new_pair_with_fixes(&mut fresh, c1, c2, &fixes),
+                    MarkLock::new_pair(&mut fresh, c1, c2),
                     Err(SolidError::InvalidInput {
                         operation: "geom::context::MarkLock::new_pair",
                         ..
@@ -1533,22 +1938,514 @@ mod tests {
                 }
             }
             let mut empty: [Context; 0] = [];
-            assert!(MarkLock::new_pair_with_fixes(&mut empty, 0, 0, &fixes).is_err());
+            assert!(MarkLock::new_pair(&mut empty, 0, 0).is_err());
+        }
+    }
+    #[test]
+    fn old_observers_keep_generic_notifications_without_boundary_event_storage() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        #[derive(Debug)]
+        struct OldObserver(Arc<AtomicUsize>);
+        impl NotifyCallback for OldObserver {
+            fn execute(
+                &mut self,
+                _operation: object::NotifyOperation,
+                _caller: object::ObjectRef,
+                _first: Option<object::ObjectRef>,
+                _second: Option<object::ObjectRef>,
+                _third: Option<object::ObjectRef>,
+            ) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut context = Context::default();
+        context.set_user_notify_callback(Some(Box::new(OldObserver(calls.clone()))));
+        context.pending_notifications = Some(Vec::new());
+        let source = object::ObjectRef {
+            type_code: crate::topology::edge::TYPE,
+            key: ObjectKey(101),
+        };
+        let target = object::ObjectRef {
+            key: ObjectKey(102),
+            ..source
+        };
+        object::report_boundary_edit(
+            Some(&mut context),
+            object::BoundaryEdit::Copied { source, target },
+        );
+        assert!(
+            context.pending_notifications.as_ref().unwrap().is_empty(),
+            "default observers opt out before the optional boxed event can be queued"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        context.notify_observers(CallbackEvent::Notify(
+            object::NotifyOperation::Copy,
+            source,
+            [Some(target), None, None],
+        ));
+        let pending = context.pending_notifications.take().unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "the old generic notification is retained unchanged"
+        );
+        for event in pending {
+            event.send(context.user_notify_callback_mut().unwrap(), 0);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn producer_event_storage_fits_the_canonical_architecture_independent_charge() {
+        let payload = size_of::<object::BoundaryEdit>();
+        let queued = size_of::<CallbackEvent>();
+        assert!(payload + queued + 8 <= object::BOUNDARY_EVENT_WORK);
+        assert_eq!(object::BOUNDARY_EVENT_WORK, 24 * 8);
+    }
+    #[test]
+    fn optional_proof_work_clones_spend_one_operation_allowance() {
+        let work = ProofWork::new(80);
+        let second_direction = work.clone();
+        assert!(work.charge(Some(8)));
+        assert!(second_direction.charge(Some(8)));
+        assert!(!work.charge(Some(1)));
+        assert!(second_direction.is_disabled());
+        assert!(!second_direction.charge(Some(0)));
+    }
+
+    #[test]
+    fn optional_proof_work_overflow_cannot_reset_or_rebind_its_owner() {
+        let work = ProofWork::new(2_000_000);
+        let same_round = work.clone();
+        let other_operation = ProofWork::new(2_000_000);
+        assert!(work.same_operation(&same_round));
+        assert!(!work.same_operation(&other_operation));
+        assert!(!work.charge(None));
+        assert!(!same_round.charge(Some(1)));
+        assert!(other_operation.charge(Some(1)));
+        assert!(matches!(
+            work.stopped("optional proof"),
+            SolidError::OutOfFuel { .. }
+        ));
+    }
+
+    #[derive(Debug)]
+    struct RelayLog(Arc<Mutex<Vec<ObjectKey>>>);
+
+    impl NotifyCallback for RelayLog {
+        fn execute(
+            &mut self,
+            _operation: object::NotifyOperation,
+            caller: object::ObjectRef,
+            _first: Option<object::ObjectRef>,
+            _second: Option<object::ObjectRef>,
+            _third: Option<object::ObjectRef>,
+        ) -> Result<()> {
+            self.0.lock().unwrap().push(caller.key);
+            Ok(())
+        }
+
+        fn boundary_edit(&mut self, _event: object::BoundaryEdit) {
+            self.0.lock().unwrap().push(ObjectKey(u64::MAX));
+        }
+    }
+
+    fn relay_event(context: &mut Context, key: u64) {
+        context.notify_observers(CallbackEvent::Notify(
+            object::NotifyOperation::PreEdit,
+            object::ObjectRef {
+                type_code: crate::topology::edge::TYPE,
+                key: ObjectKey(key),
+            },
+            [None; 3],
+        ));
+    }
+
+    fn relay_destination(work: &ProofWork, log: &Arc<Mutex<Vec<ObjectKey>>>) -> Context {
+        let mut context = Context::default();
+        context.set_proof_work(Some(work.clone()));
+        context.set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+        context
+    }
+
+    #[test]
+    fn metadata_relay_records_nested_commit_emissions_once_with_or_without_callbacks() {
+        for old_callback in [false, true] {
+            let mut k = Kernel::default();
+            let old = Arc::new(Mutex::new(Vec::new()));
+            if old_callback {
+                k.context
+                    .set_user_notify_callback(Some(Box::new(RelayLog(old.clone()))));
+            }
+            let callback = k
+                .context
+                .user_notify_callback()
+                .map(|c| std::ptr::from_ref(c).cast::<()>());
+            let work = ProofWork::new(32_000);
+            let relay = MetadataRelay::new(work.clone()).unwrap();
+            Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+                Context::with_committed_notifications(k, |k| {
+                    relay_event(&mut k.context, 1);
+                    Context::with_committed_notifications(k, |k| {
+                        relay_event(&mut k.context, 2);
+                        Ok(())
+                    })?;
+                    relay_event(&mut k.context, 3);
+                    Ok(())
+                })
+            })
+            .unwrap();
+            assert_eq!(
+                callback,
+                k.context
+                    .user_notify_callback()
+                    .map(|c| std::ptr::from_ref(c).cast::<()>())
+            );
+            assert!(k.context.metadata_relay.is_none());
+            let expected = vec![ObjectKey(1), ObjectKey(2), ObjectKey(3)];
+            assert_eq!(
+                *old.lock().unwrap(),
+                if old_callback {
+                    expected.clone()
+                } else {
+                    vec![]
+                }
+            );
+            let log = Arc::new(Mutex::new(Vec::new()));
+            relay.drain_into(&mut relay_destination(&work, &log));
+            assert_eq!(*log.lock().unwrap(), expected);
+            assert!(!work.is_disabled());
         }
     }
 
     #[test]
-    fn wr1_upstream_fixes_flag_lookup_and_toggle() {
+    fn metadata_relay_survives_leases_and_drains_before_outer_callback_commit() {
         let mut k = Kernel::default();
-        assert!(!k.fixes.mark_lock_pair_advances_and_locks_second_context);
-        assert!(UpstreamFixes::NAMES.contains(&"mark_lock_pair_advances_and_locks_second_context"));
-        *k.fixes
-            .flag_mut("mark_lock_pair_advances_and_locks_second_context")
-            .unwrap() = true;
-        assert!(k.fixes.mark_lock_pair_advances_and_locks_second_context);
-        *k.fixes
-            .flag_mut("mark_lock_pair_advances_and_locks_second_context")
-            .unwrap() = false;
-        assert!(!k.fixes.mark_lock_pair_advances_and_locks_second_context);
+        let old = Arc::new(Mutex::new(Vec::new()));
+        k.context
+            .set_user_notify_callback(Some(Box::new(RelayLog(old.clone()))));
+        let work = ProofWork::new(32_000);
+        let relay = MetadataRelay::new(work.clone()).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut destination = relay_destination(&work, &log);
+        Context::with_committed_notifications(&mut k, |k| {
+            Context::with_metadata_relay(k, Some(relay.clone()), |k| {
+                Context::with_committed_notifications(k, |k| {
+                    relay_event(&mut k.context, 11);
+                    Context::with_notification_context(k, |k, notifications| {
+                        assert!(k.context.metadata_relay.is_none());
+                        assert!(notifications.metadata_relay.is_some());
+                        assert!(notifications.metadata_copy().metadata_relay.is_none());
+                        relay_event(notifications, 12);
+                    })?;
+                    Ok(())
+                })
+            })?;
+            assert!(
+                old.lock().unwrap().is_empty(),
+                "original outer transaction remains pending"
+            );
+            relay.drain_into(&mut destination);
+            assert_eq!(*log.lock().unwrap(), vec![ObjectKey(11), ObjectKey(12)]);
+            relay_event(&mut k.context, 13);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *old.lock().unwrap(),
+            vec![ObjectKey(11), ObjectKey(12), ObjectKey(13)]
+        );
+        assert_eq!(*log.lock().unwrap(), vec![ObjectKey(11), ObjectKey(12)]);
+        assert!(k.context.metadata_relay.is_none());
+    }
+
+    #[test]
+    fn metadata_relay_failed_or_unwound_edits_restore_scope_and_disable_evidence() {
+        for unwind in [false, true] {
+            let mut k = Kernel::default();
+            let old = Arc::new(Mutex::new(Vec::new()));
+            if unwind {
+                k.context
+                    .set_user_notify_callback(Some(Box::new(RelayLog(old.clone()))));
+            }
+            let work = ProofWork::new(32_000);
+            let relay = MetadataRelay::new(work.clone()).unwrap();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+                    Context::with_committed_notifications(k, |k| {
+                        relay_event(&mut k.context, 21);
+                        assert!(!unwind, "test atomic edit unwind");
+                        Err::<(), _>(SolidError::invalid_input("relay test", "refused edit"))
+                    })
+                })
+            }));
+            if unwind {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(
+                    result.unwrap(),
+                    Err(SolidError::InvalidInput {
+                        operation: "relay test",
+                        ..
+                    })
+                ));
+            }
+            assert!(k.context.metadata_relay.is_none());
+            assert!(old.lock().unwrap().is_empty());
+            assert!(work.is_disabled());
+            let log = Arc::new(Mutex::new(Vec::new()));
+            relay.drain_into(&mut relay_destination(&work, &log));
+            assert!(log.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn metadata_relay_exhaustion_keeps_original_callback_and_result() {
+        let mut k = Kernel::default();
+        let old = Arc::new(Mutex::new(Vec::new()));
+        k.context
+            .set_user_notify_callback(Some(Box::new(RelayLog(old.clone()))));
+        let work = ProofWork::new(1_000);
+        let relay = MetadataRelay::new(work.clone()).unwrap();
+        let value = Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+            relay_event(&mut k.context, 31);
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(*old.lock().unwrap(), vec![ObjectKey(31)]);
+        assert!(work.is_disabled());
+        assert!(k.context.metadata_relay.is_none());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        relay.drain_into(&mut relay_destination(&work, &log));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn metadata_relay_conflict_preserves_outer_stream_and_pending_destination() {
+        let mut k = Kernel::default();
+        let work = ProofWork::new(32_000);
+        let relay = MetadataRelay::new(work.clone()).unwrap();
+        let other_work = ProofWork::new(32_000);
+        let other = MetadataRelay::new(other_work.clone()).unwrap();
+        Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+            Context::with_metadata_relay(k, Some(other.clone()), |k| {
+                relay_event(&mut k.context, 41);
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(other_work.is_disabled());
+        assert!(!work.is_disabled());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut destination = relay_destination(&work, &log);
+        destination.pending_notifications = Some(Vec::new());
+        relay.drain_into(&mut destination);
+        assert!(log.lock().unwrap().is_empty());
+        let events = destination.pending_notifications.take().unwrap();
+        assert_eq!(events.len(), 1);
+        for event in events {
+            destination.deliver_observers(event);
+        }
+        assert_eq!(*log.lock().unwrap(), vec![ObjectKey(41)]);
+    }
+
+    #[test]
+    fn metadata_relay_typed_producers_opt_in_without_replacing_old_observer() {
+        let mut k = Kernel::default();
+        let old = Arc::new(Mutex::new(Vec::new()));
+        k.context
+            .set_user_notify_callback(Some(Box::new(RelayLog(old.clone()))));
+        let work = ProofWork::new(32_000);
+        let relay = MetadataRelay::new(work.clone()).unwrap();
+        Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+            assert!(object::reserve_boundary_source_work(
+                Some(&mut k.context),
+                2
+            ));
+            let source = object::ObjectRef {
+                type_code: crate::topology::edge::TYPE,
+                key: ObjectKey(51),
+            };
+            object::report_boundary_edit(
+                Some(&mut k.context),
+                object::BoundaryEdit::Copied {
+                    source,
+                    target: object::ObjectRef {
+                        key: ObjectKey(52),
+                        ..source
+                    },
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let events = relay.state.lock().unwrap();
+        assert_eq!(events.events.len(), 1);
+        assert!(
+            matches!(&events.events[0], CallbackEvent::BoundaryEdit(edit, _)
+            if matches!(**edit, object::BoundaryEdit::Copied { source, target }
+                if source.key == ObjectKey(51) && target.key == ObjectKey(52)))
+        );
+        assert!(
+            old.lock().unwrap().is_empty(),
+            "the original observer opted out and must receive no boundary callback"
+        );
+    }
+
+    #[derive(Debug)]
+    struct AdmittedBoundaryObserver {
+        admitted: bool,
+        log: Arc<Mutex<Vec<ObjectKey>>>,
+    }
+
+    impl NotifyCallback for AdmittedBoundaryObserver {
+        fn execute(
+            &mut self,
+            _operation: object::NotifyOperation,
+            caller: object::ObjectRef,
+            _first: Option<object::ObjectRef>,
+            _second: Option<object::ObjectRef>,
+            _third: Option<object::ObjectRef>,
+        ) -> Result<()> {
+            self.log.lock().unwrap().push(caller.key);
+            Ok(())
+        }
+
+        fn reserve_boundary_edit(&mut self, _work: usize) -> bool {
+            self.admitted
+        }
+
+        fn boundary_edit(&mut self, _event: object::BoundaryEdit) {
+            self.log.lock().unwrap().push(ObjectKey(u64::MAX));
+        }
+    }
+
+    fn install_admitted_observers(
+        context: &mut Context,
+        admitted: [bool; 2],
+    ) -> [Arc<Mutex<Vec<ObjectKey>>>; 2] {
+        let logs = [
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        ];
+        context.set_user_notify_callback(Some(Box::new(AdmittedBoundaryObserver {
+            admitted: admitted[0],
+            log: logs[0].clone(),
+        })));
+        context.set_sys_notify_callback(Some(Box::new(AdmittedBoundaryObserver {
+            admitted: admitted[1],
+            log: logs[1].clone(),
+        })));
+        logs
+    }
+
+    #[test]
+    fn typed_admission_is_per_callback_and_retained_through_nested_commit() {
+        for admitted in [[true, false], [false, true]] {
+            let mut k = Kernel::default();
+            let logs = install_admitted_observers(&mut k.context, admitted);
+            Context::with_committed_notifications(&mut k, |k| {
+                Context::with_committed_notifications(k, |k| {
+                    relay_event(&mut k.context, 71);
+                    let target = object::ObjectRef {
+                        type_code: crate::topology::edge::TYPE,
+                        key: ObjectKey(72),
+                    };
+                    object::report_boundary_edit(
+                        Some(&mut k.context),
+                        object::BoundaryEdit::FreshAllocated { target },
+                    );
+                    Ok(())
+                })
+            })
+            .unwrap();
+            for (index, log) in logs.iter().enumerate() {
+                assert_eq!(
+                    *log.lock().unwrap(),
+                    if admitted[index] {
+                        vec![ObjectKey(71), ObjectKey(u64::MAX)]
+                    } else {
+                        vec![ObjectKey(71)]
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn relayed_typed_admission_is_reserved_for_each_destination_callback() {
+        for source_admitted in [[true, false], [false, true]] {
+            let mut k = Kernel::default();
+            let original = install_admitted_observers(&mut k.context, source_admitted);
+            let work = ProofWork::new(32_000);
+            let relay = MetadataRelay::new(work.clone()).unwrap();
+            Context::with_metadata_relay(&mut k, Some(relay.clone()), |k| {
+                let target = object::ObjectRef {
+                    type_code: crate::topology::edge::TYPE,
+                    key: ObjectKey(81),
+                };
+                object::report_boundary_edit(
+                    Some(&mut k.context),
+                    object::BoundaryEdit::FreshAllocated { target },
+                );
+                Ok(())
+            })
+            .unwrap();
+            let mut destination = Context::default();
+            destination.set_proof_work(Some(work.clone()));
+            let admitted = [!source_admitted[0], !source_admitted[1]];
+            let delivered = install_admitted_observers(&mut destination, admitted);
+            destination.pending_notifications = Some(Vec::new());
+            relay.drain_into(&mut destination);
+            for event in destination.pending_notifications.take().unwrap() {
+                destination.deliver_observers(event);
+            }
+            for index in 0..2 {
+                assert_eq!(
+                    original[index].lock().unwrap().len(),
+                    usize::from(source_admitted[index])
+                );
+                assert_eq!(
+                    delivered[index].lock().unwrap().len(),
+                    usize::from(admitted[index])
+                );
+            }
+            assert!(!work.is_disabled());
+        }
+    }
+
+    #[test]
+    fn a_conflicting_relay_with_the_same_owner_does_not_disable_the_outer_stream() {
+        let mut k = Kernel::default();
+        let work = ProofWork::new(32_000);
+        let outer = MetadataRelay::new(work.clone()).unwrap();
+        let inner = MetadataRelay::new(work.clone()).unwrap();
+        Context::with_metadata_relay(&mut k, Some(outer.clone()), |k| {
+            relay_event(&mut k.context, 91);
+            Context::with_metadata_relay(k, Some(inner.clone()), |k| {
+                relay_event(&mut k.context, 92);
+                Ok(())
+            })?;
+            relay_event(&mut k.context, 93);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!work.is_disabled());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        outer.drain_into(&mut relay_destination(&work, &log));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![ObjectKey(91), ObjectKey(92), ObjectKey(93)]
+        );
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        inner.drain_into(&mut relay_destination(&work, &rejected));
+        assert!(rejected.lock().unwrap().is_empty());
+        assert!(!work.is_disabled());
     }
 }

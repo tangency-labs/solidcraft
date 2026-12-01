@@ -28,6 +28,7 @@ mod sms;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use solidcore::error::nurbs::nlib_number;
 use solidcore::math::Vec3;
 use solidcore::nurbs::crv_basic::{ConicType, Curve};
 use solidcore::nurbs::crv_common::{circ_arc, Arc};
@@ -37,7 +38,7 @@ use solidcore::nurbs::knots::Side;
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore::nurbs::srf_basic::{Direction, Surface};
 use solidcore::nurbs::srf_common::{extrude_crv, revolved_srf};
-use solidcore::{Result as SolidResult, SolidError};
+use solidcore::{Result as SolidResult};
 
 use crate::case::CaseContext;
 use crate::runner::default_cases;
@@ -184,7 +185,7 @@ fn to_output(flat: &[f64]) -> Result<Output, HarnessError> {
 fn status<T>(r: &SolidResult<T>) -> f64 {
     match r {
         Ok(_) => 0.0,
-        Err(SolidError::Nlib { code, .. }) => f64::from(code.code()),
+        Err(e) if nlib_number(e).is_some() => f64::from(nlib_number(e).unwrap_or_default()),
         Err(_) => -1.0,
     }
 }
@@ -612,6 +613,7 @@ mod tests {
     use solidcore::nurbs::srf_adv::p1::offset_get_max_deriv;
     use solidcore::nurbs::srf_offset::OffsetOptions;
     use solidcore::nurbs::srf_tool::p1::decompose_to_bez;
+    use solidcore::math::det;
 
     /// Check interior samples of every original knot span, including the sliver and
     /// the short extensions. A global uniform grid would miss the failing region.
@@ -676,7 +678,7 @@ mod tests {
     /// Some Bezier patch of `sur` gets a sample count of at least `slm` (1000).
     fn slm_reached(sur: &Surface, i: &Inputs) -> bool {
         let exp = if i.pp == 1 || i.qq == 1 { 0.5 } else { 0.34 };
-        let f1 = (1.0 / i.tol).powf(exp);
+        let f1 = det::powf(1.0 / i.tol, exp);
         let f2 = 2.0 * i.pp.max(i.qq) as f64;
         decompose_to_bez(sur).unwrap().iter().flatten().any(|b| {
             let mut b = b.clone();

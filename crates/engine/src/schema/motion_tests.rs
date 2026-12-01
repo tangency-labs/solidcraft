@@ -12,7 +12,10 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<FindLimitsParams>(), &["against", "contact_sets", "index", "joint", "occurrences", "refine", "step"]);
+    assert_keys(
+        input_schema_for::<FindLimitsParams>(),
+        &["against", "contact_sets", "exclude_pairs", "index", "joint", "occurrences", "refine", "step"],
+    );
     assert_keys(input_schema_for::<ContactEnableParams>(), &["enabled"]);
     assert_keys(input_schema_for::<ContactNoParams>(), &[]);
     assert_keys(input_schema_for::<ContactCreateParams>(), &["name", "occurrences"]);
@@ -189,6 +192,11 @@ fn strict_keeps_the_motion_studys_errors() {
         ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [["a", 0]]}]})),
         ("motion.study", json!({"keys": [hinge_key(json!(true))]})),
         ("motion.study", json!({"keys": [hinge_key(json!("nope + 1"))]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": null}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": "stroke"}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": []}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null]}]})),
+        ("motion.study", json!({"keys": [{"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null, 20]}]})),
         ("motion.delete", json!({})),
         ("motion.delete", json!({"study": [1]})),
         ("motion.delete", json!({"study": "Nope"})),
@@ -227,6 +235,19 @@ fn a_studys_points_schema_takes_what_the_handler_reads() {
         assert_eq!(conforms(study, study, &json!({"keys": [key]})), takes, "schema: {point}");
         assert_eq!(super::study_key_problem(&key).is_none(), takes, "key check: {point}");
     }
+    for (key, takes) in [
+        (json!({"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null, "stroke"]}), true),
+        (json!({"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": null}), false),
+        (json!({"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": "stroke"}), false),
+        (json!({"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": []}), false),
+        (json!({"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null, 20]}), false),
+    ] {
+        assert_eq!(conforms(study, study, &json!({"keys": [key]})), takes, "schema expressions: {key}");
+        assert_eq!(super::study_key_problem(&key).is_none(), takes, "key check expressions: {key}");
+    }
+    // Length equality between `expressions` and `points` cannot be stated in JSON Schema, so `study_key_problem` checks it.
+    let mismatched = json!({"joint": "Hinge", "points": [[0, 0], [10, 20]], "expressions": [null]});
+    assert!(super::study_key_problem(&mismatched).is_some(), "{mismatched}");
 }
 
 /// #12155: making, changing, listing and deleting motion studies reply as the output schemas
@@ -263,6 +284,31 @@ fn motion_studies_reply_with_their_schemas() {
     s.param_check = ParamCheck::Strict;
     let error = s.execute("motion.study", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("`step`"), "{error}");
+
+    // Parametric expressions and evaluation errors in `motion.list` also conform to `MotionStudies`.
+    s.param_check = ParamCheck::Warn;
+    let schema = output_schema_for::<MotionStudies>();
+    let schema = schema.as_value();
+    s.execute("parameters.add", &json!({"name": "stroke", "expression": "10 mm"})).unwrap();
+    s.execute("motion.study", &json!({"name": "Param", "keys": [{"joint": "Rail", "points": [[0, 0], [50, "stroke"]]}]})).unwrap();
+    let list_expr = s.execute("motion.list", &json!({})).unwrap();
+    assert!(conforms(schema, schema, &list_expr), "{list_expr} doesn't match {schema}");
+    assert!(list_expr.get("param_warnings").is_none(), "{list_expr}");
+    let param_study = list_expr["studies"].as_array().and_then(|a| a.iter().find(|m| m["name"] == "Param")).unwrap();
+    assert_eq!(param_study["keys"][0]["expressions"], json!([null, "stroke"]), "{list_expr}");
+    assert!(param_study.get("errors").is_none(), "{list_expr}");
+    // Parametric keys from `motion.list` round-trip back into `motion.study` without warnings or lost expressions.
+    let saved = s.execute("motion.study", &json!({"study": param_study["id"], "keys": param_study["keys"]})).unwrap();
+    let saved_schema = output_schema_for::<MotionStudySaved>();
+    let saved_schema = saved_schema.as_value();
+    assert!(conforms(saved_schema, saved_schema, &saved), "{saved} doesn't match {saved_schema}");
+    assert!(saved.get("param_warnings").is_none(), "{saved}");
+    s.execute("parameters.change", &json!({"name": "stroke", "expression": "10 deg", "unit": "deg"})).unwrap();
+    let list_err = s.execute("motion.list", &json!({})).unwrap();
+    assert!(conforms(schema, schema, &list_err), "{list_err} doesn't match {schema}");
+    assert!(list_err.get("param_warnings").is_none(), "{list_err}");
+    let param_study_err = list_err["studies"].as_array().and_then(|a| a.iter().find(|m| m["name"] == "Param")).unwrap();
+    assert!(param_study_err["errors"].as_array().is_some_and(|e| !e.is_empty()), "{list_err}");
 }
 
 /// The exploded view commands in a design with three occurrences, in Off and in Strict: each call

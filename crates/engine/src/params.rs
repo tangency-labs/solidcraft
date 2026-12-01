@@ -10,6 +10,20 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.to_string(), msg: msg.into() }
 }
 
+/// Resolve a reference only when one item matches. Callers retain their own name/id precedence;
+/// a repeated name reports every matching id instead of choosing an arbitrary item.
+pub(crate) fn unique_reference<T>(cmd: &str, kind: &str, key: &str, mut matches: impl Iterator<Item = (u64, T)>) -> Result<Option<T>> {
+    let Some((first_id, first)) = matches.next() else { return Ok(None) };
+    if let Some((second_id, _)) = matches.next() {
+        let mut ids = vec![first_id, second_id];
+        ids.extend(matches.map(|(id, _)| id));
+        ids.sort_unstable();
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(bad(cmd, format!("ambiguous {kind} `{key}`; matching IDs: {ids}; use a numeric {kind} ID")));
+    }
+    Ok(Some(first))
+}
+
 pub fn finite(x: f64) -> Option<f64> {
     (x.is_finite() && x.abs() < 1e9).then_some(x)
 }
@@ -26,6 +40,15 @@ pub fn bool_(p: &Value, k: &str) -> Option<bool> {
     p.get(k).and_then(Value::as_bool)
 }
 
+// Three kinds of value are written as two or three numbers in brackets, and each has its own
+// reader so that each can follow its own rules (#23215):
+// - a place: where something is, in mm ([`vec2`], [`vec3`], [`req_vec2`], [`req_vec3`]);
+// - a move: how far something goes along each axis, in mm ([`move2`], [`move3`], [`req_move2`]);
+// - a direction: which way something points, with no unit ([`direction2`], [`direction3`]).
+// All three read numbers the same way today. Whether a direction may be zero, and whether it is
+// normalized, is still the caller's check.
+
+/// A place in mm: `[x, y]` or `{x, y}` of finite numbers.
 pub fn vec2(v: &Value) -> Option<Vec2> {
     match v {
         Value::Array(a) if a.len() == 2 => Some(Vec2::new(finite(a.first()?.as_f64()?)?, finite(a.get(1)?.as_f64()?)?)),
@@ -34,6 +57,7 @@ pub fn vec2(v: &Value) -> Option<Vec2> {
     }
 }
 
+/// A place in mm: `[x, y, z]` or `{x, y, z}` of finite numbers.
 pub fn vec3(v: &Value) -> Option<Vec3> {
     match v {
         Value::Array(a) if a.len() == 3 => Some(Vec3::new(finite(a.first()?.as_f64()?)?, finite(a.get(1)?.as_f64()?)?, finite(a.get(2)?.as_f64()?)?)),
@@ -48,6 +72,33 @@ pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
 
 pub fn req_vec3(cmd: &str, p: &Value, k: &str) -> Result<Vec3> {
     p.get(k).and_then(vec3).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")))
+}
+
+/// A move in mm: `[dx, dy]` or `{x, y}` of finite numbers, how far along each sketch axis.
+pub fn move2(v: &Value) -> Option<Vec2> {
+    vec2(v)
+}
+
+/// A move in mm: `[dx, dy, dz]` or `{x, y, z}` of finite numbers, how far along each axis.
+pub fn move3(v: &Value) -> Option<Vec3> {
+    vec3(v)
+}
+
+/// A required move in mm, as [`move2`] reads it.
+pub fn req_move2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
+    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+}
+
+/// A direction in a sketch: `[x, y]` or `{x, y}` of finite numbers. Only which way it points
+/// counts, so it has no unit. It may be zero: the caller decides whether that is allowed.
+pub fn direction2(v: &Value) -> Option<Vec2> {
+    vec2(v)
+}
+
+/// A direction: `[x, y, z]` or `{x, y, z}` of finite numbers. Only which way it points counts,
+/// so it has no unit. It may be zero: the caller decides whether that is allowed.
+pub fn direction3(v: &Value) -> Option<Vec3> {
+    vec3(v)
 }
 
 pub fn vec2_list(cmd: &str, p: &Value, k: &str, max: usize) -> Result<Vec<Vec2>> {
@@ -142,16 +193,11 @@ pub fn string_list(cmd: &str, p: &Value, k: &str) -> Result<Vec<String>> {
 }
 
 /// A list of keys, where an entry is a name or an id: a feature can be named or numbered, and
-/// both kinds can sit in one list.
+/// both kinds can sit in one list (#6651). The entries keep their JSON types, so a name that
+/// looks like a number stays a name and resolves before an id (#9748).
 ///
 /// A value of the wrong kind is refused, and so is an entry that is neither a name nor an id,
-/// named by its position as in [`string_list`]. The commands that take feature keys read them
-/// here, because their list is not a list of names (#6651).
-pub fn name_or_id_list(cmd: &str, p: &Value, k: &str) -> Result<Vec<String>> {
-    Ok(name_or_id_values(cmd, p, k)?.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).collect())
-}
-
-/// Keep the JSON types when a command distinguishes a numeric name from a numeric id.
+/// named by its position as in [`string_list`].
 pub(crate) fn name_or_id_values<'a>(cmd: &str, p: &'a Value, k: &str) -> Result<&'a [Value]> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(&[]),
@@ -233,8 +279,33 @@ mod tests {
         list(p).expect_err("the parameter is refused")
     }
 
-    fn keys(p: &Value) -> Result<Vec<String>> {
-        name_or_id_list(CMD, p, "features")
+    fn keys(p: &Value) -> Result<Vec<Value>> {
+        name_or_id_values(CMD, p, "features").map(<[Value]>::to_vec)
+    }
+
+    /// The readers for places, moves and directions read numbers the same way (#23215). A
+    /// direction may be zero here: whether that is allowed is each caller's check.
+    #[test]
+    fn places_moves_and_directions_read_numbers_the_same_way() {
+        for v in [
+            json!([1, 2, 3]),
+            json!([0, 0, 0]),
+            json!({"x": 1, "y": 2, "z": 3}),
+            json!([1, 2]),
+            json!(["2 in", 0, 0]),
+            json!([f64::MAX, 0, 0]),
+            json!("X"),
+        ] {
+            assert_eq!(move3(&v), vec3(&v), "{v}");
+            assert_eq!(direction3(&v), vec3(&v), "{v}");
+        }
+        for v in [json!([1, 2]), json!([0, 0]), json!({"x": 1, "y": 2}), json!([1, 2, 3]), json!(["2 in", 0])] {
+            assert_eq!(move2(&v), vec2(&v), "{v}");
+            assert_eq!(direction2(&v), vec2(&v), "{v}");
+        }
+        assert_eq!(req_move2(CMD, &json!({"t": [1, 2]}), "t").ok(), Some(Vec2::new(1.0, 2.0)));
+        let err = req_move2(CMD, &json!({"t": "1 mm"}), "t").expect_err("unit text is refused");
+        assert_eq!(err.to_string(), req_vec2(CMD, &json!({"t": "1 mm"}), "t").expect_err("unit text is refused").to_string());
     }
 
     #[test]
@@ -303,10 +374,12 @@ mod tests {
 
     #[test]
     fn a_list_of_names_or_ids_is_read_in_the_order_given() {
-        assert_eq!(keys(&json!({"features": ["Base", 3]})).unwrap(), ["Base", "3"]);
-        assert_eq!(keys(&json!({"features": [3, "Base"]})).unwrap(), ["3", "Base"]);
-        assert_eq!(keys(&json!({"features": "Base"})).unwrap(), ["Base"]);
-        assert_eq!(keys(&json!({})).unwrap(), Vec::<String>::new());
+        assert_eq!(keys(&json!({"features": ["Base", 3]})).unwrap(), [json!("Base"), json!(3)]);
+        assert_eq!(keys(&json!({"features": [3, "Base"]})).unwrap(), [json!(3), json!("Base")]);
+        // A name that looks like a number stays a name.
+        assert_eq!(keys(&json!({"features": ["3"]})).unwrap(), [json!("3")]);
+        assert_eq!(keys(&json!({"features": "Base"})).unwrap(), [json!("Base")]);
+        assert_eq!(keys(&json!({})).unwrap(), Vec::<Value>::new());
     }
 
     #[test]

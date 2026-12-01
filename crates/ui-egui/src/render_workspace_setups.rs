@@ -59,14 +59,14 @@ pub(super) fn snapshot_with_lens(app: &SolveApp, lens: Option<solidcraft_engine:
 fn snapshot_with_lens_override(app: &SolveApp, lens: Option<Option<solidcraft_engine::render::job::ThinLens>>) -> Result<RenderSetup, String> {
     cpu::validate_progressive_image(app)?;
     if has_unportable_bindings(app) {
-        return Err(app.tr("render.setup_runtime_unsupported").to_string());
+        return Err(tr!(app, "render.setup_runtime_unsupported").to_string());
     }
     let mut setup = draft(app)?;
     if let Some(lens) = lens {
         match &mut setup.job {
             Some(RenderJob::CpuRaytrace { options, .. }) => options.lens = lens,
             Some(RenderJob::GpuPath { options, .. }) => options.lens = lens,
-            _ => return Err(app.tr("render.shot_lens_raytrace_reason").into()),
+            _ => return Err(tr!(app, "render.shot_lens_raytrace_reason").into()),
         }
     }
     validate_snapshot(app, setup)
@@ -77,7 +77,7 @@ fn snapshot_with_lens_override(app: &SolveApp, lens: Option<Option<solidcraft_en
 pub(super) fn image_snapshot(app: &SolveApp) -> Result<RenderSetup, String> {
     cpu::validate_progressive_image(app)?;
     if has_runtime_bindings(app) {
-        return Err(app.tr("render.setup_runtime_unsupported").into());
+        return Err(tr!(app, "render.setup_runtime_unsupported").into());
     }
     let mut setup = draft(app)?;
     materials::overlay_saved(app, &mut setup)?;
@@ -87,7 +87,7 @@ pub(super) fn image_snapshot(app: &SolveApp) -> Result<RenderSetup, String> {
 fn validate_snapshot(app: &SolveApp, setup: RenderSetup) -> Result<RenderSetup, String> {
     // Preserve unsupported legacy intent visibly instead of erasing it while upgrading a setup.
     if setup.environment_rotation != 0.0 || setup.environment_intensity != 1.0 {
-        return Err(app.tr("render.setup_legacy_environment").to_string());
+        return Err(tr!(app, "render.setup_legacy_environment").to_string());
     }
     setup.validate().map_err(|error| error.to_string())?;
     if hdr::active(app).is_some_and(|target| hdr::input(app, target).embedded()) {
@@ -108,6 +108,9 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
             RenderJob::CpuRaytrace {
                 transparent_background: view.transparent,
                 options: Box::new(CpuJob {
+                    environment_importance_sampling: options.environment_importance_sampling,
+                    texture_filtering: view.studio.texture_filtering,
+                    metal_energy_compensation: view.studio.metal_energy_compensation,
                     caustics: view.studio.caustics,
                     volume: view.studio.volume,
                     sun: view.studio.sun_enabled.then_some(view.studio.sun),
@@ -119,6 +122,10 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                     aging: view.studio.aging.clone(),
                     adaptive: view.studio.adaptive,
                     denoise: view.studio.denoise,
+                    denoise_settings: view.studio.denoise_settings,
+                    denoise_diagnostics: view.studio.denoise_diagnostics,
+                    supersampling: view.studio.supersampling,
+                    threads: options.threads,
                     path: options.path,
                     lens: view.studio.lens_enabled.then_some(view.studio.lens),
                     output: studio::cpu_output(view),
@@ -139,7 +146,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                     },
                     hdr: if view.cpu.environment == cpu::Environment::Hdr {
                         Some(CpuHdrEnvironment {
-                            resource: view.cpu.hdr.resource().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?,
+                            resource: view.cpu.hdr.resource().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?,
                             rotation_rad: view.cpu.rotation_rad,
                             intensity: view.cpu.intensity,
                             samples: view.cpu.samples,
@@ -155,6 +162,8 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
             RenderJob::GpuPath {
                 transparent_background: view.transparent,
                 options: Box::new(GpuJob {
+                    texture_filtering: studio.texture_filtering,
+                    metal_energy_compensation: studio.metal_energy_compensation,
                     caustics: studio.caustics,
                     samples: view.samples,
                     max_depth: view.max_depth,
@@ -169,6 +178,10 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                     linear_exr: studio.linear_exr,
                     tone_map: studio.tone_map,
                     denoise: studio.denoise,
+                    clamp_indirect: studio.clamp_indirect,
+                    denoise_settings: studio.denoise_settings,
+                    denoise_diagnostics: studio.denoise_diagnostics,
+                    supersampling: studio.supersampling,
                     lens: studio.lens_enabled.then_some(studio.lens),
                     lighting: if studio.lighting_enabled {
                         Some(StudioLighting {
@@ -188,7 +201,7 @@ pub(super) fn draft(app: &SolveApp) -> Result<RenderSetup, String> {
                     },
                     hdr: if studio.environment == studio::Environment::Hdr {
                         Some(GpuHdrEnvironment {
-                            resource: studio.hdr.resource().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?,
+                            resource: studio.hdr.resource().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?,
                             rotation_rad: studio.rotation_rad,
                             intensity: studio.intensity,
                             assume_linear_srgb: studio.assume_linear_srgb,
@@ -250,6 +263,10 @@ pub(super) fn persist_editor(app: &mut SolveApp, before: &RenderSetup) -> Result
         if let Some(RenderJob::CpuRaytrace { options, .. }) = &saved.job {
             app.render_workspace.view.raytrace.output = options.output.clone();
             app.render_workspace.view.raytrace.denoise = options.denoise;
+            app.render_workspace.view.raytrace.denoise_settings = options.denoise_settings;
+            app.render_workspace.view.raytrace.denoise_diagnostics = options.denoise_diagnostics;
+            app.render_workspace.view.raytrace.supersampling = options.supersampling;
+            app.render_workspace.view.raytrace.threads = options.threads;
             app.render_workspace.view.raytrace.lens = options.lens;
             app.render_workspace.view.raytrace.path = options.path;
             app.render_workspace.view.raytrace.volume = options.volume;
@@ -318,6 +335,9 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
             view.cpu_sampling_initialized = true;
             view.studio.volume = options.volume;
             view.studio.denoise = options.denoise;
+            view.studio.denoise_settings = options.denoise_settings;
+            view.studio.denoise_diagnostics = options.denoise_diagnostics;
+            view.studio.supersampling = options.supersampling;
             view.studio.aging = options.aging.clone();
             view.studio.adaptive = options.adaptive;
             view.studio.sun_enabled = options.sun.is_some();
@@ -326,12 +346,19 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
                 view.studio.lighting_enabled = true;
             }
             view.studio.caustics = options.caustics;
+            view.studio.texture_filtering = options.texture_filtering;
+            view.studio.metal_energy_compensation = options.metal_energy_compensation;
             view.raytrace = RaytraceOptions {
+                environment_importance_sampling: options.environment_importance_sampling,
                 caustics: options.caustics,
                 sun: options.sun.map(Box::new),
                 volume: options.volume,
                 adaptive: options.adaptive.map(Box::new),
                 denoise: options.denoise,
+                denoise_settings: options.denoise_settings,
+                denoise_diagnostics: options.denoise_diagnostics,
+                supersampling: options.supersampling,
+                threads: options.threads,
                 path: options.path,
                 lens: options.lens,
                 output: options.output.clone(),
@@ -385,6 +412,8 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
             view.seed = options.seed;
             view.studio.aging = options.aging.clone();
             view.studio.caustics = options.caustics;
+            view.studio.texture_filtering = options.texture_filtering;
+            view.studio.metal_energy_compensation = options.metal_energy_compensation;
             view.studio.nested_media = options.nested_media;
             view.studio.volume = options.volume;
             view.studio.adaptive = options.adaptive;
@@ -395,6 +424,10 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
             view.studio.linear_exr = options.linear_exr;
             view.studio.tone_map = options.tone_map;
             view.studio.denoise = options.denoise;
+            view.studio.clamp_indirect = options.clamp_indirect;
+            view.studio.denoise_settings = options.denoise_settings;
+            view.studio.denoise_diagnostics = options.denoise_diagnostics;
+            view.studio.supersampling = options.supersampling;
             if let Some(lens) = options.lens {
                 view.studio.lens_enabled = true;
                 view.studio.lens = lens;
@@ -429,7 +462,7 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
     view.draft = setup;
 }
 
-/// Compare the complete authoring source, excluding only saved Render settings.
+/// Compare the complete authoring source, excluding saved Render settings and drawings.
 /// Stable body labels alone do not prove that geometry or its material is unchanged.
 pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solidcraft_engine::doc::Document>) -> bool {
     if app.session.model.is_stale() {
@@ -442,7 +475,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
     // Match ergonomics bind references, including vectors and point-cloud data.
     macro_rules! compare_authoring_fields {
         ($($field:ident),* $(,)?) => {{
-            let solidcraft_engine::doc::Document { render: _, $($field),* } = source.as_ref();
+            let solidcraft_engine::doc::Document { render: _, drawings: _, view_frame: _, load_warnings: _, $($field),* } = source.as_ref();
             true $(&& $field == &app.session.doc.$field)*
         }};
     }
@@ -467,6 +500,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         plastic,
         parts,
         links,
+        linked_bodies_left_out,
         configs,
         favorites,
         canvases,
@@ -474,6 +508,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         param_comments,
         materials,
         print_faces,
+        collision_shapes,
+        edgeless_bodies,
         user_materials,
         appearances,
         body_components,
@@ -482,7 +518,13 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         timeline_groups,
         browser_order,
         named_views,
+        home_view,
+        saved_sections,
+        plane_extents,
+        notes,
+        welds,
         visibility,
+        plugin_data,
     )
 }
 
@@ -569,7 +611,12 @@ pub(super) fn sync_revision(app: &mut SolveApp) {
         draft.coats,
         draft.stage,
         raytrace.budget,
+        raytrace.environment_importance_sampling,
         raytrace.denoise,
+        raytrace.denoise_settings,
+        raytrace.denoise_diagnostics,
+        raytrace.supersampling,
+        raytrace.threads,
         raytrace.output,
         raytrace.lens,
         raytrace.path,
@@ -595,6 +642,8 @@ pub(super) fn sync_revision(app: &mut SolveApp) {
         cpu.samples,
         studio.aging,
         studio.nested_media,
+        studio.texture_filtering,
+        studio.metal_energy_compensation,
         studio.caustics,
         studio.volume,
         studio.adaptive,
@@ -605,6 +654,9 @@ pub(super) fn sync_revision(app: &mut SolveApp) {
         studio.linear_exr,
         studio.tone_map,
         studio.denoise,
+        studio.denoise_settings,
+        studio.denoise_diagnostics,
+        studio.supersampling,
         studio.lens_enabled,
         studio.lens,
         studio.lighting_enabled,
@@ -683,18 +735,18 @@ fn save_with_camera(app: &mut SolveApp, save_camera: bool) -> Result<(), String>
         let mut params = serde_json::json!({"name":name,"path":path,"expected_sha256":digest});
         match &mut setup.job {
             Some(RenderJob::CpuRaytrace { options, .. }) => {
-                let environment = options.hdr.take().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?;
+                let environment = options.hdr.take().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?;
                 params["rotation_rad"] = serde_json::json!(environment.rotation_rad);
                 params["intensity"] = serde_json::json!(environment.intensity);
                 params["samples"] = serde_json::json!(environment.samples);
             }
             Some(RenderJob::GpuPath { options, .. }) => {
-                let environment = options.hdr.take().ok_or_else(|| app.tr("render.hdr_inspect_required").to_string())?;
+                let environment = options.hdr.take().ok_or_else(|| tr!(app, "render.hdr_inspect_required").to_string())?;
                 params["rotation_rad"] = serde_json::json!(environment.rotation_rad);
                 params["intensity"] = serde_json::json!(environment.intensity);
                 params["assume_linear_srgb"] = serde_json::json!(environment.assume_linear_srgb);
             }
-            _ => return Err(app.tr("render.hdr_inspect_required").to_string()),
+            _ => return Err(tr!(app, "render.hdr_inspect_required").to_string()),
         }
         params["set"] = setup_patch(setup, save_camera)?;
         // The expected digest rejects an externally changed file before any resource/setup edit.
@@ -702,7 +754,7 @@ fn save_with_camera(app: &mut SolveApp, save_camera: bool) -> Result<(), String>
     } else {
         app.run("render.settings.set", serde_json::json!({"name":name,"set":setup_patch(setup, save_camera)?}))?;
     }
-    let setup = app.session.doc.render.setups.get(&name).cloned().ok_or_else(|| app.tr("render.setup_save_missing").to_string())?;
+    let setup = app.session.doc.render.setups.get(&name).cloned().ok_or_else(|| tr!(app, "render.setup_save_missing").to_string())?;
     if let Some((target, _, resource)) = capture {
         match target {
             hdr::Target::Cpu => app.render_workspace.view.cpu.hdr = hdr::Input::EmbeddedResource { resource },
@@ -712,6 +764,10 @@ fn save_with_camera(app: &mut SolveApp, save_camera: bool) -> Result<(), String>
     if let Some(RenderJob::CpuRaytrace { options, .. }) = &setup.job {
         app.render_workspace.view.raytrace.output = options.output.clone();
         app.render_workspace.view.raytrace.denoise = options.denoise;
+        app.render_workspace.view.raytrace.denoise_settings = options.denoise_settings;
+        app.render_workspace.view.raytrace.denoise_diagnostics = options.denoise_diagnostics;
+        app.render_workspace.view.raytrace.supersampling = options.supersampling;
+        app.render_workspace.view.raytrace.threads = options.threads;
         app.render_workspace.view.raytrace.lens = options.lens;
         app.render_workspace.view.raytrace.path = options.path;
         app.render_workspace.view.raytrace.volume = options.volume;

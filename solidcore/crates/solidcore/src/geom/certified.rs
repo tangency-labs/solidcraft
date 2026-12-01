@@ -23,6 +23,34 @@ pub fn above(a: f64, b: f64) -> bool {
     matches!(a.partial_cmp(&b), Some(core::cmp::Ordering::Greater))
 }
 
+/// The next double above `x` (`f64::next_up` needs Rust 1.86; the MSRV is 1.85). The
+/// sign branches prevent integer wrap: positive finite bits are below +infinity's, and
+/// negative nonzero bits are above the sign bit. NaN and +infinity are returned as is.
+#[must_use]
+pub(crate) fn next_up(x: f64) -> f64 {
+    if x.is_nan() || x == f64::INFINITY {
+        x
+    } else if x == 0.0 {
+        f64::from_bits(1)
+    } else if x > 0.0 {
+        f64::from_bits(x.to_bits() + 1)
+    } else {
+        f64::from_bits(x.to_bits() - 1)
+    }
+}
+
+/// The next double below `x`, using the same MSRV-compatible primitive as
+/// [`next_up`]. Both signed zeros step to the negative minimum subnormal;
+/// negative infinity and NaN (including its sign and payload) are unchanged.
+#[must_use]
+pub(crate) fn next_down(x: f64) -> f64 {
+    if x.is_nan() {
+        x
+    } else {
+        -next_up(-x)
+    }
+}
+
 /// The answer of comparing a certified quantity with a tolerance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -122,11 +150,14 @@ pub fn difference(a: f64, b: f64) -> Bounded {
     }
 }
 
-/// `v` made unit by [`Vec3::unitize`], or `None` for a vector not finite or one it refuses
-/// (shorter than `1e-12`): each component within [`unit_error`] of `v / |v|`.
+/// `v` made unit by [`Vec3::unitize`], or `None` for a non-finite vector,
+/// an overflowing squared length, or one it refuses (shorter than `1e-12`):
+/// each returned component is within [`unit_error`] of `v / |v|`.
 #[must_use]
 pub fn unit(v: Vec3) -> Option<Vec3> {
-    if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+    if !v.length_squared().is_finite() {
+        // An infinite divisor would silently turn a finite direction into zero.
+        // Refuse certification until the scaled path has a proved rounding bound.
         return None;
     }
     v.unitize().ok()
@@ -207,6 +238,51 @@ pub fn scaled(x: Bounded, s: f64) -> Bounded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_up_keeps_signed_zero_subnormals_and_extreme_values() {
+        let tiny = f64::from_bits(1);
+        for (value, expected) in [
+            (0.0, tiny),
+            (-0.0, tiny),
+            (tiny, 2.0 * tiny),
+            (-tiny, -0.0),
+            (1.0, 1.0 + f64::EPSILON),
+            (-1.0, -1.0 + f64::EPSILON / 2.0),
+            (f64::MAX, f64::INFINITY),
+            (f64::NEG_INFINITY, -f64::MAX),
+            (f64::INFINITY, f64::INFINITY),
+        ] {
+            assert_eq!(next_up(value).to_bits(), expected.to_bits());
+        }
+        assert!(next_up(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn next_down_keeps_signed_zero_subnormals_and_extreme_values() {
+        let tiny = f64::from_bits(1);
+        for (value, expected) in [
+            (0.0, -tiny),
+            (-0.0, -tiny),
+            (tiny, 0.0),
+            (-tiny, -2.0 * tiny),
+            (1.0, 1.0 - f64::EPSILON / 2.0),
+            (-1.0, -1.0 - f64::EPSILON),
+            (
+                f64::MIN_POSITIVE,
+                f64::from_bits(f64::MIN_POSITIVE.to_bits() - 1),
+            ),
+            (-f64::MAX, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::MAX),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(next_down(value).to_bits(), expected.to_bits());
+        }
+        // Explicit payloads prove that neither sign nor payload is canonicalized.
+        for bits in [0x7ff8_0000_0000_0042, 0xfff8_0000_0000_0042] {
+            assert_eq!(next_down(f64::from_bits(bits)).to_bits(), bits);
+        }
+    }
 
     /// A bound below half an ulp of the value: the rounded sum is the value, but the exact one
     /// may be above it, so it is not proved at most the value (it was `Yes`).
@@ -295,6 +371,25 @@ mod tests {
         assert_eq!(unit(Vec3::new(f64::NAN, 0.0, 1.0)), None);
         assert_eq!(unit(Vec3::new(f64::INFINITY, 0.0, 1.0)), None);
         assert_eq!(unit(Vec3::new(1e-13, 0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn overflowing_squared_length_is_not_certified_as_a_unit_vector() {
+        for v in [
+            Vec3::new(1e155, 0.0, 0.0),
+            Vec3::new(1e154, 1e154, 1e154),
+            Vec3::new(3e200, -4e200, 0.0),
+            Vec3::new(f64::MAX, 0.0, 0.0),
+        ] {
+            assert!(v.length_squared().is_infinite());
+            assert_eq!(unit(v), None);
+        }
+        // Large inputs that do not overflow keep the existing certified result.
+        let v = Vec3::new(3e100, -4e100, 0.0);
+        assert_eq!(unit(v), v.unitize().ok());
+        let u = unit(v).unwrap();
+        assert!((u.x - 0.6).abs() <= unit_error());
+        assert!((u.y + 0.8).abs() <= unit_error());
     }
 
     #[test]

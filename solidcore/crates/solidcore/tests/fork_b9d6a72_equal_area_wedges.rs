@@ -56,6 +56,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::tol;
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point2, Point3, Vec3, PI};
 use solidcore::nurbs::b_spline_curve::KnotType;
 use solidcore::nurbs::b_spline_surface::{
@@ -73,22 +74,12 @@ use solidcore::topology::face::p2 as face;
 use solidcore::topology::{EdgeId, FaceId};
 use solidcore::{Brep, Kernel};
 
-/// The G^n section's flag and the one its plane rails need, nothing else.
-fn gn_kernel() -> Kernel {
-    let mut k = Kernel::default();
-    k.fixes.fillet_gn_section_generator = true;
-    k.fixes.fillet_surface_plane_curve_on_plane_equation = true;
-    k
-}
-
-/// The kernel SolidCraft runs: every fix on but `geometric_g2_continuity`.
+/// The kernel SolidCraft runs: every fix on.
 fn solidcraft_kernel() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     let mut f = UpstreamFixes::default();
     for &name in UpstreamFixes::NAMES {
-        if name != "geometric_g2_continuity" {
-            *f.flag_mut(name).unwrap() = true;
-        }
+        *f.flag_mut(name).unwrap() = true;
     }
     k.fixes = f;
     k
@@ -159,7 +150,10 @@ fn sharp_wedge(k: &mut Kernel) -> (f64, bool) {
 #[test]
 fn the_sharp_wedge_takes_off_the_circle_s_area() {
     let want = 10.0 * 9.0 * (3f64.sqrt() - PI / 3.0);
-    for (name, mut k) in [("gn", gn_kernel()), ("solidcraft", solidcraft_kernel())] {
+    for (name, mut k) in [
+        ("gn", Kernel::default()),
+        ("solidcraft", solidcraft_kernel()),
+    ] {
         let (removed, sound) = sharp_wedge(&mut k);
         println!("{name}: sharp wedge: removed {removed:.9}, want {want:.9}");
         assert!(
@@ -422,8 +416,8 @@ fn plane_stations(k: &Kernel, srf: &Surface) -> Vec<Station> {
             plane = plane.max((p.x - x0).abs());
         }
         let area = (0.5 * sum * (v1 - v0) / (3.0 * f64::from(n))).abs();
-        let alpha = 0.5 * PI + a.atan();
-        let want = 9.0 * (1.0 / (0.5 * alpha).tan() - 0.5 * (PI - alpha));
+        let alpha = 0.5 * PI + det::atan(a);
+        let want = 9.0 * (1.0 / det::tan(0.5 * alpha) - 0.5 * (PI - alpha));
         out.push(Station {
             x0,
             degrees: alpha.to_degrees(),
@@ -463,7 +457,7 @@ fn twisted_wedge(k: &mut Kernel) -> Graded {
         seams: Vec::new(),
     };
     // the fitted blend's tolerances: 1 degree, 0.01 / mm, 0.001 / mm^2, 0.0001 / mm^3
-    let loose = [1f64.to_radians().tan(), 0.01, 0.001, 0.0001];
+    let loose = [det::tan(1f64.to_radians()), 0.01, 0.001, 0.0001];
     let size = 3.0;
     let ids: Vec<FaceId> = b.faces().ids().collect();
     let edges: Vec<EdgeId> = b.edge_list().to_vec();

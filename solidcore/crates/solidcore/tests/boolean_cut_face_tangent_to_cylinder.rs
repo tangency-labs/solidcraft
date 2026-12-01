@@ -123,14 +123,12 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
     brep_volume(k, b, 1e-7, &attrs).unwrap()
 }
 
-/// SolidCraft's fix set (`tests/kernel_cases/fixes.json`), on `k`.
+#[path = "support/solidcraft_fixes.rs"]
+mod solidcraft_fixes;
+
+/// SolidCraft's fix set (`support/solidcraft_fixes.rs`), on `k`.
 fn set_solidcraft_fixes(k: &mut Kernel) {
-    let names: Vec<String> = serde_json::from_str(include_str!("kernel_cases/fixes.json")).unwrap();
-    for name in &names {
-        *k.fixes
-            .flag_mut(name)
-            .unwrap_or_else(|| panic!("unknown fix {name}")) = true;
-    }
+    k.fixes = solidcraft_fixes::solidcraft_fixes();
 }
 
 /// Cuts the D prism with its chord at `xch` out of the part and checks the result: a closed

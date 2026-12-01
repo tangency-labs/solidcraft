@@ -51,11 +51,11 @@
 //! - **Context.** `SmApiGetOrCreateContext()` is the caller's [`Kernel`], taken by
 //!   every entry point (the merge engine reads its tolerances).
 //! - **Statuses.** `SM_ERR_INVALID_INPUT` is [`SolidError::InvalidInput`]; `SM_ERR`
-//!   is [`SolidError::Upstream`] with [`crate::error::SM_ERR`].
+//!   is a [`SolidError::Failed`] whose comparison status is [`crate::error::SM_ERR`].
 //! - **2D booleans.** [`boolean_2d`] runs `SmPrimitiveCreation::Boolean2D` (static
 //!   upstream) on a [`PrimitiveCreation`] without primitive B-rep, as `merge::p3` does
 //!   for planar list operands, with the operands' marks and an arena-only notification
-//!   store ([`ArenaNotifyState`]).
+//!   store ([`CopyNotifyState`]).
 //! - **Piecewise merge.** [`piecewise_merge`] builds `SmMerge(*pContext, pBrep1,
 //!   pBrep2)` as a merge session of a [`PrimitiveModel`] over both operands and runs its
 //!   `PiecewiseMerge(NULL, FALSE, bCreateNewBrepsForFaces, rpResult)`.
@@ -94,6 +94,7 @@
 //!   [`Brep::refresh_cached_topology`]; nothing else changes.
 
 use crate::boolean::merge::MergeOptions;
+use crate::error::boolean::BooleanStage;
 use crate::error::{Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
@@ -101,7 +102,7 @@ use crate::primitive::primitive_creation::model::PrimitiveModel;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1::{self as brep_p1, BoundaryTessellation};
-use crate::topology::brep::p2::ArenaNotifyState;
+use crate::topology::brep::p2::CopyNotifyState;
 use crate::topology::{Brep, EdgeId};
 
 /// The planar 2D boolean operations of [`boolean_2d`] (`Sm2DBooleanOperationType`).
@@ -204,6 +205,387 @@ enum MergeMethod {
     NonManifold,
 }
 
+/// One edge of a boolean operand, as [`glue_self_touching_edges`] compares them: its
+/// vertices (the lower index first), its shell, its faces, whether a face lies on both sides
+/// of it, and its curve's kind (the shell, faces, crack flag and kind only for an edge that
+/// shares its vertices with another).
+struct TouchingEdge {
+    edge: EdgeId,
+    start: crate::topology::VertexId,
+    ends: (u32, u32),
+    shell: Option<crate::topology::ShellId>,
+    faces: Vec<crate::topology::FaceId>,
+    /// A face on both sides of the edge (more than two of its edge uses on one face: the
+    /// kernel's crack edge, which its check refuses glued to another edge).
+    crack: bool,
+    kind: Option<core::mem::Discriminant<crate::curve::curve::p2::CurveKind>>,
+}
+
+impl TouchingEdge {
+    /// Whether `other` may be a second copy of this edge, before its geometry is compared:
+    /// the same vertices and curve kind, both on faces (not wires), and neither a crack edge
+    /// (a face on both sides of it). The faces against those already glued are checked by
+    /// [`copy_pairs`]. The shells may differ: the record round trip leaves a solid touching
+    /// itself in two shells joined along the line, and the kernel shares one edge between
+    /// shells that touch.
+    fn may_copy(&self, other: &Self) -> bool {
+        self.shell.is_some()
+            && other.shell.is_some()
+            && !self.crack
+            && !other.crack
+            && self.ends == other.ends
+            && self.kind.is_some()
+            && self.kind == other.kind
+    }
+}
+
+/// The edges to glue, `(surviving, to_delete, orientation)`: in each bucket of edges that
+/// share their vertices (indices into `touches`), each edge not yet glued away keeps every
+/// later edge that [`TouchingEdge::may_copy`] it, shares no face with it **or with any copy
+/// already glued into it**, and whose curve `coincide` proves within the tolerance. So no
+/// face ever ends up on both sides of the glued edge (the crack-glued form the kernel's check
+/// refuses), however many copies a bucket holds.
+///
+/// # Errors
+///
+/// Those of `coincide`.
+fn copy_pairs(
+    touches: &[TouchingEdge],
+    crowded: &[Vec<usize>],
+    mut coincide: impl FnMut(EdgeId, EdgeId) -> Result<bool>,
+) -> Result<
+    Vec<(
+        EdgeId,
+        EdgeId,
+        crate::nurbs::b_spline_surface_n_lib::p2::OrientType,
+    )>,
+> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use std::collections::BTreeSet;
+
+    let mut pairs = Vec::new();
+    let mut taken: BTreeSet<EdgeId> = BTreeSet::new();
+    for bucket in crowded {
+        for (n, &i) in bucket.iter().enumerate() {
+            let Some(first) = touches.get(i) else {
+                continue;
+            };
+            if taken.contains(&first.edge) {
+                continue;
+            }
+            // the faces of the glued edge so far: this edge's and every accepted copy's
+            let mut faces: BTreeSet<crate::topology::FaceId> =
+                first.faces.iter().copied().collect();
+            for &j in bucket.iter().skip(n + 1) {
+                let Some(other) = touches.get(j) else {
+                    continue;
+                };
+                if taken.contains(&other.edge)
+                    || !first.may_copy(other)
+                    || other.faces.iter().any(|f| faces.contains(f))
+                    || !coincide(first.edge, other.edge)?
+                {
+                    continue;
+                }
+                let orientation = if first.start == other.start {
+                    OrientType::Same
+                } else {
+                    OrientType::Opposite
+                };
+                pairs.push((first.edge, other.edge, orientation));
+                taken.insert(other.edge);
+                faces.extend(other.faces.iter().copied());
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// Not upstream: a bound `d` such that every point of curve `a` over `ia` is within `d` of a
+/// point of curve `b` over `ib` and every point of `b` over `ib` within `d` of a point of `a`
+/// over `ia` (their Hausdorff distance), every rounding of computing it included; `None` when
+/// no bound is certain for the pair, which then is not glued.
+///
+/// - Two lines: each edge is the segment between its curve's points at its interval's ends
+///   ([`Line::segment_over`](crate::curve::line::Line::segment_over), each end with the error
+///   bound of its coordinates). With the ends paired either way round, the distance between
+///   `(1 - s) a0 + s a1` and `(1 - s) b0 + s b1` is at most `(1 - s)|a0 - b0| + s|a1 - b1|`
+///   (the triangle inequality), so at most the larger end distance at every `s`: both
+///   segments lie within it of each other. The pairing with the smaller bound is taken; each
+///   end's coordinate error `e` moves it by at most `sqrt(3) e < 2 e`.
+/// - Two B-splines (no other kind: their evaluation is their NURB's), each interval inside its
+///   NURB's domain: [`certified_hausdorff`](crate::nurbs::crv_deviation::certified_hausdorff)
+///   of the NURBs over the two intervals, which need not be equal (two edges computed apart
+///   end at parameters that differ in the last bits, #11652). Rational and 2D NURBs, and
+///   intervals that share no more than a point, have no bound.
+/// - An ellipse and a B-spline or another ellipse (#21801): their NURBs (the ellipse's rational
+///   quadratic one) over the two intervals, bounded through the circle of the (first)
+///   ellipse's center, axes and X radius
+///   ([`hausdorff_about_circle`](crate::nurbs::circle_deviation::hausdorff_about_circle)),
+///   whatever their parameterisations: a circular arc and a curve computed along it (an
+///   intersection's section curve) are parameterised apart. A pair not running along that
+///   circle, or turning half of it or more, has no bound.
+/// - Every other pair: no bound.
+pub(crate) fn coincidence_bound(
+    a: &crate::curve::curve::p2::Curve,
+    ia: &crate::geom::extent1d::Extent1d,
+    b: &crate::curve::curve::p2::Curve,
+    ib: &crate::geom::extent1d::Extent1d,
+) -> Option<f64> {
+    use crate::curve::curve::p2::CurveKind;
+    use crate::nurbs::crv_deviation::{certified_hausdorff, norm_up};
+    use crate::nurbs::math::gamma;
+
+    match (a.kind(), b.kind()) {
+        (CurveKind::Line(la), CurveKind::Line(lb)) => {
+            let [(a0, ea0), (a1, ea1)] = la.segment_over(ia)?;
+            let [(b0, eb0), (b1, eb1)] = lb.segment_over(ib)?;
+            let dist =
+                |p: crate::Point3, q: crate::Point3| norm_up(p.x - q.x, p.y - q.y, p.z - q.z);
+            let along = dist(a0, b0)?.max(dist(a1, b1)?);
+            let across = dist(a0, b1)?.max(dist(a1, b0)?);
+            let err = 2.0 * (ea0.max(ea1) + eb0.max(eb1));
+            let bound = (along.min(across) + err) * (1.0 + gamma(2));
+            bound.is_finite().then_some(bound)
+        }
+        (CurveKind::BSpline(ca), CurveKind::BSpline(cb)) => {
+            let (na, nb) = (ca.nurb_ref().ok()?, cb.nurb_ref().ok()?);
+            certified_hausdorff(na, [ia.min(), ia.max()], nb, [ib.min(), ib.max()]).ok()
+        }
+        (CurveKind::Ellipse(e), CurveKind::BSpline(cb)) => about_circle(e, e.base(), ia, cb, ib),
+        (CurveKind::BSpline(ca), CurveKind::Ellipse(e)) => about_circle(e, ca, ia, e.base(), ib),
+        (CurveKind::Ellipse(e), CurveKind::Ellipse(f)) => {
+            about_circle(e, e.base(), ia, f.base(), ib)
+        }
+        _ => None,
+    }
+}
+
+/// [`coincidence_bound`] of the NURBs `a` over `ia` and `b` over `ib` through the circle of
+/// `e`'s center, axes and X radius; `None` without one.
+fn about_circle(
+    e: &crate::curve::ellipse::Ellipse,
+    a: &crate::nurbs::b_spline_curve::BSplineCurve,
+    ia: &crate::geom::extent1d::Extent1d,
+    b: &crate::nurbs::b_spline_curve::BSplineCurve,
+    ib: &crate::geom::extent1d::Extent1d,
+) -> Option<f64> {
+    use crate::nurbs::circle_deviation::{hausdorff_about_circle, RefCircle};
+    let position = e.position();
+    let circle = RefCircle {
+        center: position.origin(),
+        x_axis: position.x_axis(),
+        y_axis: position.y_axis(),
+        radius: e.radius_x,
+    };
+    let (na, nb) = (a.nurb_ref().ok()?, b.nurb_ref().ok()?);
+    hausdorff_about_circle(na, [ia.min(), ia.max()], nb, [ib.min(), ib.max()], &circle)
+        .ok()
+        .flatten()
+}
+
+/// Not upstream (WR-754): the coincident edges along which a solid touches itself, glued back
+/// into one edge each.
+///
+/// A solid touching itself along a line (a hole's bottom meeting two pocket walls along a
+/// segment of their corner edge) is one edge of four faces in the form the merge handles. The
+/// record format writes such an edge as one edge per face pair (`split_touching`), and the
+/// merge of an operand in that form gives a body that is not a closed solid, or
+/// fails in `topology_intersector::p1::relate` (1001). So each group of edges with the same
+/// two vertices and curve kind, whose faces are all distinct and whose curves are proved
+/// within the B-rep tolerance of each other over their whole intervals
+/// ([`coincidence_bound`]: a bound over the whole edge, never samples; a pair with no bound,
+/// or a NaN, is not glued), is glued into its first edge (`GlueEdgesGeneral`, no gap, with
+/// region nesting), whether the copies lie in one shell or in two shells that touch along the
+/// line (the round trip leaves a self-touching solid in two). Edges whose faces repeat (a
+/// face on both sides of the line: the kernel's crack edges, which its check refuses glued)
+/// are left alone, and a copy sharing a face with the edge or with a copy already glued into
+/// it is not glued ([`copy_pairs`]). Returns the number of edges glued away.
+///
+/// The edges are bucketed by their vertex pair; only a bucket of two or more edges has its
+/// pairs compared, so a body without self-touch costs one pass over its edges.
+///
+/// # Errors
+///
+/// Those of the topology walk and the coincidence checks; those of `GlueEdgesGeneral` that
+/// stand for no upstream status ([`crate::error::native_failure`]: a port invariant, a stale
+/// id, an unported call, cancellation).
+///
+/// **A gluing that fails leaves the operand as given.** The glue is all or nothing
+/// ([`glue_all_or_none`]): the operand and `k.upstream_ub_passed` are saved before
+/// the first pair, and any other failure of `GlueEdgesGeneral` restores them exactly, so the
+/// merge then runs as main does (0 is returned). `GlueEdgesGeneral` can fail on a valid operand, both before its
+/// first change to the topology (`b.remove_from_edge_list(del)`) and after it:
+/// - before: the notifications (`PreEdit`, `MergeInBrep`, each face's `PreEdit`), the
+///   intervals and `curve_max_distance_between` of the same-geometry test (orientation
+///   `Same`, equal intervals), the vertex reads and the shared-vertex precondition;
+/// - after, for each moved use pair: the radial-sector search and its `InvalidInput` errors
+///   (an edge or mate without edge use, shell, radial or region), `set_uv_trim_curve`,
+///   `edge_remove` of the pair, the sector's mate and loop tests, `set_orientation`,
+///   `add_oriented_eu_pair`, a surviving wire's `edge_remove` and vertex-use unlinking, the
+///   surviving edge's `set_tolerance` and `destroy` of the deleted edge; then `merge_shells`,
+///   `test_closure_split_region_attempt` (whose status is ignored, as upstream), `is_spine`
+///   and `test_closure_split_region_edge`.
+///
+/// A failure at an "after" site would leave the operand half glued, so a check up front
+/// cannot replace the snapshot. A snapshot the B-rep cannot take (a cleared surface owner,
+/// or nesting past the copy bound) means no gluing at all.
+pub(crate) fn glue_self_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<usize> {
+    use std::collections::BTreeMap;
+
+    use crate::topology::brep::p7::glue_edges_general;
+    use crate::topology::edge;
+    use crate::topology::edgeuse::p1 as eu1;
+
+    let tol = b.tolerance();
+    // Every edge with a curve and two vertices, by vertex pair.
+    let mut touches: Vec<TouchingEdge> = Vec::new();
+    let mut buckets: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    for &e in b.edge_list() {
+        let data = b.edge(e)?;
+        if data.curve.is_none() {
+            continue;
+        }
+        let Some(start) = edge::start_vertex(b, e)? else {
+            continue;
+        };
+        let Some(end) = edge::other_vertex(b, e, Some(start))? else {
+            continue;
+        };
+        if start == end {
+            continue;
+        }
+        let (a, z) = (start.index(), end.index());
+        let ends = (a.min(z), a.max(z));
+        buckets.entry(ends).or_default().push(touches.len());
+        touches.push(TouchingEdge {
+            edge: e,
+            start,
+            ends,
+            shell: None,
+            faces: Vec::new(),
+            crack: false,
+            kind: None,
+        });
+    }
+    let crowded: Vec<Vec<usize>> = buckets.into_values().filter(|v| v.len() > 1).collect();
+    // The shells, faces and curve kinds of the edges that share their vertices.
+    for &i in crowded.iter().flatten() {
+        let Some(touch) = touches.get_mut(i) else {
+            continue;
+        };
+        let data = b.edge(touch.edge)?;
+        let Some(curve) = data.curve.as_ref() else {
+            continue;
+        };
+        touch.kind = Some(core::mem::discriminant(curve.kind()));
+        for &eu in &data.edgeuses {
+            let Some(fu) = eu1::faceuse(b, eu)? else {
+                continue;
+            };
+            if let Some(f) = b.faceuse(fu)?.face {
+                touch.faces.push(f);
+            }
+            if touch.shell.is_none() {
+                touch.shell = eu1::faceuse_shell(b, fu)?;
+            }
+        }
+        // each face of a manifold edge holds two of its uses (an edge use and its mate)
+        let uses = touch.faces.len();
+        touch.faces.sort_unstable();
+        touch.faces.dedup();
+        touch.crack = uses > 2 * touch.faces.len();
+    }
+    // Whether the two edges' curves are proved within `tol` of each other.
+    let coincide = |b: &Brep, x: EdgeId, y: EdgeId| -> Result<bool> {
+        let (dx, dy) = (b.edge(x)?, b.edge(y)?);
+        let (Some(cx), Some(cy)) = (dx.curve.as_ref(), dy.curve.as_ref()) else {
+            return Ok(false);
+        };
+        // written so that a NaN bound or tolerance refuses
+        Ok(coincidence_bound(cx, &dx.interval, cy, &dy.interval).is_some_and(|d| d <= tol))
+    };
+    let pairs = copy_pairs(&touches, &crowded, |x, y| coincide(b, x, y))?;
+    glue_all_or_none(
+        k,
+        b,
+        &pairs,
+        |k, b, &(surviving, to_delete, orientation), env| {
+            glue_edges_general(
+                k,
+                b,
+                Some(surviving),
+                orientation,
+                0.0,
+                true,
+                Some(to_delete),
+                None,
+                env,
+            )
+        },
+    )
+}
+
+/// One pair to glue: `(surviving, to_delete, orientation)`.
+type GluePair = (
+    EdgeId,
+    EdgeId,
+    crate::nurbs::b_spline_surface_n_lib::p2::OrientType,
+);
+
+/// Runs `glue` on every pair, all or nothing ([`glue_self_touching_edges`]'s errors): the
+/// operand and `k.upstream_ub_passed` are saved first, and when a pair fails they
+/// are put back exactly, so the merge then runs as on main. An ordinary failure
+/// ([`crate::error::native_failure`]) returns 0; a port defect or a cancellation is returned.
+/// No snapshot ([`Brep::snapshot`]) means nothing is glued. Returns the number of pairs
+/// glued.
+///
+/// # Errors
+///
+/// The failures of `glue` that stand for no upstream status; those of restoring the
+/// operand's attributes after a gluing that succeeded.
+fn glue_all_or_none(
+    k: &mut Kernel,
+    b: &mut Brep,
+    pairs: &[GluePair],
+    mut glue: impl FnMut(
+        &mut Kernel,
+        &mut Brep,
+        &GluePair,
+        &mut crate::topology::edge::NotifyEnv<'_>,
+    ) -> Result<()>,
+) -> Result<usize> {
+    use crate::topology::brep::p2::ArenaNotifyState;
+
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    let Ok(saved) = b.snapshot() else {
+        return Ok(0);
+    };
+    let ub = k.upstream_ub_passed.clone();
+    let mut state = ArenaNotifyState::with_attributes_of(b);
+    let mut failure = None;
+    for pair in pairs {
+        if let Err(e) = glue(k, b, pair, &mut state.env(None)) {
+            failure = Some(e);
+            break;
+        }
+    }
+    if let Some(e) = failure {
+        // the snapshot holds the attributes too: the store moved out is dropped
+        drop(state);
+        b.restore(saved);
+        k.upstream_ub_passed = ub;
+        // a port defect or a cancellation goes on; an ordinary failure merges as given
+        crate::error::native_failure::<()>(Err(e))?;
+        return Ok(0);
+    }
+    state.restore_attributes(b)?;
+    b.refresh_cached_topology();
+    Ok(pairs.len())
+}
+
 /// The body shared by the two-B-rep entry points after validation: build the merge
 /// (`SmMerge sMerge(*pContext, pBrep1, pBrep2)`, or with `0, 0, &sOptions` when
 /// `options` is given), then run `ManifoldBoolean` when both operands are manifold
@@ -229,12 +611,34 @@ fn merge_boolean_by(
     options: Option<MergeOptions>,
     method: MergeMethod,
 ) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+    merge_boolean_with_driver(
+        k,
+        brep1,
+        brep2,
+        operation,
+        options,
+        method,
+        crate::boolean::merge::p3::DependencyMerge::carrying_attributes(),
+    )
+}
+
+fn merge_boolean_with_driver(
+    k: &mut Kernel,
+    mut brep1: Brep,
+    mut brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    mut driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
     // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
     // angle 0, both computed by the constructor.
     use crate::boolean::merge::p3::BooleanDriver;
-    // (not upstream) the driver carries the operands' attributes through the merge, as
-    // upstream's live on the objects the merge edits
-    let mut driver = crate::boolean::merge::p3::DependencyMerge::carrying_attributes();
+    // (not upstream) counted, for tests of how many booleans an operation runs
+    k.work_counters.add_boolean();
+    // (not upstream: WR-754) the operands' self-touch edge copies glued first
+    glue_self_touching_edges(k, &mut brep1)?;
+    glue_self_touching_edges(k, &mut brep2)?;
     let mut primary = Some(brep1);
     let mut other = Some(brep2);
     driver.construct(k, &mut primary, &mut other, 0.0, 0.0, options.as_ref())?;
@@ -267,11 +671,21 @@ fn merge_boolean_by(
             operation,
         )?
     };
-    let mut result = result.ok_or_else(|| SolidError::null_pointer(OP_BOOLEAN))?;
+    let mut result = result.ok_or_else(|| {
+        SolidError::boolean_null_defect(
+            OP_BOOLEAN,
+            BooleanStage::Merge,
+            "the Boolean returned no result B-rep, though it leaves the result unset only \
+             for an extraction, which the operand checks refused before it ran",
+        )
+    })?;
     // (not upstream: the port's cached topology fields, true again for the caller)
     result.refresh_cached_topology();
     if let Some(o) = other.as_mut() {
         o.refresh_cached_topology();
+    }
+    if manifold_solids {
+        solid_result_holds(k, &mut result, operation)?;
     }
     let edges = driver
         .engine()
@@ -282,6 +696,73 @@ fn merge_boolean_by(
 
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {
     crate::topology::brep::p2::is_manifold_solid(brep)
+}
+
+/// Not upstream: the post-condition of the union, intersection or difference of two manifold
+/// solids, read exactly from the result's B-rep (its region labels and its edges' faces), never
+/// from a mesh. A result that keeps faces must hold material: one whose every region is void
+/// has volume 0 though faces are left, which no such operation gives (an empty result has no
+/// faces left). And at each edge with more than two faces, where the result's radial order
+/// is the merge's reading of faces that meet there (a tool face tangent to a wall along a line
+/// it touches, the wall's sweep ending there or not), the faces must read in order
+/// round the edge, as the validity check's radial walk reads them
+/// (`edges_read_in_radial_order`, which needs no naming scheme and runs no other test of
+/// the edge, so a valid result is never refused by it). Such edges are few, so the check
+/// costs little. Either failure is the kernel's, and refused in
+/// words rather than returned as a body.
+///
+/// # Errors
+///
+/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::Defect`]) for a result
+/// that fails either check; those of the check.
+fn solid_result_holds(
+    k: &mut Kernel,
+    result: &mut Brep,
+    operation: BooleanOperation,
+) -> Result<()> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection | BooleanOperation::Difference
+    ) || result.face_list().is_empty()
+    {
+        return Ok(());
+    }
+    let mut material = false;
+    for r in brep_p1::regions(result, None)? {
+        // a region the kernel is unsure of counts as material: only void is refused
+        if result.region(r)?.is_void() != 1 {
+            material = true;
+            break;
+        }
+    }
+    if !material {
+        return Err(SolidError::boolean_defect(
+            OP_BOOLEAN,
+            BooleanStage::Classify,
+            "the result of two solids keeps faces that bound no material: every region of it \
+             is void, so its volume is 0 though faces are left",
+        ));
+    }
+    let mut crowded = Vec::new();
+    for e in brep_p1::edges(result, None)? {
+        if crate::topology::edge::faces(result, e, None)?.len() > 2 {
+            crowded.push(e);
+        }
+    }
+    if crowded.is_empty() {
+        return Ok(());
+    }
+    // the radial order alone, read from the geometry: it needs no naming scheme, which a
+    // result of B-reps recording none lacks though it is valid
+    if !crate::topology::brep::validation::edges_read_in_radial_order(k, result, &crowded)? {
+        return Err(SolidError::boolean_defect(
+            OP_BOOLEAN,
+            BooleanStage::Merge,
+            "the result of two solids has an edge where more than two faces meet whose faces \
+             do not read in order round it: the merge put a face in the wrong sector there",
+        ));
+    }
+    Ok(())
 }
 
 /// Booleans two B-reps (`SmApiBoolean`): `brep1` is modified into the result; `brep2`
@@ -310,6 +791,560 @@ pub fn boolean(
 pub fn boolean_union(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Result<Brep> {
     validate_boolean_operands(BooleanOperation::Union)?;
     merge_boolean(k, brep1, brep2, BooleanOperation::Union, None).map(|o| o.result)
+}
+
+/// Unions two B-reps while constraining unmated faces of `brep2` to regions bordered by
+/// every mated edge on the union's kept void side (recovery for grazing radial-sector
+/// misclassifications in `make_faceuse`).
+///
+/// # Errors
+///
+/// The merge's error.
+pub fn boolean_union_constrained(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Result<Brep> {
+    validate_boolean_operands(BooleanOperation::Union)?;
+    merge_boolean_with_driver(
+        k,
+        brep1,
+        brep2,
+        BooleanOperation::Union,
+        None,
+        MergeMethod::ByOperands,
+        crate::boolean::merge::p3::DependencyMerge::carrying_attributes()
+            .with_constrain_mated_regions(true),
+    )
+    .map(|(o, _)| o.result)
+}
+
+/// Combines non-empty mutually disjoint closed manifold solids sharing the same B-rep tolerance
+/// into one B-rep in linear time via `SmBrep::MergeBrep`, preserving every operand's attributes
+/// and running [`crate::boolean::apart`]'s merge tail and post-boolean tolerance update once on
+/// the combined result.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for an empty list; otherwise those of tolerance matching,
+/// [`crate::topology::brep::p3::merge_brep`], or the union tail.
+pub fn combine_disjoint_breps(k: &mut Kernel, breps: Vec<Brep>) -> Result<Brep> {
+    use crate::topology::brep::p2::{
+        brep_ref, copy_source_ref, seed_brep_attributes, ArenaNotifyState,
+    };
+    use crate::topology::brep::p3::{merge_brep, reseed_records, KeyScheme};
+    use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
+    use crate::topology::topology::NotifyRecords;
+
+    let mut it = breps.into_iter();
+    let Some(mut target) = it.next() else {
+        return Err(SolidError::invalid_input(
+            "boolean::api_brep::combine_disjoint_breps",
+            "combine_disjoint_breps requires at least one B-rep",
+        ));
+    };
+    if it.as_slice().is_empty() {
+        return Ok(target);
+    }
+    let mut state = ArenaNotifyState {
+        records: NotifyRecords::new(),
+        attributes: target.take_attributes(),
+    };
+    for mut source in it {
+        k.check_cancelled("boolean::api_brep::combine_disjoint_breps")?;
+        crate::boolean::operand_tolerances::matched_tolerances(k, &mut target, &mut source)?;
+        if !state.records.is_empty() {
+            let scheme = KeyScheme {
+                key_of: &notify_ref,
+                entity_of: &entity_of_notify_key,
+                brep_key: brep_ref(&target).key,
+                serial: k.context.issued_brep_serial(target.notify_identity()),
+            };
+            reseed_records(&mut state.records, &mut target, &scheme);
+        }
+        let src_store = source.take_attributes();
+        let src_keys: Vec<crate::geom::attribute::ObjectKey> = src_store
+            .attributed_objects()
+            .into_iter()
+            .filter_map(entity_of_notify_key)
+            .map(|e| copy_source_ref(e).key)
+            .collect();
+        if let Err(err) = seed_brep_attributes(&mut state.attributes, src_store, &copy_source_ref) {
+            let _ = state.restore_attributes(&mut target);
+            return Err(err);
+        }
+        let merged = merge_brep(
+            k,
+            &mut state.env(None),
+            &mut target,
+            &source,
+            &copy_source_ref,
+            None,
+            None,
+            false,
+        );
+        for key in src_keys {
+            let handles = state.attributes.attributes(key);
+            for h in handles {
+                let _ = state.attributes.remove_attribute(key, h, false);
+            }
+        }
+        if let Err(err) = merged {
+            let _ = state.restore_attributes(&mut target);
+            return Err(err);
+        }
+        k.work_counters.add_apart_union();
+    }
+    state.restore_attributes(&mut target)?;
+    crate::boolean::apart::finish_side_by_side_tail(k, &mut target)?;
+    let _ = crate::topology::brep::validation::update_tolerances_after_boolean(k, &mut target)?;
+    Ok(target)
+}
+
+/// Unites `breps` into a single B-rep using certified AABB connected-component decomposition
+/// ([`crate::boolean::apart`]), linear-time disjoint merges ([`combine_disjoint_breps`]),
+/// hub-and-spoke spoke batching, and 3D Morton spatial ordering for overlapping pairs.
+///
+/// Each pairwise or batched result gets
+/// [`crate::topology::brep::validation::update_tolerances_after_boolean`] before participating in
+/// the next level.
+///
+/// # Errors
+///
+/// Those of certified bounding-box queries, tolerance matching, disjoint merges, or pairwise
+/// unions.
+pub fn union_all_breps(k: &mut Kernel, breps: Vec<Brep>) -> Result<Option<Brep>> {
+    union_all_breps_with(k, breps, |kernel, pairs| {
+        let mut out = Vec::new();
+        for (a, b) in pairs {
+            out.push(union_two_breps_serial(kernel, a, b)?);
+        }
+        Ok(out)
+    })
+}
+
+/// Like [`union_all_breps`], but delegates each level's overlapping pairwise unions to
+/// `run_pairs` (e.g. `solidcore-ops` runs independent pairs on worker threads while `solidcore`
+/// itself stays serial).
+///
+/// Each pair `(a, b)` returned by `run_pairs` must already have had tolerance matching and
+/// [`crate::topology::brep::validation::update_tolerances_after_boolean`] applied, and the
+/// output vector must match the length and order of `pairs`.
+///
+/// # Errors
+///
+/// Those of certified bounding-box queries, disjoint merges, or `run_pairs`.
+pub fn union_all_breps_with<F>(
+    k: &mut Kernel,
+    breps: Vec<Brep>,
+    mut run_pairs: F,
+) -> Result<Option<Brep>>
+where
+    F: FnMut(&mut Kernel, Vec<(Brep, Brep)>) -> Result<Vec<Brep>>,
+{
+    if breps.len() <= 1 {
+        return Ok(breps.into_iter().next());
+    }
+    let mut items = Vec::new();
+    for (index, mut brep) in breps.into_iter().enumerate() {
+        let bbox = crate::boolean::apart::certified_union_box(k, &mut brep)?;
+        items.push(UnionItem { index, brep, bbox });
+    }
+    let Some(merged) = reduce_union_items(k, items, &mut run_pairs)? else {
+        return Ok(None);
+    };
+    Ok(Some(merged.brep))
+}
+
+struct UnionItem {
+    index: usize,
+    brep: Brep,
+    bbox: Option<crate::geom::extent3d::Extent3d>,
+}
+
+fn union_two_breps_serial(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Brep> {
+    use crate::boolean::apart::{union_if_apart, Apart};
+    crate::boolean::operand_tolerances::matched_tolerances(k, &mut a, &mut b)?;
+    let mut brep = match union_if_apart(k, a, b)? {
+        Apart::United(r) => *r,
+        Apart::NotProved(ba, bb) => boolean(k, *ba, *bb, BooleanOperation::Union)?.result,
+    };
+    let _ = crate::topology::brep::validation::update_tolerances_after_boolean(k, &mut brep)?;
+    Ok(brep)
+}
+
+fn boxes_disjoint_same_tol(a: &UnionItem, b: &UnionItem) -> bool {
+    a.brep.tolerance().partial_cmp(&b.brep.tolerance()) == Some(core::cmp::Ordering::Equal)
+        && matches!((a.bbox, b.bbox), (Some(ba), Some(bb)) if ba.are_disjoint(&bb, 0.0))
+}
+
+fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
+    while let Some(&p) = parent.get(x) {
+        if p == x {
+            break;
+        }
+        if let Some(&gp) = parent.get(p) {
+            if let Some(slot) = parent.get_mut(x) {
+                *slot = gp;
+            }
+        }
+        x = p;
+    }
+    x
+}
+
+fn dsu_union(parent: &mut [usize], u: usize, v: usize) {
+    let ru = dsu_find(parent, u);
+    let rv = dsu_find(parent, v);
+    if ru != rv {
+        let (lo, hi) = (ru.min(rv), ru.max(rv));
+        if let Some(slot) = parent.get_mut(hi) {
+            *slot = lo;
+        }
+    }
+}
+
+/// Partition `items` into connected components under AABB overlap without materializing an edge
+/// list. Items with unknown (`None`) bounding boxes are conservatively connected to all other
+/// items in O(n) unions.
+fn partition_overlap_components(items: Vec<UnionItem>) -> Vec<Vec<UnionItem>> {
+    let n = items.len();
+    if n <= 1 {
+        return if n == 0 { Vec::new() } else { vec![items] };
+    }
+    if items.iter().any(|it| it.bbox.is_none()) {
+        // Any unboxed item conservatively overlaps every other item, collapsing all items into
+        // one component without scanning boxed pairs.
+        return vec![items];
+    }
+    let mut boxed: Vec<(usize, crate::geom::extent3d::Extent3d)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Some(b) = item.bbox {
+            boxed.push((i, b));
+        }
+    }
+    boxed.sort_by(|(_, a), (_, b)| a.min().x.total_cmp(&b.min().x));
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (pos, &(i, ba)) in boxed.iter().enumerate() {
+        for &(j, bb) in boxed.iter().skip(pos + 1) {
+            if bb.min().x > ba.max().x {
+                break;
+            }
+            if dsu_find(&mut parent, i) != dsu_find(&mut parent, j) && !ba.are_disjoint(&bb, 0.0) {
+                dsu_union(&mut parent, i, j);
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<UnionItem>> =
+        std::collections::BTreeMap::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let root = dsu_find(&mut parent, i);
+        groups.entry(root).or_default().push(item);
+    }
+    let mut components: Vec<Vec<UnionItem>> = groups.into_values().collect();
+    components.sort_by_key(|c| c.iter().map(|it| it.index).min().unwrap_or(usize::MAX));
+    components
+}
+
+/// Compute each item's AABB-overlap degree saturated at `cap`, using a streaming x-sweep without
+/// retaining an edge list.
+fn saturated_overlap_degrees(items: &[UnionItem], cap: usize) -> Vec<usize> {
+    let n = items.len();
+    let mut boxed: Vec<(usize, crate::geom::extent3d::Extent3d)> = Vec::new();
+    let mut unboxed_count = 0_usize;
+    for (i, item) in items.iter().enumerate() {
+        match item.bbox {
+            Some(b) => boxed.push((i, b)),
+            None => unboxed_count += 1,
+        }
+    }
+    let mut degree = vec![unboxed_count.min(cap); n];
+    if unboxed_count > 0 {
+        let unboxed_deg = n.saturating_sub(1).min(cap);
+        for (i, item) in items.iter().enumerate() {
+            if item.bbox.is_none() {
+                if let Some(slot) = degree.get_mut(i) {
+                    *slot = unboxed_deg;
+                }
+            }
+        }
+    }
+    boxed.sort_by(|(_, a), (_, b)| a.min().x.total_cmp(&b.min().x));
+    for (pos, &(i, ba)) in boxed.iter().enumerate() {
+        for &(j, bb) in boxed.iter().skip(pos + 1) {
+            if bb.min().x > ba.max().x {
+                break;
+            }
+            let di = degree.get(i).copied().unwrap_or(cap);
+            let dj = degree.get(j).copied().unwrap_or(cap);
+            if di >= cap && dj >= cap {
+                continue;
+            }
+            if !ba.are_disjoint(&bb, 0.0) {
+                if let Some(slot) = degree.get_mut(i) {
+                    *slot = slot.saturating_add(1).min(cap);
+                }
+                if let Some(slot) = degree.get_mut(j) {
+                    *slot = slot.saturating_add(1).min(cap);
+                }
+            }
+        }
+    }
+    degree
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::manual_clamp
+)]
+fn morton_key(p: crate::math::Point3, overall: crate::geom::extent3d::Extent3d) -> u64 {
+    fn spread(v: u64) -> u64 {
+        let mut x = v & 0x1f_ffff;
+        x = (x | (x << 32)) & 0x001f_0000_0000_ffff;
+        x = (x | (x << 16)) & 0x001f_0000_ff00_00ff;
+        x = (x | (x << 8)) & 0x100f_00f0_0f00_f00f;
+        x = (x | (x << 4)) & 0x10c3_0c30_c30c_30c3;
+        x = (x | (x << 2)) & 0x1249_2492_4924_9249;
+        x
+    }
+    const SCALE: f64 = ((1_u32 << 21) - 1) as f64;
+    let quant = |val: f64, lo: f64, hi: f64| -> u64 {
+        let span = hi - lo;
+        if !(span > 0.0 && span.is_finite()) {
+            return 0;
+        }
+        let norm = ((val - lo) / span).max(0.0).min(1.0);
+        if norm.is_nan() {
+            return 0;
+        }
+        (norm * SCALE) as u64
+    };
+    let min = overall.min();
+    let max = overall.max();
+    let qx = quant(p.x, min.x, max.x);
+    let qy = quant(p.y, min.y, max.y);
+    let qz = quant(p.z, min.z, max.z);
+    spread(qx) | (spread(qy) << 1) | (spread(qz) << 2)
+}
+
+fn sort_morton(items: &mut [UnionItem]) {
+    let mut overall = crate::geom::extent3d::Extent3d::new();
+    for it in &*items {
+        if let Some(b) = it.bbox {
+            overall = overall.union(&b);
+        }
+    }
+    if overall.has_negative_volume() {
+        items.sort_by_key(|it| it.index);
+        return;
+    }
+    items.sort_by_key(|it| match it.bbox {
+        Some(b) => (0_u8, morton_key(b.mid(), overall), it.index),
+        None => (1_u8, 0_u64, it.index),
+    });
+}
+
+fn union_two_items<F>(
+    k: &mut Kernel,
+    a: UnionItem,
+    b: UnionItem,
+    run_pairs: &mut F,
+) -> Result<UnionItem>
+where
+    F: FnMut(&mut Kernel, Vec<(Brep, Brep)>) -> Result<Vec<Brep>>,
+{
+    let index = a.index.min(b.index);
+    if boxes_disjoint_same_tol(&a, &b) {
+        let mut brep = combine_disjoint_breps(k, vec![a.brep, b.brep])?;
+        let bbox = crate::boolean::apart::certified_union_box(k, &mut brep)?;
+        return Ok(UnionItem { index, brep, bbox });
+    }
+    let mut results = run_pairs(k, vec![(a.brep, b.brep)])?;
+    let mut brep = results.pop().ok_or_else(|| {
+        SolidError::invalid_input(
+            "boolean::api_brep::union_two_items",
+            "missing pairwise union result",
+        )
+    })?;
+    let bbox = crate::boolean::apart::certified_union_box(k, &mut brep)?;
+    Ok(UnionItem { index, brep, bbox })
+}
+
+fn reduce_union_items<F>(
+    k: &mut Kernel,
+    items: Vec<UnionItem>,
+    run_pairs: &mut F,
+) -> Result<Option<UnionItem>>
+where
+    F: FnMut(&mut Kernel, Vec<(Brep, Brep)>) -> Result<Vec<Brep>>,
+{
+    if items.len() <= 1 {
+        return Ok(items.into_iter().next());
+    }
+    let components = partition_overlap_components(items);
+    if components.len() == 1 {
+        let Some(comp) = components.into_iter().next() else {
+            return Ok(None);
+        };
+        return Ok(Some(reduce_union_component(k, comp, 0, run_pairs)?));
+    }
+    let mut disjoint: Vec<UnionItem> = Vec::new();
+    for comp in components {
+        disjoint.push(reduce_union_component(k, comp, 0, run_pairs)?);
+    }
+    combine_disjoint_union_items(k, disjoint, run_pairs).map(Some)
+}
+
+fn combine_disjoint_union_items<F>(
+    k: &mut Kernel,
+    items: Vec<UnionItem>,
+    run_pairs: &mut F,
+) -> Result<UnionItem>
+where
+    F: FnMut(&mut Kernel, Vec<(Brep, Brep)>) -> Result<Vec<Brep>>,
+{
+    let mut by_tol: std::collections::BTreeMap<u64, Vec<UnionItem>> =
+        std::collections::BTreeMap::new();
+    let mut fallback = Vec::new();
+    for item in items {
+        let tol = item.brep.tolerance();
+        if item.bbox.is_some() && tol.is_finite() && tol > 0.0 {
+            by_tol.entry(tol.to_bits()).or_default().push(item);
+        } else {
+            fallback.push(item);
+        }
+    }
+    let mut merged_groups: Vec<UnionItem> = Vec::new();
+    for group in by_tol.into_values() {
+        if group.len() >= 2 {
+            let index = group.iter().map(|x| x.index).min().unwrap_or(0);
+            let breps: Vec<Brep> = group.into_iter().map(|item| item.brep).collect();
+            let mut brep = combine_disjoint_breps(k, breps)?;
+            let bbox = crate::boolean::apart::certified_union_box(k, &mut brep)?;
+            merged_groups.push(UnionItem { index, brep, bbox });
+        } else if let Some(single) = group.into_iter().next() {
+            merged_groups.push(single);
+        }
+    }
+    merged_groups.sort_by_key(|x| x.index);
+    let mut acc: Option<UnionItem> = None;
+    for item in merged_groups.into_iter().chain(fallback) {
+        acc = Some(match acc {
+            Some(prev) => union_two_items(k, prev, item, run_pairs)?,
+            None => item,
+        });
+    }
+    acc.ok_or_else(|| {
+        SolidError::invalid_input(
+            "boolean::api_brep::combine_disjoint_union_items",
+            "empty component list",
+        )
+    })
+}
+
+const MAX_HUB_SPLIT_DEPTH: usize = 16;
+
+fn reduce_union_component<F>(
+    k: &mut Kernel,
+    mut comp: Vec<UnionItem>,
+    depth: usize,
+    run_pairs: &mut F,
+) -> Result<UnionItem>
+where
+    F: FnMut(&mut Kernel, Vec<(Brep, Brep)>) -> Result<Vec<Brep>>,
+{
+    if comp.len() == 1 {
+        if let Some(only) = comp.pop() {
+            return Ok(only);
+        }
+    }
+    if depth < MAX_HUB_SPLIT_DEPTH && comp.len() >= 5 {
+        let hub_threshold = (comp.len() >> 1).max(4);
+        let degree = saturated_overlap_degrees(&comp, hub_threshold);
+        let has_hub = degree.iter().any(|&d| d >= hub_threshold);
+        let has_spoke = degree.iter().any(|&d| d < hub_threshold);
+        if has_hub && has_spoke {
+            let mut hubs = Vec::new();
+            let mut spokes = Vec::new();
+            for (item, deg) in comp.into_iter().zip(degree) {
+                if deg >= hub_threshold {
+                    hubs.push(item);
+                } else {
+                    spokes.push(item);
+                }
+            }
+            let spoke_components = partition_overlap_components(spokes);
+            if spoke_components.len() > 1 {
+                let mut reduced_spokes = Vec::new();
+                for sc in spoke_components {
+                    reduced_spokes.push(reduce_union_component(k, sc, depth + 1, run_pairs)?);
+                }
+                let combined_spokes = combine_disjoint_union_items(k, reduced_spokes, run_pairs)?;
+                let mut all = hubs;
+                all.push(combined_spokes);
+                return reduce_pairwise_morton(k, all, run_pairs);
+            }
+            let mut restored = hubs;
+            for sc in spoke_components {
+                restored.extend(sc);
+            }
+            comp = restored;
+        }
+    }
+    reduce_pairwise_morton(k, comp, run_pairs)
+}
+
+fn reduce_pairwise_morton<F>(
+    k: &mut Kernel,
+    mut level: Vec<UnionItem>,
+    run_pairs: &mut F,
+) -> Result<UnionItem>
+where
+    F: FnMut(&mut Kernel, Vec<(Brep, Brep)>) -> Result<Vec<Brep>>,
+{
+    if level.len() >= 5 {
+        sort_morton(&mut level);
+    }
+    while level.len() > 1 {
+        let mut next: Vec<UnionItem> = Vec::new();
+        let mut bool_indices: Vec<usize> = Vec::new();
+        let mut bool_pairs: Vec<(Brep, Brep)> = Vec::new();
+        let mut it = level.into_iter();
+        while let Some(a) = it.next() {
+            match it.next() {
+                Some(b) => {
+                    if boxes_disjoint_same_tol(&a, &b) {
+                        let index = a.index.min(b.index);
+                        let mut brep = combine_disjoint_breps(k, vec![a.brep, b.brep])?;
+                        let bbox = crate::boolean::apart::certified_union_box(k, &mut brep)?;
+                        next.push(UnionItem { index, brep, bbox });
+                    } else {
+                        bool_indices.push(a.index.min(b.index));
+                        bool_pairs.push((a.brep, b.brep));
+                    }
+                }
+                None => next.push(a),
+            }
+        }
+        if !bool_pairs.is_empty() {
+            let results = run_pairs(k, bool_pairs)?;
+            if results.len() != bool_indices.len() {
+                return Err(SolidError::invalid_input(
+                    "boolean::api_brep::reduce_pairwise_morton",
+                    "pairwise union runner returned mismatched count",
+                ));
+            }
+            for (index, mut brep) in bool_indices.into_iter().zip(results) {
+                let bbox = crate::boolean::apart::certified_union_box(k, &mut brep)?;
+                next.push(UnionItem { index, brep, bbox });
+            }
+        }
+        next.sort_by_key(|it| it.index);
+        level = next;
+    }
+    level.pop().ok_or_else(|| {
+        SolidError::invalid_input(
+            "boolean::api_brep::reduce_pairwise_morton",
+            "empty union level",
+        )
+    })
 }
 
 /// Subtracts `brep2` from `brep1` (`SmApiBooleanDifference`); `brep2` is consumed.
@@ -476,7 +1511,12 @@ pub fn piecewise_merge(
     let result_id = merged?;
     if result_id != PrimitiveModel::MAIN {
         // PiecewiseMerge's result is its first operand
-        return Err(SolidError::sm_err(OP_PIECEWISE));
+        return Err(SolidError::boolean_defect(
+            OP_PIECEWISE,
+            BooleanStage::Tree,
+            "the piecewise merge returned another B-rep than its first operand, though it \
+             always merges into its first operand and returns it",
+        ));
     }
     let mut other = model.take_brep(other_id)?;
     let mut result = model.into_brep()?;
@@ -490,8 +1530,13 @@ pub fn piecewise_merge(
 /// (`SmApiBoolean2d`, `SmPrimitiveCreation::Boolean2D`): union, intersection, A minus
 /// B, exclusive or or merge of their regions. On success with faces on both sides the
 /// first operand is modified into the result and the second consumed; an operand
-/// without faces leaves both unchanged ([`Boolean2dOutcome::Unassigned`]). The first
-/// operand's attributes ([`Brep::add_attribute`]) carry through to the result.
+/// without faces leaves both unchanged ([`Boolean2dOutcome::Unassigned`]). Both
+/// operands' edge attributes ([`Brep::add_attribute`]) carry through to the
+/// corresponding result edges. If coincident edges carry attributes with the same
+/// identifier, only one attribute with that identifier is propagated to the
+/// result edge; which operand's attribute is retained is unspecified. Use distinct
+/// identifiers when both attributes must be retained. When input edges are merged,
+/// attributes apply to the resulting edge and do not identify source subintervals.
 ///
 /// # Errors
 ///
@@ -503,6 +1548,34 @@ pub fn boolean_2d(
     brep2: Brep,
     operation: Boolean2d,
 ) -> Result<Boolean2dOutcome> {
+    boolean_2d_observed(k, brep1, brep2, operation, None)
+}
+
+/// The same planar boolean with complete input-edge source sets carried through
+/// its existing split, copy, coincidence, merge and cleanup notifications.
+/// Unknown or incompletely observed history stays unknown.
+///
+/// # Errors
+/// Those of the geometric boolean.
+pub fn boolean_2d_with_edge_history(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: Boolean2d,
+    first: &super::edge_history::EdgeSources,
+    second: &super::edge_history::EdgeSources,
+    history: &mut super::edge_history::BoundaryHistory,
+) -> Result<(Boolean2dOutcome, super::edge_history::EdgeSources)> {
+    super::edge_history::run(k, brep1, brep2, operation, first, second, history)
+}
+
+pub(super) fn boolean_2d_observed(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: Boolean2d,
+    context: Option<&mut crate::geom::context::Context>,
+) -> Result<Boolean2dOutcome> {
     use crate::topology::topology_traverser::Marks;
     let mut primary = brep1;
     let mut other = brep2;
@@ -510,12 +1583,8 @@ pub fn boolean_2d(
     let mut other_marks = Marks::default();
     let mut result = None;
     {
-        // (not upstream) with the primary operand's own attributes, given back to the
-        // result afterwards, as upstream's live on the objects Boolean2D splits, glues
-        // and keeps; the other operand is notified under identities disjoint from the
-        // primary's, so that its edits never reach the primary's attributes
-        let mut state = ArenaNotifyState::with_attributes_of(&mut primary);
-        state.seed_tagged(&other);
+        // Both operands carry attributes under distinct notification identities.
+        let mut state = CopyNotifyState::with_attributes_of(&mut other, &mut primary)?;
         let r = PrimitiveCreation::boolean_2d_keyed(
             k,
             &mut primary,
@@ -523,10 +1592,11 @@ pub fn boolean_2d(
             operation,
             &mut result,
             (&mut primary_marks, &mut other_marks),
-            &mut state.env(None),
+            &mut state.env(context),
             Some(&crate::topology::brep::p2::copy_source_ref),
         );
-        let restored = state.restore_attributes(result.as_mut().unwrap_or(&mut primary));
+        let restored =
+            state.restore_attributes(&mut other, result.as_mut().unwrap_or(&mut primary));
         r?;
         restored?;
     }
@@ -614,6 +1684,439 @@ pub fn tessellate_boundaries(
 mod tests {
     use super::*;
     use crate::geom::context::MarkType;
+    use crate::math::det;
+
+    /// A geometry curve over a cubic NURB on `knots` with the control points `pts`.
+    fn cubic(pts: &[[f64; 3]], knots: Vec<f64>) -> crate::curve::curve::p2::Curve {
+        use crate::curve::curve::p2::{Curve, CurveKind};
+        use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let pw = pts
+            .iter()
+            .map(|p| CPoint::new(p[0], p[1], p[2], NOW))
+            .collect();
+        let nurb = crate::nurbs::crv_basic::Curve::new(pw, 3, knots).unwrap();
+        Curve::new(CurveKind::BSpline(BSplineCurve::from_nurb(nurb, 3, false)))
+    }
+
+    fn segment(a: [f64; 3], z: [f64; 3]) -> crate::curve::curve::p2::Curve {
+        use crate::curve::curve::p2::{Curve, CurveKind};
+        let p = |v: [f64; 3]| crate::math::Point3::new(v[0], v[1], v[2]);
+        Curve::new(CurveKind::Line(crate::curve::line::Line::from_points(
+            p(a),
+            p(z),
+            3,
+        )))
+    }
+
+    /// What [`glue_all_or_none`] must put back: the edge list and every edge's uses,
+    /// tolerance and interval, and the counts of faces and vertices.
+    fn fingerprint(b: &Brep) -> String {
+        let edges: Vec<String> = b
+            .edge_list()
+            .iter()
+            .map(|&e| {
+                let d = b.edge(e).unwrap();
+                format!("{e:?} {:?} {} {:?}", d.edgeuses, d.tolerance, d.interval)
+            })
+            .collect();
+        format!("{edges:?} {} {}", b.faces().len(), b.vertices().len())
+    }
+
+    fn unit_box(k: &mut Kernel) -> Brep {
+        crate::primitive::api_primitives::create_box(k, crate::math::Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap()
+    }
+
+    /// A gluing whose second pair fails after the first changed the operand and noted an
+    /// upstream UB: the operand and the upstream-UB list are put back exactly.
+    /// An ordinary failure (`InvalidInput`) then lets the merge go on (0 glued); a failure
+    /// that stands for no upstream status (`NotFound`, a stale id) is returned.
+    #[test]
+    fn a_failed_gluing_restores_the_operand_and_the_ub_list() {
+        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        let stale = SolidError::NotFound {
+            operation: "test",
+            entity: crate::error::EntityRef::Edge(EdgeId::from_index(9999)),
+        };
+        for (failure, propagates) in [
+            (SolidError::invalid_input("test", "a broken link"), false),
+            (stale, true),
+        ] {
+            let mut k = Kernel::default();
+            let mut b = unit_box(&mut k);
+            let (before, ub) = (fingerprint(&b), k.upstream_ub_passed.clone());
+            let e = b.edge_list()[0];
+            let pairs = [(e, e, OrientType::Same), (e, e, OrientType::Same)];
+            let mut failure = Some(failure);
+            let mut first = true;
+            let r = glue_all_or_none(&mut k, &mut b, &pairs, |k, b, &(e, _, _), _| {
+                if first {
+                    first = false;
+                    b.edge_mut(e)?.tolerance = 7.0;
+                    k.note_upstream_ub("test");
+                    return Ok(());
+                }
+                Err(failure.take().unwrap())
+            });
+            assert_eq!(r.is_err(), propagates, "{r:?}");
+            if !propagates {
+                assert_eq!(r.unwrap(), 0);
+            }
+            assert_eq!(fingerprint(&b), before);
+            assert_eq!(k.upstream_ub_passed, ub);
+        }
+    }
+
+    /// The real `GlueEdgesGeneral` through [`glue_all_or_none`]: two box edges that do not
+    /// share both vertices fail its precondition (an ordinary failure: nothing glued, the
+    /// operand as given), and a stale edge id is returned as an error, the operand again as
+    /// given.
+    #[test]
+    fn glue_edges_general_failures_leave_the_operand_as_given() {
+        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        use crate::topology::brep::p7::glue_edges_general;
+        let mut k = Kernel::default();
+        let mut b = unit_box(&mut k);
+        let before = fingerprint(&b);
+        let list = b.edge_list().to_vec();
+        let (e0, far) = (
+            list[0],
+            *list
+                .iter()
+                .find(|&&f| {
+                    let ends = |x| {
+                        let s = crate::topology::edge::start_vertex(&b, x).unwrap();
+                        (s, crate::topology::edge::other_vertex(&b, x, s).unwrap())
+                    };
+                    let ((a, z), (c, d)) = (ends(list[0]), ends(f));
+                    a != c && a != d && z != c && z != d
+                })
+                .unwrap(),
+        );
+        let glue = |k: &mut Kernel,
+                    b: &mut Brep,
+                    &(s, d, o): &GluePair,
+                    env: &mut crate::topology::edge::NotifyEnv<'_>| {
+            glue_edges_general(k, b, Some(s), o, 0.0, true, Some(d), None, env)
+        };
+        let r = glue_all_or_none(&mut k, &mut b, &[(e0, far, OrientType::Same)], glue);
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(fingerprint(&b), before);
+        let r = glue_all_or_none(
+            &mut k,
+            &mut b,
+            &[(e0, EdgeId::from_index(9999), OrientType::Same)],
+            glue,
+        );
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(fingerprint(&b), before);
+    }
+
+    /// A [`TouchingEdge`] for [`copy_pairs`]: edge `e` between vertices 1 and 2 on `faces`
+    /// in shell 0, a line.
+    fn touching(e: u32, faces: &[u32], crack: bool) -> TouchingEdge {
+        use crate::topology::{FaceId, ShellId, VertexId};
+        let line = segment([0.0; 3], [1.0, 0.0, 0.0]);
+        TouchingEdge {
+            edge: EdgeId::from_index(e),
+            start: VertexId::from_index(1),
+            ends: (1, 2),
+            shell: Some(ShellId::from_index(0)),
+            faces: faces.iter().map(|&f| FaceId::from_index(f)).collect(),
+            crack,
+            kind: Some(core::mem::discriminant(line.kind())),
+        }
+    }
+
+    fn glued(touches: &[TouchingEdge], coincide: bool) -> Vec<(u32, u32)> {
+        let bucket: Vec<usize> = (0..touches.len()).collect();
+        copy_pairs(touches, &[bucket], |_, _| Ok(coincide))
+            .unwrap()
+            .into_iter()
+            .map(|(a, b, _)| (a.index(), b.index()))
+            .collect()
+    }
+
+    /// Three coincident edges in one bucket: the copies are checked against every face
+    /// already glued, not only the first edge's, so no face ends up on both sides of the
+    /// glued edge. Crack edges (a face on both sides) are never glued; true copies on distinct
+    /// faces all glue into the first; unproved geometry glues nothing.
+    #[test]
+    fn copies_are_checked_against_every_face_already_glued() {
+        // two copies on face 5 and a first edge on faces 1, 2: only one copy on face 5 joins
+        let t = [
+            touching(0, &[1, 2], false),
+            touching(1, &[5, 6], false),
+            touching(2, &[5, 7], false),
+        ];
+        assert_eq!(glued(&t, true), vec![(0, 1)]);
+        // three copies on distinct faces all glue into the first
+        let t = [
+            touching(0, &[1, 2], false),
+            touching(1, &[3, 4], false),
+            touching(2, &[5, 6], false),
+        ];
+        assert_eq!(glued(&t, true), vec![(0, 1), (0, 2)]);
+        // a crack edge (face 5 on both sides) is not glued, as first or as copy
+        let t = [touching(0, &[5], true), touching(1, &[3, 4], false)];
+        assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
+        let t = [touching(0, &[3, 4], false), touching(1, &[5], true)];
+        assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
+        // a shared face with the first edge, or no coincidence proof: nothing
+        let t = [touching(0, &[1, 2], false), touching(1, &[2, 3], false)];
+        assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
+        let t = [touching(0, &[1, 2], false), touching(1, &[3, 4], false)];
+        assert_eq!(glued(&t, false), Vec::<(u32, u32)>::new());
+    }
+
+    /// Two lines between the same ends, either way round, are within rounding of each other;
+    /// a line whose far end is 3e-6 off is bounded by at least that (the bound is sound) and
+    /// barely more (it is tight), so with a tolerance of 1e-6 it is not glued.
+    #[test]
+    fn the_coincidence_bound_of_two_lines_is_their_end_distance() {
+        let ivl = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
+        let a = segment([1.0, 2.0, 3.0], [11.0, 2.0, 3.0]);
+        let same = segment([1.0, 2.0, 3.0], [11.0, 2.0, 3.0]);
+        let reversed = segment([11.0, 2.0, 3.0], [1.0, 2.0, 3.0]);
+        for b in [&same, &reversed] {
+            let d = coincidence_bound(&a, &ivl, b, &ivl).unwrap();
+            assert!(d <= 1e-13, "{d}");
+        }
+        let off = segment([1.0, 2.0, 3.0], [11.0, 2.0 + 3e-6, 3.0]);
+        let d = coincidence_bound(&a, &ivl, &off, &ivl).unwrap();
+        assert!((3e-6..=3e-6 + 1e-13).contains(&d), "{d}");
+        assert!(d > 1e-6);
+        // a NaN end has no bound
+        let nan = segment([1.0, 2.0, 3.0], [f64::NAN, 2.0, 3.0]);
+        assert!(coincidence_bound(&a, &ivl, &nan, &ivl).is_none());
+    }
+
+    /// #21801: a circular arc (an ellipse, its rational quadratic NURB) and a polynomial
+    /// cubic along it, raised by 1e-6, parameterised apart (as a section curve along a fillet
+    /// is): the pair has a certified bound, at least the cubic's sampled distance from the
+    /// circle (a lower bound of the Hausdorff distance) and within three times it; before
+    /// the fix an ellipse against a B-spline had none. A cubic half a turn away has none.
+    #[test]
+    fn an_arc_and_a_cubic_along_it_have_a_bound() {
+        use crate::curve::curve::p2::{Curve, CurveKind};
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::geom::extent1d::Extent1d;
+        use crate::math::{Point3, Vec3};
+        let k = Kernel::default();
+        let (r, rise) = (1.15, 1e-6);
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let arc = Ellipse::new_circle(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            // the ellipse's domain is in degrees
+            Extent1d::from_min_max(0.0, 90.0),
+            r,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let knots = arc.base().nurb_ref().unwrap().knots().to_vec();
+        let ia = Extent1d::from_min_max(knots[0], knots[knots.len() - 1]);
+        let arc = Curve::new(CurveKind::Ellipse(arc));
+        // two Hermite spans of the quarter (ends and tangents on the circle)
+        let along = |a0: f64, dz: f64| {
+            let h = half_pi / 2.0;
+            let t = 4.0 / 3.0 * det::tan(h / 4.0);
+            let mut pts = vec![];
+            for i in 0..2 {
+                let (a, b) = (a0 + h * f64::from(i), a0 + h * f64::from(i + 1));
+                let p = |u: f64| [r * det::cos(u), r * det::sin(u)];
+                let d = |u: f64| [-r * det::sin(u), r * det::cos(u)];
+                let (pa, pb, da, db) = (p(a), p(b), d(a), d(b));
+                if i == 0 {
+                    pts.push([pa[0], pa[1], dz]);
+                }
+                pts.push([pa[0] + t * da[0], pa[1] + t * da[1], dz]);
+                pts.push([pb[0] - t * db[0], pb[1] - t * db[1], dz]);
+                pts.push([pb[0], pb[1], dz]);
+            }
+            cubic(
+                &pts,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+            )
+        };
+        let ib = Extent1d::from_min_max(0.0, 2.0);
+        let b = along(0.0, rise);
+        // each point's distance from the circle: a lower bound of the Hausdorff distance
+        let off_circle = (0..=2000)
+            .map(|i| {
+                let p = b.evaluate_point(&k, f64::from(i) / 1000.0).unwrap();
+                (det::powi(det::hypot(p.x, p.y) - r, 2) + p.z * p.z).sqrt()
+            })
+            .fold(0.0, f64::max);
+        assert!(off_circle >= rise);
+        for d in [
+            coincidence_bound(&arc, &ia, &b, &ib).unwrap(),
+            coincidence_bound(&b, &ib, &arc, &ia).unwrap(),
+        ] {
+            assert!(
+                d >= off_circle && d <= 3.0 * off_circle,
+                "{d} vs {off_circle}"
+            );
+        }
+        let off = along(std::f64::consts::PI, 0.0);
+        assert!(coincidence_bound(&arc, &ia, &off, &ib).is_none());
+    }
+
+    /// The real defect three samples miss: two cubics between the same ends, one straight and
+    /// one with a bump of 1e-4 confined to its first eighth (one control point lifted, whose
+    /// basis function vanishes outside [0, 1/8]). At t = 1/4, 1/2 and 3/4 they agree exactly,
+    /// which the sampled check accepted; the bound over the whole span is at least the bump's
+    /// height there, so the pair is not glued. A copy of the straight cubic is within the bound's rounding allowance.
+    #[test]
+    fn a_bump_between_the_samples_is_not_coincident() {
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.0, 0.0625, 0.125, 0.1875, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0,
+        ];
+        // the Greville abscissae, so the straight cubic is the line x = 10 t
+        let greville: Vec<f64> = (0..10)
+            .map(|i| (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0)
+            .collect();
+        let straight: Vec<[f64; 3]> = greville.iter().map(|&g| [10.0 * g, 0.0, 0.0]).collect();
+        let mut bumped = straight.clone();
+        bumped[1][1] = 1e-4;
+        let (a, b) = (
+            cubic(&straight, knots.clone()),
+            cubic(&bumped, knots.clone()),
+        );
+        let k = Kernel::default();
+        for t in [0.25, 0.5, 0.75] {
+            let (p, q) = (
+                a.evaluate_point(&k, t).unwrap(),
+                b.evaluate_point(&k, t).unwrap(),
+            );
+            assert_eq!(p.distance(q), 0.0, "t = {t}");
+        }
+        let peak = (0..=1000)
+            .map(|i| {
+                let t = 0.125 * f64::from(i) / 1000.0;
+                a.evaluate_point(&k, t)
+                    .unwrap()
+                    .distance(b.evaluate_point(&k, t).unwrap())
+            })
+            .fold(0.0, f64::max);
+        let ivl = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
+        let d = coincidence_bound(&a, &ivl, &b, &ivl).unwrap();
+        assert!(peak > 1e-5 && d >= peak, "bound {d}, peak {peak}");
+        assert!(d > 1e-6);
+        let copy = cubic(&straight, knots.clone());
+        let d = coincidence_bound(&a, &ivl, &copy, &ivl).unwrap();
+        // the hull bound charges the rounding of its refinement and elevation
+        assert!(d <= 1e-11, "{d}");
+        // over half its interval the copy ends 5 short of the straight cubic's end (x = 10 t);
+        // a line against a cubic has no bound
+        let half = crate::geom::extent1d::Extent1d::from_min_max(0.0, 0.5);
+        let d = coincidence_bound(&a, &ivl, &copy, &half).unwrap();
+        assert!(d >= 5.0, "{d}");
+        let line = segment([0.0; 3], [10.0, 0.0, 0.0]);
+        assert!(coincidence_bound(&a, &ivl, &line, &ivl).is_none());
+    }
+
+    /// #11652: two edges at one place in the boolean of an imported body with the half-space box
+    /// of Split Body (the report's `RhinoPlakat.sc`, plane XY), as the kernel held them: cubics
+    /// through the same 22 control points to about 1e-15, between the same two vertices, each
+    /// with two faces. Computed apart, their knots, and so their intervals, differ in the last
+    /// bits (`0.00012764260588014642` against `…645`, `126.8710252329722` against `…217`).
+    /// They are proved within far less than their tolerances (8.86e-5 each), so #16991's pinch
+    /// exception (`edges_coincide`) relates the other operand's edge to only one of them.
+    #[test]
+    fn two_edges_whose_ends_differ_by_rounding_are_proved_coincident() {
+        #[rustfmt::skip] // one control point per line
+        let a_points = [
+            [156.0578566425621, 99.86439419188874, 7.49400541496626e-16],
+            [150.5818825877453, 100.1386840106007, 7.493897724062234e-16],
+            [145.10590793006884, 100.41296179401826, 5.551115123125783e-17],
+            [139.6299326177337, 100.68722650624295, 5.551115123125783e-17],
+            [134.1539148106672, 100.96149334682005, 5.551115123125783e-17],
+            [128.677896359317, 101.2357473237368, 4.961309141293668e-16],
+            [123.20187747919184, 101.50999273876144, 4.961309141293668e-16],
+            [110.88083499507144, 102.12704492275914, 4.961309141293668e-16],
+            [98.5597904443212, 102.74405584050828, 2.1467203015212988e-16],
+            [86.23874741728524, 103.3610971836975, 2.1467203015212988e-16],
+            [80.76272828778677, 103.63533778098956, 2.1467203015212988e-16],
+            [75.28670944763674, 103.90958415606923, 4.4994390158148434e-17],
+            [69.81069097348343, 104.18383783893943, 4.4994390158148434e-17],
+            [64.3346724995315, 104.45809152179953, 4.4994390158148434e-17],
+            [58.85865439969237, 104.7323526745608, -4.794545294638242e-16],
+            [53.382636427839834, 105.00661638264718, -4.794545294638242e-16],
+            [47.90661845949938, 105.28088009055766, -4.794545294638242e-16],
+            [42.430600626725905, 105.55514650533922, -4.0015318735950843e-16],
+            [36.95458224280134, 105.82940191546724, -4.0015318735950843e-16],
+            [34.41831277492078, 105.9564258906151, -4.0015318735950843e-16],
+            [31.882043182242988, 106.0834473740443, 4.571367831276203e-16],
+            [29.345773356827202, 106.21046421013982, 5.708602497135071e-16],
+        ];
+        let a_knots = [
+            (0.00012764260588014642, 4),
+            (16.448645532770932, 3),
+            (32.89729106692796, 3),
+            (69.90674353031204, 3),
+            (86.35538908873193, 3),
+            (102.80403464654692, 3),
+            (119.25268019381248, 3),
+            (126.8710252329722, 4),
+        ];
+        #[rustfmt::skip] // one control point per line
+        let b_points = [
+            [156.0578566425621, 99.86439419188874, 4.163336341579674e-16],
+            [150.5818825877453, 100.1386840106007, 4.163270650128218e-16],
+            [145.10590793006884, 100.41296179401824, -6.938893903907228e-18],
+            [139.6299326177337, 100.68722650624294, -6.938893903907228e-18],
+            [134.1539148106672, 100.96149334682003, -6.938893903907228e-18],
+            [128.677896359317, 101.23574732373677, -3.2959746043559335e-16],
+            [123.20187747919182, 101.50999273876141, -3.2959746043559335e-16],
+            [110.88083499507142, 102.12704492275911, -3.2959746043559335e-16],
+            [98.55979044432118, 102.7440558405083, -5.2909066017292616e-17],
+            [86.23874741728523, 103.36109718369751, -5.2909066017292616e-17],
+            [80.76272828778676, 103.63533778098957, -5.2909066017292616e-17],
+            [75.28670944763674, 103.90958415606923, 3.08455518072126e-17],
+            [69.81069097348343, 104.18383783893943, 3.08455518072126e-17],
+            [64.33467249953148, 104.45809152179955, 3.08455518072126e-17],
+            [58.858654399692355, 104.7323526745608, 6.305719835175694e-16],
+            [53.38263642783981, 105.00661638264718, 6.305719835175694e-16],
+            [47.90661845949936, 105.28088009055766, 6.305719835175694e-16],
+            [42.430600626725884, 105.55514650533921, 4.279037601867926e-16],
+            [36.95458224280132, 105.82940191546723, 4.279037601867926e-16],
+            [34.41831277492077, 105.95642589061507, 4.279037601867926e-16],
+            [31.882043182242978, 106.08344737404431, 3.6067510972517887e-16],
+            [29.345773356827205, 106.21046421013982, 3.5175691932567927e-16],
+        ];
+        let b_knots = [
+            (0.00012764260588014645, 4),
+            (16.448645532770932, 3),
+            (32.89729106692798, 3),
+            (69.90674353031204, 3),
+            (86.35538908873191, 3),
+            (102.80403464654694, 3),
+            (119.25268019381248, 3),
+            (126.87102523297217, 4),
+        ];
+        let expand = |runs: &[(f64, usize)]| -> Vec<f64> {
+            runs.iter()
+                .flat_map(|&(k, m)| std::iter::repeat_n(k, m))
+                .collect()
+        };
+        let (a, b) = (
+            cubic(&a_points, expand(&a_knots)),
+            cubic(&b_points, expand(&b_knots)),
+        );
+        // each edge's interval is its knots' domain
+        let domain = |runs: &[(f64, usize)]| {
+            crate::geom::extent1d::Extent1d::from_min_max(runs[0].0, runs[runs.len() - 1].0)
+        };
+        let (ia, ib) = (domain(&a_knots), domain(&b_knots));
+        for (x, ix, y, iy) in [(&a, &ia, &b, &ib), (&b, &ib, &a, &ia)] {
+            let d = coincidence_bound(x, ix, y, iy).unwrap();
+            assert!(d <= 1e-9, "{d}");
+        }
+    }
 
     /// `TestSmTessellateBoundaries` (`tests/SM_API_test/src/TestSmBrep.cpp:1328`): a
     /// box's 12 edges are 2 points each; an edge without curve has none and makes the
@@ -801,5 +2304,95 @@ mod tests {
         assert!(boolean_trees(&mut k, &mut breps, &[0, -1]).is_err());
         assert!(breps.first().unwrap().is_none());
         assert!(breps.get(1).unwrap().is_some());
+    }
+
+    #[test]
+    fn combine_disjoint_breps_preserves_every_entity_attribute() {
+        use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p1;
+        use crate::EntityRef;
+
+        let mut k = Kernel::default();
+        let n = 100_u32;
+        let mut breps = Vec::new();
+        for i in 0..n {
+            let mut b = create_box(
+                &mut k,
+                Point3::new(f64::from(i) * 20.0, 0.0, 0.0),
+                10.0,
+                10.0,
+                10.0,
+            )
+            .unwrap();
+            for (fi, f) in (0_u32..).zip(p1::faces(&b, None).unwrap()) {
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::with_value(
+                        ids::USER_1,
+                        Behavior::Copy,
+                        AttributeValue::Long(i64::from(i) * 100 + i64::from(fi)),
+                    ),
+                )
+                .unwrap();
+            }
+            for (ei, e) in (0_u32..).zip(p1::edges(&b, None).unwrap()) {
+                b.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::with_value(
+                        ids::USER_1,
+                        Behavior::Copy,
+                        AttributeValue::Long(100_000 + i64::from(i) * 100 + i64::from(ei)),
+                    ),
+                )
+                .unwrap();
+            }
+            breps.push(b);
+        }
+        let merged = combine_disjoint_breps(&mut k, breps).unwrap();
+        let faces = p1::faces(&merged, None).unwrap();
+        let edges = p1::edges(&merged, None).unwrap();
+        assert_eq!(faces.len(), (n as usize) * 6);
+        assert_eq!(edges.len(), (n as usize) * 12);
+        let mut face_tags: Vec<i64> = faces
+            .iter()
+            .map(|&f| {
+                merged
+                    .entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .find(|(_, a)| a.attribute_id() == ids::USER_1)
+                    .and_then(|(_, a)| match a.value() {
+                        AttributeValue::Long(v) => Some(*v),
+                        _ => None,
+                    })
+                    .expect("missing face attribute")
+            })
+            .collect();
+        face_tags.sort_unstable();
+        let expected_faces: Vec<i64> = (0..n)
+            .flat_map(|i| (0..6_u32).map(move |fi| i64::from(i) * 100 + i64::from(fi)))
+            .collect();
+        assert_eq!(face_tags, expected_faces);
+
+        let mut edge_tags: Vec<i64> = edges
+            .iter()
+            .map(|&e| {
+                merged
+                    .entity_attributes(EntityRef::Edge(e))
+                    .into_iter()
+                    .find(|(_, a)| a.attribute_id() == ids::USER_1)
+                    .and_then(|(_, a)| match a.value() {
+                        AttributeValue::Long(v) => Some(*v),
+                        _ => None,
+                    })
+                    .expect("missing edge attribute")
+            })
+            .collect();
+        edge_tags.sort_unstable();
+        let expected_edges: Vec<i64> = (0..n)
+            .flat_map(|i| (0..12_u32).map(move |ei| 100_000 + i64::from(i) * 100 + i64::from(ei)))
+            .collect();
+        assert_eq!(edge_tags, expected_edges);
     }
 }
