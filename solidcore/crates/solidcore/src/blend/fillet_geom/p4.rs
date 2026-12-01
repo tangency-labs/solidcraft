@@ -838,23 +838,24 @@ pub fn create_uv_curve_on_face(
 
         // Now check which v-direction is indicated by Start & End verts
         let mut which_corner_cut: i32 = 0; // -1 for vMin, +1 for vMax
-        let mut direction: i32 = if start_pnt.distance(srf_pt00) < approx_tol {
-            1
-        } else if end_pnt.distance(srf_pt00) < approx_tol {
-            -1
-        } else {
-            0
-        };
-
-        if direction == 0 {
-            // Perhaps the SMin corner has been cut off.  Check SMax corner.
-            direction = if end_pnt.distance(srf_pt01) < approx_tol {
+                                           // Both vertices can lie inside the corner's search tolerance on a narrow
+                                           // section. Its end at that corner is the nearer one (#25210).
+        let direction_at = |corner: Point3, first: Point3, second: Point3| {
+            let a = first.distance(corner);
+            let b = second.distance(corner);
+            if a <= b && a < approx_tol {
                 1
-            } else if start_pnt.distance(srf_pt01) < approx_tol {
+            } else if b < approx_tol {
                 -1
             } else {
                 0
-            };
+            }
+        };
+        let mut direction = direction_at(srf_pt00, start_pnt, end_pnt);
+
+        if direction == 0 {
+            // Perhaps the SMin corner has been cut off.  Check SMax corner.
+            direction = direction_at(srf_pt01, end_pnt, start_pnt);
 
             // Not currently handling it if both corners are cut off.
             if direction == 0 {
