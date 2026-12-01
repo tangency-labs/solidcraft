@@ -1596,6 +1596,183 @@ fn a_hand_edited_sheet_cache_entry_is_refused_not_trusted() {
     }
 }
 
+/// [`shaded_front`]'s drawing settled and saved to `file` in `folder`: the scene, the picture's rows,
+/// the sheet and the drawing.
+fn shaded_saved(folder: &crate::tests::Folder, file: &str) -> (SheetView, Arc<[u8]>, u64, Value) {
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let before = settled(&mut s, sheet);
+    let rows = only_picture(&before).rows.clone().unwrap();
+    run(&mut s, "file.save", json!({"path": folder.path(file)}));
+    (before, rows, sheet, drawing)
+}
+
+/// `drawing` of the design `opened` opened shows its picture current at once, the rows `rows`, and
+/// settles on `before` with nothing drawn: no view, and not the picture (its rows are the same ones).
+fn opens_with_its_picture(opened: &mut Session, drawing: &Value, sheet: u64, before: &SheetView, rows: &[u8], what: &str) {
+    run(opened, "drawing.open", drawing.clone());
+    let first = extract(opened, sheet).unwrap();
+    let picture = only_picture(&first);
+    assert!(first.stale.is_empty() && !picture.stale && !first.drawing_pictures, "{what}: {picture:?}");
+    assert_eq!(picture.rows.as_deref(), Some(rows), "{what}");
+    let shown = picture.rows.clone().unwrap();
+    let after = settled(opened, sheet);
+    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0), "{what}");
+    assert!(Arc::ptr_eq(only_picture(&after).rows.as_ref().unwrap(), &shown), "{what}: the picture was drawn again");
+}
+
+/// A shaded drawing opened from its design's file shows its picture current at once, the pixels it
+/// had, while the bodies look as they did, and draws nothing: saved with the drawing open, saved
+/// after it closed, and opened a feature at a time ([`crate::OpenSteps`]).
+#[test]
+fn a_shaded_drawing_opened_from_its_file_draws_no_picture_when_its_bodies_look_the_same() {
+    let folder = crate::tests::Folder::new("sheet-pictures-opened");
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let before = settled(&mut s, sheet);
+    let rows = only_picture(&before).rows.clone().unwrap();
+    run(&mut s, "file.save", json!({"path": folder.path("open.sc")}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "file.save_as", json!({"path": folder.path("closed.sc")}));
+    for file in ["open.sc", "closed.sc"] {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": folder.path(file)}));
+        opens_with_its_picture(&mut opened, &drawing, sheet, &before, &rows, file);
+    }
+    let mut opened = Session::default();
+    let mut steps = crate::OpenSteps::start(&json!({"path": folder.path("open.sc")}), Default::default()).unwrap().expect("opened in steps");
+    while steps.step() {}
+    steps.finish(&mut opened).unwrap();
+    opens_with_its_picture(&mut opened, &drawing, sheet, &before, &rows, "a feature at a time");
+}
+
+/// A picture the file kept shows out of date, its pixels meanwhile, and is drawn again when its
+/// bodies look otherwise (a new colour) or its sheet's dpi changed; its lines aren't drawn.
+#[test]
+fn a_shaded_drawing_opened_from_its_file_draws_its_picture_again_when_it_looks_otherwise() {
+    let folder = crate::tests::Folder::new("sheet-pictures-otherwise");
+    let (_, rows, sheet, drawing) = shaded_saved(&folder, "shaded.sc");
+    let recoloured = |s: &mut Session| run(s, "appearance.assign", json!({"bodies": ["Block"], "color": "#20a080"}));
+    let halved = |s: &mut Session| run(s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "dpi": DEFAULT_DPI / 2.0}));
+    for (what, change, before_open) in [("a new colour", &recoloured as &dyn Fn(&mut Session) -> Value, true), ("a new dpi", &halved, false)] {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": folder.path("shaded.sc")}));
+        if before_open {
+            change(&mut s);
+        }
+        run(&mut s, "drawing.open", drawing.clone());
+        if !before_open {
+            change(&mut s);
+        }
+        let first = extract(&mut s, sheet).unwrap();
+        let picture = only_picture(&first);
+        assert!(first.stale.is_empty() && picture.stale && first.drawing_pictures, "{what}: {picture:?}");
+        if before_open {
+            assert_eq!(picture.rows.as_deref(), Some(&*rows), "{what}: the file's pixels show meanwhile");
+        }
+        let after = settled(&mut s, sheet);
+        let picture = only_picture(&after);
+        assert!(!picture.stale && picture.rows.as_deref() != Some(&*rows), "{what}: drawn again");
+        assert_eq!(s.drawing_scenes.projections, 0, "{what}: its lines aren't drawn");
+    }
+}
+
+/// A shaded drawing not opened since its design was keeps its file's picture through a save, as it
+/// keeps its lines: the copy saved opens with it current. The save runs on a copy of the session.
+#[test]
+fn a_shaded_drawing_not_opened_keeps_its_files_picture_through_a_save() {
+    let folder = crate::tests::Folder::new("sheet-pictures-kept");
+    let (before, rows, sheet, drawing) = shaded_saved(&folder, "shaded.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": folder.path("shaded.sc")}));
+    let mut copy = s.scratch_for_save();
+    run(&mut copy, "file.save_as", json!({"path": folder.path("again.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("again.sc")}));
+    opens_with_its_picture(&mut opened, &drawing, sheet, &before, &rows, "saved again unopened");
+}
+
+/// A shaded drawing another Sheet tile shows keeps its picture in the design's file, as the drawing
+/// open does: it opens from the file with its picture current.
+#[test]
+fn a_shaded_drawing_in_another_sheet_tile_keeps_its_picture_in_the_file() {
+    let folder = crate::tests::Folder::new("sheet-pictures-tiles");
+    let (mut s, [(first, first_sheet), (second, second_sheet)]) = two_live_drawing_pages();
+    s.open_drawing = Some(second);
+    let front = s.drawing("test").unwrap().views.iter().find(|v| matches!(v.kind, ViewKind::Base { .. })).unwrap().id;
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "shaded"}}));
+    let before = settled(&mut s, second_sheet);
+    let rows = only_picture(&before).rows.clone().unwrap();
+    s.open_drawing = Some(first);
+    settled(&mut s, first_sheet);
+    assert!(s.drawing_scenes.parked.contains_key(&second), "the second drawing's lines are its tile's");
+    run(&mut s, "file.save", json!({"path": folder.path("tiles.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("tiles.sc")}));
+    opens_with_its_picture(&mut opened, &json!({"drawing": ids::encode(second)}), second_sheet, &before, &rows, "the parked drawing");
+}
+
+/// A picture's entry edited by hand, or made to mislead, is refused, never taken as current: other
+/// looks show the file's pixels out of date until drawn again; a dpi no sheet has, a size one pixel
+/// off, pixel tests past the renderer's limit, or a picture the view doesn't draw keep no pixels at
+/// all. Each is drawn again, its view isn't, and the open never fails.
+#[test]
+fn a_hand_edited_picture_entry_is_refused_not_trusted() {
+    let folder = crate::tests::Folder::new("sheet-pictures-edited");
+    let (before, rows, sheet, drawing) = shaded_saved(&folder, "shaded.sc");
+    let id = ids::decode(drawing["drawing"].as_str().unwrap()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": folder.path("shaded.sc")}));
+    let filed = s.drawing_scenes.filed[&id].clone();
+    let entry: Value = serde_json::from_slice(&filed.entry).unwrap();
+    let picture = &entry["views"][0]["pictures"][0];
+    let edited = |field: &str, value: Value| {
+        let mut entry = entry.clone();
+        entry["views"][0]["pictures"][0][field] = value;
+        solidcraft_io::FiledSheet { entry: Arc::from(serde_json::to_vec(&entry).unwrap()), ..filed.clone() }
+    };
+    let [width, height] = [picture["size"][0].as_u64().unwrap(), picture["size"][1].as_u64().unwrap()];
+    let cases = [
+        ("other looks", edited("looks", json!(picture["looks"].as_u64().unwrap() ^ 1)), true),
+        ("a dpi of 0", edited("dpi", json!(0.0)), false),
+        ("a negative dpi", edited("dpi", json!(-150.0)), false),
+        ("a huge dpi", edited("dpi", json!(1e308)), false),
+        ("a size one pixel off", edited("size", json!([width + 1, height])), false),
+        ("pixel tests past the limit", edited("tests", json!(u64::MAX)), false),
+        ("a picture the view doesn't draw", edited("source", json!(picture["source"].as_u64().unwrap() ^ 1)), false),
+    ];
+    for (case, filed, shown) in cases {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": folder.path("shaded.sc")}));
+        s.drawing_scenes.filed.insert(id, filed);
+        run(&mut s, "drawing.open", drawing.clone());
+        let first = extract(&mut s, sheet).unwrap();
+        let picture = only_picture(&first);
+        assert!(first.stale.is_empty() && picture.stale, "{case}: {picture:?}");
+        assert_eq!(picture.rows.is_some(), shown, "{case}");
+        let after = settled(&mut s, sheet);
+        assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 0), "{case}");
+        assert_eq!(only_picture(&after).rows.as_deref(), Some(&*rows), "{case}");
+    }
+}
+
+/// A shaded drawing closed and opened again with its bodies looking as they did shows its kept
+/// pixels current, and draws nothing: not its view, and not its picture.
+#[test]
+fn a_reopened_drawing_draws_no_picture_when_its_bodies_look_the_same() {
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    let before = settled(&mut s, sheet);
+    let rows = only_picture(&before).rows.clone().unwrap();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.open", drawing);
+    let reopened = extract(&mut s, sheet).unwrap();
+    assert!(!only_picture(&reopened).stale && !reopened.drawing_pictures, "{:?}", only_picture(&reopened));
+    let after = settled(&mut s, sheet);
+    assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 0));
+    assert!(Arc::ptr_eq(only_picture(&after).rows.as_ref().unwrap(), &rows), "the picture was drawn again");
+}
+
 /// The lines kept at a close come back numbered from the reopened cache's serial, which starts over:
 /// so a view drawn again after the reopen never gets back the number it has in the scene assembled
 /// then, and the sheet shows its new lines, not that scene again. The front view is drawn as many

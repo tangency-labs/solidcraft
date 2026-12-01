@@ -76,8 +76,8 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
@@ -120,7 +120,7 @@ pub mod fill;
 #[path = "drawing_scene_kept.rs"]
 mod kept;
 use kept::{Kept, KeptFill, KeptLines, KeptSketch};
-use solidcraft_io::SheetLines;
+use solidcraft_io::{PictureData, SheetLines, SheetPixels};
 pub mod sketch;
 use marks::Mark;
 #[path = "drawing_scene_marks.rs"]
@@ -2537,11 +2537,29 @@ impl Pixels {
     fn current(&self, now: &DrawnFrom) -> bool {
         self.from.same(now)
     }
+
+    /// Picture `source`'s pixels for the design's file to keep, when they were drawn for the view's
+    /// drawing numbered `serial`, from looks that have a number, at a dpi; none for pixels that
+    /// couldn't be drawn.
+    fn for_file(&self, source: u64, serial: u64) -> Option<SheetPixels> {
+        let (Ok(rows), Some(dpi), Some(looks)) = (&self.rows, self.from.dpi, self.from.looks.digest()) else { return None };
+        (self.from.serial == serial).then(|| SheetPixels {
+            source,
+            looks,
+            dpi,
+            tests: self.tests,
+            size: [self.grid.width, self.grid.height],
+            data: PictureData::Rows(rows.clone()),
+        })
+    }
 }
 
 /// What a picture's pixels are drawn from: its view's drawing (by serial, which holds the picture's
 /// rectangle), the bodies' looks, and the dpi of the sheet the page shows, which sets its grid. The
 /// one rule for whether pixels, a picture being drawn or one asked for are still the ones wanted.
+/// Two copies of the looks are the same looks when their numbers are ([`Looks::digest`]): a drawing
+/// opened again, from memory or from the design's file, finds its pixels current when its bodies
+/// look as they did.
 #[derive(Clone, Debug)]
 struct DrawnFrom {
     serial: u64,
@@ -2558,7 +2576,8 @@ impl DrawnFrom {
     }
 
     fn same(&self, other: &DrawnFrom) -> bool {
-        self.serial == other.serial && Arc::ptr_eq(&self.looks, &other.looks) && self.dpi == other.dpi
+        let looks = Arc::ptr_eq(&self.looks, &other.looks) || self.looks.digest().is_some_and(|a| other.looks.digest() == Some(a));
+        self.serial == other.serial && self.dpi == other.dpi && looks
     }
 }
 
@@ -2569,31 +2588,47 @@ fn dpi_now(s: &Session) -> Option<f64> {
 }
 
 /// How the bodies of a world state stand and look in a picture: each body's geometry key and its
-/// colours, in the world state's order. Pictures drawn from equal looks are the same pixels. None,
+/// colours, in the world state's order. Pictures drawn from equal looks are the same pixels. No rows,
 /// equal to no other, when a body's geometry has no key or the bodies couldn't be read.
-#[derive(Debug)]
-struct Looks(Option<Vec<(u64, Look)>>);
+#[derive(Debug, Default)]
+struct Looks {
+    rows: Option<Vec<(u64, Look)>>,
+    /// The rows as a number, worked out once; for looks a design's file kept, the number alone.
+    digest: OnceLock<Option<u64>>,
+}
 
 /// A body's colours in a picture, as [`ProductScene`] gives them.
 type Look = ([u8; 3], f64, Option<OpaqueSurface>, Option<Transmission>, Vec<FaceAppearance>);
 
 impl PartialEq for Looks {
     fn eq(&self, other: &Looks) -> bool {
-        matches!((&self.0, &other.0), (Some(a), Some(b)) if a == b)
+        matches!((&self.rows, &other.rows), (Some(a), Some(b)) if a == b)
     }
 }
 
 impl Looks {
     /// `scene`'s, the bodies of world state `state` in its order.
     fn of(state: &ModelState, scene: Option<&ProductScene>) -> Looks {
-        let Some(scene) = scene.filter(|scene| scene.meshes.len() == state.bodies.len()) else { return Looks(None) };
+        let Some(scene) = scene.filter(|scene| scene.meshes.len() == state.bodies.len()) else { return Looks::default() };
         let look = |(body, mesh): (&solidcraft_doc::ModelBody, &solidcraft_render::ProductMesh)| {
             // Every field named, so a field the renderer gains stops the build here, to be decided: the
             // name never changes pixels, and the geometry key stands for the mesh.
             let solidcraft_render::ProductMesh { name: _, mesh: _, color, opacity, surface, transmission, faces } = mesh;
             Some((body.geometry_key()?, (*color, *opacity, *surface, *transmission, faces.clone())))
         };
-        Looks(state.bodies.iter().zip(&scene.meshes).map(look).collect())
+        Looks { rows: state.bodies.iter().zip(&scene.meshes).map(look).collect(), digest: OnceLock::new() }
+    }
+
+    /// Looks a design's file kept, as the number it kept ([`Looks::digest`]): equal to looks now
+    /// with that number, never to rows ([`PartialEq`]).
+    fn filed(digest: u64) -> Looks {
+        Looks { rows: None, digest: OnceLock::from(Some(digest)) }
+    }
+
+    /// The rows as a number ([`kept::number`]): the same in every run of one build, the only build
+    /// that reads a file's. None with no rows.
+    fn digest(&self) -> Option<u64> {
+        *self.digest.get_or_init(|| self.rows.as_ref().map(|rows| kept::number(rows)))
     }
 }
 
@@ -2736,7 +2771,9 @@ impl Cache {
     /// finds it shows the same, and each dimension is read again once its view is up to date (its
     /// `view_serial`, from before the close, never matches its view's new one either). A held drawing
     /// draws neither, so it shows them as they were. Lines none kept in this session since it opened
-    /// come from the design's file, if it kept any ([`kept::from_file`]).
+    /// come from the design's file, if it kept any ([`kept::from_file`]). Pixels drawn for a view's
+    /// lines take the lines' new number: they are current again once the view is, when the bodies
+    /// look as they did and the sheet's dpi is the same ([`DrawnFrom::same`]).
     fn take_kept(&mut self, d: &Drawing) {
         let filed = self.filed.remove(&d.id);
         let kept = match filed {
@@ -2746,7 +2783,10 @@ impl Cache {
         let Kept { views, dimensions, sketches, fills } = kept;
         for (id, mut entry) in views {
             self.serial += 1;
-            entry.serial = self.serial;
+            let was = std::mem::replace(&mut entry.serial, self.serial);
+            for pixels in entry.pixels.values_mut().filter(|pixels| pixels.from.serial == was) {
+                pixels.from.serial = entry.serial;
+            }
             self.views.insert(id, entry);
         }
         for (id, mut entry) in dimensions {
@@ -3811,7 +3851,7 @@ fn bodies(s: &mut Session, state: &Arc<ModelState>) -> (std::result::Result<Arc<
     if let (Err(why), Some(was)) = (&scene, &s.drawing_scenes.bodies) {
         return (Err(why.clone()), was.looks.clone());
     }
-    let looks = copy.world_state().map_or(Looks(None), |placed| Looks::of(&placed, scene.as_ref().ok()));
+    let looks = copy.world_state().map_or_else(Looks::default, |placed| Looks::of(&placed, scene.as_ref().ok()));
     let looks = match &s.drawing_scenes.bodies {
         Some(was) if *was.looks == looks => was.looks.clone(),
         _ => Arc::new(looks),
