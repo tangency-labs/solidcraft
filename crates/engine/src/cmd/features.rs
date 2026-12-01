@@ -5486,13 +5486,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             let st = s.model.state();
             let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
             for id in &ids {
-                if !ss.sketch.points.iter().any(|q| &q.id == id) {
+                if ss.sketch.point_by_ref(id).is_none() {
                     return Err(bad(cmd, format!("no point `{id}` in the sketch")));
                 }
             }
             let n = ss.plane.normal();
-            let first =
-                ids.first().and_then(|id| ss.sketch.points.iter().find(|q| &q.id == id)).map(|q| ss.plane.to_world(q.pos)).unwrap_or_default();
+            let first = ids.first().and_then(|id| ss.sketch.point_by_ref(id)).map(|q| ss.plane.to_world(q.pos)).unwrap_or_default();
             let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
             // A Single hole at one sketch point (#2110): it follows the point, drilled into the
             // face there rather than across the sketch.
@@ -6529,7 +6528,7 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
         // A sketch point closes the loft to an apex.
         if let Some(pt) = str_(sec, "point") {
             let st = s.model.state();
-            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.points.iter().any(|q| q.id == pt)) {
+            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.point_by_ref(pt).is_some()) {
                 return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
             }
             sections.push(solidcraft_doc::LoftSection {

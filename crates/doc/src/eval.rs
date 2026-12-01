@@ -12627,8 +12627,7 @@ fn ray_face(b: &ModelBody, o: Vec3, d: Vec3) -> Option<(f64, usize)> {
 /// None when the sketch or a point is not there.
 pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip: bool) -> Option<Vec3> {
     let ss = st.sketch(sketch)?;
-    let spots: Vec<Vec3> =
-        ids.iter().map(|id| ss.sketch.points.iter().find(|p| &p.id == id).map(|p| ss.plane.to_world(p.pos))).collect::<Option<_>>()?;
+    let spots: Vec<Vec3> = ids.iter().map(|id| ss.sketch.point_by_ref(id).map(|p| ss.plane.to_world(p.pos))).collect::<Option<_>>()?;
     let dir = sketch_hole_dir(st, spots.iter().copied(), ss.plane.normal(), &[]);
     Some(if flip { -dir } else { dir })
 }
@@ -12751,7 +12750,7 @@ fn in_hole_scope(scope: &[String], b: &ModelBody) -> bool {
 fn hole_points_gone<'a>(st: &ModelState, f: &'a Feature) -> Vec<&'a str> {
     let FeatureKind::Hole { points: Some(sp), .. } = &f.kind else { return Vec::new() };
     let Some(ss) = st.sketch(sp.sketch.0).filter(|_| !sp.single) else { return Vec::new() };
-    sp.ids.iter().filter(|id| !ss.sketch.points.iter().any(|p| &p.id == *id)).map(String::as_str).collect()
+    sp.ids.iter().filter(|id| ss.sketch.point_by_ref(id).is_none()).map(String::as_str).collect()
 }
 
 /// Ids in backticks, comma-separated.
@@ -12770,7 +12769,7 @@ fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::Solved
         .ids
         .iter()
         .filter_map(|id| {
-            let p = sketch.sketch.points.iter().find(|p| &p.id == id)?;
+            let p = sketch.sketch.point_by_ref(id)?;
             Some(HoleSpot { at: sketch.plane.to_world(p.pos), point: Some(id) })
         })
         .take(limit)
@@ -12926,7 +12925,7 @@ fn single_hole_position(
     let Some(sp) = points else { return hole_position(vals, position, at) };
     let ss = st.sketch(sp.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sp.sketch)))?;
     let id = sp.ids.first().ok_or_else(|| DocError::Invalid("a Single hole needs its sketch point".into()))?;
-    let p = ss.sketch.points.iter().find(|p| &p.id == id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
+    let p = ss.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("sketch point `{id}`")))?;
     Ok(ss.plane.to_world(p.pos))
 }
 
@@ -15492,7 +15491,7 @@ fn feature_tools_with_constructor(
             refuse_loft_holes(r)?;
             let ps = st.sketch(pt.sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {}", pt.sketch)))?;
             let id = pt.point.as_deref().unwrap_or_default();
-            let q = ps.sketch.points.iter().find(|p| p.id == id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
+            let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
             let apex = ps.plane.to_world(q.pos);
             let body = if rails.is_empty() {
                 kernel::loft_to_point(&ss.plane, &r.outer, apex)?

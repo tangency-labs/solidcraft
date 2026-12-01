@@ -281,8 +281,8 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
             let Some(i) = sp.ids.iter().position(|x| x == id) else {
                 return Ok(Resolution::Lost { reason: format!("feature {} drills no hole at point `{}`", f.id, id.escape_debug()) });
             };
-            let present = sketch_points(doc, sp.sketch.0);
-            if !present.contains(id.as_str()) {
+            let present = |id: &str| has_point(doc, sp.sketch.0, id);
+            if !present(id.as_str()) {
                 return Ok(Resolution::Lost { reason: format!("point `{}` is gone from sketch {}", id.escape_debug(), sp.sketch.0) });
             }
             // A Single hole drills at its first point only.
@@ -292,7 +292,7 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
             }
             // The feature drills only the points still in its sketch (#8087), so its hole is this point's
             // place among those.
-            sp.ids[..i].iter().filter(|x| present.contains(x.as_str())).count()
+            sp.ids[..i].iter().filter(|x| present(x.as_str())).count()
         }
         (None, Some(_)) => return Err(DocError::Invalid(format!("feature {} is placed by position: it takes no `point`", f.id))),
         (None, None) => 0,
@@ -382,12 +382,10 @@ fn other_item(doc: &Document, id: u64) -> Option<&'static str> {
     .find_map(|(kind, is)| is.then_some(kind))
 }
 
-/// The ids of the points the sketch feature `sketch` has now: none when it is no sketch.
-fn sketch_points(doc: &Document, sketch: u64) -> BTreeSet<&str> {
-    match doc.feature(sketch).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { sketch, .. }) => sketch.points.iter().map(|p| p.id.as_str()).collect(),
-        _ => BTreeSet::new(),
-    }
+/// Whether the sketch feature `sketch` has the point `id` names now, as the Hole's evaluation
+/// finds it (#24862); false when it is no sketch.
+fn has_point(doc: &Document, sketch: u64, id: &str) -> bool {
+    matches!(doc.feature(sketch).map(|f| &f.kind), Some(FeatureKind::Sketch { sketch, .. }) if sketch.point_by_ref(id).is_some())
 }
 
 /// Hole `index` of the Hole feature `f`, drilled into `before`, made in `own` (the model just

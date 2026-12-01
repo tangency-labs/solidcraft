@@ -2935,6 +2935,13 @@ impl Sketch {
         Self::curve_point(self.curves.get(self.curve_index(cid)?)?, role)
     }
 
+    /// The point a reference names, read as [`Sketch::resolve_point`] reads it. A point that a
+    /// coincident constraint merged into another keeps its id through its curve (`c1.center`), so
+    /// features naming sketch points find it as the sketch commands do (#24862).
+    pub fn point_by_ref(&self, r: &str) -> Option<&SPoint> {
+        self.points.get(self.resolve_point(r)?)
+    }
+
     /// The point a role (`start`, `end`, `center`, `major` or `apex`) names on a curve. A reversed
     /// curve swaps its start and end, so they keep their as-drawn meaning.
     pub(crate) fn curve_point(c: &Curve, role: &str) -> Option<usize> {
