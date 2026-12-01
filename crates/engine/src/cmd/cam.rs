@@ -9,7 +9,7 @@
 //! returns the kinematic and B-rep measurement report.
 
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::Vec2;
 use solidcraft_kernel::cam::{
     CamSpec, CamStage, DEFAULT_SAMPLES_PER_STAGE, LiftLaw, MAX_RADIUS, MAX_SAMPLES_PER_STAGE, MAX_STAGES, MIN_SAMPLES_PER_STAGE,
 };
