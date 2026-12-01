@@ -128,19 +128,31 @@ fn the_loose_pieces_choice_sends_only_the_keys_it_reads() {
     let mut h = with_box();
     open(&mut h);
     assert!(shown("Loose pieces") && !shown("Smallest piece kept"));
-    let p = { let k = form(&mut h).clone(); params(&h.app, &k, &[]) }.unwrap();
+    let p = {
+        let k = form(&mut h).clone();
+        params(&h.app, &k, &[])
+    }
+    .unwrap();
     assert!(p.get("loose").is_none() && p.get("loose_area").is_none(), "{p}");
     form(&mut h).loose = 2;
     h.frames(2);
     assert!(!shown("Smallest piece kept"));
-    let p = { let k = form(&mut h).clone(); params(&h.app, &k, &[]) }.unwrap();
+    let p = {
+        let k = form(&mut h).clone();
+        params(&h.app, &k, &[])
+    }
+    .unwrap();
     assert_eq!(p["loose"], "drop_all");
     assert!(p.get("loose_area").is_none(), "{p}");
     form(&mut h).loose = 1;
     form(&mut h).loose_area = "2.5 cm²".into();
     h.frames(2);
     assert!(shown("Smallest piece kept"));
-    let p = { let k = form(&mut h).clone(); params(&h.app, &k, &[]) }.unwrap();
+    let p = {
+        let k = form(&mut h).clone();
+        params(&h.app, &k, &[])
+    }
+    .unwrap();
     assert_eq!((p["loose"].clone(), p["loose_area"].clone()), (json!("drop_below"), json!(250.0)));
     form(&mut h).loose_area = "lots".into();
     assert!(matches!({ let k = form(&mut h).clone(); params(&h.app, &k, &[]) }, Err(Problem::Field(e)) if e.starts_with("Smallest piece kept:")));
