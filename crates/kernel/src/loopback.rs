@@ -625,6 +625,7 @@ mod tests {
     #[test]
     fn a_registered_kernel_sweeps_and_lofts() {
         use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_geom::prelude::*;
         let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
         let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0)]);
         let region = Region2 { outer: square.clone(), holes: Vec::new() };
