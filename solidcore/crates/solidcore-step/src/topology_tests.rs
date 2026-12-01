@@ -6173,3 +6173,114 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
 }
+
+#[test]
+fn fast_shell_volume_positive_decides_outward_and_inward_solids_and_curved_shapes() {
+    // 1. Outward box far from origin: fast path decides positive without fallback.
+    let mut w = W::default();
+    let lo = [100_000.0, -200_000.0, 300_000.0];
+    let hi = [100_010.0, -199_980.0, 300_030.0];
+    let faces = box_faces(&mut w, lo, hi, BoxStyle::default(), &mut |_, _| Vec::new());
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('far_cube',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 0), Some(true));
+    assert!(!s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
+
+    // Flipping every face's side turns the volume negative and is detected directly by fast path.
+    let mut inward = s.brep.clone();
+    let Shell::Faces { faces: shell_faces, .. } = &mut inward.shells[0] else { panic!("face shell") };
+    for side in shell_faces {
+        side.forward = !side.forward;
+    }
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&inward, 0), Some(false));
+
+    // 2. Curved cylinder: outward and inside-out (#21738) both hit the fast path accurately.
+    let cyl_step = |inward_shell: bool| {
+        let mut w = W::default();
+        let c = cylinder(&mut w, [1.0, 2.0], 5.0, [0.0, 10.0]);
+        let side_face = side(&mut w, &c, true);
+        let ob = w.oe(c.circles[0], false);
+        let bottom_bound = w.bound(&[ob], true, true);
+        let bottom_plane = w.plane([1.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let bottom = w.face(&[bottom_bound], bottom_plane, false);
+        let ot = w.oe(c.circles[1], true);
+        let top_bound = w.bound(&[ot], true, true);
+        let top_plane = w.plane([1.0, 2.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top = w.face(&[top_bound], top_plane, true);
+        let shell = closed_shell(&mut w, &[bottom, side_face, top]);
+        let shell_ref = if inward_shell { w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)")) } else { shell };
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('cyl',#{shell_ref})"));
+        w.file(&[solid])
+    };
+
+    let out_cyl = one_solid(&cyl_step(false));
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&out_cyl.brep, 0), Some(true));
+    assert!(!out_cyl.notes.iter().any(|n| n.contains("turned outward")), "{:?}", out_cyl.notes);
+
+    let in_cyl = one_solid(&cyl_step(true));
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&in_cyl.brep, 0), Some(true));
+    assert!(in_cyl.notes.iter().any(|n| n.contains("turned outward")), "{:?}", in_cyl.notes);
+    faces_away(&in_cyl.brep, 0, |p| [1.0, 2.0, p[2].clamp(1.0, 9.0)]);
+}
+
+#[test]
+fn fast_shell_volume_positive_decides_voids_in_multi_shell_solid() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    // Void written facing out of its cavity (.T. over outward shell): reader must turn the void
+    // inward so its faces face into the cavity (#3730).
+    let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.T.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 0), Some(true));
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 1), Some(false));
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let volume = body.mass_properties(1e-9).unwrap().volume;
+    assert!((volume - (1000.0 - 8.0)).abs() < 1e-6, "{volume}");
+}
+
+#[test]
+fn fast_shell_volume_positive_returns_none_on_inconclusive_or_degenerate_shells() {
+    let s = one_solid(&cube(BoxStyle::default()));
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 0), Some(true));
+
+    // 1. Tolerance larger than the box's dimensions makes gap flux dominate volume: inconclusive.
+    let mut huge_tol = s.brep.clone();
+    huge_tol.tolerance = 100.0;
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&huge_tol, 0), None);
+    // Fallback to certified enclosure still certifies the true volume sign.
+    assert!(crate::kernel::shell_volume_positive(&huge_tol, 0).unwrap());
+
+    // 2. Open shell (missing one face): unbalanced edges -> None.
+    let mut open = s.brep.clone();
+    let Shell::Faces { faces, .. } = &mut open.shells[0] else { panic!("face shell") };
+    faces.pop();
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&open, 0), None);
+
+    // 3. Collapsed / zero-volume shell (all vertices z = 0): |V| == 0 <= margin -> None.
+    let mut flat = s.brep.clone();
+    for v in &mut flat.vertices {
+        v.point[2] = 0.0;
+    }
+    for f in &mut flat.faces {
+        if let solidcore_record::brep::Surface::Plane { origin, u_axis, v_axis } = &mut f.surface {
+            origin[2] = 0.0;
+            u_axis[2] = 0.0;
+            v_axis[2] = 0.0;
+        }
+    }
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&flat, 0), None);
+
+    // 4. Large UV loop closure gap: rejected to fallback -> None.
+    let mut uv_jump = s.brep.clone();
+    if let Loop::Edges { edges } = &mut uv_jump.faces[0].loops[0]
+        && let Curve2::Spline { points, .. } = &mut edges[0].pcurve
+    {
+        points[0][0] += 50.0;
+    }
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&uv_jump, 0), None);
+}

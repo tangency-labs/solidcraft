@@ -87,6 +87,14 @@ pub(crate) const MAX_NAMED_FAILURES: usize = 64;
 /// margin, as a vertex's.
 pub(crate) const EDGE_GAP_MARGIN: f64 = 1.5;
 
+/// Fast, sound common-case volume-sign check for one closed shell of `record`: `Some(true)` if
+/// proved positive beyond conservative quadrature, tolerance-gap, and floating-point bounds;
+/// `Some(false)` if proved negative; `None` when inconclusive.
+#[must_use]
+pub fn fast_shell_volume_positive(record: &Brep, shell: usize) -> Option<bool> {
+    crate::kernel::fast_shell_volume_positive(record, shell)
+}
+
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
 pub struct Solid {
@@ -1371,17 +1379,23 @@ impl<'t> Assembly<'t> {
             // the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say so: some
             // exporters write .F. over a shell already facing into the cavity (#3730), SolidCraft
             // .T.; read by the flag, such a void added its cavity's volume to the solid's.
-            // Certify each shell's volume sign via the kernel's translation-invariant interval
-            // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
-            // sign cannot be certified is left as read, and with it the body where the outer
-            // shell's is not.
+            // Try the fast centred divergence-theorem check first, falling back to the kernel's
+            // translation-invariant interval enclosure (`shell_volume_positive`) when
+            // inconclusive (#23913, #24948). A shell whose sign cannot be certified is left as
+            // read, and with it the body where the outer shell's is not.
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
-                let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
-                    if cavity {
-                        continue;
+                let positive = match crate::kernel::fast_shell_volume_positive(&brep, shell) {
+                    Some(positive) => positive,
+                    None => {
+                        let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
+                            if cavity {
+                                continue;
+                            }
+                            break;
+                        };
+                        positive
                     }
-                    break;
                 };
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };

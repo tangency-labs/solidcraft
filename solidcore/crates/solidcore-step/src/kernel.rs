@@ -168,6 +168,8 @@ impl SurfaceEval {
     }
 }
 
+pub(crate) use crate::fast_volume::fast_shell_volume_positive;
+
 /// The sign of one closed shell, certified by the kernel's volume enclosure.
 /// No numerical estimate decides a repaired shell's absolute direction.
 pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {

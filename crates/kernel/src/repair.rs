@@ -358,6 +358,12 @@ fn turned_outward(body: &Body) -> Option<Body> {
     if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
         return None;
     }
+    // Fast path (#24948): if the single closed shell's volume is already proved positive beyond
+    // conservative quadrature, gap, and rounding bounds, flipping its faces would yield a
+    // negative volume that can never pass `check_solid()`, so no certified check is needed.
+    if solidcore_step::assembly::fast_shell_volume_positive(r, 0) == Some(true) {
+        return None;
+    }
     let failed = body.ops_body()?.0.check_solid().err()?.not_solid_test()?;
     if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
         return None;
@@ -883,5 +889,25 @@ mod tests {
         assert!(matches!(err, KernelError::Repair(RepairRefusal::GapRepairRefused { .. })), "expected typed GapRepairRefused, got {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("could not be certified within repair limit"), "expected gap refusal reason in error: {msg}");
+    }
+
+    #[test]
+    fn fast_orientation_check_skips_outward_and_turns_inside_out_curved_solid() {
+        let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        assert_eq!(solidcore_step::assembly::fast_shell_volume_positive(cyl.record(), 0), Some(true));
+        assert_eq!(repair(&cyl, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
+
+        let r = cyl.record();
+        let all_turned: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, true)).collect();
+        let inside_out = crate::surfaces::taken(&cyl, r, &all_turned).unwrap();
+        assert_eq!(solidcore_step::assembly::fast_shell_volume_positive(inside_out.record(), 0), Some(false));
+
+        let (fixed, report) = repair(&inside_out, &opts).unwrap();
+        assert!(report.reoriented && report.changed(), "{report:?}");
+        assert!((measure(&fixed).unwrap().volume - 250.0 * std::f64::consts::PI).abs() < 1e-4);
+        assert_eq!(fixed.classify_point(Vec3::new(0.0, 0.0, 5.0)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(fixed.classify_point(Vec3::new(20.0, 0.0, 5.0)).unwrap(), crate::PointClass::Outside);
+        assert_eq!(repair(&fixed, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
     }
 }
