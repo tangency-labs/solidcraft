@@ -1594,7 +1594,12 @@ pub fn loft_sheet_with_rails_joined(sections: &[(Plane, Vec<Seg2>)], joins: &[Ve
 
 /// [`loft_sheet_with_rails_joined`] as designs saved before it faced its faces built it: each wall
 /// along the normal of the surface SMLib skins it with, whichever way the sections run.
-pub fn loft_sheet_with_rails_legacy_sides(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+pub fn loft_sheet_with_rails_legacy_sides(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+) -> Result<Body> {
     lofted_sheet(sections, Some(joins), rails, fit, false)
 }
 
@@ -1720,7 +1725,13 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, ra
     }
 }
 
-fn lofted_sheet_space(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]>, rails: &[Vec<Vec3>], fit: crate::RailFit, faced: bool) -> Result<Body> {
+fn lofted_sheet_space(
+    sections: &[SpaceLoftSection],
+    joins: Option<&[Vec<bool>]>,
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    faced: bool,
+) -> Result<Body> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
     }
@@ -1818,18 +1829,20 @@ fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>)
             .collect();
     };
     // One flag per segment, in the numbering's order: section after section as given.
-    let flat: Vec<bool> =
-        sections.iter().enumerate().flat_map(|(k, (_, c))| (0..c.len()).map(move |i| joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false))).collect();
+    let flat: Vec<bool> = sections
+        .iter()
+        .enumerate()
+        .flat_map(|(k, (_, c))| (0..c.len()).map(move |i| joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false)))
+        .collect();
     let matched = crate::build::loft_numbered_runs(&numbered, reversed, false, Some(&flat))?;
     let given = matched
         .iter()
         .map(|(plane, l, j)| {
-            let pieces = l
-                .lp
-                .segs
-                .iter()
-                .map(|s| Ok(crate::loft_rails::loft_curve(&crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)?)))
-                .collect::<Result<Vec<_>>>()?;
+            let pieces =
+                l.lp.segs
+                    .iter()
+                    .map(|s| Ok(crate::loft_rails::loft_curve(&crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)?)))
+                    .collect::<Result<Vec<_>>>()?;
             Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: j.clone() })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1838,7 +1851,10 @@ fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>)
         .into_iter()
         .zip(runs)
         .map(|((plane, l, _), runs)| {
-            let numbers = runs.iter().map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect()).collect();
+            let numbers = runs
+                .iter()
+                .map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect())
+                .collect();
             let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
             crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs }
         })
@@ -1872,7 +1888,8 @@ fn open_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -
                 segs.splice(i..=i, [(a, n), (c, n)]);
             }
         }
-        let mut joined: Vec<bool> = (0..segs.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
+        let mut joined: Vec<bool> =
+            (0..segs.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
         let ends = |c: &[(Seg2, usize)]| c.first().zip(c.last()).map(|(f, l)| (plane.to_world(f.0.start()), plane.to_world(l.0.end())));
         if let (Some((ps, pe)), Some((s, e))) = (prev, ends(&segs))
             && s.dist(ps) + e.dist(pe) > s.dist(pe) + e.dist(ps)
@@ -1917,7 +1934,10 @@ fn reversed_joins(joined: &[bool]) -> Vec<bool> {
 fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)], tangent: bool) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
     let given: Vec<solidcore_ops::sweep::LoftRunSection> = sections
         .iter()
-        .map(|(curves, joins)| solidcore_ops::sweep::LoftRunSection { pieces: curves.iter().map(crate::loft_rails::loft_curve).collect(), joins: joins.clone() })
+        .map(|(curves, joins)| solidcore_ops::sweep::LoftRunSection {
+            pieces: curves.iter().map(crate::loft_rails::loft_curve).collect(),
+            joins: joins.clone(),
+        })
         .collect();
     solidcore_ops::sweep::loft_runs(&given, false, tangent).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))
 }
@@ -1953,7 +1973,8 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                     let c = crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)?;
                     items.push((c, Some(*s), offset + i));
                 }
-                let joined = (0..segs.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
+                let joined =
+                    (0..segs.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
                 offset += segs.len();
                 raw.push(Raw { plane: Some(*plane), items, joined });
             }
@@ -2901,7 +2922,8 @@ mod tests {
             assert!(n.dot(out) > 0.999, "{a:?} to {b:?}: {n:?}");
         }
         let legacy =
-            loft_sheet_with_rails_legacy_sides(&[(at(0.0), circle(10.0, TAU)), (at(20.0), circle(6.0, TAU))], &[], &[], crate::RailFit::Scale).unwrap();
+            loft_sheet_with_rails_legacy_sides(&[(at(0.0), circle(10.0, TAU)), (at(20.0), circle(6.0, TAU))], &[], &[], crate::RailFit::Scale)
+                .unwrap();
         assert!(normal(&legacy, on_cone).dot(out) < -0.999);
         let line = |a: f64, b: f64| Seg2::Line { a: Vec2::new(a, 0.0), b: Vec2::new(b, 0.0) };
         for (first, side) in [(line(0.0, 10.0), -1.0), (line(10.0, 0.0), 1.0)] {

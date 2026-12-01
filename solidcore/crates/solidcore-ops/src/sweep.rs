@@ -1717,8 +1717,13 @@ pub use solidcore::sweep::loft_sections::runs::{
 /// # Errors
 /// [`Error::Argument`] for an empty section, a curve that is not a valid clamped NURBS curve, a
 /// run's joint with no speed on one side, or closed sections with different numbers of runs.
-pub fn loft_runs(sections: &[LoftRunSection], closed: bool, tangent_joints: bool) -> Result<Vec<Vec<LoftRun>>> {
-    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints).map_err(argument_or_status)
+pub fn loft_runs(
+    sections: &[LoftRunSection],
+    closed: bool,
+    tangent_joints: bool,
+) -> Result<Vec<Vec<LoftRun>>> {
+    solidcore::sweep::loft_sections::runs::loft_runs(sections, closed, tangent_joints)
+        .map_err(argument_or_status)
 }
 
 /// Pieces end to end joined into the one B-spline they are, exactly (the kernel's

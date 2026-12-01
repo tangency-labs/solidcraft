@@ -3116,22 +3116,8 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
     let three_sections: Vec<(&str, Value)> = small.iter().chain(&high).chain(&low).chain(&trim).cloned().collect();
     let two_sections: Vec<(&str, Value)> = small.iter().chain(&high).cloned().collect();
     let cases = [
-        (
-            "A",
-            three_sections,
-            three,
-            (196.0, 50.0),
-            ("solid.extrude", leg_trim),
-            None,
-        ),
-        (
-            "B",
-            two_sections,
-            two,
-            (80.0, 60.0),
-            ("solid.box", leg_box),
-            Some(-10.0),
-        ),
+        ("A", three_sections, three, (196.0, 50.0), ("solid.extrude", leg_trim), None),
+        ("B", two_sections, two, (80.0, 60.0), ("solid.box", leg_box), Some(-10.0)),
     ];
     for (case, steps, loft, (far, far_foot), (tool, params), floor) in cases {
         let lofted = || {

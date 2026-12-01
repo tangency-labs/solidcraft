@@ -81,9 +81,9 @@ pub(crate) struct Draft {
 #[cfg(test)]
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_joined, loft_many_rails,
-    loft_to_point, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw,
-    screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_joined,
+    loft_many_rails, loft_to_point, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve,
+    screw, screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -2658,8 +2658,18 @@ mod imp {
             .iter()
             .zip(section_runs(sections)?)
             .map(|((pl, ps), runs)| {
-                let numbers =
-                    runs.iter().map(|r| r.pieces.iter().filter_map(|i| ps.get(*i)).flat_map(|x| x.numbers.iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect()).collect();
+                let numbers = runs
+                    .iter()
+                    .map(|r| {
+                        r.pieces
+                            .iter()
+                            .filter_map(|i| ps.get(*i))
+                            .flat_map(|x| x.numbers.iter().copied())
+                            .collect::<BTreeSet<usize>>()
+                            .into_iter()
+                            .collect()
+                    })
+                    .collect();
                 let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
                 Ok(crate::loft_rails::Section { plane: Some(*pl), curves, numbers, segs: ps.iter().map(|x| x.seg).collect() })
             })
@@ -2773,7 +2783,13 @@ mod imp {
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
     /// ([`railed_skin`]), capped into a solid.
-    pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit, runs: bool) -> Result<Body> {
+    pub(crate) fn loft_many_rails(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        runs: bool,
+    ) -> Result<Body> {
         loft_roles(body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true)?, "loft")?, sections, first)
     }
 

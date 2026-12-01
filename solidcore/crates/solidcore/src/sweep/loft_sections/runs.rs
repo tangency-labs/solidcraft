@@ -52,7 +52,7 @@
 //! Deviations: none. Sizes are bounded by [`MAX_DEGREE`] and [`MAX_SPANS`].
 
 use crate::error::{Result, SolidError};
-use crate::math::{det, EFF_ZERO_RAD, Vec3};
+use crate::math::{det, Vec3, EFF_ZERO_RAD};
 use crate::nurbs::crv_basic::Curve as NCurve;
 use crate::nurbs::math::{CPoint, NOW};
 
@@ -117,7 +117,10 @@ fn invalid(reason: &'static str) -> SolidError {
 
 /// A step that cannot fail on checked input (an internal failure, not the input's).
 fn failed(reason: &'static str) -> SolidError {
-    SolidError::PortInvariant { operation: OP, reason }
+    SolidError::PortInvariant {
+        operation: OP,
+        reason,
+    }
 }
 
 type H = [f64; 4];
@@ -164,23 +167,42 @@ fn check(c: &SectionCurve) -> Result<()> {
     let p = c.degree;
     let n = c.points.len();
     if !(1..=MAX_DEGREE).contains(&p) || n <= p || n > MAX_SPANS || c.knots.len() != n + p + 1 {
-        return Err(invalid("a loft section curve's degree, points and knots do not agree"));
+        return Err(invalid(
+            "a loft section curve's degree, points and knots do not agree",
+        ));
     }
-    if c.knots.iter().any(|u| !u.is_finite()) || c.knots.iter().zip(c.knots.iter().skip(1)).any(|(a, b)| b < a) {
-        return Err(invalid("a loft section curve's knots are not finite and increasing"));
+    if c.knots.iter().any(|u| !u.is_finite())
+        || c.knots
+            .iter()
+            .zip(c.knots.iter().skip(1))
+            .any(|(a, b)| b < a)
+    {
+        return Err(invalid(
+            "a loft section curve's knots are not finite and increasing",
+        ));
     }
     let (Some(&a), Some(&b)) = (c.knots.get(p), c.knots.get(n)) else {
         return Err(invalid("a loft section curve's knots do not span"));
     };
-    let clamped = c.knots.iter().take(p + 1).all(|u| *u == a) && c.knots.iter().skip(n).all(|u| *u == b);
+    let clamped =
+        c.knots.iter().take(p + 1).all(|u| *u == a) && c.knots.iter().skip(n).all(|u| *u == b);
     if !(b > a) || !clamped {
-        return Err(invalid("a loft section curve's knots are not clamped round a span"));
+        return Err(invalid(
+            "a loft section curve's knots are not clamped round a span",
+        ));
     }
     if interior(p, &c.knots).iter().any(|(_, m)| *m > p) {
-        return Err(invalid("a loft section curve has an inner knot more often than its degree"));
+        return Err(invalid(
+            "a loft section curve has an inner knot more often than its degree",
+        ));
     }
-    if c.points.iter().any(|h| !h.iter().all(|x| x.is_finite()) || !(h[3] > 0.0)) {
-        return Err(invalid("a loft section curve's points are not finite or its weights not positive"));
+    if c.points
+        .iter()
+        .any(|h| !h.iter().all(|x| x.is_finite()) || !(h[3] > 0.0))
+    {
+        return Err(invalid(
+            "a loft section curve's points are not finite or its weights not positive",
+        ));
     }
     Ok(())
 }
@@ -216,7 +238,7 @@ fn insert(p: usize, knots: &[f64], points: &[H], u: f64) -> Result<(Vec<f64>, Ve
         out.push(q);
     }
     let mut kn = knots.to_vec();
-    kn.splice(k + 1..k + 1, [u]);
+    kn.splice((k + 1)..=k, [u]);
     Ok((kn, out))
 }
 
@@ -249,9 +271,20 @@ fn beziers(c: &SectionCurve) -> Result<(Vec<Vec<H>>, Vec<f64>)> {
             breaks.push(u);
         }
     }
-    let widths: Vec<f64> = breaks.iter().zip(breaks.iter().skip(1)).map(|(a, b)| b - a).collect();
+    let widths: Vec<f64> = breaks
+        .iter()
+        .zip(breaks.iter().skip(1))
+        .map(|(a, b)| b - a)
+        .collect();
     let spans: Vec<Vec<H>> = (0..widths.len())
-        .map(|j| points.iter().skip(j * p).take(p + 1).copied().collect::<Vec<H>>())
+        .map(|j| {
+            points
+                .iter()
+                .skip(j * p)
+                .take(p + 1)
+                .copied()
+                .collect::<Vec<H>>()
+        })
         .collect();
     if spans.iter().any(|s| s.len() != p + 1) || spans.len() > MAX_SPANS {
         return Err(failed("a loft section curve's spans do not decompose"));
@@ -266,9 +299,22 @@ fn elevated(span: &[H]) -> Vec<H> {
     (0..=p + 1)
         .map(|i| {
             let a = i as f64 / (p + 1) as f64;
-            let before = if i == 0 { [0.0; 4] } else { scaled(at(i - 1), a) };
-            let here = if i > p { [0.0; 4] } else { scaled(at(i), 1.0 - a) };
-            [before[0] + here[0], before[1] + here[1], before[2] + here[2], before[3] + here[3]]
+            let before = if i == 0 {
+                [0.0; 4]
+            } else {
+                scaled(at(i - 1), a)
+            };
+            let here = if i > p {
+                [0.0; 4]
+            } else {
+                scaled(at(i), 1.0 - a)
+            };
+            [
+                before[0] + here[0],
+                before[1] + here[1],
+                before[2] + here[2],
+                before[3] + here[3],
+            ]
         })
         .collect()
 }
@@ -276,7 +322,11 @@ fn elevated(span: &[H]) -> Vec<H> {
 /// A rational Bézier span's derivative (in space) at its start or end, on a span of width 1.
 fn end_derivative(span: &[H], at_end: bool) -> Option<Vec3> {
     let p = span.len().checked_sub(1)?;
-    let (a, b) = if at_end { (*span.get(p.checked_sub(1)?)?, *span.get(p)?) } else { (*span.first()?, *span.get(1)?) };
+    let (a, b) = if at_end {
+        (*span.get(p.checked_sub(1)?)?, *span.get(p)?)
+    } else {
+        (*span.first()?, *span.get(1)?)
+    };
     // d (w1 / w0) (P1 - P0) at the start, d (w[d-1] / w[d]) (P[d] - P[d-1]) at the end.
     let d = if at_end {
         (point(b) - point(a)) * (a[3] / b[3])
@@ -305,7 +355,10 @@ pub fn carries_on(prev: &SectionCurve, next: &SectionCurve) -> bool {
     let (Ok((a, _)), Ok((b, _))) = (beziers(prev), beziers(next)) else {
         return false;
     };
-    match (a.last().and_then(|s| end_derivative(s, true)), b.first().and_then(|s| end_derivative(s, false))) {
+    match (
+        a.last().and_then(|s| end_derivative(s, true)),
+        b.first().and_then(|s| end_derivative(s, false)),
+    ) {
         (Some(x), Some(y)) => smooth(x, y),
         _ => false,
     }
@@ -317,9 +370,18 @@ pub fn carries_on(prev: &SectionCurve, next: &SectionCurve) -> bool {
 fn chain(section: &RunSection, run: &[usize]) -> Result<Chain> {
     let mut parts: Vec<(Vec<Vec<H>>, Vec<f64>)> = Vec::new();
     for &i in run {
-        parts.push(beziers(section.pieces.get(i).ok_or_else(|| invalid("a run's piece is missing"))?)?);
+        parts.push(beziers(
+            section
+                .pieces
+                .get(i)
+                .ok_or_else(|| invalid("a run's piece is missing"))?,
+        )?);
     }
-    let degree = parts.iter().flat_map(|(s, _)| s.iter().map(|x| x.len().saturating_sub(1))).max().unwrap_or(1);
+    let degree = parts
+        .iter()
+        .flat_map(|(s, _)| s.iter().map(|x| x.len().saturating_sub(1)))
+        .max()
+        .unwrap_or(1);
     let mut spans: Vec<Vec<H>> = Vec::new();
     let mut widths: Vec<f64> = Vec::new();
     for (k, (part, own)) in parts.into_iter().enumerate() {
@@ -335,17 +397,28 @@ fn chain(section: &RunSection, run: &[usize]) -> Result<Chain> {
         let total: f64 = own.iter().sum();
         let mut scale = 1.0 / total;
         if k > 0 {
-            let (Some(last), Some(&width)) = (spans.last().and_then(|s: &Vec<H>| s.last().copied()), widths.last()) else {
+            let (Some(last), Some(&width)) = (
+                spans.last().and_then(|s: &Vec<H>| s.last().copied()),
+                widths.last(),
+            ) else {
                 return Err(failed("a run's joint"));
             };
-            let prev = spans.last().and_then(|s| end_derivative(s, true)).map(|d| d * (1.0 / width));
+            let prev = spans
+                .last()
+                .and_then(|s| end_derivative(s, true))
+                .map(|d| d * (1.0 / width));
             let first_width = own.first().copied().unwrap_or(1.0);
-            let next = part.first().and_then(|s| end_derivative(s, false)).map(|d| d * (1.0 / first_width));
+            let next = part
+                .first()
+                .and_then(|s| end_derivative(s, false))
+                .map(|d| d * (1.0 / first_width));
             // On widths `scale` times its own, the next piece leaves at `next / scale`: as the one
             // before arrives, `|prev|`.
             // A joint with no speed on a side (a cusp halved) keeps the width the span before had.
             scale = match (prev, next) {
-                (Some(a), Some(b)) if a.length() > 0.0 && b.length() > 0.0 => b.length() / a.length(),
+                (Some(a), Some(b)) if a.length() > 0.0 && b.length() > 0.0 => {
+                    b.length() / a.length()
+                }
                 _ => width / first_width,
             };
             let w = part.first().and_then(|s| s.first()).map_or(1.0, |h| h[3]);
@@ -372,17 +445,31 @@ fn chain(section: &RunSection, run: &[usize]) -> Result<Chain> {
     if spans.len() > MAX_SPANS || widths.iter().any(|w| !(w.is_finite() && *w > 0.0)) {
         return Err(invalid("a run's spans have no width or are too many"));
     }
-    Ok(Chain { degree, spans, widths, pieces: run.to_vec(), given: None, joined: run.len() > 1 })
+    Ok(Chain {
+        degree,
+        spans,
+        widths,
+        pieces: run.to_vec(),
+        given: None,
+        joined: run.len() > 1,
+    })
 }
 
 /// `w'/w` of a Bézier span at its start or end, on its own width 1.
 fn weight_slope(span: &[H], at_end: bool) -> Option<f64> {
     let p = span.len().checked_sub(1)?;
-    let (h, other) = if at_end { (*span.get(p)?, *span.get(p.checked_sub(1)?)?) } else { (*span.first()?, *span.get(1)?) };
-    let d = if at_end { h[3] - other[3] } else { other[3] - h[3] };
+    let (h, other) = if at_end {
+        (*span.get(p)?, *span.get(p.checked_sub(1)?)?)
+    } else {
+        (*span.first()?, *span.get(1)?)
+    };
+    let d = if at_end {
+        h[3] - other[3]
+    } else {
+        other[3] - h[3]
+    };
     Some(p as f64 * d / h[3])
 }
-
 
 /// A chain's length (8-point Gauss-Legendre on each span).
 fn length(c: &Chain) -> f64 {
@@ -402,16 +489,26 @@ fn length(c: &Chain) -> f64 {
 fn speed(s: &[H], t: f64) -> f64 {
     let (left, right) = split(s, t);
     let p = s.len().saturating_sub(1) as f64;
-    let Some(m) = right.first().copied() else { return 0.0 };
+    let Some(m) = right.first().copied() else {
+        return 0.0;
+    };
     let d = if t < 0.5 {
-        let Some(b) = right.get(1).copied() else { return 0.0 };
+        let Some(b) = right.get(1).copied() else {
+            return 0.0;
+        };
         (point(b) - point(m)) * (b[3] / m[3] * p / (1.0 - t))
     } else {
-        let Some(a) = left.iter().rev().nth(1).copied() else { return 0.0 };
+        let Some(a) = left.iter().rev().nth(1).copied() else {
+            return 0.0;
+        };
         (point(m) - point(a)) * (a[3] / m[3] * p / t)
     };
     let v = d.length();
-    if v.is_finite() { v } else { 0.0 }
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
 }
 
 /// A Bézier span split at `t` by de Casteljau's construction on its homogeneous points.
@@ -421,7 +518,11 @@ fn split(s: &[H], t: f64) -> (Vec<H>, Vec<H>) {
     while let (Some(first), Some(last)) = (row.first().copied(), row.last().copied()) {
         left.push(first);
         right.push(last);
-        row = row.iter().zip(row.iter().skip(1)).map(|(a, b)| lerp(*a, *b, t)).collect();
+        row = row
+            .iter()
+            .zip(row.iter().skip(1))
+            .map(|(a, b)| lerp(*a, *b, t))
+            .collect();
     }
     right.reverse();
     (left, right)
@@ -432,7 +533,12 @@ fn halves(c: &Chain) -> Result<(Chain, Chain)> {
     let total: f64 = c.widths.iter().sum();
     let mid = 0.5 * total;
     let mut before = 0.0;
-    let mut a = Chain { spans: Vec::new(), widths: Vec::new(), given: None, ..c.clone() };
+    let mut a = Chain {
+        spans: Vec::new(),
+        widths: Vec::new(),
+        given: None,
+        ..c.clone()
+    };
     let mut b = a.clone();
     for (s, &w) in c.spans.iter().zip(&c.widths) {
         let after = before + w;
@@ -461,7 +567,14 @@ fn halves(c: &Chain) -> Result<(Chain, Chain)> {
 /// The chain of a section curve on its own knots.
 fn chain_of(c: &SectionCurve) -> Result<Chain> {
     let (spans, widths) = beziers(c)?;
-    Ok(Chain { degree: c.degree, spans, widths, pieces: Vec::new(), given: None, joined: true })
+    Ok(Chain {
+        degree: c.degree,
+        spans,
+        widths,
+        pieces: Vec::new(),
+        given: None,
+        joined: true,
+    })
 }
 
 /// A chain's B-spline at the breaks `breaks` (its interior knots, one per joint, increasing in
@@ -487,7 +600,11 @@ fn full(c: &Chain, breaks: &[f64], end: f64) -> Result<SectionCurve> {
         knots.extend(std::iter::repeat_n(u, p));
     }
     knots.extend(std::iter::repeat_n(end, p + 1));
-    let out = SectionCurve { degree: p, knots, points };
+    let out = SectionCurve {
+        degree: p,
+        knots,
+        points,
+    };
     check(&out)?;
     Ok(out)
 }
@@ -505,7 +622,10 @@ pub fn joined_pieces(pieces: &[SectionCurve]) -> Result<SectionCurve> {
     if pieces.is_empty() {
         return Err(invalid("no pieces to join"));
     }
-    let section = RunSection { pieces: pieces.to_vec(), joins: vec![true; pieces.len()] };
+    let section = RunSection {
+        pieces: pieces.to_vec(),
+        joins: vec![true; pieces.len()],
+    };
     let c = chain(&section, &(0..pieces.len()).collect::<Vec<usize>>())?;
     let mut at = 0.0;
     let breaks: Vec<f64> = c
@@ -526,12 +646,30 @@ fn simplified(c: &SectionCurve, breaks: &[f64]) -> Result<SectionCurve> {
         return Ok(c.clone());
     }
     let polynomial = c.points.iter().all(|h| h[3] == 1.0);
-    let size = c.points.iter().map(|h| point(*h)).fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()).max(q.z.abs()));
+    let size = c.points.iter().map(|h| point(*h)).fold(1.0_f64, |m, q| {
+        m.max(q.x.abs()).max(q.y.abs()).max(q.z.abs())
+    });
     let tol = REMOVAL * f64::EPSILON * size;
     let cpts: Vec<CPoint> = c
         .points
         .iter()
-        .map(|h| if polynomial { CPoint { x: h[0], y: h[1], z: h[2], w: NOW } } else { CPoint { x: h[0], y: h[1], z: h[2], w: h[3] } })
+        .map(|h| {
+            if polynomial {
+                CPoint {
+                    x: h[0],
+                    y: h[1],
+                    z: h[2],
+                    w: NOW,
+                }
+            } else {
+                CPoint {
+                    x: h[0],
+                    y: h[1],
+                    z: h[2],
+                    w: h[3],
+                }
+            }
+        })
         .collect();
     let mut curve = NCurve::new(cpts, c.degree, c.knots.clone())?;
     for &u in breaks {
@@ -547,10 +685,20 @@ fn simplified(c: &SectionCurve, breaks: &[f64]) -> Result<SectionCurve> {
         .cpts()
         .iter()
         .take(n + 1)
-        .map(|q| if polynomial { [q.x, q.y, q.z, 1.0] } else { [q.x, q.y, q.z, q.w] })
+        .map(|q| {
+            if polynomial {
+                [q.x, q.y, q.z, 1.0]
+            } else {
+                [q.x, q.y, q.z, q.w]
+            }
+        })
         .collect();
     let knots: Vec<f64> = curve.knots().iter().take(m + 1).copied().collect();
-    let out = SectionCurve { degree: c.degree, knots, points };
+    let out = SectionCurve {
+        degree: c.degree,
+        knots,
+        points,
+    };
     check(&out)?;
     Ok(out)
 }
@@ -596,13 +744,18 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
     // one section within `near` of each other are never merged).
     let mut moved = breaks.clone();
     for _ in 0..SHARE_PASSES {
-        let mut all: Vec<(f64, usize, usize)> =
-            moved.iter().enumerate().flat_map(|(s, b)| b.iter().enumerate().map(move |(i, u)| (*u, s, i))).collect();
+        let mut all: Vec<(f64, usize, usize)> = moved
+            .iter()
+            .enumerate()
+            .flat_map(|(s, b)| b.iter().enumerate().map(move |(i, u)| (*u, s, i)))
+            .collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut changed = false;
         let mut k = 0;
         while k < all.len() {
-            let Some(&(first, s0, i0)) = all.get(k) else { break };
+            let Some(&(first, s0, i0)) = all.get(k) else {
+                break;
+            };
             let mut members: Vec<(usize, usize, f64)> = vec![(s0, i0, first)];
             let mut j = k + 1;
             while let Some(&(u, s, i)) = all.get(j) {
@@ -629,7 +782,9 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
     }
     let mut curves: Vec<SectionCurve> = Vec::new();
     for (c, b) in chains.iter().zip(&moved) {
-        if b.iter().any(|u| !(*u > 0.0 && *u < 1.0)) || b.iter().zip(b.iter().skip(1)).any(|(x, y)| !(y > x)) {
+        if b.iter().any(|u| !(*u > 0.0 && *u < 1.0))
+            || b.iter().zip(b.iter().skip(1)).any(|(x, y)| !(y > x))
+        {
             return Err(failed("a column's shared knots do not keep their order"));
         }
         curves.push(bspline(c, b)?);
@@ -655,10 +810,18 @@ fn unify_column(chains: &[Chain]) -> Result<Vec<SectionCurve>> {
                 (knots, points) = insert(p, &knots, &points, *u)?;
             }
         }
-        *c = SectionCurve { degree: p, knots, points };
+        *c = SectionCurve {
+            degree: p,
+            knots,
+            points,
+        };
         check(c)?;
     }
-    if curves.iter().zip(curves.iter().skip(1)).any(|(a, b)| a.knots != b.knots) {
+    if curves
+        .iter()
+        .zip(curves.iter().skip(1))
+        .any(|(a, b)| a.knots != b.knots)
+    {
         return Err(failed("a column's curves do not share their knots"));
     }
     Ok(curves)
@@ -672,9 +835,16 @@ fn piece_ends(c: &SectionCurve) -> Option<(Vec3, Vec3)> {
 /// Whether piece `i` of a closed section starts a loop of its own (a region's hole after its
 /// outline): it does not start where the piece before it ends.
 fn starts_loop(section: &RunSection, i: usize) -> bool {
-    let Some(before) = i.checked_sub(1) else { return true };
-    match (section.pieces.get(before).and_then(piece_ends), section.pieces.get(i).and_then(piece_ends)) {
-        (Some((_, end)), Some((start, _))) => end.distance(start) > JOINT_GAP * (1.0 + start.length()),
+    let Some(before) = i.checked_sub(1) else {
+        return true;
+    };
+    match (
+        section.pieces.get(before).and_then(piece_ends),
+        section.pieces.get(i).and_then(piece_ends),
+    ) {
+        (Some((_, end)), Some((start, _))) => {
+            end.distance(start) > JOINT_GAP * (1.0 + start.length())
+        }
         _ => true,
     }
 }
@@ -683,7 +853,10 @@ fn starts_loop(section: &RunSection, i: usize) -> bool {
 /// not come from the curve of the piece before it and, for an open section, where it turns a
 /// corner; a closed section's first piece, and the first of each further loop, always starts a
 /// run (its caller starts every section at a joint the others share).
-fn section_chains(section: &RunSection, closed: bool) -> Result<(Vec<Chain>, Vec<std::ops::Range<usize>>)> {
+fn section_chains(
+    section: &RunSection,
+    closed: bool,
+) -> Result<(Vec<Chain>, Vec<std::ops::Range<usize>>)> {
     let n = section.pieces.len();
     if n == 0 {
         return Err(invalid("a loft section has no pieces"));
@@ -715,8 +888,17 @@ fn section_chains(section: &RunSection, closed: bool) -> Result<(Vec<Chain>, Vec
             Ok(c)
         })
         .collect::<Result<_>>()?;
-    let ends: Vec<usize> = loops.iter().skip(1).copied().chain(std::iter::once(chains.len())).collect();
-    let ranges = if closed { loops.iter().zip(ends).map(|(a, b)| *a..b).collect() } else { vec![0..chains.len()] };
+    let ends: Vec<usize> = loops
+        .iter()
+        .skip(1)
+        .copied()
+        .chain(std::iter::once(chains.len()))
+        .collect();
+    let ranges = if closed {
+        loops.iter().zip(ends).map(|(a, b)| *a..b).collect()
+    } else {
+        std::iter::once(0..chains.len()).collect()
+    };
     Ok((chains, ranges))
 }
 
@@ -736,19 +918,33 @@ fn section_chains(section: &RunSection, closed: bool) -> Result<(Vec<Chain>, Vec
 /// between runs where every section is tangent but the sections' proportions differ, and those
 /// inside a rational run where the weight's rate jumps unlike the other sections'. Without it,
 /// every section's runs go to the skin as they are.
-pub fn loft_runs(sections: &[RunSection], closed: bool, tangent_joints: bool) -> Result<Vec<Vec<SectionRun>>> {
-    let parts: Vec<(Vec<Chain>, Vec<std::ops::Range<usize>>)> = sections.iter().map(|s| section_chains(s, closed)).collect::<Result<_>>()?;
+pub fn loft_runs(
+    sections: &[RunSection],
+    closed: bool,
+    tangent_joints: bool,
+) -> Result<Vec<Vec<SectionRun>>> {
+    let parts: Vec<(Vec<Chain>, Vec<std::ops::Range<usize>>)> = sections
+        .iter()
+        .map(|s| section_chains(s, closed))
+        .collect::<Result<_>>()?;
     // The loops' runs, the same in every section (a closed section's loops are matched).
     let loops = parts.first().map(|(_, l)| l.clone()).unwrap_or_default();
     let aligned = parts.iter().all(|(_, l)| *l == loops);
     let mut all: Vec<Vec<Chain>> = parts.into_iter().map(|(c, _)| c).collect();
     let most = all.iter().map(Vec::len).max().unwrap_or(0);
     if closed && all.iter().any(|s| s.len() != most) {
-        return Err(invalid("closed loft sections with different numbers of runs"));
+        return Err(invalid(
+            "closed loft sections with different numbers of runs",
+        ));
     }
     for runs in &mut all {
         while runs.len() < most {
-            let Some(i) = runs.iter().enumerate().max_by(|a, b| length(a.1).total_cmp(&length(b.1))).map(|(i, _)| i) else {
+            let Some(i) = runs
+                .iter()
+                .enumerate()
+                .max_by(|a, b| length(a.1).total_cmp(&length(b.1)))
+                .map(|(i, _)| i)
+            else {
                 break;
             };
             let Some(c) = runs.get(i) else { break };
@@ -757,7 +953,11 @@ pub fn loft_runs(sections: &[RunSection], closed: bool, tangent_joints: bool) ->
         }
     }
     if tangent_joints && (aligned || !closed) {
-        let loops = if closed { loops } else { vec![0..most] };
+        let loops = if closed {
+            loops
+        } else {
+            std::iter::once(0..most).collect()
+        };
         smooth_joints(&mut all, &loops, closed);
     }
     let mut out: Vec<Vec<SectionRun>> = sections.iter().map(|_| Vec::new()).collect();
@@ -772,9 +972,10 @@ pub fn loft_runs(sections: &[RunSection], closed: bool, tangent_joints: bool) ->
             column
                 .iter()
                 .zip(sections)
-                .map(|(c, s)| match c.given.and_then(|i| s.pieces.get(i)) {
-                    Some(piece) => Ok(normalized(piece)),
-                    None => {
+                .map(|(c, s)| {
+                    if let Some(piece) = c.given.and_then(|i| s.pieces.get(i)) {
+                        Ok(normalized(piece))
+                    } else {
                         let mut at = 0.0;
                         let total: f64 = c.widths.iter().sum();
                         let b: Vec<f64> = c
@@ -794,7 +995,11 @@ pub fn loft_runs(sections: &[RunSection], closed: bool, tangent_joints: bool) ->
         let unified = column.iter().any(|c| c.joined);
         for ((runs, c), curve) in out.iter_mut().zip(&column).zip(curves) {
             let given = if unified { None } else { c.given };
-            runs.push(SectionRun { curve, pieces: c.pieces.clone(), given });
+            runs.push(SectionRun {
+                curve,
+                pieces: c.pieces.clone(),
+                given,
+            });
         }
     }
     Ok(out)
@@ -816,12 +1021,34 @@ struct RunEnd {
 /// The start (or, `at_end`, the end) of a chain as a [`RunEnd`].
 fn run_end(c: &Chain, at_end: bool) -> Option<RunEnd> {
     let total: f64 = c.widths.iter().sum();
-    let (span, width) = if at_end { (c.spans.last()?, *c.widths.last()?) } else { (c.spans.first()?, *c.widths.first()?) };
+    let (span, width) = if at_end {
+        (c.spans.last()?, *c.widths.last()?)
+    } else {
+        (c.spans.first()?, *c.widths.first()?)
+    };
     let p = span.len().checked_sub(1)?;
-    let (h, other) = if at_end { (*span.get(p)?, *span.get(p.checked_sub(1)?)?) } else { (*span.first()?, *span.get(1)?) };
+    let (h, other) = if at_end {
+        (*span.get(p)?, *span.get(p.checked_sub(1)?)?)
+    } else {
+        (*span.first()?, *span.get(1)?)
+    };
     // The homogeneous derivative p (H1 - H0) on the span's own width, per unit of the run.
     let scale = p as f64 * total / width;
-    let hd = if at_end { [h[0] - other[0], h[1] - other[1], h[2] - other[2], h[3] - other[3]] } else { [other[0] - h[0], other[1] - h[1], other[2] - h[2], other[3] - h[3]] };
+    let hd = if at_end {
+        [
+            h[0] - other[0],
+            h[1] - other[1],
+            h[2] - other[2],
+            h[3] - other[3],
+        ]
+    } else {
+        [
+            other[0] - h[0],
+            other[1] - h[1],
+            other[2] - h[2],
+            other[3] - h[3],
+        ]
+    };
     let hd = scaled(hd, scale);
     let at = point(h);
     let d = (Vec3::new(hd[0], hd[1], hd[2]) - at * hd[3]) * (1.0 / h[3]);
@@ -881,14 +1108,24 @@ fn compose(span: &[H], n: [f64; 3], d: [f64; 3]) -> Option<Vec<H>> {
     let mut terms = Vec::new();
     for i in 0..=p {
         let c = binomial(p, i);
-        terms.push(bernstein_product(n_pow.get(i)?, m_pow.get(p - i)?).into_iter().map(|x| c * x).collect::<Vec<_>>());
+        terms.push(
+            bernstein_product(n_pow.get(i)?, m_pow.get(p - i)?)
+                .into_iter()
+                .map(|x| c * x)
+                .collect::<Vec<_>>(),
+        );
     }
     (0..=2 * p)
         .map(|l| {
             let mut acc = [0.0; 4];
             for (h, t) in span.iter().zip(&terms) {
                 let w = *t.get(l)?;
-                acc = [acc[0] + w * h[0], acc[1] + w * h[1], acc[2] + w * h[2], acc[3] + w * h[3]];
+                acc = [
+                    acc[0] + w * h[0],
+                    acc[1] + w * h[1],
+                    acc[2] + w * h[2],
+                    acc[3] + w * h[3],
+                ];
             }
             Some(acc)
         })
@@ -935,7 +1172,10 @@ struct EndAsk {
 }
 
 /// An end left as it was: slope 1, its weight as it changes.
-const AS_IS: EndAsk = EndAsk { slope: 1.0, flat: false };
+const AS_IS: EndAsk = EndAsk {
+    slope: 1.0,
+    flat: false,
+};
 
 /// The Bézier span `span` recomposed ([`compose`]) so that its new parameter leaves its start as
 /// `start` asks and reaches its end as `end` asks, cut at the inner breaks `knots` (fractions of
@@ -944,47 +1184,91 @@ const AS_IS: EndAsk = EndAsk { slope: 1.0, flat: false };
 /// and their widths as fractions of the span, or `None` where the certificate fails: a
 /// coefficient of `D` not positive, or one of `N'D − ND'` not positive (then `N / D` might not
 /// rise, and the curve would not be the same curve).
-fn recomposed(span: &[H], knots: &[f64], start: Option<EndAsk>, end: Option<EndAsk>) -> Option<(Vec<Vec<H>>, Vec<f64>)> {
+fn recomposed(
+    span: &[H],
+    knots: &[f64],
+    start: Option<EndAsk>,
+    end: Option<EndAsk>,
+) -> Option<(Vec<Vec<H>>, Vec<f64>)> {
     let p = span.len().checked_sub(1)?;
     let (first, second) = (*span.first()?, *span.get(1)?);
     let (last, before) = (*span.get(p)?, *span.get(p.checked_sub(1)?)?);
     // w'/w at the span's ends, on its own parameter.
-    let (om0, om1) = (p as f64 * (second[3] - first[3]) / first[3], p as f64 * (last[3] - before[3]) / last[3]);
-    let stationary = |ask: EndAsk, om: f64| if ask.flat { -ask.slope * om / p as f64 } else { 0.0 };
-    let x: Vec<f64> = std::iter::once(0.0).chain(knots.iter().copied()).chain(std::iter::once(1.0)).collect();
+    let (om0, om1) = (
+        p as f64 * (second[3] - first[3]) / first[3],
+        p as f64 * (last[3] - before[3]) / last[3],
+    );
+    let stationary = |ask: EndAsk, om: f64| {
+        if ask.flat {
+            -ask.slope * om / p as f64
+        } else {
+            0.0
+        }
+    };
+    let x: Vec<f64> = std::iter::once(0.0)
+        .chain(knots.iter().copied())
+        .chain(std::iter::once(1.0))
+        .collect();
     // N / D leaves 0 with slope N' and reaches 1 with slope N' − D'.
     let (ns, ds) = match (start, end, knots.is_empty()) {
         (Some(a), None, true) => {
             let d0 = stationary(a, om0);
-            (vec![[0.0, a.slope / 2.0, 1.0]], vec![[1.0, 1.0 + d0 / 2.0, 1.0]])
+            (
+                vec![[0.0, a.slope / 2.0, 1.0]],
+                vec![[1.0, 1.0 + d0 / 2.0, 1.0]],
+            )
         }
         (None, Some(b), true) => {
             let d1 = stationary(b, om1);
-            (vec![[0.0, 1.0 - (b.slope + d1) / 2.0, 1.0]], vec![[1.0, 1.0 - d1 / 2.0, 1.0]])
+            (
+                vec![[0.0, 1.0 - (b.slope + d1) / 2.0, 1.0]],
+                vec![[1.0, 1.0 - d1 / 2.0, 1.0]],
+            )
         }
         (a, b, false) => {
             let (a, b) = (a.unwrap_or(AS_IS), b.unwrap_or(AS_IS));
             let (d0, d1) = (stationary(a, om0), stationary(b, om1));
             let ns = c1_quadratic(&x, 0.0, a.slope, b.slope + d1, 1.0)?;
-            let ds = if d0 == 0.0 && d1 == 0.0 { vec![[1.0; 3]; ns.len()] } else { c1_quadratic(&x, 1.0, d0, d1, 0.0)? };
+            let ds = if d0 == 0.0 && d1 == 0.0 {
+                vec![[1.0; 3]; ns.len()]
+            } else {
+                c1_quadratic(&x, 1.0, d0, d1, 0.0)?
+            };
             (ns, ds)
         }
         _ => return None,
     };
     let mut pieces = Vec::new();
     for (n, d) in ns.iter().zip(&ds) {
-        let wronskian = [2.0 * (n[1] * d[0] - n[0] * d[1]), n[2] * d[0] - n[0] * d[2], 2.0 * (n[2] * d[1] - n[1] * d[2])];
-        if !(d.iter().chain(n.iter()).all(|c| c.is_finite()) && d.iter().all(|c| *c > 0.0) && wronskian.iter().all(|c| *c > 0.0)) {
+        let wronskian = [
+            2.0 * (n[1] * d[0] - n[0] * d[1]),
+            n[2] * d[0] - n[0] * d[2],
+            2.0 * (n[2] * d[1] - n[1] * d[2]),
+        ];
+        if !(d.iter().chain(n.iter()).all(|c| c.is_finite())
+            && d.iter().all(|c| *c > 0.0)
+            && wronskian.iter().all(|c| *c > 0.0))
+        {
             return None;
         }
         pieces.push(compose(span, *n, *d)?);
     }
-    Some((pieces, x.iter().zip(x.iter().skip(1)).map(|(a, b)| b - a).collect()))
+    Some((
+        pieces,
+        x.iter().zip(x.iter().skip(1)).map(|(a, b)| b - a).collect(),
+    ))
 }
 
 /// The least distance between neighbouring control points of the spans, in space.
 fn least_gap(spans: &[Vec<H>]) -> f64 {
-    spans.iter().flat_map(|s| s.iter().zip(s.iter().skip(1)).map(|(a, b)| point(*b).distance(point(*a)))).fold(f64::INFINITY, f64::min)
+    spans
+        .iter()
+        .flat_map(|s| {
+            s.iter()
+                .zip(s.iter().skip(1))
+                .map(|(a, b)| point(*b).distance(point(*a)))
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// How far apart, against the size of their coordinates, two runs' ends may lie and still meet
@@ -1020,7 +1304,8 @@ enum Joint {
 /// Whether a run is straight in every section (degree 1): its slopes are left at 1 where a
 /// joint can be matched from its other side alone.
 fn straight(all: &[Vec<Chain>], run: usize) -> bool {
-    all.iter().all(|s| s.get(run).is_some_and(|c| c.degree == 1))
+    all.iter()
+        .all(|s| s.get(run).is_some_and(|c| c.degree == 1))
 }
 
 /// What the joint `(left, right)` is ([`Joint`]). A tangent joint is kept where the sections
@@ -1039,7 +1324,10 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
         .map(|s| {
             let (l, r) = (s.get(left)?, s.get(right)?);
             // The runs meet: the left one ends where the right one starts.
-            let (a, b) = (point(*l.spans.last()?.last()?), point(*r.spans.first()?.first()?));
+            let (a, b) = (
+                point(*l.spans.last()?.last()?),
+                point(*r.spans.first()?.first()?),
+            );
             if a.distance(b) > JOINT_GAP * (1.0 + a.length()) {
                 return None;
             }
@@ -1050,7 +1338,10 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
     if ends.is_empty() || ends.iter().any(|(l, r)| !smooth(l.d, r.d)) {
         return Joint::Free;
     }
-    let rho: Vec<f64> = ends.iter().map(|(l, r)| r.d.length() / l.d.length()).collect();
+    let rho: Vec<f64> = ends
+        .iter()
+        .map(|(l, r)| r.d.length() / l.d.length())
+        .collect();
     if rho.iter().any(|x| !(x.is_finite() && *x > 0.0)) {
         return Joint::Free;
     }
@@ -1059,7 +1350,11 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
         v.iter().all(|x| (x - m).abs() <= ONE_DERIVATIVE)
     };
     let mean = det::exp(rho.iter().map(|x| det::ln(*x)).sum::<f64>() / rho.len() as f64);
-    let kappa: Vec<f64> = ends.iter().zip(&rho).map(|((l, r), k)| r.slope - k * l.slope).collect();
+    let kappa: Vec<f64> = ends
+        .iter()
+        .zip(&rho)
+        .map(|((l, r), k)| r.slope - k * l.slope)
+        .collect();
     if rho.iter().all(|x| (mean / x - 1.0).abs() <= ONE_DERIVATIVE) && alike(&kappa) {
         return Joint::Kept;
     }
@@ -1070,7 +1365,12 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
     } else {
         mean
     };
-    Joint::Matched(rho.iter().map(|x| target / x).map(|q| (q.recip().min(1.0), q.min(1.0))).collect())
+    Joint::Matched(
+        rho.iter()
+            .map(|x| target / x)
+            .map(|q| (q.recip().min(1.0), q.min(1.0)))
+            .collect(),
+    )
 }
 
 /// The joints inside a column of runs where the weight's rate jumps (`(span after it, at)`, per
@@ -1084,10 +1384,19 @@ fn weight_kinks(column: &[&Chain]) -> Vec<Vec<usize>> {
             let total: f64 = c.widths.iter().sum();
             let mut at = 0.0;
             let mut out = Vec::new();
-            for (j, ((left, right), (&wl, &wr))) in c.spans.iter().zip(c.spans.iter().skip(1)).zip(c.widths.iter().zip(c.widths.iter().skip(1))).enumerate() {
+            for (j, ((left, right), (&wl, &wr))) in c
+                .spans
+                .iter()
+                .zip(c.spans.iter().skip(1))
+                .zip(c.widths.iter().zip(c.widths.iter().skip(1)))
+                .enumerate()
+            {
                 at += wl;
                 let rational = left.iter().chain(right).any(|h| h[3] != 1.0);
-                let (Some(ol), Some(or)) = (weight_slope(left, true), weight_slope(right, false)) else { continue };
+                let (Some(ol), Some(or)) = (weight_slope(left, true), weight_slope(right, false))
+                else {
+                    continue;
+                };
                 // Per unit of the run's parameter.
                 let (ol, or) = (ol * total / wl, or * total / wr);
                 if rational && (or - ol).abs() > ONE_DERIVATIVE * ol.abs().max(or.abs()).max(1.0) {
@@ -1103,7 +1412,10 @@ fn weight_kinks(column: &[&Chain]) -> Vec<Vec<usize>> {
             own.iter()
                 .filter(|(_, u, jump)| {
                     !kinks.iter().all(|other| {
-                        other.iter().any(|(_, v, k)| (v - u).abs() <= ONE_DERIVATIVE && (k - jump).abs() <= ONE_DERIVATIVE * jump.abs().max(1.0))
+                        other.iter().any(|(_, v, k)| {
+                            (v - u).abs() <= ONE_DERIVATIVE
+                                && (k - jump).abs() <= ONE_DERIVATIVE * jump.abs().max(1.0)
+                        })
                     })
                 })
                 .map(|(j, _, _)| *j)
@@ -1134,8 +1446,13 @@ fn smooth_joints(all: &mut [Vec<Chain>], loops: &[std::ops::Range<usize>], close
     if all.len() < 2 || all.iter().any(|s| s.len() != n) {
         return;
     }
-    let mut kinds: Vec<((usize, usize), Joint)> = joints(loops, closed).into_iter().map(|j| (j, joint_kind(all, j))).collect();
-    let mut kinks: Vec<Vec<Vec<usize>>> = (0..n).map(|k| weight_kinks(&all.iter().filter_map(|s| s.get(k)).collect::<Vec<_>>())).collect();
+    let mut kinds: Vec<((usize, usize), Joint)> = joints(loops, closed)
+        .into_iter()
+        .map(|j| (j, joint_kind(all, j)))
+        .collect();
+    let mut kinks: Vec<Vec<Vec<usize>>> = (0..n)
+        .map(|k| weight_kinks(&all.iter().filter_map(|s| s.get(k)).collect::<Vec<_>>()))
+        .collect();
     // Each failure leaves out what was asked of the run it failed in; at most once a run.
     for _ in 0..=n {
         match rebuilt(all, &kinds, &kinks, closed) {
@@ -1161,7 +1478,12 @@ fn smooth_joints(all: &mut [Vec<Chain>], loops: &[std::ops::Range<usize>], close
 
 /// The sections' chains with every run that `kinds` (matched joints) or `kinks` (weight joints
 /// inside the run, per section) ask anything of recomposed, or the run whose recomposition failed.
-fn rebuilt(all: &[Vec<Chain>], kinds: &[((usize, usize), Joint)], kinks: &[Vec<Vec<usize>>], closed: bool) -> std::result::Result<Vec<Vec<Chain>>, usize> {
+fn rebuilt(
+    all: &[Vec<Chain>],
+    kinds: &[((usize, usize), Joint)],
+    kinks: &[Vec<Vec<usize>>],
+    closed: bool,
+) -> std::result::Result<Vec<Vec<Chain>>, usize> {
     let mut out: Vec<Vec<Chain>> = all.to_vec();
     let n = all.first().map_or(0, Vec::len);
     for run in 0..n {
@@ -1174,17 +1496,26 @@ fn rebuilt(all: &[Vec<Chain>], kinds: &[((usize, usize), Joint)], kinks: &[Vec<V
         // The slopes per section at the run's start (as a right run) and end (as a left one); a
         // polynomial run (its weights stationary already) asked for slope 1 everywhere keeps its
         // end as it is.
-        let polynomial = all.iter().filter_map(|s| s.get(run)).all(|c| c.spans.iter().flatten().all(|h| h[3] == 1.0));
+        let polynomial = all
+            .iter()
+            .filter_map(|s| s.get(run))
+            .all(|c| c.spans.iter().flatten().all(|h| h[3] == 1.0));
         let asked = |v: Vec<f64>| (!(polynomial && v.iter().all(|x| *x == 1.0))).then_some(v);
-        let start = matched(|j| j.1).map(|s| s.iter().map(|x| x.1).collect::<Vec<f64>>()).and_then(asked);
-        let end = matched(|j| j.0).map(|s| s.iter().map(|x| x.0).collect::<Vec<f64>>()).and_then(asked);
+        let start = matched(|j| j.1)
+            .map(|s| s.iter().map(|x| x.1).collect::<Vec<f64>>())
+            .and_then(asked);
+        let end = matched(|j| j.0)
+            .map(|s| s.iter().map(|x| x.0).collect::<Vec<f64>>())
+            .and_then(asked);
         let inner = kinks.get(run).cloned().unwrap_or_default();
         if start.is_none() && end.is_none() && inner.iter().all(Vec::is_empty) {
             continue;
         }
         // Whether an end of the run is free: an open end of the section, or no joint to keep.
         let free = |at_end: bool| {
-            let joint = kinds.iter().find(|(j, _)| if at_end { j.0 == run } else { j.1 == run });
+            let joint = kinds
+                .iter()
+                .find(|(j, _)| if at_end { j.0 == run } else { j.1 == run });
             match joint {
                 None => !closed,
                 Some((_, kind)) => *kind == Joint::Free,
@@ -1192,17 +1523,31 @@ fn rebuilt(all: &[Vec<Chain>], kinds: &[((usize, usize), Joint)], kinks: &[Vec<V
         };
         let fraction = |c: &Chain, last: bool| {
             let total: f64 = c.widths.iter().sum();
-            (if last { c.widths.last() } else { c.widths.first() }).map_or(1.0, |w| w / total)
+            (if last {
+                c.widths.last()
+            } else {
+                c.widths.first()
+            })
+            .map_or(1.0, |w| w / total)
         };
         let column: Vec<&Chain> = all.iter().filter_map(|s| s.get(run)).collect();
-        let ms = 0.5 * column.iter().map(|c| fraction(c, false)).fold(f64::INFINITY, f64::min);
-        let me = 1.0 - 0.5 * column.iter().map(|c| fraction(c, true)).fold(f64::INFINITY, f64::min);
+        let ms = 0.5
+            * column
+                .iter()
+                .map(|c| fraction(c, false))
+                .fold(f64::INFINITY, f64::min);
+        let me = 1.0
+            - 0.5
+                * column
+                    .iter()
+                    .map(|c| fraction(c, true))
+                    .fold(f64::INFINITY, f64::min);
         for (k, c) in column.iter().enumerate() {
             let p = c.degree;
             if 2 * p > MATCHED_MAX_DEGREE {
                 return Err(run);
             }
-            let flats = inner.get(k).map(Vec::as_slice).unwrap_or(&[]);
+            let flats = inner.get(k).map_or(&[][..], Vec::as_slice);
             let total: f64 = c.widths.iter().sum();
             let count = c.spans.len();
             let (mut spans, mut widths) = (Vec::new(), Vec::new());
@@ -1213,15 +1558,35 @@ fn rebuilt(all: &[Vec<Chain>], kinds: &[((usize, usize), Joint)], kinks: &[Vec<V
                 let first = i == 0;
                 let last = i + 1 == count;
                 // What each end of this span asks.
-                let mut a = if flats.contains(&i) { Some(EndAsk { slope: 1.0, flat: true }) } else { None };
-                let mut b = if flats.contains(&(i + 1)) { Some(EndAsk { slope: 1.0, flat: true }) } else { None };
+                let mut a = if flats.contains(&i) {
+                    Some(EndAsk {
+                        slope: 1.0,
+                        flat: true,
+                    })
+                } else {
+                    None
+                };
+                let mut b = if flats.contains(&(i + 1)) {
+                    Some(EndAsk {
+                        slope: 1.0,
+                        flat: true,
+                    })
+                } else {
+                    None
+                };
                 let mut knots = Vec::new();
                 if let Some(s) = start.as_ref().and_then(|v| v.get(k)).filter(|_| first) {
-                    a = Some(EndAsk { slope: *s, flat: true });
+                    a = Some(EndAsk {
+                        slope: *s,
+                        flat: true,
+                    });
                     knots.push((ms - from) / (to - from));
                 }
                 if let Some(s) = end.as_ref().and_then(|v| v.get(k)).filter(|_| last) {
-                    b = Some(EndAsk { slope: *s, flat: true });
+                    b = Some(EndAsk {
+                        slope: *s,
+                        flat: true,
+                    });
                     let x = (me - from) / (to - from);
                     if knots.last().is_none_or(|y| *y != x) {
                         knots.push(x);
@@ -1237,16 +1602,27 @@ fn rebuilt(all: &[Vec<Chain>], kinds: &[((usize, usize), Joint)], kinks: &[Vec<V
                     continue;
                 }
                 // One span asked at one end with the other end free: one quadratic serves.
-                let one_end = count == 1 && ((a.is_some() && b.is_none() && free(true)) || (b.is_some() && a.is_none() && free(false)));
+                let one_end = count == 1
+                    && ((a.is_some() && b.is_none() && free(true))
+                        || (b.is_some() && a.is_none() && free(false)));
                 if one_end {
                     knots.clear();
                 } else if knots.is_empty() {
                     knots.push(0.5);
                 }
-                if knots.iter().any(|x| !(*x > 0.0 && *x < 1.0)) || knots.iter().zip(knots.iter().skip(1)).any(|(x, y)| !(y > x)) {
+                if knots.iter().any(|x| !(*x > 0.0 && *x < 1.0))
+                    || knots
+                        .iter()
+                        .zip(knots.iter().skip(1))
+                        .any(|(x, y)| !(y > x))
+                {
                     return Err(run);
                 }
-                let (a, b) = if one_end { (a, b) } else { (Some(a.unwrap_or(AS_IS)), Some(b.unwrap_or(AS_IS))) };
+                let (a, b) = if one_end {
+                    (a, b)
+                } else {
+                    (Some(a.unwrap_or(AS_IS)), Some(b.unwrap_or(AS_IS)))
+                };
                 let (pieces, fractions) = recomposed(span, &knots, a, b).ok_or(run)?;
                 if least_gap(&pieces) < MIN_CONTROL_GAP {
                     return Err(run);
@@ -1254,7 +1630,14 @@ fn rebuilt(all: &[Vec<Chain>], kinds: &[((usize, usize), Joint)], kinks: &[Vec<V
                 spans.extend(pieces);
                 widths.extend(fractions.iter().map(|f| f * w));
             }
-            let chain = Chain { degree: 2 * p, spans, widths, pieces: c.pieces.clone(), given: None, joined: true };
+            let chain = Chain {
+                degree: 2 * p,
+                spans,
+                widths,
+                pieces: c.pieces.clone(),
+                given: None,
+                joined: true,
+            };
             if let Some(slot) = out.get_mut(k).and_then(|s| s.get_mut(run)) {
                 *slot = chain;
             }
@@ -1266,9 +1649,28 @@ fn rebuilt(all: &[Vec<Chain>], kinds: &[((usize, usize), Joint)], kinks: &[Vec<V
 /// A checked curve with its knots mapped onto `[0, 1]` (the same curve).
 fn normalized(c: &SectionCurve) -> SectionCurve {
     let p = c.degree;
-    let (a, b) = (c.knots.get(p).copied().unwrap_or(0.0), c.knots.get(c.points.len()).copied().unwrap_or(1.0));
-    let knots = c.knots.iter().map(|u| if *u <= a { 0.0 } else if *u >= b { 1.0 } else { (u - a) / (b - a) }).collect();
-    SectionCurve { degree: p, knots, points: c.points.clone() }
+    let (a, b) = (
+        c.knots.get(p).copied().unwrap_or(0.0),
+        c.knots.get(c.points.len()).copied().unwrap_or(1.0),
+    );
+    let knots = c
+        .knots
+        .iter()
+        .map(|u| {
+            if *u <= a {
+                0.0
+            } else if *u >= b {
+                1.0
+            } else {
+                (u - a) / (b - a)
+            }
+        })
+        .collect();
+    SectionCurve {
+        degree: p,
+        knots,
+        points: c.points.clone(),
+    }
 }
 
 /// Every column of curves (`columns[k][s]`: section `s`'s curve `k`) on one degree and one knot
@@ -1287,7 +1689,11 @@ pub fn unify_curves(columns: &[Vec<SectionCurve>]) -> Result<Vec<Vec<SectionCurv
                 check(c)?;
             }
             let normal: Vec<SectionCurve> = col.iter().map(normalized).collect();
-            if normal.iter().zip(normal.iter().skip(1)).all(|(a, b)| a.degree == b.degree && a.knots == b.knots) {
+            if normal
+                .iter()
+                .zip(normal.iter().skip(1))
+                .all(|(a, b)| a.degree == b.degree && a.knots == b.knots)
+            {
                 return Ok(normal);
             }
             let chains: Vec<Chain> = col.iter().map(chain_of).collect::<Result<_>>()?;
@@ -1327,26 +1733,49 @@ mod tests {
     /// The natural chord-length cubic through `pts` as Bézier spans (the sketch's fit spline).
     fn fit(pts: &[[f64; 3]]) -> Vec<SectionCurve> {
         let spans = crate::curve::fit_projection::fit_beziers(
-            &pts.iter().map(|p| crate::math::Vec2::new(p[0], p[1])).collect::<Vec<_>>(),
+            &pts.iter()
+                .map(|p| crate::math::Vec2::new(p[0], p[1]))
+                .collect::<Vec<_>>(),
             false,
         )
         .unwrap();
-        spans.iter().map(|s| cubic(s.map(|q| [q.x, q.y, pts[0][2]]))).collect()
+        spans
+            .iter()
+            .map(|s| cubic(s.map(|q| [q.x, q.y, pts[0][2]])))
+            .collect()
     }
 
     /// A fit point spline's spans join into one curve that passes through the same points, C2:
     /// every joint knot is simple, on chord-length knots.
     #[test]
     fn a_fit_splines_spans_join_into_one_c2_curve_on_chord_knots() {
-        let pts = [[0.0, -598.27, 0.0], [677.78, -566.21, 0.0], [1217.13, -396.47, 0.0], [1650.0, 1200.0, 0.0]];
+        let pts = [
+            [0.0, -598.27, 0.0],
+            [677.78, -566.21, 0.0],
+            [1217.13, -396.47, 0.0],
+            [1650.0, 1200.0, 0.0],
+        ];
         let pieces = fit(&pts);
-        let section = RunSection { pieces: pieces.clone(), joins: vec![true; 3] };
+        let section = RunSection {
+            pieces: pieces.clone(),
+            joins: vec![true; 3],
+        };
         let runs = loft_runs(std::slice::from_ref(&section), false, true).unwrap();
-        let [run] = runs[0].as_slice() else { panic!("one run: {runs:?}") };
+        let [run] = runs[0].as_slice() else {
+            panic!("one run: {runs:?}")
+        };
         let c = &run.curve;
         assert_eq!(run.pieces, vec![0, 1, 2]);
         assert_eq!(c.knots.len(), c.points.len() + 4);
-        assert_eq!(interior(3, &c.knots).iter().map(|e| e.1).collect::<Vec<_>>(), vec![1, 1], "{:?}", c.knots);
+        assert_eq!(
+            interior(3, &c.knots)
+                .iter()
+                .map(|e| e.1)
+                .collect::<Vec<_>>(),
+            vec![1, 1],
+            "{:?}",
+            c.knots
+        );
         let chords: Vec<f64> = pts
             .windows(2)
             .map(|w| {
@@ -1356,18 +1785,35 @@ mod tests {
             .collect();
         let total: f64 = chords.iter().sum();
         let knots: Vec<f64> = interior(3, &c.knots).iter().map(|e| e.0).collect();
-        assert!((knots[0] - chords[0] / total).abs() < 1e-9 && (knots[1] - (chords[0] + chords[1]) / total).abs() < 1e-9, "{knots:?}");
+        assert!(
+            (knots[0] - chords[0] / total).abs() < 1e-9
+                && (knots[1] - (chords[0] + chords[1]) / total).abs() < 1e-9,
+            "{knots:?}"
+        );
         for (k, piece) in pieces.iter().enumerate() {
             for j in 0..=10 {
-                let t = j as f64 / 10.0;
+                let t = f64::from(j) / 10.0;
                 let u = (chords.iter().take(k).sum::<f64>() + t * chords[k]) / total;
                 assert!(at(c, u).distance(at(piece, t)) < 1e-9);
             }
         }
         // A cubic with a cusp at its middle, halved there: its halves meet with no speed, and
         // join on the width the first half had.
-        let (l, r) = split(&cubic([[0.0, 0.0, 0.0], [3.0, 1.0, 0.0], [0.0, 1.0, 0.0], [3.0, 0.0, 0.0]]).points, 0.5);
-        let half = |h: Vec<H>| SectionCurve { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: h };
+        let (l, r) = split(
+            &cubic([
+                [0.0, 0.0, 0.0],
+                [3.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ])
+            .points,
+            0.5,
+        );
+        let half = |h: Vec<H>| SectionCurve {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points: h,
+        };
         assert!(joined_pieces(&[half(l), half(r)]).is_ok());
     }
 
@@ -1376,15 +1822,34 @@ mod tests {
     /// runs has its longest run cut in half: the rule the pieces had, now on runs.
     #[test]
     fn corners_cut_runs_and_fewer_runs_are_halved() {
-        let l1 = cubic([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]]);
-        let l2 = cubic([[3.0, 0.0, 0.0], [3.0, 1.0, 0.0], [3.0, 2.0, 0.0], [3.0, 3.0, 0.0]]);
-        let corner = RunSection { pieces: vec![l1, l2], joins: vec![false, true] };
-        let smooth = RunSection { pieces: fit(&[[0.0, 0.0, 4.0], [2.0, 1.0, 4.0], [3.0, 3.0, 4.0]]), joins: vec![false, true] };
+        let l1 = cubic([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ]);
+        let l2 = cubic([
+            [3.0, 0.0, 0.0],
+            [3.0, 1.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [3.0, 3.0, 0.0],
+        ]);
+        let corner = RunSection {
+            pieces: vec![l1, l2],
+            joins: vec![false, true],
+        };
+        let smooth = RunSection {
+            pieces: fit(&[[0.0, 0.0, 4.0], [2.0, 1.0, 4.0], [3.0, 3.0, 4.0]]),
+            joins: vec![false, true],
+        };
         let runs = loft_runs(&[corner, smooth.clone()], false, true).unwrap();
         assert_eq!(runs[0].len(), 2);
         assert_eq!(runs[1].len(), 2);
         // The first column holds a joined run, so every run of it is on the column's knots.
-        assert_eq!((runs[0][0].pieces.clone(), runs[0][0].given), (vec![0], None));
+        assert_eq!(
+            (runs[0][0].pieces.clone(), runs[0][0].given),
+            (vec![0], None)
+        );
         assert_eq!(runs[0][0].curve.knots, runs[1][0].curve.knots);
         assert_eq!(runs[1][0].pieces, vec![0, 1]);
         assert_eq!(runs[1][1].pieces, vec![0, 1]);
@@ -1398,13 +1863,24 @@ mod tests {
     /// point. From raykholo's #16850 (there `compose(bez, [0, 0.5, 1])`).
     #[test]
     fn composing_with_the_identity_elevates_the_degree() {
-        let span: Vec<H> = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 2.0, 1.0], [4.0, 0.0, 1.0]].iter().map(|q| [q[0], q[1], q[2], 1.0]).collect();
+        let span: Vec<H> = [
+            [0.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [3.0, 2.0, 1.0],
+            [4.0, 0.0, 1.0],
+        ]
+        .iter()
+        .map(|q| [q[0], q[1], q[2], 1.0])
+        .collect();
         let out = compose(&span, [0.0, 0.5, 1.0], [1.0; 3]).unwrap();
         assert_eq!(out.len(), 7);
         for i in 0..=8 {
             let t = f64::from(i) / 8.0;
             let (a, b) = (split(&out, t).0, split(&span, t).0);
-            assert!(point(*a.last().unwrap()).distance(point(*b.last().unwrap())) < 1e-14, "{t}");
+            assert!(
+                point(*a.last().unwrap()).distance(point(*b.last().unwrap())) < 1e-14,
+                "{t}"
+            );
         }
     }
 
@@ -1419,18 +1895,31 @@ mod tests {
         SectionCurve {
             degree: 2,
             knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            points: vec![[a[0], a[1], a[2], 1.0], [(c[0] + apex.x) * w, (c[1] + apex.y) * w, (c[2] + apex.z) * w, w], [b[0], b[1], b[2], 1.0]],
+            points: vec![
+                [a[0], a[1], a[2], 1.0],
+                [
+                    (c[0] + apex.x) * w,
+                    (c[1] + apex.y) * w,
+                    (c[2] + apex.z) * w,
+                    w,
+                ],
+                [b[0], b[1], b[2], 1.0],
+            ],
         }
     }
 
     fn line(a: [f64; 3], b: [f64; 3]) -> SectionCurve {
-        SectionCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 1.0]] }
+        SectionCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 1.0]],
+        }
     }
 
     /// A rounded rectangle `w` by `h` with corners of radius `r` on the plane x = `x`, turned by
     /// `rot` in it: four lines and four quarter arcs, each drawn on its own.
     fn rounded_rectangle(x: f64, w: f64, h: f64, r: f64, rot: f64) -> RunSection {
-        let (c, s) = (rot.cos(), rot.sin());
+        let (c, s) = (det::cos(rot), det::sin(rot));
         let p = |y: f64, z: f64| [x, c * y - s * z, s * y + c * z];
         let (a, b) = (w / 2.0, h / 2.0);
         let pieces = vec![
@@ -1443,7 +1932,10 @@ mod tests {
             line(p(-a, b - r), p(-a, -b + r)),
             arc(p(-a + r, -b + r), p(-a, -b + r), p(-a + r, -b)),
         ];
-        RunSection { joins: vec![false; pieces.len()], pieces }
+        RunSection {
+            joins: vec![false; pieces.len()],
+            pieces,
+        }
     }
 
     /// raykholo's `creased_section` of #16850 as loft pieces: a closed curve of six cubics through
@@ -1453,9 +1945,9 @@ mod tests {
     fn creased_section(a: f64, b: f64, z: f64, ratio: impl Fn(usize) -> f64) -> RunSection {
         let n = 6;
         let angle = |j: usize| std::f64::consts::TAU * (j % n) as f64 / n as f64;
-        let pt = |j: usize| Vec3::new(a * angle(j).cos(), b * angle(j).sin(), z);
+        let pt = |j: usize| Vec3::new(a * det::cos(angle(j)), b * det::sin(angle(j)), z);
         let tangent = |j: usize| {
-            let t = Vec3::new(-a * angle(j).sin(), b * angle(j).cos(), 0.0);
+            let t = Vec3::new(-a * det::sin(angle(j)), b * det::cos(angle(j)), 0.0);
             t * (1.0 / t.length())
         };
         let before = |j: usize| (pt(j) - pt(j + n - 1)).length();
@@ -1465,17 +1957,29 @@ mod tests {
             .map(|j| SectionCurve {
                 degree: 3,
                 knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-                points: vec![h(pt(j)), h(pt(j) + tangent(j) * (after(j) / 3.0)), h(pt(j + 1) - tangent(j + 1) * (before(j + 1) / 3.0)), h(pt(j + 1))],
+                points: vec![
+                    h(pt(j)),
+                    h(pt(j) + tangent(j) * (after(j) / 3.0)),
+                    h(pt(j + 1) - tangent(j + 1) * (before(j + 1) / 3.0)),
+                    h(pt(j + 1)),
+                ],
             })
             .collect();
-        RunSection { joins: vec![false; n], pieces }
+        RunSection {
+            joins: vec![false; n],
+            pieces,
+        }
     }
 
     /// A clamped curve's homogeneous point and derivative at its start or end.
     fn end_of(c: &SectionCurve, at_end: bool) -> (H, H) {
         let (p, n) = (c.degree, c.points.len());
         let (a, b, span) = if at_end {
-            (c.points[n - 2], c.points[n - 1], c.knots[n + p - 1] - c.knots[n - 1])
+            (
+                c.points[n - 2],
+                c.points[n - 1],
+                c.knots[n + p - 1] - c.knots[n - 1],
+            )
         } else {
             (c.points[0], c.points[1], c.knots[p + 1] - c.knots[1])
         };
@@ -1486,7 +1990,11 @@ mod tests {
     /// The worst disagreement between the sections, at every joint of their runs (the seam too
     /// when `closed`), of the speed ratio (relative) and of `w'/w(+) − ratio · w'/w(−)`: the
     /// skin through them is tangent across a joint where both agree.
-    fn joint_disagreement(runs: &[Vec<SectionRun>], loops: &[std::ops::Range<usize>], closed: bool) -> f64 {
+    fn joint_disagreement(
+        runs: &[Vec<SectionRun>],
+        loops: &[std::ops::Range<usize>],
+        closed: bool,
+    ) -> f64 {
         let mut worst = 0.0f64;
         for (l, r) in joints(loops, closed) {
             let per: Vec<(f64, f64)> = runs
@@ -1495,7 +2003,10 @@ mod tests {
                     let side = |c: &SectionCurve, at_end: bool| {
                         let (h, d) = end_of(c, at_end);
                         let p = point(h);
-                        ((Vec3::new(d[0], d[1], d[2]) - p * d[3]) * (1.0 / h[3]), d[3] / h[3])
+                        (
+                            (Vec3::new(d[0], d[1], d[2]) - p * d[3]) * (1.0 / h[3]),
+                            d[3] / h[3],
+                        )
                     };
                     let ((dl, wl), (dr, wr)) = (side(&s[l].curve, true), side(&s[r].curve, false));
                     let rho = dr.length() / dl.length();
@@ -1503,15 +2014,35 @@ mod tests {
                 })
                 .collect();
             for x in &per {
-                worst = worst.max((x.0 / per[0].0 - 1.0).abs()).max((x.1 - per[0].1).abs());
+                worst = worst
+                    .max((x.0 / per[0].0 - 1.0).abs())
+                    .max((x.1 - per[0].1).abs());
             }
         }
         worst
     }
 
+    /// The runs `from..to` as one loop.
+    fn one_loop(from: usize, to: usize) -> Vec<std::ops::Range<usize>> {
+        std::iter::once(from..to).collect()
+    }
+
     /// The sections' pieces as runs of their own, as given: what the skin took before.
     fn as_given(sections: &[RunSection]) -> Vec<Vec<SectionRun>> {
-        sections.iter().map(|s| s.pieces.iter().enumerate().map(|(i, c)| SectionRun { curve: normalized(c), pieces: vec![i], given: Some(i) }).collect()).collect()
+        sections
+            .iter()
+            .map(|s| {
+                s.pieces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| SectionRun {
+                        curve: normalized(c),
+                        pieces: vec![i],
+                        given: Some(i),
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// The farthest a run's curve strays from the pieces it covers (sampled, each point to its
@@ -1526,8 +2057,15 @@ mod tests {
                 .map(|&k| {
                     let piece = &given.pieces[k];
                     let d = |t: f64| at(piece, t).distance(q);
-                    let j = (0..=256).min_by(|a, b| d(f64::from(*a) / 256.0).total_cmp(&d(f64::from(*b) / 256.0))).unwrap();
-                    let (mut lo, mut hi) = ((f64::from(j) - 1.0).max(0.0) / 256.0, (f64::from(j) + 1.0).min(256.0) / 256.0);
+                    let j = (0..=256)
+                        .min_by(|a, b| {
+                            d(f64::from(*a) / 256.0).total_cmp(&d(f64::from(*b) / 256.0))
+                        })
+                        .unwrap();
+                    let (mut lo, mut hi) = (
+                        (f64::from(j) - 1.0).max(0.0) / 256.0,
+                        (f64::from(j) + 1.0).min(256.0) / 256.0,
+                    );
                     for _ in 0..100 {
                         let (x, y) = (hi - 0.618 * (hi - lo), lo + 0.618 * (hi - lo));
                         if d(x) < d(y) {
@@ -1553,10 +2091,14 @@ mod tests {
     /// joints are matched too.
     #[test]
     fn rounded_rectangles_of_other_radii_are_made_tangent_across_every_joint() {
-        let sections = [rounded_rectangle(0.0, 60.0, 40.0, 5.0, 0.0), rounded_rectangle(60.0, 50.0, 50.0, 20.0, 0.35), rounded_rectangle(120.0, 80.0, 30.0, 2.0, -0.2)];
-        assert!(joint_disagreement(&as_given(&sections), &[0..8], true) > 0.1);
+        let sections = [
+            rounded_rectangle(0.0, 60.0, 40.0, 5.0, 0.0),
+            rounded_rectangle(60.0, 50.0, 50.0, 20.0, 0.35),
+            rounded_rectangle(120.0, 80.0, 30.0, 2.0, -0.2),
+        ];
+        assert!(joint_disagreement(&as_given(&sections), &one_loop(0, 8), true) > 0.1);
         let runs = loft_runs(&sections, true, true).unwrap();
-        let gap = joint_disagreement(&runs, &[0..8], true);
+        let gap = joint_disagreement(&runs, &one_loop(0, 8), true);
         assert!(gap < 1e-9, "{gap}");
         for (given, runs) in sections.iter().zip(&runs) {
             assert_eq!(runs.len(), 8);
@@ -1565,7 +2107,10 @@ mod tests {
                 // stays as given; an arc goes to twice its degree.
                 let piece = &given.pieces[run.pieces[0]];
                 if piece.degree == 1 {
-                    assert_eq!((run.given, &run.curve), (run.pieces.first().copied(), &normalized(piece)));
+                    assert_eq!(
+                        (run.given, &run.curve),
+                        (run.pieces.first().copied(), &normalized(piece))
+                    );
                 } else {
                     assert_eq!(run.curve.degree, 4);
                 }
@@ -1583,18 +2128,26 @@ mod tests {
     fn nearly_equal_ratios_are_left_or_matched_on_shared_breaks() {
         let pattern = |d: f64| move |j: usize| 1.0 + d * if j % 2 == 0 { 1.0 } else { -0.5 };
         for (d, matched) in [(1e-7, false), (1e-5, true)] {
-            let sections = [creased_section(15.0, 10.0, 0.0, pattern(0.0)), creased_section(20.0, 12.0, 10.0, pattern(d))];
+            let sections = [
+                creased_section(15.0, 10.0, 0.0, pattern(0.0)),
+                creased_section(20.0, 12.0, 10.0, pattern(d)),
+            ];
             let runs = loft_runs(&sections, true, true).unwrap();
             if !matched {
                 assert_eq!(runs, as_given(&sections), "{d}");
                 continue;
             }
             assert!(runs.iter().flatten().all(|r| r.curve.degree == 6));
-            assert!(joint_disagreement(&runs, &[0..6], true) < 1e-9);
+            assert!(joint_disagreement(&runs, &one_loop(0, 6), true) < 1e-9);
             let least = runs
                 .iter()
                 .flatten()
-                .flat_map(|r| r.curve.points.windows(2).map(|w| point(w[0]).distance(point(w[1]))))
+                .flat_map(|r| {
+                    r.curve
+                        .points
+                        .windows(2)
+                        .map(|w| point(w[0]).distance(point(w[1])))
+                })
                 .fold(f64::INFINITY, f64::min);
             assert!(least > 0.1, "control points {least} mm apart");
         }
@@ -1606,8 +2159,14 @@ mod tests {
     #[test]
     fn a_holes_joints_are_its_own_loops() {
         let holed = |x: f64, r: f64, hr: f64, rot: f64| {
-            let (outer, hole) = (rounded_rectangle(x, 60.0, 40.0, r, rot), rounded_rectangle(x, 30.0, 16.0, hr, -rot));
-            RunSection { joins: vec![false; 16], pieces: outer.pieces.into_iter().chain(hole.pieces).collect() }
+            let (outer, hole) = (
+                rounded_rectangle(x, 60.0, 40.0, r, rot),
+                rounded_rectangle(x, 30.0, 16.0, hr, -rot),
+            );
+            RunSection {
+                joins: vec![false; 16],
+                pieces: outer.pieces.into_iter().chain(hole.pieces).collect(),
+            }
         };
         let sections = [holed(0.0, 5.0, 2.0, 0.0), holed(60.0, 15.0, 6.0, 0.3)];
         let loops = [0..8, 8..16];
@@ -1639,16 +2198,24 @@ mod tests {
                 arc(p(r - big, r + b), p(r, r + b), p(r - big, r + b + big)),
                 line(p(r - big, r + b + big), p(r - big - a, r + b + big)),
             ];
-            RunSection { joins: vec![false; pieces.len()], pieces }
+            RunSection {
+                joins: vec![false; pieces.len()],
+                pieces,
+            }
         };
-        let sections = [section(0.0, 10.0, 4.0, 8.0, 5.0), section(20.0, 15.0, 6.0, 5.0, 12.0), section(40.0, 8.0, 3.0, 12.0, 7.0)];
+        let sections = [
+            section(0.0, 10.0, 4.0, 8.0, 5.0),
+            section(20.0, 15.0, 6.0, 5.0, 12.0),
+            section(40.0, 8.0, 3.0, 12.0, 7.0),
+        ];
         let runs = loft_runs(&sections, false, true).unwrap();
         for (given, runs) in sections.iter().zip(&runs) {
             assert_eq!(runs[1].given, Some(1), "the conic is left as given");
             assert_eq!(runs[1].curve, normalized(&given.pieces[1]));
             assert_eq!(runs[3].curve.degree, 4, "the arc is matched");
         }
-        let disagreement = |l: usize, r: usize| joint_disagreement(&runs, &[l..r + 1], false);
+        let disagreement =
+            |l: usize, r: usize| joint_disagreement(&runs, &one_loop(l, r + 1), false);
         assert!(disagreement(2, 4) < 1e-9, "{}", disagreement(2, 4));
     }
 }

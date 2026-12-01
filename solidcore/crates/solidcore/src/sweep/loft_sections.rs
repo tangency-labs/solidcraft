@@ -641,7 +641,12 @@ impl Traced {
                 Seg2::Conic { .. } => Some(span(s)?),
                 _ => None,
             };
-            for (j, &t) in cuts.get(i).map_or(&[][..], Vec::as_slice).iter().enumerate() {
+            for (j, &t) in cuts
+                .get(i)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .enumerate()
+            {
                 if !(t > done && t < 1.0) {
                     return None;
                 }
@@ -658,7 +663,8 @@ impl Traced {
                 };
                 out.segs.push(piece);
                 out.from.push(from.clone());
-                out.hard.push(hard.get(i).and_then(|h| h.get(j)).copied().unwrap_or(true));
+                out.hard
+                    .push(hard.get(i).and_then(|h| h.get(j)).copied().unwrap_or(true));
                 rest = after;
                 done = t;
             }
@@ -1253,7 +1259,10 @@ fn corner_pairs(g: &Grid) -> Vec<(usize, usize)> {
     };
     let (pa, pb) = (chords(&g.a, &ca), chords(&g.b, &cb));
     // Corners turn sharply: none is inside a run of one curve.
-    let (Ok(a), Ok(b)) = (Side::new(&pa, &[], g.a.frame), Side::new(&pb, &[], g.b.frame)) else {
+    let (Ok(a), Ok(b)) = (
+        Side::new(&pa, &[], g.a.frame),
+        Side::new(&pb, &[], g.b.frame),
+    ) else {
         return Vec::new();
     };
     let small = Grid { a, b };
@@ -1534,13 +1543,19 @@ fn correspond(a: &Traced, fa: Frame, b: &Traced, fb: Frame) -> Result<Correspond
     let mut b_marked: Vec<Vec<(f64, bool)>> = vec![Vec::new(); n];
     for (pa, pb) in &events {
         if let (Place::On(e, t), Place::Vertex(j)) = (*pa, *pb) {
-            a_marked.get_mut(e).ok_or_else(unpaired)?.push((t, hb.get(j).copied().unwrap_or(true)));
+            a_marked
+                .get_mut(e)
+                .ok_or_else(unpaired)?
+                .push((t, hb.get(j).copied().unwrap_or(true)));
         }
         if let (Place::Vertex(i), Place::On(e, t)) = (*pa, *pb) {
-            b_marked.get_mut(e).ok_or_else(unpaired)?.push((t, ha.get(i).copied().unwrap_or(true)));
+            b_marked
+                .get_mut(e)
+                .ok_or_else(unpaired)?
+                .push((t, ha.get(i).copied().unwrap_or(true)));
         }
     }
-    let split = |marked: Vec<Vec<(f64, bool)>>| -> Result<(Vec<Vec<f64>>, Vec<Vec<bool>>)> {
+    let split = |marked: Vec<Vec<(f64, bool)>>| -> Result<CutsAndHard> {
         let mut cuts = Vec::new();
         let mut hard = Vec::new();
         for mut c in marked {
@@ -1595,7 +1610,10 @@ fn spread_soft(cuts: &mut [(f64, bool)]) {
             continue;
         }
         let j = i + cuts.iter().skip(i).take_while(|c| !c.1).count();
-        let lo = i.checked_sub(1).and_then(|k| cuts.get(k)).map_or(0.0, |c| c.0);
+        let lo = i
+            .checked_sub(1)
+            .and_then(|k| cuts.get(k))
+            .map_or(0.0, |c| c.0);
         let hi = cuts.get(j).map_or(1.0, |c| c.0);
         let k = (j - i) as f64;
         for (q, c) in cuts.iter_mut().take(j).skip(i).enumerate() {
@@ -1604,6 +1622,9 @@ fn spread_soft(cuts: &mut [(f64, bool)]) {
         i = j;
     }
 }
+
+/// Each segment's cuts, and whether each cut's vertex is hard.
+type CutsAndHard = (Vec<Vec<f64>>, Vec<Vec<bool>>);
 
 /// Whether `ts` are strictly increasing, inside (0, 1).
 fn valid_cuts(ts: &[f64]) -> bool {
@@ -2188,7 +2209,11 @@ pub fn match_loft_section_runs(
             let n = s.segs.len();
             (0..n)
                 .map(|i| {
-                    let same = joins.get(si).and_then(|j| j.get(i)).copied().unwrap_or(false);
+                    let same = joins
+                        .get(si)
+                        .and_then(|j| j.get(i))
+                        .copied()
+                        .unwrap_or(false);
                     let smooth = match (s.segs.get(wrap(i + n - 1, n)), s.segs.get(i)) {
                         (Some(a), Some(b)) => {
                             let (u, v) = (tangent(a, 1.0), tangent(b, 0.0));
@@ -2226,11 +2251,25 @@ pub fn match_loft_section_runs(
     // section paired before it the same way, so their segments stay matched one to one. With
     // runs, the pairing starts at the first section with a feature and goes on from it both ways,
     // so a smooth section before it starts where the start rule puts it, not at its own start.
-    let others: Vec<usize> = (0..wound.len()).filter(|&k| wound.get(k).is_some_and(|w| !is_circle(&w.l.segs))).collect();
-    let featured = |k: usize| wound.get(k).is_some_and(|w| (0..w.l.segs.len()).any(|i| w.l.is_hard(i)));
-    let origin = if joined { others.iter().position(|&k| featured(k)).unwrap_or(0) } else { 0 };
-    let order: Vec<usize> =
-        others.iter().skip(origin).copied().chain(others.iter().take(origin).rev().copied()).collect();
+    let others: Vec<usize> = (0..wound.len())
+        .filter(|&k| wound.get(k).is_some_and(|w| !is_circle(&w.l.segs)))
+        .collect();
+    let featured = |k: usize| {
+        wound
+            .get(k)
+            .is_some_and(|w| (0..w.l.segs.len()).any(|i| w.l.is_hard(i)))
+    };
+    let origin = if joined {
+        others.iter().position(|&k| featured(k)).unwrap_or(0)
+    } else {
+        0
+    };
+    let order: Vec<usize> = others
+        .iter()
+        .skip(origin)
+        .copied()
+        .chain(others.iter().take(origin).rev().copied())
+        .collect();
     let mut done: Vec<Option<Traced>> = vec![None; wound.len()];
     let mut paired: Vec<usize> = Vec::new();
     for (step, &k) in order.iter().enumerate() {
@@ -2242,7 +2281,11 @@ pub fn match_loft_section_runs(
             None
         } else {
             let at = others.iter().position(|&q| q == k).ok_or_else(unpaired)?;
-            let q = if step < others.len().saturating_sub(origin) { at.checked_sub(1) } else { Some(at + 1) };
+            let q = if step < others.len().saturating_sub(origin) {
+                at.checked_sub(1)
+            } else {
+                Some(at + 1)
+            };
             q.and_then(|q| others.get(q).copied())
         };
         let mut l = w.l.without_points().ok_or(SolidError::InvalidInput {
@@ -2251,19 +2294,18 @@ pub fn match_loft_section_runs(
         })?;
         if joined {
             // Started at a feature: its first, or for one smooth run the start rule's point.
-            match (0..l.segs.len()).find(|&i| l.is_hard(i)) {
-                Some(k) => l.rotate_left(k),
-                None => {
-                    let before = neighbour.and_then(|q| {
-                        let start = done.get(q)?.as_ref()?.segs.first()?.start();
-                        Some(wound.get(q)?.frame.point(start))
-                    });
-                    if let Some(at) = before {
-                        l = started_nearest(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
-                    }
-                    if let Some(h) = l.hard.first_mut() {
-                        *h = true;
-                    }
+            if let Some(k) = (0..l.segs.len()).find(|&i| l.is_hard(i)) {
+                l.rotate_left(k);
+            } else {
+                let before = neighbour.and_then(|q| {
+                    let start = done.get(q)?.as_ref()?.segs.first()?.start();
+                    Some(wound.get(q)?.frame.point(start))
+                });
+                if let Some(at) = before {
+                    l = started_nearest(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
+                }
+                if let Some(h) = l.hard.first_mut() {
+                    *h = true;
                 }
             }
         }
@@ -2415,7 +2457,9 @@ fn nearest_closely(s: &Seg2, p: Vec2) -> (f64, f64) {
         Seg2::Line { .. } | Seg2::Arc { .. } => nearest(s, &[], p),
         _ => {
             let k = (0..=SAMPLES)
-                .min_by(|a, b| d(*a as f64 / SAMPLES as f64).total_cmp(&d(*b as f64 / SAMPLES as f64)))
+                .min_by(|a, b| {
+                    d(*a as f64 / SAMPLES as f64).total_cmp(&d(*b as f64 / SAMPLES as f64))
+                })
                 .unwrap_or(0);
             let step = 1.0 / SAMPLES as f64;
             let (mut lo, mut hi) = (

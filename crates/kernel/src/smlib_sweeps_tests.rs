@@ -1166,7 +1166,13 @@ fn a_smooth_closed_section_against_a_square_has_edges_at_the_corners_only() {
     let oval = spline_section(30.0, &OVAL, 3);
     for (sections, joins) in [
         ([square.clone(), oval.clone()], [vec![false; 4], vec![true; 12]].concat()),
-        ([(Plane { origin: Vec3::new(-30.0, 0.0, 0.0), ..oval.0 }, oval.1.clone()), (Plane { origin: Vec3::new(30.0, 0.0, 0.0), ..square.0 }, square.1.clone())], [vec![true; 12], vec![false; 4]].concat()),
+        (
+            [
+                (Plane { origin: Vec3::new(-30.0, 0.0, 0.0), ..oval.0 }, oval.1.clone()),
+                (Plane { origin: Vec3::new(30.0, 0.0, 0.0), ..square.0 }, square.1.clone()),
+            ],
+            [vec![true; 12], vec![false; 4]].concat(),
+        ),
     ] {
         let b = crate::loft_regions_joined(&sections, &joins).unwrap();
         assert_eq!(b.face_count(), 6, "four sides and the caps");
