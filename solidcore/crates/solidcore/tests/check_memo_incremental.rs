@@ -21,10 +21,11 @@ use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_circle, create_line_segment};
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::sweep::api_brep::create_linear_sweep;
+use solidcore::sweep::screw::screw_sweep;
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p7::read_from_file;
 use solidcore::topology::brep::validation::{
-    check_brep, check_brep_full, CheckLevel, ValidityScope,
+    check_brep, check_brep_full, update_tolerances_after_boolean, CheckLevel, ValidityScope,
 };
 use solidcore::topology::database_io::FileType;
 use solidcore::topology::topology::NotifyRecords;
@@ -106,6 +107,11 @@ fn same(label: &str, make: &dyn Fn() -> Brep, digested: bool) -> bool {
 /// A `side` by `side` by 10 plate with `n` by `n` circular holes of radius 3 on a 20
 /// grid, swept from a square of lines and B-spline circles.
 fn plate(n: u32) -> Brep {
+    plate_with_first_hole_moved(n, 0.0)
+}
+
+/// [`plate`] with its first hole's centre moved `dx` along x.
+fn plate_with_first_hole_moved(n: u32, dx: f64) -> Brep {
     let side = 20.0 * f64::from(n);
     let corners = [
         Point3::new(0.0, 0.0, 0.0),
@@ -118,7 +124,7 @@ fn plate(n: u32) -> Brep {
         .collect();
     for i in 0..n * n {
         let c = Point3::new(
-            10.0 + f64::from(i % n) * 20.0,
+            10.0 + f64::from(i % n) * 20.0 + if i == 0 { dx } else { 0.0 },
             10.0 + f64::from(i / n) * 20.0,
             0.0,
         );
@@ -280,6 +286,183 @@ fn a_vertex_with_another_cached_gap_is_tested_again() {
     assert_eq!(on(&mut k, &stale), want);
 }
 
+/// A plate with a corner moved 3e-4 is valid at the default body tolerance (the check may
+/// grow the vertex's tolerance up to Test #82's limit, `LARGE_SMALL_SIZE_RATIO` times the
+/// body's tolerance, 0.01) and checked clean. The same plate with a body tolerance of 1e-7
+/// has a limit of 1e-4, which the move passes: the body tolerance is read by the vertex
+/// tests, so the incremental check must not skip them as the clean plate it looks like.
+#[test]
+fn another_body_tolerance_is_tested_again() {
+    let moved = |tolerance: Option<f64>| {
+        move || {
+            let mut b = plate(2);
+            let v = b.vertex_list()[0];
+            move_vertex(&mut b, v, 3e-4);
+            if let Some(t) = tolerance {
+                b.set_tolerance(t);
+            }
+            b
+        }
+    };
+    let mut k = Kernel::default();
+    assert!(full(&moved(None)).is_empty(), "the moved plate is valid");
+    assert!(on(&mut k, &moved(None)).is_empty());
+    let tight = moved(Some(1e-7));
+    let want = full(&tight);
+    assert!(!want.is_empty(), "the tight plate is valid");
+    assert_eq!(on(&mut k, &tight), want);
+}
+
+/// A plate checked clean, then the same plate with one hole moved: both checks give the
+/// same lines, and the vertices whose tests read nothing the move changed (round the other
+/// holes and at the outer corners) stay clean, though they sit on the faces the moved hole
+/// is cut into.
+#[test]
+fn moving_one_hole_leaves_the_other_vertices_clean() {
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &|| plate(2)).is_empty());
+    let moved = || plate_with_first_hole_moved(2, 1.0);
+    let want = full(&moved);
+    assert!(want.is_empty(), "the moved plate is valid: {want:?}");
+    assert_eq!(on(&mut k, &moved), want);
+    let [_, _, vertices] = k.check_memo.borrow().last_clean();
+    assert!(vertices > 0, "no vertex was clean");
+}
+
+/// A plate checked clean, then the same plate with one hole moved: the edges whose tests read
+/// nothing the move changed (the other holes' rims and seams and the outer edges) stay clean,
+/// though the top and bottom faces they run along have a moved loop. An edge's tests read of
+/// each of its faces only the surface, tolerance and domain, and the edge use's own trim.
+#[test]
+fn moving_one_hole_leaves_the_other_edges_clean() {
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &|| plate(2)).is_empty());
+    let moved = || plate_with_first_hole_moved(2, 1.0);
+    assert!(on(&mut k, &moved).is_empty());
+    let [_, edges, _] = k.check_memo.borrow().last_clean();
+    // the moved hole's edges: its two rims and its seam, every vertex 3 from its new centre
+    let b = moved();
+    let at_moved_hole = |e: solidcore::topology::EdgeId| {
+        b.edge(e).unwrap().vertices.iter().all(|&v| {
+            let p = b.vertex(v).unwrap().point;
+            let (dx, dy) = (p.x - 11.0, p.y - 10.0);
+            (dx * dx + dy * dy - 9.0).abs() < 1e-6
+        })
+    };
+    let others = b.edge_list().iter().filter(|&&e| !at_moved_hole(e)).count();
+    assert_eq!(b.edge_list().len() - others, 3, "the moved hole's edges");
+    assert_eq!(edges, others, "edges clean after the move");
+}
+
+/// Two kernels sharing their memos (`Kernel::share_memos`), as an application's pools of
+/// kernels do when an operation runs on one kernel and the check of its result on another: a
+/// plate checked clean on the first leaves its neighbourhoods clean for the second, whose
+/// check of the same plate skips what the first kernel's own second check skips, and gives
+/// the full check's lines. A kernel that shares
+/// nothing finds nothing clean. The plate with a corner moved and a body tolerance of 1e-7
+/// ([`another_body_tolerance_is_tested_again`]) is then tested again on the second kernel and
+/// refused there as in full, though the first found the plate it looks like clean.
+#[test]
+fn a_kernel_sharing_memos_skips_what_another_found_clean_and_reports_the_same() {
+    let make = || plate(2);
+    let want = full(&make);
+    assert!(want.is_empty(), "the plate is valid: {want:?}");
+    let mut first = Kernel::default();
+    let mut second = Kernel::default();
+    second.share_memos(&first.shared_memos());
+    assert_eq!(on(&mut first, &make), want, "the first kernel");
+    assert_eq!(on(&mut second, &make), want, "the second kernel");
+    let shared = second.check_memo.borrow().last_clean();
+    assert_eq!(on(&mut first, &make), want, "the first kernel again");
+    let again = first.check_memo.borrow().last_clean();
+    assert_eq!(
+        shared, again,
+        "the second kernel skips what the first skips checking the plate again"
+    );
+    assert!(
+        shared.iter().all(|&n| n > 0),
+        "nothing was clean: {shared:?}"
+    );
+    let mut alone = Kernel::default();
+    assert_eq!(on(&mut alone, &make), want, "a kernel of its own");
+    assert_eq!(alone.check_memo.borrow().last_clean(), [0, 0, 0]);
+    let tight = || {
+        let mut b = plate(2);
+        let v = b.vertex_list()[0];
+        move_vertex(&mut b, v, 3e-4);
+        b.set_tolerance(1e-7);
+        b
+    };
+    let refused = full(&tight);
+    assert!(!refused.is_empty(), "the tight plate fails the full check");
+    assert_eq!(
+        on(&mut second, &tight),
+        refused,
+        "the tight plate on the second kernel"
+    );
+}
+
+/// A square tooth screw-swept two turns about z, as a modelled thread's or a coil's wall is
+/// made: its walls keep their sweep definition beside their nets.
+fn coil() -> Brep {
+    let rz = [(4.0, 0.0), (4.4, 0.0), (4.4, 0.4), (4.0, 0.4)];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ((ar, az), (br, bz)) = (rz[i], rz[(i + 1) % 4]);
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, az), Point3::new(br, 0.0, bz)).unwrap(),
+            )
+        })
+        .collect();
+    let mut k = Kernel::default();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    screw_sweep(
+        &mut k,
+        &profile,
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        2.0,
+        1e-4,
+    )
+    .unwrap()
+}
+
+/// A screw-swept body checked clean, then the same body again: every face, edge and vertex is
+/// clean the second time, its swept walls too, and the check says what the full check says.
+/// A wall's surface keeps its sweep definition, which had no content digest, so the walls and
+/// everything beside them were tested in full after every operation on a threaded body
+/// (#11615: each later hole 40 times slower on a plate with four modelled threads).
+#[test]
+fn a_screw_swept_wall_checked_clean_is_skipped_the_next_time() {
+    let b = coil();
+    let swept = b
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            solidcore::topology::face::p2::surface(&b, f)
+                .unwrap()
+                .is_some_and(|s| s.procedural_sweep().is_some())
+        })
+        .count();
+    assert!(swept > 0, "the coil has walls with a sweep definition");
+    let want = full(&coil);
+    assert!(want.is_empty(), "the coil is valid: {want:?}");
+    let mut k = Kernel::default();
+    assert_eq!(on(&mut k, &coil), want, "first check");
+    assert_eq!(on(&mut k, &coil), want, "second check");
+    let clean = k.check_memo.borrow().last_clean();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    assert_eq!(
+        clean, all,
+        "faces, edges and vertices clean the second time"
+    );
+}
+
 #[test]
 fn every_vendored_body_checks_the_same_incrementally() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -300,4 +483,115 @@ fn every_vendored_body_checks_the_same_incrementally() {
     }
     assert!(read >= 20, "only {read} bodies read");
     assert!(valid >= 5, "only {valid} of {read} bodies valid");
+}
+
+/// A kernel with the memo off.
+fn memo_off() -> Kernel {
+    Kernel {
+        memoize_curve_caches: false,
+        ..Kernel::default()
+    }
+}
+
+/// Every vertex's and edge's tolerance of `b`, in list order, bit for bit.
+fn tolerances(b: &Brep) -> (Vec<u64>, Vec<u64>) {
+    let v = b
+        .vertex_list()
+        .iter()
+        .map(|&v| b.vertex(v).unwrap().tolerance.to_bits())
+        .collect();
+    let e = b
+        .edge_list()
+        .iter()
+        .map(|&e| {
+            solidcore::topology::edge::tolerance(b, e)
+                .unwrap()
+                .to_bits()
+        })
+        .collect();
+    (v, e)
+}
+
+/// A boolean result's tolerance update ([`update_tolerances_after_boolean`]) of a fresh body
+/// from `make`: with the memo off, the tolerances it leaves; on `k`, the same tolerances.
+fn update_same(label: &str, make: &dyn Fn() -> Brep, k: &mut Kernel) {
+    let mut off = memo_off();
+    let mut want = make();
+    update_tolerances_after_boolean(&mut off, &mut want).unwrap();
+    let mut got = make();
+    update_tolerances_after_boolean(k, &mut got).unwrap();
+    assert_eq!(tolerances(&got), tolerances(&want), "{label}");
+}
+
+/// The tolerance update after a boolean, run twice on one kernel on fresh builds of a body:
+/// the second skips the edge use pairs the first found clean, and both leave every tolerance as the
+/// update with the memo off does. The primitives, a boolean result, plates and every
+/// vendored body.
+#[test]
+fn the_tolerance_update_skips_clean_faces_and_grows_the_same() {
+    let mut k = Kernel::default();
+    update_same("box less cylinder", &holed_block, &mut k);
+    update_same("box less cylinder again", &holed_block, &mut k);
+    for n in [1, 2, 4] {
+        update_same(&format!("{n} by {n} holes"), &|| plate(n), &mut k);
+        update_same(&format!("{n} by {n} holes again"), &|| plate(n), &mut k);
+    }
+    assert!(
+        k.check_memo.borrow().update_skips() > 0,
+        "no pair was skipped"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_none() {
+                continue;
+            }
+            let make = || read_smb(bytes.clone()).unwrap();
+            let mut k = Kernel::default();
+            let label = path.display().to_string();
+            // a body the update cannot run on is refused the same way with the memo on
+            let mut off = memo_off();
+            let mut b = make();
+            if update_tolerances_after_boolean(&mut off, &mut b).is_err() {
+                assert!(
+                    update_tolerances_after_boolean(&mut k, &mut make()).is_err(),
+                    "{label}"
+                );
+                continue;
+            }
+            update_same(&label, &make, &mut k);
+            update_same(&label, &make, &mut k);
+        }
+    }
+}
+
+/// A plate whose update found it clean, then the same plate with a vertex use caching a
+/// vertex/face gap of 1, which the update reads as it is and grows the vertex for: the memo
+/// must not skip that vertex's pairs as the clean ones they look like, so the vertex grows as with the
+/// memo off.
+#[test]
+fn the_tolerance_update_grows_a_vertex_whose_cached_gap_is_wide() {
+    let stale = || {
+        let mut b = plate(2);
+        let v = b.vertex_list()[0];
+        for vu in b.vertex(v).unwrap().vertexuses.clone() {
+            let u = b.vertexuse_mut(vu).unwrap();
+            u.vertex_face_gap.vertexuse = Some(vu);
+            u.vertex_face_gap.gap_3d = 1e-3;
+        }
+        b
+    };
+    let mut k = Kernel::default();
+    update_same("plate", &|| plate(2), &mut k);
+    let mut off = memo_off();
+    let mut want = stale();
+    let before = tolerances(&want);
+    update_tolerances_after_boolean(&mut off, &mut want).unwrap();
+    assert_ne!(
+        tolerances(&want),
+        before,
+        "the wide cached gap grew nothing"
+    );
+    update_same("stale plate", &stale, &mut k);
 }

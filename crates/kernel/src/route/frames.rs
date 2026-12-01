@@ -3,7 +3,7 @@
 
 use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, OpKind, PathFailure, TrimRefusal, TrimTarget};
+use solidcraft_kernel_api::{Frames, GussetFailure, MemberRefusal, OpKind, PathFailure, RunOn, TrimRefusal, TrimTarget};
 
 use super::{Which, which};
 use crate::KernelError;
@@ -74,6 +74,13 @@ pub fn stock_section_plane(first: &PieceData, at: Vec2, turn: f64) -> Result<Pla
     }
 }
 
+/// The section planes at both ends of `path`, using the sweep's transported frame.
+pub fn stock_terminal_planes(path: &[PieceData], at: Vec2, turn: f64) -> Result<[Plane; 2], PathFailure> {
+    match which(OpKind::Frames) {
+        Which::Solidcore => Solidcore.stock_terminal_planes(path, at, turn),
+    }
+}
+
 /// Whether `region`, anchored at `at` and turned by `turn`, clears every bend of `path`.
 pub fn check_bend_clearance(path: &[PieceData], region: &Region2, at: Vec2, turn: f64) -> Result<(), PathFailure> {
     match which(OpKind::Frames) {
@@ -114,6 +121,20 @@ pub fn trim_member(
 ) -> Result<[Option<Cut>; 2], TrimRefusal> {
     match which(OpKind::Frames) {
         Which::Solidcore => Solidcore.trim_member(member, ends, end, targets, gap),
+    }
+}
+
+/// The end of `member` run on past a body whose box runs `lo` to `hi`, to be coped to it.
+pub fn member_run_on(member: &MemberData, ends: &[Option<Plane>; 2], end: End, lo: Vec3, hi: Vec3, inside: Vec2) -> Result<RunOn, MemberRefusal> {
+    match which(OpKind::Frames) {
+        Which::Solidcore => Solidcore.member_run_on(member, ends, end, lo, hi, inside),
+    }
+}
+
+/// How far to move copies of a coping target to stand `gap` off its flat faces.
+pub fn cope_gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+    match which(OpKind::Frames) {
+        Which::Solidcore => Solidcore.cope_gap_moves(normals, gap),
     }
 }
 

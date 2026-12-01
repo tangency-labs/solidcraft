@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use solidcore_record::{Region2, Seg2, Vec3};
@@ -369,6 +370,20 @@ fn a_whole_thin_block_under_a_thick_rule_is_refused_naming_its_sides() {
     let rule = ConvertRule { thickness: 0.6, bend_radius: 0.6, gap: 0.1, ..TEST };
     let e = convert(&s, "Block", rule, &[], &[], false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
+}
+
+/// A plate is sheet metal already (#22938): Convert of the whole plate 199 x 85 x 2 under the
+/// default rule, 2.5 thick, is refused by its four sides, each 2 tall and mitred in 2.5 from both
+/// its long edges, as any thin block under a thicker rule is. The refusal says the body is sheet
+/// metal 2 thick already, as Recognize reads it, and points to Recognize; nothing is made.
+#[test]
+fn a_plate_converted_whole_is_refused_pointing_to_recognize() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 199, "width": 85, "height": 2, "body_name": "Plate"}));
+    let e = s.execute("sheet.convert", &json!({"body": "Plate"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
+    assert!(e.contains("The body is sheet metal 2.000 mm thick already: Recognize it instead"), "{e}");
+    assert!(s.model.state().surface_sheets.is_empty());
 }
 
 /// The shapes of corner relief a rule can ask for.

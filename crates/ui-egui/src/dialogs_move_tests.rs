@@ -866,6 +866,34 @@ fn translated_box() -> crate::scenario::Harness {
     h
 }
 
+#[test]
+fn select_other_returns_crossings_in_the_move_previews_frame() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into() }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!("expected Move") };
+    *angle = "90 deg".into();
+    h.app.dialog = Some(d);
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+
+    // The original X end faces at 0 and 20 now lie at Z = -10 and -30.
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let pos = proj.to_screen(Vec3::new(5.0, 15.0, -10.0)).unwrap();
+    let faces: Vec<_> = crate::viewport::pick_through(&h.app, &proj, pos)
+        .into_iter()
+        .filter_map(|hit| match hit {
+            crate::viewport::Hit::Face { body, point, .. } if body == "Body1" => Some(point),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(faces.len(), 2, "{faces:?}");
+    for (point, z) in faces.into_iter().zip([-10.0, -30.0]) {
+        assert!((point - Vec3::new(5.0, 15.0, z)).len() < 1e-4, "{point:?}");
+    }
+}
+
 /// #8746: changing the Move Type keeps the move made so far, and the new type moves the body
 /// on from there; one solid.move holds the chain.
 #[test]
@@ -2974,4 +3002,278 @@ fn component_move_rejects_inline_param_definition_while_body_move_defines_it() {
     assert_eq!(param.unit, "in");
     let b = hb.app.session.world_state().unwrap().body("Peg").unwrap().mesh().bounds();
     assert!((b.min.x - 50.8).abs() < 1e-4, "{b:?}");
+}
+
+/// Keep Axes With Body: a box with an upright Center Pole (an axis held by two fixed points)
+/// through its middle, and a second box apart from it.
+mod keep_axes {
+    use serde_json::json;
+
+    use crate::scenario::Harness;
+
+    fn box_with_pole() -> (Harness, u64) {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 40, 0], "operation": "new_body"})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"a": {"point": [10, 10, 0]}, "b": {"point": [10, 10, 10]}, "name": "Center Pole"})).unwrap();
+        h.settle();
+        let pole = h.app.session.doc.features.last().unwrap().id;
+        (h, pole)
+    }
+
+    /// Where the upright pole stands: its line's x and y (its point is at z = 0, where it was
+    /// drawn, and a move along X keeps it upright).
+    fn pole_foot(h: &Harness) -> (f64, f64) {
+        let st = h.app.session.model.state();
+        let c = st.construct.iter().find(|c| c.name == "Center Pole").expect("a pole");
+        let solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } = c.geom else { panic!("not an axis") };
+        assert!(dir.x.abs() < 1e-9 && dir.y.abs() < 1e-9, "the pole stays upright: {dir:?}");
+        (origin.x, origin.y)
+    }
+
+    /// Move Body1 30 mm along X with the Move window, Keep Axes With Body set to `keep`.
+    fn move_body1(h: &mut Harness, keep: Option<bool>) {
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.app.start("solid.move");
+        let d = h.app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Move { x, .. } = &mut d.kind {
+            *x = "30 mm".into();
+        }
+        if let Some(keep) = keep {
+            d.extra.insert("keep_axes".into(), json!(keep));
+        }
+        let d = h.app.dialog.take().unwrap();
+        let p = crate::dialogs_move::params(&h.app, &d).unwrap();
+        h.app.run("solid.move", p).unwrap();
+        h.settle();
+    }
+
+    #[test]
+    fn moving_a_body_takes_its_center_pole_along_only_when_ticked() {
+        for (keep, foot) in [(Some(true), 40.0), (Some(false), 10.0), (None, 10.0)] {
+            let (mut h, _) = box_with_pole();
+            move_body1(&mut h, keep);
+            let (x, y) = pole_foot(&h);
+            assert!((x - foot).abs() < 1e-6 && (y - 10.0).abs() < 1e-6, "keep {keep:?}: the pole stands at ({x}, {y})");
+        }
+    }
+
+    /// The option starts unticked, so an ordinary Move moves what it always did.
+    #[test]
+    fn the_option_starts_unticked() {
+        let (mut h, _) = box_with_pole();
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.app.start("solid.move");
+        assert!(!crate::dialogs_move::keeps_axes(&h.app, h.app.dialog.as_ref().unwrap()));
+    }
+
+    /// Editing a Move keeps the constructions it was saved with while its bodies and the option
+    /// stay as they were, rather than working them out again.
+    #[test]
+    fn an_edited_move_keeps_the_poles_it_carried() {
+        let (mut h, pole) = box_with_pole();
+        move_body1(&mut h, Some(true));
+        let mv = h.app.session.doc.features.last().unwrap().id;
+        let d = crate::dialogs::for_feature(&h.app, mv, None).unwrap();
+        assert!(crate::dialogs_move::keeps_axes(&h.app, &d));
+        let p = crate::dialogs_move::params(&h.app, &d).unwrap();
+        assert_eq!(p["carry"], json!([pole]), "{p}");
+    }
+
+    /// A pole that misses the moved body stays, ticked or not.
+    #[test]
+    fn a_pole_away_from_the_moved_body_stays() {
+        let (mut h, _) = box_with_pole();
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body2"}]})).unwrap();
+        h.app.start("solid.move");
+        let d = h.app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Move { x, .. } = &mut d.kind {
+            *x = "30 mm".into();
+        }
+        d.extra.insert("keep_axes".into(), json!(true));
+        let d = h.app.dialog.take().unwrap();
+        let p = crate::dialogs_move::params(&h.app, &d).unwrap();
+        assert!(p.get("carry").is_none(), "{p}");
+    }
+
+    /// An axis that also reads a body (from a point on the box to a fixed point) is not a Center
+    /// Pole: it stays when the box moves, ticked or not, though its line meets the box.
+    #[test]
+    fn an_axis_held_by_the_body_and_a_fixed_point_stays() {
+        let (mut h, pole) = box_with_pole();
+        h.app.run("construct.axis.two_points", json!({"a": {"vertex": [20, 20, 10]}, "b": {"point": [30, 30, 20]}, "name": "Tether"})).unwrap();
+        h.settle();
+        let tether = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.app.start("solid.move");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("keep_axes".into(), json!(true));
+        let d = h.app.dialog.take().unwrap();
+        let p = crate::dialogs_move::params(&h.app, &d).unwrap();
+        assert_eq!(p["carry"], json!([pole]), "only the Center Pole, not the tether {tether}: {p}");
+    }
+
+    /// Ticking the option on an edited Move finds the poles where the bodies were before it: a
+    /// Move that left the pole behind, edited with the option ticked, takes it along.
+    #[test]
+    fn ticking_the_option_on_an_edited_move_finds_the_pole_it_left() {
+        let (mut h, pole) = box_with_pole();
+        move_body1(&mut h, Some(false));
+        assert_eq!(pole_foot(&h), (10.0, 10.0));
+        let mv = h.app.session.doc.features.last().unwrap().id;
+        let mut d = crate::dialogs::for_feature(&h.app, mv, None).unwrap();
+        assert!(!crate::dialogs_move::keeps_axes(&h.app, &d));
+        d.extra.insert("keep_axes".into(), json!(true));
+        let p = crate::dialogs_move::params(&h.app, &d).unwrap();
+        assert_eq!(p["carry"], json!([pole]), "{p}");
+    }
+
+    /// Unticking the option on an edited Move drops the poles it carried but keeps the
+    /// constructions it was saved leaving behind, so an axis on the body still stays.
+    #[test]
+    fn unticking_the_option_keeps_what_the_move_leaves_behind() {
+        let (mut h, pole) = box_with_pole();
+        h.app.run("construct.axis.edge", json!({"edge": {"edge": [10, 0, 10]}, "name": "Rim"})).unwrap();
+        h.settle();
+        let rim = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": [30, 0, 0], "carry": [pole], "leave": [rim]})).unwrap();
+        h.settle();
+        let mv = h.app.session.doc.features.last().unwrap().id;
+        let mut d = crate::dialogs::for_feature(&h.app, mv, None).unwrap();
+        assert!(crate::dialogs_move::keeps_axes(&h.app, &d));
+        d.extra.insert("keep_axes".into(), json!(false));
+        let p = crate::dialogs_move::params(&h.app, &d).unwrap();
+        assert!(p.get("carry").is_none(), "{p}");
+        assert_eq!(p["leave"], json!([rim]), "{p}");
+    }
+}
+
+/// #22900: Point to Point with several To points makes a copy at each, moved from From to it,
+/// and the original stays where it was. Create Copy ticks itself.
+#[test]
+fn point_to_point_copies_to_each_to_point() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        let at = |x: f64, y: f64| Sel::Vertex { body: String::new(), point: Vec3::new(x, y, 0.0) };
+        d.inputs[1].items = vec![at(0.0, 0.0)];
+        // Two places on one face, as two clicks on the ground plate pick them.
+        let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 0.0) };
+        d.inputs[2].toggle(vec![on_face(30.0, 0.0)]);
+        d.inputs[2].toggle(vec![on_face(0.0, 40.0)]);
+        assert_eq!(d.inputs[2].items.len(), 2, "a second click on the same face adds a To point");
+    }
+    let d = h.app.dialog.clone().unwrap();
+    assert!(several_destinations(&d));
+    let cmds = commands(&h.app, &d).unwrap();
+    let moves: Vec<_> = cmds.iter().filter(|(id, _)| id == "solid.move").map(|(_, p)| (p["translate"].clone(), p["copy"].clone())).collect();
+    assert_eq!(
+        moves,
+        vec![(json!([mm(30.0), mm(0.0), mm(0.0)]), json!(true)), (json!([mm(0.0), mm(40.0), mm(0.0)]), json!(true))],
+        "one copy per To point"
+    );
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK ran");
+    let st = h.app.session.model.state();
+    let mut mins: Vec<(i64, i64)> = st.bodies.iter().map(|b| b.mesh().bounds().min).map(|m| (m.x.round() as i64, m.y.round() as i64)).collect();
+    mins.sort();
+    assert_eq!(mins, vec![(0, 0), (0, 40), (30, 0)], "the original stays and a copy stands at each To point");
+
+    // One To point is still a plain move unless Create Copy is ticked.
+    let mut one = d.clone();
+    one.inputs[2].items.truncate(1);
+    one.extra.remove("copy");
+    assert!(!several_destinations(&one));
+}
+
+/// #24384: three clicks on one face are three To points, and the list shows each as its own row,
+/// told apart by where it is; taking one row out leaves the other two.
+#[test]
+fn the_to_list_shows_each_point_picked_on_one_face() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.start("solid.move");
+    let mut d = app.dialog.clone().unwrap();
+    d.kind = kind(POINT_TO_POINT, &app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 20.0) };
+    for (x, y) in [(5.0, 5.0), (10.0, 5.0), (15.0, 15.0)] {
+        d.inputs[2].toggle(vec![on_face(x, y)]);
+    }
+    let rows = d.listed_items(&app.session, 2);
+    assert_eq!(rows, vec![on_face(5.0, 5.0), on_face(10.0, 5.0), on_face(15.0, 15.0)], "a row for each point, not one for the face");
+    let names = app.preferences.origin_plane_names;
+    let labels: Vec<String> = rows.iter().map(|r| crate::dialogs::selection_label(&app.session, names, &d, &d.inputs[2], r)).collect();
+    assert_eq!(labels[1], "Body1 · face 0 · (10.00, 5.00, 20.00) mm", "a row says where its point is");
+    assert!(labels[0] != labels[1] && labels[1] != labels[2], "the rows can be told apart: {labels:?}");
+    d.remove_listed(&app.session, 2, 1, &rows[1]);
+    assert_eq!(d.inputs[2].items, vec![on_face(5.0, 5.0), on_face(15.0, 15.0)], "only that row's point goes");
+}
+
+/// #24375: Esc on point to point with To places picked empties the places and keeps the
+/// dialog open; the next Esc closes it. The places the user just picked are cancellable
+/// instead of the press cancelling something older.
+#[test]
+fn escape_empties_pending_to_points_before_closing() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(0.0, 0.0, 0.0) }];
+        let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 0.0) };
+        d.inputs[2].toggle(vec![on_face(30.0, 0.0)]);
+        d.inputs[2].toggle(vec![on_face(0.0, 40.0)]);
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[2].items, [], "the first Esc empties the To places");
+    assert_eq!(d.inputs[0].items.body_names(), ["Body1"], "what was picked before stays");
+    assert_eq!(d.inputs[1].items.len(), 1, "the From point stays");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.dialog.is_none(), "the second Esc closes the dialog");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "nothing was applied");
+}
+
+/// #24375 with #14205: while an apply is computing, Esc still cancels the operation, not the
+/// places: clearing the lists must not swallow the press that ends the running job.
+#[test]
+fn escape_while_move_computes_cancels_the_operation_not_the_places() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(0.0, 0.0, 0.0) }];
+        let on_face = |x: f64, y: f64| Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(x, y, 0.0) };
+        d.inputs[2].toggle(vec![on_face(30.0, 0.0)]);
+        d.inputs[2].toggle(vec![on_face(0.0, 40.0)]);
+    }
+    let (_finish, done) = std::sync::mpsc::channel();
+    h.app.applying = Some(crate::dialogs::Applying {
+        done,
+        ready: None,
+        seen: true,
+        started: crate::now_ms(),
+        cmds: Vec::new(),
+        progress: Default::default(),
+        quality: Default::default(),
+    });
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.applying.is_none(), "Esc cancels the operation that was computing");
+    assert!(h.app.dialog.is_none(), "and closes the dialog, as before");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "nothing was applied");
 }

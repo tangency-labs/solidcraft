@@ -131,7 +131,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 16] = [
+const NO_KERNEL: [&str; 17] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -148,6 +148,7 @@ const NO_KERNEL: [&str; 16] = [
     "in_call",
     "hold_a_kernel",
     "start",
+    "write_kernel_profiles",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -163,6 +164,7 @@ const ANSWERING: &[&str] = &[
     "counts",
     "boolean",
     "boolean_tagged",
+    "boolean_tagged_owned",
     "union_all",
     "union_all_tagged",
     "boolean2d",
@@ -175,9 +177,12 @@ const ANSWERING: &[&str] = &[
     "blend_setback",
     "blend_setback_open",
     "fillet_variable",
+    "fillet_variable_chain",
     "chamfer_sides",
     "shell",
+    "shell_faces",
     "offset_faces",
+    "transform_face",
     "thicken",
     "offset_solid",
     "merge_faces",
@@ -187,11 +192,13 @@ const ANSWERING: &[&str] = &[
     "split_body",
     "split_body_by_sheet",
     "trim_sheet",
+    "split_sheet",
     "untrim_face",
     "extend_sheet",
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
+    "stitch_uncovered",
     "offset_sheet",
     "classify_point",
     "classify_points",
@@ -204,6 +211,8 @@ const ANSWERING: &[&str] = &[
     "tagged",
     "history",
     "check",
+    "check_local",
+    "face_flat_corners",
     "check_owned",
     "check_stitched",
     "make_cylinder",
@@ -216,6 +225,7 @@ const ANSWERING: &[&str] = &[
     "planar_faces",
     "extrude",
     "revolve",
+    "revolve_joining_arcs",
     "sweep",
     "sweep_placed",
     "project_curves",
@@ -223,8 +233,11 @@ const ANSWERING: &[&str] = &[
     "loft",
     "sweep_stations",
     "loft_to_point",
+    "loft_to_point_tangent",
     "loft_to_point_through",
     "screw_sweep",
+    "screw_sweep_faces",
+    "screw_section_holds_axis",
     "screw_sweep_radial",
     "screw_sweep_with_options",
 ];
@@ -303,6 +316,7 @@ fn every_entry_point_answers() {
     says("counts", a.counts());
     says("boolean", a.boolean(&t, BooleanOp::Union));
     says("boolean_tagged", a.boolean_tagged(&t, BooleanOp::Union));
+    says("boolean_tagged_owned", a.try_clone().and_then(|x| Brep::boolean_tagged_owned(Err(x), Ok(&t), BooleanOp::Union)));
     says("union_all", Brep::union_all(&[&a, &t]));
     says("union_all_tagged", Brep::union_all_tagged(&[&a, &t]));
     says("boolean2d", a.boolean2d(&t, BooleanOp::Union));
@@ -317,9 +331,14 @@ fn every_entry_point_answers() {
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
     says("blend_setback_open", a.blend_setback_open(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
     says("fillet_variable", a.fillet_variable(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("shell", a.shell(&top, 0.1, 1.0));
+    says("shell_faces", a.shell_faces(&[0], 1.0));
+    assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
+    let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
+    assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
     says("merge_faces", a.merge_faces(&top, 0.1));
@@ -334,11 +353,13 @@ fn every_entry_point_answers() {
     let sheet = says("planar_faces", Brep::planar_faces(&lines)).unwrap();
     says("split_body_by_sheet", a.split_body_by_sheet(&sheet, 0));
     says("trim_sheet", a.trim_sheet(&sheet, &[p(5.0, 5.0, 5.0)]));
+    says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("face_points", a.face_points());
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
+    says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
@@ -352,6 +373,8 @@ fn every_entry_point_answers() {
     says("history", says("tagged", a.tagged(0)).unwrap().history());
     says("check", a.check(CheckLevel::All));
     says("check_stitched", a.check_stitched(CheckLevel::All));
+    says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
+    says("face_flat_corners", a.face_flat_corners(0));
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
@@ -362,6 +385,7 @@ fn every_entry_point_answers() {
     says("to_native_prepared", a.to_native_prepared().map_err(|_| Error::Argument));
     says("extrude", Brep::extrude(&lines, p(0.0, 0.0, 1.0), 1.0, 0.0, DraftCorner::Curvature, true));
     says("revolve", Brep::revolve(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
+    says("revolve_joining_arcs", Brep::revolve_joining_arcs(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
     let run = [Curve::Line { start: p(5.0, 5.0, 5.0), end: p(5.0, 5.0, 15.0) }];
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
@@ -374,9 +398,12 @@ fn every_entry_point_answers() {
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
+    says("loft_to_point_tangent", Brep::loft_to_point_tangent(&lines, p(5.0, 5.0, 12.0)));
     // The base twice, at one height: its own refusal.
     says("loft_to_point_through", Brep::loft_to_point_through(&[lines.clone(), lines.clone()], p(5.0, 5.0, 12.0), &[0.0, 0.5, 1.0]));
     says("screw_sweep", Brep::screw_sweep(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_sweep_faces", Brep::screw_sweep_faces(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, 0.01));
+    says("screw_section_holds_axis", Brep::screw_section_holds_axis(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0)));
     says("screw_sweep_radial", Brep::screw_sweep_radial(&lines, p(30.0, 0.0, 0.0), p(0.0, 0.0, 1.0), 12.0, 1.0, &[(0.0, 0.0), (1.0, 0.0)], 0.01));
     says(
         "screw_sweep_with_options",
@@ -881,8 +908,7 @@ fn every_call_starts_clean_on_any_kernel() {
 /// `#[cfg(test)]` item of another kind, or a `mod name;` declaration, hides no code).
 #[test]
 fn status_sites_only_shrink() {
-    const SITES: &[(&str, usize)] =
-        &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/offset.rs", 7), ("core/split.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
+    const SITES: &[(&str, usize)] = &[("core/blend.rs", 6), ("core/measure.rs", 1), ("core/ssi.rs", 1), ("core/sweep.rs", 3)];
     /// The lines of `text` outside its top-level inline test modules (rustfmt closes one with a
     /// `}` alone at the start of a line).
     fn code_lines(text: &str) -> Vec<&str> {
@@ -979,6 +1005,41 @@ fn a_tagged_boolean_is_the_boolean_of_tagged_copies() {
     // The operands are left as they were: untagged, their records unchanged.
     let plain = Brep::make_box([0.0, 0.0, 0.0], [40.0, 30.0, 6.0]).unwrap();
     assert_eq!(plate.to_native_ordered().unwrap(), plain.to_native_ordered().unwrap());
+}
+
+/// A boolean of operands handed over and tagged themselves, with no copy: the same record,
+/// numbering and history as the boolean that tags copies of them. Each operand is imported from
+/// its record, as a body's form is made for a boolean, once handed over and once read. A cut by a
+/// box and by a cylinder, a union and an intersection, with one operand handed over and both.
+#[test]
+fn a_boolean_of_handed_over_operands_is_the_boolean_of_tagged_copies() {
+    let plate = Brep::make_box([0.0, 0.0, 0.0], [40.0, 30.0, 6.0]).unwrap().to_native().unwrap();
+    let pocket = Brep::make_box([5.0, 5.0, 2.0], [8.0, 6.0, 10.0]).unwrap().to_native().unwrap();
+    let bore = Brep::made_core(core::make_cylinder([25.0, 15.0, -1.0], 4.0, 8.0).unwrap()).to_native().unwrap();
+    let boss = Brep::made_core(core::make_cylinder([30.0, 10.0, 3.0], 3.0, 9.0).unwrap()).to_native().unwrap();
+    let import = |r| Brep::from_record(r, true).unwrap();
+    let cases = [
+        (&plate, &pocket, BooleanOp::Subtract),
+        (&plate, &bore, BooleanOp::Subtract),
+        (&plate, &boss, BooleanOp::Union),
+        (&plate, &boss, BooleanOp::Intersect),
+    ];
+    for (a, b, op) in cases {
+        let (ra, rb) = (import(a), import(b));
+        let want = ra.boolean_tagged(&rb, op).unwrap().unwrap();
+        for (hand_a, hand_b) in [(true, false), (false, true), (true, true)] {
+            let (sa, sb) = (import(a), import(b));
+            let (sa_before, sb_before) = (sa.to_native().unwrap(), sb.to_native().unwrap());
+            let ia = if hand_a { Err(import(a)) } else { Ok(&sa) };
+            let ib = if hand_b { Err(import(b)) } else { Ok(&sb) };
+            let got = Brep::boolean_tagged_owned(ia, ib, op).unwrap().unwrap();
+            assert_eq!(got.to_native_ordered().unwrap(), want.to_native_ordered().unwrap(), "{op:?} {hand_a} {hand_b}");
+            assert_eq!(got.history().unwrap(), want.history().unwrap(), "{op:?} {hand_a} {hand_b}");
+            // a read operand is left as it was
+            assert_eq!(sa.to_native().unwrap(), sa_before, "{op:?}");
+            assert_eq!(sb.to_native().unwrap(), sb_before, "{op:?}");
+        }
+    }
 }
 
 /// A union of operands each tagged as it is (solidcore#3359): the same record, numbering and
