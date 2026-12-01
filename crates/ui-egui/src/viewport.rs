@@ -91,6 +91,7 @@ pub(crate) struct ViewScenes {
     lod: std::sync::Mutex<crate::display_lod::Lod>,
     lod_view: u64,
     lod_rest: CameraRest,
+    thin_edges: std::sync::Mutex<ThinEdges>,
     last_scene: std::sync::Mutex<Option<GpuScene>>,
     lod_waiting: std::sync::Mutex<Vec<(usize, std::sync::Arc<solidcraft_engine::geom::Mesh>)>>,
     lods_seen: u64,
@@ -149,6 +150,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.lod, &mut vp.lod);
         std::mem::swap(&mut self.lod_view, &mut vp.lod_view);
         std::mem::swap(&mut self.lod_rest, &mut vp.lod_rest);
+        std::mem::swap(&mut self.thin_edges, &mut vp.thin_edges);
         std::mem::swap(&mut self.last_scene, &mut vp.last_scene);
         std::mem::swap(&mut self.lod_waiting, &mut vp.lod_waiting);
         std::mem::swap(&mut self.lods_seen, &mut vp.lods_seen);
@@ -282,6 +284,8 @@ pub struct ViewportState {
     last_pick: Option<(u64, Vec<Hit>)>,
     alignment_hover: Option<(u64, Pos2, Option<Rect>, Option<(Hit, Option<Sel>)>)>,
     pub rect: Option<Rect>,
+    /// Model bodies whose projected bounds are too narrow for ordinary shaded edges.
+    thin_edges: std::sync::Mutex<ThinEdges>,
     /// The view being drawn when the window shows several together ([`crate::view_tiles`]): its
     /// frame goes to the GPU as a tile of its own. None: the one viewport.
     pub(crate) tile: Option<u64>,
@@ -1209,6 +1213,7 @@ fn scene_key_base(app: &SolveApp) -> u64 {
     app.session.colored_components.hash(&mut h);
     (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
     base_scene_key(app).hash(&mut h);
+    thin_edges(app).0.hash(&mut h);
     // Not the levels of detail: those made since are filled into the scene built
     // ([`publish_levels`]), each rebuild of a large scene costing a frame.
     h.finish()
@@ -3375,6 +3380,85 @@ fn keep_body_tris(app: &SolveApp, made: &std::collections::HashMap<u64, CachedBl
     }
 }
 
+/// A shaded model edge is 1.3 px wide. Below 2 px opposing edges can cover
+/// the shaded strip. The threshold is in final pixels, before supersampling.
+const THIN_BODY_PX: f32 = 2.0;
+
+#[derive(Default)]
+struct ThinEdges {
+    view: Option<(u64, usize)>,
+    mask_key: u64,
+    bodies: std::sync::Arc<std::collections::BTreeSet<String>>,
+}
+
+/// Compute the ordinary shaded edge mask only when the projection or its bodies
+/// change. The scene key changes only when a body crosses the display threshold.
+fn thin_edges(app: &SolveApp) -> (u64, std::sync::Arc<std::collections::BTreeSet<String>>) {
+    let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && app.ui.visual_style == 0 && !crate::render_workspace::active(app)) else {
+        return (0, Default::default());
+    };
+    // The clipping depths affect z only. The mask needs the same x, y and w as the picture.
+    let cam = drawn_camera(app);
+    let vp = cam.view_proj(f64::from(rect.width()) / f64::from(rect.height().max(1.0)), 1.0);
+    let proj = Proj { cam, vp, rect, bounds: None };
+    let pixels_per_point = app.viewport.pixels_per_point().max(1e-3);
+    let world = crate::open_meshing::shown_world(app);
+    let key = (crate::sketch_display::projection_key(&proj, pixels_per_point), std::sync::Arc::as_ptr(&world) as usize);
+    let Ok(mut cache) = app.viewport.thin_edges.lock() else { return (0, Default::default()) };
+    if cache.view != Some(key) {
+        let limit = THIN_BODY_PX / pixels_per_point;
+        let bodies: std::collections::BTreeSet<String> =
+            body_bounds(app, &world).iter().filter(|(_, bounds)| screen_box_is_thin(&proj, bounds, limit)).map(|(name, _)| name.clone()).collect();
+        if bodies != *cache.bodies {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bodies.hash(&mut hasher);
+            cache.mask_key = if bodies.is_empty() { 0 } else { hasher.finish() };
+            cache.bodies = std::sync::Arc::new(bodies);
+        }
+        cache.view = Some(key);
+    }
+    (cache.mask_key, cache.bodies.clone())
+}
+
+/// The box encloses the body in screen space. Checking spans normal to its
+/// projected edges catches diagonal strokes. A box crossing the eye plane
+/// keeps its edges because its projected corners cannot bound the image.
+fn screen_box_is_thin(proj: &Proj, bounds: &solidcraft_engine::geom::Aabb3, limit: f32) -> bool {
+    if bounds.is_empty() {
+        return false;
+    }
+    let mut corners = [Pos2::ZERO; 8];
+    let mut rect = Rect::NOTHING;
+    for (i, corner) in corners.iter_mut().enumerate() {
+        let [lo, hi] = [bounds.min, bounds.max];
+        let point = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+        let Some(p) = proj.to_screen(point).filter(|p| p.is_finite()) else { return false };
+        *corner = p;
+        rect.extend_with(p);
+    }
+    if rect.width().min(rect.height()) <= limit {
+        return true;
+    }
+    let starts = if proj.cam.fov > 0.0 { 8 } else { 1 };
+    (0..3).any(|axis| {
+        let bit = 1 << axis;
+        (0..starts).filter(|i| i & bit == 0).any(|i| {
+            let origin = corners[i];
+            let edge = corners[i | bit] - origin;
+            let length = edge.length_sq();
+            if !length.is_finite() || length <= 1e-6 {
+                return false;
+            }
+            let normal = vec2(-edge.y, edge.x);
+            let (lo, hi) = corners
+                .iter()
+                .map(|&corner| normal.dot(corner - origin))
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
+            hi - lo <= limit * length.sqrt()
+        })
+    })
+}
+
 /// The scene of the shown bodies of `st` that `takes` (by their place in it) and nothing else,
 /// built from the blocks in `kept` where their bodies come back as they were; with the blocks
 /// it holds by key. `whole`: all of the shown bodies (see [`Instances::new`]).
@@ -3388,6 +3472,7 @@ fn body_scene(
     let tk = Tokens::get();
     let s = &app.session;
     let active_bodies = active_body_names(app);
+    let (_, thin_bodies) = thin_edges(app);
     let (shaded, edges) = match app.ui.visual_style {
         1 => (true, false),
         2 => (false, true),
@@ -3622,7 +3707,13 @@ fn body_scene(
         // Faces in looks of their own are drawn a look at a time, each in its first face's slot
         // (alike faces share a colour): only while every face has a slot of its own.
         let own_slots = slots.faces != u32::MAX && slots.face_capacity as usize >= faces;
-        let edge_colours = (slots.edge, slots.hidden_edge);
+        let thin = !wire && thin_bodies.contains(&b.name);
+        let edge_colours = if thin {
+            let clear = sc.color([0; 4]);
+            (clear, clear)
+        } else {
+            (slots.edge, slots.hidden_edge)
+        };
         // A body set to draw no edge lines (`body.edge_lines`), unless an Isolate shows it as them.
         // It is drawn from its own triangles: an instance draws its mesh's shared edges, which
         // every copy of that mesh shares.
@@ -3671,7 +3762,7 @@ fn body_scene(
                 simplified: app.viewport.simplified_edges.clone(),
                 edges_shared,
                 wire,
-                no_edges,
+                no_edges: no_edges || thin,
                 running_on: running_on.clone(),
             },
             None => BodyDraw {
@@ -3693,7 +3784,7 @@ fn body_scene(
                 simplified: app.viewport.simplified_edges.clone(),
                 edges_shared: false,
                 wire,
-                no_edges,
+                no_edges: no_edges || thin,
                 running_on,
             },
         };

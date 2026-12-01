@@ -1226,3 +1226,43 @@ fn a_failed_sketch_is_not_drawn_while_the_model_cannot_be_placed() {
     h.app.session.pending_moves.remove(&part);
     assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0, "placed again");
 }
+
+/// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
+/// The same stroke still draws lines up close and in explicit wireframe.
+#[test]
+fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Board"], "color": "#17563a"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ink"], "color": "#ffffff"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    for (distance, style, scale, ink_edge) in [(75.0, 0, 1.0, false), (7.5, 0, 1.0, true), (75.0, 2, 1.0, true), (75.0, 0, 2.0, true)] {
+        app.cam.distance = distance;
+        app.ui.visual_style = style;
+        app.viewport.set_pixels_per_point(scale);
+        let scene = build_scene(&app).merged();
+        let lines = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        let ink = |line: &[u8]| {
+            [4, 16].into_iter().all(|at| {
+                let y = f32::from_le_bytes(line[at..at + 4].try_into().unwrap());
+                (11.999..12.101).contains(&y)
+            })
+        };
+        assert!(lines.iter().any(|line| !ink(line) && line_color(&scene, line)[3] != 0), "the board keeps its edges");
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line_color(&scene, line)[3] != 0),
+            ink_edge,
+            "distance {distance}, style {style}, scale {scale}"
+        );
+        if style == 0 {
+            let vertices = scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0;
+            assert!(vertices.iter().any(|vertex| vertex_color(&scene, vertex) == [255; 4]), "the stroke keeps its white faces");
+        }
+    }
+}
