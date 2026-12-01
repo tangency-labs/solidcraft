@@ -113,7 +113,7 @@ fn flag(p: Option<&Param>, what: &str) -> R<bool> {
 }
 
 /// Items and context of a representation entity (plain or complex).
-fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
+pub(crate) fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
     let p = if e.is_complex() {
         e.record("REPRESENTATION")
             .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
@@ -1798,7 +1798,7 @@ pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<
 /// A CURVE_REPLICA's curve: the parent (under its SURFACE_CURVE and TRIMMED_CURVE wrappers)
 /// moved by `t`, as the same kind of curve, with the parent's parameter. A mirroring operator
 /// would turn a conic over, so it is not supported.
-fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve> {
+pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve> {
     if depth > MAX_NESTING {
         return Err("curve replicas nested too deeply".into());
     }

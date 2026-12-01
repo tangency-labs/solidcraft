@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
 
@@ -2138,7 +2139,13 @@ fn coil_and_loft_to_a_point() {
         json!({"diameter": 40, "revolutions": 1.5, "height": 15, "section": "square", "section_size": 2, "section_position": "outside", "axis": "X"}),
     );
     assert!(rel(volume(&mut s), 4.0 * TAU * 21.0 * 1.5) < 1e-3, "{}", volume(&mut s));
-    assert!(s.execute("solid.coil", &json!({"diameter": 40, "pitch": 1, "revolutions": 3, "section_size": 4})).is_err(), "runs into itself");
+    // Pitch 1 under a 4 mm circle (radius 2, centred at radius 20): three discs 1 apart in every
+    // half-plane. Two adjacent lenses, each 2R² acos(d/2R) − (d/2)√(4R² − d²) = 8 acos(¼) − ½√15, and
+    // the outer pair's lens lies inside the middle disc. Pappus over the turns: 2π · 20 · (3·4π − 2·lens).
+    let mut s = Session::default();
+    run(&mut s, "solid.coil", json!({"diameter": 40, "pitch": 1, "revolutions": 3, "section_size": 4}));
+    let want = std::f64::consts::TAU * 20.0 * (12.0 * std::f64::consts::PI - 16.0 * 0.25f64.acos() + 15f64.sqrt());
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}", volume(&mut s));
     assert!(s.execute("solid.coil", &json!({"diameter": 40, "section_size": 4, "pitch": 8})).is_err(), "two of three");
     // Pyramid: a square lofted to a point.
     let mut s = Session::default();
@@ -2151,6 +2158,121 @@ fn coil_and_loft_to_a_point() {
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Top", "point": "apex"}]}));
     assert!(rel(volume(&mut s), 400.0 * 30.0 / 3.0) < 1e-6);
     assert!(s.execute("solid.loft", &json!({"sections": [{"sketch": "Base"}, {"sketch": "Top", "point": "nope"}]})).is_err());
+}
+
+/// #12195: a loft that closes at a sketch point takes a `tip`. The 20 mm square to the point 30
+/// above its centre: pointed (the default) is the pyramid, 400 x 30 / 3 = 4000; tangent is a
+/// dome whose section at height z is the square scaled by sqrt(1 - (z / 30)^2), so
+/// 400 x 30 x 2/3 = 8000, and the same with the point off the centre. Only a tangent tip is
+/// saved. A tip that is neither, a tip on a profile section, and a tangent tip with guide rails
+/// are refused and leave the design as it was.
+#[test]
+fn a_loft_to_a_point_takes_a_tangent_tip() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Top"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+    run(&mut s, "sketch.point", json!({"point": [6, -4], "id": "aside"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [0, -30]], "ids": ["edge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let loft = |tip: Value, point: &str, name: &str| {
+        let mut top = json!({"sketch": "Top", "point": point});
+        if !tip.is_null() {
+            top["tip"] = tip;
+        }
+        json!({"sections": [{"sketch": "Base"}, top], "operation": "new", "body_name": name})
+    };
+    run(&mut s, "solid.loft", loft(Value::Null, "apex", "Pyramid"));
+    run(&mut s, "solid.loft", loft(json!("pointed"), "apex", "Pointed"));
+    run(&mut s, "solid.loft", loft(json!("Tangent"), "apex", "Dome"));
+    run(&mut s, "solid.loft", loft(json!("tangent"), "aside", "Leaning"));
+    assert!(rel(body_volume(&s, "Pyramid"), 4000.0) < 1e-9, "{}", body_volume(&s, "Pyramid"));
+    assert!(rel(body_volume(&s, "Pointed"), 4000.0) < 1e-9, "{}", body_volume(&s, "Pointed"));
+    assert!(rel(body_volume(&s, "Dome"), 8000.0) < 1e-7, "{}", body_volume(&s, "Dome"));
+    assert!(rel(body_volume(&s, "Leaning"), 8000.0) < 1e-7, "{}", body_volume(&s, "Leaning"));
+    // What each loft saves for its point section's tip: nothing when pointed, `tangent` otherwise.
+    let saved: Vec<Value> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Loft { sections, .. } => sections.last().map(|sec| serde_json::to_value(sec).unwrap()["tip"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [Value::Null, Value::Null, json!("tangent"), json!("tangent")]);
+    let before = s.doc.to_json();
+    for bad in [
+        loft(json!("round"), "apex", "X"),
+        loft(json!(1), "apex", "X"),
+        json!({"sections": [{"sketch": "Base", "tip": "tangent"}, {"sketch": "Top", "point": "apex"}]}),
+    ] {
+        assert!(s.execute("solid.loft", &bad).unwrap_err().to_string().contains("tip"), "{bad}");
+    }
+    let mut railed = loft(json!("tangent"), "apex", "X");
+    railed["rails"] = json!([{"sketch": "Rail", "curves": ["edge"]}]);
+    let refusal = s.execute("solid.loft", &railed).unwrap_err().to_string();
+    assert!(refusal.contains("not supported yet: a tangent `tip`"), "{refusal}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// #21216: a flat face of a body is a loft section, as it is Extrude's profile. The 20 mm square
+/// top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30): a frustum of square
+/// sections, h/3 · (A₁ + A₂ + √(A₁A₂)) = 20/3 · (400 + 100 + 200). The section follows its face:
+/// `Low` 14 high leaves 16 between them, 16/3 · 700.
+#[test]
+fn a_flat_body_face_is_a_loft_section_and_the_loft_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Low", "name": "LowBox"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 30], "body_name": "High"}));
+    let before = s.doc.to_json();
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [0, 0, 10]}, {"face": [1, 2, 30], "body": "High"}], "body_name": "Neck"}));
+    assert!(s.active_sketch.is_none(), "the face sections' sketches are not left open");
+    let frustum = |h: f64| h / 3.0 * 700.0;
+    assert!(rel(body_volume(&s, "Neck"), frustum(20.0)) < 1e-9, "{}", body_volume(&s, "Neck"));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(rel(body_volume(&reopened, "Neck"), frustum(20.0)) < 1e-9);
+    run(&mut s, "timeline.edit", json!({"feature": "LowBox", "set": {"height": "14"}}));
+    assert!(rel(body_volume(&s, "Neck"), frustum(16.0)) < 1e-9, "the section stayed where the face was: {}", body_volume(&s, "Neck"));
+    // A face section joins as a sketch section does; named targets join both boxes.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+    run(&mut s, "solid.loft", json!({"sections": [{"face": [0, 0, 10]}, {"face": [0, 0, 30]}], "operation": "join", "targets": ["Low", "High"]}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(rel(volume(&mut s), 4000.0 + 1000.0 + frustum(20.0)) < 1e-9, "{}", volume(&mut s));
+    // No face there, a point as near one body as the other, a curved face, a face given with a
+    // sketch: refused, the design unchanged.
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 5, "base": [40, 0, 0]}));
+    let before = s.doc.to_json();
+    for (sections, why) in [
+        (json!([{"face": [0, 0, 10]}, {"face": [0, 0, 100]}]), "no body face"),
+        (json!([{"face": [0, 0, 10]}, {"face": [0, 0, 20]}]), "name one with the section's `body`"),
+        (json!([{"face": [0, 0, 10]}, {"face": [43, 0, 2]}]), "planar"),
+        (json!([{"face": [0, 0, 10], "sketch": "Sketch1"}, {"face": [0, 0, 30]}]), "not both"),
+        (json!([{"face": "top"}, {"face": [0, 0, 30]}]), "point"),
+    ] {
+        let e = s.execute("solid.loft", &json!({"sections": sections})).unwrap_err().to_string();
+        assert!(e.contains(why), "{sections}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{sections}");
+    }
+}
+
+/// A coil cut wider than its pitch: the design's tube (radius 7 to 12, 10 long) less a coil whose
+/// section is 1.7 wide at radius 6 and 0.6 wide at radius 8, at pitch 1.6, 8 turns. The groove's
+/// width at radius r in the wall is 5 − 0.55 r, so the removed volume is (2π/1.6) · 10 · ∫₇⁸ (5 − 0.55 r) r dr.
+#[test]
+fn a_coil_cut_wider_than_its_pitch_removes_the_union_of_its_turns_in_the_app() {
+    use std::f64::consts::{PI, TAU};
+    const DESIGN: &str = r#"{"format":"solidcraft/55","name":"sc-coil-section-wider-than-pitch","units":"mm","params":[],"features":[{"id":1,"name":"Sketch1","suppressed":false,"type":"sketch","plane":{"type":"custom","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}},"sketch":{"points":[{"id":"origin","pos":[0.0,0.0],"fixed":true},{"id":"p1","pos":[0,7],"fixed":false},{"id":"p2","pos":[10,7],"fixed":false},{"id":"p3","pos":[10,12],"fixed":false},{"id":"p4","pos":[0,12],"fixed":false}],"curves":[{"id":"l1","type":"line","a":1,"b":2,"construction":false},{"id":"l2","type":"line","a":2,"b":3,"construction":false},{"id":"l3","type":"line","a":3,"b":4,"construction":false},{"id":"l4","type":"line","a":4,"b":1,"construction":false}],"constraints":[],"counters":{"l":4,"a":0,"c":0,"p":5}}},{"id":2,"name":"Revolve1","suppressed":false,"type":"revolve","sketch":1,"profiles":{"type":"all"},"axis":{"type":"sketch_axis","axis":"x"},"angle":"360 deg","operation":"new_body","convention":"sketch_normal"},{"id":3,"name":"Sketch2","suppressed":false,"type":"sketch","plane":{"type":"custom","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}},"sketch":{"points":[{"id":"origin","pos":[0.0,0.0],"fixed":true},{"id":"p1","pos":[-1.3,8],"fixed":false},{"id":"p2","pos":[-0.7,8],"fixed":false},{"id":"p3","pos":[-0.15,6],"fixed":false},{"id":"p4","pos":[-1.85,6],"fixed":false}],"curves":[{"id":"l1","type":"line","a":1,"b":2,"construction":false},{"id":"l2","type":"line","a":2,"b":3,"construction":false},{"id":"l3","type":"line","a":3,"b":4,"construction":false},{"id":"l4","type":"line","a":4,"b":1,"construction":false}],"constraints":[],"counters":{"l":4,"a":0,"c":0,"p":5}}},{"id":4,"name":"Coil1","suppressed":false,"type":"coil","base":[-1,0,0],"axis":[1,0,0],"sketch":3,"profiles":{"type":"all"},"pitch":"1.6","turns":"8","operation":"cut"}],"next_id":5}"#;
+    let mut s = Session { doc: solidcraft_doc::Document::from_json(DESIGN).unwrap().into(), ..Default::default() };
+    s.refresh();
+    assert!(s.model.results.iter().all(|f| f.error.is_none()), "{:?}", s.model.results);
+    let want = PI * (144.0 - 49.0) * 10.0 - (TAU / 1.6) * 10.0 * (2.5 * (64.0 - 49.0) - (0.55 / 3.0) * (512.0 - 343.0));
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}", volume(&mut s));
 }
 
 /// #20736: `height_measure: overall` sets the coil's height end to end. The section reaches past
@@ -4066,16 +4188,18 @@ fn a_sketch_coil_refuses_profiles_it_cannot_sweep() {
     let e = s.execute("solid.coil", &json!({"sketch": "Two", "revolutions": 3, "pitch": 8})).unwrap_err().to_string();
     assert!(e.contains("one closed profile"), "{e}");
 
-    // The kernel refuses a pitch no larger than the profile's axial extent.
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -0.5], "p1": [11, 0.5]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let e = s.execute("solid.coil", &json!({"sketch": "Section", "revolutions": 3, "pitch": 0.5})).unwrap_err().to_string();
-    assert!(e.contains("runs into itself"), "{e}");
-    // A section exactly one pitch wide is named as touching turns, with the way out, not as a bad profile (#14490).
-    let e = s.execute("solid.coil", &json!({"sketch": "Section", "revolutions": 3, "pitch": 1})).unwrap_err().to_string();
-    assert!(e.contains("turns touch") && e.contains("slightly smaller"), "{e}");
+    // A rectangle 1 wide (area 1) at radius 10 to 11, three turns. At pitch 0.5 every half-plane holds
+    // the union of three copies 0.5 apart, 2 long; at pitch 1 they meet flank to flank, 3 long. Pappus
+    // at the centroid's radius 10.5: volume = 2π · 10.5 · length.
+    for (pitch, length) in [(0.5, 2.0), (1.0, 3.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -0.5], "p1": [11, 0.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.coil", json!({"sketch": "Section", "revolutions": 3, "pitch": pitch}));
+        let want = std::f64::consts::TAU * 10.5 * length;
+        assert!(rel(volume(&mut s), want) < 1e-9, "pitch {pitch}: {}", volume(&mut s));
+    }
 }
 
 #[test]
@@ -4873,6 +4997,39 @@ fn a_rib_or_raised_cell_grid_apart_from_its_body_says_it_left_pieces() {
     assert!(warning.contains(&apart(2)) && warning.contains("(New Body makes it a body of its own)"), "{reply}");
 }
 
+/// #13704: a bent surface (a floor, a quarter-cylinder bend of radius 2 and a wall, 8 wide)
+/// thickened towards the bend's axis by the radius or more. The bend's offset is then no face,
+/// so the sheet cannot close along the bend's two open ends: Thicken says that the bend's
+/// offset collapses and names its radius, where it said only that the result is not a closed
+/// solid. Under the radius it builds: by 1, the two 10 long strips and the quarter ring between
+/// the radii 1 and 2, 8 (20 + 3 pi / 4) mm³.
+#[test]
+fn a_surface_thickened_past_its_bends_radius_is_refused_naming_the_radius() {
+    let bent = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0]], "ids": ["a"]}));
+        let half = std::f64::consts::FRAC_1_SQRT_2 * 2.0;
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [half, 2.0 - half], "end": [2, 2], "id": "b"}));
+        run(&mut s, "sketch.line", json!({"points": [[2, 2], [2, 12]], "ids": ["c"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a", "b", "c"], "distance": 8, "body_name": "Sheet"}));
+        s
+    };
+    for t in [-2.0, -3.0] {
+        let mut s = bent();
+        let e = match s.execute("surface.thicken", &json!({"bodies": ["Sheet"], "thickness": t, "body_name": "Slab"})) {
+            Ok(v) => panic!("by {t}: {v}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("collapses") && e.contains("radius of curvature") && !e.contains("not a closed solid"), "by {t}: {e}");
+    }
+    let mut s = bent();
+    run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": -1, "body_name": "Slab"}));
+    let v = 8.0 * (20.0 + 0.75 * std::f64::consts::PI);
+    assert!((body_volume(&s, "Slab") - v).abs() < 1e-6, "{}", body_volume(&s, "Slab"));
+}
+
 /// #6612: an explicitly fixed face extrusion stays on its fixed plane even when the converted
 /// mesh also supports dynamic attachments. A 20 x 20 x 10 block with a bore of
 /// radius 3, through STL and Convert Mesh, joined 5 up from its top face.
@@ -4977,6 +5134,53 @@ fn chamfer_picked_at_a_box_corner_is_still_refused() {
     run(&mut s, "solid.extrude", json!({"distance":10.0}));
     let err = s.execute("solid.chamfer", &json!({"edges": [[20.0, 0.0, 10.0]], "distance": 0.2})).unwrap_err().to_string();
     assert!(err.contains("edges meet"), "{err}");
+}
+
+/// #24659: a pick where a seam splits a rim in two is on one edge (the pieces are one edge to
+/// the user), however coarsely the body's size lets its edges be drawn. A ball (radius 12.5,
+/// revolved, its seam in the +X half of the XZ plane) with a 10 mm slot down from z = 15: the
+/// slot's rim at x = +5 is split where the seam crosses it, at its top, (5, 0, 12.5 + √131.25).
+/// A 2 m bar joined to the ball makes each half of that rim one chord of the coarse polylines,
+/// whose end chords turn 103° apart, so the pick was refused as a point where 2 edges meet.
+#[test]
+fn a_pick_where_a_seam_splits_a_rim_is_on_that_rim_on_a_large_body() {
+    let joint = [5.0, 0.0, 12.5 + 131.25f64.sqrt()];
+    for bar in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 25]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [12.5, 12.5], "end": [0, 25]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Ball"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [5, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "cut"}));
+        if bar {
+            run(&mut s, "solid.box", json!({"length": 1995, "width": 4, "height": 4, "corner": [-2000, -2, 0], "operation": "join"}));
+        }
+        let pieces = s.model.state().body("Ball").map(|b| b.whole_edge(edge_at(&s, "Ball", joint)));
+        assert_eq!(pieces.map(|p| p.len()), Some(2), "the seam splits the rim in two");
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [joint], "distance": 0.5}));
+        assert!(volume(&mut s) < before, "bar {bar}: the rim is chamfered");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - before).abs() < 1e-9 * before, "bar {bar}: undo takes the chamfer back");
+        run(&mut s, "solid.fillet", json!({"edges": [joint], "radius": 0.5}));
+        assert!(volume(&mut s) < before, "bar {bar}: the rim is rounded");
+    }
+}
+
+/// The index of an edge of `body` that ends at `at`.
+fn edge_at(s: &Session, body: &str, at: [f64; 3]) -> usize {
+    let st = s.model.state();
+    let m = st.body(body).map(|b| b.mesh()).expect("the body");
+    m.edges
+        .iter()
+        .position(|e| {
+            [e.first(), e.last()].into_iter().flatten().any(|p| (p.x - at[0]).abs().max((p.y - at[1]).abs()).max((p.z - at[2]).abs()) < 1e-6)
+        })
+        .expect("an edge ends there")
 }
 
 /// #9969: a cut whose tool lies clear of the body reported "operation complete" and changed

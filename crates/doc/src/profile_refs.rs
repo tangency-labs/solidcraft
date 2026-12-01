@@ -198,13 +198,23 @@ fn is_analytic(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
                 curve.kind,
                 solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Arc { .. } | solidcraft_sketch::CurveKind::Circle { .. }
             )
-    }) && !sketch.freeform_offsets.iter().any(|offset| offset.output == id)
-        && !sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+    }) && !is_freeform_offset_output(sketch, id)
 }
 
 /// A loop made only of analytic curves: how many pieces each is cut into does not matter.
 fn is_analytic_loop(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bool {
     !curves.is_empty() && curves.iter().all(|id| is_analytic(sketch, id))
+}
+
+/// Whether curve `id` is an output of one of the sketch's free-form offsets.
+fn is_freeform_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    sketch.freeform_offsets.iter().any(|offset| offset.output == id)
+        || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == id))
+}
+
+/// Whether curve `id` is an output of one of the sketch's offsets, free-form or analytic.
+fn is_offset_output(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    is_freeform_offset_output(sketch, id) || sketch.offsets.iter().any(|offset| offset.owns_output(id))
 }
 
 fn quoted(ids: &[String]) -> String {
@@ -225,10 +235,13 @@ fn quoted(ids: &[String]) -> String {
 /// Analytic loops (lines, arcs and circles only) may list a curve more than once, as the pieces a
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
 /// edit changes how many pieces a curve has but not the region it bounds. The outputs of an
-/// analytic offset (`sketch.offsets`) take step 1 only: their loop closes on its own or the pick
-/// is lost, a partial match by identifiers never stands for it. Loops with free-form offset
-/// outputs, free curves (splines, ellipses, conics) and legacy graph-span multisets keep their
-/// exact meaning and never fall back.
+/// analytic offset (`sketch.offsets`) in a loop of lines, arcs and circles take step 1 only: their
+/// loop closes on its own or the pick is lost, a partial match by identifiers never stands for it.
+/// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
+/// and an analytic offset output, and graph-span multisets of free curves keep their exact
+/// meaning and never fall back; a loop with no offset output that names its free curves once each
+/// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
+/// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
     let analytic_loop = is_analytic_loop(sketch, curves);
@@ -243,13 +256,10 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     if stored.is_empty() || stored.len() != curves.len() || curves.len() > 512 || ss.profiles.len() > 10_000 {
         return None;
     }
-    if stored.iter().any(|id| {
-        sketch.freeform_offsets.iter().any(|offset| offset.output == *id)
-            || sketch.freeform_chain_offsets.iter().any(|offset| offset.outputs.iter().any(|out| out == *id))
-    }) {
+    if stored.iter().any(|id| is_freeform_offset_output(sketch, id)) {
         return None;
     }
-    let from_offset = stored.iter().any(|id| sketch.offsets.iter().any(|offset| offset.owns_output(id)));
+    let from_offset = stored.iter().any(|id| is_offset_output(sketch, id));
     if from_offset && !analytic_loop {
         return None;
     }
@@ -815,7 +825,9 @@ fn sided_fallback(
 }
 
 /// Persist selected complete offset boundaries by association identity. Mixed selections
-/// retain exact ordinary loops and the complete reserved role set of each offset boundary.
+/// retain ordinary loops (one with a free curve and no offset output, whose curves alone name its
+/// profile, is saved as those curves once each) and the complete reserved role set of each offset
+/// boundary.
 pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result<ProfileSel> {
     let checked = profile_selection_indices(ss, &ProfileSel::Indices { indices: indices.to_vec() })?;
     if checked.is_empty() || checked.iter().collect::<BTreeSet<_>>().len() != checked.len() {
@@ -861,9 +873,10 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
         if curves.is_empty() {
             return Ok(ProfileSel::Indices { indices: indices.to_vec() });
         }
-        // Ordinary free-form loops retain one curve ID per exact span. That
-        // historical multiset is valid profile identity, but is not a candidate
-        // for the unique reserved-role set of a topology-aware association.
+        // Ordinary free-form loops retain one curve ID per exact span (unless
+        // their curves alone name the profile, below). That historical multiset
+        // is valid profile identity, but is not a candidate for the unique
+        // reserved-role set of a topology-aware association.
         let association =
             if curves.iter().collect::<BTreeSet<_>>().len() == curves.len() { ss.sketch.offset_boundary_for_curves(curves)? } else { None };
         if let Some(id) = association {
@@ -883,7 +896,18 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
                 // Twins: the curves can't tell them apart, the sides of those curves may (#22548).
                 return Ok(sided_capture(ss, &picked).unwrap_or_else(|| ProfileSel::Indices { indices: indices.to_vec() }));
             }
-            loops.push(curves.clone());
+            // A loop with a free curve (a conic, an ellipse, a spline) and no offset output whose
+            // curves alone name its profile is saved as those curves, once each, as an analytic
+            // loop is read: how many spans a free curve is flattened into follows its size, so a
+            // span count saved with the loop would lose the pick when a parameter resizes the
+            // sketch, although the same curves still bound one region. The counts are kept where
+            // they are what tells the profile from another bounded by the same curves.
+            let distinct = solidcraft_sketch::distinct_curves(curves);
+            let by_curves = distinct.len() != curves.len()
+                && !is_analytic_loop(&ss.sketch, curves)
+                && !curves.iter().any(|id| is_offset_output(&ss.sketch, id))
+                && solidcraft_sketch::profile_by_curves(&ss.profiles, &distinct) == Ok(index);
+            loops.push(if by_curves { distinct } else { curves.clone() });
             offset_loops.push(false);
         }
     }
@@ -995,6 +1019,7 @@ mod tests {
                         through_all: false,
                         second_follows_first: false,
                         through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: None,
                         taper2: None,
                         corner: Default::default(),
@@ -1006,11 +1031,14 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
+                        from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
                         extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: crate::Operation::NewBody,
                     targets: vec![],
@@ -1263,6 +1291,7 @@ mod tests {
                         through_all: false,
                         second_follows_first: false,
                         through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: None,
                         taper2: None,
                         corner: Default::default(),
@@ -1274,11 +1303,14 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
+                        from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
                         extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: crate::Operation::NewBody,
                     targets: vec![],

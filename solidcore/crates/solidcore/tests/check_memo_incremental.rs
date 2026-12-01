@@ -21,6 +21,7 @@ use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_circle, create_line_segment};
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::sweep::api_brep::create_linear_sweep;
+use solidcore::sweep::screw::screw_sweep;
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p7::read_from_file;
 use solidcore::topology::brep::validation::{
@@ -328,6 +329,31 @@ fn moving_one_hole_leaves_the_other_vertices_clean() {
     assert!(vertices > 0, "no vertex was clean");
 }
 
+/// A plate checked clean, then the same plate with one hole moved: the edges whose tests read
+/// nothing the move changed (the other holes' rims and seams and the outer edges) stay clean,
+/// though the top and bottom faces they run along have a moved loop. An edge's tests read of
+/// each of its faces only the surface, tolerance and domain, and the edge use's own trim.
+#[test]
+fn moving_one_hole_leaves_the_other_edges_clean() {
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &|| plate(2)).is_empty());
+    let moved = || plate_with_first_hole_moved(2, 1.0);
+    assert!(on(&mut k, &moved).is_empty());
+    let [_, edges, _] = k.check_memo.borrow().last_clean();
+    // the moved hole's edges: its two rims and its seam, every vertex 3 from its new centre
+    let b = moved();
+    let at_moved_hole = |e: solidcore::topology::EdgeId| {
+        b.edge(e).unwrap().vertices.iter().all(|&v| {
+            let p = b.vertex(v).unwrap().point;
+            let (dx, dy) = (p.x - 11.0, p.y - 10.0);
+            (dx * dx + dy * dy - 9.0).abs() < 1e-6
+        })
+    };
+    let others = b.edge_list().iter().filter(|&&e| !at_moved_hole(e)).count();
+    assert_eq!(b.edge_list().len() - others, 3, "the moved hole's edges");
+    assert_eq!(edges, others, "edges clean after the move");
+}
+
 /// Two kernels sharing their memos (`Kernel::share_memos`), as an application's pools of
 /// kernels do when an operation runs on one kernel and the check of its result on another: a
 /// plate checked clean on the first leaves its neighbourhoods clean for the second, whose
@@ -373,6 +399,67 @@ fn a_kernel_sharing_memos_skips_what_another_found_clean_and_reports_the_same() 
         on(&mut second, &tight),
         refused,
         "the tight plate on the second kernel"
+    );
+}
+
+/// A square tooth screw-swept two turns about z, as a modelled thread's or a coil's wall is
+/// made: its walls keep their sweep definition beside their nets.
+fn coil() -> Brep {
+    let rz = [(4.0, 0.0), (4.4, 0.0), (4.4, 0.4), (4.0, 0.4)];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ((ar, az), (br, bz)) = (rz[i], rz[(i + 1) % 4]);
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, az), Point3::new(br, 0.0, bz)).unwrap(),
+            )
+        })
+        .collect();
+    let mut k = Kernel::default();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    screw_sweep(
+        &mut k,
+        &profile,
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        2.0,
+        1e-4,
+    )
+    .unwrap()
+}
+
+/// A screw-swept body checked clean, then the same body again: every face, edge and vertex is
+/// clean the second time, its swept walls too, and the check says what the full check says.
+/// A wall's surface keeps its sweep definition, which had no content digest, so the walls and
+/// everything beside them were tested in full after every operation on a threaded body
+/// (#11615: each later hole 40 times slower on a plate with four modelled threads).
+#[test]
+fn a_screw_swept_wall_checked_clean_is_skipped_the_next_time() {
+    let b = coil();
+    let swept = b
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            solidcore::topology::face::p2::surface(&b, f)
+                .unwrap()
+                .is_some_and(|s| s.procedural_sweep().is_some())
+        })
+        .count();
+    assert!(swept > 0, "the coil has walls with a sweep definition");
+    let want = full(&coil);
+    assert!(want.is_empty(), "the coil is valid: {want:?}");
+    let mut k = Kernel::default();
+    assert_eq!(on(&mut k, &coil), want, "first check");
+    assert_eq!(on(&mut k, &coil), want, "second check");
+    let clean = k.check_memo.borrow().last_clean();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    assert_eq!(
+        clean, all,
+        "faces, edges and vertices clean the second time"
     );
 }
 

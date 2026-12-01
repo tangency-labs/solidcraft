@@ -1,8 +1,9 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::{EngineError, Sel, Session};
@@ -1189,6 +1190,38 @@ fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
     }
 }
 
+/// #24529: deleting a component takes the timeline folders it leaves empty, a folder holding
+/// only such a folder too, in the same undo step; a folder that keeps a feature, and one the user
+/// made empty, stay.
+#[test]
+fn component_delete_takes_the_timeline_folders_it_empties() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"name": "Base", "corner": [0, 0, -20], "length": 10, "width": 10, "height": 10}));
+    let keep = run(&mut s, "timeline.group", json!({"name": "Keep", "features": ["Base"]}))["group"].as_u64().unwrap();
+    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    run(&mut s, "component.create", json!({"name": "Part A", "activate": true}));
+    run(&mut s, "solid.box", json!({"name": "Box A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": 10}));
+    run(&mut s, "solid.box", json!({"name": "Box B", "corner": [30, 0, 0], "length": 20, "width": 20, "height": 10}));
+    let outer = run(&mut s, "timeline.group", json!({"name": "Parts", "features": ["Box A", "Box B"]}))["group"].as_u64().unwrap();
+    let folder =
+        run(&mut s, "timeline.group", json!({"name": "Part A folder", "features": ["Box A", "Box B"], "parent": outer}))["group"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let folders = |s: &Session| s.doc.timeline_groups.iter().map(|g| g.id).collect::<Vec<_>>();
+    assert_eq!(folders(&s), [keep, empty, outer, folder]);
+    let before = s.doc.clone();
+
+    run(&mut s, "component.delete", json!({"component": "Part A"}));
+    assert_eq!(feature_names(&s), ["Base"]);
+    assert_eq!(folders(&s), [keep, empty], "the emptied folder and the one around it go; Keep and Empty stay");
+    assert!(s.execute("timeline.inspect", &json!({"group": folder})).is_err(), "the folder is gone");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features, before.features, "one undo brings the features back");
+    assert_eq!(s.doc.timeline_groups, before.timeline_groups, "and their folders, nested as they were");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(folders(&s), [keep, empty]);
+}
+
 /// `timeline.suppress {groups}` suppresses every feature of a folder and its nested folders in
 /// one undo step, toggles like several features do, and works with the marker inside the
 /// folder (#7219).
@@ -2058,7 +2091,7 @@ fn timeline_joint_folders_are_mixed_saved_and_undoable() {
     assert_eq!(s.doc.timeline_groups[0].joints, [joint]);
     run(&mut s, "component.delete", json!({"component":"Part"}));
     assert!(s.doc.assembly.joints.is_empty());
-    assert!(s.doc.timeline_groups[0].joints.is_empty());
+    assert!(s.doc.timeline_groups.is_empty(), "the joint-only folder the delete emptied goes with it (#24529)");
     assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok());
 }
 
@@ -3419,12 +3452,12 @@ fn remove_history_saves_and_reopens_the_same_body() {
     let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
     let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
     let parts: Vec<String> = archive.file_names().map(|name| name.unwrap().to_string()).collect();
-    assert!(parts.iter().any(|n| n.starts_with("blobs/") && n.ends_with(".step")), "{parts:?}");
+    assert!(parts.iter().any(|n| n.starts_with("blobs/") && n.ends_with(".records")), "{parts:?}");
     let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
     reopened.refresh();
     same_body_shape(before, body_shape(&reopened, "Block"));
     assert_eq!(feature_names(&reopened), feature_names(&s));
-    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
 }
 
 /// A design saved in an older format still opens, and Remove History works on it.
@@ -3509,6 +3542,166 @@ fn remove_history_keeps_what_a_sketch_on_the_body_needs() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()));
     same_body_shape(block, body_shape(&s, "Block"));
     same_body_shape(peg, body_shape(&s, "Peg"));
+}
+
+#[test]
+fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 10]], "radius": 1}));
+    let before = body_shape(&s, "Block");
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    let base_id = out["feature"].as_u64().unwrap();
+    let base = s.doc.feature(base_id).unwrap();
+    let solidcraft_doc::FeatureKind::Import { step, records, .. } = &base.kind else {
+        panic!("expected Import base feature, got {:?}", base.kind);
+    };
+    assert!(step.is_empty(), "native records base should not carry STEP text");
+    let rec = records.as_ref().expect("native records payload");
+    assert!(rec.native, "frozen valid body must set native: true");
+    let st = s.model.state();
+    let mb = st.body("Block").unwrap();
+    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(None)));
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let parts: Vec<String> = archive.file_names().map(|name| name.unwrap().to_string()).collect();
+    assert!(parts.iter().any(|n| n.starts_with("blobs/") && n.ends_with(".records")), "{parts:?}");
+
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    same_body_shape(before, body_shape(&reopened, "Block"));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+}
+
+#[test]
+fn remove_history_squashes_unlinked_inserted_step_import_in_place() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-step-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("box.step");
+    let box_body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let step_text = solidcraft_kernel::step_export(&[&box_body], "box").unwrap();
+    std::fs::write(&step_path, step_text).unwrap();
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let import_id = ins["feature"].as_u64().unwrap();
+    let comp_id = ins["component"].as_u64().unwrap();
+    let body_name = ins["created_bodies"][0].as_str().unwrap().to_string();
+    assert!(s.doc.links.contains_key(&comp_id));
+    let fillet = run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 10]], "radius": 1, "body": body_name, "name": "Round"}));
+    let fillet_id = fillet["feature"].as_u64().unwrap();
+    let before = body_shape(&s, &body_name);
+
+    // While linked, Remove History keeps the linked Import feature fixed.
+    let linked_out = run(&mut s, "body.remove_history", json!({"body": body_name}));
+    assert!(linked_out["remove"].is_string(), "linked import stays with a Remove feature: {linked_out}");
+    assert!(!linked_out["kept"].as_array().unwrap().is_empty(), "{linked_out}");
+
+    // Undo, break link, and run Remove History: the unlinked Import is updated in place.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "component.break_link", json!({"component": comp_id}));
+    let out = run(&mut s, "body.remove_history", json!({"body": body_name}));
+    assert_eq!(out["feature"], import_id, "{out}");
+    assert_eq!(out["kept"], json!([]), "{out}");
+    assert!(out.get("remove").is_none(), "{out}");
+    assert_eq!(out["removed"], json!(["Round"]), "{out}");
+    assert!(s.doc.feature(fillet_id).is_none());
+
+    let updated = s.doc.feature(import_id).unwrap();
+    assert_eq!(updated.component, comp_id);
+    assert!(updated.inserted);
+    let solidcraft_doc::FeatureKind::Import { step, records, .. } = &updated.kind else {
+        panic!("expected Import feature");
+    };
+    assert!(step.is_empty());
+    assert!(records.as_ref().is_some_and(|r| r.native));
+    same_body_shape(before, body_shape(&s, &body_name));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    reopened.refresh();
+    same_body_shape(before, body_shape(&reopened, &body_name));
+    assert_eq!(reopened.doc.model_body_component(reopened.model.state().body(&body_name).unwrap()), comp_id);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.feature(fillet_id).is_some(), "undo restores the fillet and original STEP import");
+    let solidcraft_doc::FeatureKind::Import { step: restored_step, records: restored_records, .. } = &s.doc.feature(import_id).unwrap().kind else {
+        panic!("expected Import feature");
+    };
+    assert!(!restored_step.is_empty());
+    assert!(restored_records.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_history_keeps_step_fallback_when_body_fails_smlib_check() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("block.step");
+    std::fs::write(&step_path, include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let import_id = ins["feature"].as_u64().unwrap();
+    let comp_id = ins["component"].as_u64().unwrap();
+    s.model.result(import_id).and_then(|r| r.import_report.clone()).unwrap().settled().unwrap();
+    s.model.settle_import_checks();
+
+    run(&mut s, "solid.move", json!({"bodies": ["Bloco"], "translate": [10, 0, 0]}));
+    run(&mut s, "component.break_link", json!({"component": comp_id}));
+    let out = run(&mut s, "body.remove_history", json!({"body": "Bloco"}));
+    assert_eq!(out["feature"], import_id, "{out}");
+
+    let solidcraft_doc::FeatureKind::Import { step, records, .. } = &s.doc.feature(import_id).unwrap().kind else {
+        panic!("expected Import feature");
+    };
+    assert!(records.is_none(), "failing SMLib check must not freeze into native records");
+    assert!(!step.is_empty(), "failing SMLib check must keep STEP fallback");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_history_does_not_replace_import_in_place_when_intermediate_feature_reads_its_topology() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-midref-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("box.step");
+    let box_body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let step_text = solidcraft_kernel::step_export(&[&box_body], "box").unwrap();
+    std::fs::write(&step_path, step_text).unwrap();
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let import_id = ins["feature"].as_u64().unwrap();
+    let import_name = ins["name"].as_str().unwrap().to_string();
+    let comp_id = ins["component"].as_u64().unwrap();
+    let import_body = ins["created_bodies"][0].as_str().unwrap().to_string();
+    run(&mut s, "component.break_link", json!({"component": comp_id}));
+
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "Other"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Other"], "about": {"edge": [10, 5, 10], "body": import_body}, "axis": [0, 1, 0], "angle": 90}));
+    assert!(s.doc.features.iter().any(|f| serde_json::to_value(f).unwrap().to_string().contains(&format!("F{import_id}:"))));
+    let other_before = s.model.state().body("Other").unwrap().measure().unwrap();
+
+    run(&mut s, "solid.move", json!({"bodies": [import_body.clone()], "translate": [50, 0, 0]}));
+    let import_before = body_shape(&s, &import_body);
+
+    let out = run(&mut s, "body.remove_history", json!({"body": import_body}));
+    assert_ne!(out["feature"], import_id, "{out}");
+    assert_eq!(out["kept"], json!([import_name]), "import must stay fixed when an intermediate feature reads its edge: {out}");
+    assert!(out["remove"].is_string(), "{out}");
+    same_body_shape(import_before, body_shape(&s, &import_body));
+    let other_after = s.model.state().body("Other").unwrap().measure().unwrap();
+    assert!((other_after.centroid.x - other_before.centroid.x).abs() < 1e-5);
+    assert!((other_after.centroid.y - other_before.centroid.y).abs() < 1e-5);
+    assert!((other_after.centroid.z - other_before.centroid.z).abs() < 1e-5);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A design file holds at most `MAX_FEATURES` timeline folders, so `timeline.group` stops there
@@ -3843,4 +4036,35 @@ fn timeline_edit_refuses_face_and_profile_picks_past_history_marker() {
     let result = s.model.result(hollow_id).unwrap();
     assert!(result.error.is_none(), "{:?}", result.error);
     assert!(result.warning.is_none(), "{:?}", result.warning);
+}
+
+/// Repeated `timeline.dependents` calls followed by `timeline.delete` must not pin superseded
+/// alternate timelines or historical intermediate kernel forms in `EvalCache`.
+#[test]
+fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [5, 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join", "name": "BossA"}));
+    run(&mut s, "solid.box", json!({"corner": [25, 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join", "name": "BossB"}));
+    run(&mut s, "solid.box", json!({"corner": [45, 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join", "name": "BossC"}));
+    run(&mut s, "solid.box", json!({"corner": [65, 15, -1], "length": 10, "width": 10, "height": 12, "operation": "cut", "name": "Slot"}));
+
+    *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+    s.model.results[0].state.bodies[0].body.smlib().unwrap();
+
+    for feature in ["BossA", "BossB", "BossC"] {
+        let report = run(&mut s, "timeline.dependents", json!({"feature": feature}));
+        assert_eq!(report, json!({"deleted_with_it": [], "would_fail": []}), "{feature}: {report}");
+        assert!(s.model.cache.lock().unwrap().len() <= 1);
+    }
+    assert!(
+        !s.model.results[0].state.bodies[0].body.holds_kernel_form(),
+        "intermediate historical body should release its kernel form after release_left"
+    );
+
+    let deleted = run(&mut s, "timeline.delete", json!({"features": ["BossB"]}));
+    assert!(deleted.get("failing").is_none(), "delete should succeed with 0 errors: {deleted}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
 }

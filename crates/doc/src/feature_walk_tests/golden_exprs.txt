@@ -100,6 +100,12 @@ chamfer
     Distance 2 = chamfer.distance2 (Length)
     Angle = chamfer.angle (Angle)
   expressions: chamfer.distance, chamfer.distance2, chamfer.angle
+vertex_chamfer
+  inputs:
+    Distance = vchamfer.distance (Length)
+    Distance 2 = vchamfer.distance2 (Length)
+    Distance 3 = vchamfer.distance3 (Length)
+  expressions: vchamfer.distance, vchamfer.distance2, vchamfer.distance3
 box
   inputs:
     Length = box.length (Length)

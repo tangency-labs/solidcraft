@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
@@ -323,6 +324,7 @@ fn the_visibility_reply_type_matches_the_design_s() {
             opacity.set_placement(&[1, 2], 0);
             opacity.into()
         },
+        disabled_occurrences: vec![vec![1, 9]],
         // Never saved, so the reply leaves it out too.
         before_isolate: Some(solidcraft_doc::BeforeIsolate::default()),
     };
@@ -398,6 +400,15 @@ fn browser_commands_reply_with_their_schemas() {
         let r = run("browser.opacity", p.clone(), opaque());
         assert_eq!(r["opacity"].get("bodies").is_some(), set, "{p}: {r}");
         assert_eq!(r["opacity"].get("placements").is_some(), set, "{p}: {r}");
+    }
+    // Enable/Disable, both ways (#23999).
+    for enabled in [false, true] {
+        let r = run(
+            "occurrence.enable",
+            json!({"paths": [[occ]], "enabled": enabled}),
+            output_schema_for::<crate::schema::browser::OccurrenceEnableResult>(),
+        );
+        assert_eq!(r["changed"], 1, "{r}");
     }
     let fold = output_schema_for::<BrowserFoldResult>;
     for (id, p, open) in [

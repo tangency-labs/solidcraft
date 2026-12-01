@@ -162,7 +162,7 @@ impl PlacedMesh {
 }
 
 /// Whether two bodies mesh to the same triangles: the same shape, split along the same lines.
-fn same_triangles(a: &Body, b: &Body) -> bool {
+pub(super) fn same_triangles(a: &Body, b: &Body) -> bool {
     a.same_shape(b)
         && match (a.split_lines(), b.split_lines()) {
             (Some(x), Some(y)) => Arc::ptr_eq(x, y),
@@ -435,6 +435,7 @@ mod tests {
             edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
             edge_faces: m.edge_faces.clone(),
             seams: m.seams.clone(),
+            ..Default::default()
         };
         let counts = (solid.face_count(), solid.edge_count());
         Body::held(Arc::new(HeldBox { record: solid.record().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))

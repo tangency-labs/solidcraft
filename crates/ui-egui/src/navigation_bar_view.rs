@@ -190,12 +190,14 @@ fn isolate_show_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
         item.radio = true;
         item
     };
-    let mut rows: Vec<_> =
-        crate::viewport::ISOLATE_SHOWS.iter().map(|(show, id, label)| choice(id, app.tr(label), app.preferences.isolate_others == *show)).collect();
+    let mut rows: Vec<_> = crate::viewport::ISOLATE_SHOWS
+        .iter()
+        .map(|(show, id, label)| choice(id, app.tr_by_id(label), app.preferences.isolate_others == *show))
+        .collect();
     if app.preferences.isolate_others != solidcraft_engine::schema::view_navigation::IsolateShow::Hidden {
         let pick = app.preferences.isolate_others_pick;
-        rows.push(choice("pick:select", app.tr("ui.isolate_pick_select_row"), pick));
-        rows.push(choice("pick:through", app.tr("ui.isolate_pick_through_row"), !pick));
+        rows.push(choice("pick:select", tr!(app, "ui.isolate_pick_select_row"), pick));
+        rows.push(choice("pick:through", tr!(app, "ui.isolate_pick_through_row"), !pick));
     }
     rows
 }
@@ -227,17 +229,17 @@ fn activate(app: &mut SolveApp, slot: &Slot) {
 /// The slot's hover text: a hidden slot's reason, the setting a menu holds, the sketch's lock, or its name.
 fn tip(app: &SolveApp, slot: &Slot, hidden: Option<&str>, key: bool) -> String {
     if let Some(hidden) = hidden {
-        app.tr(hidden).to_owned()
+        app.tr_by_id(hidden).to_owned()
     } else if let Some(value) = current_value(app, slot) {
-        solidcraft_ui_text::format("navbar.value_tip", &[("name", app.tr(slot.label)), ("value", value)])
+        tr!("navbar.value_tip", name = app.tr_by_id(slot.label), value = value)
     } else if slot.id == ISOLATE && isolating(app) {
-        app.tr("navbar.unisolate").to_owned()
+        tr!(app, "navbar.unisolate").to_owned()
     } else if slot.id == "projection" && projection_locked(app) {
-        app.tr("nav.perspective.sketch").to_owned()
+        tr!(app, "nav.perspective.sketch").to_owned()
     } else if slot.id == "zoom" && key {
-        app.tr("navbar.zoom_hold_tip").to_owned()
+        tr!(app, "navbar.zoom_hold_tip").to_owned()
     } else {
-        app.tr(slot.label).to_owned()
+        app.tr_by_id(slot.label).to_owned()
     }
 }
 
@@ -256,7 +258,7 @@ fn slot_view(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize,
         // While isolating, the icon of what a click does: all four circles filled.
         icon: if slot.id == ISOLATE && isolating(app) { "unisolate" } else { slot.current_icon(crate::navigation_slots::value(&app.ui, slot)) },
         text: slot_text(app, slot).to_owned(),
-        name: app.tr(slot.label).to_owned(),
+        name: app.tr_by_id(slot.label).to_owned(),
         tip: tip(app, slot, hidden, key.is_some()),
         key,
         selected: editing.is_none() && selected(app, slot.id),
@@ -332,11 +334,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
             .collect(),
         more: measured.more,
         labels: BarLabels {
-            more: app.tr("navbar.more").to_owned(),
-            customise: app.tr("navbar.custom.customise").to_owned(),
-            hide: app.tr("navbar.custom.hide").to_owned(),
-            reset: app.tr("navbar.custom.reset").to_owned(),
-            remove: app.tr("navbar.custom.remove_bar").to_owned(),
+            more: tr!(app, "navbar.more").to_owned(),
+            customise: tr!(app, "navbar.custom.customise").to_owned(),
+            hide: tr!(app, "navbar.custom.hide").to_owned(),
+            reset: tr!(app, "navbar.custom.reset").to_owned(),
+            remove: tr!(app, "navbar.custom.remove_bar").to_owned(),
         },
     };
     let zoom = crate::drawing_sheet_page::zoom_percent(app, ui.ctx());
@@ -411,7 +413,7 @@ fn run(app: &mut SolveApp, ctx: &egui::Context, action: NavAction) {
 }
 
 pub(crate) fn current_style(app: &SolveApp) -> &str {
-    app.tr(match app.ui.visual_style {
+    app.tr_by_id(match app.ui.visual_style {
         1 => "navbar.style.shaded",
         2 => "navbar.style.wireframe",
         3 => "navbar.style.shaded_with_hidden_edges",
@@ -423,7 +425,7 @@ pub(crate) fn current_style(app: &SolveApp) -> &str {
 fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
     match slot.id {
         "visual_style" => Some(current_style(app)),
-        "selection_mode" => Some(app.tr(crate::selection_mode::label_id(app.ui.pick_mode))),
+        "selection_mode" => Some(app.tr_by_id(crate::selection_mode::label_id(app.ui.pick_mode))),
         _ => None,
     }
 }
@@ -431,7 +433,7 @@ fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
 pub(crate) fn slot_text<'a>(app: &'a SolveApp, slot: &Slot) -> &'a str {
     match current_value(app, slot) {
         Some(value) if app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue => value,
-        _ => app.tr(slot.label),
+        _ => app.tr_by_id(slot.label),
     }
 }
 
@@ -468,13 +470,13 @@ fn menu(app: &SolveApp, id: &str, zoom: f32) -> Menu {
         SHEET_ZOOM => Menu {
             entries: vec![
                 {
-                    let mut item = menu_row("percent", app.tr("ui.sheet_page.zoom"), "", "sheet:zoom");
+                    let mut item = menu_row("percent", tr!(app, "ui.sheet_page.zoom"), "", "sheet:zoom");
                     item.number = Some(ui_kit::MenuNumber { value: f64::from(zoom), min: 5.0, max: 3200.0, speed: 1.0, suffix: " %".into() });
                     item.keep_open = true;
                     item
                 },
-                menu_row("actual", app.tr("ui.sheet_page.actual_size"), "zoom", "sheet:actual_size"),
-                menu_row("fit", app.tr("ui.sheet_page.fit"), "fit", "sheet:fit"),
+                menu_row("actual", tr!(app, "ui.sheet_page.actual_size"), "zoom", "sheet:actual_size"),
+                menu_row("fit", tr!(app, "ui.sheet_page.fit"), "fit", "sheet:fit"),
             ],
             close_on_pick: true,
         },
@@ -489,13 +491,13 @@ fn menu(app: &SolveApp, id: &str, zoom: f32) -> Menu {
 /// runs `select.mode` and closes the menu.
 fn selection_menu(app: &SolveApp) -> Menu {
     use solidcraft_engine::PickMode;
-    let mut entries = vec![ui_kit::Item::heading(app.tr("navbar.selection.heading"))];
+    let mut entries = vec![ui_kit::Item::heading(tr!(app, "navbar.selection.heading"))];
     for (mode, icon) in crate::navigation_slots::selection_mode_icons() {
         if mode == PickMode::Sketch {
             entries.push(ui_kit::Item::sep());
         }
         let id = crate::selection_mode::id(mode);
-        let mut row = menu_row(&id, app.tr(crate::selection_mode::label_id(mode)), icon, format!("nav:selection:{id}"));
+        let mut row = menu_row(&id, app.tr_by_id(crate::selection_mode::label_id(mode)), icon, format!("nav:selection:{id}"));
         row.selected = app.ui.pick_mode == mode;
         row.checked = Some(row.selected);
         row.radio = true;
@@ -515,32 +517,32 @@ fn pick_filters_row(app: &SolveApp) -> ui_kit::Item {
         row.indent = usize::from(indent);
         row
     };
-    let mut entries = vec![ui_kit::Item::heading(app.tr("navbar.filters_solid"))];
+    let mut entries = vec![ui_kit::Item::heading(tr!(app, "navbar.filters_solid"))];
     entries.extend(crate::selection_mode::SOLID_FILTERS.iter().map(|(id, label)| filter(id, solidcraft_ui_text::tr_label(label), false)));
-    entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(app.tr("navbar.filters_sketch"))]);
-    entries.extend(crate::selection_mode::SKETCH_FILTERS.iter().map(|(id, key, indent)| filter(id, app.tr(key), *indent)));
+    entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.filters_sketch"))]);
+    entries.extend(crate::selection_mode::SKETCH_FILTERS.iter().map(|(id, key, indent)| filter(id, app.tr_by_id(key), *indent)));
     entries.extend([
         ui_kit::Item::sep(),
-        ui_kit::Item::heading(app.tr("navbar.filters_shape")),
+        ui_kit::Item::heading(tr!(app, "navbar.filters_shape")),
         {
-            let mut item = menu_row("shape:0", app.tr("navbar.shape_rectangle"), "", "nav:shape:rectangle");
+            let mut item = menu_row("shape:0", tr!(app, "navbar.shape_rectangle"), "", "nav:shape:rectangle");
             item.checked = Some(!app.ui.lasso_select);
             item.radio = true;
             item.keep_open = true;
             item
         },
         {
-            let mut item = menu_row("shape:1", app.tr("navbar.shape_lasso"), "", "nav:shape:lasso");
+            let mut item = menu_row("shape:1", tr!(app, "navbar.shape_lasso"), "", "nav:shape:lasso");
             item.checked = Some(app.ui.lasso_select);
             item.radio = true;
             item.keep_open = true;
             item
         },
         ui_kit::Item::sep(),
-        menu_row("filters_reset", app.tr("navbar.filters_reset"), "reset", "nav:filter:reset"),
+        menu_row("filters_reset", tr!(app, "navbar.filters_reset"), "reset", "nav:filter:reset"),
     ]);
-    let mut row = menu_row("pick_filters", app.tr("navbar.pick_filters"), "filter", "nav:selection:pick_filters");
-    row.shortcut = if off > 0 { solidcraft_ui_text::format("navbar.filters_off", &[("count", &off.to_string())]) } else { String::new() };
+    let mut row = menu_row("pick_filters", tr!(app, "navbar.pick_filters"), "filter", "nav:selection:pick_filters");
+    row.shortcut = if off > 0 { tr!("navbar.filters_off", count = &off.to_string()) } else { String::new() };
     row.children = entries;
     row.keep_open = true;
     row
@@ -554,7 +556,7 @@ fn style_menu(app: &SolveApp) -> Menu {
         .map(|(index, (style, _))| {
             let mut row = menu_row(
                 *style,
-                app.tr(&format!("navbar.style.{style}")),
+                app.tr_by_id(&format!("navbar.style.{style}")),
                 crate::navigation_slots::visual_style_icon(index as u8),
                 format!("nav:style:{style}"),
             );
@@ -565,9 +567,9 @@ fn style_menu(app: &SolveApp) -> Menu {
         })
         .collect();
     entries.push(ui_kit::Item::sep());
-    let mut later = menu_row("translucent", app.tr("navbar.translucent"), "style_translucent", "");
+    let mut later = menu_row("translucent", tr!(app, "navbar.translucent"), "style_translucent", "");
     later.enabled = false;
-    later.shortcut = app.tr("navbar.later").to_owned();
+    later.shortcut = tr!(app, "navbar.later").to_owned();
     entries.push(later);
     Menu { entries, close_on_pick: true }
 }
@@ -580,24 +582,24 @@ fn display_menu(app: &SolveApp) -> Menu {
         row.checked = Some(selected);
         row
     };
-    let mut entries = vec![ui_kit::Item::heading(app.tr("navbar.graphics"))];
+    let mut entries = vec![ui_kit::Item::heading(tr!(app, "navbar.graphics"))];
     let current = crate::prefs::graphics_preset(&app.preferences);
-    let mut preset = menu_row("preset", app.tr("navbar.preset"), "", "view:graphics_preset");
-    preset.shortcut = app.tr(&format!("ui.graphics_{current}")).to_owned();
+    let mut preset = menu_row("preset", tr!(app, "navbar.preset"), "", "view:graphics_preset");
+    preset.shortcut = app.tr_by_id(&format!("ui.graphics_{current}")).to_owned();
     preset.children = [("performance", "ui.graphics_performance"), ("quality", "ui.graphics_quality")]
         .into_iter()
         .map(|(id, label)| {
-            let mut item = row(id, app.tr(label), "", &format!("view:graphics_preset:{id}"), current == id);
+            let mut item = row(id, app.tr_by_id(label), "", &format!("view:graphics_preset:{id}"), current == id);
             item.radio = true;
             item
         })
         .collect();
-    entries.extend([preset, ui_kit::Item::sep(), ui_kit::Item::heading(app.tr("navbar.show"))]);
+    entries.extend([preset, ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.show"))]);
     for id in ["grid", "ground_shadow", "ambient_occlusion"] {
         let Some(slot) = navigation_bar::find(id) else { continue };
         entries.push(row(
             slot.id,
-            app.tr(slot.label),
+            app.tr_by_id(slot.label),
             slot.current_icon(crate::navigation_slots::value(&app.ui, slot)),
             &format!("view:{id}"),
             selected(app, slot.id),
@@ -609,12 +611,12 @@ fn display_menu(app: &SolveApp) -> Menu {
         "projected" => "ui.ground_shadow_projected",
         _ => "ui.ground_shadow_ellipse",
     };
-    let mut style = menu_row("ground_shadow_style", app.tr("ui.ground_shadow_style"), "", "view:ground_shadow_style");
-    style.shortcut = app.tr(key).to_owned();
+    let mut style = menu_row("ground_shadow_style", tr!(app, "ui.ground_shadow_style"), "", "view:ground_shadow_style");
+    style.shortcut = app.tr_by_id(key).to_owned();
     style.children = [("off", "ui.ground_shadow_off"), ("ellipse", "ui.ground_shadow_ellipse"), ("projected", "ui.ground_shadow_projected")]
         .into_iter()
         .map(|(value, label)| {
-            let mut item = row(value, app.tr(label), "", &format!("view:ground_shadow:{value}"), mode == value);
+            let mut item = row(value, app.tr_by_id(label), "", &format!("view:ground_shadow:{value}"), mode == value);
             item.radio = true;
             item
         })
@@ -622,32 +624,32 @@ fn display_menu(app: &SolveApp) -> Menu {
     entries.push(style);
     let mut axes = row(
         "origin_axes_across_view",
-        app.tr("prefs.origin_axes_across_view"),
+        tr!(app, "prefs.origin_axes_across_view"),
         "origin",
         "view:origin_axes_across_view",
         app.preferences.origin_axes_across_view,
     );
-    axes.tip = Some(app.tr("prefs.origin_axes_across_view_help").to_owned());
+    axes.tip = Some(tr!(app, "prefs.origin_axes_across_view_help").to_owned());
     entries.push(axes);
     // The scale bar in the view's bottom left corner (#375).
-    let mut scale_bar = row("scale_bar", app.tr("view.scale_bar"), "measure", "view:scale_bar_toggle", app.preferences.scale_bar);
-    scale_bar.tip = Some(app.tr("view.scale_bar_help").to_owned());
+    let mut scale_bar = row("scale_bar", tr!(app, "view.scale_bar"), "measure", "view:scale_bar_toggle", app.preferences.scale_bar);
+    scale_bar.tip = Some(tr!(app, "view.scale_bar_help").to_owned());
     entries.push(scale_bar);
     // The Browser tree panel closes from its own host menu, which left no way back (#16058).
-    let mut browser = row("browser_tree", app.tr("cmd.view_browser"), "list", "view:browser_tree", crate::browser::panel_open(app));
-    browser.tip = Some(app.tr("help.view.browser").to_owned());
+    let mut browser = row("browser_tree", tr!(app, "cmd.view_browser"), "list", "view:browser_tree", crate::browser::panel_open(app));
+    browser.tip = Some(tr!(app, "help.view.browser").to_owned());
     entries.push(browser);
-    entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(app.tr("navbar.projection_heading"))]);
+    entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.projection_heading"))]);
     for (perspective, key) in [(false, "navbar.orthographic"), (true, "navbar.perspective")] {
         let mut item = row(
             key,
-            app.tr(key),
+            app.tr_by_id(key),
             "perspective",
             if perspective { "view:projection" } else { "view:orthographic" },
             !app.ui.auto_ortho_faces && app.ui.perspective == perspective,
         );
         item.enabled = !projection_locked(app);
-        item.tip = projection_locked(app).then(|| app.tr("nav.perspective.sketch").to_owned());
+        item.tip = projection_locked(app).then(|| tr!(app, "nav.perspective.sketch").to_owned());
         entries.push(item);
     }
     entries.push(ui_kit::Item::sep());
@@ -658,12 +660,12 @@ fn display_menu(app: &SolveApp) -> Menu {
         entries.push(row(id, solidcraft_ui_text::tr_label(label), "select", &format!("view:{id}"), on));
     }
     // The View angles readout under the orientation gizmo (#6032).
-    let mut angles = row("view_angles", app.tr("ui.view_angles"), "select", "view:view_angles", app.preferences.show_view_angles);
-    angles.tip = Some(app.tr("ui.view_angles_help").to_owned());
-    entries.extend([angles, ui_kit::Item::sep(), ui_kit::Item::heading(app.tr("navbar.assistant"))]);
-    entries.push(row("agent_cursor", app.tr("navbar.agent_cursor"), "select", "view:agent_cursor", app.ui.agent_cursor.show));
+    let mut angles = row("view_angles", tr!(app, "ui.view_angles"), "select", "view:view_angles", app.preferences.show_view_angles);
+    angles.tip = Some(tr!(app, "ui.view_angles_help").to_owned());
+    entries.extend([angles, ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.assistant"))]);
+    entries.push(row("agent_cursor", tr!(app, "navbar.agent_cursor"), "select", "view:agent_cursor", app.ui.agent_cursor.show));
     if crate::agent_chat::shown(app) {
-        entries.push(row("agent_chat", app.tr("navbar.agent_chat"), "agent_chat", "view:agent_chat", app.agent_chat.open));
+        entries.push(row("agent_chat", tr!(app, "navbar.agent_chat"), "agent_chat", "view:agent_chat", app.agent_chat.open));
     }
     Menu { entries, close_on_pick: false }
 }
@@ -754,7 +756,7 @@ mod tests {
             let caps = if render { NavCaps::RENDER } else { NavCaps::MODEL };
             let view = slot_views(&app, &bar, Some((caps, render))).into_iter().find(|view| view.id == "selection_mode").unwrap();
             assert_eq!(view.hidden, render);
-            assert_eq!(view.tip, if render { app.tr("navbar.custom.hidden_render") } else { "Selection mode · Faces & edges" }, "{render}");
+            assert_eq!(view.tip, if render { tr!(app, "navbar.custom.hidden_render") } else { "Selection mode · Faces & edges" }, "{render}");
         }
     }
 

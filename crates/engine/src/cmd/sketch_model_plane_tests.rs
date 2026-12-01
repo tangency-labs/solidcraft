@@ -3,8 +3,9 @@
 //! Text resolve the sketch's plane against the model before the sketch, as evaluation does, and
 //! the links follow when a parameter moves the plane.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use crate::Session;

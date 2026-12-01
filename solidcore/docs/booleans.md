@@ -181,10 +181,13 @@ A sector whose faces coincide is the coincident case of §5.
 
 ### 4.3 Away from the edges: a ray
 
-`classify_remaining` (`merge/p4.rs`) takes a point on an edge of the face (at 0.45678 of the first
-edge's interval for A's faces, 0.456789 of each edge's in turn for B's) and classifies it against the
-other body with `p1::classify_point_editing_disabled`, which is
-`BrepQuery::point_3d_classify` (`query/brep.rs`) without the boundary solve:
+`classify_remaining` (`merge/p4.rs`) takes a point on an edge of the face (at 0.45678 of each edge's
+interval in turn for A's faces, 0.456789 for B's) and classifies it against the other body with
+`p1::classify_point_editing_disabled`, which is `BrepQuery::point_3d_classify` (`query/brep.rs`):
+- the boundary solve runs first: a point on a vertex, edge or face of the other body classifies to
+  that entity, which is no region, and the next edge is tried (#6472). A face set none of whose edge
+  points finds a region gets no class, as upstream: a face of A then stays in the result, a face
+  of B is not copied (`make_other_faces` copies the kept ones);
 - a body with one region answers without a ray;
 - otherwise a ray is fired along +x, then −x, then ±y, then ±z, until one finds a region
   (`CLASSIFY_RAYS`). `bp2::ray_fire_with_bbox_and_solver` (`topology/brep/p2.rs`) solves the ray
@@ -248,7 +251,22 @@ vertices, and the two zero-area faces between the copies keep the result from cl
 grazes a coplanar box face, `boolean_api.rs` `an_arc_grazing_a_coplanar_box_face_joins`). Shared
 ends alone relate nothing: two arcs that join the same vertices may bow apart, and a line and an
 arc that bow apart by more than the tolerance stay two edges and are imprinted. An edge with more
-than one such partner is left to the imprint.
+than one such partner is left to the imprint. An edge already related to an edge outside the other
+face that joins the same two vertices, in either body, counts as unrelated, under the same
+certified gap: that body has two edges at one place. A trough tangent to the bottom plane has the
+edge between the trough's two faces and the edge between the bottom's two faces on the line where
+they touch (Figure 3). The relation moves to the edge the coincident pair shares, and since a
+common edge then has no mate, the classify step starts again. Left on the trough's edge, the pair
+was not matched and the other body's face was classified at the trough's edge as inside: with the
+trough in the primary, its bottom face got no class, so a difference kept both faces and an
+intersection two copies of one; with the trough in the other body, a union deleted the face the
+pair shares (`engine` `a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects` and
+`..._combines_with_the_cradle_as_tool`).
+
+![A section through a block whose circular trough touches the bottom plane at one point P, with a box drawn dashed over the block's outline, filling the trough. Beside it, the neighbourhood of P enlarged: two wedges of material meet at P; above P the edge e1 between the trough's two faces, below P the edge e2 between the bottom's two faces, both at P. A note says the box's bottom is split at P, its split edge was related to e1 while the coincident bottom faces share e2, and the relation now moves to e2.](booleans/coincident-edge-pair.svg)
+
+*Figure 3. Look at P: two edges of the cradle lie there, and the coincident bottom faces share
+e2, not e1.*
 
 **Vertex placed by its best certified edge crossing.** An intersection curve that ends on an edge
 places the boolean vertex there; several curves can end on one edge near one point, and the first
@@ -270,7 +288,12 @@ for the plane: a plane is parallel within the angle that moves its far end by th
 passes through the other's origin (`surface/plane/p1.rs`). For other surfaces the base check is
 sampled: a 6 × 6 grid of points dropped onto the other for whole surfaces, and for an overlap a
 boundary curve of one meeting one of the other where the surfaces agree to second order, or the
-middle of one dropping onto the other. A sampled check is not a proof; deciding coincidence from the
+middle of one dropping onto the other where they agree so. They agree to second order when their
+points, normals and normal curvatures match, the curvatures in three directions: the first
+surface's two parameter directions and the one between them (`check_shape_match`,
+`surface/surface/p3.rs`). The normal curvature is a quadratic form in the direction, so two
+directions leave its twist free: two saddles z = cxy and z = -cxy touching at the origin agree
+along x and y and differ only along the diagonal. A sampled check is not a proof; deciding coincidence from the
 definitions (two quadrics by their coefficients, a definition against its own copy by identity, a
 B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is open work. Only the merge gate decides from definitions: `faces_coincide` (`merge/p1.rs`) decides cone (a cylinder is a cone of semi-angle 0), sphere and torus pairs by `Surface::same_analytic_surface`. Two cones or two spheres that are not one surface (axes or centres apart) still count as one over the two faces' boxes when an enclosed bound keeps them within the tolerance there: the box is halved across the axes until a Lipschitz bound on their separation decides each part that can hold either surface (`revolved_within`, `surface/surface/p8.rs`; two arcs through the same corners about centres 8.4e-5 apart stay within 1e-10 over the sliver they share). The intersector's coincidence check is still the sampled one. The sector test also tells two planes apart from their faces (`faces_on_other_surfaces`, `query/face/p1.rs`): two planes closer than 0.001° at a common edge are not coincident when a point of either face is proved to lie farther than the two faces' coincidence tolerance (the coincidence rule below) from the other's plane (walls through a common edge at a tiny angle, within tolerance near it and apart beyond); two planes whose gap cannot change by that tolerance over the faces (the sine of their angle times the diagonal of the faces' box) stand at an offset and part only past the two zone tolerances' sum, the intersection tolerance at which `edge_solutions` placed their common edge on both. The gap is read on each edge curve dropped onto its face's own plane, since the exact edge lies on the plane within the edge's tolerance τ_e of the curve while the curve may stand τ_e + τ_f off it; the band grows by τ_e times the sine of the planes' angle for that. The proof is an enclosure, never samples: a line's ends, and on a B-spline or conic edge the ends of its Bézier pieces, halved by de Casteljau while their hull leaves the band. Two planes, two different kinds (tangent, they can stay within the tolerance over a patch) and any pair with an offset, B-spline, extrusion or revolution keep the sector's answer.
 
@@ -824,6 +847,33 @@ What the port does today:
   it) cross in two lines at every site and are still refused as not a solid, as before; with
   the intersection tolerance as the contact tolerance they came out a valid solid that kept the
   second tool whole, as a void.
+  Such an overlap is a real overlap, and two parallel cylinder walls crossing in that band are
+  joined into one solid by a strip rule (#18235, `boolean/wall_strips.rs`). Between the two
+  crossing lines each wall lies inside the other cylinder, within the overlap δ of its wall,
+  along a thin strip; every edge point of a strip lies on the other operand's boundary (the
+  crossing lines on its wall, the rim arcs on its coplanar end faces), so since those points
+  are classified with the boundary solve (§4.3, #6472; the band's failures bisect to that
+  change, #24065) a strip took no class, and near the intersection tolerance (1.99e-5) the
+  radial sector at a crossing line, stepped off it within the tolerance of the other wall,
+  read it outside; either way the union was not a closed solid. A face is merged as a strip
+  only where its distance from the other wall is proved within the intersection tolerance
+  over the whole face, from the definitions: its edges are rulings and cross sections of its
+  cylinder; on that cylinder the distance ρ from the other axis is
+  √(d² + r₁² − 2 d r₁ cos φ), increasing in |φ|, so no point lies nearer the other axis than
+  d − r₁ = r₂ − δ, and with every edge's ends and middle within r₂ + t of it (t the
+  intersection tolerance, read by `within_contact_tol`) in a window under a quarter turn, so
+  does every point of the face up to r₂ + t; its rulings lie on the other wall, and its
+  heights within the other face's. The strip then takes the class of the point a hundred
+  intersection tolerances inside the other wall from its middle, classified with the boundary
+  solve (`strip_region`, `merge/p4.rs`), at a common edge before the radial sector and among
+  the remaining faces before the edge points. A union drops both strips and joins the walls
+  along the crossing lines: two cylinders of radius 5, or two pins of radius 0.95 under a half
+  torus, overlapping by 1.01e-5 to 1.99e-5, unite in either order into one valid solid of the
+  two less their lens (`solidcore-ops` `boolean.rs`). Open: a cylinder whose seam lies on the
+  line the walls touch along (solidcore's `make_cylinder`; SolidCraft's seam lies 0.6131 rad
+  off it) still fails in the intersection before the strips are classified for most of the
+  band (status 1001, or a body the check fails), as it did before #24065; and the strips of
+  cones, and of one cylinder inside another, are not merged.
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
   ball cut flat, or a half torus, under a boss a hair past its rim) finds the lens where it
@@ -1037,7 +1087,7 @@ small error.
 | ray grazes a face or hits an edge | the parity of the crossing is ambiguous | lowest-dimension hit and its local sector; a hit at the start fails that ray, and the next axis is tried; no ray finds a region: `SM_ERR` | a certified classification (§4.3) |
 | faces within 10° at a common edge | the binormals do not separate the sector | stepped off the edge at growing distances; 0.5° is taken as coincident | an enclosure of the sector test |
 | coincident faces not recognised | the coincidence check is sampled off the plane | the pair goes to SSI with parallel normals | coincidence from the definitions (§5) |
-| near-coincident planar strip | a crossing fixed only to tol / sin θ, its ends unrelated | upstream's `make_faceuse` `SM_ERR`; the crossing is no event, decided before the face pair is intersected | curved strips; offsets where the crossing's distance to an event equals the tolerance |
+| near-coincident planar strip | a crossing fixed only to tol / sin θ, its ends unrelated | upstream's `make_faceuse` `SM_ERR`; the crossing is no event, decided before the face pair is intersected | curved strips but parallel cylinders' (§6); offsets where the crossing's distance to an event equals the tolerance |
 | an intersection loop stays open across a cut | two curve ends on an edge with a loose tolerance lie apart (each face's curve ends where its own surface meets the other face, up to tol / sin φ along the edge), or one ends inside a face; the face is not cut through and the flood crosses the gap | the two causes found are closed before the imprint: one proto vertex per crossing of an edge with a face, and a curve end classified by the face's trims (§5); with the loop still open, the radial sector is read at every common edge use of a classified face; where one the binormals decide at the edge (every candidate read clear, exactly one holding the face) gives the face the other class than its flood set's, a point of the face stepped off the edge by the edges' tolerances over sin 10°, on the face clear of its boundary's band and strictly inside a region of the other operand of the other class, refuses the boolean by name at the end of the merge, after the leak refusal and before an empty result's refutation (`LoopLeftOpenAcrossCut`, `sector_conflict` and `witness` in `merge/p4.rs`; ops `Error::LoopLeftOpen`): the edge neighbourhood is a wedge only at a radius above the tolerance (Tilove; Requicha and Voelcker); a sector not found, through coincident faces, read stepped off the edge, into a region whose side is undecided, or without a witness is no evidence; a loop still open with no such witness is classified as before. The evidence pass runs on snapshots of both operands, put back after it, and any error of its readings but a cancellation or a spent work budget is no evidence; passes of the classification that never settle give none. A conflict whose result comes out empty is not refused here: an empty result is left to ops, which refutes it where an operand's vertex shows material, as before. In a two-B-rep boolean, closing a loop along an edge where the measured gap would grow the edge's tolerance to 1000 times the result's (the operands' larger body tolerance; pointer test 59) is refused too; a tolerance the source or the edge already carries is inherited and passes. Both refusals carry one message: which a cut reaches first can hang on a discrete decision of the merge that platforms' maths libraries take differently (whether one interval is classified along an edge), and both refuse the same wrong result (`EdgeMergeOverreaches`, `intersect/curve_class/p6.rs`) | an open loop whose crossing no common edge of a classified face sees, or whose result is empty; a crossing whose piece of the edge is not proved inside the band |
 | an imprint fails half way | both bodies are partly imprinted | the imprint's error is returned, not overwritten (`topology_intersector/p2.rs`) | |
 | union deletes a face between the outside and a solid | the solid merges into the infinite region | after post-processing, a union is refused with `SM_ERR` naming the face (`merge/p4.rs`) if the solid side of any such face (the uses of that solid's faces that stay) lies in no solid region, even when another solid region is left; when none of those uses is left, it is refused if no solid region is left | a leak whose solid's remaining face uses all end in solid regions is kept without a check that the union is right (no known input records one) |
@@ -1104,15 +1154,17 @@ A reviewer can check each of these on a change to the boolean.
 - A certified classification: the ray's parity and the radial sector test proved with exact
   predicates or enclosures, not thresholds (§4.3).
 - Coincidence decided from the definitions rather than by samples (§5), and a strip rule for curved
-  faces within tolerance.
+  faces within tolerance beyond parallel cylinders' (§6): cones, one cylinder inside another,
+  and a seam on the line two walls touch along.
 - A named tangent refusal in the boolean, with where (§6).
 - The `ssi` crate's proved intersection wired into the boolean ([ssi.md](ssi.md) §9).
 - Exact pcurves for sphere, cone and torus sections, so that exact edges stop carrying fitted trims
   (§7).
 - Refusals that name the cause and the place in the body, in place of bare `SM_ERR`.
 - Circles overlapping past touching by more than the contact tolerance and up to the
-  intersection tolerance cross at every site, and two such holes are refused as not a solid
-  (§6, "Circles a hair less than tangent").
+  intersection tolerance cross at every site; two such parallel cylinder walls join by the
+  strip rule, but a seam on their touch line still fails (§6, "Circles a hair less than
+  tangent").
 - A curve the marching intersection traces inside a lens of two circles in contact, from the
   touch to a crossing along both edges (a boss 5e-8 past a rim at a zone tolerance of 1e-7),
   is kept as a curve; the contact makes it no event (§6).

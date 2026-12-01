@@ -6,6 +6,7 @@
 //! tube's radius. The overshoot also made booleans with the tube fail for some section counts and
 //! not for their neighbours.
 
+use solidcraft_derive::json;
 use std::f64::consts::PI;
 
 use super::*;
@@ -168,16 +169,20 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
             run(&mut s, "sketch.finish", json!({}));
             list.push(json!({"sketch": name}));
         }
-        let built = s.execute("solid.loft", &json!({"sections": list, "operation": "new", "name": "Loft", "body_name": "Body"})).is_ok();
+        let built = s.execute("solid.loft", &json!({"sections": list, "operation": "new", "name": "Loft", "body_name": "Body"}));
         (s, built)
     };
     let (mut centred, built) = loft(20.0);
-    assert!(built);
+    built.unwrap_or_else(|e| panic!("centred: {e}"));
     let want = volume(&mut centred);
     for first_centre in [17.0, 16.0, 15.0] {
         let (mut moved, built) = loft(first_centre);
-        if !built {
-            continue;
+        match built {
+            Ok(_) => {}
+            // the one refusal expected: the kernel check finds the skin off its edges (today
+            // at centre 17, where the chord-length skin dips behind its first plane)
+            Err(crate::EngineError::Other(e)) if e.contains("check refuses the result") && e.contains("Bad Gap") => continue,
+            Err(e) => panic!("centre {first_centre}: refused for another reason: {e:?}"),
         }
         let (lo, hi) = bounds(&mut moved, "Body");
         assert!(
