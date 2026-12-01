@@ -1523,14 +1523,19 @@ component targets the WIT world `screen-plugin`. It exports `screen-provider` (`
 | `rate_hz` | Ticks a second, 1 to 60. |
 | `file` | Optional: a file the user may pick (*title* on Face with *label*…). The plugin reads it with `source.read("", offset, len)`; without one, `start` gets none and the plugin uses its own data. |
 
-- **Where it shows.** Select one face and choose *title* on Face. The face is kept with the design by
+- **Where it shows.** Select one face and choose *title* on Face (the plugin's button in the Model
+  tab's Plugins group, or the Plugins menu). The face is kept with the design by
   its persistent name (`plugin.screen`, an undoable edit), so it is found again after edits and when
   the design opens; `plugin.screens` lists each screen and whether its face is still there. The
   picture is upright (its top towards +Z, or +Y on a face that looks up or down), in its own shape on
-  the face's bounds, and shows in the 3D view and the Render workspace. Flat faces only for now.
+  the face's bounds, and shows in the 3D view and the Render workspace. On a curved face the picture
+  is laid out square to the face's normal at its middle and carried onto the face, so it follows
+  the curve (a slightly curved tube screen, a drum).
 - **Keys.** While the screen runs it has the keys: every key goes to it (named like the web's
   `KeyboardEvent.code`), so app shortcuts wait. Escape, or a click in the view, gives them back and
   pauses it; *title* on Face goes on. Stop *title* stops it and forgets its face.
+- **Agents.** `plugin.screen` marks the face, and `plugin.screen_run` with `play`, `pause` or
+  `stop` does what the menu does, so an agent can start a screen without a click.
 - **Never in the way.** The plugin runs on a worker thread of its own, never on the window's; the
   view shows the last frame it finished. It is paused while its face isn't drawn (another
   workspace, the window minimised) and while it doesn't have the keys.

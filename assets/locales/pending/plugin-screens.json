@@ -8,9 +8,9 @@
     "ui.screen_paused": "{title} paused · {title} on Face goes on",
     "ui.screen_stopped": "{title} stopped",
     "ui.screen_lost": "{title}: its face is gone ({problem}); select a face and choose {title} on Face",
-    "ui.screen_flat_only": "{title}: only flat faces can show a screen for now",
     "ui.screen_failed": "{title} stopped: {error}",
-    "ui.screen_desktop_only": "Plugin screens need the desktop app"
+    "ui.screen_desktop_only": "Plugin screens need the desktop app",
+    "ui.screen_unplaced": "{title}: the screen can't be laid out on this face; pick a smoother face"
   },
   "ar": {
     "ui.screen_on_face": "{title} على الوجه",
@@ -21,9 +21,9 @@
     "ui.screen_paused": "{title} متوقف مؤقتاً · {title} على الوجه يتابع",
     "ui.screen_stopped": "تم إيقاف {title}",
     "ui.screen_lost": "{title}: وجهه لم يعد موجوداً ({problem})؛ حدد وجهاً واختر {title} على الوجه",
-    "ui.screen_flat_only": "{title}: الوجوه المستوية فقط يمكنها عرض شاشة حالياً",
     "ui.screen_failed": "توقف {title}: {error}",
-    "ui.screen_desktop_only": "شاشات الإضافات تحتاج إلى تطبيق سطح المكتب"
+    "ui.screen_desktop_only": "شاشات الإضافات تحتاج إلى تطبيق سطح المكتب",
+    "ui.screen_unplaced": "{title}: لا يمكن وضع الشاشة على هذا الوجه؛ اختر وجهاً أنعم"
   },
   "de": {
     "ui.screen_on_face": "{title} auf Fläche",
@@ -34,9 +34,9 @@
     "ui.screen_paused": "{title} pausiert · {title} auf Fläche setzt fort",
     "ui.screen_stopped": "{title} beendet",
     "ui.screen_lost": "{title}: seine Fläche fehlt ({problem}); Fläche wählen und {title} auf Fläche wählen",
-    "ui.screen_flat_only": "{title}: vorerst zeigen nur ebene Flächen einen Bildschirm",
     "ui.screen_failed": "{title} beendet: {error}",
-    "ui.screen_desktop_only": "Plugin-Bildschirme brauchen die Desktop-App"
+    "ui.screen_desktop_only": "Plugin-Bildschirme brauchen die Desktop-App",
+    "ui.screen_unplaced": "{title}: der Bildschirm passt nicht auf diese Fläche; wähle eine glattere Fläche"
   },
   "he": {
     "ui.screen_on_face": "{title} על פאה",
@@ -47,9 +47,9 @@
     "ui.screen_paused": "{title} מושהה · {title} על פאה ממשיך",
     "ui.screen_stopped": "{title} נעצר",
     "ui.screen_lost": "{title}: הפאה שלו נעלמה ({problem}); בחרו פאה ובחרו {title} על פאה",
-    "ui.screen_flat_only": "{title}: כרגע רק פאות שטוחות יכולות להציג מסך",
     "ui.screen_failed": "{title} נעצר: {error}",
-    "ui.screen_desktop_only": "מסכי תוספים דורשים את אפליקציית שולחן העבודה"
+    "ui.screen_desktop_only": "מסכי תוספים דורשים את אפליקציית שולחן העבודה",
+    "ui.screen_unplaced": "{title}: אי אפשר לפרוס את המסך על הפאה הזו; בחרו פאה חלקה יותר"
   },
   "ja": {
     "ui.screen_on_face": "面に{title}",
@@ -60,9 +60,9 @@
     "ui.screen_paused": "{title}を一時停止 · 面に{title}で再開",
     "ui.screen_stopped": "{title}を停止しました",
     "ui.screen_lost": "{title}: 面が見つかりません（{problem}）。面を選択して面に{title}を選んでください",
-    "ui.screen_flat_only": "{title}: 現在、画面を表示できるのは平面だけです",
     "ui.screen_failed": "{title}が停止しました: {error}",
-    "ui.screen_desktop_only": "プラグインの画面にはデスクトップアプリが必要です"
+    "ui.screen_desktop_only": "プラグインの画面にはデスクトップアプリが必要です",
+    "ui.screen_unplaced": "{title}: この面には画面を配置できません。より滑らかな面を選んでください"
   },
   "vi": {
     "ui.screen_on_face": "{title} trên mặt",
@@ -73,9 +73,9 @@
     "ui.screen_paused": "{title} đã tạm dừng · {title} trên mặt để tiếp tục",
     "ui.screen_stopped": "Đã dừng {title}",
     "ui.screen_lost": "{title}: mặt của nó không còn ({problem}); hãy chọn một mặt rồi chọn {title} trên mặt",
-    "ui.screen_flat_only": "{title}: hiện chỉ mặt phẳng mới hiển thị được màn hình",
     "ui.screen_failed": "{title} đã dừng: {error}",
-    "ui.screen_desktop_only": "Màn hình của plugin cần ứng dụng máy tính"
+    "ui.screen_desktop_only": "Màn hình của plugin cần ứng dụng máy tính",
+    "ui.screen_unplaced": "{title}: không thể đặt màn hình lên mặt này; hãy chọn một mặt trơn hơn"
   },
   "zh": {
     "ui.screen_on_face": "在面上{title}",
@@ -86,8 +86,8 @@
     "ui.screen_paused": "{title}已暂停 · 在面上{title}继续",
     "ui.screen_stopped": "{title}已停止",
     "ui.screen_lost": "{title}：它的面已不存在（{problem}）；请选择一个面并选择在面上{title}",
-    "ui.screen_flat_only": "{title}：目前只有平面可以显示屏幕",
     "ui.screen_failed": "{title}已停止：{error}",
-    "ui.screen_desktop_only": "插件屏幕需要桌面应用"
+    "ui.screen_desktop_only": "插件屏幕需要桌面应用",
+    "ui.screen_unplaced": "{title}：无法在此面上放置屏幕；请选择更平滑的面"
   }
 }

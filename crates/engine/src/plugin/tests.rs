@@ -7658,4 +7658,9 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(s.doc.plugin_screens.is_empty());
     assert!(s.execute("plugin.screen", &json!({"plugin":"Arcade!","body":"Cabinet","point":[0,0,0]})).is_err());
     assert!(s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet"})).is_err(), "a body needs a point");
+
+    let run = s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"play"})).unwrap();
+    assert_eq!((run["plugin"].clone(), run["action"].clone()), (json!("arcade"), json!("play")), "the app carries out the checked request");
+    assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
+    assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }

@@ -372,6 +372,7 @@ plugin.remove                     plugins: removes an installed plugin and its g
 plugin.revoke                     plugins: removes a stored approval, no geometry; apps/solidcraft-cli/tests/run_results.rs
 plugin.run                        plugins: runs a sandboxed plugin's entry through the engine's own commands; crates/engine/src/plugin/tests.rs
 plugin.screen                     plugins: marks the face a live screen is drawn on, no geometry; crates/engine/src/plugin/tests.rs
+plugin.screen_run                 plugins: starts, pauses or stops a live screen in the app, no geometry; crates/ui-egui/src/plugin_screens.rs tests
 plugin.screens                    plugins: lists live screens and whether their faces are still there, no geometry; crates/engine/src/plugin/tests.rs
 plugin.tools                      plugins: lists installed plugin entries as tools for agents, no geometry; crates/engine/src/plugin/tests.rs
 pointcloud.delete                 point clouds: points drawn, never a body

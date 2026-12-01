@@ -56,6 +56,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.screen", "Plugin Screen", checked!("plugin.screen", screen)).icon("appearance")
         .contract(&TypedContract::<crate::schema::plugin::ScreenParams>::new()).output(output_schema_for::<crate::schema::plugin::ScreenResult>)
         .params("plugin: id of a live-screen plugin (screen@0.1); body?, point?: [x, y, z] in mm on a face of that body (omit both to clear) → {plugin, body?, face?}: marks the face the plugin's screen is drawn on, kept with the design by the face's persistent name so edits that keep the face keep the screen; one face per plugin, replacing the last; solid bodies only. The app shows the plugin's frames on it while the screen runs"),
+    CommandSpec::new("plugin.screen_run", "Run Plugin Screen", checked!("plugin.screen_run", screen_run)).icon("play").noundo().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::ScreenRunParams>::new()).output(output_schema_for::<crate::schema::plugin::ScreenRunResult>)
+        .params("plugin: id of a live-screen plugin (screen@0.1); action: play | pause | stop → {plugin, action}: the app runs the screen on the face plugin.screen marked and gives it the keys (play), takes the keys back and pauses it (pause), or stops it and forgets its face (stop); without the app it changes nothing"),
     CommandSpec::new("plugin.screens", "List Plugin Screens", checked!("plugin.screens", screens)).icon("inspect").noundo().read_only()
         .contract(&TypedContract::<crate::schema::plugin::ScreensParams>::new()).output(output_schema_for::<crate::schema::plugin::ScreensResult>)
         .params("No parameters → {screens: [{plugin, body, face, status: set | lost, problem?}]}: the faces live-screen plugins draw on (plugin.screen); lost: the face was cut away or its body removed. Read-only"),
@@ -513,6 +516,17 @@ fn screen(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give both `body` and `point` to mark a face, or neither to clear")),
     };
     serde_json::to_value(ScreenResult { plugin: p.plugin, body, face, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Check a request to run a plugin's screen and echo it: the app runs the screen.
+fn screen_run(_s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::plugin::{ScreenRunParams, ScreenRunResult};
+    let cmd = "plugin.screen_run";
+    let p: ScreenRunParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if !craft_plugin::valid_id(&p.plugin) {
+        return Err(bad(cmd, "`plugin` must be a plugin id: lowercase letters, digits and dashes"));
+    }
+    serde_json::to_value(ScreenRunResult { plugin: p.plugin, action: p.action, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The faces live-screen plugins draw on, and whether each can still be found.

@@ -1020,6 +1020,15 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
     }
     let mut buttons = Vec::new();
     for plugin in app.plugin_menu.listed.iter().filter(|p| shown(app, p)) {
+        // A live-screen plugin's button opens its screen's menu (on Face, Stop).
+        if let Some(spec) = &plugin.screen {
+            buttons.push(RibbonButton {
+                id: format!("{RIBBON_GROUP_PREFIX}{}:{SCREEN_GROUP}", plugin.id),
+                label: spec.title.clone(),
+                name: format!("{}: {}", plugin.name, spec.title),
+                icon: crate::plugin_images::GENERIC.to_owned(),
+            });
+        }
         for (index, group) in plugin.ribbon_groups.iter().enumerate() {
             let icon = group.icon.as_ref().and_then(|path| plugin.images.get(path)).map_or(crate::plugin_images::GENERIC, String::as_str);
             buttons.push(RibbonButton {
@@ -1055,8 +1064,24 @@ fn ribbon_group<'a>(app: &'a SolveApp, id: &str) -> Option<(usize, &'a solidcraf
     Some((p, plugin.ribbon_groups.get(index)?))
 }
 
+/// The group id suffix of a live-screen plugin's ribbon button.
+const SCREEN_GROUP: &str = "screen";
+
+/// The listed plugin a live-screen group button `id` opens, if it is still there and shown.
+fn screen_group(app: &SolveApp, id: &str) -> Option<usize> {
+    let (plugin, group) = id.strip_prefix(RIBBON_GROUP_PREFIX)?.split_once(':')?;
+    (group == SCREEN_GROUP).then_some(())?;
+    app.plugin_menu.listed.iter().position(|p| p.id == plugin && p.screen.is_some() && shown(app, p))
+}
+
 /// The group's rows reuse the Plugins menu actions and dialog path, in declared order.
 fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::ui_kit::Item> {
+    if let Some(p) = screen_group(app, id)
+        && let Some(plugin) = app.plugin_menu.listed.get(p)
+        && let Some(spec) = &plugin.screen
+    {
+        return crate::plugin_screens::menu_rows(app, p, spec, &plugin.id);
+    }
     let Some((p, group)) = ribbon_group(app, id) else { return Vec::new() };
     let Some(plugin) = app.plugin_menu.listed.get(p) else { return Vec::new() };
     group
@@ -1074,7 +1099,7 @@ pub(crate) fn toggle_ribbon_group(app: &mut SolveApp, ctx: &egui::Context, id: &
     if !id.starts_with(RIBBON_GROUP_PREFIX) {
         return false;
     }
-    if ribbon_group(app, id).is_none() {
+    if ribbon_group(app, id).is_none() && screen_group(app, id).is_none() {
         return true;
     }
     let state = &mut app.plugin_menu;

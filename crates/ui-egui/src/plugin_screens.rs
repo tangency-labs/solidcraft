@@ -61,14 +61,27 @@ pub(crate) struct Run {
     modifiers: egui::Modifiers,
     /// The status line already said its face is gone.
     said_lost: bool,
+    /// The last frame cut into a curved screen's tiles: its version and each tile's pixels.
+    tiles: Option<(u64, Vec<([u32; 2], Arc<Vec<u8>>)>)>,
 }
+
+/// Where a screen goes on its face: tiles of the picture, each with its corners (bottom left,
+/// bottom right, top right, top left) and the part of the picture it shows (`[x0, y0, x1, y1]`,
+/// 0 to 1 from the top left). A flat face has one tile, the whole picture.
+#[derive(Clone)]
+struct Placement {
+    tiles: Vec<([[f32; 3]; 4], [f64; 4])>,
+}
+
+/// Tiles across and down a curved screen: enough that a gently curved face looks smooth.
+const CURVED_TILES: [usize; 2] = [12, 9];
 
 /// The running screens, one per plugin, and where each face was last found.
 #[derive(Default)]
 pub(crate) struct State {
     runs: Vec<Run>,
-    /// (design revision, plugin) → the screen's corners, or why there are none.
-    placed: Vec<((u64, String), Result<[[f32; 3]; 4], String>)>,
+    /// (design revision, plugin) → where the screen's pieces go, or why there are none.
+    placed: Vec<((u64, String), Result<Placement, String>)>,
     /// The window's context, from the last frame: a worker asks it to draw again.
     ctx: Option<egui::Context>,
 }
@@ -123,6 +136,34 @@ pub(crate) fn choose(app: &mut SolveApp, id: &str) -> bool {
         _ => {}
     }
     true
+}
+
+/// `plugin.screen_run` in the app (its reply `v` is the checked request): play, pause or stop.
+pub(crate) fn run_command(app: &mut SolveApp, v: &serde_json::Value) {
+    let Some(id) = v.get("plugin").and_then(serde_json::Value::as_str).map(str::to_owned) else { return };
+    match v.get("action").and_then(serde_json::Value::as_str) {
+        Some("play") => {
+            crate::plugin_menu::ensure_listed(app);
+            let Some(plugin) = app.plugin_menu.listed.iter().find(|p| p.id == id && crate::plugins::enabled(app, &p.id)).cloned() else {
+                return;
+            };
+            let Some(spec) = plugin.screen.clone() else { return };
+            let ctx = app.plugin_screens.ctx.clone().unwrap_or_default();
+            // The face plugin.screen marked, not the selection.
+            let selection = std::mem::take(&mut app.session.selection);
+            play(app, &ctx, &plugin, &spec, None);
+            if app.session.selection.is_empty() {
+                app.session.selection = selection;
+            }
+        }
+        Some("pause") => {
+            if let Some(run) = app.plugin_screens.runs.iter_mut().find(|run| run.plugin == id) {
+                set_focus(run, false);
+            }
+        }
+        Some("stop") => stop(app, &id, true),
+        _ => {}
+    }
 }
 
 /// `{title} on Face`: the one selected face becomes the plugin's screen, and the screen starts or
@@ -187,6 +228,7 @@ fn start(
         held: BTreeSet::new(),
         modifiers: egui::Modifiers::default(),
         said_lost: false,
+        tiles: None,
     };
     set_focus(&mut run, true);
     app.plugin_screens.runs.push(run);
@@ -468,17 +510,23 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
         };
         let Some(run) = app.plugin_screens.runs.iter_mut().find(|run| run.plugin == plugin) else { continue };
         match placed {
-            Ok(corners) => {
+            Ok(placement) => {
                 run.shared.shown_at.store(clock_ms(), Ordering::Relaxed);
-                if let Some(frame) = run.shared.frame.lock().ok().and_then(|f| f.clone()) {
-                    images.push(GpuImage {
-                        id: image_id(&plugin),
-                        version: frame.version,
-                        size: frame.size,
-                        rgba: frame.rgba,
-                        corners,
-                        opacity: 1.0,
-                    });
+                let Some(frame) = run.shared.frame.lock().ok().and_then(|f| f.clone()) else { continue };
+                if let [(corners, _)] = placement.tiles.as_slice() {
+                    let (version, size, rgba, corners) = (frame.version, frame.size, frame.rgba, *corners);
+                    images.push(GpuImage { id: image_id(&plugin), version, size, rgba, corners, opacity: 1.0 });
+                    continue;
+                }
+                if run.tiles.as_ref().is_none_or(|(version, cut)| *version != frame.version || cut.len() != placement.tiles.len()) {
+                    let cut = placement.tiles.iter().map(|(_, part)| cut_tile(&frame, *part)).collect();
+                    run.tiles = Some((frame.version, cut));
+                }
+                if let Some((_, cut)) = &run.tiles {
+                    for (k, ((corners, _), (size, rgba))) in placement.tiles.iter().zip(cut).enumerate() {
+                        let id = image_id(&plugin) ^ (k as u64 + 1);
+                        images.push(GpuImage { id, version: frame.version, size: *size, rgba: rgba.clone(), corners: *corners, opacity: 1.0 });
+                    }
                 }
             }
             Err(problem) if !run.said_lost => {
@@ -503,11 +551,28 @@ fn image_id(plugin: &str) -> u64 {
     hash | (1 << 63)
 }
 
-/// The corners (bottom left, bottom right, top right, top left) of plugin `plugin`'s screen: the
-/// largest rectangle of the screen's shape on its face's bounds, upright (its top towards the
-/// world's +Z, or +Y on a face that looks up or down), a hair in front of the face. The frame and
-/// the reaches are the kernel's (`solidcraft_kernel::affine`); this only picks the box.
-fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<[[f32; 3]; 4], String> {
+/// The pixels of part `[x0, y0, x1, y1]` (0 to 1 from the top left) of `frame`, one pixel more
+/// on each inner side so neighbouring tiles meet without a seam.
+fn cut_tile(frame: &Frame, [x0, y0, x1, y1]: [f64; 4]) -> ([u32; 2], Arc<Vec<u8>>) {
+    let [w, h] = frame.size.map(|n| n as usize);
+    let px = |f: f64, n: usize| ((f * n as f64).round() as usize).min(n);
+    let (a, b) = (px(x0, w).saturating_sub(1), (px(x1, w) + 1).min(w));
+    let (c, d) = (px(y0, h).saturating_sub(1), (px(y1, h) + 1).min(h));
+    let (a, c) = (a.min(b.saturating_sub(1)), c.min(d.saturating_sub(1)));
+    let mut out = Vec::with_capacity((b - a) * (d - c) * 4);
+    for row in c..d {
+        out.extend_from_slice(frame.rgba.get((row * w + a) * 4..(row * w + b) * 4).unwrap_or_default());
+    }
+    ([(b - a) as u32, (d - c) as u32], Arc::new(out))
+}
+
+/// Where plugin `plugin`'s screen goes on its face: the largest rectangle of the screen's shape on
+/// the face's bounds, upright (its top towards the world's +Z, or +Y on a face that looks up or
+/// down), a hair in front of the face. On a flat face it is one quad. On a curved face the
+/// rectangle is laid out on the plane square to the face's normal at its middle and each tile
+/// corner is carried onto the face along that normal, so the picture follows the face. Frames,
+/// reaches, normals and the points on the face are the kernel's; this only picks the box.
+fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<Placement, String> {
     use solidcraft_kernel::affine;
     let world = crate::open_meshing::session_world(&app.session);
     let screen = match app.session.doc.plugin_screen(&world, plugin) {
@@ -516,32 +581,68 @@ fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<[[f32; 3]; 4], S
         None => return Err("no face is marked".into()),
     };
     let title = app.plugin_screens.runs.iter().find(|run| run.plugin == plugin).map(|run| run.title.clone()).unwrap_or_default();
-    let flat_only = || say("ui.screen_flat_only", &title);
-    let plane = screen.body.body.planar_face(screen.face).ok_or_else(flat_only)?;
-    let n = plane.normal();
-    let normal = affine::directed_unit([n.x, n.y, n.z]).ok_or_else(flat_only)?;
-    let [right, up] = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]].into_iter().find_map(|up| affine::frame_axes(normal, up).ok()).ok_or_else(flat_only)?;
-    let origin = [plane.origin.x, plane.origin.y, plane.origin.z];
+    let unplaced = || say("ui.screen_unplaced", &title);
+    let body = &screen.body.body;
+    let face = screen.face;
+    let flat = body.planar_face(face);
+    let (origin, normal) = match flat {
+        Some(plane) => {
+            let n = plane.normal();
+            ([plane.origin.x, plane.origin.y, plane.origin.z], [n.x, n.y, n.z])
+        }
+        None => {
+            let spot = solidcraft_engine::doc::naming::face_spot(screen.body, face).ok_or_else(unplaced)?.point;
+            let n = body.face_normal_at(face, spot).ok().flatten().ok_or_else(unplaced)?;
+            ([spot.x, spot.y, spot.z], [n.x, n.y, n.z])
+        }
+    };
+    let normal = affine::directed_unit(normal).ok_or_else(unplaced)?;
+    let [right, up] = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]].into_iter().find_map(|up| affine::frame_axes(normal, up).ok()).ok_or_else(unplaced)?;
     let (mut u0, mut u1, mut v0, mut v1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    for point in screen.body.body.face_edge_polylines(screen.face).into_iter().flatten() {
+    for point in body.face_edge_polylines(face).into_iter().flatten() {
         let point = [point.x, point.y, point.z];
         let (u, v) = (affine::distance_along(origin, right, point), affine::distance_along(origin, up, point));
         (u0, u1, v0, v1) = (u0.min(u), u1.max(u), v0.min(v), v1.max(v));
     }
     let (w, h) = (u1 - u0, v1 - v0);
     if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
-        return Err(flat_only());
+        return Err(unplaced());
     }
     let aspect = f64::from(aspect.max(1e-3));
     let (width, height) = if w / h > aspect { (h * aspect, h) } else { (w, w / aspect) };
     let lift = (w.max(h) * 1e-3).max(1e-3);
     let (cu, cv) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
-    let at = |su: f64, sv: f64| {
-        let (u, v) = (cu + su * width / 2.0, cv + sv * height / 2.0);
-        let p: [f64; 3] = std::array::from_fn(|k| origin[k] + right[k] * u + up[k] * v + normal[k] * lift);
-        p.map(|c| c as f32)
+    // The point of the screen at (s, t), each 0 to 1 from its bottom left, on the face.
+    let at = |s: f64, t: f64| -> Option<[f32; 3]> {
+        let (u, v) = (cu + (s - 0.5) * width, cv + (t - 0.5) * height);
+        let on_plane: [f64; 3] = std::array::from_fn(|k| origin[k] + right[k] * u + up[k] * v);
+        let (point, out) = if flat.is_some() {
+            (on_plane, normal)
+        } else {
+            let hit = body.face_line_hit(face, on_plane.into(), normal.into()).ok().flatten()?;
+            let n = body.face_normal_at(face, hit).ok().flatten().unwrap_or(normal.into());
+            ([hit.x, hit.y, hit.z], affine::directed_unit([n.x, n.y, n.z])?)
+        };
+        Some(std::array::from_fn(|k| (point[k] + out[k] * lift) as f32))
     };
-    Ok([at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)])
+    let [nx, ny] = if flat.is_some() { [1, 1] } else { CURVED_TILES };
+    let mut grid = Vec::with_capacity((nx + 1) * (ny + 1));
+    for j in 0..=ny {
+        for i in 0..=nx {
+            grid.push(at(i as f64 / nx as f64, j as f64 / ny as f64).ok_or_else(unplaced)?);
+        }
+    }
+    let corner = |i: usize, j: usize| grid[j * (nx + 1) + i];
+    let mut tiles = Vec::with_capacity(nx * ny);
+    for j in 0..ny {
+        for i in 0..nx {
+            let corners = [corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1)];
+            // Picture rows run top to bottom; tile rows bottom to top.
+            let part = [i as f64 / nx as f64, 1.0 - (j + 1) as f64 / ny as f64, (i + 1) as f64 / nx as f64, 1.0 - j as f64 / ny as f64];
+            tiles.push((corners, part));
+        }
+    }
+    Ok(Placement { tiles })
 }
 
 #[cfg(test)]
@@ -560,14 +661,34 @@ mod tests {
         let mut app = app();
         app.run("plugin.screen", json!({"plugin": "arcade", "body": "Cabinet", "point": [20, 0, 7]})).unwrap();
         // The front is 40 x 15; a 4:3 screen is 20 x 15 in its middle, a hair in front (-Y).
-        let [bl, br, tr, tl] = super::corners(&app, "arcade", 4.0 / 3.0).unwrap();
+        let [bl, br, tr, tl] = super::corners(&app, "arcade", 4.0 / 3.0).unwrap().tiles[0].0;
         let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
         assert!(near(bl, [10.0, 0.0, 0.0]) && near(br, [30.0, 0.0, 0.0]), "{bl:?} {br:?}");
         assert!(near(tr, [30.0, 0.0, 15.0]) && near(tl, [10.0, 0.0, 15.0]), "{tr:?} {tl:?}");
         assert!(bl[1] < 0.0, "in front of the face, not inside the body");
         // A wide screen on the same face fills its width instead.
-        let [bl, br, tr, _] = super::corners(&app, "arcade", 4.0).unwrap();
+        let [bl, br, tr, _] = super::corners(&app, "arcade", 4.0).unwrap().tiles[0].0;
         assert!(near(bl, [0.0, 0.0, 2.5]) && near(br, [40.0, 0.0, 2.5]) && near(tr, [40.0, 0.0, 12.5]), "{bl:?} {br:?} {tr:?}");
+    }
+
+    /// On a curved face the picture is laid out in tiles whose corners all lie on the face (a hair
+    /// in front of it), so it follows the curve.
+    #[test]
+    fn a_screen_on_a_curved_face_follows_it() {
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.cylinder", json!({"radius": 50, "height": 100, "base": [0, 0, 0], "body_name": "Drum"})).unwrap();
+        app.run("plugin.screen", json!({"plugin": "arcade", "body": "Drum", "point": [50, 0, 50]})).unwrap();
+        let placement = super::corners(&app, "arcade", 4.0 / 3.0).unwrap();
+        assert_eq!(placement.tiles.len(), super::CURVED_TILES[0] * super::CURVED_TILES[1]);
+        for (corners, _) in &placement.tiles {
+            for [x, y, _] in corners {
+                let r = x.hypot(*y);
+                assert!((50.0..50.5).contains(&r), "a corner {r} mm from the axis, not on the side");
+            }
+        }
+        // The tiles cover the whole picture once, from its top left to its bottom right.
+        let area: f64 = placement.tiles.iter().map(|(_, [x0, y0, x1, y1])| (x1 - x0) * (y1 - y0)).sum();
+        assert!((area - 1.0).abs() < 1e-9);
     }
 
     #[test]

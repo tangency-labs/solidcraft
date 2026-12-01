@@ -709,3 +709,32 @@ pub struct ScreensResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+/// Start, pause or stop a live-screen plugin's screen in the app.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenRunParams {
+    /// The plugin, by id.
+    pub plugin: String,
+    /// `play`: run it on the face `plugin.screen` marked and give it the keys (it goes on where it
+    /// was paused); `pause`: take the keys back and pause it; `stop`: stop it and forget its face.
+    pub action: ScreenAction,
+}
+
+/// What `plugin.screen_run` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenAction {
+    Play,
+    Pause,
+    Stop,
+}
+
+/// What `plugin.screen_run` returns: the request, which the app carries out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenRunResult {
+    pub plugin: String,
+    pub action: ScreenAction,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
