@@ -2614,18 +2614,7 @@ mod imp {
         if !runs {
             return sections.iter().map(|(pl, ps)| curves(pl, &alone(ps))).collect();
         }
-        let joins = loft_joins(sections)?;
-        let given = sections
-            .iter()
-            .map(|(pl, ps)| {
-                let pieces = ps
-                    .iter()
-                    .map(|x| Ok(crate::loft_rails::loft_curve(&crate::loft_rails::nurbs(&crate::freeform::segment(pl, &x.seg)?.0)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: joins.clone() })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let runs = solidcore_ops::sweep::loft_runs(&given, true, true).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))?;
+        let runs = section_runs(sections)?;
         sections
             .iter()
             .zip(runs)
@@ -2642,6 +2631,41 @@ mod imp {
             .collect()
     }
 
+    /// The runs of a loft's `sections` (matched, their pieces' [`Piece::joins_previous`] saying
+    /// which come from one drawn curve), by solidcore (`solidcore_ops::sweep::loft_runs`).
+    fn section_runs(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
+        let joins = loft_joins(sections)?;
+        let given = sections
+            .iter()
+            .map(|(pl, ps)| {
+                let pieces = ps
+                    .iter()
+                    .map(|x| Ok(crate::loft_rails::loft_curve(&crate::loft_rails::nurbs(&crate::freeform::segment(pl, &x.seg)?.0)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: joins.clone() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        solidcore_ops::sweep::loft_runs(&given, true, true).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))
+    }
+
+    /// The sections as the rails' loft takes them: with `runs`, each run of one drawn curve one
+    /// curve ([`section_runs`]); otherwise each piece a curve of its own ([`matched`]).
+    fn rail_sections(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<crate::loft_rails::Section>> {
+        if !runs {
+            return matched(sections);
+        }
+        sections
+            .iter()
+            .zip(section_runs(sections)?)
+            .map(|((pl, ps), runs)| {
+                let numbers =
+                    runs.iter().map(|r| r.pieces.iter().filter_map(|i| ps.get(*i)).flat_map(|x| x.numbers.iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect()).collect();
+                let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
+                Ok(crate::loft_rails::Section { plane: Some(*pl), curves, numbers, segs: ps.iter().map(|x| x.seg).collect() })
+            })
+            .collect()
+    }
+
     /// Ruled between two sections, else smooth through them (cubic from four).
     fn loft_degree(sections: usize) -> u32 {
         match sections {
@@ -2652,10 +2676,8 @@ mod imp {
     }
 
     /// A loft through `sections` (each a closed loop of pieces, all re-split to the same count
-    /// and lined up), `first` the index of the section given first (its cap is the start cap).
-    /// A run of pieces that every section agrees is one curve goes to the skin as one curve
-    /// ([`loft_joins`]): the same wall, each piece still paired with its partner on its own
-    /// parameter, without a jump of its first derivative where pieces of different speeds meet.
+    /// and lined up), `first` the index of the section given first (its cap is the start cap),
+    /// every piece a curve of its own: the loft of pieces given without their drawn curves.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
         loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()))
     }
@@ -2667,12 +2689,11 @@ mod imp {
         loft_through(sections, first, &loft_section_curves(sections, true)?, loft_degree(sections.len()))
     }
 
-    /// [`loft`] with every piece a curve of its own, whatever the sections agree on: what a loft
-    /// through joined pieces is measured against.
+    /// [`loft`] with every piece a curve of its own, whatever its [`Piece::joins_previous`] says:
+    /// what a loft through joined pieces is measured against.
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        let curves: Vec<Vec<Curve>> = sections.iter().map(|(pl, ps)| curves(pl, ps)).collect::<Result<_>>()?;
-        loft_through(sections, first, &curves, loft_degree(sections.len()))
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()))
     }
 
     /// The loft skinned through `curves` (the sections', or with stations between them), `degree`
@@ -2682,8 +2703,8 @@ mod imp {
         loft_roles(body_of(brep, "loft")?, sections, first)
     }
 
-    /// The section curves [`loft`] skins (runs of one curve joined where every section agrees),
-    /// section by section: what another kernel lofts.
+    /// The section curves [`loft`] skins (each piece a curve of its own), section by section:
+    /// what another kernel lofts.
     #[cfg(feature = "backend-occt")]
     pub(crate) fn loft_curves_of(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<Curve>>> {
         loft_section_curves(sections, false)
@@ -2727,11 +2748,11 @@ mod imp {
     /// law [`crate::loft_rails::railed`] gives a loft's rails: between each two sections they are
     /// the plain loft there moved so that the points the rails guide land on the rails. The
     /// sections' curves are brought to one form there, so a line pairs with an arc (#12512).
-    pub(crate) fn rail_curves(sections: &[(Plane, Vec<Piece>)], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Vec<Vec<Curve>>> {
+    pub(crate) fn rail_curves(sections: &[(Plane, Vec<Piece>)], rails: &[Vec<Vec3>], fit: crate::RailFit, runs: bool) -> Result<Vec<Vec<Curve>>> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
-        let secs = matched(sections)?;
+        let secs = rail_sections(sections, runs)?;
         let all: Vec<Vec<Curve>> =
             crate::loft_rails::railed(&secs, true, rails, fit)?.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
         Ok(all)
@@ -2752,8 +2773,8 @@ mod imp {
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
     /// ([`railed_skin`]), capped into a solid.
-    pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-        loft_roles(body_from_record(&railed_skin(&skin_sections(&matched(sections)?)?, rails, fit, true)?, "loft")?, sections, first)
+    pub(crate) fn loft_many_rails(sections: &[(Plane, Vec<Piece>)], first: usize, rails: &[Vec<Vec3>], fit: crate::RailFit, runs: bool) -> Result<Body> {
+        loft_roles(body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true)?, "loft")?, sections, first)
     }
 
     /// Refused unless a loft has 1…[`crate::MAX_LOFT_RAILS`] guide rails.
