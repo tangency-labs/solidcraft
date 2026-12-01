@@ -40,6 +40,8 @@
       <integer>0</integer>
       <key>OrganizationName</key>
       <string>Example Corp</string>
+      <key>SettingsProfile</key>
+      <string>/Library/Application Support/Example Corp/solidcraft-profile.json</string>
     </dict>
   </array>
 </dict>

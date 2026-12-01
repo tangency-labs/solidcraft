@@ -31,6 +31,11 @@ pub const CHECK_FOR_UPDATES: &str = "CheckForUpdates";
 /// 0: no anonymous usage statistics, and the person cannot turn them on. 1: allowed, the person
 /// chooses. Locks `usage_statistics` when 0.
 pub const USAGE_STATISTICS: &str = "UsageStatistics";
+/// The full path of an exported settings profile (`solidcraft-profile/1`) applied once, at the
+/// first start of a person who has no saved settings yet. It locks nothing: the person may change
+/// every setting afterwards, and a mandatory value above still wins over the profile's.
+pub const SETTINGS_PROFILE: &str = "SettingsProfile";
+
 /// The highest `AgentTurnLimit`: the most Preferences offers (0 is no limit).
 pub const MAX_TURN_LIMIT: u32 = 200;
 
@@ -190,6 +195,9 @@ pub struct Layer {
     /// [`ORGANIZATION_NAME`], cleaned: one line, no control or direction characters, at most
     /// [`MAX_NAME`] characters, never empty.
     pub organization: Option<String>,
+    /// [`SETTINGS_PROFILE`]: one line, no control characters, at most
+    /// [`crate::theme_files::MAX_FOLLOW_PATH`] bytes, absolute, never empty.
+    pub settings_profile: Option<String>,
 }
 
 impl Layer {
@@ -239,7 +247,15 @@ impl Layer {
                 on
             }
         };
-        Layer { settings, allowed, usage_statistics, organization: text(ORGANIZATION_NAME) }
+        let settings_profile = match get(SETTINGS_PROFILE) {
+            None => None,
+            Some(Value::Text(path)) => profile_path(&path),
+            Some(other) => {
+                log::warn!("policy: {SETTINGS_PROFILE} is {other:?}, expected text; ignored");
+                None
+            }
+        };
+        Layer { settings, allowed, usage_statistics, organization: text(ORGANIZATION_NAME), settings_profile }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -252,7 +268,11 @@ impl Layer {
 
     /// Whether any value is set.
     fn any(&self) -> bool {
-        !self.settings.is_empty() || !self.allowed.is_empty() || self.usage_statistics.is_some() || self.organization.is_some()
+        !self.settings.is_empty()
+            || !self.allowed.is_empty()
+            || self.usage_statistics.is_some()
+            || self.organization.is_some()
+            || self.settings_profile.is_some()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -268,8 +288,21 @@ impl Layer {
             allowed: self.allowed,
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
             organization: self.organization.or(under.organization),
+            settings_profile: self.settings_profile.or(under.settings_profile),
         }
     }
+}
+
+/// `path` as the settings profile's path: trimmed, absolute, one line, within the followed-path
+/// limit. None (with one log line) for anything else.
+fn profile_path(path: &str) -> Option<String> {
+    let valid = !path.chars().any(char::is_control)
+        && crate::theme_files::follow_path(path).ok().filter(|p| !p.is_empty() && std::path::Path::new(p).is_absolute()).is_some();
+    if !valid {
+        log::warn!("policy: {SETTINGS_PROFILE} is not an absolute path on one line; ignored");
+        return None;
+    }
+    Some(path.trim().to_string())
 }
 
 /// `value` as `kind` takes it; None when it is not one of the values `kind` takes.
@@ -547,6 +580,21 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
     if app.policy.locks("layout") {
         app.ui.layout = app.preferences.layout;
     }
+}
+
+/// The first start of a person with no saved settings: apply the [`SETTINGS_PROFILE`] file, then
+/// let the mandatory values win over it. Applied once, because the start that follows has saved
+/// settings; a changed file is not applied again, so nothing the person changed is overwritten.
+/// Nothing locks: the profile's values are the person's own and stay changeable. A path that is
+/// missing, unreadable or not a profile counts as not set, with one log line.
+pub fn apply_settings_profile(app: &mut SolveApp) {
+    let Some(path) = app.policy.mandatory.settings_profile.clone() else { return };
+    match crate::settings_profiles::apply_file(app, &path) {
+        Ok(skipped) if skipped.is_empty() => {}
+        Ok(skipped) => log::warn!("policy: {SETTINGS_PROFILE}: {} setting(s) kept their value: {}", skipped.len(), skipped.join(", ")),
+        Err(e) => log::warn!("policy: {SETTINGS_PROFILE} ignored: {e}"),
+    }
+    enforce_keeping(app, false);
 }
 
 /// The saved preferences hold the person's own values, not the policy's (`saved` is the object
@@ -956,6 +1004,107 @@ mod tests {
         ] {
             assert_eq!(one(THEME_FILE, hostile), None);
         }
+    }
+
+    #[test]
+    fn the_settings_profile_is_one_line_absolute_path_and_anything_else_is_not_set() {
+        let set = |value: Value| layer(&[(SETTINGS_PROFILE, value)]).settings_profile;
+        assert_eq!(layer(&[]).settings_profile, None);
+        assert_eq!(set(Value::Text("  /etc/solidcraft/profile.json ".into())).as_deref(), Some("/etc/solidcraft/profile.json"));
+        for hostile in [
+            Value::Text(String::new()),
+            Value::Text("  ".into()),
+            Value::Text("profile.json".into()),
+            Value::Text("a\nb".into()),
+            Value::Text("\n/etc/profile.json".into()),
+            Value::Text(format!("/{}", "x".repeat(5000))),
+            Value::Number(1),
+        ] {
+            assert_eq!(set(hostile), None);
+        }
+        assert!(Policy::from_json(r#"{"SettingsProfile": "/etc/solidcraft/profile.json"}"#).managed());
+    }
+
+    fn profile_file(dir: &std::path::Path, preferences: serde_json::Value) -> String {
+        let path = dir.join("profile.json");
+        let doc = serde_json::json!({"format": crate::settings_profiles::FORMAT, "name": "ACME", "preferences": preferences});
+        std::fs::write(&path, doc.to_string()).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("solidcraft-policy-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_settings_profile_applies_at_first_start_and_the_person_may_change_it_after() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-first");
+        let path = profile_file(&dir, json!({"show_donate_button": false, "show_discord_button": false}));
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(h.app.preferences.show_donate_button && h.app.preferences.show_discord_button);
+        h.app.policy = Policy::from_json(&json!({ "SettingsProfile": path }).to_string());
+        apply_settings_profile(&mut h.app);
+        assert!(!h.app.preferences.show_donate_button && !h.app.preferences.show_discord_button, "the profile's buttons are applied");
+        assert!(h.app.policy.locked().is_empty(), "the profile locks nothing");
+        assert!(h.app.policy.own.is_empty());
+        // The person changes one; the next start has saved settings, so no profile applies again.
+        h.app.preferences.show_donate_button = true;
+        h.frames(2);
+        assert!(h.app.preferences.show_donate_button, "a later change is the person's");
+        let saved = h.app.prefs();
+        let mut next = crate::scenario::Harness::new();
+        next.app.policy = h.app.policy.clone();
+        next.app.load_prefs(&saved);
+        assert!(next.app.preferences.show_donate_button, "what the person changed is kept");
+        assert!(!next.app.preferences.show_discord_button);
+    }
+
+    #[test]
+    fn a_missing_or_invalid_settings_profile_changes_nothing() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-invalid");
+        let not_a_profile = dir.join("other.json");
+        std::fs::write(&not_a_profile, r#"{"format":"solidcraft-theme/1","name":"x"}"#).unwrap();
+        let garbage = dir.join("garbage.json");
+        std::fs::write(&garbage, "not json {").unwrap();
+        for path in [
+            dir.join("missing.json").to_string_lossy().to_string(),
+            not_a_profile.to_string_lossy().to_string(),
+            garbage.to_string_lossy().to_string(),
+            "relative/profile.json".to_string(),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            let before = h.app.prefs();
+            h.app.policy = Policy::from_json(&json!({ "SettingsProfile": path }).to_string());
+            apply_settings_profile(&mut h.app);
+            assert!(h.app.preferences.show_donate_button, "{path}");
+            assert_eq!(h.app.prefs(), before, "{path}");
+        }
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.prefs();
+        apply_settings_profile(&mut h.app);
+        assert_eq!(h.app.prefs(), before, "no policy, no change");
+    }
+
+    #[test]
+    fn a_mandatory_policy_beats_the_settings_profile() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-mandatory");
+        let path = profile_file(&dir, json!({"show_donate_button": false, "show_discord_button": false}));
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.policy = Policy::from_json(&json!({ "SettingsProfile": path, "ShowDonateButton": 1 }).to_string());
+        apply_settings_profile(&mut h.app);
+        assert!(h.app.preferences.show_donate_button, "the policy's value wins");
+        assert!(!h.app.preferences.show_discord_button, "the profile sets what no policy sets");
+        assert!(h.app.policy.locks("show_donate_button") && !h.app.policy.locks("show_discord_button"));
     }
 
     #[test]

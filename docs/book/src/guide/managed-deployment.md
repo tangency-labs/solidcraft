@@ -49,6 +49,7 @@ can run it. People without administrator rights can install it just for themselv
 | Slicer | `Slicer` | `REG_SZ` | `prusa`, `bambu`, `orca`, `cura`, `superslicer`, `creality`, `elegoo`, `anycubic`, `ideamaker`, `lychee`, `qidi`, `chitubox`, `creatware`, `slic3r` or `easyprint` (EasyPrint, in the browser): the slicer File, Send to Slicer uses, which people cannot change; when it is not installed, Send to Slicer says no slicer was found. Open in EasyPrint uses it too. SolidCraft 0.51 or later. |
 | Theme | `Theme` | `REG_SZ` | `dark`, `light` or the id of a built-in theme, such as `nord`, `high-contrast` or `solarized-light` (the file names in [`crates/look/themes`](https://github.com/tangency-labs/solidcraft/tree/main/crates/look/themes)): the interface theme, which people cannot change, import over or follow from a file; it does not switch between day and night. SolidCraft 0.51 or later. |
 | Theme file | `ThemeFile` | `REG_SZ` | The full path of a SolidCraft theme file (`.json`) everyone follows, up to 4096 characters on one line. See [A theme for everyone](#a-theme-for-everyone). SolidCraft 0.51 or later. |
+| Settings profile | `SettingsProfile` | `REG_SZ` | The full path of a settings profile file (`solidcraft-profile/1`, written by `settings.profile.export`), up to 4096 characters on one line, that gives each new person your preferred settings. See [A settings profile for new people](#a-settings-profile-for-new-people). SolidCraft 0.54 or later. |
 
 On Windows the values live in the key `Software\Policies\SolidCraft`:
 
@@ -175,6 +176,28 @@ If the file is missing, cannot be read or is not a theme file, SolidCraft keeps 
 that loaded (the person's own at start) and Preferences, Interface says why the file was not
 applied. A path that is empty, longer than 4096 characters or has a line break counts as not set.
 The browser version of SolidCraft reads no policy.
+
+## A settings profile for new people
+
+`SettingsProfile` deploys personal preferences that have no policy of their own, such as the view
+cube, the toolbar buttons, the Donate and Discord buttons, shortcuts and the theme. Set them up in
+SolidCraft, save them as a settings profile (Preferences, General, Settings profiles) and export
+it with `settings.profile.export` (or its Export button). Put the file where every computer can
+read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
+`/etc/solidcraft/profile.json` or a network share, and set `SettingsProfile` to its full path.
+
+- **It applies once.** SolidCraft applies the profile the first time a person starts it with no
+  saved settings. It locks nothing: people can change every setting afterwards, and what they
+  changed is never overwritten. A changed profile file is not applied again to people who have
+  already started SolidCraft; it reaches new people only.
+- **Mandatory policies win.** A setting that another policy sets (for example `ShowDonateButton`
+  or `Layout`) keeps the policy's value, whatever the profile says.
+- **Not usable means not set.** A path that is empty, relative, longer than 4096 characters or has
+  a line break, a file that is missing or cannot be read, and a file that is not a settings
+  profile each count as not set. SolidCraft writes one line to its log and starts with the usual
+  defaults.
+- A profile carries the Donate and Discord buttons as ordinary preferences, but not the usage
+  statistics choice: use the `UsageStatistics` policy for that.
 
 ## A policy is not a launcher
 

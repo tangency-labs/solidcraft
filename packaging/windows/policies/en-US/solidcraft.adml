@@ -8,6 +8,7 @@
       <string id="SUPPORTED_SolidCraft_0_44">SolidCraft 0.44 or later</string>
       <string id="SUPPORTED_SolidCraft_0_46">SolidCraft 0.46 or later</string>
       <string id="SUPPORTED_SolidCraft_0_51">SolidCraft 0.51 or later</string>
+      <string id="SUPPORTED_SolidCraft_0_54">SolidCraft 0.54 or later</string>
       <string id="CheckForUpdates">Check for updates</string>
       <string id="CheckForUpdates_Explain">Controls whether SolidCraft asks GitHub for the latest release at start and once a day.
 
@@ -160,6 +161,14 @@ If the file is missing or is not a theme file, the last theme that loaded stays 
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="SettingsProfile">Settings profile</string>
+      <string id="SettingsProfile_Explain">A settings profile file (.json) that gives each new person your preferred settings, such as the view cube, the toolbar buttons and the Donate and Discord buttons. Export it in SolidCraft with the settings.profile.export command.
+
+Enabled: enter the full path of the file, for example C:\ProgramData\ACME\solidcraft-profile.json or a file on a network share. SolidCraft applies it once, the first time a person starts it with no saved settings. It locks nothing: people can change every setting afterwards, and a change to the file is not applied again. A setting that another policy sets keeps that policy's value.
+
+If the file is missing, cannot be read or is not a settings profile, SolidCraft applies nothing.
+
+Disabled or Not configured: each person starts with the usual defaults.</string>
       <string id="AllowEasyPrint">Allow Open with EasyPrint</string>
       <string id="AllowEasyPrint_Explain">Open with EasyPrint uploads the chosen bodies of a design, as a mesh, to Printables' servers and opens them there in the browser.
 
@@ -355,6 +364,11 @@ In the export dialog the setting shows as set by the organization. The person's 
       <presentation id="ThemeFile">
         <textBox refId="ThemeFile">
           <label>Theme file path:</label>
+        </textBox>
+      </presentation>
+      <presentation id="SettingsProfile">
+        <textBox refId="SettingsProfile">
+          <label>Settings profile path:</label>
         </textBox>
       </presentation>
       <presentation id="AllowEasyPrint" />

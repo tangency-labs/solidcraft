@@ -15,6 +15,7 @@
       <definition name="SUPPORTED_SolidCraft_0_44" displayName="$(string.SUPPORTED_SolidCraft_0_44)" />
       <definition name="SUPPORTED_SolidCraft_0_46" displayName="$(string.SUPPORTED_SolidCraft_0_46)" />
       <definition name="SUPPORTED_SolidCraft_0_51" displayName="$(string.SUPPORTED_SolidCraft_0_51)" />
+      <definition name="SUPPORTED_SolidCraft_0_54" displayName="$(string.SUPPORTED_SolidCraft_0_54)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -193,6 +194,13 @@
       <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
       <elements>
         <text id="ThemeFile" valueName="ThemeFile" maxLength="4096" required="true" />
+      </elements>
+    </policy>
+    <policy name="SettingsProfile" class="Both" displayName="$(string.SettingsProfile)" explainText="$(string.SettingsProfile_Explain)" presentation="$(presentation.SettingsProfile)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <elements>
+        <text id="SettingsProfile" valueName="SettingsProfile" maxLength="4096" required="true" />
       </elements>
     </policy>
     <policy name="AllowEasyPrint" class="Both" displayName="$(string.AllowEasyPrint)" explainText="$(string.AllowEasyPrint_Explain)" presentation="$(presentation.AllowEasyPrint)" key="Software\Policies\SolidCraft" valueName="AllowEasyPrint">
