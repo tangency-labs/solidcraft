@@ -1119,9 +1119,7 @@ fn cell_grid_wall_speed() {
         };
         let size = format!("2 * pi * 30 mm / {n} - 2 mm");
         let t = std::time::Instant::now();
-        let r = s
-            .execute("solid.cell_grid", &json!({"face": [30, 0, h / 2.0], "shape": "square", "size": size, "web": 2, "clip": "whole"}))
-            .unwrap();
+        let r = s.execute("solid.cell_grid", &json!({"face": [30, 0, h / 2.0], "shape": "square", "size": size, "web": 2, "clip": "whole"})).unwrap();
         let secs = t.elapsed().as_secs_f64();
         let removed = v0 - volume(&s);
         eprintln!(
