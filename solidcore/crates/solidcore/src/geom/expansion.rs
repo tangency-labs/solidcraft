@@ -7,6 +7,9 @@
 //! infinite or NaN component, never a zero. A product (`product`) is error-free only in
 //! range: a product that could underflow, or of a subnormal or non-finite factor, is
 //! `None`, and so is every value built from it. A caller reads `None` as not shown zero.
+//! The sign-only [`diff_products_sign`] instead compares integer significands and
+//! exponents, so it covers every finite double, including subnormals and products
+//! outside the double range, without changing the expansion products' range contract.
 //!
 //! Upstream: none (Shewchuk, "Adaptive Precision Floating-Point Arithmetic and Fast
 //! Robust Geometric Predicates", 1997; moved here from the local operation's private
@@ -29,7 +32,7 @@ const LEAST_EXACT_PRODUCT: f64 = f64::MIN_POSITIVE * 18_014_398_509_481_984.0;
 
 /// `a + b` as `(s, e)`: `s = fl(a + b)` and its rounding error (Knuth's `TwoSum`).
 #[inline]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bb = s - a;
     (s, (a - (s - bb)) + (b - bb))
@@ -216,6 +219,57 @@ pub(crate) fn scale(e: &[f64], b: f64) -> Option<Vec<f64>> {
     Some(acc)
 }
 
+/// The exact sign of `a1 * b1 - a2 * b2`: `-1`, `0` or `1`, or `None` only for
+/// non-finite factors. No floating-point products or differences are formed.
+/// Each finite factor is an integer of at most 53 bits times a power of two;
+/// their integer product fits in 106 bits. For nonzero products, the leading-bit
+/// exponent followed by the left-aligned significand orders magnitudes exactly.
+pub(crate) fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i32> {
+    fn parts(value: f64) -> (u64, i32) {
+        let bits = value.to_bits();
+        let fraction = bits & ((1_u64 << 52) - 1);
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        if exponent == 0 {
+            (fraction, -1074)
+        } else {
+            (fraction | (1_u64 << 52), exponent - 1075)
+        }
+    }
+
+    fn product_key(a: f64, b: f64) -> (i32, (i32, u128)) {
+        let (sa, ea) = parts(a);
+        let (sb, eb) = parts(b);
+        let product = u128::from(sa) * u128::from(sb);
+        if product == 0 {
+            return (0, (0, 0));
+        }
+        let sign = if a.is_sign_negative() == b.is_sign_negative() {
+            1
+        } else {
+            -1
+        };
+        // Nonzero u128 has 0..=127 leading zeros, so the shift cannot overflow.
+        let shift = product.leading_zeros();
+        (sign, (ea + eb + 127 - shift as i32, product << shift))
+    }
+
+    if ![a1, b1, a2, b2].into_iter().all(f64::is_finite) {
+        return None;
+    }
+
+    let (s1, p1) = product_key(a1, b1);
+    let (s2, p2) = product_key(a2, b2);
+    Some(match s1.cmp(&s2) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Equal => match p1.cmp(&p2) {
+            std::cmp::Ordering::Less => -s1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => s1,
+        },
+    })
+}
+
 /// `a1 * b1 - a2 * b2` as an expansion without intermediate allocations.
 #[inline]
 fn diff_products(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<Vec<f64>> {
@@ -300,6 +354,73 @@ pub(crate) fn to_f64(e: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    #[test]
+    fn product_difference_sign_covers_underflow_subnormals_and_overflow() {
+        let tiny = f64::from_bits(1);
+        assert_eq!(diff_products_sign(1.0, 1.0, 1.0, 1e-300), Some(1));
+        assert_eq!(diff_products_sign(tiny, tiny, 0.0, 1.0), Some(1));
+        assert_eq!(diff_products_sign(tiny, tiny, tiny, 2.0 * tiny), Some(-1));
+        assert_eq!(diff_products_sign(f64::MAX, 2.0, f64::MAX, 1.0), Some(1));
+        assert_eq!(
+            diff_products_sign(f64::MAX, f64::MAX, 2.0, f64::MAX),
+            Some(1)
+        );
+        assert_eq!(diff_products_sign(tiny, f64::MAX, tiny, f64::MAX), Some(0));
+    }
+
+    #[test]
+    fn product_difference_sign_keeps_the_low_bits_after_cancellation() {
+        let eps = f64::EPSILON;
+        // (1 + eps)(1 - eps) - 1 = -eps^2 exactly, though each product rounds to 1.
+        assert_eq!(diff_products_sign(1.0 + eps, 1.0 - eps, 1.0, 1.0), Some(-1));
+        assert_eq!(diff_products_sign(1.0, 1.0, 1.0 + eps, 1.0 - eps), Some(1));
+        assert_eq!(
+            diff_products_sign(-1.0 - eps, 1.0 - eps, -1.0, 1.0),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn product_difference_sign_orders_negative_and_mixed_products() {
+        for (a1, b1, a2, b2, expected) in [
+            (2.0, 3.0, -2.0, 3.0, 1),
+            (-2.0, 3.0, 2.0, 3.0, -1),
+            (-2.0, -3.0, 2.0, 3.0, 0),
+            (-2.0, 3.0, -3.0, 3.0, 1),
+            (-3.0, 3.0, -2.0, 3.0, -1),
+        ] {
+            assert_eq!(diff_products_sign(a1, b1, a2, b2), Some(expected));
+        }
+    }
+
+    #[test]
+    fn product_difference_sign_ignores_signed_zeros_and_factor_scaling() {
+        for zero in [0.0, -0.0] {
+            for other_zero in [0.0, -0.0] {
+                assert_eq!(diff_products_sign(zero, -3.0, other_zero, 5.0), Some(0));
+                assert_eq!(diff_products_sign(zero, -3.0, -1.0, 5.0), Some(1));
+                assert_eq!(diff_products_sign(-1.0, 5.0, zero, -3.0), Some(-1));
+            }
+        }
+        let tiny = f64::from_bits(1);
+        assert_eq!(diff_products_sign(tiny, 2.0, tiny + tiny, 1.0), Some(0));
+        assert_eq!(
+            diff_products_sign(f64::MAX, 2.0, f64::MAX * 0.5, 4.0),
+            Some(0)
+        );
+        assert_eq!(diff_products_sign(1.5, 8.0, 3.0, 4.0), Some(0));
+    }
+
+    #[test]
+    fn product_difference_sign_rejects_non_finite_factors_even_with_zero() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(diff_products_sign(bad, 0.0, 0.0, 0.0), None);
+            assert_eq!(diff_products_sign(0.0, bad, 0.0, 0.0), None);
+            assert_eq!(diff_products_sign(0.0, 0.0, bad, 0.0), None);
+            assert_eq!(diff_products_sign(0.0, 0.0, 0.0, bad), None);
+        }
+    }
 
     #[test]
     fn a_rounded_sum_is_not_zero_but_its_exact_one_is() {

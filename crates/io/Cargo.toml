@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-io"
 description = "SolidCraft file formats: designs (JSON), STL, OBJ, STEP, IGES, 3MF and glTF, and FreeCAD/Rhino import"
 version.workspace = true
@@ -55,12 +57,11 @@ cavalier_contours = { version = "0.9.0", default-features = false }
 # Names SolidCraft makes for library files hide no format characters (src/vfs.rs, `invisible`);
 # already in the tree through stringprep.
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
-# Sheet PDFs (src/paper/pdf.rs).
+# Sheet PDFs (src/paper/pdf.rs); flate2 also reads gzip-framed Blender documents (src/blend).
 pdf-writer = { workspace = true }
 flate2 = { workspace = true }
-# The zstd frames of a KiCad board's embedded files (src/kicad_in.rs); pure Rust, MIT, already in
-# the tree through cadmpeg.
-ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+# The zstd frames in KiCad boards and Blender files.
+ruzstd = { workspace = true }
 # Exported mesh file names in NFC, so one name in two Unicode forms is one file (src/urdf.rs);
 # MIT OR Apache-2.0.
 unicode-normalization = { version = "0.1.26", default-features = false }

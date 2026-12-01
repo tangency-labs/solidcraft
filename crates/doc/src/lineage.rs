@@ -24,6 +24,9 @@ use crate::SolvedSketch;
 pub(crate) enum Operand {
     /// A body of the model before the feature (by name): its faces keep their names.
     Body(String),
+    /// A replayed tool was trimmed against this body at its source step. Its topology and
+    /// names belong together; the same body name may mean different geometry at the copy.
+    Historical(Box<crate::ModelBody>),
     /// A moved copy of a body of the model before the feature, instance `instance` of a pattern
     /// or mirror: its faces are named after their sources (`<name>@F<feature>.<instance>`).
     Copy { body: String, instance: usize },
@@ -107,7 +110,10 @@ impl Lineage {
     /// history or its history cannot be composed with theirs: the result is then named from
     /// geometry, flagged as unverified.
     pub(crate) fn step(result: &Body, inputs: &[&Lineage]) -> Option<Lineage> {
-        let mut history = result.history()?.clone();
+        Self::from_history(result.history()?.clone(), inputs)
+    }
+
+    pub(crate) fn from_history(mut history: History, inputs: &[&Lineage]) -> Option<Lineage> {
         if history.operands != inputs.len() {
             return None;
         }
@@ -164,6 +170,17 @@ impl Lineage {
         Lineage::of(tool, Operand::Made(vec![Vec::new(); tool.face_count()]))
     }
 
+    /// A modelled thread's groove `tool`: one screw sweep's square ends named `start` and `end`,
+    /// as a sweep's caps are, its other faces with no role, as [`Lineage::unnamed`] leaves them.
+    /// The flat face a groove leaves where it stops inside its face is then named exactly and
+    /// takes a sketch (#6578). A tool made by more than the sweep (grooves joined for several
+    /// starts or both hands, whose ends nothing tells apart, or a groove trimmed at a shoulder)
+    /// stays unnamed.
+    pub(crate) fn groove(tool: &Body) -> Lineage {
+        let roles = tool.history().and_then(|history| ProfileRoles::swept(None, None).of(history)).filter(|roles| roles.len() == tool.face_count());
+        roles.map_or_else(|| Lineage::unnamed(tool), |roles| Lineage::of(tool, Operand::Made(roles)))
+    }
+
     /// The lineages of `pieces`, the lumps of `whole` (whose lineage is `lineage`): their faces
     /// named after the whole's, worked out once for the whole, so pieces of one face that end up
     /// in different bodies are told apart. `None` for a piece whose history is not known.
@@ -198,6 +215,25 @@ impl Lineage {
                 (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
             })
             .collect()
+    }
+
+    /// Every role the feature gave a face, `<prefix>:<role>`: those of the bodies it built, and those inside each
+    /// stage, at any depth (see [`Traced::with_own_prefix`]). A stage is copied with its names not yet worked out.
+    fn prefix_roles(&mut self, prefix: &str) {
+        for operand in &mut self.operands {
+            match operand.as_ref() {
+                Operand::Made(roles) => {
+                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    *operand = Arc::new(Operand::Made(roles));
+                }
+                Operand::Stage(stage) => {
+                    let mut lineage = stage.lineage.clone();
+                    lineage.prefix_roles(prefix);
+                    *operand = Arc::new(Operand::Stage(Box::new(Stage { body: stage.body.clone(), lineage, names: OnceLock::new() })));
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -237,6 +273,54 @@ impl Traced {
                     let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
+            }
+        }
+        self
+    }
+
+    /// [`Self::with_part_prefix`] for a Frame Member's tube (#23812): every role the feature gave a face is
+    /// `<prefix>:<role>`, also the roles inside each [`Stage`] the body was cut from (a tube split where another
+    /// overlaps it is a piece of a stage), so its faces' names, and the qualifiers that tell its pieces apart, are
+    /// its own. A stage gets its names worked out again from the prefixed roles.
+    pub fn with_own_prefix(mut self, prefix: &str) -> Traced {
+        if let Some(lineage) = self.lineage.as_mut() {
+            lineage.prefix_roles(prefix);
+        }
+        self
+    }
+
+    /// This tool, the named faces a pipe made also answering to their place in its body
+    /// (`face:<k>`), as a linked tool's do ([`linked_tool_from`]): a design saved before the faces
+    /// had roles refers to them so (#12485). The faces `feature` made, and those of a copy of what
+    /// another feature made, get them when `pipe` says that feature (by id) is a pipe. For a tool
+    /// that is a body of its own; one joined to or cut from a body was numbered by its faces'
+    /// places in the result, which its own faces don't tell.
+    pub fn with_numbered_names(mut self, feature: u64, pipe: impl Fn(u64) -> bool) -> Traced {
+        let numbered = |roles: &[Vec<String>]| -> Vec<Vec<String>> {
+            roles
+                .iter()
+                .enumerate()
+                .map(|(k, names)| {
+                    let mut names = names.clone();
+                    // A face without a role stays named from geometry: never a partial guess.
+                    if !names.is_empty() {
+                        names.push(format!("face:{k}"));
+                    }
+                    names
+                })
+                .collect()
+        };
+        if let Some(lineage) = self.lineage.as_mut() {
+            for operand in &mut lineage.operands {
+                let renamed = match operand.as_ref() {
+                    Operand::Made(roles) if pipe(feature) => Operand::Made(numbered(roles)),
+                    // A copy's faces were numbered as its source's, after the copy (`@F<pattern>.<k>`).
+                    Operand::CopiedTool { roles, feature, instance } if pipe(*feature) => {
+                        Operand::CopiedTool { roles: numbered(roles), feature: *feature, instance: *instance }
+                    }
+                    _ => continue,
+                };
+                *operand = Arc::new(renamed);
             }
         }
         self
@@ -321,9 +405,9 @@ pub(crate) struct ProfileRoles<'a> {
     pub region: Option<&'a Region2>,
     /// The start and end caps' roles (`None`: not known).
     pub caps: [Option<String>; 2],
-    /// A second name each cap answers to (`None`: none), so a reference picked under the name the
-    /// cap had before the extrude's direction changed still finds it.
-    pub cap_synonyms: [Option<String>; 2],
+    /// The other names each cap answers to: the name the cap had before the extrude's direction
+    /// changed, so a reference picked under it still finds it, and the end it closes.
+    pub cap_synonyms: [Vec<String>; 2],
     /// A thin wall: its sides lie off the sketch curves, and are named by the curve they run
     /// beside.
     pub thin: Option<&'a ThinWallRoles>,
@@ -373,7 +457,7 @@ impl<'a> ProfileRoles<'a> {
                             let k = usize::from(end);
                             let name = self.caps.get(k).cloned().flatten();
                             // A cap with no name stays unknown; one with a name also answers to its synonym.
-                            name.into_iter().chain(self.cap_synonyms.get(k).cloned().flatten()).collect()
+                            name.into_iter().chain(self.cap_synonyms.get(k).into_iter().flatten().cloned()).collect()
                         }
                         _ => Vec::new(),
                     };
@@ -396,7 +480,7 @@ impl<'a> ProfileRoles<'a> {
     /// A body swept from a profile (revolve, sweep, loft): its sides named by the sketch curves,
     /// its caps `start` and `end`.
     pub fn swept(sketch: Option<&'a SolvedSketch>, region: Option<&'a Region2>) -> ProfileRoles<'a> {
-        ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: [None, None], thin: None }
+        ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: Default::default(), thin: None }
     }
 
     /// A tool built from the profile (and then moved, from `built`, when given), its faces named
@@ -549,17 +633,12 @@ pub(crate) fn cylinder_tool(body: Body) -> Traced {
 /// A pipe swept from its circle (and, when hollow, the hole inside it), whose first
 /// `outer_segments` profile segments are the circle: its end faces `start` and `end`, as a
 /// sweep's caps are, its outside wall `side`, as a cylinder's is, and a hollow pipe's inside wall
-/// `inner` (#14897). Before that a pipe's faces were named by their place in the body it built
-/// (`face:<k>`), and a design saved then refers to them so: a pipe made as a body of its own
-/// (`own_body`) still answers to those names, as each is the face it named (#12485). A pipe
-/// joined to or cut from a body was named by its faces' places in the result, which its own
-/// faces don't tell: such a name finds nothing, to be picked again.
-pub(crate) fn pipe_tool(body: Body, outer_segments: usize, own_body: bool) -> Traced {
+/// `inner` (#14897).
+pub(crate) fn pipe_tool(body: Body, outer_segments: usize) -> Traced {
     let roles = body.history().filter(|h| h.operands == 0).map(|h| {
         h.faces
             .iter()
-            .enumerate()
-            .map(|(k, f)| {
+            .map(|f| {
                 let mut roles: Vec<String> = Vec::new();
                 for origin in &f.origins {
                     let role = match *origin {
@@ -578,9 +657,6 @@ pub(crate) fn pipe_tool(body: Body, outer_segments: usize, own_body: bool) -> Tr
                     if !roles.iter().any(|r| r == role) {
                         roles.push(role.to_string());
                     }
-                }
-                if own_body && !roles.is_empty() {
-                    roles.push(format!("face:{k}"));
                 }
                 roles
             })
@@ -722,6 +798,43 @@ pub(crate) fn link_role(fid: u64, name: &str, depth: usize) -> String {
 pub(crate) fn numbered_rebuilt(body: Body, feature: u64) -> Traced {
     let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
     Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
+}
+
+/// [`numbered_rebuilt`] with face `k` named `roles[k]` (a Frame Member's own names for its faces).
+pub(crate) fn numbered_rebuilt_as(body: Body, feature: u64, roles: &[String]) -> Traced {
+    let roles = roles.iter().map(|r| vec![r.clone()]).collect();
+    Traced { lineage: Some(Lineage::of(&body, Operand::Rebuilt { roles, feature })), body, recipe: None }
+}
+
+/// For each face of `body`, an extrusion of one region of `segments` segments (outer loop, then
+/// holes), its number by what it was built from: the side swept from segment `s` is `s`, the
+/// start cap `segments` and the end cap `segments + 1` (#23812). The kernel's own face order can
+/// change with the extrusion's length, so a face numbered by it can take another face's number
+/// when the body is built again; this numbering doesn't. `None` unless the body's history gives
+/// each face exactly one origin and no two faces the same one.
+pub(crate) fn section_numbers(body: &Body, segments: usize) -> Option<Vec<usize>> {
+    let history = body.history()?;
+    if history.operands != 0 || history.faces.len() != body.face_count() {
+        return None;
+    }
+    let mut taken = vec![false; segments + 2];
+    history
+        .faces
+        .iter()
+        .map(|face| {
+            let k = match face.origins.as_slice() {
+                [FaceOrigin::Profile { segment }] if *segment < segments => *segment,
+                [FaceOrigin::Cap { end }] => segments + usize::from(*end),
+                _ => return None,
+            };
+            let slot = taken.get_mut(k)?;
+            if *slot {
+                return None;
+            }
+            *slot = true;
+            Some(k)
+        })
+        .collect()
 }
 
 /// The role of an extrude's cap at `height` along the sketch normal: on the sketch plane, above
@@ -924,10 +1037,22 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
         }
         kept
     };
-    for g in grown.iter_mut().flatten() {
+    for (i, slot) in grown.iter_mut().enumerate() {
+        let Some(g) = slot else { continue };
         let (on, across) = (found(g.on.as_slice()), found(g.across.as_slice()));
-        // After an edge only where both its sides are found.
+        // After an edge only where both its sides are found. A converted rim with missing
+        // source faces must not become an unqualified, apparently exact generated role.
         let edge = !g.across.is_empty();
+        if edge
+            && (on.is_empty() || across.is_empty())
+            && parts
+                .get(i)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| matches!(&p.part, SheetPart::Rim { edge: crate::sheet_surface_convert::RimEdge::Converted { .. }, .. }))
+        {
+            *slot = None;
+            continue;
+        }
         (g.on, g.across) = if edge && (on.is_empty() || across.is_empty()) { (Vec::new(), Vec::new()) } else { (on, across) };
     }
     history.substitute(0, &first.history).ok()?;
@@ -1013,6 +1138,15 @@ fn sheet_role(
     match part {
         SheetPart::Cap { panel, surface } => made(panel.as_str(), side(*surface).into(), None),
         SheetPart::Rim { panel, edge } => {
+            if let RimEdge::Converted { faces: [x, y], .. } = edge {
+                // Only the first conversion names this generated wall after its source edge.
+                // Later builds find the exact prior SheetFace before asking for a new role.
+                if converting {
+                    let made = recipe(panel)?;
+                    return Some(GrownFace { role: edge.role(), feature: Some(made.feature()), on: vec![*x], across: vec![*y], ordinal: place });
+                }
+                return None;
+            }
             // A rim past a bend's end is made from that bend end.
             let from = match edge {
                 RimEdge::Past { at_origin } => Some(SheetPart::BendEnd { panel: panel.clone(), at_origin: *at_origin }),
@@ -1095,6 +1229,9 @@ fn sheet_role(
         SheetPart::Bead { feature, curve, face } => {
             Some(GrownFace { role: format!("{face}:{curve}"), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
         }
+        SheetPart::Perforation { feature } => {
+            Some(GrownFace { role: "perforation".into(), feature: Some(*feature), on: Vec::new(), across: Vec::new(), ordinal: place })
+        }
     }
 }
 
@@ -1149,6 +1286,15 @@ impl crate::ModelBody {
             Made::Unknown => None,
         };
         Traced { body: self.body.clone(), lineage, recipe: None }
+    }
+
+    /// The body that actually trimmed a tool re-created from its source step. The saved
+    /// predecessor is an input here, regardless of how the preceding step made it.
+    pub(crate) fn historical_operand(&self) -> Traced {
+        let mut body = self.clone();
+        body.made = Made::Before;
+        let lineage = Lineage::of(&self.body, Operand::Historical(Box::new(body)));
+        Traced { body: self.body.clone(), lineage: Some(lineage), recipe: None }
     }
 
     /// This body, as it was before the feature, as an operand named by `operand` (a moved copy of

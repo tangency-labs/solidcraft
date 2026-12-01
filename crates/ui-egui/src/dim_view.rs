@@ -38,6 +38,8 @@ pub(crate) mod window;
 struct Drawn {
     id: String,
     param: Option<String>,
+    /// A driven dimension's read-only name, when it has one: what a click inserts (#9913).
+    driven: Option<String>,
     text: Rect,
     segs: Vec<[Pos2; 2]>,
     /// Text centre in sketch coordinates.
@@ -329,7 +331,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2) -> R
         ellipse_as_before(draft.half_axes, &mut params);
         AXIS.with(|axis| *axis.borrow_mut() = None);
         app.run("sketch.dimension", params)?;
-        app.set_status(solidcraft_ui_text::tr("sketch.dimension_added_driven"), false);
+        app.set_status(tr!("sketch.dimension_added_driven"), false);
         return Ok(());
     }
     EDIT.with(|edit| {
@@ -604,6 +606,8 @@ pub(crate) struct ModelDim {
     pub sketch: u64,
     pub id: String,
     pub param: Option<String>,
+    /// A driven dimension's read-only name, when it has one: what a click inserts (#9913).
+    pub driven: Option<String>,
     pub text: Rect,
 }
 
@@ -977,7 +981,7 @@ fn variable_offer(app: &SolveApp, e: &Edit, error: &str) -> Option<VariableOffer
 /// Same explicit action for the inline and floating window editors.
 fn create_variable_button(ui: &mut egui::Ui, offer: Option<&VariableOffer>) -> bool {
     let Some(offer) = offer else { return false };
-    let label = solidcraft_ui_text::format("dialog.dimension_create_variable", &[("name", &offer.name)]);
+    let label = tr!("dialog.dimension_create_variable", name = &offer.name);
     let response = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
     crate::scenario::publish_target("dim:create_variable", response.rect);
     response.clicked()
@@ -1132,6 +1136,23 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
     if driven { format!("({text})") } else { text }
 }
 
+/// Remove only the current design unit from a displayed length dimension. The editor
+/// retains its units; angle labels keep their degree symbol. Driven labels end in a
+/// closing parenthesis, so the unit is removed from just before that mark (#16315).
+pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: bool) -> String {
+    if !hide_design_unit {
+        return label;
+    }
+    let unit = format!(" {design_unit}");
+    if let Some(number) = label.strip_suffix(&unit) {
+        return number.to_string();
+    }
+    if let Some(number) = label.strip_suffix(')').and_then(|text| text.strip_suffix(&unit)) {
+        return format!("{number})");
+    }
+    label
+}
+
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
@@ -1209,7 +1230,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     }
     let tk = Tokens::get();
     let is_sel = |id: &str| app.session.selection.iter().any(|s| matches!(s, Sel::SketchConstraint { id: x } if x == id));
-    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(hit);
+    let hover =
+        ui.input(|i| i.pointer.hover_pos()).filter(|_| !crate::viewport::sketch_dragging(app) && ui.rect_contains_pointer(proj.rect)).and_then(hit);
     let font = FontId::monospace(tk.font_body * crate::prefs::dimension_text_scale(&app.preferences));
     let centres = chain_centres(sk);
     let draft_sketch = draft.as_ref().and_then(|(_, d)| d.preview.sketch(d.sketch));
@@ -1256,7 +1278,11 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             crate::prefs::dimension_colour(&app.preferences, c.driven)
         };
         let galley = painter.layout_no_wrap(
-            frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+            canvas_label(
+                frame_label(&frame, &c.kind, expr, c.driven, &app.session.doc.units, app.preferences.length_decimals, app.preferences.angle_decimals),
+                &app.session.doc.units,
+                app.ui.dimension_hide_design_unit,
+            ),
             font.clone(),
             col,
         );
@@ -1327,7 +1353,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 }
             });
         } else if !is_draft {
-            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), text: r, segs, at: lay.text });
+            let driven = c.driven.then(|| c.driven_param.clone()).flatten();
+            drawn.push(Drawn { id: c.id.clone(), param: c.param.clone(), driven, text: r, segs, at: lay.text });
         }
     }
     DRAWN.with(|d| *d.borrow_mut() = drawn);
@@ -1456,10 +1483,10 @@ pub(super) enum Hit {
 pub(super) fn hit_while_editing_active(pos: Pos2, active_param: &str, sketch: bool) -> Option<Hit> {
     let (param, model, id) = if sketch {
         let d = model_hit(pos)?;
-        (d.param.clone(), Some(d), None)
+        (d.param.clone().or_else(|| d.driven.clone()), Some(d), None)
     } else {
         let id = hit(pos)?;
-        let param = DRAWN.with(|d| d.borrow().iter().find(|d| d.id == id).and_then(|d| d.param.clone()));
+        let param = DRAWN.with(|d| d.borrow().iter().find(|d| d.id == id).and_then(|d| d.param.clone().or_else(|| d.driven.clone())));
         (param, None, Some(id))
     };
     if param.as_deref() == Some(active_param) { Some(Hit::Own) } else { Some(Hit::Other { param, model, id }) }
@@ -1505,7 +1532,8 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
     EDIT.with(|editor| {
         let mut editor = editor.borrow_mut();
         let Some(edit) = editor.as_mut() else { return };
-        // Driven dimensions have no parameter to name.
+        // A driven dimension gives its read-only name when it has one (#9913); without one it has
+        // nothing to insert.
         if let Some(name) = param {
             let selection = edit
                 .caret
@@ -1706,12 +1734,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         if e.sheet.is_some() {
                             crate::ui_kit::text(ui, &e.param, crate::ui_kit::Text::Inline)
                         } else {
-                            crate::ui_kit::text(
-                                ui,
-                                &solidcraft_ui_text::format("dialog.dimension_name", &[("name", &e.param)]),
-                                crate::ui_kit::Text::Inline,
-                            )
-                            .backing_on_hover_text(solidcraft_ui_text::tr("dialog.dimension_insert_hint"))
+                            crate::ui_kit::text(ui, &tr!("dialog.dimension_name", name = &e.param), crate::ui_kit::Text::Inline)
+                                .backing_on_hover_text(tr!("dialog.dimension_insert_hint"))
                         }
                     };
                     let held = if e.live.is_none() {
@@ -1861,11 +1885,18 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                     // The sentence comes from the catalog, so it reads in the interface language (#8863).
                     let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
                     let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
-                        (Some(name), _) => solidcraft_ui_text::format("sketch.dimension_applied_defined", &[("name", name)]),
-                        (None, Some(name)) => solidcraft_ui_text::format("sketch.dimension_applied_renamed", &[("name", name)]),
-                        (None, None) => solidcraft_ui_text::tr("sketch.dimension_applied").to_string(),
+                        (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
+                        (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
+                        (None, None) => tr!("sketch.dimension_applied").to_string(),
                     };
-                    app.set_status(status, false);
+                    // A tool that stays on asks for its next picks again, as the other sketch tools
+                    // do once they finish; the confirmation alone read as the tool having ended,
+                    // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
+                    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+                        app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
+                    } else {
+                        app.set_status(status, false);
+                    }
                 }
             }
         }
@@ -2686,6 +2717,22 @@ mod tests {
         // #18231: the label follows the Angle decimals preference.
         assert_eq!(label(&angle, Some("45 deg"), false, "in", 2, 3), "45.000°");
         assert_eq!(label(&angle, Some("45 deg"), false, "in", 2, 0), "45°");
+    }
+
+    /// Display labels can omit just the design's length unit. Inputs and the existing
+    /// unmodified label helper still retain their unit; angular dimensions keep degrees.
+    #[test]
+    fn canvas_labels_hide_only_the_design_length_unit_when_requested() {
+        let length = ConstraintKind::Length { l: 0, value: 25.4 };
+        let text = label(&length, Some("25.4 mm"), false, "mm", 2, 1);
+        assert_eq!(canvas_label(text.clone(), "mm", false), "25.40 mm");
+        assert_eq!(canvas_label(text, "mm", true), "25.40");
+        assert_eq!(canvas_label(label(&length, None, true, "in", 2, 1), "in", true), "(1.000)");
+        let radius = ConstraintKind::Radius { c: 0, value: 5.0 };
+        assert_eq!(canvas_label(label(&radius, Some("width / 2"), true, "mm", 2, 1), "mm", true), "(fx: R5.00)");
+        let angle = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_4, flip: false };
+        assert_eq!(canvas_label(label(&angle, None, false, "mm", 2, 1), "mm", true), "45.0°");
+        assert_eq!(canvas_label("1.00 mm".into(), "in", true), "1.00 mm", "different units stay explicit");
     }
 
     #[test]

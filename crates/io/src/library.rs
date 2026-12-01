@@ -832,13 +832,13 @@ fn built_in() -> Library {
             let definition = appearance::material_look(name).as_ref().map(LibraryLook::from_look).transpose().map(|appearance| {
                 Definition::Material(LibraryMaterial { name: name.to_string(), density_g_cm3: density, appearance, physical_card: None })
             });
-            listed(name, Kind::Material, format!("material-{}", slug(name)), definition, from("assets/materials/library.rs"))
+            listed(name, Kind::Material, format!("material-{}", slug(name)), definition, from("crates/doc/embedded/assets/materials/library.rs"))
         })
         .collect();
     let looks = appearance::LIBRARY
         .iter()
-        .map(|(name, ..)| (*name, "assets/appearances/library.rs"))
-        .chain(appearance::OPAQUE_FINISHES.iter().map(|(name, ..)| (*name, "assets/appearances/opaque_finishes.rs")));
+        .map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/library.rs"))
+        .chain(appearance::OPAQUE_FINISHES.iter().map(|(name, ..)| (*name, "crates/doc/embedded/assets/appearances/opaque_finishes.rs")));
     entries.extend(looks.map(|(name, source)| {
         let definition = appearance::library(name)
             .ok_or_else(|| crate::IoError::Invalid(format!("no built-in appearance {name}")))

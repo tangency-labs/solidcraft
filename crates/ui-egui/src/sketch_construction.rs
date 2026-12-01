@@ -82,7 +82,7 @@ pub fn line_type_switch(ui: &mut egui::Ui, t: &mut Tool) {
     let Some(length_box) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))) else { return };
     let tokens = solidcraft_theme::Tokens::get();
     let has_length = typed_length(t).is_some();
-    let reason = solidcraft_ui_text::tr("ui.construction.normal_needs_length");
+    let reason = tr!("ui.construction.normal_needs_length");
     let refused = [Some(reason), Some(reason)];
     // The Sketch Palette's own line type names, which `segmented` translates.
     let options = ["Construction", "Normal"];
@@ -201,7 +201,7 @@ pub fn hint(id: &str) -> String {
         "bisector" => "ui.construction.bisector_hint",
         _ => "ui.construction.point_hint",
     };
-    solidcraft_ui_text::tr(key).to_owned()
+    solidcraft_ui_text::tr_by_id(key).to_owned()
 }
 
 fn arg(point: &(Vec2, Option<String>), preview: bool) -> Value {
@@ -301,6 +301,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit], at: Option<(V
             });
             if valid && !tool.picks.contains(&id) {
                 tool.picks.push(id);
+                tool.picks_dropped = false;
             }
         }
         return;
@@ -327,7 +328,7 @@ pub fn place_point(app: &mut SolveApp, t: &mut Tool, at: (Vec2, Option<String>))
     if (matches!(mode, "free" | "angle" | "tangent_external") || picks_side) && t.pts.is_empty() {
         t.pts.push(at);
         if picks_side {
-            app.set_tool_hint(solidcraft_ui_text::tr("ui.construction.side_hint").to_owned());
+            app.set_tool_hint(tr!("ui.construction.side_hint").to_owned());
         }
         return;
     }
@@ -393,20 +394,23 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     for (i, line) in lines.iter().enumerate().filter(|_| !waiting) {
         let selected = chosen == Some(i);
         // A length previews the segment the click will create, on the pointer's side.
-        let points = match length {
+        // The whole line is dashed from its own point, so its dashes stay put while the view pans.
+        let (points, phase) = match length {
             Some(length) if selected => {
                 let (a, b) = construction_segment(*line, length, Some(pointer.0));
                 ends = vec![a, b];
-                [ss.plane.to_world(a), ss.plane.to_world(b)]
+                ([ss.plane.to_world(a), ss.plane.to_world(b)], 0.0)
             }
             _ => {
                 let origin = line.start + line.direction * (center - line.start).dot(line.direction);
-                [ss.plane.to_world(origin - line.direction * extent), ss.plane.to_world(origin + line.direction * extent)]
+                let first = origin - line.direction * extent;
+                let phase = (first - line.start).dot(line.direction) / line.direction.len().max(1e-12);
+                ([ss.plane.to_world(first), ss.plane.to_world(origin + line.direction * extent)], phase)
             }
         };
         let stroke =
             Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { tokens.preview_new } else { tokens.sketch_accent.gamma_multiply(0.35) });
-        crate::tools::paint_sketch_path(&points, if selected { style } else { 3 }, painter, proj, stroke);
+        crate::tools::paint_sketch_path(&points, if selected { style } else { 3 }, phase, painter, proj, stroke);
     }
     // After a segment's first click, its end's coordinates in grey beside the pointer, as the Line
     // tool shows them (#15618).
@@ -440,6 +444,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
 /// `point`'s sketch coordinates in grey below and right of the pointer at `at`, where the Line
 /// tool shows them.
 fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2, point: Vec2) {
+    if !app.preferences.sketch_cursor_coordinates {
+        return;
+    }
     let shown = painter.text(
         crate::tool_cursor::readout_at(painter, proj.rect, at),
         egui::Align2::LEFT_TOP,

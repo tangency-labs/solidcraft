@@ -45,6 +45,9 @@ macro_rules! unpaged_preferences {
             /// The grid turns to the upright origin plane facing a side view (#1470). Off by default: the
             /// grid stays on the ground plane (XY) whatever the view.
             grid_follows_view: bool = false => check_id("ui.grid_follows_view");
+            /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
+            /// references, for the next new Hole. Set by the app; no page reset discards it.
+            hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
@@ -56,6 +59,17 @@ macro_rules! unpaged_preferences {
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
+            /// A new Hole opens with the settings of the last new hole applied (`hole_last`): its type,
+            /// sizes, extent and thread or clearance, never its picks. A mode of the Hole tool, set in
+            /// the Options of a new Hole's dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
+            /// defaults (or the session's, with `remember_dialog_values`).
+            hole_remember: bool = false;
+            /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
+            /// preferences saved before that, which all carry `themed` whether it was chosen or not:
+            /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
+            #[serde(default)]
+            navigator_texture_migrated: bool = true;
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.

@@ -138,7 +138,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends desktop-file-utils appstream zsync rpm
-          curl -fsSL -o "$RUNNER_TEMP/nfpm.deb" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/nfpm.deb" \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${{ matrix.deb }}.deb"
           sudo dpkg -i "$RUNNER_TEMP/nfpm.deb"
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -153,7 +153,7 @@ jobs:
           dpkg-deb --contents dist/release/*.deb | grep -E 'usr/bin/solidcraft$|usr/bin/solidcraft-cli$|metainfo|applications|THIRD-PARTY-LICENSES.txt'
           rpm -qip dist/release/*.rpm
           rpm -qlp dist/release/*.rpm | grep -E '/usr/bin/solidcraft$|THIRD-PARTY-LICENSES.txt'
-          tar -tzf dist/release/*.tar.gz | grep -E '/bin/solidcraft$|THIRD-PARTY-LICENSES.txt'
+          tar -tzf dist/release/solidcraft-[0-9]*-linux-*.tar.gz | grep -E '/bin/solidcraft$|THIRD-PARTY-LICENSES.txt'
           ldd target/release/solidcraft
           for appimage in dist/release/*.AppImage; do
             chmod +x "$appimage"
@@ -388,7 +388,7 @@ jobs:
           # Build outside the checkout so only dist/ comes back out of the VM.
           export CARGO_TARGET_DIR=/var/tmp/solidcraft-target
           bash packaging/freebsd/package.sh
-          tar -tzf dist/release/solidcraft-*-freebsd-x86_64.tar.gz \
+          tar -tzf dist/release/solidcraft-[0-9]*-freebsd-x86_64.tar.gz \
             | grep -E '/bin/solidcraft$|/bin/solidcraft-cli$|/share/applications/io\.tangencylabs\.solidcraft\.desktop$|/share/doc/solidcraft/THIRD-PARTY-LICENSES\.txt$'
           VM
       - name: Copy the package out of the VM
@@ -435,6 +435,8 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/solidcraft
             target/${{ matrix.target }}/release/solidcraft-cli
+            target/${{ matrix.target }}/release/solidcraft-cli-bundle
+            target/${{ matrix.target }}/release/solidcraft.sym.gz
             target/${{ matrix.target }}/release/solidcraft-thumbnail-extension
             target/${{ matrix.target }}/release/solidcraft-preview-extension
           if-no-files-found: error
@@ -471,6 +473,7 @@ jobs:
         run: |
           # Artifacts don't keep the executable bit.
           chmod +x target/*-apple-darwin/release/solidcraft target/*-apple-darwin/release/solidcraft-cli \
+            target/*-apple-darwin/release/solidcraft-cli-bundle \
             target/*-apple-darwin/release/solidcraft-thumbnail-extension target/*-apple-darwin/release/solidcraft-preview-extension
           packaging/macos/package.sh --arch universal --skip-build ${MACOS_SIGN_IDENTITY:+--sign}
       - name: Remove the signing keychain and API key
@@ -542,8 +545,8 @@ jobs:
       # from this workflow run), signs it, and the action downloads the signed copy. GitHub stores
       # artifacts as zips, so packaging/windows/signpath-artifact-configuration.xml (pasted into the
       # SignPath project) describes a zip holding the files at its top level.
-      # Two rounds: the .exe files first, so the MSI, the portable zip and the plain .exe all carry
-      # signed binaries; then the MSI built from them.
+      # Two rounds: the .exe files first, so the MSI, the portable zip, the plain .exe and the CLI
+      # zip all carry signed binaries; then the MSI built from them.
       - name: Build and stage the binaries for signing
         if: env.SIGN_WINDOWS == 'true'
         shell: pwsh
@@ -577,7 +580,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = "target/windows-package/${{ matrix.arch }}"
-          foreach ($exe in 'solidcraft.exe', 'solidcraft-cli.exe') {
+          foreach ($exe in 'solidcraft.exe', 'solidcraft-cli.exe', 'solidcraft-cli-full.exe') {
             $signed = "target/windows-package/signed-exes-${{ matrix.arch }}/$exe"
             # The artifact configuration matches each file optionally, so check that every file
             # actually came back signed rather than trusting the request's success.
@@ -659,8 +662,9 @@ jobs:
           key: release-web
       - name: Install trunk
         run: |
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "$HOME/.cargo/bin" trunk
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/trunk.tar.gz" \
+            "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$HOME/.cargo/bin" trunk
       - name: Build and zip
         run: packaging/web/package.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -673,8 +677,8 @@ jobs:
     name: Python wheel and CLI archives
     # The client's one wheel (py3-none-any, no binary) and each platform's released solidcraft-cli
     # on its own, which the client downloads on first use and checks against SHA256SUMS.txt
-    # (docs/python-api.md, "Packaging"). The archives repackage the packages' signed bytes; nothing
-    # is rebuilt. pypi.yml uploads the wheel when the release is published.
+    # (docs/python-api.md, "Packaging"). The archives are the package jobs' own; nothing is rebuilt.
+    # pypi.yml uploads the wheel when the release is published.
     needs: [version, linux, freebsd, macos, windows]
     if: needs.version.outputs.build == 'true'
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -705,12 +709,12 @@ jobs:
       - run: ls -l dist/python
       # Uploaded before the check below installs anything from PyPI, so nothing that check runs
       # can change the files that ship (and that SHA256SUMS.txt lists).
+      # The CLI archives are in the package jobs' artifacts, which hold the packages beside them:
+      # this job only checks them and mirrors them under dist/python.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-python
-          path: |
-            dist/python/*.whl
-            dist/python/solidcraft-cli-*
+          path: dist/python/*.whl
           if-no-files-found: error
       - name: Check the wheel downloads its CLI from these files
         # Installed into a clean environment with no SOLIDCRAFT_CLI and nothing on PATH, so the

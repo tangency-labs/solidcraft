@@ -111,6 +111,24 @@ impl Curve {
     /// enclose (module docs); `InvalidInput` for an interval or width that is not finite,
     /// or a malformed curve; those of the evaluations and the parameter conversions.
     pub fn length_bound(&self, k: &Kernel, interval: &Extent1d, width: f64) -> Result<Bracket> {
+        self.length_reached(k, interval, width)?.accepted()
+    }
+
+    /// The narrowest length bracket reached for `width`, whether or not it is that narrow: the
+    /// bracket [`Curve::length_bound`] would return, or the one it refuses with its reason. A
+    /// caller whose own result is judged against its accuracy, not each bracket's width (the
+    /// arc-length enclosure, [`Curve::enclose_parameter_at_length`]), takes the bracket as it
+    /// stands: it is certified either way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Curve::length_bound`], except the refusals for a width not reached.
+    pub(crate) fn length_reached(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        width: f64,
+    ) -> Result<Reached> {
         let (a, b) = (interval.min(), interval.max());
         if !(a.is_finite() && b.is_finite() && width.is_finite() && width >= 0.0) {
             return Err(SolidError::invalid_input(
@@ -119,9 +137,12 @@ impl Curve {
             ));
         }
         if b - a <= 0.0 {
-            return Ok(Bracket {
-                lower: 0.0,
-                upper: 0.0,
+            return Ok(Reached {
+                bracket: Bracket {
+                    lower: 0.0,
+                    upper: 0.0,
+                },
+                refusal: None,
             });
         }
         match self.kind() {
@@ -132,19 +153,19 @@ impl Curve {
                 let e = gamma(3) * (1.0 + p.max_dimension().max(q.max_dimension()));
                 let chord = (q - p).length();
                 let slack = 2.0 * 3.0_f64.sqrt() * e + gamma(4) * chord;
-                at_floor(
+                Ok(at_floor(
                     Bracket {
                         lower: (chord - slack).max(0.0),
                         upper: chord + slack,
                     },
                     width,
                     1,
-                )
+                ))
             }
             CurveKind::Ellipse(el) if el.is_circle() => {
                 let (bracket, pieces) =
                     arc_bound(k, self, el.base(), el.x_radius().max(el.y_radius()), a, b)?;
-                at_floor(bracket, width, pieces)
+                Ok(at_floor(bracket, width, pieces))
             }
             CurveKind::Ellipse(el) => spline_bound(el.base(), a, b, width),
             CurveKind::BSpline(c) => spline_bound(c, a, b, width),
@@ -300,7 +321,7 @@ impl Curve {
     /// line's [`Line::segment_over`](crate::curve::line::Line::segment_over), the
     /// B-spline-based kinds' evaluated ends within their degree's rounding; `None` for
     /// another kind or a line end without a bound.
-    fn ends_with_rounding(
+    pub(super) fn ends_with_rounding(
         &self,
         k: &Kernel,
         interval: &Extent1d,
@@ -769,7 +790,7 @@ impl Ord for Queued {
 /// where that part is no more than the piece's rounding, which halving does not narrow
 /// (each piece carries its own): past that the bracket would widen. The result depends on
 /// the widths alone.
-fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Bracket> {
+fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached> {
     if c.degree()? == 0 {
         return Err(SolidError::invalid_input(OP, "a B-spline of degree 0"));
     }
@@ -831,21 +852,33 @@ fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Bracket>
     // halving narrows it, so a narrower width is refused
     let reached = bracket.upper - bracket.lower;
     if floored || (reached > width && done.len() < MAX_PIECES) {
-        return at_floor(bracket, width, done.len());
+        return Ok(at_floor(bracket, width, done.len()));
     }
-    // stopped at the cap still wider than asked: refused, naming the width reached
-    if reached > width {
-        return Err(Failure::new(
-            OP,
-            CurveFailure::LengthPastPieceCap {
-                asked: width,
-                reached,
-                pieces: done.len(),
-            },
-        )
-        .into_error());
+    // stopped at the cap still wider than asked: naming the width reached
+    let refusal = (reached > width).then_some(CurveFailure::LengthPastPieceCap {
+        asked: width,
+        reached,
+        pieces: done.len(),
+    });
+    Ok(Reached { bracket, refusal })
+}
+
+/// A length bracket and, when it is wider than asked, why it could not be narrower.
+pub(crate) struct Reached {
+    /// The certified bracket.
+    pub(crate) bracket: Bracket,
+    /// Why the width asked was not reached, `None` when it was.
+    pub(crate) refusal: Option<CurveFailure>,
+}
+
+impl Reached {
+    /// The bracket, or the refusal when the width asked was not reached.
+    fn accepted(self) -> Result<Bracket> {
+        match self.refusal {
+            None => Ok(self.bracket),
+            Some(why) => Err(Failure::new(OP, why).into_error()),
+        }
     }
-    Ok(bracket)
 }
 
 /// Whether a B-spline's length over `[a, b]` is at most `limit`, settling as [`spline_bound`]
@@ -943,19 +976,13 @@ fn summed<'p>(pieces: impl Iterator<Item = &'p Piece>, n: usize) -> Option<Brack
 }
 
 /// `bracket`, the narrowest the `pieces` it is summed over prove (each piece's derived
-/// rounding bound and the sums'), or the refusal naming it when `asked` is narrower.
-fn at_floor(bracket: Bracket, asked: f64, pieces: usize) -> Result<Bracket> {
+/// rounding bound and the sums'), with the refusal naming it when `asked` is narrower.
+fn at_floor(bracket: Bracket, asked: f64, pieces: usize) -> Reached {
     let floor = bracket.upper - bracket.lower;
-    if floor <= asked {
-        return Ok(bracket);
-    }
-    Err(Failure::new(
-        OP,
-        CurveFailure::LengthBelowFloor {
-            asked,
-            floor,
-            pieces,
-        },
-    )
-    .into_error())
+    let refusal = (floor > asked).then_some(CurveFailure::LengthBelowFloor {
+        asked,
+        floor,
+        pieces,
+    });
+    Reached { bracket, refusal }
 }

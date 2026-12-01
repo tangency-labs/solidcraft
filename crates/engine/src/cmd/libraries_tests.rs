@@ -673,3 +673,46 @@ fn a_read_only_place_takes_no_write_and_listing_entries_reads_no_files() {
     assert_eq!(listed.unwrap()["entries"], json!([]));
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// `appearance.assign` finds a look of the kept local library by its name or entry ID, as the
+/// built-in library's (#23643); a name two of its looks share is refused, not guessed.
+#[test]
+fn assign_finds_a_kept_library_look_by_name_and_refuses_a_shared_name() {
+    let look = |name: &str, color| Definition::Appearance(LibraryLook { name: name.into(), color, opacity: 1.0, pbr: None });
+    let mut c = catalog();
+    for (name, color) in [("PETG Orange", [240, 120, 20]), ("Twin", [10, 20, 30]), ("Twin", [30, 20, 10])] {
+        c.entries.push(Entry::new("user.test", look(name, color), Provenance::default()).unwrap());
+    }
+    let file = File::new();
+    file.write(&c);
+    let mut s = session();
+    let body = "Body1";
+    let assign = |s: &mut Session, appearance: &str| s.execute("appearance.assign", &json!({"bodies":[body],"appearance":appearance}));
+
+    // Without a kept library the name is unknown, as before.
+    let unknown = assign(&mut s, "PETG Orange").unwrap_err().to_string();
+    assert!(unknown.contains("no appearance `PETG Orange` in the library"), "{unknown}");
+
+    s.appearance_library = Some(file.0.clone());
+    let reply = assign(&mut s, "PETG Orange").unwrap();
+    assert_eq!(reply["appearance"]["name"], "PETG Orange", "{reply}");
+    assert_eq!(reply["appearance"]["color"], "#f07814", "{reply}");
+    let oak = c.entries.iter().find(|e| e.definition.name() == "Warm oak colour").unwrap();
+    let reply = assign(&mut s, &oak.id).unwrap();
+    assert_eq!(reply["appearance"]["name"], "Warm oak colour", "an entry ID selects its look: {reply}");
+    // A material's name is not a look.
+    assert!(assign(&mut s, "Timber density").is_err());
+
+    let before = s.doc.clone();
+    let shared = assign(&mut s, "Twin").unwrap_err().to_string();
+    let twins: Vec<_> = c.entries.iter().filter(|e| e.definition.name() == "Twin").map(|e| e.id.clone()).collect();
+    assert!(shared.contains("2 looks") && twins.iter().all(|id| shared.contains(id.as_str())), "{shared}");
+    assert!(Arc::ptr_eq(&before, &s.doc), "a refused name changes nothing");
+    let twin = assign(&mut s, &twins[1]).unwrap();
+    assert_eq!(twin["appearance"]["color"], "#1e140a", "one of the twins by its entry ID: {twin}");
+
+    // A kept library that no longer reads says so.
+    s.appearance_library = Some(format!("{}.missing", file.0));
+    let gone = assign(&mut s, "PETG Orange").unwrap_err().to_string();
+    assert!(gone.contains("could not be read"), "{gone}");
+}

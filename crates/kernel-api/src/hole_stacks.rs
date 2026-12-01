@@ -3,7 +3,7 @@
 //! record's (`solidcore_record::hole_stacks`).
 
 use solidcore_record::brep::Brep;
-use solidcore_record::hole_stacks::{Options, Stacks};
+pub use solidcore_record::hole_stacks::{Options, Stacks};
 
 use crate::Backend;
 

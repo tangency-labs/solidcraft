@@ -39,8 +39,16 @@ impl Affine for Solidcore {
         ops::compose_turn(first, radians, world, turn)
     }
 
+    fn translation(&self, by: [f64; 3]) -> Result<Matrix, AffineRefused> {
+        ops::translation(by).map_err(refused)
+    }
+
     fn rotation(&self, point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix, AffineRefused> {
         ops::rotation(point, axis, angle).map_err(refused)
+    }
+
+    fn scaling(&self, center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
+        ops::scaling(center, factor).map_err(refused)
     }
 
     fn then(&self, first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused> {
@@ -53,6 +61,10 @@ impl Affine for Solidcore {
 
     fn apply_point(&self, matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
         ops::apply_point(matrix, point)
+    }
+
+    fn translation_between(&self, from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
+        ops::translation_between(from, to).map_err(refused)
     }
 
     fn is_rigid(&self, matrix: &Matrix, axis_tol: f64, affine_tol: f64) -> bool {
@@ -123,6 +135,18 @@ impl Affine for Solidcore {
 
     fn plane_onto_line(&self, origin: [f64; 3], x: [f64; 3], y: [f64; 3], at: [f64; 3], dir: [f64; 3]) -> Option<([f64; 3], [[f64; 3]; 2])> {
         ops::plane_onto_line(origin, x, y, at, dir)
+    }
+
+    fn rectangle_corner(&self, a: [f64; 2], h: [f64; 2], centered: bool, square: bool, width: Option<f64>, height: Option<f64>) -> Option<[f64; 2]> {
+        ops::rectangle_corner(a, h, centered, square, width, height)
+    }
+
+    fn rectangle_three_point_dimensions(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Option<(f64, f64)> {
+        ops::rectangle_three_point_dimensions(a, b, h)
+    }
+
+    fn rectangle_three_point(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2], square: bool) -> Option<[[f64; 2]; 4]> {
+        ops::rectangle_three_point(a, b, h, square)
     }
 
     fn fit_aspect(&self, bl: [f64; 3], br: [f64; 3], tl: [f64; 3], aspect: f64) -> Option<(f64, bool)> {
