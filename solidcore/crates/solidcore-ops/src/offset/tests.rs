@@ -6362,3 +6362,62 @@ fn cube_with_fillet_punctured_by_chamfered_hole_shells_closed_and_open() {
         );
     }
 }
+
+/// solidcore#3495: a loft from a circle r 50 on z = 0 to a 100 x 25 rectangle centred on
+/// z = 100, as SolidCraft lofts it (the record of its body: six ruled walls, each a quadratic
+/// arc's span ruled to a straight piece, the long sides split at x = 0, the rulings from the
+/// rectangle's corners to the circle at atan(1/4) off the x axis), shelled 2 inward, open at
+/// both ends. The walls either side of a corner's ruling are tangent at the circle and cross
+/// along the rest of it, so at the floor their offsets meet the floor's plane at a shallow
+/// angle (each cut found to the tolerance lies 3.2e-4 along it from where the three surfaces
+/// meet): the floor's and the walls' loops gained four slivers there, and the full check
+/// refused their curves as cusps (the solidcore#3495 refusal).
+///
+/// The shell is a valid solid with the input's faces and their offsets: 6 + 6 walls and the
+/// rims at z = 0 and z = 100, 14 faces; 18 + 18 edges (6 top, 6 bottom, 6 rulings, outside
+/// and in) and 12 + 12 vertices. Its inner walls lie 2 inside the outer ones along their
+/// normals: on the plane x = 0, square to the ruling from (0, 50, 0) to (0, 12.5, 100), and
+/// on the short sides' middle rulings, vertical at x = +-50, along the x axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
+    use solidcore_record::brep::Brep as Record;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let record: Record = serde_json::from_str(include_str!(
+        "../../tests/data/issue_3495_circle_to_rectangle_loft.record.json"
+    ))
+    .unwrap();
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let ends = [
+        through(&b, &o, [0.0, 0.0, 0.0]),
+        through(&b, &o, [0.0, 0.0, 100.0]),
+    ];
+    shell(&b, &o, &ends, -2.0).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(b.counts().unwrap(), [14, 36, 24]);
+
+    // the ruling on x = 0 runs (0, -37.5, 100) per 100 up; its inward normal is
+    // (0, -100, -37.5) / |(0, 100, 37.5)|
+    let len = det::hypot(100.0, 37.5);
+    let o = order(&b);
+    let mut inside = Vec::new();
+    for z in [5.0, 50.0, 95.0] {
+        let y = 50.0 - 0.375 * z;
+        for sy in [1.0, -1.0] {
+            inside.push([0.0, sy * (y - 2.0 * 100.0 / len), z - 2.0 * 37.5 / len]);
+        }
+        for sx in [1.0, -1.0] {
+            inside.push([sx * 48.0, 0.0, z]);
+        }
+    }
+    let rows = b.face_distances_within(&o, &inside, 1e-3).unwrap();
+    for (j, p) in inside.iter().enumerate() {
+        let d = rows
+            .iter()
+            .filter_map(|row| row.get(j).copied().flatten())
+            .fold(f64::INFINITY, f64::min);
+        assert!(d < 1e-6, "{p:?} at {d} from the shell's faces");
+    }
+}
