@@ -1206,7 +1206,8 @@ enum Reading {
 /// side, the side of the face at `face` or else of its largest face. A body that is no sheet of
 /// one thickness is refused, naming the thicknesses found.
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
-    match read_surfaces(mb, None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
+    let plain = crate::sheet_plain_threads::plain_threads(mb);
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1252,7 +1253,7 @@ fn read_surfaces(
     if b.is_mesh() {
         return err("a mesh body has no faces to convert: make it a solid first");
     }
-    let q = Query::new(b.record());
+    let q = Query::of(b);
     let size = b.size();
     if !(size.is_finite() && size > 0.0) {
         return err("the body has no size");
@@ -3292,7 +3293,7 @@ pub fn bend_edge_names(st: &crate::ModelState, body: &str, pts: &[Vec3]) -> Vec<
     if b.body.is_mesh() {
         return vec![String::new(); pts.len()];
     }
-    let q = Query::new(b.body.record());
+    let q = Query::of(&b.body);
     let size = b.body.size();
     let (near, sag) = ((size * 2e-3).max(1e-3), (size * 1e-4).max(1e-4));
     let edges = q.record().edges.len();

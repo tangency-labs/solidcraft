@@ -3670,3 +3670,41 @@ fn a_closed_sweep_whose_inner_edge_is_in_the_corner_band_is_a_solid() {
     );
     assert_eq!(route, SweepRoute::Segments);
 }
+
+/// The ends of a sweep whose path comes back onto the plane it left: a triangle with legs 0.3
+/// and 0.7 on the plane x = 0, drawn again 0.22 along its short leg, shares the triangle 0.08
+/// wide between the two; half a millimetre along, the two are apart. The section is its
+/// segments in order, and one left open is no region.
+#[test]
+fn ends_back_to_back_share_area_only_where_the_section_overlaps_itself() {
+    use solidcore_ops::sweep::ends_back_to_back;
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    let corners = [
+        Vec2::new(-12.0, 1.25),
+        Vec2::new(-12.0, 0.95),
+        Vec2::new(-11.3, 1.25),
+    ];
+    let tri: Vec<Seg2> = (0..3)
+        .map(|i| Seg2::Line {
+            a: corners[i],
+            b: corners[(i + 1) % 3],
+        })
+        .collect();
+    let at = |y: f64| Plane {
+        origin: Vec3::new(0.0, y, 0.0),
+        x: Vec3::new(0.0, 0.0, -1.0),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    assert_eq!(
+        ends_back_to_back(&tri, &at(0.0), &at(-0.22)).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        ends_back_to_back(&tri, &at(0.0), &at(-0.5)).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        ends_back_to_back(&tri[..2], &at(0.0), &at(-0.22)).unwrap(),
+        None
+    );
+}

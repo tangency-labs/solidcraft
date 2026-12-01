@@ -45,6 +45,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("kernel-services", Class::Layer(0)),
     // the kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md); solidcore-record only
     ("kernel-api", Class::Layer(0)),
+    // a tiny kernel of its own built against kernel-api alone, proving an adapter outside the tree can hold bodies (PROBE_CRATES); tests only
+    ("kernel-probe", Class::Testkit),
     // the derive macros (proc-macro, no workspace dependencies)
     ("derive", Class::Standalone),
     // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
@@ -248,7 +250,17 @@ pub enum Violation {
         krate: String,
         dep: String,
     },
+    /// A crate in [`PROBE_CRATES`] depends on something besides the kernel interface.
+    ProbeBeyondKernelApi {
+        krate: String,
+        dep: String,
+    },
 }
+
+/// Kernels built against the kernel interface alone, as an adapter outside this tree would be
+/// (docs/design/kernel-layer.md §12): no dependency but `solidcraft-kernel-api`, so a type an
+/// adapter needs that the interface does not export fails their build.
+pub const PROBE_CRATES: &[&str] = &["solidcraft-kernel-probe"];
 
 /// The one crate that may use Rhai (docs/design/scripting.md, section 1).
 pub const SCRIPT_CRATE: &str = "craft-script";
@@ -289,6 +301,12 @@ impl std::fmt::Display for Violation {
                 write!(
                     f,
                     "{krate} depends on `{dep}`; only {SCRIPT_CRATE} (crates/script) may embed a script engine: build on its Profile and Runtime (docs/design/scripting.md)"
+                )
+            }
+            Violation::ProbeBeyondKernelApi { krate, dep } => {
+                write!(
+                    f,
+                    "{krate} depends on `{dep}`; a probe kernel builds against solidcraft-kernel-api alone: what it needs must come from the kernel interface (docs/design/kernel-layer.md §12)"
                 )
             }
         }
@@ -360,6 +378,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
     out.extend(ui_reached_below_l5(crates, &classify));
     out.extend(plugin_reaches_solidcraft(crates));
     out.extend(script_engine_outside_script(crates));
+    out.extend(probe_beyond_kernel_api(crates));
     out.sort_by_key(|v| v.to_string());
     out.dedup();
     out
@@ -385,6 +404,21 @@ fn plugin_reaches_solidcraft(crates: &[Crate]) -> Vec<Violation> {
         }
     }
     out
+}
+
+/// Probe kernels ([`PROBE_CRATES`]) build on the kernel interface alone: any normal or build
+/// dependency but `solidcraft-kernel-api` is one an adapter outside the tree would not have.
+fn probe_beyond_kernel_api(crates: &[Crate]) -> Vec<Violation> {
+    crates
+        .iter()
+        .filter(|c| PROBE_CRATES.contains(&c.name.as_str()))
+        .flat_map(|c| {
+            c.deps
+                .iter()
+                .filter(|d| d.kind != DepKind::Dev && d.name != "solidcraft-kernel-api" && d.name != c.name)
+                .map(|d| Violation::ProbeBeyondKernelApi { krate: c.name.clone(), dep: d.name.clone() })
+        })
+        .collect()
 }
 
 /// One script runtime: no crate but [`SCRIPT_CRATE`] depends on a script engine, in any
@@ -1034,6 +1068,19 @@ mod tests {
         // The script crate is app-agnostic too.
         let v = check(&[c("craft-script", &[("solidcraft-engine", Normal, true)])]);
         assert!(v.iter().any(|v| matches!(v, Violation::PluginDependsOnSolidCraft { krate, .. } if krate == "craft-script")));
+    }
+
+    #[test]
+    fn a_probe_kernel_depends_on_the_kernel_interface_alone() {
+        let probe = "solidcraft-kernel-probe";
+        assert_eq!(classify(probe), Some(Class::Testkit));
+        assert!(check(&[c(probe, &[("solidcraft-kernel-api", Normal, true), ("serde_json", Dev, false)])]).is_empty());
+        for (dep, workspace) in [("solidcore-record", false), ("solidcraft-geom", true), ("serde", false)] {
+            for kind in [Normal, Build] {
+                let v = check(&[c(probe, &[("solidcraft-kernel-api", Normal, true), (dep, kind, workspace)])]);
+                assert!(v.iter().any(|v| matches!(v, Violation::ProbeBeyondKernelApi { dep: d, .. } if d == dep)), "{dep} [{kind:?}]");
+            }
+        }
     }
 
     #[test]
