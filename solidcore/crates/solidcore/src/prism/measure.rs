@@ -1842,7 +1842,7 @@ pub fn is_offset_face_output(
 }
 
 /// Construct plane axes (X, Y) from a unit normal vector.
-/// Returns (x_axis, y_axis) where both are unit vectors orthogonal to normal and each other.
+/// Returns (`x_axis`, `y_axis`) where both are unit vectors orthogonal to normal and each other.
 fn plane_axes_from_normal(normal: Vec3) -> (Vec3, Vec3) {
     // Pick an arbitrary vector not parallel to normal
     let (ax, ay, az) = if normal.x.abs() > 0.9 {
