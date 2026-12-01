@@ -26,12 +26,13 @@ const EXPORT_CONTRACT: TypedContract<FabExportParams> = TypedContract::new();
 /// The keys every slicing reads, for the params text.
 macro_rules! settings_doc {
     () => {
-        "body? (name; default the only solid body); style?: stacked|rod|base|back|waffle (default stacked); \
+        "body? (name, a solid or mesh body; default the only body); style?: stacked|rod|base|back|waffle (default stacked); \
     axis?: X|Y|Z (stacked: the stacking direction, default Z; rod: the rod's direction, default X; base and back: X or Y, default X; waffle: ignored); \
     thickness? (sheet, mm, default 3); spacing? (centre to centre, 0 automatic); count? (upright or rod slices, overrides spacing); \
     play? (total play between a slot and the sheet in it, and in holes, default 0.2); rod_diameter? (default 8); dowels? (stacked, default 2, 0 none); dowel_diameter? (default 6); \
     wall? (material round holes, spacer ring width, default 4); plate_margin? (base/back, default 10); guide_outline? (stacked: engrave where the next layer goes, default true); \
     machine?: laser|cnc (default laser); kerf? (laser, default 0.15); tool_diameter? (cnc bit, default 3.175); \
+    mesh_gap? (mesh bodies: open gaps up to this many mm are closed with straight lines, wider ones refuse; 0 never; default automatic, 5 % of the mesh's largest side and at least 1); \
     sheet_width?, sheet_height? (default 600 x 400); gap? (between the machine's paths, default 3); margin? (from the sheet edge to the machine's path, default 5); labels? (engrave part names, default true); label_height? (default 5)"
     };
 }
@@ -99,6 +100,7 @@ pub(crate) fn settings(p: &FabSettingsParams) -> (FabSettings, SheetSettings) {
         wall: p.wall.unwrap_or(d.wall),
         plate_margin: p.plate_margin.unwrap_or(d.plate_margin),
         guide_outline: p.guide_outline.unwrap_or(d.guide_outline),
+        mesh_gap: p.mesh_gap.or(d.mesh_gap),
         ..d
     };
     let sd = kfab::DEFAULT_SHEETS;
@@ -185,7 +187,9 @@ fn refusal(cmd: &str, e: &FlatError, res: Option<&FabResult>, ss: &SheetSettings
                 ),
             )
         }
-        FlatError::Kernel(_) | FlatError::Section { .. } | FlatError::OpenSection { .. } | FlatError::MeshOpen { .. } => {
+        // the kernel's words name the plane, the gap and `mesh_gap`, the setting that closes it
+        FlatError::MeshOpen { .. } => bad(cmd, e.to_string()),
+        FlatError::Kernel(_) | FlatError::Section { .. } | FlatError::OpenSection { .. } => {
             EngineError::Other(format!("{cmd}: slicing the body failed: {e}"))
         }
     }
@@ -252,7 +256,7 @@ fn warning(w: &Warning) -> FabWarning {
             d.insert("degenerate".into(), json!(degenerate));
             d.insert("non_manifold_edges".into(), json!(non_manifold_edges));
             d.insert("open_edges".into(), json!(open_edges));
-            ("mesh_repaired", "The mesh has defects; slicing worked around them".to_string())
+            ("mesh_repaired", format!("The mesh has defects; slicing worked around them: {}", mesh_defects(w)))
         }
         Warning::GapsClosed { axis, at, gaps, widest } => {
             d.insert("axis".into(), json!(axis_name(*axis)));
@@ -271,6 +275,24 @@ fn warning(w: &Warning) -> FabWarning {
     FabWarning { code: code.into(), message, details: d }
 }
 
+/// A [`Warning::MeshRepaired`]'s counts in words, the clauses for counts of 0 left out.
+fn mesh_defects(w: &Warning) -> String {
+    let Warning::MeshRepaired { duplicates, degenerate, non_manifold_edges, open_edges } = w else {
+        return String::new();
+    };
+    [
+        (*duplicates, "duplicate triangles ignored"),
+        (*degenerate, "degenerate triangles ignored"),
+        (*non_manifold_edges, "edges shared by more than two triangles"),
+        (*open_edges, "open edges"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 fn kind_name(k: kfab::PartKind) -> &'static str {
     match k {
         kfab::PartKind::Slice => "slice",
@@ -283,23 +305,17 @@ fn frame_json(f: &kfab::Frame) -> Value {
     json!({"origin": f.origin, "u": f.u, "v": f.v, "n": f.n})
 }
 
-/// The body to slice: the one named, else the design's only solid body.
+/// The body to slice: the one named, else the design's only body (a solid or a mesh body).
 fn body_of(s: &Session, p: &FabSettingsParams, cmd: &str) -> Result<(String, solidcraft_kernel::Body)> {
     let world = s.world_state()?;
     let body = match p.body.as_deref().filter(|b| !b.trim().is_empty()) {
         Some(name) => world.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?,
-        None => {
-            let mut solids = world.bodies.iter().filter(|b| !b.body.is_mesh());
-            match (solids.next(), solids.next()) {
-                (Some(b), None) => b,
-                (None, _) => return Err(bad(cmd, "the design has no solid body to slice")),
-                (Some(_), Some(_)) => return Err(bad(cmd, "the design has several bodies: give `body`")),
-            }
-        }
+        None => match world.bodies.as_slice() {
+            [b] => b,
+            [] => return Err(bad(cmd, "the design has no body to slice")),
+            _ => return Err(bad(cmd, "the design has several bodies: give `body`")),
+        },
     };
-    if body.body.is_mesh() {
-        return Err(bad(cmd, format!("`{}` is a mesh body: only solid bodies can be sliced yet", body.name)));
-    }
     Ok((body.name.clone(), body.body.clone()))
 }
 

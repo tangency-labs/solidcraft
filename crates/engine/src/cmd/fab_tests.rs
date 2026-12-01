@@ -235,7 +235,7 @@ fn a_section_that_does_not_close_fails_naming_the_plane_and_the_gap() {
 fn an_empty_design_has_nothing_to_slice() {
     let mut s = Session::default();
     let e = s.execute("fab.slice", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("no solid body"), "{e}");
+    assert!(e.contains("the design has no body to slice"), "{e}");
 }
 
 #[test]
@@ -430,4 +430,71 @@ fn the_params_text_states_the_recipes_defaults() {
         let axis = documented_default(start);
         assert_eq!(settings(json!({"style": style, "axis": axis})).0.axis, settings(json!({"style": style})).0.axis, "{style}: {axis}");
     }
+}
+
+/// A design whose only feature imports a 20 mm cube from the origin as the mesh body `Mesh`: 8
+/// corners, 12 triangles facing out, `extra` triangles added and the triangles at `drop` left out.
+fn mesh_cube(extra: &[[u32; 3]], drop: &[usize]) -> Session {
+    let positions: Vec<f64> = (0..8u32).flat_map(|i| [i & 1, (i >> 1) & 1, (i >> 2) & 1].map(|b| 20.0 * f64::from(b))).collect();
+    let cube: [[u32; 3]; 12] =
+        [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]];
+    let triangles: Vec<u32> = cube.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, t)| t).chain(extra).flatten().copied().collect();
+    let mut doc = solidcraft_doc::Document::default();
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::MeshImport {
+            file: "cube.stl".into(),
+            meshes: vec![solidcraft_doc::MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// A mesh body is sliced like a solid one: picked as the only body or by name, its defects
+/// reported; a gap wider than `mesh_gap` refuses naming the plane, the gap and the setting, and a
+/// wide enough `mesh_gap` closes it.
+#[test]
+fn a_mesh_body_is_sliced_and_its_defects_and_gaps_are_worded() {
+    let mut s = mesh_cube(&[], &[]);
+    let r = run(&mut s, "fab.slice", json!({"thickness": 4, "dowels": 0, "sheets": false}));
+    assert_eq!((r["body"].as_str(), r["count"].as_u64()), (Some("Mesh"), Some(5)), "{r}");
+    assert!(close(part(&r, "L1")["area_mm2"].as_f64().unwrap(), 400.0, 1e-6), "{r}");
+    assert!(codes(&r).is_empty(), "{r}");
+    let named = run(&mut s, "fab.slice", json!({"body": "Mesh", "thickness": 4, "dowels": 0, "sheets": false}));
+    assert_eq!(names(&named), names(&r));
+
+    // a duplicate of the first triangle: ignored and reported, the parts the same
+    let mut s = mesh_cube(&[[0, 2, 1]], &[]);
+    let r = run(&mut s, "fab.slice", json!({"thickness": 4, "dowels": 0, "sheets": false}));
+    assert_eq!(codes(&r), ["mesh_repaired"], "{r}");
+    let w = &r["warnings"][0];
+    assert_eq!(w["duplicates"], 1, "{w}");
+    assert_eq!(w["message"], "The mesh has defects; slicing worked around them: 1 duplicate triangles ignored", "{w}");
+    assert!(close(part(&r, "L1")["area_mm2"].as_f64().unwrap(), 400.0, 1e-6), "{r}");
+
+    // a side triangle missing: at height z its gap is 20 - z mm wide
+    let mut s = mesh_cube(&[], &[4]);
+    for p in [json!({"thickness": 4, "mesh_gap": 0}), json!({"thickness": 4})] {
+        let e = s.execute("fab.slice", &p).unwrap_err();
+        assert!(matches!(e, crate::EngineError::BadParams { .. }), "{p}: {e}");
+        let e = e.to_string();
+        assert!(e.contains("the mesh is open where the slice at Z = ") && e.ends_with("raise mesh_gap or repair the mesh"), "{p}: {e}");
+    }
+    let r = run(&mut s, "fab.slice", json!({"thickness": 4, "dowels": 0, "mesh_gap": 25, "sheets": false}));
+    assert_eq!(r["count"], 5, "{r}");
+    assert!(close(part(&r, "L1")["area_mm2"].as_f64().unwrap(), 400.0, 1e-6), "{r}");
+    let closed: Vec<&Value> = r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "gaps_closed").collect();
+    assert_eq!(closed.len(), 5, "{r}");
+    let messages: Vec<&str> = closed.iter().map(|w| w["message"].as_str().unwrap()).collect();
+    assert!(messages.iter().all(|m| m.starts_with("Slice at Z = ") && m.contains("the mesh is open there; closed 1 gaps")), "{messages:?}");
+    assert!(messages.iter().any(|m| m.contains("(widest 18.00 mm) with straight lines")), "{messages:?}");
+    let e = s.execute("fab.slice", &json!({"mesh_gap": -1})).unwrap_err().to_string();
+    assert!(e.contains("`mesh_gap` is out of range: it must be "), "{e}");
 }

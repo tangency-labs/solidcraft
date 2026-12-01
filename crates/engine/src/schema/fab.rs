@@ -58,7 +58,7 @@ pub enum FabMachine {
 /// takes its default.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct FabSettingsParams {
-    /// The body to slice, by name. Default: the design's only solid body.
+    /// The body to slice, by name: a solid or a mesh body. Default: the design's only body.
     #[serde(default)]
     pub body: Option<String>,
     /// How the model is built back up. Default: stacked.
@@ -139,6 +139,12 @@ pub struct FabSettingsParams {
     /// The capital height of the engraved names (mm), more than 0 and at most 10000. Default: 5.
     #[serde(default)]
     pub label_height: Option<f64>,
+    /// Mesh bodies: open gaps in the mesh up to this wide (mm) are closed with straight lines
+    /// where a slice crosses them; a wider one refuses the slicing, naming it. 0 (never) to
+    /// 10000. Default: automatic, 5 % of the mesh's largest side and at least 1 mm. Ignored for
+    /// solid bodies.
+    #[serde(default)]
+    pub mesh_gap: Option<f64>,
 }
 
 /// What `fab.slice` reads: the settings, and what to return besides the parts.

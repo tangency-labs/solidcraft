@@ -86,7 +86,7 @@ pub struct Fab {
     pub labels: bool,
     /// 0: the parts assembled in the viewport, 1: the sheets.
     pub view: usize,
-    /// The design has several solid bodies, so one is picked.
+    /// The design has several bodies, so one is picked.
     pub picks_body: bool,
 }
 
@@ -157,7 +157,7 @@ fn axis_label(style: usize) -> &'static str {
 /// Why the settings make no slicing yet.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Problem {
-    /// The design has several solid bodies and none is picked.
+    /// The design has several bodies and none is picked.
     PickBody,
     /// A field that does not read as a value, in words.
     Field(String),
@@ -169,11 +169,12 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         return None;
     }
     let world = crate::open_meshing::session_world(&app.session);
-    let solids = world.bodies.iter().filter(|b| !b.body.is_mesh()).count();
+    // solid and mesh bodies alike: `fab.slice` slices either
+    let bodies = world.bodies.len();
     let mut f = app.fab.last.clone().unwrap_or_else(|| Fab::new(&app.session.doc));
     f.view = 0;
-    f.picks_body = solids > 1;
-    // With one solid body there is nothing to pick: `fab.slice` takes the only one.
+    f.picks_body = bodies > 1;
+    // With one body there is nothing to pick: `fab.slice` takes the only one.
     let inputs = if f.picks_body { vec![SelInput::new("Body", BODIES, false)] } else { Vec::new() };
     Some((Kind::Fab(Box::new(f)), inputs))
 }
@@ -493,6 +494,23 @@ pub(crate) fn warnings(app: &SolveApp, v: &Value) -> Vec<String> {
                     ("axis", &text(w, "axis")),
                     ("uncovered", &length(w, "uncovered")),
                 ],
+            ),
+            "mesh_repaired" => {
+                let defects: Vec<String> = [
+                    ("duplicates", "fab.mesh_duplicates"),
+                    ("degenerate", "fab.mesh_degenerate"),
+                    ("non_manifold_edges", "fab.mesh_non_manifold"),
+                    ("open_edges", "fab.mesh_open_edges"),
+                ]
+                .iter()
+                .filter(|(key, _)| w[*key].as_u64().unwrap_or(0) > 0)
+                .map(|(key, id)| locale.format(id, &[("count", &text(w, key))]))
+                .collect();
+                locale.format("fab.warn_mesh_repaired", &[("defects", &defects.join(", "))])
+            }
+            "gaps_closed" => locale.format(
+                "fab.warn_gaps_closed",
+                &[("axis", &text(w, "axis")), ("at", &length(w, "at")), ("gaps", &text(w, "gaps")), ("widest", &length(w, "widest"))],
             ),
             _ => w["message"].as_str().unwrap_or_default().to_string(),
         })

@@ -6,7 +6,7 @@ use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, confo
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 /// The settings both commands take.
-const SETTINGS: [&str; 22] = [
+const SETTINGS: [&str; 23] = [
     "axis",
     "body",
     "count",
@@ -19,6 +19,7 @@ const SETTINGS: [&str; 22] = [
     "labels",
     "machine",
     "margin",
+    "mesh_gap",
     "play",
     "plate_margin",
     "rod_diameter",
