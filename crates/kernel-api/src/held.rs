@@ -14,6 +14,8 @@
 //! and edges are numbered in every answer as in the record the body exports, so a pick names
 //! the face the record has, should the record be made later (to store the pick, say).
 
+use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
+
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]), faces and edges numbered as in the
@@ -34,6 +36,82 @@ pub struct HeldMesh {
     pub edge_faces: Vec<Vec<u32>>,
     /// Per edge: a seam between two pieces of one smooth surface, not drawn. Empty: none is.
     pub seams: Vec<bool>,
+    /// Per edge: a tangent join between two faces, drawn as a smooth edge. Empty: none is.
+    pub smooth: Vec<bool>,
+    /// Per edge: a crease kept sharp however the faces beside it turn. Empty: none is.
+    pub sharp: Vec<bool>,
+}
+
+/// A held body's topology in its kernel's own ids ([`HeldBody::topology`]): which faces, edges
+/// and vertices it has and how they bound each other, with no geometry. The router numbers it
+/// into the record's canonical order (`docs/native-brep.md`, "Canonical order") by walking it,
+/// so a kernel's ids and the order of these lists never reach a name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldTopology {
+    /// The regions, the infinite region first.
+    pub regions: Vec<HeldRegion>,
+    /// Every face, in any order.
+    pub faces: Vec<HeldFace>,
+    /// Every edge, in any order.
+    pub edges: Vec<HeldEdge>,
+}
+
+/// A region of a held body: its shells, and whether it is a void.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldRegion {
+    pub shells: Vec<HeldShell>,
+    pub void: bool,
+}
+
+/// A shell of a held body, in its kernel's ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldShell {
+    /// Faces, each with whether the shell uses it forward, and the loose edges it holds.
+    Faces { faces: Vec<(u64, bool)>, wires: Vec<u64> },
+    /// Edges alone.
+    Wire { edges: Vec<u64> },
+    /// One vertex alone.
+    Vertex { vertex: u64 },
+}
+
+/// A face of a held body: its id and its loops, in the kernel's stored order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldFace {
+    pub id: u64,
+    pub loops: Vec<HeldLoop>,
+}
+
+/// A loop of a held face.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldLoop {
+    /// Edges in order round the loop, each with whether the loop runs along it.
+    Edges(Vec<(u64, bool)>),
+    /// One vertex (a face's degenerate loop, a cone's apex).
+    Vertex(u64),
+}
+
+/// An edge of a held body: its id and its start and end vertices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldEdge {
+    pub id: u64,
+    pub vertices: [u64; 2],
+}
+
+/// The history of the operation that made a held body, in kernel ids ([`HeldBody::history`]):
+/// each face and edge of the body by its id in [`HeldBody::topology`], with what it came from.
+/// Origins name the operands' faces and edges by the operands' own ids: a held operand's ids in
+/// its kernel's topology, a solidcore operand's its record indices. The router renumbers it all
+/// into canonical indices through the walk of each body's topology, so no kernel's ids reach a
+/// name. An origin's id must fit a `usize`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldHistory {
+    /// How many operands the operation had.
+    pub operands: usize,
+    /// Each face of the body, by its id, and where it came from.
+    pub faces: Vec<(u64, FaceProv)>,
+    /// Each edge of the body, by its id, and where it came from. The faces an edge separates are
+    /// the topology's, so they are not given.
+    pub edges: Vec<(u64, Vec<EdgeOrigin>)>,
 }
 
 /// A body a kernel holds in its own form, object-safe so the router can keep any kernel's body
@@ -84,6 +162,18 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// Where `point` is: in the material, outside it, or on a face within the body's
     /// tolerance. `None`: the router asks the record.
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
+        None
+    }
+
+    /// The body's topology in the kernel's own ids, which the router numbers into canonical
+    /// order with no record. `None`: the router reads the record's.
+    fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+        None
+    }
+
+    /// The history of the operation that made the body, in kernel ids ([`HeldHistory`]). `None`:
+    /// the kernel reports none, and the body has no history.
+    fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         None
     }
 }

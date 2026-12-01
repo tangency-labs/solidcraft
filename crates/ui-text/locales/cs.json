@@ -1,4 +1,8 @@
 {
+  "policy.set_by_organization": "Nastaveno vaší organizací",
+  "prefs.accent": "Zvýrazňovací barva",
+  "prefs.accent_locked": "Tento motiv si ponechává vlastní zvýrazňovací barvu",
+  "prefs.accent_theme": "Podle motivu",
   "prefs.anti_aliasing_amd_dx12": "Vyhlazování hran používá 1×, protože při úvodní kontrole se s multisamplingem nevykreslilo nic, zatímco při 1× kontrola prošla. Výše můžete zvolit jiné nastavení; pokud kontrola projde, použije se po restartu.",
   "prefs.appearance.colour_vision_help": "Mění barvy, které nesou význam: stavy náčrtu, osy, ohyby, analýzy a ikony.",
   "prefs.appearance.interface_scale": "Měřítko rozhraní",
@@ -252,5 +256,12 @@
   "prefs.windows_smooth_window_drag_help": "Když okno přetahujete za záhlaví, SolidCraft nic nekreslí a okno plynule sleduje ukazatel. Animace a průběh se pozastaví, dokud tlačítko nepustíte. Vypnuto: SolidCraft během přetahování kreslí dál a okno se může pohybovat nerovnoměrně.",
   "prefs.zoom_stop_at_model": "Zastavit přiblížení u modelu",
   "prefs.zoom_stop_at_model_tip": "3D myš a aplikace zařízení přibližují k povrchu uprostřed pohledu; přiblížení tažením drží bod, kde tažení začalo. Vypnuto: přiblížení může projít modelem. Kolečko a sevření prstů se řídí zvlášť volbou Přibližovat ke kurzoru",
-  "prefs.zoom_toward_cursor": "Přiblížení směrem ke kurzoru"
+  "prefs.zoom_toward_cursor": "Přiblížení směrem ke kurzoru",
+  "ui.colour_vision": "Barevné vidění",
+  "ui.colour_vision_deutan": "Deuteranopie",
+  "ui.colour_vision_mode": "Režim",
+  "ui.colour_vision_off": "Vypnuto",
+  "ui.colour_vision_protan": "Protanopie",
+  "ui.colour_vision_tritan": "Tritanopie",
+  "ui.theme": "Motiv"
 }

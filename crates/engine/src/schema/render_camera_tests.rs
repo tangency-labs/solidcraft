@@ -225,3 +225,13 @@ fn a_framed_design_s_render_cameras_match_their_schemas() {
     let r = run(&mut s, "render.settings.apply", json!({"name": "Framed"}), output_schema_for::<CameraApplied>());
     assert!(r["camera"]["frame"].is_object(), "{r}");
 }
+
+#[test]
+fn orthographic_camera_schema_explains_image_scale() {
+    let camera = solidcraft_viewport::Camera { distance: 120.0, fov: 0.0, ..Default::default() };
+    assert!((2.0 * camera.half_height() - 96.0).abs() < 1e-12);
+    let schema = input_schema_for::<SetParams>();
+    let description = schema.as_value().to_string();
+    assert!(description.contains("0.8 times distance"), "{description}");
+    assert!(description.contains("mm per pixel"), "{description}");
+}
