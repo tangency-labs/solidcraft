@@ -151,6 +151,18 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         if app.preferences.selection_breadcrumbs {
             setting::selection_breadcrumbs_at_pointer(app, ui);
         }
+        ui.collapsing(app.tr("prefs.selection_toolbar_extra"), |ui| {
+            for (id, label) in crate::quick_menu::EXTRA {
+                let mut enabled = app.preferences.selection_toolbar_extra.iter().any(|extra| extra == id);
+                if ui.checkbox(&mut enabled, solidcraft_ui_text::tr_label(label)).changed() {
+                    if enabled {
+                        app.preferences.selection_toolbar_extra.push((*id).into());
+                    } else {
+                        app.preferences.selection_toolbar_extra.retain(|extra| extra != id);
+                    }
+                }
+            }
+        });
         let label = tr!(app, "Middle double-click");
         let width = ui_kit::ContentWidth::label(ui, label);
         ui_kit::settings_form(ui, width, |ui| {
