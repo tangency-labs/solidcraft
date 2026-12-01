@@ -439,6 +439,9 @@ fn measure(
         Ok(v)
     };
     let diameter = length(diameter, "diameter")?;
+    // A hole measured from its position (#21556) is called out from the face it enters.
+    let shift = crate::eval::hole_measure_shifts(vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
+    let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
     let form = match hole {
         HoleKind::Simple => Form::Simple,
         HoleKind::Drilled { tip_angle } => Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? },
@@ -479,6 +482,7 @@ fn measure(
     };
     // The depth from the start face: as given, or to the To Object.
     let depth = match crate::eval::hole_depth_to(before, &at, dir, &to.map(Vec3::from), depth)? {
+        Some(d) if to.is_none() => Some(length(&crate::eval::hole_depth_shifted(vals, &d, shift, "depth")?, "depth")?),
         Some(d) => Some(length(&d, "depth")?),
         None => None,
     };

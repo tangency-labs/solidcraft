@@ -4069,6 +4069,53 @@ fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
     assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
 }
 
+/// `direction: null` on a hole (#24113) clears an explicit direction: the hole drills along its
+/// face's normal again, in one undoable step.
+#[test]
+fn a_null_hole_direction_goes_back_to_the_faces_normal_in_one_undoable_step() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+    );
+    let first = |s: &mut Session| run(s, "inspect.holes", json!({}))["holes"][0].clone();
+    let leaning = first(&mut s);
+    assert_eq!(leaning["off_normal"], true, "{leaning}");
+    assert!((leaning["normal_deviation_deg"].as_f64().unwrap() - 15.0).abs() < 0.01, "{leaning}");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Tilted", "set": {"direction": null}}));
+    let square = first(&mut s);
+    assert_eq!(square["off_normal"], false, "{square}");
+    assert!(square["normal_deviation_deg"].as_f64().unwrap() < 1e-3, "{square}");
+    assert_eq!(square["axis"], json!([0.0, 0.0, -1.0]), "{square}");
+    // The feature keeps the face's direction as numbers, so a saved design reads it back.
+    let feature = s.doc.find_feature("Tilted").unwrap();
+    let solidcraft_doc::FeatureKind::Hole { direction, .. } = &feature.kind else { panic!("{feature:?}") };
+    let d = solidcraft_doc::literal_dir(direction).unwrap();
+    assert!(d.x.abs() < 1e-9 && d.y.abs() < 1e-9 && (d.z + 1.0).abs() < 1e-9, "{d:?}");
+
+    // One undo brings the lean back, and redo clears it again.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(first(&mut s)["off_normal"], true);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(first(&mut s)["off_normal"], false);
+}
+
+/// A hole at sketch points has no face direction to go back to: `direction: null` is refused.
+#[test]
+fn a_null_direction_on_a_hole_at_sketch_points_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 6, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 6, "name": "HolePts"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "HolePts", "diameter": 3, "name": "Pts"}));
+    let e = s.execute("timeline.edit", &json!({"feature": "Pts", "set": {"direction": null}})).unwrap_err().to_string();
+    assert!(e.contains("sketch points"), "{e}");
+}
+
 /// How many features an action computed: what its reply says it rebuilt (an edit is computed on
 /// a copy of the session, whose results the session then takes), else what the session's model
 /// computed while it ran. A result reused, taken from the cache or made by applying what a
