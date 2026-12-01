@@ -151,7 +151,7 @@ Adds SolidWorks-preset selection breadcrumbs and a compact toolbar without repla
 - Supports display beside the pointer or at the viewport corner.
 - Breadcrumbs use the exact selected occurrence path, avoiding ambiguity when a component definition is instanced more than once.
 - The compact toolbar shows commands accepted by the current selection; “More…” switches to the existing full Quick Menu.
-- Adds optional pinned actions: Isolate, Zoom to Selection, Move/Copy, Properties and Export.
+- Adds optional pinned actions: Isolate, Zoom to Selection, Move/Copy, Properties, Export and View Mates.
 - Pinned actions are copied from the current Browser/Viewport context-menu entries, preserving the existing commands and their validated parameters.
 - Navigation Preferences expose breadcrumb visibility, placement and optional toolbar actions.
 - English and Vietnamese labels are added.
