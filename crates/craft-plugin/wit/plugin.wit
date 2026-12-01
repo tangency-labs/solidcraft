@@ -19,6 +19,8 @@ package craft:plugin@0.2.0;
 //   programs receive an interactive-required refusal instead of a window.
 // - `localization@0.1`: localization.translate, for host-resolved static plugin interface text.
 // - `dialog@0.1`: dialog-provider, for command field patches or file-aware importer updates.
+// - `screen@0.1`: world `screen-plugin`, a live picture the plugin draws frame by frame. The host
+//   shows it in a panel or on a face of the model and hands it the keys while it has the focus.
 // Later capabilities (viewport) arrive as their own interfaces. While the version is
 // 0.x, a minor version may break the one before it. 0.2 added `plugin-error.unsupported`. A host
 // still runs plugins built against 0.1 (`../wit-0.1/plugin.wit`): it reads the version from the
@@ -449,4 +451,51 @@ world command-dialog-plugin {
 world importer-dialog-plugin {
     include importer-plugin;
     export dialog-provider;
+}
+
+// A live screen (capability `screen@0.1`). The manifest's `runtime.screen` names its size, its
+// rate and, optionally, a file the user may pick for it. The host keeps one instance running on a
+// worker while the screen is shown: `start` once, then `tick` at the declared rate (at most 60 a
+// second), paused while the screen is hidden, minimised or paused by the user. The host shows the
+// last frame a tick returned; a tick never blocks the window.
+interface screen-provider {
+    use types.{plugin-error};
+    use source.{file-info};
+
+    // One picture: `width` x `height` pixels, rows top to bottom, 4 bytes each (red, green, blue,
+    // alpha; straight alpha). At most the manifest's size.
+    record frame { width: u32, height: u32, rgba: list<u8> }
+
+    // Where the pointer is, in the screen's own pixels (0,0 top left), and how far it moved since
+    // the last move.
+    record pointer-motion { x: f32, y: f32, dx: f32, dy: f32 }
+
+    // What the user did since the last tick, in order. Keys are named like the web's
+    // KeyboardEvent.code: "KeyA".."KeyZ", "Digit0".."Digit9", "ArrowUp", "ArrowDown", "ArrowLeft",
+    // "ArrowRight", "Space", "Enter", "Tab", "Backspace", "Minus", "Equal", "Comma", "Period",
+    // "Slash", "Backquote", "F1".."F12", "ShiftLeft", "ControlLeft", "AltLeft". Escape is the
+    // host's: it takes the focus back and is never sent. Buttons: 0 primary, 1 secondary, 2 middle.
+    variant input {
+        key-down(string),
+        key-up(string),
+        pointer-move(pointer-motion),
+        pointer-down(u8),
+        pointer-up(u8),
+        // The screen got (true) or lost (false) the keys. Keys held when it is lost are released
+        // first.
+        focus(bool),
+    }
+
+    // Called once before the first tick. `file`: the file the user picked for this screen, read
+    // with `source.read("", ...)`, or none to use the plugin's own.
+    start: func(file: option<file-info>) -> result<_, plugin-error>;
+    // One step. `now-ms`: milliseconds since `start`, counting only time the screen ran. Returns a
+    // new frame, or none to keep showing the last one.
+    tick: func(now-ms: u64, input: list<input>) -> result<option<frame>, plugin-error>;
+}
+
+world screen-plugin {
+    import log;
+    import source;
+    export screen-provider;
 }

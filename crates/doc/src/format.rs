@@ -1008,6 +1008,16 @@ fn finish_decode(
             if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
             }
+            let max_segments = key.points.len().saturating_sub(1);
+            if key.easings.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more easings than segments", study.name)));
+            }
+            if key.curves.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more curve formulas than segments", study.name)));
+            }
+            if key.curves.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long curve formula", study.name)));
+            }
         }
     }
     if !all_unique(d.features.iter().map(|f| f.id))
@@ -1483,6 +1493,7 @@ mod tests {
                     height: "10 mm".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box 1"),
             )
@@ -1509,6 +1520,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
@@ -2016,6 +2028,7 @@ mod tests {
             height: "twice".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let length = doc.feature(id).unwrap().param_names[0].clone();
@@ -2446,6 +2459,7 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
                         from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
@@ -2469,6 +2483,7 @@ mod tests {
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2488,6 +2503,8 @@ mod tests {
         // The extent is kept, and its From Object keeps starting at the face's level (#17639).
         let mut old_kind = old_kind;
         old_kind["extent"]["from_level"] = Value::Bool(true);
+        // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
+        old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
@@ -2744,6 +2761,7 @@ mod tests {
                     height: "5".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2851,6 +2869,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box1"),
             )
@@ -2941,6 +2960,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some(&format!("Box{i}")),
             )
@@ -2972,6 +2992,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -3015,6 +3036,7 @@ mod tests {
             height: "10".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 

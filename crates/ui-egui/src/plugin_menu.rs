@@ -945,19 +945,6 @@ fn localized_field_text(plugin: &Listed, entry_id: &str, field_key: &str, part: 
     localized(plugin, language, &key, fallback)
 }
 
-fn plugin_about(plugin: &Listed, language: &str, source_description: &str) -> String {
-    let description = if source_description == plugin.description {
-        localized(plugin, language, "plugin.description", source_description)
-    } else {
-        source_description.to_owned()
-    };
-    if description.is_empty() {
-        format!("{} {}", plugin.name, plugin.version)
-    } else {
-        format!("{} {} · {}", plugin.name, plugin.version, description)
-    }
-}
-
 fn translated_field(field: &mut Field, plugin: &Listed, entry_id: &str, language: &str) {
     let key = field.key.clone();
     if let Some(entry) = plugin.entries.iter().find(|entry| entry.name == entry_id) {
@@ -994,8 +981,10 @@ fn schema_text<'a>(entry: &'a solidcraft_engine::plugin::Entry, key: &str) -> Op
     entry.input_schema.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
 }
 
-fn command_description<'a>(plugin: &'a Listed, name: &str) -> &'a str {
-    plugin.entries.iter().find(|entry| entry.name == name).and_then(|entry| schema_text(entry, "description")).unwrap_or(plugin.description.as_str())
+/// The entry's own description from its schema; none without one (the plugin's description is
+/// shown in Preferences › Plugins, not in its dialogs, #23388).
+fn command_description<'a>(plugin: &'a Listed, name: &str) -> Option<&'a str> {
+    plugin.entries.iter().find(|entry| entry.name == name).and_then(|entry| schema_text(entry, "description"))
 }
 
 /// The name of the entry's first slot of `kind` (`menu` or `ribbon`).
@@ -1086,6 +1075,15 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
     let mut buttons = Vec::new();
     for plugin in app.plugin_menu.listed.iter().filter(|p| shown(app, p)) {
         let plugin_name = localized(plugin, &app.preferences.language, "plugin.name", &plugin.name);
+        // A live-screen plugin's button opens its screen's menu (on Face, Stop).
+        if let Some(spec) = &plugin.screen {
+            buttons.push(RibbonButton {
+                id: format!("{RIBBON_GROUP_PREFIX}{}:{SCREEN_GROUP}", plugin.id),
+                label: spec.title.clone(),
+                name: format!("{plugin_name}: {}", spec.title),
+                icon: crate::plugin_images::GENERIC.to_owned(),
+            });
+        }
         for (index, group) in plugin.ribbon_groups.iter().enumerate() {
             let icon = group.icon.as_ref().and_then(|path| plugin.images.get(path)).map_or(crate::plugin_images::GENERIC, String::as_str);
             let label = localized(plugin, &app.preferences.language, &format!("ribbon.{}.label", index), group.label.trim());
@@ -1124,8 +1122,24 @@ fn ribbon_group<'a>(app: &'a SolveApp, id: &str) -> Option<(usize, &'a solidcraf
     Some((p, plugin.ribbon_groups.get(index)?))
 }
 
+/// The group id suffix of a live-screen plugin's ribbon button.
+const SCREEN_GROUP: &str = "screen";
+
+/// The listed plugin a live-screen group button `id` opens, if it is still there and shown.
+fn screen_group(app: &SolveApp, id: &str) -> Option<usize> {
+    let (plugin, group) = id.strip_prefix(RIBBON_GROUP_PREFIX)?.split_once(':')?;
+    (group == SCREEN_GROUP).then_some(())?;
+    app.plugin_menu.listed.iter().position(|p| p.id == plugin && p.screen.is_some() && shown(app, p))
+}
+
 /// The group's rows reuse the Plugins menu actions and dialog path, in declared order.
 fn ribbon_group_rows(app: &SolveApp, id: &str) -> Vec<crate::ui_kit::Item> {
+    if let Some(p) = screen_group(app, id)
+        && let Some(plugin) = app.plugin_menu.listed.get(p)
+        && let Some(spec) = &plugin.screen
+    {
+        return crate::plugin_screens::menu_rows(app, p, spec, &plugin.id);
+    }
     let Some((p, group)) = ribbon_group(app, id) else { return Vec::new() };
     let Some(plugin) = app.plugin_menu.listed.get(p) else { return Vec::new() };
     group
@@ -1147,7 +1161,7 @@ pub(crate) fn toggle_ribbon_group(app: &mut SolveApp, ctx: &egui::Context, id: &
     if !id.starts_with(RIBBON_GROUP_PREFIX) {
         return false;
     }
-    if ribbon_group(app, id).is_none() {
+    if ribbon_group(app, id).is_none() && screen_group(app, id).is_none() {
         return true;
     }
     let state = &mut app.plugin_menu;
@@ -1210,7 +1224,7 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         Item::action(LAST_REPORT, tr!(app, "ui.plugin_menu_last_report"), "").on_if(app.import_report.is_some()),
         Item::sep(),
     ];
-    if app.plugin_menu.listed.iter().all(|plugin| plugin.entries.is_empty()) {
+    if app.plugin_menu.listed.iter().all(|plugin| plugin.entries.is_empty() && plugin.screen.is_none()) {
         rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_empty"), "").on_if(false));
     } else if !app.plugin_menu.listed.iter().any(|p| shown(app, p)) {
         rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_all_off"), "").on_if(false));
@@ -1218,6 +1232,12 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     // A plugin turned off in Preferences › Plugins is left out; the others keep their index.
     // Entries only a docked panel runs are left out (`listed_in_menus`), and so is a plugin that
     // has no other entry.
+    // A live-screen plugin (`screen@0.1`) has no entries: its rows start and stop its screen.
+    for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p)) {
+        if let Some(spec) = &plugin.screen {
+            rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", crate::plugin_screens::menu_rows(app, p, spec, &plugin.id)));
+        }
+    }
     for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p) && !p.entries.is_empty()) {
         let row = |e: usize, entry: &solidcraft_engine::plugin::Entry| {
             // Keep the menu's unillustrated rows for entries without an annotation.
@@ -1267,6 +1287,49 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows
 }
 
+/// The Model ribbon menu preserves the ordinary Plugins entries and adds a
+/// shared secondary pin toggle to each eligible individual ribbon command.
+pub(crate) fn ribbon_pin_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
+    let buttons = ribbon_buttons(app);
+    fn add_pins(app: &SolveApp, buttons: &[RibbonButton], items: &mut [ui_kit::Item]) {
+        for item in items {
+            if let Some((p, e)) = item
+                .id
+                .strip_prefix("entry:")
+                .and_then(|id| id.split_once(':'))
+                .and_then(|(p, e)| Some((p.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
+                && let Some(plugin) = app.plugin_menu.listed.get(p)
+                && let Some(entry) = plugin.entries.get(e)
+            {
+                let id = format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name);
+                if buttons.iter().any(|button| button.id == id) {
+                    let pinned = app.toolbar_custom.plugin_pinned(&id);
+                    let label = if pinned { tr!(app, "ui.removeFromToolbar") } else { tr!(app, "ui.pinToToolbar") };
+                    let mut pin = ui_kit::Item::action(&format!("plugin_pin:{id}"), label, if pinned { "status_pin" } else { "plus" })
+                        .checked(pinned)
+                        .keep_open(true);
+                    pin.tip = Some(label.to_owned());
+                    item.secondary = Some(Box::new(pin));
+                }
+            }
+            add_pins(app, buttons, &mut item.children);
+        }
+    }
+    let mut items = rows(app);
+    add_pins(app, &buttons, &mut items);
+    items
+}
+
+/// Dispatch a pin without running its plugin command. Recheck that the
+/// command is still eligible (the plugin may have changed while open).
+pub(crate) fn choose_pin(app: &mut SolveApp, id: &str) -> bool {
+    let Some(command) = id.strip_prefix("plugin_pin:") else { return false };
+    if ribbon_buttons(app).iter().any(|b| b.id == command && b.id.starts_with(RIBBON_PREFIX)) {
+        app.toolbar_custom.toggle_plugin_pin(command);
+    }
+    true
+}
+
 /// The Plugins button was clicked at `rect`: open the menu (reading the installed plugins), or
 /// close it.
 pub(crate) fn toggle(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
@@ -1313,6 +1376,9 @@ pub(crate) fn adopt(app: &mut SolveApp, plugins: &[Listed]) {
 
 /// Run the Plugins menu's row `id` (from the menu or the File submenu).
 pub(crate) fn choose(app: &mut SolveApp, id: &str) {
+    if crate::plugin_screens::choose(app, id) {
+        return;
+    }
     if id == INSTALL {
         install_plugin_action(app);
         return;
@@ -1334,6 +1400,7 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let rows = match &app.plugin_menu.ribbon_group {
         Some(id) => ribbon_group_rows(app, id),
+        None if app.plugin_menu.y.is_some() => ribbon_pin_rows(app),
         None => rows(app),
     };
     if rows.is_empty() {
@@ -1348,7 +1415,9 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     if out.close {
         app.plugin_menu.open = false;
     }
-    if let Some(picked) = out.picked {
+    if let Some(picked) = out.picked
+        && !choose_pin(app, &picked.id)
+    {
         choose(app, &picked.id);
     }
 }
@@ -3252,8 +3321,11 @@ fn body(
     let field_errors = dialog.form_guard.as_ref().map(|_| dialog.field_errors(app)).unwrap_or_default();
     let id = dialog.id;
     let plugin = &dialog.plugin;
-    let about = plugin_about(plugin, &app.preferences.language, command_description(plugin, &dialog.entry));
-    ui_kit::text(ui, &about, ui_kit::Text::Note("plugin_about"));
+    // What this command is for, when its schema says so; the plugin's own name, version and
+    // description belong in Preferences › Plugins, not above every form (#23388).
+    if let Some(purpose) = command_description(plugin, &dialog.entry) {
+        ui_kit::text(ui, purpose, ui_kit::Text::Note("entry_description"));
+    }
     let missing = missing_groups(app, plugin);
     let other_design = dialog.session != app.session.uid;
     if other_design {

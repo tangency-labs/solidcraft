@@ -47,12 +47,25 @@ pub struct SceneMesh {
     /// A value at each of the mesh's positions, in order (a measured curvature, say), that
     /// [`crate::AnalysisMode::Values`] colours the body by; `None` for a body without.
     pub values: Option<Arc<Vec<f32>>>,
+    /// Motion-table slot (`0` when unmoved; `1..` for GPU rigid transforms in a sequence).
+    pub motion_slot: u32,
 }
 
 impl SceneMesh {
     /// A solid body in `color`, with no face of its own look.
     pub fn solid(mesh: Arc<Mesh>, color: Rgb) -> SceneMesh {
-        SceneMesh { mesh, color, face_colors: Vec::new(), finish: None, opacity: 1.0, shown: 1.0, closed: true, hatch: Hatch(0), values: None }
+        SceneMesh {
+            mesh,
+            color,
+            face_colors: Vec::new(),
+            finish: None,
+            opacity: 1.0,
+            shown: 1.0,
+            closed: true,
+            hatch: Hatch(0),
+            values: None,
+            motion_slot: 0,
+        }
     }
 
     /// An open sheet in `color` (not [`SceneMesh::closed`]).
@@ -97,6 +110,8 @@ pub struct SceneLine {
     pub width: f64,
     /// Draw over everything (sketch geometry being edited).
     pub on_top: bool,
+    /// Motion-table slot (`0` when unmoved; `1..` for GPU rigid transforms in a sequence).
+    pub motion_slot: u32,
 }
 
 #[derive(Default)]

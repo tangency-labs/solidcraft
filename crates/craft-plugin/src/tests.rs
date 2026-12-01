@@ -185,6 +185,26 @@ fn swatch_files_stay_inside_the_resolved_package() {
 }
 
 #[test]
+fn missing_controller_takes_its_default_when_deciding_visibility() {
+    let schema = json!({"type":"object","properties":{
+        "edge":{"type":"string","enum":["border","notched"],"default":"border"},
+        "clip_slots":{"type":"boolean","default":true,"x-solidcraft-visible-when":{"field":"edge","eq":"border"}},
+        "depth":{"type":"number","x-solidcraft-visible-when":{"field":"clip_slots","eq":true}},
+        "gap":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":"wide"}},
+        "mode":{"type":"string","x-solidcraft-defaults":[{"when":{"field":"edge","eq":"border"},"value":"wide"}]}
+    }});
+    // The dialog would show `edge` as "border", so `clip_slots` is visible and keeps the caller's value.
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false})), Ok(json!({"clip_slots":false})));
+    // A defaulted controller drives the next one: clip_slots defaults to true, so depth is shown.
+    assert_eq!(prepare_input(&schema, &json!({"depth":2})), Ok(json!({"depth":2})));
+    // A conditional default counts too.
+    assert_eq!(prepare_input(&schema, &json!({"gap":1})), Ok(json!({"gap":1})));
+    // A controller the caller sets still wins over its default.
+    assert_eq!(prepare_input(&schema, &json!({"edge":"notched","clip_slots":false,"depth":2})), Ok(json!({"edge":"notched"})));
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false,"depth":2})), Ok(json!({"clip_slots":false})));
+}
+
+#[test]
 fn conditional_selection_items_keep_shared_pick_objects() {
     let schema = json!({"type":"object","properties":{
         "has_pick":{"type":"boolean"},
@@ -904,7 +924,7 @@ fn host_limits_have_typed_failures() {
         stopped("deadline_ms", 5000),
         "ran longer than its time limit of 5000 ms and was stopped; raise runtime.limits.deadline_ms and, if needed, Max plugin guest time (ms) in Preferences > Plugins (max_deadline_ms in --plugin-limits)"
     );
-    assert_eq!(stopped("design_mib", 256), "made a design larger than 256 MiB, the most an importer may hand over");
+    assert_eq!(stopped("memory_mib", 4096), "needed more than 4 GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped");
     assert_eq!(HostError::Unsupported { reason: "no solids".into() }.to_string(), "not supported: no solids");
 }
 
@@ -2455,4 +2475,97 @@ fn a_manifest_without_themes_reads_and_writes_as_before() {
     assert_eq!(written["capabilities"], json!(["commands@0.1"]));
     assert_eq!(written["runtime"]["module"], "plugin.wasm");
     assert!(parse(&json!({"id":"sample","name":"Sample","version":"1","themes":[{"id":"a","source":"a.json"}]})).is_err());
+}
+
+fn screen_manifest() -> Value {
+    json!({"id":"sample","name":"Sample","version":"1","capabilities":["screen@0.1"],"runtime":{
+        "module":"plugin.wasm","entries":[],"commands":[],
+        "screen":{"title":"Play","width":320,"height":200,"aspect":[4,3],"rate_hz":35,"file":{"label":"Level file","extensions":["wad"]}},
+        "limits":{"fuel":1000000,"memory_mib":64,"deadline_ms":5000}
+    }})
+}
+
+#[test]
+fn a_screen_plugin_declares_its_size_rate_and_file_and_nothing_else() {
+    let parsed = parse(&screen_manifest()).unwrap();
+    let runtime = parsed.runtime.unwrap();
+    let screen = runtime.screen.as_ref().unwrap();
+    assert_eq!((screen.width, screen.height, screen.rate_hz), (320, 200, 35));
+    assert!((screen.display_aspect() - 4.0 / 3.0).abs() < 1e-6);
+    assert_eq!(screen.frame_bytes(), 320 * 200 * 4);
+    assert_eq!(runtime.max_component_bytes(), MAX_IMPORTER_COMPONENT_BYTES, "a screen may carry its own data");
+
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut value = screen_manifest();
+        edit(&mut value);
+        parse(&value).unwrap_err()
+    };
+    refused(&|v| v["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]));
+    refused(&|v| v["runtime"]["commands"] = json!(["app.make"]));
+    refused(&|v| v["runtime"]["permissions"] = json!({"command_groups":["file"]}));
+    refused(&|v| v["runtime"]["screen"]["rate_hz"] = json!(61));
+    refused(&|v| v["runtime"]["screen"]["width"] = json!(1025));
+    refused(&|v| v["runtime"]["screen"]["file"]["extensions"] = json!([".wad"]));
+    refused(&|v| v["capabilities"] = json!(["commands@0.2"]));
+    let mut value = screen_manifest();
+    value["runtime"].as_object_mut().unwrap().remove("screen");
+    assert!(parse(&value).is_err(), "screen@0.1 needs a screen declaration");
+}
+
+/// A screen names one of its own screen shaders to draw its picture, at up to 8 times the frame's
+/// size; a screen without a runtime is drawn by its shader alone.
+#[test]
+fn a_screen_names_its_own_screen_shader_and_one_without_frames_is_drawn_by_it() {
+    let shader = json!({"id":"crt","name":"CRT","kind":"screen","source":"crt.wgsl","animated":true,
+        "settings":[{"id":"scanlines","name":"Scanlines","min":0.0,"max":1.0,"default":0.5}]});
+    let mut value = screen_manifest();
+    value["capabilities"] = json!(["screen@0.1", "shaders@0.2"]);
+    value["shaders"] = json!([shader]);
+    value["runtime"]["screen"]["shader"] = json!("crt");
+    value["runtime"]["screen"]["scale"] = json!(3);
+    let spec = parse(&value).unwrap().runtime.unwrap().screen.unwrap();
+    assert_eq!(spec.picture_size(), [960, 600]);
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut changed = value.clone();
+        edit(&mut changed);
+        parse(&changed).unwrap_err()
+    };
+    refused(&|v| v["runtime"]["screen"]["shader"] = json!("other"));
+    refused(&|v| v["shaders"][0]["kind"] = json!("background"));
+    refused(&|v| v["runtime"]["screen"]["scale"] = json!(4));
+    refused(&|v| v["capabilities"] = json!(["screen@0.1", "shaders@0.1"]));
+    let mut unscaled = value.clone();
+    unscaled["runtime"]["screen"].as_object_mut().unwrap().remove("shader");
+    assert!(parse(&unscaled).is_err(), "a scale scales a shader's picture");
+
+    let alone = json!({"id":"sample","name":"Plasma","version":"1","capabilities":["screen@0.1","shaders@0.2"],
+        "shaders":[{"id":"plasma","name":"Plasma","kind":"screen","source":"plasma.wgsl","animated":true}],
+        "screen":{"title":"Plasma","width":256,"height":192,"rate_hz":30,"shader":"plasma"}});
+    let parsed = parse(&alone).unwrap();
+    assert!(parsed.runtime.is_none());
+    assert_eq!(parsed.screen.as_ref().unwrap().picture_size(), [256, 192]);
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut changed = alone.clone();
+        edit(&mut changed);
+        parse(&changed).unwrap_err()
+    };
+    refused(&|v| {
+        v["screen"].as_object_mut().unwrap().remove("shader");
+    });
+    refused(&|v| v["screen"]["file"] = json!({"label":"Level file","extensions":["wad"]}));
+    refused(&|v| v["capabilities"] = json!(["shaders@0.2"]));
+    refused(&|v| v["screen"]["rate_hz"] = json!(0));
+    let mut both = value.clone();
+    both["screen"] = alone["screen"].clone();
+    both["screen"]["shader"] = json!("crt");
+    assert!(parse(&both).is_err(), "one screen a plugin");
+}
+
+#[test]
+fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
+    let spec = parse(&screen_manifest()).unwrap().runtime.unwrap().screen.unwrap();
+    assert!(screen::Frame { width: 320, height: 200, rgba: vec![0; 320 * 200 * 4] }.check(&spec).is_ok());
+    assert!(screen::Frame { width: 321, height: 200, rgba: vec![0; 321 * 200 * 4] }.check(&spec).is_err());
+    assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
+    assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }

@@ -657,6 +657,54 @@ fn enclosed_gaps_are_regions_crossing_closed_loops_shut_off() {
     assert_eq!(enclosed_gaps(&open, &ps), [false]);
 }
 
+/// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, cover [0, 11]² with no gap. The centre cell
+/// [5, 6]² is bounded only by the four squares beside the middle one, which do not hold it, but the
+/// middle square [3, 8]² holds it, so it is no gap (#24857).
+#[test]
+fn enclosed_gaps_leave_a_cell_another_crossing_loop_holds() {
+    let mut sk = Sketch::new();
+    for x in [0.0, 3.0, 6.0] {
+        for y in [0.0, 3.0, 6.0] {
+            rect(&mut sk, [v(x, y), v(x + 5.0, y), v(x + 5.0, y + 5.0), v(x, y + 5.0)]);
+        }
+    }
+    let ps = find_profiles(&sk);
+    let centre: Vec<f64> = ps.iter().filter(|p| p.region.contains(v(5.5, 5.5))).map(|p| p.area).collect();
+    assert_eq!(centre.len(), 1, "{centre:?}");
+    assert!((centre[0] - 1.0).abs() < 1e-9, "{centre:?}");
+    let gaps: Vec<f64> = ps.iter().zip(enclosed_gaps(&sk, &ps)).filter(|(_, g)| *g).map(|(p, _)| p.area).collect();
+    assert!(gaps.is_empty(), "{gaps:?}");
+}
+
+/// Only loops that cross the ones around a gap can hold it (#24857). The # of four strips from
+/// `enclosed_gaps_are_regions_crossing_closed_loops_shut_off` inside an outline [-10, 10]² that
+/// crosses none of them keeps its 6 x 6 gap: the outline counts only through nesting. A square
+/// [-5, 5]² that crosses all four strips holds the middle, so there is no gap.
+#[test]
+fn enclosed_gaps_ask_only_loops_crossing_the_ones_around_them() {
+    let strips = |sk: &mut Sketch| {
+        for (x0, y0, x1, y1) in [(-6.0, 3.0, 6.0, 4.0), (-6.0, -4.0, 6.0, -3.0), (-4.0, -6.0, -3.0, 6.0), (3.0, -6.0, 4.0, 6.0)] {
+            rect(sk, [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)]);
+        }
+    };
+    let gaps = |sk: &Sketch| -> Vec<f64> {
+        let ps = find_profiles(sk);
+        ps.iter().zip(enclosed_gaps(sk, &ps)).filter(|(_, g)| *g).map(|(p, _)| p.area).collect()
+    };
+    let mut outlined = Sketch::new();
+    strips(&mut outlined);
+    rect(&mut outlined, [v(-10.0, -10.0), v(10.0, -10.0), v(10.0, 10.0), v(-10.0, 10.0)]);
+    let found = gaps(&outlined);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0] - 36.0).abs() < 1e-9, "{found:?}");
+
+    let mut crossed = Sketch::new();
+    strips(&mut crossed);
+    rect(&mut crossed, [v(-5.0, -5.0), v(5.0, -5.0), v(5.0, 5.0), v(-5.0, 5.0)]);
+    let found = gaps(&crossed);
+    assert!(found.is_empty(), "{found:?}");
+}
+
 #[test]
 fn profiles_rectangle_with_hole_and_split() {
     let mut sk = Sketch::new();
@@ -2710,6 +2758,57 @@ fn pattern_upkeep_does_not_search_ids_per_copy() {
     assert!(sk.curves.iter().all(|c| c.reversed));
 }
 
+/// #23878: a rectangular pattern direction with `offsets` puts each slot at its offset along the
+/// direction, not at a multiple of the spacing, and keeps it there when the pattern is rebuilt.
+/// Offsets that don't fit the count or are out of range are refused.
+#[test]
+fn rectangular_pattern_rows_place_copies_at_their_offsets() {
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(5.0, 5.0), 1.0, None, None).unwrap();
+    let entities = vec![sk.curves[circle].id.clone()];
+    let kind = |count: usize, offsets: Vec<f64>, offsets2: Vec<f64>| SketchPatternKind::Rectangular {
+        dir: v(0.0, 1.0),
+        dir2: Some(v(1.0, 0.0)),
+        direction: None,
+        direction2: None,
+        count,
+        spacing: 10.0,
+        count2: 2,
+        spacing2: 7.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::new(SketchPatternRow { distance: PatternDistance::CountList, offsets, ..Default::default() }),
+        row2: Box::new(SketchPatternRow { offsets: offsets2, ..Default::default() }),
+    };
+    let id = sk.fresh("pat").unwrap();
+    let first = kind(3, vec![0.0, 10.0, 30.0], vec![]);
+    sk.patterns.push(SketchPattern { id, entities, kind: first.clone(), count_expression: None, instances: vec![], expressions: Default::default() });
+    sk.update_pattern(0, first).unwrap();
+    sk.validate_patterns().unwrap();
+    let centres = |sk: &Sketch| -> Vec<([usize; 2], Vec2)> {
+        sk.patterns[0].instances.iter().map(|i| (i.index, sk.point(sk.resolve_point(&format!("{}.center", i.curves[0])).unwrap()).unwrap())).collect()
+    };
+    let at = |sk: &Sketch, slot: [usize; 2]| centres(sk).into_iter().find(|(index, _)| *index == slot).unwrap().1;
+    assert!(at(&sk, [1, 0]).dist(v(5.0, 15.0)) < 1e-9 && at(&sk, [2, 0]).dist(v(5.0, 35.0)) < 1e-9);
+    // The second direction has no offsets: its slot stands at the spacing.
+    assert!(at(&sk, [2, 1]).dist(v(12.0, 35.0)) < 1e-9);
+    let ids: Vec<String> = sk.patterns[0].instances.iter().map(|i| i.curves[0].clone()).collect();
+    sk.update_pattern(0, kind(3, vec![0.0, 4.0, 6.0], vec![0.0, -3.0])).unwrap();
+    assert_eq!(sk.patterns[0].instances.iter().map(|i| i.curves[0].clone()).collect::<Vec<_>>(), ids);
+    assert!(at(&sk, [2, 1]).dist(v(2.0, 11.0)) < 1e-9);
+    sk.follow_pattern_seeds();
+    assert!(at(&sk, [1, 0]).dist(v(5.0, 9.0)) < 1e-9);
+    let before = sk.clone();
+    for (offsets, offsets2) in
+        [(vec![0.0, 4.0], vec![]), (vec![0.0, 4.0, f64::NAN], vec![]), (vec![0.0, 4.0, 1e300], vec![]), (vec![], vec![0.0, 1.0, 2.0])]
+    {
+        assert!(sk.update_pattern(0, kind(3, offsets, offsets2)).is_err());
+        assert!(sk == before, "a refused edit changes nothing");
+    }
+}
+
 /// A sketch shaped like a hostile design file. One circular pattern copy names, at every
 /// reference, the last of `n` points, `n` curves and `2n` constraints, the last a pattern relation.
 /// Then `m` patterns that need no copies (a circular one of count 1 and a 1 by 1 rectangular one
@@ -2754,6 +2853,8 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
                 alignment2: PatternAlignment::Right,
                 reversed: false,
                 reversed2: false,
+                row: Default::default(),
+                row2: Default::default(),
             }
         };
         SketchPattern {
@@ -2898,6 +2999,8 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
             alignment2: PatternAlignment::Right,
             reversed: false,
             reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
         },
         count_expression: None,
         instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec![format!("f{i}")] }],
