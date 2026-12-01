@@ -920,6 +920,22 @@ pub(crate) fn open_embedded_part(app: &mut SolveApp, path: &[u64]) -> Result<(),
     app.cancel_view_animation();
     app.cam = camera;
     app.tree.timeline_scope = crate::timeline_scope::Scope::Follow;
+    if crate::view_windows::opens_part_window(app) {
+        let view = app.docs.views.active().id;
+        match app.run("tab.view.move_to_window", json!({"view": view, "window": "new"})) {
+            Ok(reply) => {
+                if let Some(window) = reply["window"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .and_then(|id| app.docs.views.window_mut(id))
+                {
+                    window.options.panels = true;
+                    window.options.ribbon = true;
+                }
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    }
     Ok(())
 }
 
