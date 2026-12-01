@@ -180,7 +180,20 @@ impl HeldBody for Loopback {
     }
 
     fn store(&self) -> Option<Result<solidcraft_kernel_api::StoredBody, BackendError>> {
-        let bytes = crate::native::encode_native_body(&self.body).map_err(BackendError::from);
+        // Only the kernel's part: the shape. What the app keeps on a body (colour, paint, face
+        // splits and sources, history, measured size) the router stores beside it from the body
+        // it holds; the copy made at hold time may carry other values of them.
+        let shape = Body {
+            color: None,
+            paint: None,
+            splits: None,
+            face_sources: None,
+            regularization_protected: false,
+            history: None,
+            size: 0.0,
+            ..self.body.clone()
+        };
+        let bytes = crate::native::encode_native_body(&shape).map_err(BackendError::from);
         Some(bytes.map(|bytes| solidcraft_kernel_api::StoredBody { version: VERSION.to_owned(), bytes }))
     }
 
