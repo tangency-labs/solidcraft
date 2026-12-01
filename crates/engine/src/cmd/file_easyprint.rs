@@ -40,7 +40,7 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
     let mut doc = s.doc.painted(&world);
     // The bodies asked for; `listed` also holds what the intent added to the copy.
     let mut listed = bodies.clone();
-    let note = super::intent::for_export(s, cmd, ix.on, ix.anyway, &world, &mut doc, format, &mut listed)?;
+    let note = crate::cmd::intent::for_export(s, cmd, ix.on, ix.anyway, &world, &mut doc, format, &mut listed)?;
     let mut laid = super::print_face::lay_on_print_faces_with(s, &mut doc, &listed, &[], &note.hosts);
     laid.warnings.extend(note.warnings);
     // What meshing the bodies reported goes with the print-face warnings.
