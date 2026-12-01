@@ -145,6 +145,23 @@ fn http_post_json(addr: SocketAddr, path: &str, token: Option<&str>, body: &Valu
     send_raw(addr, req.as_bytes())
 }
 
+fn http_post_bytes(addr: SocketAddr, path: &str, token: Option<&str>, payload: &[u8], extra_headers: &[(&str, &str)]) -> HttpResponse {
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut raw = req.into_bytes();
+    raw.extend_from_slice(payload);
+    send_raw(addr, &raw)
+}
+
 fn wait_for_listening_addr(stderr_path: &Path, child: &mut ChildGuard) -> SocketAddr {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -165,6 +182,10 @@ fn wait_for_listening_addr(stderr_path: &Path, child: &mut ChildGuard) -> Socket
 }
 
 fn spawn_serve(dir: &TempDir, args: &[&str], env: &[(&str, Option<&str>)]) -> (ChildGuard, SocketAddr, PathBuf) {
+    spawn_serve_in_dir(dir, None, args, env)
+}
+
+fn spawn_serve_in_dir(dir: &TempDir, cwd: Option<&Path>, args: &[&str], env: &[(&str, Option<&str>)]) -> (ChildGuard, SocketAddr, PathBuf) {
     let stderr_path = dir.path().join("serve.stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
@@ -175,6 +196,9 @@ fn spawn_serve(dir: &TempDir, args: &[&str], env: &[(&str, Option<&str>)]) -> (C
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file));
+    if let Some(work) = cwd {
+        cmd.current_dir(work);
+    }
     for (k, v) in env {
         match v {
             Some(val) => {
@@ -368,6 +392,11 @@ fn serve_auth_health_viewer_and_cors_origin_checks() {
             "{path} with wrong token"
         );
     }
+    assert_eq!(http_post_bytes(addr, "/api/v1/files/upload?name=box.stl", None, b"solid box", &[]).status, 401);
+    assert_eq!(
+        http_post_bytes(addr, "/api/v1/files/upload?name=box.stl", Some("wrong-token-0123456789abcdef0123456789"), b"solid box", &[]).status,
+        401
+    );
     assert_eq!(http_post_json(addr, "/mcp", None, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}), &[]).status, 401);
 
     // Valid token works.
@@ -969,6 +998,7 @@ fn serve_commands_files_new_open_save_traversal_and_export() {
     assert_eq!(http_post_json(addr, "/api/v1/files", None, &json!({}), &[]).status, 405);
     assert_eq!(http_get(addr, "/api/v1/files/new", None, &[]).status, 405);
     assert_eq!(http_get(addr, "/api/v1/files/open", None, &[]).status, 405);
+    assert_eq!(http_get(addr, "/api/v1/files/upload", None, &[]).status, 405);
     assert_eq!(http_get(addr, "/api/v1/files/save", None, &[]).status, 405);
     assert_eq!(http_post_json(addr, "/api/v1/export", None, &json!({}), &[]).status, 405);
 
@@ -1077,4 +1107,138 @@ fn serve_commands_files_new_open_save_traversal_and_export() {
         let r_save = http_post_json(addr, "/api/v1/files/save", None, &json!({"path": bad}), &[]);
         assert!(matches!(r_save.status, 400 | 403), "save `{bad}` got {} {}", r_save.status, r_save.text());
     }
+}
+
+#[test]
+fn serve_default_dir_without_flag_and_files_upload() {
+    // 1. Produce real .sc, .stl, and .step payloads using an isolated helper server.
+    let gen_dir = TempDir::new("upload-gen");
+    let gen_ws = gen_dir.path().join("gen");
+    std::fs::create_dir_all(&gen_ws).unwrap();
+    let (mut gen_guard, gen_addr, _) = spawn_serve(&gen_dir, &["--listen", "127.0.0.1:0", "--no-token", "--dir", gen_ws.to_str().unwrap()], &[]);
+
+    assert_eq!(
+        http_post_json(gen_addr, "/api/v1/execute", None, &json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}}), &[])
+            .status,
+        200
+    );
+    assert_eq!(http_post_json(gen_addr, "/api/v1/files/save", None, &json!({"path": "box.sc"}), &[]).status, 200);
+    let sc_bytes = std::fs::read(gen_ws.join("box.sc")).unwrap();
+    let stl_bytes = http_get(gen_addr, "/api/v1/export?format=stl", None, &[]).body;
+    let step_bytes = http_get(gen_addr, "/api/v1/export?format=step", None, &[]).body;
+    assert!(!stl_bytes.is_empty());
+    assert!(String::from_utf8_lossy(&step_bytes).contains("ISO-10303-21;"));
+    drop(gen_guard.0.take());
+
+    // 2. Omitting --dir without --in defaults data_dir to current_dir(), so GET /api/v1/files and POST /api/v1/files/open work.
+    let cwd_dir = TempDir::new("default-cwd");
+    let cwd_ws = cwd_dir.path().join("cwd_workspace");
+    std::fs::create_dir_all(&cwd_ws).unwrap();
+    std::fs::write(cwd_ws.join("cwd_box.sc"), &sc_bytes).unwrap();
+
+    let (mut cwd_guard, cwd_addr, _) = spawn_serve_in_dir(&cwd_dir, Some(&cwd_ws), &["--listen", "127.0.0.1:0", "--no-token"], &[]);
+    let cwd_files = http_get(cwd_addr, "/api/v1/files", None, &[]);
+    assert_eq!(cwd_files.status, 200, "{}", cwd_files.text());
+    let cwd_files_json = cwd_files.json();
+    assert_eq!(PathBuf::from(cwd_files_json["root"].as_str().unwrap()), std::fs::canonicalize(&cwd_ws).unwrap());
+    assert!(cwd_files_json["files"].as_array().unwrap().iter().any(|f| f["path"] == "cwd_box.sc"));
+
+    let open_cwd = http_post_json(cwd_addr, "/api/v1/files/open", None, &json!({"path": "cwd_box.sc"}), &[]);
+    assert_eq!(open_cwd.status, 200, "{}", open_cwd.text());
+    assert_eq!(open_cwd.json()["opened"], "cwd_box.sc");
+    let cwd_state = http_get(cwd_addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(cwd_state["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(cwd_state["bodies"][0]["bounds"]["max"], json!([30.0, 20.0, 10.0]));
+    drop(cwd_guard.0.take());
+
+    // 3. Omitting --dir with --in defaults data_dir to the parent directory of --in.
+    let in_dir = TempDir::new("default-in");
+    let models_dir = in_dir.path().join("models");
+    let other_cwd = in_dir.path().join("other_cwd");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&other_cwd).unwrap();
+    let starter_path = models_dir.join("starter.sc");
+    std::fs::write(&starter_path, &sc_bytes).unwrap();
+    std::fs::write(models_dir.join("sibling.stl"), &stl_bytes).unwrap();
+
+    let (mut in_guard, in_addr, _) =
+        spawn_serve_in_dir(&in_dir, Some(&other_cwd), &["--listen", "127.0.0.1:0", "--no-token", "--in", starter_path.to_str().unwrap()], &[]);
+    let in_files = http_get(in_addr, "/api/v1/files", None, &[]);
+    assert_eq!(in_files.status, 200, "{}", in_files.text());
+    let in_files_json = in_files.json();
+    assert_eq!(PathBuf::from(in_files_json["root"].as_str().unwrap()), std::fs::canonicalize(&models_dir).unwrap());
+    let listed: Vec<&str> = in_files_json["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(listed.contains(&"starter.sc") && listed.contains(&"sibling.stl"), "{listed:?}");
+
+    let open_sibling = http_post_json(in_addr, "/api/v1/files/open", None, &json!({"path": "sibling.stl"}), &[]);
+    assert_eq!(open_sibling.status, 200, "{}", open_sibling.text());
+    assert_eq!(open_sibling.json()["opened"], "sibling.stl");
+    drop(in_guard.0.take());
+
+    // 4. POST /api/v1/files/upload opens .stl, .step, and .sc directly in the live session without saving anything to --dir.
+    let upload_dir = TempDir::new("upload-live");
+    let upload_ws = upload_dir.path().join("empty_ws");
+    std::fs::create_dir_all(&upload_ws).unwrap();
+    let (_guard, addr, _) = spawn_serve(&upload_dir, &["--listen", "127.0.0.1:0", "--no-token", "--dir", upload_ws.to_str().unwrap()], &[]);
+    let mut sse = open_sse(addr, None);
+
+    // Upload STL
+    let up_stl = http_post_bytes(addr, "/api/v1/files/upload?name=uploaded_mesh.stl", None, &stl_bytes, &[]);
+    assert_eq!(up_stl.status, 200, "{}", up_stl.text());
+    let up_stl_json = up_stl.json();
+    assert_eq!(up_stl_json["opened"], "uploaded_mesh.stl");
+    assert_eq!(up_stl_json["design_name"], "uploaded_mesh");
+    let rev_stl = up_stl_json["revision"].as_u64().unwrap();
+    assert_eq!(rev_stl, 2);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_stl);
+
+    let state_stl = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state_stl["design_name"], "uploaded_mesh");
+    assert_eq!(state_stl["bodies"].as_array().unwrap().len(), 1);
+    let scene_stl = http_get(addr, "/api/v1/scene", None, &[]).json();
+    assert_eq!(scene_stl["bodies"].as_array().unwrap().len(), 1);
+    assert!(!scene_stl["bodies"][0]["positions"].as_array().unwrap().is_empty());
+
+    // Upload STEP
+    let up_step = http_post_bytes(addr, "/api/v1/files/upload?name=uploaded%20bracket.step", None, &step_bytes, &[]);
+    assert_eq!(up_step.status, 200, "{}", up_step.text());
+    let up_step_json = up_step.json();
+    assert_eq!(up_step_json["opened"], "uploaded bracket.step");
+    assert_eq!(up_step_json["design_name"], "uploaded bracket");
+    let rev_step = up_step_json["revision"].as_u64().unwrap();
+    assert!(rev_step > rev_stl);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_step);
+
+    let state_step = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state_step["design_name"], "uploaded bracket");
+    assert_eq!(state_step["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(state_step["bodies"][0]["bounds"]["max"], json!([30.0, 20.0, 10.0]));
+    let scene_step = http_get(addr, "/api/v1/scene", None, &[]).json();
+    assert_eq!(scene_step["bodies"].as_array().unwrap().len(), 1);
+    assert!(!scene_step["bodies"][0]["positions"].as_array().unwrap().is_empty());
+    assert!(!scene_step["bodies"][0]["edges"].as_array().unwrap().is_empty());
+
+    // Upload .sc (remains unsaved in memory, does not retain temp path)
+    let up_sc = http_post_bytes(addr, "/api/v1/files/upload?name=uploaded_part.sc", None, &sc_bytes, &[]);
+    assert_eq!(up_sc.status, 200, "{}", up_sc.text());
+    let up_sc_json = up_sc.json();
+    assert_eq!(up_sc_json["opened"], "uploaded_part.sc");
+    let rev_sc = up_sc_json["revision"].as_u64().unwrap();
+    assert!(rev_sc > rev_step);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_sc);
+    assert_eq!(http_get(addr, "/api/v1/state", None, &[]).json()["bodies"][0]["bounds"]["max"], json!([30.0, 20.0, 10.0]));
+    assert_eq!(http_post_json(addr, "/api/v1/files/save", None, &json!({}), &[]).status, 400);
+
+    // Nothing was saved into --dir.
+    assert_eq!(http_get(addr, "/api/v1/files", None, &[]).json()["files"].as_array().unwrap().len(), 0);
+    assert_eq!(std::fs::read_dir(&upload_ws).unwrap().count(), 0);
+
+    // Invalid upload filenames, extensions, and empty/corrupt bodies return 400 and leave session revision unchanged.
+    for bad_query in ["", "?name=", "?name=../evil.stl", "?name=sub/evil.stl", "?name=.hidden.stl", "?name=notes.txt"] {
+        let r = http_post_bytes(addr, &format!("/api/v1/files/upload{bad_query}"), None, &stl_bytes, &[]);
+        assert_eq!(r.status, 400, "upload `{bad_query}` got {} {}", r.status, r.text());
+    }
+    assert_eq!(http_post_bytes(addr, "/api/v1/files/upload?name=empty.stl", None, b"", &[]).status, 400);
+    assert_eq!(http_post_bytes(addr, "/api/v1/files/upload?name=corrupt.step", None, b"not-a-step-file", &[]).status, 400);
+    assert_eq!(http_get(addr, "/api/v1/state", None, &[]).json()["revision"], rev_sc);
 }

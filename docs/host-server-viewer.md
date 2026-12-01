@@ -98,7 +98,7 @@ solidcraft-cli serve [--in DESIGN.sc|SCRIPT.json] [--dir FOLDER] [--listen 127.0
 | Flag | Purpose |
 |---|---|
 | `--in FILE` | Starting design (`.sc`), STEP file, or command script to load into the warm session. |
-| `--dir FOLDER` | Workspace folder on the host where design files can be opened and saved. |
+| `--dir FOLDER` | Workspace folder on the host where design files can be opened and saved (defaults to the parent folder of `--in`, or the current working directory when `--in` is omitted). |
 | `--listen ADDR` | Address and port to bind (default `127.0.0.1:8787`). |
 | `--token-file FILE` | Read the required Bearer token (`>= 32` characters) from `FILE` instead of `SOLIDCRAFT_SERVE_TOKEN`. |
 | `--no-token` | Disable Bearer token authentication (allowed on loopback bind addresses only). |
@@ -204,11 +204,7 @@ The browser UI served at `/` is a single self-contained HTML document (`viewer.h
 external CDN scripts, fonts, or build step:
 
 - **Desktop-style Top Menu Bar**:
-  - **File**: **New Design** (`POST /api/v1/files/new`), **Open from Host Folder…** (modal backed
-    by `GET /api/v1/files` and `POST /api/v1/files/open`), **Save** (`POST /api/v1/files/save`),
-    **Save As…** (relative path inside the host workspace), **Export** (**STEP**, **STL**, **3MF**,
-    **OBJ** via `GET /api/v1/export?format=...` with the `Authorization: Bearer` header and Blob
-    download), and **Token / Auth…**.
+  - **File**: **New Design** (`POST /api/v1/files/new`), **Open / Import Local File…** (browser file picker posting raw bytes directly to `POST /api/v1/files/upload?name=...` without saving to disk), **Open from Host Folder…** (modal backed by `GET /api/v1/files` and `POST /api/v1/files/open`), **Save** (`POST /api/v1/files/save`), **Save As…** (relative path inside the host workspace), **Export** (**STEP**, **STL**, **3MF**, **OBJ** via `GET /api/v1/export?format=...` with the `Authorization: Bearer` header and Blob download), and **Token / Auth…**.
   - **Edit**: **Undo** (`edit.undo`, `Ctrl+Z`), **Redo** (`edit.redo`, `Ctrl+Y`), **Add Parameter…**
     (`parameters.add`), and **Command Palette…** (`Ctrl+K`).
   - **View**: standard camera presets (**Isometric**, **Front**, **Back**, **Top**, **Bottom**,
@@ -243,9 +239,13 @@ external CDN scripts, fonts, or build step:
   - Pressing `Ctrl+K` (or clicking **Commands (Ctrl+K)**) opens the **Command Palette** to search
     and launch any command from `GET /api/v1/commands` with keyboard navigation.
 - **Host Folder Open / Save As Modal**:
-  - Lists design files under the host `--dir` root via `GET /api/v1/files` with live filename/path
-    filtering, file sizes, and timestamps; clicking a row opens the design (`POST /api/v1/files/open`),
-    and the **Save As** bar saves to a relative host path (`POST /api/v1/files/save`).
+  - Lists design and CAD files under the host workspace folder (from `--dir`, defaulting to the
+    parent of `--in` or the server working directory) via `GET /api/v1/files` with live
+    filename/path filtering, file sizes, and timestamps.
+  - In **Open** mode, clicking a row opens the design (`POST /api/v1/files/open`) or clicking
+    **Open / Import Local File…** opens a file from the user's browser without saving to the host
+    folder (`POST /api/v1/files/upload?name=...`); the **Save As** bar is shown only in **Save As**
+    mode (`POST /api/v1/files/save`).
 - **Left collapsible inspector**:
   - **Bodies**: colour swatch, opacity, and visibility toggle (`browser.visibility`).
   - **Feature Timeline**: feature names, kinds, suppression state, and inline error diagnostics.
@@ -281,6 +281,7 @@ is active.
 | `GET /api/v1/files` | — | `200 OK` `{"root": "...", "files": [{path, name, size, modified_ms}]}` |
 | `POST /api/v1/files/new` | `{}` | `200 OK` `{"revision": N, "design_name": "..."}` |
 | `POST /api/v1/files/open` | `{"path": "..."}` | `200 OK` `{"opened": "...", "revision": N, "design_name": "..."}` |
+| `POST /api/v1/files/upload` | `?name=<filename>` + raw binary body (up to 64 MiB; `.sc`, `.solidcraft`, `.json`, `.step`, `.stp`, `.stl`, `.3mf`, `.obj`, `.gltf`, `.glb`) | `200 OK` `{"opened": "...", "revision": N, "design_name": "..."}` |
 | `POST /api/v1/files/save` | `{"path"?: "..."}` | `200 OK` `{"saved": "...", "revision": N}` |
 | `GET /api/v1/export` | `?format=step\|stl\|3mf\|obj` | `200 OK` binary file download |
 | `GET /api/v1/agents` | — | `200 OK` `{active_id, agents: [{id, name, kind, installed, login, program, args, api_url, model, api_key_env, install_hint}]}` |
@@ -332,6 +333,10 @@ is active.
   `solidcraft-cli serve` to loopback and expose it through an HTTPS reverse proxy or Tailscale
   Serve so the Bearer token is encrypted in transit.
 - **File path scoping**: host file commands (`doc.open`, `file.save`, `file.export`) are confined
-  to the workspace scope (`--dir` and the design's allowed directory).
+  to the workspace scope (`--dir`, defaulting to the parent of `--in` or the server working
+  directory, and the design's allowed directory). `POST /api/v1/files/upload` validates a plain
+  basename with an allowed CAD/design extension, stages the payload in a private temporary folder
+  cleaned up immediately via RAII, and keeps the opened/imported model unsaved in memory without
+  writing to the workspace folder.
 - **Serialized session access**: concurrent HTTP, agent, and `/mcp` operations serialize through
   the host session so geometry state and undo history stay consistent.

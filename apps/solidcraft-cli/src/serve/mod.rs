@@ -25,11 +25,11 @@ use solidcraft_mcp::Options as McpOptions;
 
 use agent::{AgentConfig, AgentHandle, AgentMode, ApprovalMode};
 use http::{
-    CorsPolicy, HeadError, MAX_BODY_BYTES, McpPostFormat, ResponseMeta, TimedStream, close_stream, is_json_content_type, negotiate_mcp_post_format,
-    read_request_body, read_request_head, write_bytes, write_empty, write_json, write_mcp_sse_single, write_sse_comment, write_sse_event,
-    write_sse_headers, write_unauthorized,
+    CorsPolicy, HeadError, MAX_BODY_BYTES, MAX_UPLOAD_BODY_BYTES, McpPostFormat, ResponseMeta, TimedStream, close_stream, is_json_content_type,
+    negotiate_mcp_post_format, read_request_body, read_request_head, write_bytes, write_empty, write_json, write_mcp_sse_single, write_sse_comment,
+    write_sse_event, write_sse_headers, write_unauthorized,
 };
-use session::{EngineHandle, EngineInit, SceneResponse, SnapshotQuery, spawn_engine};
+use session::{EngineHandle, EngineInit, SceneResponse, SnapshotQuery, default_data_dir, spawn_engine, validate_upload_filename};
 
 const TOKEN_ENV: &str = "SOLIDCRAFT_SERVE_TOKEN";
 const MIN_TOKEN_LEN: usize = 32;
@@ -430,9 +430,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         mcp_options.compact = true;
     }
 
+    let work_dir = parsed.dir.clone().unwrap_or_else(|| default_data_dir(parsed.input_path.as_deref()));
+
     let (engine, engine_thread) = spawn_engine(EngineInit {
         input_path: parsed.input_path,
-        dir: parsed.dir.clone(),
+        dir: parsed.dir,
         param_check: parsed.param_check,
         render_gpu: parsed.render_gpu,
         mcp_options,
@@ -463,7 +465,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             api_key_env: parsed.api_key_env,
             agent_cmd: parsed.agent_cmd,
             agent_args: parsed.agent_args,
-            work_dir: parsed.dir,
+            work_dir: Some(work_dir),
             mcp_url,
             mcp_token: raw_token,
         },
@@ -636,12 +638,13 @@ fn handle_connection(stream: TcpStream, shared: &ServerShared) {
             break;
         }
 
-        let Some(body) = read_request_body(&head, &mut reader, &mut writer, MAX_BODY_BYTES, cors) else {
+        let max_body = if head.method == "POST" && head.path == "/api/v1/files/upload" { MAX_UPLOAD_BODY_BYTES } else { MAX_BODY_BYTES };
+        let Some(body) = read_request_body(&head, &mut reader, &mut writer, max_body, cors) else {
             break;
         };
 
         let meta = ResponseMeta::new(keep_alive, cors);
-        let keep = dispatch_request(&head, &body, &mut writer, shared, meta);
+        let keep = dispatch_request(&head, body, &mut writer, shared, meta);
         if !keep || !keep_alive {
             break;
         }
@@ -678,7 +681,7 @@ fn serve_sse(mut writer: TcpStream, shared: &ServerShared, cors: Option<&str>) {
     }
 }
 
-fn dispatch_request(head: &http::RequestHead, body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
+fn dispatch_request(head: &http::RequestHead, body: Vec<u8>, writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
     match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/") => write_bytes(writer, 200, "OK", "text/html; charset=utf-8", viewer::INDEX_HTML.as_bytes(), &meta).is_ok(),
         ("GET", "/api/v1/health") => write_json(writer, 200, "OK", &json!({"ok": true}), &meta).is_ok(),
@@ -712,18 +715,18 @@ fn dispatch_request(head: &http::RequestHead, body: &[u8], writer: &mut TcpStrea
         },
         ("GET", "/api/v1/agents") => write_json(writer, 200, "OK", &shared.agent.list_agents(), &meta).is_ok(),
         ("POST", "/api/v1/agents/rescan") => write_json(writer, 200, "OK", &shared.agent.rescan_agents(), &meta).is_ok(),
-        ("POST", "/api/v1/agents/select") => handle_agents_select(body, writer, shared, meta),
+        ("POST", "/api/v1/agents/select") => handle_agents_select(&body, writer, shared, meta),
         ("GET", "/api/v1/chat/history") => {
             let history = shared.agent.history_json();
             write_json(writer, 200, "OK", &history, &meta).is_ok()
         }
-        ("POST", "/api/v1/chat") => handle_chat_post(body, writer, shared, meta),
+        ("POST", "/api/v1/chat") => handle_chat_post(&body, writer, shared, meta),
         ("POST", "/api/v1/chat/stop") => {
             shared.agent.stop();
             write_json(writer, 200, "OK", &json!({"stopped": true}), &meta).is_ok()
         }
-        ("POST", "/api/v1/chat/approve") => handle_chat_approve(body, writer, shared, meta),
-        ("POST", "/api/v1/execute") => handle_execute(body, writer, shared, meta),
+        ("POST", "/api/v1/chat/approve") => handle_chat_approve(&body, writer, shared, meta),
+        ("POST", "/api/v1/execute") => handle_execute(&body, writer, shared, meta),
         ("GET", "/api/v1/commands") => match shared.engine.commands_json() {
             Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
             Err(e) => write_json(writer, 500, "Internal Server Error", &json!({"error": e}), &meta).is_ok(),
@@ -736,10 +739,11 @@ fn dispatch_request(head: &http::RequestHead, body: &[u8], writer: &mut TcpStrea
             Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
             Err(e) => write_json(writer, 400, "Bad Request", &json!({"error": e}), &meta).is_ok(),
         },
-        ("POST", "/api/v1/files/open") => handle_files_open(body, writer, shared, meta),
-        ("POST", "/api/v1/files/save") => handle_files_save(body, writer, shared, meta),
+        ("POST", "/api/v1/files/open") => handle_files_open(&body, writer, shared, meta),
+        ("POST", "/api/v1/files/upload") => handle_files_upload(head, body, writer, shared, meta),
+        ("POST", "/api/v1/files/save") => handle_files_save(&body, writer, shared, meta),
         ("GET", "/api/v1/export") => handle_export(head, writer, shared, meta),
-        (_, "/mcp") => handle_mcp(head, body, writer, shared, meta),
+        (_, "/mcp") => handle_mcp(head, &body, writer, shared, meta),
         (_, path) if is_known_route(path) => {
             let allow = allowed_methods(path);
             let meta = meta.with_allow(allow);
@@ -769,6 +773,7 @@ fn is_known_route(path: &str) -> bool {
             | "/api/v1/files"
             | "/api/v1/files/new"
             | "/api/v1/files/open"
+            | "/api/v1/files/upload"
             | "/api/v1/files/save"
             | "/api/v1/export"
             | "/mcp"
@@ -796,6 +801,7 @@ fn allowed_methods(path: &str) -> &'static str {
         | "/api/v1/execute"
         | "/api/v1/files/new"
         | "/api/v1/files/open"
+        | "/api/v1/files/upload"
         | "/api/v1/files/save" => "POST",
         "/mcp" => "POST, DELETE",
         _ => "",
@@ -894,6 +900,21 @@ fn handle_files_open(body: &[u8], writer: &mut TcpStream, shared: &ServerShared,
         return write_json(writer, 400, "Bad Request", &json!({"error": "`path` must be a non-empty string"}), &meta).is_ok();
     };
     match shared.engine.open_file(path) {
+        Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
+        Err(msg) => write_file_error(writer, &msg, &meta),
+    }
+}
+
+fn handle_files_upload(head: &http::RequestHead, body: Vec<u8>, writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
+    let filename = head.query_params().into_iter().find(|(k, _)| k == "name").map(|(_, v)| v).unwrap_or_default();
+    let valid_name = match validate_upload_filename(&filename) {
+        Ok(name) => name,
+        Err(msg) => return write_file_error(writer, &msg, &meta),
+    };
+    if body.is_empty() {
+        return write_file_error(writer, "uploaded file must not be empty", &meta);
+    }
+    match shared.engine.upload_file(&valid_name, body) {
         Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
         Err(msg) => write_file_error(writer, &msg, &meta),
     }

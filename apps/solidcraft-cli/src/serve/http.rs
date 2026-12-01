@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use solidcraft_mcp::http::{is_loopback_host_port, is_loopback_origin};
 
 pub const MAX_BODY_BYTES: usize = 16 << 20;
+pub const MAX_UPLOAD_BODY_BYTES: usize = 64 << 20;
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;

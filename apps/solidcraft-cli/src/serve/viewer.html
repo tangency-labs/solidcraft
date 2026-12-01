@@ -1971,6 +1971,13 @@ button.badge:hover:not(:disabled) {
   white-space: nowrap;
 }
 
+.files-root-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .files-list {
   max-height: 250px;
   overflow-y: auto;
@@ -2095,6 +2102,9 @@ button.badge:hover:not(:disabled) {
           <div class="menu-dropdown" role="menu">
             <button type="button" class="menu-entry" data-action="file.new">
               <span class="menu-entry-label">New Design</span>
+            </button>
+            <button type="button" class="menu-entry" data-action="file.upload">
+              <span class="menu-entry-label">Open / Import Local File…</span>
             </button>
             <button type="button" class="menu-entry" data-action="file.open">
               <span class="menu-entry-label">Open from Host Folder…</span>
@@ -2425,8 +2435,12 @@ button.badge:hover:not(:disabled) {
     <div class="modal-body">
       <div class="files-root-bar">
         <span class="files-root-path" id="files-root-path">Host folder: —</span>
-        <button type="button" id="btn-files-refresh" class="icon-btn-compact" title="Reload host folder listing">Refresh</button>
+        <div class="files-root-actions">
+          <button type="button" id="btn-files-upload" class="icon-btn-compact primary" title="Open or import a local CAD/design file without saving">Open / Import Local File…</button>
+          <button type="button" id="btn-files-refresh" class="icon-btn-compact" title="Reload host folder listing">Refresh</button>
+        </div>
       </div>
+      <input id="file-upload-input" type="file" accept=".sc,.solidcraft,.json,.step,.stp,.stl,.3mf,.obj,.gltf,.glb" style="display:none">
       <label>
         Filter files
         <input id="files-filter-input" type="text" placeholder="Filter by filename or path…" autocomplete="off">
@@ -2624,6 +2638,7 @@ button.badge:hover:not(:disabled) {
     paletteSelectedIdx: 0,
     hostFilesRoot: "",
     hostFiles: [],
+    filesModalMode: "open",
     scene: null,
     sceneEtag: null,
     sceneRevision: -1,
@@ -2725,6 +2740,8 @@ button.badge:hover:not(:disabled) {
     filesModal: document.getElementById("files-modal"),
     filesModalTitle: document.getElementById("files-modal-title"),
     filesRootPath: document.getElementById("files-root-path"),
+    btnFilesUpload: document.getElementById("btn-files-upload"),
+    fileUploadInput: document.getElementById("file-upload-input"),
     btnFilesRefresh: document.getElementById("btn-files-refresh"),
     filesFilterInput: document.getElementById("files-filter-input"),
     filesList: document.getElementById("files-list"),
@@ -3760,6 +3777,9 @@ button.badge:hover:not(:disabled) {
       case "file.new":
         newDesign().catch(function (err) { showToast("New design failed: " + err.message, "err"); });
         break;
+      case "file.upload":
+        triggerLocalFileUpload();
+        break;
       case "file.open":
         openFilesModal("open");
         break;
@@ -3879,7 +3899,9 @@ button.badge:hover:not(:disabled) {
       empty.className = "empty-note";
       empty.textContent = appState.hostFiles.length
         ? "No host files match the filter."
-        : "No design files found in host folder. Use Save As below to save one.";
+        : (appState.filesModalMode === "save"
+          ? "No design files found in host folder. Use Save As below to save one."
+          : "No design files found in host folder. Use Open / Import Local File… above to open a file from this computer.");
       el.filesList.appendChild(empty);
       return;
     }
@@ -3979,15 +4001,59 @@ button.badge:hover:not(:disabled) {
     }
   }
 
+  function triggerLocalFileUpload() {
+    el.fileUploadInput.value = "";
+    el.fileUploadInput.click();
+  }
+
+  async function uploadLocalFile(file) {
+    if (!file) return;
+    setFilesModalError("");
+    el.btnFilesUpload.disabled = true;
+    try {
+      const buf = await file.arrayBuffer();
+      const data = await apiJson("/api/v1/files/upload?name=" + encodeURIComponent(file.name), {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: buf
+      });
+      appState.hasAutoFitted = false;
+      appState.sceneEtag = null;
+      if (data && typeof data.revision === "number") {
+        appState.revision = data.revision;
+      }
+      if (data && data.design_name) {
+        appState.designName = data.design_name;
+      }
+      closeFilesModal();
+      await Promise.all([fetchState(false), refreshViewportData()]);
+      fitCameraToScene(true);
+      showToast("Opened " + (data && data.opened ? data.opened : file.name), "ok");
+    } catch (err) {
+      if (!/Unauthorized/.test(err.message)) {
+        if (el.filesModal.classList.contains("open")) {
+          setFilesModalError("Open failed: " + err.message);
+        }
+        showToast("Open failed: " + err.message, "err");
+      }
+    } finally {
+      el.btnFilesUpload.disabled = false;
+    }
+  }
+
   function openFilesModal(mode) {
+    const isSave = mode === "save";
+    appState.filesModalMode = isSave ? "save" : "open";
     setFilesModalError("");
     el.filesFilterInput.value = "";
     el.filesSaveInput.value = ((appState.designName || "design").replace(/[^a-zA-Z0-9._-]+/g, "_") + ".sc");
-    el.filesModalTitle.textContent = mode === "save" ? "Save Design As — Host Folder" : "Open / Save Design — Host Folder";
+    el.filesSaveForm.style.display = isSave ? "flex" : "none";
+    el.btnFilesUpload.style.display = isSave ? "none" : "";
+    el.filesModalTitle.textContent = isSave ? "Save Design As — Host Folder" : "Open Design — Host Folder";
     el.filesModal.classList.add("open");
     fetchHostFiles();
     setTimeout(function () {
-      if (mode === "save") {
+      if (isSave) {
         el.filesSaveInput.focus();
         el.filesSaveInput.select();
       } else {
@@ -6892,6 +6958,13 @@ button.badge:hover:not(:disabled) {
     el.btnFilesCancel.addEventListener("click", closeFilesModal);
     el.filesModal.addEventListener("click", function (ev) {
       if (ev.target === el.filesModal) closeFilesModal();
+    });
+    el.btnFilesUpload.addEventListener("click", triggerLocalFileUpload);
+    el.fileUploadInput.addEventListener("change", function () {
+      const file = el.fileUploadInput.files && el.fileUploadInput.files[0];
+      if (file) {
+        uploadLocalFile(file);
+      }
     });
     el.btnFilesRefresh.addEventListener("click", function () {
       fetchHostFiles();

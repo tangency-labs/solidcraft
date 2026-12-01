@@ -92,6 +92,7 @@ enum EngineJob {
     Commands { reply: Sender<Value> },
     ListFiles { reply: Sender<Result<Value, String>> },
     OpenFile { rel_path: String, reply: Sender<Result<Value, String>> },
+    UploadFile { filename: String, bytes: Vec<u8>, reply: Sender<Result<Value, String>> },
     SaveFile { rel_path: Option<String>, reply: Sender<Result<Value, String>> },
     NewDesign { reply: Sender<Result<Value, String>> },
     ExportBytes { format: String, reply: Sender<Result<(String, &'static str, Vec<u8>), String>> },
@@ -174,6 +175,12 @@ impl EngineHandle {
         rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
     }
 
+    pub fn upload_file(&self, filename: &str, bytes: Vec<u8>) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::UploadFile { filename: filename.to_string(), bytes, reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
+    }
+
     pub fn save_file(&self, rel_path: Option<&str>) -> Result<Value, String> {
         let (reply, rx) = mpsc::channel();
         self.tx.send(EngineJob::SaveFile { rel_path: rel_path.map(str::to_string), reply }).map_err(|_| "engine thread stopped".to_string())?;
@@ -250,6 +257,24 @@ pub struct EngineInit {
     pub mcp_options: McpOptions,
 }
 
+pub(crate) fn default_data_dir(input_path: Option<&str>) -> PathBuf {
+    if let Some(raw) = input_path {
+        let p = Path::new(raw);
+        let abs = if p.is_absolute() {
+            Some(p.to_path_buf())
+        } else {
+            std::fs::canonicalize(p).ok().or_else(|| std::env::current_dir().ok().map(|cwd| cwd.join(p)))
+        };
+        if let Some(parent) = abs.as_deref().and_then(Path::parent)
+            && !parent.as_os_str().is_empty()
+            && parent.is_dir()
+        {
+            return parent.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 pub fn spawn_engine(init: EngineInit) -> Result<(EngineHandle, JoinHandle<()>), String> {
     crate::install_renderer();
     let mut session = match &init.input_path {
@@ -265,12 +290,13 @@ pub fn spawn_engine(init: EngineInit) -> Result<(EngineHandle, JoinHandle<()>), 
         session.register_render_job_host(host).map_err(|e| e.to_string())?;
     }
 
-    let data_dir = match init.dir.as_ref() {
-        Some(d) => Some(std::fs::canonicalize(d).map_err(|e| format!("serve: --dir {}: {e}", d.display()))?),
-        None => None,
-    };
-    let allowed: Vec<PathBuf> = init.dir.into_iter().collect();
-    let scope = solidcraft_mcp::agent_scope(allowed).with_design(session.path.as_deref());
+    let explicit_dir = init.dir.is_some();
+    let raw_dir = init.dir.unwrap_or_else(|| default_data_dir(init.input_path.as_deref()));
+    let data_dir = std::fs::canonicalize(&raw_dir).map_err(|e| format!("serve: --dir {}: {e}", raw_dir.display()))?;
+    let mut scope = solidcraft_mcp::agent_scope([data_dir.clone()]).with_design(session.path.as_deref());
+    if !explicit_dir {
+        scope = scope.without_hidden();
+    }
     let sse = Arc::new(SseBus::default());
     let (tx, rx) = mpsc::channel::<EngineJob>();
 
@@ -289,7 +315,7 @@ struct EngineState {
     headless: Rc<RefCell<Headless>>,
     mcp_server: McpServer,
     scope: PathScope,
-    data_dir: Option<PathBuf>,
+    data_dir: PathBuf,
     mcp_options: McpOptions,
     serve_revision: u64,
     last_fingerprint: (String, u64, u64),
@@ -334,14 +360,7 @@ impl EngineState {
     }
 }
 
-fn run_engine_loop(
-    session: Session,
-    scope: PathScope,
-    data_dir: Option<PathBuf>,
-    mcp_options: McpOptions,
-    rx: Receiver<EngineJob>,
-    sse: Arc<SseBus>,
-) {
+fn run_engine_loop(session: Session, scope: PathScope, data_dir: PathBuf, mcp_options: McpOptions, rx: Receiver<EngineJob>, sse: Arc<SseBus>) {
     let mut headless = Headless::new(session);
     let initial_drev = headless.session.design_revision();
     let initial_fp = (headless.session.document_id.clone(), headless.session.revision, initial_drev);
@@ -418,11 +437,15 @@ fn run_engine_loop(
                 let _ = reply.send(val);
             }
             EngineJob::ListFiles { reply } => {
-                let res = list_files(state.data_dir.as_deref());
+                let res = list_files(&state.data_dir);
                 let _ = reply.send(res);
             }
             EngineJob::OpenFile { rel_path, reply } => {
                 let res = open_file(&mut state, &rel_path);
+                let _ = reply.send(res);
+            }
+            EngineJob::UploadFile { filename, bytes, reply } => {
+                let res = upload_file(&mut state, &filename, &bytes);
                 let _ = reply.send(res);
             }
             EngineJob::SaveFile { rel_path, reply } => {
@@ -974,8 +997,7 @@ fn collect_files_in_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Val
     Ok(())
 }
 
-fn list_files(data_dir: Option<&Path>) -> Result<Value, String> {
-    let root = data_dir.ok_or_else(|| "no --dir workspace folder configured".to_string())?;
+fn list_files(root: &Path) -> Result<Value, String> {
     let mut files = Vec::new();
     collect_files_in_dir(root, root, 0, &mut files)?;
     Ok(json!({
@@ -985,8 +1007,8 @@ fn list_files(data_dir: Option<&Path>) -> Result<Value, String> {
 }
 
 fn open_file(state: &mut EngineState, rel_path: &str) -> Result<Value, String> {
-    let root = state.data_dir.as_deref().ok_or_else(|| "no --dir workspace folder configured".to_string())?;
-    let (abs_path, norm_rel) = resolve_in_data_dir(root, rel_path, true)?;
+    let root = state.data_dir.clone();
+    let (abs_path, norm_rel) = resolve_in_data_dir(&root, rel_path, true)?;
     let abs_str = abs_path.to_string_lossy().into_owned();
     let scope_now = state.current_scope();
     vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("doc.open", &json!({ "path": abs_str })).map_err(|e| e.to_string()))?;
@@ -999,13 +1021,82 @@ fn open_file(state: &mut EngineState, rel_path: &str) -> Result<Value, String> {
     }))
 }
 
+pub(crate) fn validate_upload_filename(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("`name` query parameter must be a non-empty filename".to_string());
+    }
+    if name.contains('\0') || name.contains('/') || name.contains('\\') {
+        return Err("filename must be a basename without path separators".to_string());
+    }
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("filename must not contain control characters".to_string());
+    }
+    if name == "." || name == ".." || name.starts_with('.') {
+        return Err("hidden or relative filenames are not allowed".to_string());
+    }
+    let path = Path::new(name);
+    let mut comps = path.components();
+    if !matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None)) {
+        return Err("filename must be a plain basename".to_string());
+    }
+    if path.file_stem().is_none_or(|s| s.is_empty()) {
+        return Err("filename must have a non-empty stem".to_string());
+    }
+    if !is_cad_or_design_extension(path) {
+        return Err("unsupported file extension (expected .sc, .solidcraft, .json, .step, .stp, .stl, .3mf, .obj, .gltf, or .glb)".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn upload_file(state: &mut EngineState, raw_name: &str, bytes: &[u8]) -> Result<Value, String> {
+    static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let filename = validate_upload_filename(raw_name)?;
+    if bytes.is_empty() {
+        return Err("uploaded file must not be empty".to_string());
+    }
+
+    let base_dir = solidcraft_mcp::scratch_dir().unwrap_or_else(vfs::temp_dir);
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = base_dir.join(format!("upload-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("failed to create upload directory: {e}"))?;
+    let guard = TempDirGuard(temp_dir.clone());
+
+    let temp_file = temp_dir.join(&filename);
+    std::fs::write(&temp_file, bytes).map_err(|e| format!("failed to write uploaded file: {e}"))?;
+    let temp_file_str = temp_file.to_string_lossy().into_owned();
+
+    let scope_now = state.current_scope().with_design_folder(&temp_dir);
+    vfs::scoped(Some(scope_now), || {
+        state.headless.borrow_mut().session.execute("doc.open", &json!({ "path": temp_file_str })).map_err(|e| e.to_string())
+    })?;
+
+    {
+        let mut h = state.headless.borrow_mut();
+        // Keep the uploaded model unsaved in memory rather than pointing at the deleted temp file.
+        h.session.path = None;
+        h.session.disk = None;
+    }
+
+    drop(guard);
+
+    let rev = state.bump_revision();
+    let design_name = state.headless.borrow().session.doc.name.clone();
+    Ok(json!({
+        "opened": filename,
+        "revision": rev,
+        "design_name": design_name,
+    }))
+}
+
 fn save_file(state: &mut EngineState, rel_path: Option<&str>) -> Result<Value, String> {
-    let root = state.data_dir.as_deref().ok_or_else(|| "no --dir workspace folder configured".to_string())?;
+    let root = state.data_dir.clone();
     let scope_now = state.current_scope();
 
     let (cmd, params, norm_rel) = match rel_path {
         Some(raw) => {
-            let (abs_path, norm_rel) = resolve_in_data_dir(root, raw, false)?;
+            let (abs_path, norm_rel) = resolve_in_data_dir(&root, raw, false)?;
             if let Some(parent) = abs_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("cannot create parent folder: {e}"))?;
             }
@@ -1021,7 +1112,7 @@ fn save_file(state: &mut EngineState, rel_path: Option<&str>) -> Result<Value, S
             } else {
                 std::fs::canonicalize(&current).map(|p| p.to_string_lossy().into_owned()).unwrap_or(current)
             };
-            let (_abs_path, norm_rel) = resolve_in_data_dir(root, &current_abs, false)?;
+            let (_abs_path, norm_rel) = resolve_in_data_dir(&root, &current_abs, false)?;
             ("file.save", json!({}), norm_rel)
         }
     };
