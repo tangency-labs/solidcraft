@@ -176,12 +176,12 @@ pub(crate) fn booleans(app: &SolveApp) -> Vec<Item> {
 
 thread_local! {
     /// The last face middle worked out, with the model state it was measured in.
-    static FACE_MIDDLE: RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::ModelState>, String, usize, Option<solidcore_record::Vec3>)>> = const { RefCell::new(None) };
+    static FACE_MIDDLE: RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::ModelState>, String, usize, Option<solidcraft_kernel_api::Vec3>)>> = const { RefCell::new(None) };
 }
 
 /// The middle of a body face (its tessellated centroid), measured once per model state so the
 /// pill, which asks every frame, tessellates the face only when the model changes.
-fn face_middle(app: &SolveApp, body: &str, face: usize) -> Option<solidcore_record::Vec3> {
+fn face_middle(app: &SolveApp, body: &str, face: usize) -> Option<solidcraft_kernel_api::Vec3> {
     let st = crate::open_meshing::session_world(&app.session);
     let known =
         FACE_MIDDLE.with(|c| c.borrow().as_ref().filter(|(s, b, f, _)| std::sync::Arc::ptr_eq(s, &st) && b == body && *f == face).map(|x| x.3));

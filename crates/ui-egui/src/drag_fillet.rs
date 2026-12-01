@@ -11,8 +11,8 @@
 //! edges. The same holds for several selected edges: dragging one of them takes them all.
 
 use egui::{Pos2, Vec2};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
+use solidcraft_kernel_api::Vec3;
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
