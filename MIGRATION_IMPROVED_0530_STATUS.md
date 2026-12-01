@@ -259,21 +259,7 @@ The script searches common SOLIDWORKS installation folders for `sch_100040.sch_t
 
 The branch-scoped workflow file has been added, but GitHub currently reports no workflow run for this branch. No compiler/test result is claimed.
 
-The previous OCCT/CADIR experiment remains reference material only. Its real fixture was not fully imported (38/38 body coverage was not reached), and the 224 MiB / 20-second target is still unverified.
-
-
-
-The old `parasolid_open.rs` helper launches a bundled Python converter and returns STEP. That is a STEP bridge, not direct Parasolid-to-B-rep import. The later XT checkpoint explicitly records that native decoder/Rust integration was not compiled or validated end-to-end.
-
-The 0.53.0 IO path recognizes STEP/IGES and the open-format CADIR codecs described in `crates/io/src/native_cad.rs`. Do not add `.x_t` or `.x_b` to `is_step_path()` until a genuine decoder/records adapter exists; otherwise files may be sent to the wrong parser.
-
-Next X_T gate:
-1. Confirm a redistributable/licensed Windows x64 Parasolid decoder.
-2. Decode real X_T to CADIR/RecordsRead while preserving B-rep topology, units, component transforms and repeated instances.
-3. Admit records through the 0.53.0 Import feature.
-4. Test cylinder diameter, volume, repeated/rotated placements and malformed/unsupported entities.
-5. Test GUI open → Measure → Save .sc → close → reopen → Measure on clean Windows x64.
-6. Enable X_T/X_B filters only after those gates pass.
+The previous OCCT/CADIR experiment remains reference material only. Its real fixture was not fully imported (38/38 body coverage was not reached). The 224 MiB / 20-second target remains unverified.
 
 ## Validation state
 
