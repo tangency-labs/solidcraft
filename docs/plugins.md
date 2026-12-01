@@ -494,7 +494,7 @@ capability:
 ```
 
 The fact names are `name` (filename, no folders, at most 255 UTF-8 bytes), `extension`
-(lowercase, no dot, at most 32 bytes), `size` (bytes, at most the import limit of 1 GiB), and
+(lowercase, no dot, at most 32 bytes), `size` (bytes; an import has no size limit), and
 `format` (the host-matched namespaced importer entry, such as `reader.convert`, at most 161
 bytes). File conditions accept `eq`, `in`, `all`, `any` and `not`, with the existing depth and
 node budgets. They work on visibility, enabled state, choices and conditional defaults,
@@ -866,8 +866,8 @@ root, such as `"parts/bracket.bin"`, never the absolute path from the options. N
 These grants do not widen `source`, `files`, host commands, other entries or another invocation.
 Absolute paths, parent traversal, hidden descendants, symbolic links and Windows device paths are
 refused. The approved root itself may have hidden ancestors. There are at most 32 annotated fields;
-reads share the import's 1 GiB total byte and 4,096-file budgets with `source`, as well as its
-cancellation, call and runtime limits. Command entries use the same folder byte/file limits and
+reads share the import's 4,096-file budget with `source`, as well as its cancellation and runtime
+limits; like `source`, they have no byte limit. Command entries use the same folder file limit and
 retain their command call limits.
 
 The annotation is supported only on top-level string properties with `"format": "directory"`.
@@ -1255,8 +1255,8 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
   history as they were. A run whose design changed while it computed is not kept either.
   Cancelling does not undo files the run already wrote, such as an export.
 - A job's dialog has no **Preview** box: a preview would run the whole job on every change.
-- An importer already runs this way (its deadline is up to ten minutes), so only a command is
-  declared a job.
+- An importer already runs this way (with no time limit at all: see Importers), so only a command
+  is declared a job.
 
 ## Versions
 
@@ -1672,10 +1672,11 @@ values always take precedence. Automated imports therefore do not depend on earl
   the `input_folder` permission. The install review shows it and Install approves it, stored with
   the plugin's other grants for that exact package; a plugin copied in by hand, or one whose grant
   is for another package, reads only the file itself. Hidden names, links and paths
-  outside the folder are refused; an import reads at most 1 GiB and writes a design of at most 256 MiB.
+  outside the folder are refused. An import reads and writes without a byte limit: a design as large
+  as the file the user chose needs.
 - **Checking the result** (capability `evaluate@0.2`, beside `formats@0.2`). A converter that
   rebuilds a design's history can check it the way it would with the app's command line: it stages
-  a design file it made with `evaluate.stage` (1 MiB per call, 256 MiB in all), and `evaluate.run`
+  a design file it made with `evaluate.stage` (1 MiB per call, no limit in all), and `evaluate.run`
   opens that design in a private session, apart from every open design and every file, and runs one
   of `document.inspect`, `inspect.measure`, `model.edges`, `model.faces` or `timeline.roll_to` on
   it, returning the command's JSON reply (or `{"error": "..."}` when the command fails). Staging
@@ -1709,10 +1710,15 @@ values always take precedence. Automated imports therefore do not depend on earl
   compiles it again on one background thread; later files use its faster code, and it is what goes
   into the cache, so the next session loads it at once. Nothing waits for it. Fuel, memory, the
   deadline and Cancel hold the same under both compilers.
-- **Limits.** An importer's component may be up to 64 MiB, its guest compute deadline up to
-  10 minutes under default host policy (or more with a raised `max_deadline_ms`), and its
-  `stack_kib` up to 64 MiB (a command may ask for at most 1 MiB). Its fuel and memory must fit the user's default limits in Preferences › Plugins
-  unless the user approved more for this exact package at install. Build it for `wasm32-unknown-unknown` and wrap it with
+- **Limits.** Opening a file the user chose is never stopped by an arbitrary limit. The import
+  runs with no fuel, time or host-call limit (Cancel on its progress card stops it) and with all
+  the memory a 32-bit plugin can address, 4 GiB, whatever `runtime.limits` asks for; a design that
+  needs more than that fails with an error that says so. It reads the file, and writes the design,
+  without a byte limit. `runtime.limits` still applies to the importer's dialog hook and must fit
+  the user's limits in Preferences › Plugins unless the user approved more for this exact package
+  at install, with a deadline of up to 10 minutes under default host policy (or more with a raised
+  `max_deadline_ms`). The component may be up to 64 MiB and `stack_kib` up to 64 MiB (a command
+  may ask for at most 1 MiB). Build it for `wasm32-unknown-unknown` and wrap it with
   `wasm-tools component new`: the host links no WASI, so a component that imports any is refused.
 
 ## Exporters
