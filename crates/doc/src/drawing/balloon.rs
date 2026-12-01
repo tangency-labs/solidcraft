@@ -60,6 +60,10 @@ pub struct Balloon {
     /// The parts list it names, when it names one.
     #[serde(default, with = "crate::ids::option", skip_serializing_if = "Option::is_none")]
     pub parts_list: Option<u64>,
+    /// Where on its edge its arrow ends, as a part of the edge's length from its start (#22195);
+    /// none, its middle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub along: Option<f64>,
 }
 
 impl Balloon {
@@ -135,6 +139,7 @@ impl Drawing {
         require(!b.edge.path.is_empty(), || {
             "a balloon points at a part placed as a component of an assembly: an edge with no `path` is on the design's own body, so place the part as a component and give its occurrence in the edge's `path`".into()
         })?;
+        require(b.along.is_none_or(|t| (0.0..=1.0).contains(&t)), || "where its arrow ends along its edge is a part of it from 0 to 1".into())?;
         let [x, y] = b.at;
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))
     }
@@ -198,7 +203,7 @@ impl RowRead {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     pub status: Status,
-    /// Where its arrow ends, the middle of its edge, in the design's frame: when the edge was found.
+    /// Where its arrow ends on its edge (its middle unless it says), in the design's frame: when the edge was found.
     pub point: Option<Vec3>,
     /// Its edge was found by exact history, as one edge.
     pub exact: bool,
@@ -212,20 +217,23 @@ impl Document {
     pub fn resolve_balloons(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let edges = wanted
             .iter()
-            .map(|id| drawing.balloons.by_id(*id).map(|b| &b.edge).ok_or_else(|| DocError::Unknown(format!("balloon {}", ids::encode(*id)))))
+            .map(|id| {
+                drawing.balloons.by_id(*id).map(|b| (&b.edge, b.along)).ok_or_else(|| DocError::Unknown(format!("balloon {}", ids::encode(*id))))
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(self.balloon_tips(model, &edges))
     }
 
     /// Balloons pointing at `edges` as `model` (this design's) has them now, in their order: each edge
-    /// found again by name, and its middle, where a balloon's arrow ends. A body is looked up and its
-    /// edge names worked out once for the call.
-    pub fn balloon_tips(&self, model: &Model, edges: &[&ModelEdge]) -> Vec<Resolved> {
+    /// found again by name, and where on it a balloon's arrow ends (a part of its length from its
+    /// start, [`Balloon::along`]; none, its middle). A body is looked up and its edge names worked
+    /// out once for the call.
+    pub fn balloon_tips(&self, model: &Model, edges: &[(&ModelEdge, Option<f64>)]) -> Vec<Resolved> {
         let mut lookup = Lookup::new(self, model);
         edges
             .iter()
-            .map(|edge| {
-                let (status, point, exact) = lookup.middle(edge);
+            .map(|(edge, along)| {
+                let (status, point, exact) = lookup.along(edge, *along);
                 Resolved { status, point, exact }
             })
             .collect()

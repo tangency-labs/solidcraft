@@ -274,16 +274,17 @@ mod tests {
 
     #[test]
     fn the_swap_to_direct_is_offered_only_when_spacenavd_was_chosen_and_is_read_with_a_device_there() {
-        use crate::prefs::SpaceMouseDriver::{Automatic, Direct, Spacenavd};
+        use crate::prefs::SpaceMouseDriver::{Automatic, Direct, Smed, Spacenavd};
         use crate::space_mouse::DriversPresent;
-        for device in ["spacenavd", "hid 046d:c62b", "hid 256f:c63a", "3dxware", "web 256f:c63a"] {
+        for device in ["spacenavd", "hid 046d:c62b", "hid 256f:c63a", "3dxware", "web 256f:c63a", "smed 256f:c633"] {
             for drivers in [
                 None,
-                Some(DriversPresent { spacenavd: true, direct: false, denied: false }),
-                Some(DriversPresent { spacenavd: true, direct: true, denied: false }),
-                Some(DriversPresent { spacenavd: false, direct: true, denied: false }),
+                Some(DriversPresent { smed: false, spacenavd: true, direct: false, denied: false }),
+                Some(DriversPresent { smed: false, spacenavd: true, direct: true, denied: false }),
+                Some(DriversPresent { smed: false, spacenavd: false, direct: true, denied: false }),
+                Some(DriversPresent { smed: true, spacenavd: true, direct: true, denied: false }),
             ] {
-                for driver in [Automatic, Spacenavd, Direct] {
+                for driver in [Automatic, Spacenavd, Direct, Smed] {
                     let expected = device == "spacenavd" && driver == Spacenavd && drivers.is_some_and(|d| d.direct);
                     assert_eq!(swap_offered(device, drivers, driver), expected, "{device} {drivers:?} {driver:?}");
                 }
@@ -372,6 +373,7 @@ mod preferences_tests {
             h.frames(3);
             h.step(&serde_json::json!({"click": {"handle": "appbar:file"}})).unwrap();
             h.frames(3);
+            h.step(&serde_json::json!({"click":{"handle":"menu:file.menu.settings"}})).unwrap();
             h.step(&serde_json::json!({"widget": "Preferences…"})).unwrap_or_else(|e| panic!("{device:?}: {e}"));
             h.frames(4);
             let window = crate::scenario::rect_of("dialog:window");
@@ -409,6 +411,7 @@ mod preferences_tests {
             if !open_first {
                 h.step(&serde_json::json!({"click": {"handle": "appbar:file"}})).unwrap();
                 h.frames(3);
+                h.step(&serde_json::json!({"click":{"handle":"menu:file.menu.settings"}})).unwrap();
                 h.step(&serde_json::json!({"widget": "Preferences…"})).unwrap();
             }
             for frame in 0..200 {
@@ -450,6 +453,7 @@ mod preferences_tests {
             h.frames(30);
             h.step(&serde_json::json!({"click": {"handle": "appbar:file"}})).unwrap();
             h.frames(3);
+            h.step(&serde_json::json!({"click":{"handle":"menu:file.menu.settings"}})).unwrap();
             h.step(&serde_json::json!({"widget": "Preferences…"})).unwrap_or_else(|e| panic!("{device:?}: {e}"));
             for frame in 0..240 {
                 h.frame();
@@ -522,7 +526,7 @@ mod preferences_tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.space_mouse.device = Some("spacenavd".into());
-        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { spacenavd: true, direct: true, denied: false });
+        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { smed: false, spacenavd: true, direct: true, denied: false });
         // Spacenavd chosen by the user, so the card may offer the swap to the device.
         h.app.preferences.space_mouse_driver = crate::prefs::SpaceMouseDriver::Spacenavd;
         h.frames(4);
@@ -540,7 +544,7 @@ mod preferences_tests {
         assert!(h.app.space_mouse.offer_since.is_none());
         // Without a direct device there is no such button.
         let mut h = spacenavd_harness();
-        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { spacenavd: true, direct: false, denied: false });
+        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { smed: false, spacenavd: true, direct: false, denied: false });
         h.frames(3);
         assert!(h.step(&serde_json::json!({"widget": "Use Direct Driver"})).is_err());
     }
@@ -647,7 +651,7 @@ mod preferences_tests {
         let mut h = spacenavd_harness();
         run(&mut h, 3.0);
         assert!(card_up(&h));
-        h.app.status = Some(("Done".into(), crate::now_ms(), false));
+        h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
         run(&mut h, 1.0);
         assert!(!card_up(&h), "the offer went");
         assert!(h.app.preferences.space_mouse_offered.is_empty() && !h.app.preferences.space_mouse_offer_never, "nothing recorded");
@@ -658,7 +662,7 @@ mod preferences_tests {
         // A status already up when the offer would first show keeps it away too.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.status = Some(("Opened".into(), crate::now_ms(), false));
+        h.app.status = Some(("Opened".into(), h.app.status_now_ms(), false));
         h.app.space_mouse.device = Some("hid 046d:c62b".into());
         run(&mut h, 3.0);
         assert!(!card_up(&h));
@@ -682,7 +686,7 @@ mod preferences_tests {
             let (card, picture) = (rect("toast:space_mouse_offer"), rect("space_mouse:corner"));
             eprintln!("RECTS {width} {position:?} card {card:?} picture {picture:?}");
             assert!(!card.intersects(picture), "{position:?}: the picture {picture:?} overlaps the card {card:?}");
-            h.app.status = Some(("Done".into(), crate::now_ms(), false));
+            h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
             run(&mut h, 1.0);
             assert!(!card_up(&h), "{position:?}: the offer went");
             assert!(crate::scenario::rect_of("toast:space_mouse_offer").is_none());
@@ -776,7 +780,7 @@ mod preferences_tests {
                 ("the device went", |h| h.app.space_mouse.device = None),
                 ("an issue report took the input", |_| crate::ui_kit::set_input_blocked(true)),
                 ("Preferences opened", |h| h.app.prefs_window.shell.open = true),
-                ("a status toast is up", |h| h.app.status = Some(("Done".into(), crate::now_ms(), false))),
+                ("a status toast is up", |h| h.app.status = Some(("Done".into(), h.app.status_now_ms(), false))),
                 ("the device was dismissed elsewhere", |h| {
                     h.app.preferences.space_mouse_offered.insert("spacenavd".into());
                 }),
@@ -845,7 +849,7 @@ mod preferences_tests {
     fn the_offer_follows_the_first_record_and_a_hidden_offer_stays_hidden() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { spacenavd: true, direct: true, denied: false });
+        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { smed: false, spacenavd: true, direct: true, denied: false });
         h.app.preferences.space_mouse_driver = crate::prefs::SpaceMouseDriver::Spacenavd;
         h.app.space_mouse.device = None;
         run(&mut h, 3.0);
@@ -855,7 +859,7 @@ mod preferences_tests {
         assert!(card_up(&h), "the first record shows the offer");
         assert!(h.widget("Use Direct Driver").is_some(), "with a direct device there, Swap shows");
         // Hidden for the run (a status toast), it stays hidden when the device is seen again.
-        h.app.status = Some(("Done".into(), crate::now_ms(), false));
+        h.app.status = Some(("Done".into(), h.app.status_now_ms(), false));
         run(&mut h, 1.0);
         h.app.status = None;
         h.app.space_mouse.device = None;
@@ -867,14 +871,14 @@ mod preferences_tests {
         // a device there is a device that does not open: a swap would do nothing, and is not offered.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { spacenavd: true, direct: true, denied: false });
+        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { smed: false, spacenavd: true, direct: true, denied: false });
         h.app.space_mouse.device = Some("spacenavd".into());
         run(&mut h, 2.0);
         assert!(card_up(&h) && h.widget("Use Direct Driver").is_none(), "no Swap under Automatic");
         // Without a direct device there is no Swap.
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { spacenavd: true, direct: false, denied: false });
+        h.app.space_mouse.drivers = Some(crate::space_mouse::DriversPresent { smed: false, spacenavd: true, direct: false, denied: false });
         h.app.space_mouse.device = Some("spacenavd".into());
         run(&mut h, 2.0);
         assert!(card_up(&h) && h.widget("Use Direct Driver").is_none());

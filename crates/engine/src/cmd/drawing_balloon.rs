@@ -1,4 +1,4 @@
-//! `drawing.balloon.add`, `.edit`, `.repair` and `.inspect` (W26, #3874; B5, #4892): a balloon on a
+//! `drawing.balloon.add`, `.edit`, `.delete`, `.repair` and `.inspect` (W26, #3874; B5, #4892): a balloon on a
 //! saved view of the open drawing, pointing at a placed part by an edge of it, a new name for the
 //! edge when it is lost, and where it stands with the model now. The edge is picked as a
 //! dimension's is and saved by name ([`solidcraft_doc::Document::edge_reference`]); its path is the
@@ -18,13 +18,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::bom::Unlisted;
+use solidcraft_doc::drawing::OnSheet;
 use solidcraft_doc::drawing::balloon::{Balloon, MAX_BALLOONS, RowRead, balloon_rows};
-use solidcraft_doc::drawing::dimension::{EdgePick, ModelEdge};
+use solidcraft_doc::drawing::dimension::{EdgePick, ModelEdge, Reference};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::ids;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
@@ -35,7 +36,8 @@ use crate::drawing_scene::{ViewEdge, ViewEdges, row_why, view_edges};
 use crate::drawing_view::{CHORD_MM, ViewSessions};
 use crate::params::bad;
 use crate::schema::drawing_balloon::{
-    AddParams, AutoAdded, AutoParams, AutoResult, AutoSkipped, BalloonResult, EditParams, EditResult, InspectParams, RepairParams,
+    AddParams, AtEdge, AutoAdded, AutoParams, AutoResult, AutoSkipped, BalloonResult, DeleteParams, DeleteResult, EditParams, EditResult,
+    InspectParams, RepairParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -44,6 +46,8 @@ const ADD: &str = "drawing.balloon.add";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
 const AUTO: &str = "drawing.balloon.auto";
 const AUTO_CONTRACT: TypedContract<AutoParams> = TypedContract::new();
+const DELETE: &str = "drawing.balloon.delete";
+const DELETE_CONTRACT: TypedContract<DeleteParams> = TypedContract::new();
 const EDIT: &str = "drawing.balloon.edit";
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const INSPECT: &str = "drawing.balloon.inspect";
@@ -63,7 +67,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              {body, index}, and `path` INSIDE it (not a top-level field), the occurrences its body is placed through, from the top (the part the \
              balloon numbers; at least one; a design of one part has none, so place it as a component first), e.g. \
              edge: {point: [40, 0, 0], path: [3]}; at: [x, y], the balloon's centre on paper in mm from the view's centre; parts_list?: the table it reads \
-             (default its sheet's only parts list, else the drawing's) → what drawing.balloon.inspect \
+             (default its sheet's only parts list, else the drawing's); at_edge?: middle (default: the arrow ends on the edge's middle) or \
+             picked (it ends at the edge's `point`, kept as a part of the edge's length) → what drawing.balloon.inspect \
              answers for it. Saved by the edge's name, never the point picked; one on a part its view doesn't draw (its hide or \n             source leaves it out) is refused. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(AUTO, "Balloon Each Part", crate::checked!("drawing.balloon.auto", auto)).begins_edit()
@@ -85,6 +90,13 @@ pub static COMMANDS: &[CommandSpec] = &[
              that isn't drawn or that a deferred drawing holds out of date. One undo step, none when it adds nothing; a view of another \
              configuration evaluates a copy of the design; the design is unchanged.",
         ),
+    CommandSpec::new(DELETE, "Delete Balloon", crate::checked!("drawing.balloon.delete", delete)).begins_edit()
+        .icon("delete")
+        .in_drawing()
+        .doc_only()
+        .contract(&DELETE_CONTRACT)
+        .output(output_schema_for::<DeleteResult>)
+        .params("balloon: its id → {balloon}. The part it numbered keeps its row in the parts list. One undo step; no model is evaluated."),
     CommandSpec::new(EDIT, "Edit Balloon", crate::checked!("drawing.balloon.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .in_drawing()
@@ -116,7 +128,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<BalloonResult>)
         .params(
             "balloon: its id → {balloon, view, record: as saved, occurrence: the part it numbers, status: ok, ambiguous, suppressed, \
-             failed or lost, why?, point?: where its arrow ends (its edge's middle, in the design's frame), exact, candidates?: [{edge: \
+             failed or lost, why?, point?: where its arrow ends (its edge's middle, or where `at_edge: picked` picked it, in the design's frame), exact, candidates?: [{edge: \
              {body, index}}] what an ambiguous edge's name finds, or a lost one's leads ({face: {body, index}} too), parts_list?: the \
              list it reads, choices?: with none to go by, those it could name, item?: its row's item (\"1.2\"), \
              row_status: ok, no_list, reference, no_row, not_found or unread (its list's design can't be read), warnings?: such as its view edited since to leave its part out}. A lost row never removes it. Read-only; no model is \
@@ -130,14 +142,40 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.0;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|why| bad(ADD, why.to_string()))?;
-    check_drawn(&record, view, [edge.path.as_slice()], ADD)?;
+    check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0) };
+    let along = leader_along(s, &edge, &request.edge.pick, request.at_edge, ADD)?;
+    let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0), along };
     s.edit_drawing(ADD, |d| {
         d.balloons.add([Arc::new(balloon)]);
         Ok(())
     })?;
     answer(s, ADD, id)
+}
+
+/// Where on `edge` a leader picked by `pick` ends, as `at_edge` asks (#22195): none for its middle,
+/// else how far along the edge the picked point is.
+pub(crate) fn leader_along(s: &Session, edge: &ModelEdge, pick: &EdgePick, at_edge: AtEdge, cmd: &str) -> Result<Option<f64>> {
+    match (at_edge, pick) {
+        (AtEdge::Middle, _) => Ok(None),
+        (AtEdge::Picked, EdgePick::Point(at)) => s
+            .doc
+            .along_edge(&s.model, edge, *at)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, format!("`at_edge: picked` finds no one place on edge `{}` to end at", edge.name))),
+        (AtEdge::Picked, EdgePick::Index { .. }) => Err(bad(cmd, "`at_edge: picked` ends where the edge's `point` is: pick the edge by a point")),
+    }
+}
+
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: DeleteParams = crate::schema::read(DELETE, p)?;
+    let id = request.balloon.0;
+    s.edit_drawing(DELETE, |d| {
+        d.balloons.by_id(id).ok_or_else(|| bad(DELETE, format!("the drawing has no balloon {}", ids::encode(id))))?;
+        d.remove_objects(&OnSheet { balloons: vec![id], ..Default::default() });
+        Ok(())
+    })?;
+    serde_json::to_value(DeleteResult { balloon: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// The most edges of one part tried, longest first, for one whose middle its view draws visible.
@@ -180,7 +218,7 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     // One read of the list's rows: the balloons that already read it, then each candidate's.
     let reading = record.balloons_by_list().remove(&list).unwrap_or_default();
     let probes: Vec<Balloon> =
-        candidates.iter().map(|c| Balloon { id: 0, view, edge: c.edge.clone(), at: [0.0, 0.0], parts_list: Some(list) }).collect();
+        candidates.iter().map(|c| Balloon { id: 0, view, edge: c.edge.clone(), at: [0.0, 0.0], parts_list: Some(list), along: None }).collect();
     let all: Vec<&Balloon> = reading.iter().copied().chain(&probes).collect();
     let mut rows = balloon_rows(&record, &all, |source| s.source_design(&record, source));
     let theirs: Vec<RowRead> = rows.drain(..reading.len().min(rows.len())).collect();
@@ -217,12 +255,12 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     let widest = one_size(numbered.iter().copied().chain(picked.iter().map(|(_, item)| item.as_str())), &lettering);
     let framed = frame(&tips, shown.boundary, widest, GAP_MM).map_err(|why| bad(AUTO, why))?;
     let warnings: Vec<String> = framed.warning().into_iter().collect();
-    check_drawn(&record, view, chosen.iter().map(|c| c.path.as_slice()), AUTO)?;
+    check_drawn(s, &record, view, chosen.iter().map(|c| Reference::Edge(&c.edge)), AUTO)?;
     let mut balloons = Vec::with_capacity(chosen.len());
     let mut added = Vec::with_capacity(chosen.len());
     for ((c, (_, item)), place) in chosen.iter().zip(picked).zip(framed.places) {
         let id = record.allocate_id(&mut s.ids).map_err(|e| bad(AUTO, e.to_string()))?;
-        balloons.push(Arc::new(Balloon { id, view, edge: c.edge.clone(), at: [place.x, place.y], parts_list: named }));
+        balloons.push(Arc::new(Balloon { id, view, edge: c.edge.clone(), at: [place.x, place.y], parts_list: named, along: None }));
         added.push(AutoAdded { balloon: ids::encode(id), item });
     }
     s.edit_drawing(AUTO, |d| {
@@ -261,7 +299,7 @@ fn candidates(from: &Session, shown: &ViewEdges) -> (Vec<Candidate>, Vec<AutoSki
         if asked.is_empty() {
             continue;
         }
-        let tips = from.doc.balloon_tips(&from.model, &asked.iter().map(|(.., edge)| edge).collect::<Vec<_>>());
+        let tips = from.doc.balloon_tips(&from.model, &asked.iter().map(|(.., edge)| (edge, None)).collect::<Vec<_>>());
         for ((part, e, shows_mm, edge), tip) in asked.into_iter().zip(tips) {
             let Some(tip) = tip.point.map(|p| shown.frame.to_paper(p)) else { continue };
             if on_stroke(e, tip) {
@@ -341,7 +379,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     // Why it has no number, in the sheet's words, when no edit to the balloon gives it one.
     let lasting = matches!(row, RowRead::Unlisted { why: Unlisted::Reference, .. } | RowRead::Unread { .. });
     let mut warnings: Vec<String> = if lasting { crate::drawing_scene::row_why(&row).into_iter().collect() } else { Vec::new() };
-    warnings.extend(drawn_warning(d, balloon.view, [balloon.edge.path.as_slice()]));
+    warnings.extend(drawn_warning(s, d, balloon.view, [Reference::Edge(&balloon.edge)]));
     let reply = BalloonResult {
         balloon: ids::encode(id),
         view: ids::encode(balloon.view),

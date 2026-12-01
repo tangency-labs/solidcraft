@@ -719,6 +719,158 @@ fn extrude_from_an_open_used_sketch_picks_its_new_profile() {
     }
 }
 
+/// #6940: one used sketch gives several features in a row. Extrude from the sketch's menu (here
+/// through `ui.start` with `sketch`, as the menu does) opens with the sketch shown although an
+/// earlier extrude uses and hides it; Apply makes one extrusion, keeps the window with the sketch
+/// still shown and only the picks cleared; OK makes the next and closes, and the sketch is hidden
+/// again. Esc after an Apply keeps what was applied. Revolve opens the same way.
+#[test]
+fn several_features_from_one_used_sketch_with_apply() {
+    use crate::dialogs::Kind;
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+    let shown = |h: &crate::scenario::Harness, sketch| solidcraft_engine::view::sketch_shown(&h.app.session, sketch);
+    for last in ["OK", "Escape"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 5, "profiles": [0]})).unwrap();
+        assert!(!shown(&h, sketch), "{last}: the first extrude hides the sketch it uses");
+        let r = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": sketch}}));
+        assert_eq!(r["ok"], true, "{last}: {r}");
+        h.settle();
+        assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Extrude { .. })), "{last}: Extrude is open");
+        assert!(shown(&h, sketch), "{last}: the sketch is shown while Extrude works from it");
+        assert!(crate::scenario::rect_of("dialog:apply").is_some(), "{last}: a new Extrude has Apply");
+        assert!(h.widget("Done").is_some() && h.widget("OK").is_none(), "{last}: a window with Apply ends the run with Done, not OK");
+        let (features, undo) = (h.app.session.doc.features.len(), h.app.session.undo.len());
+        for (index, step) in [(1, "apply"), (2, last)] {
+            h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index }];
+            h.settle();
+            // The preview computes off the window thread and the window is taller while it says so:
+            // wait for it, as a person does, so the click lands where the button now is.
+            for _ in 0..3000 {
+                if !h.app.preview.busy && h.app.applying.is_none() {
+                    break;
+                }
+                h.frames(1);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            h.frames(2);
+            let action = match step {
+                "apply" => json!({"click": {"handle": "dialog:apply"}}),
+                "OK" => json!({"key": "Enter"}),
+                _ => json!({"key": "Escape"}),
+            };
+            // The extrusion computes off the window thread, and OK is refused while one is still
+            // computing: wait for the feature to land (not just for the computing to stop, which
+            // is also true before it starts), as a person does before the next step. A click that
+            // landed while the window was still moving did nothing, and a person clicks again: so
+            // does the test, a few times at most (Apply that never works still fails below).
+            let before = features + if step == "apply" { 0 } else { 1 };
+            for attempt in 0..4 {
+                if attempt > 0 && step != "apply" {
+                    break;
+                }
+                h.step(&action).unwrap();
+                for _ in 0..1500 {
+                    if step == last && last == "Escape" {
+                        break;
+                    }
+                    if h.app.applying.is_none() && h.app.session.doc.features.len() > before {
+                        break;
+                    }
+                    h.frames(1);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if step != "apply" || h.app.session.doc.features.len() > before {
+                    break;
+                }
+                h.settle();
+            }
+            assert!(h.app.applying.is_none(), "{last}: the {step} finished computing");
+            h.settle();
+        }
+        let made = if last == "OK" { 2 } else { 1 };
+        assert_eq!(h.app.session.doc.features.len(), features + made, "{last}: one extrusion per Apply or OK");
+        assert_eq!(h.app.session.undo.len(), undo + made, "{last}: one undo step each");
+        assert!(h.app.dialog.is_none(), "{last}");
+        assert!(!shown(&h, sketch), "{last}: hidden again once the window closes");
+    }
+    // Revolve starts the same way.
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 5, "profiles": [0]})).unwrap();
+    let r = h.call("ui.start", json!({"command": "solid.revolve", "params": {"sketch": sketch}}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Revolve { .. })), "Revolve is open");
+    assert!(shown(&h, sketch), "the sketch is shown while Revolve works from it");
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert!(!shown(&h, sketch), "hidden again after Cancel");
+    // Wrong params are refused before anything opens.
+    for bad in [json!({"sketch": "no such sketch"}), json!({"sketch": sketch, "depth": 3}), json!({"sketch": [1]})] {
+        let r = h.call("ui.start", json!({"command": "solid.extrude", "params": bad}));
+        assert!(r["ok"] == false && h.app.dialog.is_none(), "{bad}: {r}");
+    }
+    // A sketch with no profile opens with nothing picked, never another sketch's profile.
+    let empty = h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let r = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": empty}}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs[0].items.is_empty()), "no fallback profile from another sketch");
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+}
+
+/// #6940: Apply in a fillet window starts the next fillet with no edges, and forgets the edges it
+/// applied, so a Tangent Chain toggle cannot bring them back into the next one.
+#[test]
+fn apply_in_a_fillet_window_forgets_the_applied_edges() {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (id, params) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 20})),
+        ("solid.fillet", json!({"edges": [[40, 10, 20]], "radius": 2})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    // The fillet's own editor resolves its edge to a pick; reuse that pick in a new fillet window.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    let picks = h.app.dialog.as_ref().unwrap().picked_edges.clone();
+    assert_eq!(picks.len(), 1);
+    // Editing a feature has no Apply, so its window keeps OK.
+    h.settle();
+    assert!(h.widget("OK").is_some() && h.widget("Done").is_none(), "a window without Apply keeps OK");
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    h.app.start("solid.fillet");
+    h.settle();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = picks.clone();
+    d.picked_edges = picks;
+    h.settle();
+    h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("Apply keeps the window open");
+    assert!(d.inputs[0].items.is_empty() && d.picked_edges.is_empty(), "the next fillet starts with no edges");
+}
+
 /// #8127: a sketch inside an inserted fastener, opened from its row in the browser, activates the
 /// fastener's component while it is open; Finish and Cancel make the design active again, so the
 /// other bodies are no longer drawn faded. Editing it with the fastener already active leaves the
@@ -802,6 +954,193 @@ mod open_view_preference {
         app.edit_sketch(id);
         assert!(app.session.active_sketch.is_some());
         assert_eq!(app.settled_cam(), before);
+    }
+}
+
+/// A sketch can optionally reopen at the camera where its edit ended (#18998). This is
+/// per-design view state in the running app, never an edit to the sketch's saved geometry.
+mod remembered_sketch_views {
+    use super::*;
+    use crate::scenario::Harness;
+    use crate::sketch_palette::SketchOpenView;
+    use solidcraft_engine::Session;
+
+    #[test]
+    fn three_modes_keep_the_old_default_and_distinguish_finish_from_cancel() {
+        assert_eq!(crate::UiState::default().sketch_open_view, SketchOpenView::Face);
+        let mut h = Harness::new();
+        *h.app = sample_app();
+        h.app.home.open = false;
+        let id = first_sketch(&h.app);
+        h.app.ui.sketch_open_view = SketchOpenView::LastFinished;
+
+        // The first edit of this sketch still faces the sketch: it has no saved camera.
+        h.app.edit_sketch(id);
+        assert!(h.app.cam_anim.is_some(), "first edit takes the existing look-at path");
+        h.app.cam = h.app.settled_cam();
+        h.app.cam_anim = None;
+        h.app.cam.orbit(32.0, -17.0);
+        h.app.cam.pan(17.0, -7.0, 800.0);
+        let finished = h.app.cam;
+        h.app.finish_sketch();
+        h.settle();
+        assert_eq!(h.app.sketch_last_views.finished.get(&id), Some(&finished));
+        assert_eq!(h.app.sketch_last_views.last.get(&id), Some(&finished));
+
+        // A later edit opens exactly at the camera left by Finish, not at its face.
+        h.app.cam.orbit(-70.0, 25.0);
+        h.app.edit_sketch(id);
+        assert_eq!(h.app.settled_cam(), finished);
+        h.app.cam = h.app.settled_cam();
+        h.app.cam_anim = None;
+        h.app.cam.orbit(43.0, 19.0);
+        let cancelled = h.app.cam;
+        h.app.cancel_sketch();
+        h.settle();
+        assert_eq!(h.app.sketch_last_views.last.get(&id), Some(&cancelled));
+        assert_eq!(h.app.sketch_last_views.finished.get(&id), Some(&finished), "Cancel never replaces a finished view");
+
+        // Last uses a cancelled edit's camera; LastFinished ignores it.
+        h.app.ui.sketch_open_view = SketchOpenView::Last;
+        h.app.edit_sketch(id);
+        assert_eq!(h.app.settled_cam(), cancelled);
+        h.app.cancel_sketch();
+        h.settle();
+        h.app.ui.sketch_open_view = SketchOpenView::LastFinished;
+        h.app.edit_sketch(id);
+        assert_eq!(h.app.settled_cam(), finished);
+        h.app.finish_sketch();
+        h.settle();
+
+        // The current default can be chosen again and still faces the plane.
+        h.app.ui.sketch_open_view = SketchOpenView::Face;
+        h.app.edit_sketch(id);
+        assert_ne!(h.app.settled_cam(), finished);
+        h.app.finish_sketch();
+        h.settle();
+    }
+
+    #[test]
+    fn one_sketchs_last_view_is_private_to_its_design_tab() {
+        let mut h = Harness::new();
+        *h.app = sample_app();
+        h.app.home.open = false;
+        h.app.ui.sketch_open_view = SketchOpenView::Last;
+        let id = first_sketch(&h.app);
+        h.app.edit_sketch(id);
+        h.app.cam = h.app.settled_cam();
+        h.app.cam_anim = None;
+        h.app.cam.orbit(25.0, 9.0);
+        let saved = h.app.cam;
+        h.app.finish_sketch();
+        h.settle();
+
+        crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+        assert!(h.app.sketch_last_views.last.is_empty(), "another design has no remembered views");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.sketch_last_views.last.get(&id), Some(&saved), "returning to the tab restores its own history");
+    }
+
+    #[test]
+    fn reopening_ignores_a_camera_with_an_incompatible_up_axis() {
+        use solidcraft_viewport::UpAxis;
+        let mut h = Harness::new();
+        *h.app = sample_app();
+        h.app.home.open = false;
+        let id = first_sketch(&h.app);
+        h.app.ui.sketch_open_view = SketchOpenView::Last;
+        h.app.preferences.sketch_open_look_at = false;
+        let before = h.app.settled_cam();
+        let mut stale = before;
+        stale.up = if before.up == UpAxis::Z { UpAxis::Y } else { UpAxis::Z };
+        stale.orbit(26.0, -13.0);
+        h.app.sketch_last_views.closed(id, stale, true);
+
+        h.app.edit_sketch(id);
+        assert_eq!(h.app.settled_cam(), before, "incompatible history follows the Look At-off preference");
+        assert_eq!(h.app.sketch_last_views.last.get(&id), Some(&stale), "the saved view is retained for its original up axis");
+    }
+
+    #[test]
+    fn replacing_a_design_clears_its_remembered_sketch_cameras() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        *h.app = sample_app();
+        h.app.home.open = false;
+        let id = first_sketch(&h.app);
+        let cam = h.app.cam;
+        h.app.sketch_last_views.closed(id, cam, true);
+        h.app.run("file.new", json!({})).unwrap();
+        assert!(h.app.sketch_last_views.last.is_empty());
+        assert!(h.app.sketch_last_views.finished.is_empty());
+    }
+
+    /// A design replaced while its new sketch is still open: the next design's first sketch has
+    /// the same feature and view ids, and it still turns the view to face it.
+    #[test]
+    fn a_design_replaced_mid_sketch_leaves_the_next_designs_sketch_turning() {
+        use serde_json::json;
+        let sketch_on_xy = |h: &mut Harness, what: &str| {
+            h.call("ui.view", json!({"view": "iso"}));
+            h.settle();
+            h.step(&json!({"start": "sketch.create"})).unwrap();
+            h.step(&json!({"click": {"plane": "XY"}})).unwrap();
+            h.settle();
+            crate::scenario::check(h, &json!({"sketching": true, "camera": {"yaw_deg": 0, "pitch_deg": 90}}))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            h.app.session.active_sketch.unwrap()
+        };
+        let replacements: [(&str, fn(&mut Harness)); 2] = [
+            ("closed without saving", |h| {
+                let active = h.app.docs.active;
+                crate::documents::close(&mut h.app, active, true);
+            }),
+            ("file.new", |h| {
+                h.app.run("file.new", json!({})).unwrap();
+            }),
+        ];
+        for (what, replace) in replacements {
+            let mut h = Harness::new();
+            crate::documents::new_design(&mut h.app);
+            let first = sketch_on_xy(&mut h, "the first design");
+            replace(&mut h);
+            assert_eq!(h.app.session.active_sketch, None, "{what}");
+            crate::documents::new_design(&mut h.app);
+            assert_eq!(sketch_on_xy(&mut h, what), first, "{what}: the same sketch id again");
+        }
+    }
+
+    #[test]
+    fn undo_removes_camera_history_for_deleted_sketch_ids() {
+        use serde_json::json;
+        let (mut h, ids) = super::two_finished_sketches();
+        let id = ids[1];
+        let cam = h.app.cam;
+        h.app.sketch_last_views.closed(id, cam, true);
+        for _ in 0..6 {
+            if h.app.session.doc.feature(id).is_none() {
+                break;
+            }
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(h.app.session.doc.feature(id).is_none(), "undo removed the second sketch");
+        assert!(!h.app.sketch_last_views.last.contains_key(&id));
+        assert!(!h.app.sketch_last_views.finished.contains_key(&id));
+        let _ = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(!h.app.sketch_last_views.last.contains_key(&id), "a recreated ID cannot inherit a stale camera");
+    }
+
+    #[test]
+    fn sketch_open_view_mode_is_session_scoped_and_keeps_face_as_default() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        assert_eq!(h.app.ui.sketch_open_view, SketchOpenView::Face);
+        assert_eq!(serde_json::to_value(SketchOpenView::Face).unwrap(), json!("face"));
+        assert_eq!(serde_json::to_value(SketchOpenView::Last).unwrap(), json!("last"));
+        assert_eq!(serde_json::to_value(SketchOpenView::LastFinished).unwrap(), json!("last_finished"));
+        h.app.ui.sketch_open_view = SketchOpenView::Last;
+        assert_eq!(h.app.ui.sketch_open_view, SketchOpenView::Last);
+        assert_eq!(crate::UiState::default().sketch_open_view, SketchOpenView::Face);
     }
 }
 
@@ -1369,7 +1708,7 @@ fn sheet_sketch_mode_owns_one_sheet_view_and_never_turns_its_camera() {
     assert_eq!(app.session.editing_view(), Some(view));
     assert_eq!(app.docs.views.get(view).unwrap().editing.unwrap().sketch, sketch);
     assert_eq!(app.ui.tab, "SKETCH");
-    assert_eq!(crate::sketch_view::owner_label(&app, view).as_deref(), Some(app.tr("sketch_sheet.on_sheet")));
+    assert_eq!(crate::sketch_view::owner_label(&app, view).as_deref(), Some(tr!(app, "sketch_sheet.on_sheet")));
     assert_eq!(app.cam, before);
     assert!(app.pre_sketch_cam.is_none());
     app.run("sketch.line", json!({"points":[[10,10],[20,10]]})).unwrap();
@@ -1516,8 +1855,8 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     let drawing = app.session.doc.drawing(drawing).unwrap();
     let record = drawing.view(view).unwrap();
     let name = crate::drawing_workspace::browser::view_name(&app, drawing, record, 1);
-    assert_eq!(name, app.tr("cmd.view_front"), "an unlabelled base view uses its canonical named projection");
-    assert_eq!(crate::sketch_view::owner_label(&app, tile).unwrap(), solidcraft_ui_text::format("sketch_sheet.on_view", &[("view", &name)]));
+    assert_eq!(name, tr!(app, "cmd.view_front"), "an unlabelled base view uses its canonical named projection");
+    assert_eq!(crate::sketch_view::owner_label(&app, tile).unwrap(), tr!("sketch_sheet.on_view", view = &name));
     let mut custom = record.clone();
     let mut label = solidcraft_engine::doc::drawing::view::ViewLabel::new("A".into());
     label.name = "View A".into();
@@ -1525,10 +1864,7 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 1), "View A");
     custom.label = None;
     custom.id = 0;
-    assert_eq!(
-        crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3),
-        solidcraft_ui_text::format("ui.drawing_browser_view", &[("number", "3")])
-    );
+    assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
 }
 
 #[test]
@@ -1657,4 +1993,57 @@ fn ownerless_sheet_sketch_does_not_receive_hosted_tool_input() {
     assert!(!crate::workspace::tool_receives_input(&app));
     app.preferences.workspace_follows_view = false;
     assert!(crate::workspace::tool_receives_input(&app), "legacy independent workspace behavior remains available");
+}
+
+/// #23342: Extrude started while an earlier sketch is edited takes that sketch's profile, with
+/// it picked first or with nothing picked, not the later sketch's.
+#[test]
+fn extrude_from_an_edited_sketch_takes_its_profile_not_a_later_sketchs() {
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+    for picked in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let mut ids = Vec::new();
+        for (name, x) in [("First", 0), ("Second", 40)] {
+            let created = h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+            ids.push(created["sketch"].as_u64().unwrap());
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        h.settle();
+        h.app.edit_sketch(ids[0]);
+        h.settle();
+        assert_eq!(h.app.session.active_sketch, Some(ids[0]), "picked: {picked}");
+        if picked {
+            h.app.session.selection = vec![Sel::Profile { sketch: ids[0], index: 0 }];
+        }
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.settle();
+        let dialog = h.app.dialog.as_ref().expect("Extrude opens");
+        assert_eq!(dialog.inputs[0].items, vec![Sel::Profile { sketch: ids[0], index: 0 }], "picked: {picked}");
+    }
+}
+
+/// #23342: where the edited sketch has several profiles, Extrude waits for a pick instead of
+/// taking a later sketch's.
+#[test]
+fn extrude_from_an_edited_sketch_with_two_profiles_waits_for_a_pick() {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let first = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    for x in [0, 40] {
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 40], "p1": [20, 50]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    h.app.edit_sketch(first);
+    h.settle();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.dialog.as_ref().expect("Extrude opens").inputs[0].items, vec![]);
 }

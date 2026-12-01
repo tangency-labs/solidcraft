@@ -2,6 +2,13 @@
   "order": 75,
   "provenance": "Original black-and-white palette",
   "base": "light",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "none"
+    }
+  ],
   "colors": {
     "accent": "#000000",
     "accent_soft": "#ffffff",
@@ -27,6 +34,20 @@
     "paper_dark": "#000000",
     "paper_ink": "#000000",
     "paper_dark_ink": "#ffffff",
+    "paper_lines": [
+      "#000000",
+      "#000000",
+      "#000000",
+      "#000000",
+      "#000000"
+    ],
+    "paper_dark_lines": [
+      "#ffffff",
+      "#ffffff",
+      "#ffffff",
+      "#ffffff",
+      "#ffffff"
+    ],
     "bend_up": "#000000",
     "body": "#ffffff",
     "body_edge": "#000000",
@@ -35,6 +56,7 @@
     "border": "#000000",
     "box_crossing": "#000000",
     "box_window": "#000000",
+    "card_fill": "#ffffff",
     "chip": "#000000",
     "construction_geom": "#000000",
     "construction_plane": "#ffffff",
@@ -97,6 +119,7 @@
     "hover": "#ffffff",
     "hover_edge": "#000000",
     "hover_edge_halo": "#ffffff",
+    "hover_edge_lit": "#000000",
     "hover_profile": "#000000",
     "hover_profile_edge": "#ffffff",
     "icon": "#000000",
