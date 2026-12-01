@@ -399,6 +399,33 @@ mod tests {
 
     /// The first pen turns touchscreen navigation on while the user hasn't set it; a setting they
     /// changed, off or on, stays theirs; no pen changes nothing.
+    /// A frame of a finger on the HP Envy x360's touchscreen in Chrome on Linux (Pen Preview 1.6),
+    /// as the web app hands it on: the earlier emulated press let go far away, the touch's own
+    /// press, and its start. That touchscreen measures no force, and Chrome reports NaN for it.
+    /// The touch reaches the app, without the force.
+    #[test]
+    fn a_touch_without_force_still_reaches_the_app() {
+        let ctx = crate::fonts::test_context();
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let at = Pos2::new(449.0, 499.0);
+        let start =
+            Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase: egui::TouchPhase::Start, pos: at, force: Some(f32::NAN) };
+        let mut raw = egui::RawInput {
+            events: vec![
+                Event::PointerMoved(Pos2::new(1449.0, 1499.0)),
+                press(Pos2::new(1449.0, 1499.0), false),
+                Event::PointerMoved(at),
+                press(at, true),
+                start,
+            ],
+            ..Default::default()
+        };
+        app.raw_input_hook_with_pen(&ctx, &mut raw, PenFrame { finger_down: Some(at), ..Default::default() });
+        let touch = raw.events.iter().find(|e| matches!(e, Event::Touch { .. }));
+        assert!(matches!(touch, Some(Event::Touch { phase: egui::TouchPhase::Start, force: None, pos, .. }) if *pos == at), "{:?}", raw.events);
+    }
+
     #[test]
     fn a_pen_turns_on_touch_navigation_until_the_user_chooses() {
         let pen = frame(vec![sample(PenPhase::Hover, P)]);

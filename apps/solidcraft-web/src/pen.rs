@@ -781,15 +781,16 @@ mod tests {
     /// `pointerdown` and `pointerup` and otherwise once every 16 ms. Returns, for each finger
     /// that went down, whether the view moved while it was down.
     fn replay_page(h: &mut solidcraft_ui_egui::scenario::Harness, recording: &str) -> Vec<bool> {
-        replay_page_with_pens(h, recording).0
+        replay_page_with_pens(h, recording, None).0
     }
 
     /// [`replay_page`], and how many of the pen's own touches (a stylus's `touchstart` to its
-    /// `touchend`) touchscreen navigation took while no finger was down.
-    fn replay_page_with_pens(h: &mut solidcraft_ui_egui::scenario::Harness, recording: &str) -> (Vec<bool>, usize) {
+    /// `touchend`) touchscreen navigation took while no finger was down. `force` is each touch's,
+    /// as eframe hands it on: Chrome on Linux gives NaN for a touchscreen that measures none.
+    fn replay_page_with_pens(h: &mut solidcraft_ui_egui::scenario::Harness, recording: &str, force: Option<f32>) -> (Vec<bool>, usize) {
         use crate::mouse_buttons::{Happened, Tracker, corrections};
         let primary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        let touch = |id: i32, phase, pos| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId::from(id), phase, pos, force: None };
+        let touch = |id: i32, phase, pos| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId::from(id), phase, pos, force };
         let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
         let mut buttons = Tracker::default();
         let mut queued: Vec<Event> = Vec::new();
@@ -963,8 +964,11 @@ mod tests {
         h.screen_scale = Some(2.0);
         h.call("ui.resize", serde_json::json!({"width": 834, "height": 1078}));
         h.frames(2);
-        let (fingers, pens_moved) =
-            replay_page_with_pens(&mut h, include_str!("../../../crates/ui-egui/src/test_data/pen/safari26-ipados-applepencil-beta14-session.jsonl"));
+        let (fingers, pens_moved) = replay_page_with_pens(
+            &mut h,
+            include_str!("../../../crates/ui-egui/src/test_data/pen/safari26-ipados-applepencil-beta14-session.jsonl"),
+            None,
+        );
         assert!(h.app.preferences.touchscreen_navigation, "the Pencil turned it on");
         assert_eq!(pens_moved, 0, "touchscreen navigation took the Pencil's own touches");
         assert!(fingers.iter().any(|m| *m), "a finger moves the view: {fingers:?}");
@@ -1041,12 +1045,42 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
             }
-            let (fingers, pens_taken) = replay_page_with_pens(&mut h, recording);
+            // The HP laptop's touchscreen measures no force: Chrome gives NaN.
+            let force = name.contains("linux-elan2513").then_some(f32::NAN);
+            let (fingers, pens_taken) = replay_page_with_pens(&mut h, recording, force);
             eprintln!("{name}: finger drags moved the view {fingers:?}, pen touches taken {pens_taken}");
             assert_eq!(pens_taken, 0, "{name}: touchscreen navigation took the pen's own touches");
             let prefs = &h.app.preferences;
             assert!(prefs.touchscreen_navigation || prefs.touchscreen_navigation_set_by_user, "{name}: the pen turned touchscreen navigation on");
         }
+    }
+
+    /// The HP Envy x360 in Chrome 155 on Linux, Pen Preview 1.6's guided test, from when the Sample
+    /// Plate opened: its touchscreen measures no force, and Chrome hands each touch on with NaN
+    /// for it. The finger after the pen moves the view.
+    #[test]
+    fn a_touchscreen_without_force_moves_the_view() {
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        h.screen_scale = Some(1.25);
+        h.call("ui.resize", serde_json::json!({"width": 1504.0, "height": 702.0}));
+        h.frames(2);
+        solidcraft_ui_egui::home::open_sample(&mut h.app, 0);
+        for _ in 0..3000 {
+            if !h.app.home.open {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (fingers, _) = replay_page_with_pens(
+            &mut h,
+            include_str!("../../../crates/ui-egui/src/test_data/pen/chrome155-linux-elan2513-beta16-guided-session.jsonl"),
+            Some(f32::NAN),
+        );
+        assert!(h.app.preferences.touchscreen_navigation, "the pen turned it on");
+        // Three drags before the pen turned touchscreen navigation on (Orbit, then Pinch and pan
+        // with two fingers), and the one after it.
+        assert_eq!(fingers, [false, false, false, true]);
     }
 
     /// Two fingers on the HP Envy x360's touchscreen in Chrome 155 on Linux (Wayland), from a
