@@ -14297,7 +14297,7 @@ fn joined_shells_limit() -> usize {
 /// left as they are.
 fn join_apart_tools(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     let limit = joined_shells_limit().max(1);
-    let shells: Vec<usize> = tools.iter().map(|t| t.body.record().shells.len().max(1)).collect();
+    let shells: Vec<usize> = tools.iter().map(|t| t.body.topology().shell_count().max(1)).collect();
     let total: usize = shells.iter().sum();
     // Even groups: as many as the limit asks for, each holding about as many shells.
     let most = total.div_ceil(total.div_ceil(limit).max(1));
@@ -17434,6 +17434,75 @@ pub fn pattern_row(
     }
 }
 
+/// Work out the directions of a rectangular sketch pattern that are not set by count and
+/// spacing (#23878), with [`pattern_row`] as a solid Rectangular Pattern's are, so both place
+/// their copies alike: the direction's `count` and `spacing` become what the row comes to, and
+/// its `offsets` the slots' places when the gaps differ (a spacing list, a copy at the end).
+/// `expressions` are the pattern's count and spacing expressions; a value without one is read
+/// from `kind` (a spacing in mm). A direction set by count and spacing is left as it is.
+///
+/// A bare number in an expression is in millimetres whatever map the caller has, as the sketch
+/// pattern command reads its spacing: `vals` from [`Document::evaluation_values`] would read it
+/// in the design's unit, and the same pattern would come to different gaps by the caller.
+pub fn resolve_sketch_pattern_rows(
+    vals: &BTreeMap<String, Value>,
+    kind: &mut solidcraft_sketch::SketchPatternKind,
+    expressions: &BTreeMap<String, String>,
+) -> Result<()> {
+    let solidcraft_sketch::SketchPatternKind::Rectangular {
+        count,
+        count2,
+        spacing,
+        spacing2,
+        alignment,
+        alignment2,
+        reversed,
+        reversed2,
+        row,
+        row2,
+        ..
+    } = kind
+    else {
+        return Ok(());
+    };
+    if row.distance.is_default() && row2.distance.is_default() {
+        row.offsets.clear();
+        row2.offsets.clear();
+        return Ok(());
+    }
+    let millimetres;
+    let vals = if vals.contains_key(DESIGN_LEN) {
+        millimetres = vals.iter().filter(|(name, _)| name.as_str() != DESIGN_LEN).map(|(name, value)| (name.clone(), *value)).collect();
+        &millimetres
+    } else {
+        vals
+    };
+    for (count_key, spacing_key, count, spacing, alignment, reversed, row) in
+        [("count", "spacing", count, spacing, *alignment, *reversed, row), ("count2", "spacing2", count2, spacing2, *alignment2, *reversed2, row2)]
+    {
+        if row.distance.is_default() {
+            row.offsets.clear();
+            continue;
+        }
+        let count_text = expressions.get(count_key).cloned().unwrap_or_else(|| count.to_string());
+        let spacing_text = expressions.get(spacing_key).cloned().unwrap_or_else(|| format!("{spacing} mm"));
+        let list: Vec<crate::Expr> = row.spacing_list.iter().map(|e| crate::Expr::new(e.as_str())).collect();
+        let given = PatternRowValues {
+            distance: row.distance,
+            count: Some(&count_text),
+            spacing: Some(&spacing_text),
+            extent: row.extent.as_deref(),
+            spacing_list: &list,
+            copy_at_end: row.copy_at_end,
+        };
+        let worked = pattern_row(vals, given, alignment)?;
+        *count = worked.count;
+        *spacing = worked.step;
+        row.offsets = if worked.end.is_some() || !worked.gaps.is_empty() { worked.offsets(alignment, reversed) } else { Vec::new() };
+    }
+    Ok(())
+}
+
 /// Keep each Pattern of components' occurrences in step with its count and spacing (#12116):
 /// add or remove copies when the count changes, update transforms when the source or spacing
 /// moves, and retain copies of a suppressed or rolled-back Pattern for later reactivation.
@@ -18005,16 +18074,16 @@ fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(old).union(&bounds(new));
     let same = |a: &S, b: &S| kernel::same_surface(a, b, tol, &region);
-    let (old_rec, new_rec) = (old.record(), new.record());
-    let olds: Vec<(Option<S>, Option<&solidcore_record::brep::Face>)> =
-        (0..old.face_count()).map(|fi| (kernel::face_surface(old, fi), old_rec.faces.get(fi))).collect();
+    let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
+    // A face with no analytic surface is compared by the records' surfaces, read only then (a
+    // body another kernel holds answers the analytic ones itself).
     (0..new.face_count())
         .map(|fi| match kernel::face_surface(new, fi) {
-            Some(surface) => !olds.iter().any(|(o, _)| o.as_ref().is_some_and(|o| same(o, &surface))),
-            None => new_rec
-                .faces
-                .get(fi)
-                .is_some_and(|f| !olds.iter().any(|(_, o)| o.as_ref().is_some_and(|&o| kernel::same_face_record_surface(o, f, tol)))),
+            Some(surface) => !olds.iter().any(|o| o.as_ref().is_some_and(|o| same(o, &surface))),
+            None => {
+                let old_faces = &old.record().faces;
+                new.record().faces.get(fi).is_some_and(|f| !old_faces.iter().any(|o| kernel::same_face_record_surface(o, f, tol)))
+            }
         })
         .collect()
 }

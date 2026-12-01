@@ -265,9 +265,40 @@ fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let e = refused("solid.hole", json!({"position": [50, 30, T], "type": "drilled", "diameter": 4, "depth": 1, "tip_angle": "118 deg"}));
     assert!(e.contains("not square to the sheet"), "{e}");
     let e = refused("solid.chamfer", json!({"edges": [[50, 60, T]], "distance": 0.5}));
-    assert!(e.contains("not square to the sheet"), "{e}");
+    assert!(e.contains("chamfers an edge of the sheet's outline across the thickness"), "{e}");
     let e = refused("solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
     assert!(e.contains("reaches the edge of") && e.contains("across a bend"), "{e}");
+}
+
+/// A round on an edge of the sheet's outline across the thickness (#19688), on a flat sheet,
+/// folded or unfolded, is refused with what to do instead, and the sheet stays as it was. The
+/// corner rounded through the thickness instead folds: away from the flange, it takes the part of
+/// an r × r square outside the quarter circle through the sheet, as on the sheet folded without it.
+#[test]
+fn a_round_on_an_outline_edge_across_the_thickness_says_to_round_the_corner_instead() {
+    for (folded, unfolded) in [(false, false), (true, false), (true, true)] {
+        let mut s = plate();
+        if folded {
+            run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+        }
+        if unfolded {
+            run(&mut s, "sheet.unfold", json!({}));
+        }
+        let v = exact_volume(&s);
+        let e = s.execute("solid.fillet", &json!({"edges": [[50, 60, T]], "radius": 0.3})).err().map(|e| e.to_string()).unwrap_or_default();
+        let case = format!("folded {folded}, unfolded {unfolded}");
+        assert!(e.contains("`Plate`: Fillet1 rounds an edge of the sheet's outline across the thickness"), "{case}: {e}");
+        assert!(e.ends_with("can't be kept in sheet metal yet, so round the corner through the thickness instead"), "{case}: {e}");
+        assert!((exact_volume(&s) - v).abs() < 1e-9 * v, "{case}: the sheet changed");
+    }
+    let r = 3.0;
+    let mut s = plate();
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 60, 1]], "radius": r}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let mut square = plate();
+    run(&mut square, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let want = exact_volume(&square) - (1.0 - PI / 4.0) * r * r * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
 /// A hole drilled through a plate at a slant is cut from the flat as its shadow, as a shop cuts

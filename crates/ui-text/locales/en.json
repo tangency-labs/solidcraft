@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "The link check for {name} reached its limit. No cycle was found in the links checked. You can continue using the design.",
   "policy.set_by_organization": "Set by your organization",
   "prefs.anti_aliasing_amd_dx12": "Anti-aliasing uses 1× because the startup check drew nothing with multisampling and passed at 1×. You can choose another setting above; restart to apply it if the check passes.",
   "prefs.appearance.colour_vision_help": "Changes the colors that carry a meaning: sketch states, axes, bends, analyses and icons.",

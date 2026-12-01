@@ -1179,6 +1179,14 @@ mod tests {
     }
 
     #[test]
+    fn the_mcp_server_may_observe_the_design_revision_without_changing_it() {
+        assert_eq!(request("document.revision", &json!({}), 0), Verdict::Run { change: false });
+        for method in ["document.activate", "document.close", "document.list", "assistant.send", "prefs.get"] {
+            assert!(matches!(request(method, &json!({}), 0), Verdict::Refuse(_)), "{method}");
+        }
+    }
+
+    #[test]
     fn the_mcp_server_may_read_build_information_without_running_help_actions() {
         for params in [json!({}), json!({"item": null})] {
             assert_eq!(request("ui.help", &params, 0), Verdict::Run { change: false }, "{params}");

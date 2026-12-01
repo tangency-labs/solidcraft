@@ -30,10 +30,12 @@ use std::f64::consts::PI;
 use common::edge_at;
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
     blend_with, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp, CheckLevel,
     Contract, Error, RoomReason,
 };
+use solidcore_record::brep::Surface as RecordSurface;
 
 const LENGTH: f64 = 10.0;
 
@@ -163,6 +165,153 @@ fn full_length_rollover_builds() {
         assert!(
             (v - e).abs() < 1e-6,
             "w {w} r1 {r1} r {r}: {v}, expected {e}"
+        );
+    }
+}
+
+/// The section area a chamfer at equal distances `d` at the wall's foot adds (the wedge square,
+/// so its feet are those of the point a distance `d` from both faces), the strip flat for `a`
+/// and then a convex round of radius `r1` (centre (a, -r1)): the triangle `d^2 / 2` while the
+/// floor's foot stays on the flat. Past it the chamfer runs on onto the rim's round, as a round
+/// rolls (#3465): its feet are those of the point P = (d, c) a distance d from the wall and
+/// r1 + d from the round's axis, (d - a)^2 + (c + r1)^2 = (r1 + d)^2, so it runs from (0, c) on
+/// the wall to F = centre + r1 (P - centre) / (r1 + d) on the round. The region under it is the
+/// polygon (0, 0), (0, c), F, (a, 0) less the round's segment between F and (a, 0), whose angle
+/// at the centre is that of F from the vertical.
+fn chamfer_added_area(a: f64, r1: f64, d: f64) -> f64 {
+    if d <= a {
+        return 0.5 * d * d;
+    }
+    let c = (det::powi(r1 + d, 2) - det::powi(d - a, 2)).sqrt() - r1;
+    let s = r1 / (r1 + d);
+    let (fx, fy) = (a + s * (d - a), -r1 + s * (c + r1));
+    // shoelace over (0, 0), (0, c), F, (a, 0)
+    let polygon = 0.5 * (fx * c + a * fy);
+    let angle = det::atan2(fx - a, fy + r1);
+    polygon - 0.5 * r1 * r1 * (angle - det::sin(angle))
+}
+
+#[test]
+fn the_chamfer_area_oracle_agrees_with_a_polygon() {
+    // the closed form against a fine polygon of the same boundary: the wall, the flat, the
+    // rim's round from its top to the chamfer's foot, and the chamfer back to the wall
+    for &(a, r1, d) in &[
+        (1.0_f64, 2.0_f64, 1.5_f64),
+        (1.0, 2.0, 2.0),
+        (1.0, 2.0, 3.0),
+        (0.5, 1.0, 2.0),
+    ] {
+        let c = (det::powi(r1 + d, 2) - det::powi(d - a, 2)).sqrt() - r1;
+        let s = r1 / (r1 + d);
+        let end = det::atan2(-r1 + s * (c + r1) + r1, a + s * (d - a) - a);
+        let mut pts = vec![(0.0, c), (0.0, 0.0), (a, 0.0)];
+        let n = 20000;
+        for i in 1..=n {
+            let t = PI / 2.0 + (end - PI / 2.0) * f64::from(i) / f64::from(n);
+            pts.push((a + r1 * det::cos(t), -r1 + r1 * det::sin(t)));
+        }
+        let mut twice = 0.0;
+        for (i, p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            twice += p.0 * q.1 - q.0 * p.1;
+        }
+        let polygon = twice.abs() / 2.0;
+        let closed = chamfer_added_area(a, r1, d);
+        assert!(
+            (polygon - closed).abs() < 1e-6,
+            "{a} {r1} {d}: {polygon} vs {closed}"
+        );
+    }
+}
+
+/// #3465: a chamfer at the wall's foot past the flat rolls on onto the rim's round, as the
+/// round does (`full_length_rollover_builds`): its floor's contact line carries on across the
+/// smooth edge where the flat runs into the round. It was trimmed flush where the flat ends,
+/// as if the strip ended at a sharp rim (the section area `d a - a^2 / 2`, short of the
+/// closed form). Built valid, its volume the closed form, within the flat (0.8) and past it.
+#[test]
+fn a_chamfer_past_the_flat_rolls_onto_the_rim_s_round() {
+    fixes();
+    let (w, r1) = (3.0, 2.0);
+    for d in [0.8, 1.5, 2.0, 3.0] {
+        let b = step(w);
+        let e = edge_at(&b, [w, 0.0, LENGTH / 2.0]);
+        blend(&b, Blend::Round, &[e], &[r1], &[], Corners::Filled).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, LENGTH / 2.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("d {d}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "d {d}: {report}");
+        let v = b.volume(1e-9).unwrap();
+        let step = (10.0 + w) * 5.0 * LENGTH + 10.0 * 10.0 * LENGTH;
+        let e =
+            step - LENGTH * r1 * r1 * (1.0 - PI / 4.0) + LENGTH * chamfer_added_area(w - r1, r1, d);
+        assert!((v - e).abs() < 1e-6, "d {d}: {v}, expected {e}");
+    }
+}
+
+/// A 40 x 40 x 5 plate with a boss of radius 8 standing 10 on its middle, the boss's wall cut in
+/// two by the plane z = `seam` just above its foot: a band from the plate up to the seam, and
+/// the rest of the wall above it, one cylinder.
+fn boss_with_a_seam(seam: f64) -> Body {
+    let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 5.0]).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 5.0], 8.0, 10.0).unwrap();
+    let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let wall = b.face_at(&order, [0.0, 8.0, 10.0], 1e-6).unwrap().unwrap();
+    let tool = Tool {
+        surface: RecordSurface::Plane {
+            origin: [0.0, 0.0, seam],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-20.0, 20.0], [-20.0, 20.0]],
+    };
+    let (split, _) = split_faces(&b, &order, &[wall], &[tool]).unwrap().unwrap();
+    split
+}
+
+/// #3465 (T-2485): the boss's foot chamfered or rounded wider than the band below the seam.
+/// The contact line on the wall leaves the band across the seam, a smooth edge where the
+/// same cylinder runs on, and carries on across it on the wall above, as it does on a wall
+/// with no seam. It was refused at the band's height: the rail rolled onto the wall above was
+/// bounded against the band over the whole wall's domain (the band keeps the uncut wall's
+/// height), which put the band at no distance from it. Built valid, each with the volume of
+/// the plate and boss plus the ring Pappus gives for its section: a chamfer `d` adds the
+/// triangle `d^2 / 2` whose centroid lies `d / 3` out from the wall, a round `r` the spandrel
+/// `r^2 (1 - pi / 4)` whose centroid lies `r (5 / 6 - pi / 4) / (1 - pi / 4)` out.
+#[test]
+fn a_blend_at_a_boss_s_foot_runs_on_across_a_seam_in_its_wall() {
+    fixes();
+    let (radius, seam) = (8.0, 6.0);
+    let solid = 40.0 * 40.0 * 5.0 + PI * radius * radius * 10.0;
+    for (what, size) in [
+        ("chamfer", 0.9),
+        ("chamfer", 2.0),
+        ("chamfer", 3.0),
+        ("round", 3.0),
+    ] {
+        let b = boss_with_a_seam(seam);
+        let e = edge_at(&b, [-radius, 0.0, 5.0]);
+        let (kind, area, out) = if what == "chamfer" {
+            (Blend::Chamfer, 0.5 * size * size, size / 3.0)
+        } else {
+            let area = size * size * (1.0 - PI / 4.0);
+            (
+                Blend::Round,
+                area,
+                size * (5.0 / 6.0 - PI / 4.0) / (1.0 - PI / 4.0),
+            )
+        };
+        blend(&b, kind, &[e], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{what} {size}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what} {size}: {report}");
+        let v = b.volume(1e-9).unwrap();
+        let expected = solid + 2.0 * PI * (radius + out) * area;
+        assert!(
+            (v - expected).abs() < 1e-6,
+            "{what} {size}: {v}, expected {expected}"
         );
     }
 }
