@@ -72,7 +72,7 @@ pub fn apart(a: &Body, b: &Body) -> Result<bool> {
     {
         return Ok(false);
     }
-    let grown = |x: &Body| x.exact_bounds().map(|bb| bb.inflated(2.0 * x.record().tolerance));
+    let grown = |x: &Body| x.exact_bounds().map(|bb| bb.inflated(2.0 * x.tolerance()));
     Ok(!grown(a)?.meets(&grown(b)?))
 }
 
@@ -108,12 +108,12 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
         }
         let cold = bodies.iter().filter(|b| !b.has_cached_bounds()).count();
         let boxes: Vec<solidcraft_geom::Aabb3> = if cold > 1 {
-            crate::par::map_on_threads(bodies, 16, |b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.record().tolerance)))
+            crate::par::map_on_threads(bodies, 16, |b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance())))
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            bodies.iter().map(|b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.record().tolerance))).collect::<Result<Vec<_>>>()?
+            bodies.iter().map(|b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance()))).collect::<Result<Vec<_>>>()?
         };
         if any_two_meet(&boxes) {
             return Ok(None);
@@ -156,7 +156,7 @@ pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
 /// [`union_apart`]). It lies inside the grown exact box, so where two of them meet, the exact boxes
 /// meet too.
 fn grown_inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
-    inner_box(x).map(|b| b.inflated(2.0 * x.record().tolerance))
+    inner_box(x).map(|b| b.inflated(2.0 * x.tolerance()))
 }
 
 /// Whether any two of `boxes` meet, swept along x: only boxes whose x ranges overlap are compared.
@@ -187,7 +187,7 @@ pub fn overlapping_piece_pairs(pieces: &[Body]) -> Vec<[usize; 2]> {
     for (i, p) in pieces.iter().enumerate() {
         match p.exact_bounds() {
             Ok(b) if !b.is_empty() && b.min.is_finite() && b.max.is_finite() => {
-                boxed.push((i, b.inflated(p.record().tolerance)));
+                boxed.push((i, b.inflated(p.tolerance())));
             }
             _ => unboxed.push(i),
         }
@@ -385,7 +385,9 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     let _span = solidcraft_profile::span("kernel", "half_space");
     // The box's own construction roles describe no face of the design: the cut face has none.
     let tool = half_box(body, plane, positive)?.with_face_sources(None);
-    Ok((boolean(body, &tool, BoolOp::Intersect)?, tool))
+    // Through the router, so a second kernel in the build makes the cut too (solidcore's own
+    // boolean otherwise, as before).
+    Ok((crate::route::boolean(body, &tool, BoolOp::Intersect)?, tool))
 }
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.

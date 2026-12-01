@@ -9,6 +9,7 @@
     clippy::float_cmp
 )]
 
+use crate::math::det;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use super::extrude::{
@@ -26,7 +27,7 @@ use super::profile::{
 use super::read::{
     arc_before_line, circular_boundary, planar_curves, planar_pieces, PlanarPiece, Run,
 };
-use super::sheet::{region_loops, sheet_regions};
+use super::sheet::{region_loops, sheet_regions, weld_lines};
 use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::eval::Frame;
@@ -203,7 +204,7 @@ fn areas_in_closed_form_are_enclosed_by_their_bounds() {
     // a circular arc as a conic (w the cosine of its half angle): its sector less the triangle,
     // past the series' range (75 degrees) and inside it (30 degrees)
     for half in [75.0_f64.to_radians(), 30.0_f64.to_radians()] {
-        let (s, c) = half.sin_cos();
+        let (s, c) = det::sin_cos(half);
         let arc = Seg2::Conic {
             a: p(c, -s),
             apex: p(1.0 / c, 0.0),
@@ -226,7 +227,7 @@ fn areas_in_closed_form_are_enclosed_by_their_bounds() {
     }
     // x^2 - y^2 = 1 from (cosh 1, -sinh 1) to (cosh 1, sinh 1), w = cosh 1: the segment between
     // the hyperbola and its chord is sinh 1 cosh 1 - 1
-    let (sh, ch) = (1.0_f64.sinh(), 1.0_f64.cosh());
+    let (sh, ch) = (det::sinh(1.0_f64), det::cosh(1.0_f64));
     let hyper = Seg2::Conic {
         a: p(ch, -sh),
         apex: p(1.0 / ch, 0.0),
@@ -595,8 +596,8 @@ const ARC_CLOSED_FORM_TOL: f64 = 1e-12;
 /// `center + radius (cos t, sin t)` on the plain frame.
 fn on_circle(center: Point2, radius: f64, t: f64) -> [f64; 3] {
     [
-        center.x + radius * t.cos(),
-        center.y + radius * t.sin(),
+        center.x + radius * det::cos(t),
+        center.y + radius * det::sin(t),
         0.0,
     ]
 }
@@ -640,10 +641,11 @@ fn assert_arc_closed_form(k: &Kernel, center: Point2, radius: f64, start: f64, s
             .unwrap();
         let (dx, dy) = (q.x - center.x, q.y - center.y);
         assert!(
-            (dx.hypot(dy) - radius).abs() < ARC_CLOSED_FORM_TOL && q.z.abs() < ARC_CLOSED_FORM_TOL,
+            (det::hypot(dx, dy) - radius).abs() < ARC_CLOSED_FORM_TOL
+                && q.z.abs() < ARC_CLOSED_FORM_TOL,
             "{s:?} at f = {f}: {q:?} off the circle"
         );
-        let turned = (sweep.signum() * (dy.atan2(dx) - start)).rem_euclid(TAU);
+        let turned = (sweep.signum() * (det::atan2(dy, dx) - start)).rem_euclid(TAU);
         assert!(
             turned > last && turned < sweep.abs(),
             "{s:?} at f = {f}: angle {turned} after {last}"
@@ -1002,9 +1004,9 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
             &k,
             knots.clone(),
             vec![
-                [a * t0.cos(), b * t0.sin(), 0.0, 1.0],
-                [a * mid.cos(), b * mid.sin(), 0.0, h.cos()],
-                [a * t1.cos(), b * t1.sin(), 0.0, 1.0],
+                [a * det::cos(t0), b * det::sin(t0), 0.0, 1.0],
+                [a * det::cos(mid), b * det::sin(mid), 0.0, det::cos(h)],
+                [a * det::cos(t1), b * det::sin(t1), 0.0, 1.0],
             ],
         )
     };
@@ -1013,7 +1015,10 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
     // (its sagitta 1.33e-5)
     let (h, g) = (0.0012, 0.04 / 30.0);
     let cases = [
-        (piece(15.0, 15.0, 0.0, h), p(15.0 * h.cos(), 15.0 * h.sin())),
+        (
+            piece(15.0, 15.0, 0.0, h),
+            p(15.0 * det::cos(h), 15.0 * det::sin(h)),
+        ),
         (piece(30.0, 15.0, FRAC_PI_2 - g, g), p(0.0, 15.0)),
     ];
     for ((c, iv), mid) in cases {
@@ -1048,8 +1053,8 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
     // control point lies 4e-5 off the chord, the arc 2e-5 (over the zone tolerance); the same
     // control points with equal weights (a polynomial) are not
     let (radius, h) = (4e7, 1e-6_f64);
-    let (w, y) = (h.cos(), radius * h.cos() - radius);
-    let (x, top) = (radius * h.sin(), radius / w - radius);
+    let (w, y) = (det::cos(h), radius * det::cos(h) - radius);
+    let (x, top) = (radius * det::sin(h), radius / w - radius);
     let piece = |w: f64, v: f64| {
         vec![vec![
             [-x * v, y * v, v],
@@ -1065,8 +1070,8 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
     // 2e-5 off its chord) raised to degree 32: neighbouring weights differ by at most 1.3e-14,
     // under their rounding, the span's by 1e-13; it is rational
     let (radius, h) = (1e8, 4e-13_f64.sqrt());
-    let (w, y) = (h.cos(), radius * h.cos() - radius);
-    let x = radius * h.sin();
+    let (w, y) = (det::cos(h), radius * det::cos(h) - radius);
+    let x = radius * det::sin(h);
     let mut span = vec![
         [-x, y, 1.0],
         [0.0, (radius / w - radius) * w, w],
@@ -1303,8 +1308,13 @@ fn sampling_and_retracing_do_not_certify() {
     for i in 0..8 {
         let a = f64::from(i) * FRAC_PI_2;
         let (m, b) = (a + FRAC_PI_2 * 0.5, a + FRAC_PI_2);
-        pts.push([10.0 * m.cos() / w * w, 10.0 * m.sin() / w * w, 0.0, w]);
-        pts.push([10.0 * b.cos(), 10.0 * b.sin(), 0.0, 1.0]);
+        pts.push([
+            10.0 * det::cos(m) / w * w,
+            10.0 * det::sin(m) / w * w,
+            0.0,
+            w,
+        ]);
+        pts.push([10.0 * det::cos(b), 10.0 * det::sin(b), 0.0, 1.0]);
         knots.extend([f64::from(i + 1) / 8.0; 2]);
     }
     knots.push(1.0);
@@ -1418,6 +1428,217 @@ fn sheet(k: &mut Kernel, region: &Region2, tol: f64) -> Brep {
         acc = combine(k, acc, f, Boolean2d::Union).unwrap();
     }
     acc
+}
+
+/// A step in an edge shorter than ten times the tolerance is a short segment the loop runs along,
+/// not a point it passes twice: the loop stays whole, one piece of material with the step's
+/// area, where it was split into the step alone (no area to turn by) and the rest. A loop that
+/// does pass a point twice, two squares meeting at a corner, is still split there.
+#[test]
+fn a_step_shorter_than_the_loop_tolerance_keeps_its_loop_whole() {
+    let h = 2e-4;
+    let stepped = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(30.0, 0.0),
+            p(30.0, h),
+            p(60.0, h),
+            p(60.0, 20.0),
+            p(0.0, 20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&stepped, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    let area = lp.material[0].signed_area().unwrap();
+    assert!((area.value - (1200.0 - 30.0 * h)).abs() <= 1e-9, "{area:?}");
+    let pinched = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(10.0, 0.0),
+            p(10.0, 10.0),
+            p(20.0, 10.0),
+            p(20.0, 20.0),
+            p(10.0, 20.0),
+            p(10.0, 10.0),
+            p(0.0, 10.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&pinched, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+    let e = 4e-4;
+    let repeated = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(e, 0.0),
+            p(e, e),
+            p(0.0, e),
+            p(0.0, 0.0),
+            p(-20.0, 0.0),
+            p(-20.0, -20.0),
+            p(0.0, -20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&repeated, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+}
+
+/// A curve is a short segment only where all of it lies near its start: a corner rounded by an
+/// arc shorter than ten times the tolerance keeps its loop whole, as a short step does, and a
+/// cubic that ends where it starts but runs far out between is no short segment, so the loop it
+/// leaves and comes back to is split there.
+#[test]
+fn a_curve_is_a_short_segment_only_where_all_of_it_lies_near_its_start() {
+    let r = 2e-5;
+    let mut segs = polygon(&[
+        p(r, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 10.0),
+        p(0.0, 10.0),
+        p(0.0, r),
+    ])
+    .segs;
+    segs.pop();
+    segs.push(Seg2::Arc {
+        center: p(r, r),
+        radius: r,
+        start: PI,
+        sweep: FRAC_PI_2,
+    });
+    let rounded = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&rounded, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    let o = p(0.0, 0.0);
+    let mut segs = vec![Seg2::Cubic {
+        p0: o,
+        p1: p(10.0, 0.0),
+        p2: p(-10.0, 0.001),
+        p3: o,
+    }];
+    segs.extend(polygon(&[o, p(-20.0, 0.0), p(-20.0, -20.0), p(0.0, -20.0)]).segs);
+    let teardrop = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&teardrop, 6.3e-5);
+    assert!(
+        lp.as_ref()
+            .map_or(true, |lp| lp.material.len() + lp.holes.len() == 2),
+        "{lp:?}"
+    );
+}
+
+/// A line ending a hair from an arc's start is welded onto the arc only when the move fits the
+/// line's own tolerance: a looser arc does not pull a tighter line off its curve. Two lines
+/// meet at their shared vertex.
+#[test]
+fn a_line_is_welded_no_further_than_its_own_tolerance() {
+    let gap = 5e-6;
+    let line = Seg2::Line {
+        a: p(0.0, 0.0),
+        b: p(10.0, 0.0),
+    };
+    // a half circle from (10, gap) back to (0, gap), over the line
+    let arc = Seg2::Arc {
+        center: p(5.0, gap),
+        radius: 5.0,
+        start: 0.0,
+        sweep: PI,
+    };
+    let corners = [None, Some(p(10.0, 0.0))];
+    // the line read at 1e-7, the arc at 1e-5: the 5e-6 move is fifty times the line's
+    let segs = [(None, line), (None, arc)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &corners, &[1e-7, 1e-5]);
+    assert_eq!(segs[0].1, line, "{segs:?}");
+    assert_eq!(segs[1].1, arc);
+    // the line read at 1e-5 too: it ends on the arc's start, moved by the gap
+    let segs = [(None, line), (None, arc)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &corners, &[1e-5, 1e-5]);
+    assert_eq!(segs[0].1.end(), arc.start(), "{segs:?}");
+    assert!(segs[0].1.end().distance(p(10.0, 0.0)) <= 1e-5);
+    assert_eq!(segs[1].1, arc);
+    // two lines a hair apart meet at their vertex, each moved within its tolerance
+    let up = Seg2::Line {
+        a: p(10.0, gap),
+        b: p(10.0, 10.0),
+    };
+    let vertex = p(10.0, gap / 2.0);
+    let segs = [(None, line), (None, up)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-5]);
+    assert_eq!((segs[0].1.end(), segs[1].1.start()), (vertex, vertex));
+    let segs = [(None, line), (None, up)];
+    let mut segs = segs.map(|(v, s)| (v, s, ()));
+    weld_lines(&mut segs, &[None, Some(vertex)], &[1e-5, 1e-7]);
+    assert_eq!((segs[0].1, segs[1].1), (line, up), "{segs:?}");
+}
+
+/// A join left open because the weld would move a line further than its tolerance does not
+/// decide the loop's turning: its area is the same wherever the loop lies. A thin strip whose
+/// line meets its arc 5e-6 apart, placed at the origin and 1000 mm along x.
+#[test]
+fn a_loop_left_open_by_the_weld_has_the_same_area_wherever_it_lies() {
+    let gap = 5e-6;
+    let top = gap + 1e-4;
+    let mut areas = Vec::new();
+    for x in [0.0, 1000.0] {
+        let segs = [
+            (
+                None,
+                Seg2::Line {
+                    a: p(x, 0.0),
+                    b: p(x + 10.0, 0.0),
+                },
+            ),
+            (
+                None,
+                Seg2::Arc {
+                    center: p(x + 9.9999, gap),
+                    radius: 1e-4,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+            ),
+            (
+                None,
+                Seg2::Line {
+                    a: p(x + 9.9999, top),
+                    b: p(x, top),
+                },
+            ),
+            (
+                None,
+                Seg2::Line {
+                    a: p(x, top),
+                    b: p(x, 0.0),
+                },
+            ),
+        ];
+        let corners = [Some(p(x, 0.0)), Some(p(x + 10.0, 0.0)), None, None];
+        let mut segs = segs.map(|(v, s)| (v, s, ()));
+        weld_lines(&mut segs, &corners, &[1e-7, 1e-5, 1e-7, 1e-7]);
+        // the line is not moved onto the arc: the loop stays open there
+        assert_eq!(segs[0].1.end(), p(x + 10.0, 0.0));
+        let lp = Loop2 {
+            segs: segs.iter().map(|(_, s, ())| *s).collect(),
+        };
+        assert!(!lp.is_closed(1e-9));
+        let area = lp.signed_area().unwrap();
+        assert_eq!(area.sign(), Some(true), "at x = {x}: {area:?}");
+        areas.push(area.value);
+    }
+    // the strip less the corner the quarter circle cuts off
+    let want = 10.0 * top - 1e-4 * 1e-4 * (1.0 - PI / 4.0);
+    for a in areas {
+        assert!((a - want).abs() < 1e-9, "{a} against {want}");
+    }
 }
 
 #[test]
@@ -1610,6 +1831,117 @@ fn discontinuous_splines_are_not_read() {
 }
 
 #[test]
+fn a_region_reaches_along_a_direction_as_far_as_its_outer_loop() {
+    let x = p(1.0, 0.0);
+    let y = p(0.0, 1.0);
+    let diag = p(FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+    // A rectangle: its sides; a hole changes nothing.
+    let mut r = rectangle(p(-2.0, 1.0), p(4.0, 7.0));
+    assert_eq!(r.extent_along(x, 1e-9), Some((-2.0, 4.0)));
+    assert_eq!(r.extent_along(y, 1e-9), Some((1.0, 7.0)));
+    r.holes
+        .push(polygon(&[p(0.0, 2.0), p(0.0, 3.0), p(1.0, 3.0)]));
+    assert_eq!(r.extent_along(x, 1e-9), Some((-2.0, 4.0)));
+    let (lo, hi) = r.extent_along(diag, 1e-9).unwrap();
+    assert!((lo + FRAC_1_SQRT_2).abs() < 1e-12 && (hi - 11.0 * FRAC_1_SQRT_2).abs() < 1e-12);
+    // A half disc of radius 2 about the origin, the arc on top: up to 2, across to +-2; the arc
+    // runs past +-x only at its ends, so along x it is exact too.
+    let half = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(-2.0, 0.0),
+                    b: p(2.0, 0.0),
+                },
+                Seg2::Arc {
+                    center: p(0.0, 0.0),
+                    radius: 2.0,
+                    start: 0.0,
+                    sweep: PI,
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    assert_eq!(half.extent_along(y, 1e-9), Some((0.0, 2.0)));
+    let (lo, hi) = half.extent_along(x, 1e-9).unwrap();
+    assert!(
+        (lo + 2.0).abs() < 1e-12 && (hi - 2.0).abs() < 1e-12,
+        "{lo} {hi}"
+    );
+    // The same arc run clockwise from pi back to 0 holds the same top.
+    let cw = Seg2::Arc {
+        center: p(0.0, 0.0),
+        radius: 2.0,
+        start: PI,
+        sweep: -PI,
+    };
+    let back = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                cw,
+                Seg2::Line {
+                    a: p(2.0, 0.0),
+                    b: p(-2.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    assert_eq!(back.extent_along(y, 1e-9), Some((0.0, 2.0)));
+    // A cubic bulge from (0,0) to (3,0) with inner points at height 4: its top is 3 (at t = 1/2),
+    // under its hull's 4, found within eps.
+    let bulge = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Cubic {
+                    p0: p(0.0, 0.0),
+                    p1: p(1.0, 4.0),
+                    p2: p(2.0, 4.0),
+                    p3: p(3.0, 0.0),
+                },
+                Seg2::Line {
+                    a: p(3.0, 0.0),
+                    b: p(0.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    let (lo, hi) = bulge.extent_along(y, 1e-9).unwrap();
+    assert!(lo == 0.0 && (hi - 3.0).abs() <= 1e-9, "{lo} {hi}");
+    // A conic quarter circle (apex weight cos 45) reaches its radius along the diagonal.
+    let quarter = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Conic {
+                    a: p(1.0, 0.0),
+                    apex: p(1.0, 1.0),
+                    b: p(0.0, 1.0),
+                    w: FRAC_1_SQRT_2,
+                },
+                Seg2::Line {
+                    a: p(0.0, 1.0),
+                    b: p(0.0, 0.0),
+                },
+                Seg2::Line {
+                    a: p(0.0, 0.0),
+                    b: p(1.0, 0.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    let (_, hi) = quarter.extent_along(diag, 1e-9).unwrap();
+    assert!((hi - 1.0).abs() <= 1e-9, "{hi}");
+    // Refusals: a direction that is not a unit vector, a bad eps, no outer loop.
+    assert_eq!(r.extent_along(p(2.0, 0.0), 1e-9), None);
+    assert_eq!(r.extent_along(p(f64::NAN, 0.0), 1e-9), None);
+    assert_eq!(r.extent_along(x, 0.0), None);
+    assert_eq!(Region2::default().extent_along(x, 1e-9), None);
+}
+
+#[test]
 fn directed_planar_sweep_keeps_quadrants_and_tiny_seam_angles() {
     let sweep = super::profile::counterclockwise_sweep;
     let center = Point2::new(0.0, 0.0);
@@ -1619,11 +1951,11 @@ fn directed_planar_sweep_keeps_quadrants_and_tiny_seam_angles() {
     assert_eq!(sweep(center, y, x), Some(3.0 * FRAC_PI_2));
     assert_eq!(sweep(center, x, x), Some(0.0));
     for delta in [0.5e-12_f64, 1e-12, 2e-12] {
-        let end = Point2::new(delta.cos(), delta.sin());
+        let end = Point2::new(det::cos(delta), det::sin(delta));
         assert_eq!(sweep(center, x, end), Some(delta));
         let start = Point2::new(-1.0, delta / 2.0);
         let end = Point2::new(-1.0, -delta / 2.0);
-        let expected = (end.y.atan2(end.x) - start.y.atan2(start.x)).rem_euclid(TAU);
+        let expected = (det::atan2(end.y, end.x) - det::atan2(start.y, start.x)).rem_euclid(TAU);
         assert_eq!(sweep(center, start, end), Some(expected));
         assert!(expected > 0.0 && expected < 3e-12);
     }
@@ -1804,7 +2136,7 @@ mod recognition {
         assert_eq!(path.as_circle(), None);
         // The stored phase resolves an extra 0.125 radians; its rounding cell must not
         // close the resulting gap/overlap by independently widening both arc endpoints.
-        let start = 2.0_f64.powi(49);
+        let start = det::powi(2.0_f64, 49);
         let circle = Loop2 {
             segs: vec![arc(start, PI), arc((start + PI) + 0.125, PI)],
         };
@@ -1877,7 +2209,7 @@ mod recognition {
     /// apex `a + b - c`.
     fn sketch_ellipse_quarters(c: Vec2, m: Vec2, r: f64) -> Loop2 {
         let u = m - c;
-        let v = Vec2::new(-u.y, u.x) / u.x.hypot(u.y) * r;
+        let v = Vec2::new(-u.y, u.x) / det::hypot(u.x, u.y) * r;
         let corners = [c + u, c + v, c - u, c - v];
         Loop2 {
             segs: (0..4)
@@ -1907,7 +2239,7 @@ mod recognition {
             ];
             ends.extend((0..48).map(|i| {
                 let angle = f64::from(i) * TAU / 48.0 + 0.1;
-                center + Vec2::new(angle.cos(), angle.sin()) * 32.0
+                center + Vec2::new(det::cos(angle), det::sin(angle)) * 32.0
             }));
             for end in ends {
                 assert_turned_sketch_quarters_are_one_ellipse(center, end, 8.0);
@@ -1926,9 +2258,9 @@ mod recognition {
         );
         // The control a + b - c also rounds the sum a + b. Here the corners are exact and
         // the first control is 3 * 2^-43 off, more than the corners' and its own rounding.
-        let c = Vec2::new(1020.0 + 3.0 * 2.0_f64.powi(-43), 0.0);
-        let u = Vec2::new(12.0 + 3.0 * 2.0_f64.powi(-43), 0.0);
-        let v = Vec2::new(12.0 + 2.0_f64.powi(-43), 8.0);
+        let c = Vec2::new(1020.0 + 3.0 * det::powi(2.0_f64, -43), 0.0);
+        let u = Vec2::new(12.0 + 3.0 * det::powi(2.0_f64, -43), 0.0);
+        let v = Vec2::new(12.0 + det::powi(2.0_f64, -43), 8.0);
         let corners = [c + u, c + v, c - u, c - v];
         let rounded = Loop2 {
             segs: (0..4)
@@ -2012,19 +2344,19 @@ mod recognition {
     #[test]
     fn profile_ellipse_quarters_need_points_the_ellipse_resolves() {
         // At (2^40, 2^40) the corners are rounded to 2^-12, far above sqrt(EPSILON) * 8.
-        let far = Vec2::new(2.0_f64.powi(40), 2.0_f64.powi(40));
+        let far = Vec2::new(det::powi(2.0_f64, 40), det::powi(2.0_f64, 40));
         let turned = sketch_ellipse_quarters(far, far + Vec2::new(-25.0, -20.0), 8.0);
         assert_eq!(turned.as_ellipse(), None);
         // An exact turned ellipse thinner than sqrt(EPSILON) keeps its answer.
-        let u = Vec2::new(2.0_f64.powi(26), 2.0_f64.powi(26));
+        let u = Vec2::new(det::powi(2.0_f64, 26), det::powi(2.0_f64, 26));
         let thin = ellipse_quarters(Vec2::ZERO, u, Vec2::new(-1.0, 1.0));
         assert_eq!(
             thin.as_ellipse(),
-            Some((Vec2::ZERO, u, 2.0_f64.powi(-26))),
+            Some((Vec2::ZERO, u, det::powi(2.0_f64, -26))),
             "{thin:?}"
         );
         // An exact turned circle at 2^52 keeps its answer: its points need no widening.
-        let c = Vec2::new(2.0_f64.powi(52) + 2.0, 0.0);
+        let c = Vec2::new(det::powi(2.0_f64, 52) + 2.0, 0.0);
         let circle = ellipse_quarters(c, Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0));
         assert_eq!(
             circle.as_ellipse(),
@@ -2042,8 +2374,8 @@ mod recognition {
                 .collect(),
         };
         // A sliver one ULP wide at 2^28, every control at its parallelogram corner.
-        let c = Vec2::new(2.0_f64.powi(28) + 64.0, 2.0_f64.powi(28) + 64.0);
-        let q = 2.0_f64.powi(-24);
+        let c = Vec2::new(det::powi(2.0_f64, 28) + 64.0, det::powi(2.0_f64, 28) + 64.0);
+        let q = det::powi(2.0_f64, -24);
         let corners = [
             Vec2::new(32.0, 32.0),
             Vec2::new(16.0, 16.0),
@@ -2052,12 +2384,12 @@ mod recognition {
         ];
         let controls = [0, 1, 2, 3].map(|i| corners[i] + corners[(i + 1) % 4]);
         // A spike: the first quarter starts and ends at the same corner.
-        let c2 = Vec2::new(2.0_f64.powi(27) + 10.0, 2.0_f64.powi(27) + 10.0);
+        let c2 = Vec2::new(det::powi(2.0_f64, 27) + 10.0, det::powi(2.0_f64, 27) + 10.0);
         let spike = [
             Vec2::new(4.0, 4.0),
             Vec2::new(4.0, 4.0),
             Vec2::new(-4.0, -4.0),
-            Vec2::new(-4.0, -4.0 + 2.0_f64.powi(-25)),
+            Vec2::new(-4.0, -4.0 + det::powi(2.0_f64, -25)),
         ];
         let spike_controls = [
             Vec2::new(8.0, 8.0),
@@ -2067,7 +2399,7 @@ mod recognition {
         ];
         // A first quarter that goes out and back near the origin, thinner than even the
         // local cell resolves.
-        let q = 3.0 * 2.0_f64.powi(-55);
+        let q = 3.0 * det::powi(2.0_f64, -55);
         let fold = [
             Vec2::new(1.0, 1.0),
             Vec2::new(1.0, 1.0),
@@ -2077,7 +2409,7 @@ mod recognition {
         let fold_controls = [
             Vec2::new(1.5, 1.5),
             Vec2::new(0.5, 0.5),
-            Vec2::new(-0.5, -0.5 + 2.0_f64.powi(-54)),
+            Vec2::new(-0.5, -0.5 + det::powi(2.0_f64, -54)),
             Vec2::new(0.5, 0.5),
         ];
         for ellipse in [
@@ -2143,7 +2475,7 @@ mod recognition {
         // The world-coordinate midpoint rounds to c, but the x displacements are +4/-3
         // or +4/-3.5. Even when one offset reconstructs both rounded endpoints, the local
         // asymmetry is significant and must not be replaced by a full ellipse.
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         for left in [3.0, 3.5] {
             let points = [
                 Vec2::new(c + 4.0, 0.0),
@@ -2195,8 +2527,9 @@ mod recognition {
                     ((arc.start + arc.end) * 0.5, piece.point_at(0.5)),
                     (arc.end, b),
                 ] {
-                    let actual =
-                        arc.center + arc.major * t.cos() + arc.major.perp() * (arc.ratio * t.sin());
+                    let actual = arc.center
+                        + arc.major * det::cos(t)
+                        + arc.major.perp() * (arc.ratio * det::sin(t));
                     assert!(
                         actual.dist(expected) < 1e-12,
                         "{piece:?}: {actual:?} != {expected:?}"
@@ -2250,7 +2583,7 @@ mod recognition {
     fn profile_conic_ellipse_refuses_lost_local_displacements() {
         // The exact stored-input midpoint is (C+2.5,1), but the world sum rounds
         // it to (C+2,1). The old extraction then moves A from C+4 to C+3.
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         for x_sign in [1.0, -1.0] {
             for reflect in [1.0, -1.0] {
                 let a = Vec2::new(x_sign * (c + 4.0), 0.0);
@@ -2320,7 +2653,7 @@ mod recognition {
                     center,
                     major,
                     ratio,
-                    direction * 2.0 * w.acos(),
+                    direction * 2.0 * det::acos(w),
                     [start, Vec2::new(middle_x, 0.0), end],
                 );
             }
@@ -2364,7 +2697,7 @@ mod recognition {
             .zip(points)
         {
             let actual =
-                arc.center + arc.major * t.cos() + arc.major.perp() * (arc.ratio * t.sin());
+                arc.center + arc.major * det::cos(t) + arc.major.perp() * (arc.ratio * det::sin(t));
             assert!(
                 actual.dist(expected) < 1e-12,
                 "point: {actual:?}, expected {expected:?}, {arc:?}"
@@ -2391,7 +2724,7 @@ mod recognition {
                     Vec2::new(7.0, -9.5 * reflection),
                     Vec2::new(0.0, 7.5),
                     2.0 / 3.0,
-                    direction * 2.0 * 0.6_f64.acos(),
+                    direction * 2.0 * det::acos(0.6_f64),
                     [start, Vec2::new(7.0, -2.0 * reflection), end],
                 );
             }
@@ -2603,7 +2936,7 @@ mod recognition {
 
     #[test]
     fn profile_ellipse_recognizes_unequal_integer_partitions_through_the_real_candidate() {
-        let far = 2.0_f64.powi(52);
+        let far = det::powi(2.0_f64, 52);
         for three in [false, true] {
             let original = ellipse_unequal_pieces(three);
             for (center, scale) in [
@@ -2746,7 +3079,7 @@ mod recognition {
 
     #[test]
     fn profile_ellipse_uses_local_cells_at_large_world_coordinates() {
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         let original = transform_ellipse_pieces(
             &ellipse_unequal_pieces(false),
             Vec2::new(c, c),
@@ -2890,7 +3223,7 @@ mod recognition {
     fn profile_ellipse_arithmetic_retains_exact_dyadic_residuals() {
         use crate::prism::recognition::EllipseScalar as Number;
         let number = |x| Number::exact(x).expect("finite dyadic fixture");
-        let large = 2.0_f64.powi(53);
+        let large = det::powi(2.0_f64, 53);
         let sum = number(large).plus(number(1.0)).expect("finite sum");
         assert_eq!((sum.hi, sum.lo, sum.radius), (large, 1.0, 0.0));
         let cancellation = sum.minus(number(large)).expect("exact cancellation");
@@ -2898,16 +3231,16 @@ mod recognition {
             (cancellation.hi, cancellation.lo, cancellation.radius),
             (1.0, 0.0, 0.0)
         );
-        let e = 2.0_f64.powi(-27);
+        let e = det::powi(2.0_f64, -27);
         let product = number(1.0 + e)
             .times(number(1.0 - e))
             .expect("finite product");
         // (1+2^-27)(1-2^-27) = 1-2^-54; the low term cannot be discarded.
         assert_eq!((product.hi, product.lo), (1.0, -e * e));
-        assert!(product.radius < 2.0_f64.powi(-100));
-        let third = 2.0_f64.powi(-108);
+        assert!(product.radius < det::powi(2.0_f64, -100));
+        let third = det::powi(2.0_f64, -108);
         let three_terms = number(1.0)
-            .plus(number(2.0_f64.powi(-54)))
+            .plus(number(det::powi(2.0_f64, -54)))
             .expect("pair")
             .plus(number(third))
             .expect("three terms");
@@ -2922,30 +3255,30 @@ mod recognition {
         use crate::prism::recognition::EllipseScalar as Number;
         let number = |x| Number::exact(x).expect("finite fixture");
         let dyadic = number(1.0)
-            .plus(number(2.0_f64.powi(-53)))
+            .plus(number(det::powi(2.0_f64, -53)))
             .expect("exact two-term numerator");
         let quotient = dyadic.divided_by(number(2.0)).expect("dyadic quotient");
-        assert_eq!((quotient.hi, quotient.lo), (0.5, 2.0_f64.powi(-54)));
-        assert!(quotient.radius < 2.0_f64.powi(-100));
+        assert_eq!((quotient.hi, quotient.lo), (0.5, det::powi(2.0_f64, -54)));
+        assert!(quotient.radius < det::powi(2.0_f64, -100));
         let third = number(1.0).divided_by(number(3.0)).expect("one third");
         let correction = third.minus(number(1.0 / 3.0)).expect("retain correction");
         // The exact correction is 1/(3*2^54), strictly between these independent dyadics.
         assert_eq!(
             correction
-                .minus(number(2.0_f64.powi(-56)))
+                .minus(number(det::powi(2.0_f64, -56)))
                 .expect("lower comparison")
                 .sign(),
             Some(1)
         );
         assert_eq!(
-            number(2.0_f64.powi(-55))
+            number(det::powi(2.0_f64, -55))
                 .minus(correction)
                 .expect("upper comparison")
                 .sign(),
             Some(1)
         );
-        assert!(third.radius < 2.0_f64.powi(-100));
-        let e = 2.0_f64.powi(-27);
+        assert!(third.radius < det::powi(2.0_f64, -100));
+        let e = det::powi(2.0_f64, -27);
         let square = number(1.0 + 2.0 * e)
             .plus(number(e * e))
             .expect("(1+e)^2 exactly");
@@ -2953,7 +3286,7 @@ mod recognition {
         assert!(root
             .minus(number(1.0 + e))
             .expect("compare analytic root")
-            .fits(2.0_f64.powi(-100)));
+            .fits(det::powi(2.0_f64, -100)));
     }
 
     #[test]
@@ -2976,7 +3309,7 @@ mod recognition {
         assert!(underflow.radius >= minimum);
         assert!(!underflow.fits(0.0));
         assert_eq!(underflow.sign(), None);
-        let radius = 2.0_f64.powi(-53);
+        let radius = det::powi(2.0_f64, -53);
         assert!(number(radius).fits(radius));
         assert!(!number(next_up(radius)).fits(radius));
         let uncertain = Number {
@@ -2997,36 +3330,36 @@ mod recognition {
         let number = |x| Number::exact(x).expect("finite fixture");
         let center = number(0.5);
         let lower_midpoint = center
-            .minus(number(2.0_f64.powi(-55)))
+            .minus(number(det::powi(2.0_f64, -55)))
             .expect("lower midpoint");
         let upper_midpoint = center
-            .plus(number(2.0_f64.powi(-54)))
+            .plus(number(det::powi(2.0_f64, -54)))
             .expect("upper midpoint");
         assert_eq!(lower_midpoint.rounds_to(0.5), Some(false));
         assert_eq!(upper_midpoint.rounds_to(0.5), Some(false));
         assert_eq!(
             center
-                .minus(number(2.0_f64.powi(-56)))
+                .minus(number(det::powi(2.0_f64, -56)))
                 .expect("inside lower cell")
                 .rounds_to(0.5),
             Some(true)
         );
         assert_eq!(
             center
-                .plus(number(2.0_f64.powi(-55)))
+                .plus(number(det::powi(2.0_f64, -55)))
                 .expect("inside upper cell")
                 .rounds_to(0.5),
             Some(true)
         );
         assert_eq!(
             center
-                .minus(number(3.0 * 2.0_f64.powi(-56)))
+                .minus(number(3.0 * det::powi(2.0_f64, -56)))
                 .expect("outside lower cell")
                 .rounds_to(0.5),
             Some(false)
         );
-        let local = 2.0_f64.powi(-52);
-        let c = 2.0_f64.powi(52);
+        let local = det::powi(2.0_f64, -52);
+        let c = det::powi(2.0_f64, 52);
         assert_eq!(ellipse_local_resolution(-4.0, 4.0), Some(local));
         assert_eq!(ellipse_local_resolution(c - 4.0, c + 4.0), Some(local));
         assert_eq!(
@@ -3043,6 +3376,7 @@ mod recognition {
 mod arc_conversion_regressions {
     use super::super::arc_conversion::*;
     use super::super::profile::Seg2;
+    use crate::math::det;
     use crate::math::Vec2;
 
     #[test]
@@ -3072,7 +3406,7 @@ mod arc_conversion_regressions {
 
     #[test]
     fn arc_degree_conversion_refuses_large_phase_error_for_both_orientations() {
-        for start in [2.0_f64.powi(50), -2.0_f64.powi(50)] {
+        for start in [det::powi(2.0_f64, 50), -det::powi(2.0_f64, 50)] {
             for sweep in [1.0, -1.0] {
                 let arc = Seg2::Arc {
                     center: Vec2::ZERO,
@@ -3126,7 +3460,7 @@ mod arc_conversion_regressions {
             let shape = exact_piece(&arc, 0, 1, scalar_encoding(Some)).unwrap();
             assert!(matches!(shape, PathShape::Arc { a0, a1, .. } if (a0, a1) == expected));
         }
-        for start in [0.0, -1e-13, 1e-13, 1.0_f64.atan2(2.0)] {
+        for start in [0.0, -1e-13, 1e-13, det::atan2(1.0_f64, 2.0)] {
             let arc = Seg2::Arc {
                 center: Vec2::ZERO,
                 radius: 8.0,
@@ -3321,6 +3655,860 @@ mod arc_conversion_regressions {
     }
 
     #[test]
+    fn zero_length_line_beside_sub_cell_sliver_never_emits_collapsing_distinct_vertices() {
+        use super::super::profile::Loop2;
+        let grid = |v: f64| Some((v * 1e3).round() / 1e3);
+        let encoding = scalar_encoding(grid);
+        let snap = |p: Vec2| Vec2::new(grid(p.x).unwrap(), grid(p.y).unwrap());
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let (a, b, c) = (Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(1.0002, 1.0));
+        let b2 = Vec2::new(1.0002, 0.0);
+        let sliver = line(b, b2);
+
+        let check_no_encoded_collapse = |shapes: &[PathShape<Vec2>]| {
+            for shape in shapes {
+                if let &PathShape::BulgedPolyline {
+                    ref vertices,
+                    closed,
+                } = shape
+                {
+                    for pair in vertices.windows(2) {
+                        assert!(
+                            pair[0].at == pair[1].at || snap(pair[0].at) != snap(pair[1].at),
+                            "distinct stored vertices collapse under encoding: {vertices:?}"
+                        );
+                    }
+                    if closed && vertices.len() >= 2 {
+                        let (first, last) =
+                            (vertices.first().unwrap().at, vertices.last().unwrap().at);
+                        assert_ne!(
+                            first, last,
+                            "closed polyline duplicates endpoint: {vertices:?}"
+                        );
+                        assert_ne!(
+                            snap(first),
+                            snap(last),
+                            "closed polyline endpoints collapse under encoding: {vertices:?}"
+                        );
+                    }
+                }
+            }
+        };
+
+        for open_path in [
+            vec![line(b, b), sliver, line(b2, c)],
+            vec![line(a, b), line(b, b), line(b, b), sliver, line(b2, c)],
+        ] {
+            let shapes =
+                path_shapes(PlanarPath::Open(&open_path), PathStyle::Polyline, encoding).unwrap();
+            check_no_encoded_collapse(&shapes);
+        }
+
+        let end_only = path_shapes(
+            PlanarPath::Open(&[line(b, b), sliver]),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&end_only);
+        assert!(matches!(
+            end_only.as_slice(),
+            [PathShape::BulgedPolyline { vertices, closed: false }] if vertices.len() == 2
+        ));
+
+        let closed_start = Loop2 {
+            segs: vec![line(b, b), sliver, line(b2, c), line(c, a), line(a, b)],
+        };
+        let closed_middle = Loop2 {
+            segs: vec![line(a, b), line(b, b), sliver, line(b2, c), line(c, a)],
+        };
+        let closed_end = Loop2 {
+            segs: vec![line(b2, c), line(c, a), line(a, b), line(b, b), sliver],
+        };
+        for (i, lp) in [&closed_start, &closed_middle, &closed_end]
+            .into_iter()
+            .enumerate()
+        {
+            let shapes =
+                path_shapes(PlanarPath::Closed(lp), PathStyle::Polyline, encoding).unwrap();
+            check_no_encoded_collapse(&shapes);
+            if i == 0 {
+                // `line(b, b)` is an authored zero-length piece (preserved), the sliver merges,
+                // and the three remaining edges close back through `lead`: 4 vertices, closed.
+                assert!(matches!(
+                    shapes.as_slice(),
+                    [PathShape::BulgedPolyline { vertices, closed: true }] if vertices.len() == 4
+                ));
+            }
+        }
+    }
+
+    fn check_no_encoded_collapse(shapes: &[PathShape<Vec2>], grid: fn(f64) -> Option<f64>) {
+        let snap = |p: Vec2| Vec2::new(grid(p.x).unwrap(), grid(p.y).unwrap());
+        for shape in shapes {
+            if let PathShape::BulgedPolyline { vertices, closed } = shape {
+                for pair in vertices.windows(2) {
+                    assert!(
+                        pair[0].at == pair[1].at || snap(pair[0].at) != snap(pair[1].at),
+                        "distinct stored vertices collapse under encoding: {vertices:?}"
+                    );
+                }
+                if *closed && vertices.len() >= 2 {
+                    let (first, last) = (vertices.first().unwrap().at, vertices.last().unwrap().at);
+                    assert_ne!(
+                        first, last,
+                        "closed polyline duplicates endpoint: {vertices:?}"
+                    );
+                    assert_ne!(
+                        snap(first),
+                        snap(last),
+                        "closed polyline endpoints collapse under encoding: {vertices:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_zero_length_lines_and_slivers_preserve_vertices_and_loop_closure() {
+        use super::super::profile::Loop2;
+        let grid = |v: f64| Some((v * 1e3).round() / 1e3);
+        let encoding = scalar_encoding(grid);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let vertex = |at: Vec2| Vertex { at, bulge: 0.0 };
+
+        let p0 = Vec2::new(1.0, 0.0);
+        let p1 = Vec2::new(1.0001, 0.0);
+        let p2 = Vec2::new(1.0002, 0.0);
+        let p3 = Vec2::new(1.0003, 0.0);
+        let q = Vec2::new(1.0, 2.0);
+        let r = Vec2::new(3.0, 2.0);
+
+        let open_interleaved = [
+            line(p0, p0),
+            line(p0, p1),
+            line(p1, p1),
+            line(p1, p2),
+            line(p2, p2),
+            line(p2, p3),
+            line(p3, q),
+        ];
+        let shapes = path_shapes(
+            PlanarPath::Open(&open_interleaved),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(p3), vertex(p3), vertex(p3), vertex(p3), vertex(q)],
+                closed: false,
+            }]
+        );
+
+        let open_end_only = [line(p0, p0), line(p0, p1), line(p1, p1), line(p1, p2)];
+        let end_shapes = path_shapes(
+            PlanarPath::Open(&open_end_only),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&end_shapes, grid);
+        assert_eq!(
+            end_shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(p2), vertex(p2), vertex(p2)],
+                closed: false,
+            }]
+        );
+
+        // Closed loop starting with interleaved zero-length lines and slivers (exercises `lead`).
+        let closed_start = Loop2 {
+            segs: vec![
+                line(p0, p0),
+                line(p0, p1),
+                line(p1, p1),
+                line(p1, p2),
+                line(p2, q),
+                line(q, r),
+                line(r, p0),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&closed_start),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(p2), vertex(p2), vertex(p2), vertex(q), vertex(r)],
+                closed: true,
+            }]
+        );
+
+        // Closed loop starting with a sliver before interleaved zero-length + sliver pairs.
+        let closed_lead_sliver_first = Loop2 {
+            segs: vec![
+                line(p0, p1),
+                line(p1, p1),
+                line(p1, p2),
+                line(p2, p2),
+                line(p2, p3),
+                line(p3, q),
+                line(q, r),
+                line(r, p0),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&closed_lead_sliver_first),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(p3), vertex(p3), vertex(p3), vertex(q), vertex(r)],
+                closed: true,
+            }]
+        );
+
+        // Closed loop with interleaved zero-length lines and slivers in the middle.
+        let closed_middle = Loop2 {
+            segs: vec![
+                line(r, p0),
+                line(p0, p0),
+                line(p0, p1),
+                line(p1, p1),
+                line(p1, p2),
+                line(p2, q),
+                line(q, r),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&closed_middle),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(r), vertex(p2), vertex(p2), vertex(p2), vertex(q)],
+                closed: true,
+            }]
+        );
+
+        // Closed loop ending with interleaved zero-length lines and slivers: first and last
+        // vertices encode to the same point, so the polyline stays open.
+        let closed_end = Loop2 {
+            segs: vec![
+                line(p2, q),
+                line(q, r),
+                line(r, p0),
+                line(p0, p0),
+                line(p0, p1),
+                line(p1, p1),
+                line(p1, p2),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&closed_end),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![
+                    vertex(p2),
+                    vertex(q),
+                    vertex(r),
+                    vertex(p2),
+                    vertex(p2),
+                    vertex(p2),
+                ],
+                closed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn nonzero_edge_or_arc_before_zero_length_sliver_suffix_is_never_shifted() {
+        use std::f64::consts::FRAC_PI_2;
+        let grid = |v: f64| Some((v * 1e3).round() / 1e3);
+        let encoding = scalar_encoding(grid);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let vertex = |at: Vec2| Vertex { at, bulge: 0.0 };
+
+        let a = Vec2::ZERO;
+        let p0 = Vec2::new(1.0, 0.0);
+        let p1 = Vec2::new(1.0001, 0.0);
+        let p2 = Vec2::new(1.0002, 0.0);
+        let q = Vec2::new(1.0, 2.0);
+
+        let after_line = [
+            line(a, p0),
+            line(p0, p0),
+            line(p0, p0),
+            line(p0, p1),
+            line(p1, p2),
+            line(p2, q),
+        ];
+        let shapes =
+            path_shapes(PlanarPath::Open(&after_line), PathStyle::Polyline, encoding).unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(a), vertex(p2), vertex(p2), vertex(p2), vertex(q)],
+                closed: false,
+            }]
+        );
+
+        let after_line_trailing = [
+            line(a, p0),
+            line(p0, p0),
+            line(p0, p1),
+            line(p1, p1),
+            line(p1, p2),
+        ];
+        let shapes = path_shapes(
+            PlanarPath::Open(&after_line_trailing),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(a), vertex(p2), vertex(p2), vertex(p2)],
+                closed: false,
+            }]
+        );
+
+        let arc = Seg2::Arc {
+            center: Vec2::new(0.0, 0.0),
+            radius: 2.0,
+            start: 0.0,
+            sweep: FRAC_PI_2,
+        };
+        let arc_start = arc.start();
+        let arc_end = arc.end();
+        let arc_p1 = Vec2::new(arc_end.x + 1e-4, arc_end.y);
+        let arc_p2 = Vec2::new(arc_end.x + 2e-4, arc_end.y);
+        let expected_bulge = det::tan(FRAC_PI_2 * 0.25);
+
+        let after_arc = [
+            arc,
+            line(arc_end, arc_end),
+            line(arc_end, arc_end),
+            line(arc_end, arc_p1),
+            line(arc_p1, arc_p2),
+            line(arc_p2, q),
+        ];
+        let shapes =
+            path_shapes(PlanarPath::Open(&after_arc), PathStyle::Polyline, encoding).unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![
+                    Vertex {
+                        at: arc_start,
+                        bulge: expected_bulge,
+                    },
+                    vertex(arc_p2),
+                    vertex(arc_p2),
+                    vertex(arc_p2),
+                    vertex(q),
+                ],
+                closed: false,
+            }]
+        );
+
+        let after_arc_trailing = [
+            arc,
+            line(arc_end, arc_end),
+            line(arc_end, arc_p1),
+            line(arc_p1, arc_p2),
+        ];
+        let shapes = path_shapes(
+            PlanarPath::Open(&after_arc_trailing),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![
+                    Vertex {
+                        at: arc_start,
+                        bulge: expected_bulge,
+                    },
+                    vertex(arc_p2),
+                    vertex(arc_p2),
+                ],
+                closed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn disjoint_run_or_exact_entity_after_zero_length_sliver_suffix_flushes_shifted_vertices() {
+        use super::super::profile::Loop2;
+        let grid = |v: f64| Some((v * 1e3).round() / 1e3);
+        let encoding = scalar_encoding(grid);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let vertex = |at: Vec2| Vertex { at, bulge: 0.0 };
+
+        let a = Vec2::ZERO;
+        let p0 = Vec2::new(1.0, 0.0);
+        let p1 = Vec2::new(1.0001, 0.0);
+        let p2 = Vec2::new(1.0002, 0.0);
+        let d = Vec2::new(5.0, 0.0);
+        let e = Vec2::new(6.0, 0.0);
+
+        let disjoint_line = [
+            line(a, p0),
+            line(p0, p0),
+            line(p0, p0),
+            line(p0, p1),
+            line(p1, p2),
+            line(d, e),
+        ];
+        let shapes = path_shapes(
+            PlanarPath::Open(&disjoint_line),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![
+                PathShape::BulgedPolyline {
+                    vertices: vec![vertex(a), vertex(p2), vertex(p2), vertex(p2)],
+                    closed: false,
+                },
+                PathShape::BulgedPolyline {
+                    vertices: vec![vertex(d), vertex(e)],
+                    closed: false,
+                },
+            ]
+        );
+
+        let cubic = Seg2::Cubic {
+            p0: p2,
+            p1: Vec2::new(2.0, 1.0),
+            p2: Vec2::new(3.0, 1.0),
+            p3: d,
+        };
+        let with_exact = [line(a, p0), line(p0, p0), line(p0, p1), line(p1, p2), cubic];
+        let shapes =
+            path_shapes(PlanarPath::Open(&with_exact), PathStyle::Polyline, encoding).unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(
+            shapes[0],
+            PathShape::BulgedPolyline {
+                vertices: vec![vertex(a), vertex(p2), vertex(p2)],
+                closed: false,
+            }
+        );
+        assert!(matches!(shapes[1], PathShape::Spline { .. }));
+
+        // Closed loop interrupted by an exact entity immediately after a zero-length + sliver suffix.
+        let closed_interrupted = Loop2 {
+            segs: vec![
+                line(a, p0),
+                line(p0, p0),
+                line(p0, p1),
+                line(p1, p2),
+                cubic,
+                line(d, a),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&closed_interrupted),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(shapes.len(), 3);
+        assert_eq!(
+            shapes[0],
+            PathShape::BulgedPolyline {
+                vertices: vec![vertex(a), vertex(p2), vertex(p2)],
+                closed: false,
+            }
+        );
+        assert!(matches!(shapes[1], PathShape::Spline { .. }));
+        assert_eq!(
+            shapes[2],
+            PathShape::BulgedPolyline {
+                vertices: vec![vertex(d), vertex(a)],
+                closed: false,
+            }
+        );
+
+        // Disconnected sliver after suffix neither corrupts the flushed run nor re-closes a loop.
+        let disjoint_sliver = Loop2 {
+            segs: vec![
+                line(a, p0),
+                line(p0, p0),
+                line(p0, p1),
+                line(p1, p2),
+                line(d, Vec2::new(d.x + 1e-4, d.y)),
+                line(p2, a),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&disjoint_sliver),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(a), vertex(p2), vertex(p2), vertex(a)],
+                closed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn closed_loop_of_only_zero_length_lines_and_slivers_stays_open_at_final_endpoint() {
+        use super::super::profile::Loop2;
+        let grid = |v: f64| Some((v * 1e3).round() / 1e3);
+        let encoding = scalar_encoding(grid);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let vertex = |at: Vec2| Vertex { at, bulge: 0.0 };
+
+        let p0 = Vec2::new(1.0, 0.0);
+        let p1 = Vec2::new(1.0001, 0.0);
+        let p2 = Vec2::new(1.0002, 0.0);
+        let p3 = Vec2::new(1.0003, 0.0);
+
+        let zero_first = Loop2 {
+            segs: vec![
+                line(p0, p0),
+                line(p0, p0),
+                line(p0, p1),
+                line(p1, p2),
+                line(p2, p2),
+                line(p2, p3),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&zero_first),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(p3); 4],
+                closed: false,
+            }]
+        );
+
+        let sliver_first = Loop2 {
+            segs: vec![
+                line(p0, p1),
+                line(p1, p1),
+                line(p1, p2),
+                line(p2, p2),
+                line(p2, p3),
+            ],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&sliver_first),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(p3); 3],
+                closed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn curved_conic_sub_grid_slivers_after_zero_length_lines_shift_to_final_endpoint() {
+        use super::super::profile::Loop2;
+        let grid = |v: f64| Some((v * 1e3).round() / 1e3);
+        let encoding = scalar_encoding(grid);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let vertex = |at: Vec2| Vertex { at, bulge: 0.0 };
+
+        let a = Vec2::ZERO;
+        let p0 = Vec2::new(1.0, 0.0);
+        let p0_apex = Vec2::new(1.0001, 0.0001);
+        let p1 = Vec2::new(1.0002, 0.0);
+        let p1_apex = Vec2::new(1.00025, -0.0001);
+        let p2 = Vec2::new(1.0003, 0.0);
+        let q = Vec2::new(1.0, 2.0);
+        let r = Vec2::new(3.0, 2.0);
+
+        // Conic with `a == b` and `apex != a` inside one writer cell.
+        let conic_same_ends = Seg2::Conic {
+            a: p0,
+            apex: p0_apex,
+            b: p0,
+            w: 0.7,
+        };
+        let shapes = path_shapes(
+            PlanarPath::Open(&[line(a, p0), line(p0, p0), conic_same_ends, line(p0, q)]),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(a), vertex(p0), vertex(p0), vertex(q)],
+                closed: false,
+            }]
+        );
+
+        // Chained `Conic` slivers with `a != b` after zero-length lines.
+        let conic_01 = Seg2::Conic {
+            a: p0,
+            apex: p0_apex,
+            b: p1,
+            w: 0.7,
+        };
+        let conic_12 = Seg2::Conic {
+            a: p1,
+            apex: p1_apex,
+            b: p2,
+            w: 0.7,
+        };
+        let shapes = path_shapes(
+            PlanarPath::Open(&[
+                line(a, p0),
+                line(p0, p0),
+                line(p0, p0),
+                conic_01,
+                conic_12,
+                line(p2, q),
+            ]),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(a), vertex(p2), vertex(p2), vertex(p2), vertex(q)],
+                closed: false,
+            }]
+        );
+
+        // Closed loop starting with zero-length line + conic sliver (`a != b`) closes via `lead`.
+        let closed_conic = Loop2 {
+            segs: vec![line(p0, p0), conic_01, line(p1, q), line(q, r), line(r, p0)],
+        };
+        let shapes = path_shapes(
+            PlanarPath::Closed(&closed_conic),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        assert_eq!(
+            shapes,
+            vec![PathShape::BulgedPolyline {
+                vertices: vec![vertex(p1), vertex(p1), vertex(q), vertex(r)],
+                closed: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn signed_zero_across_zero_length_suffix_and_sliver_preserves_semantics() {
+        let grid = |v: f64| Some((v * 1e3).round() / 1e3);
+        let encoding = scalar_encoding(grid);
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+
+        let neg_a = Vec2::new(-1.0, 0.0);
+        let pos_zero = Vec2::new(0.0, 0.0);
+        let neg_zero = Vec2::new(-0.0, 0.0);
+        let p1 = Vec2::new(1e-4, 0.0);
+        let pos_b = Vec2::new(1.0, 0.0);
+
+        // Without any sliver, untouched zero-length vertices preserve their original +/-0.0 sign bits.
+        let unshifted = [
+            line(neg_a, pos_zero),
+            line(neg_zero, neg_zero),
+            line(pos_zero, pos_zero),
+            line(pos_zero, pos_b),
+        ];
+        let shapes =
+            path_shapes(PlanarPath::Open(&unshifted), PathStyle::Polyline, encoding).unwrap();
+        let [PathShape::BulgedPolyline {
+            vertices,
+            closed: false,
+        }] = shapes.as_slice()
+        else {
+            panic!("expected single open polyline, got {shapes:?}");
+        };
+        assert_eq!(vertices.len(), 5);
+        assert_eq!(vertices[0].at, neg_a);
+        assert!(vertices[1].at.x == 0.0 && vertices[1].at.x.is_sign_negative());
+        assert!(vertices[2].at.x == 0.0 && vertices[2].at.x.is_sign_positive());
+        assert!(vertices[3].at.x == 0.0 && vertices[3].at.x.is_sign_positive());
+        assert_eq!(vertices[4].at, pos_b);
+
+        // With a sliver starting at +0.0 after a -0.0 zero-length line, the -0.0 vertex shifts to p1
+        // while the earlier non-zero vertex at neg_a stays untouched.
+        let shifted = [
+            line(neg_a, pos_zero),
+            line(neg_zero, neg_zero),
+            line(pos_zero, p1),
+            line(p1, pos_b),
+        ];
+        let shapes =
+            path_shapes(PlanarPath::Open(&shifted), PathStyle::Polyline, encoding).unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        let [PathShape::BulgedPolyline {
+            vertices,
+            closed: false,
+        }] = shapes.as_slice()
+        else {
+            panic!("expected single open polyline, got {shapes:?}");
+        };
+        assert_eq!(vertices.len(), 4);
+        assert_eq!(vertices[0].at, neg_a);
+        assert_eq!(vertices[1].at, p1);
+        assert_eq!(vertices[2].at, p1);
+        assert_eq!(vertices[3].at, pos_b);
+
+        // A sliver landing on -0.0 before a real edge starting at +0.0 materializes the suffix at -0.0.
+        let to_neg_zero = [line(p1, p1), line(p1, neg_zero), line(pos_zero, pos_b)];
+        let shapes = path_shapes(
+            PlanarPath::Open(&to_neg_zero),
+            PathStyle::Polyline,
+            encoding,
+        )
+        .unwrap();
+        check_no_encoded_collapse(&shapes, grid);
+        let [PathShape::BulgedPolyline {
+            vertices,
+            closed: false,
+        }] = shapes.as_slice()
+        else {
+            panic!("expected single open polyline, got {shapes:?}");
+        };
+        assert_eq!(vertices.len(), 3);
+        assert!(vertices[0].at.x == 0.0 && vertices[0].at.x.is_sign_negative());
+        assert!(vertices[1].at.x == 0.0 && vertices[1].at.x.is_sign_positive());
+        assert_eq!(vertices[2].at, pos_b);
+    }
+
+    #[test]
+    fn zero_length_lines_and_many_slivers_export_in_linear_time() {
+        use std::time::{Duration, Instant};
+        let grid = |v: f64| Some((v * 1e9).round() / 1e9);
+        let encoding = scalar_encoding(grid);
+
+        let n = 80_000usize;
+        let point = |i: usize| Vec2::new(1.0 + (i as f64) * 1e-15, 1.0);
+        let p = point(0);
+        let end = point(n);
+        let q = Vec2::new(10.0, 1.0);
+
+        // Block pattern: n zero-length lines followed by n chained sub-grid slivers + 1 real line.
+        let block_elapsed = {
+            let mut block = Vec::with_capacity(2 * n + 1);
+            for _ in 0..n {
+                block.push(Seg2::Line { a: p, b: p });
+            }
+            for i in 0..n {
+                block.push(Seg2::Line {
+                    a: point(i),
+                    b: point(i + 1),
+                });
+            }
+            block.push(Seg2::Line { a: end, b: q });
+
+            let start = Instant::now();
+            let shapes =
+                path_shapes(PlanarPath::Open(&block), PathStyle::Polyline, encoding).unwrap();
+            let elapsed = start.elapsed();
+            assert!(matches!(
+                shapes.as_slice(),
+                [PathShape::BulgedPolyline { vertices, closed: false }]
+                    if vertices.len() == n + 2
+                        && vertices[..=n].iter().all(|v| v.at == end)
+                        && vertices[n + 1].at == q
+            ));
+            elapsed
+        };
+
+        // Interleaved pattern: (zero-length line, sub-grid sliver) repeated n times + 1 real line.
+        let interleaved_elapsed = {
+            let mut interleaved = Vec::with_capacity(2 * n + 1);
+            for i in 0..n {
+                let pi = point(i);
+                interleaved.push(Seg2::Line { a: pi, b: pi });
+                interleaved.push(Seg2::Line {
+                    a: pi,
+                    b: point(i + 1),
+                });
+            }
+            interleaved.push(Seg2::Line { a: end, b: q });
+
+            let start = Instant::now();
+            let shapes = path_shapes(
+                PlanarPath::Open(&interleaved),
+                PathStyle::Polyline,
+                encoding,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            assert!(matches!(
+                shapes.as_slice(),
+                [PathShape::BulgedPolyline { vertices, closed: false }]
+                    if vertices.len() == n + 2
+                        && vertices[..=n].iter().all(|v| v.at == end)
+                        && vertices[n + 1].at == q
+            ));
+            elapsed
+        };
+
+        assert!(
+            block_elapsed < Duration::from_millis(3_000)
+                && interleaved_elapsed < Duration::from_millis(3_000),
+            "expected linear-time export (< 3000 ms), got block={block_elapsed:?}, interleaved={interleaved_elapsed:?}"
+        );
+    }
+
+    #[test]
     fn refused_arc_angle_never_certifies_a_one_sided_encoding() {
         let arc = Seg2::Arc {
             center: Vec2::ZERO,
@@ -3382,7 +4570,7 @@ mod arc_conversion_regressions {
 
     #[test]
     fn translated_conic_keeps_its_rational_definition_in_public_arc_conversion() {
-        let c = 2.0_f64.powi(52);
+        let c = det::powi(2.0_f64, 52);
         let w = 0.5_f64.sqrt();
         let a = Vec2::new(c + 4.0, 0.0);
         let apex = Vec2::new(c + 4.0, 2.0);
@@ -3505,6 +4693,75 @@ mod arc_conversion_regressions {
         assert!(!pts.contains(&Vec2::new(0.0, -1.0)));
         assert_eq!(pts.len(), 5);
     }
+}
+
+/// Two regions share area when a piece of one boundary lies clear inside the other, or when
+/// their boundaries run together the same way; touching along an edge or at a corner is none.
+#[test]
+fn regions_overlap_only_where_they_share_area() {
+    use super::profile::regions_overlap;
+    let eps = 1e-6;
+    let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
+    // a plus sign: no corner of one inside the other
+    let wide = rectangle(p(-1.0, 0.5), p(3.0, 1.5));
+    let tall = rectangle(p(0.5, -1.0), p(1.5, 3.0));
+    assert_eq!(regions_overlap(&wide, &tall, eps), Some(true));
+    // one inside the other, either way round
+    let inner = rectangle(p(0.5, 0.5), p(1.0, 1.0));
+    assert_eq!(regions_overlap(&sq, &inner, eps), Some(true));
+    assert_eq!(regions_overlap(&inner, &sq, eps), Some(true));
+    // the same region
+    assert_eq!(regions_overlap(&sq, &sq.clone(), eps), Some(true));
+    // touching along an edge, at a corner, apart
+    let right = rectangle(p(2.0, 0.0), p(4.0, 2.0));
+    let corner = rectangle(p(2.0, 2.0), p(3.0, 3.0));
+    let apart = rectangle(p(5.0, 5.0), p(6.0, 6.0));
+    assert_eq!(regions_overlap(&sq, &right, eps), Some(false));
+    assert_eq!(regions_overlap(&sq, &corner, eps), Some(false));
+    assert_eq!(regions_overlap(&sq, &apart, eps), Some(false));
+    // an inner square sitting in a hole: no shared area
+    let framed = Region2 {
+        outer: rectangle(p(-2.0, -2.0), p(4.0, 4.0)).outer,
+        holes: vec![sq.outer.reversed()],
+    };
+    assert_eq!(regions_overlap(&framed, &inner, eps), Some(false));
+    // a circle crossing the square's edge
+    let disc = Region2 {
+        outer: circle(p(2.0, 1.0), 0.5),
+        holes: vec![],
+    };
+    assert_eq!(regions_overlap(&sq, &disc, eps), Some(true));
+    assert_eq!(regions_overlap(&sq, &inner, 0.0), None);
+}
+
+/// A boundary running along the other one is kept whole, not halved down to `eps`: two equal
+/// squares give one near chord per edge, two squares sharing an edge a few (the shared edge and
+/// a short piece at each corner where the boundaries part), so the pair check stays small.
+#[test]
+fn regions_overlap_keeps_shared_edges_whole() {
+    use super::profile::pieces_against;
+    let eps = 1e-6;
+    let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
+    let right = rectangle(p(2.0, 0.0), p(4.0, 2.0));
+    let (inside, near) = pieces_against(&sq, &sq.clone(), eps).unwrap();
+    assert!(!inside);
+    assert_eq!(near.len(), 4);
+    let (inside, near) = pieces_against(&sq, &right, eps).unwrap();
+    assert!(!inside);
+    assert!((1..=8).contains(&near.len()), "{} near chords", near.len());
+    // a circle crossing the square's edge: the stretch of the edge inside the circle is clear of
+    // the circle's flattened boundary (not of its arcs' hull boxes), so it is found inside
+    let disc = Region2 {
+        outer: circle(p(2.0, 1.0), 0.5),
+        holes: vec![],
+    };
+    let (inside, near) = pieces_against(&sq, &disc, eps).unwrap();
+    assert!(inside);
+    assert!(near.len() <= 16, "{} near chords", near.len());
+    // a curved boundary running along an equal one is kept whole once flat
+    let (inside, near) = pieces_against(&disc, &disc.clone(), 1e-3).unwrap();
+    assert!(!inside);
+    assert!(near.len() <= 256, "{} near chords", near.len());
 }
 
 #[test]
@@ -3960,6 +5217,72 @@ fn the_cuts_between_two_planes_keep_the_side_each_plane_faces_along_the_travel()
     }
 }
 
+#[test]
+fn a_point_is_on_a_side_of_a_plane_only_where_the_rounding_of_its_height_proves_it() {
+    use super::profile::side;
+    use crate::geom::vector3d::Vec3;
+    let tol = 1e-9;
+    // Plainly above, below and on the plane z = 0, and the other way round with the plane
+    // turned over; within `tol` of it, on neither side.
+    assert_eq!(side(&xy(), Vec3::new(3.0, 4.0, 30.0), tol), Some(true));
+    assert_eq!(side(&xy(), Vec3::new(3.0, 4.0, -30.0), tol), Some(false));
+    assert_eq!(
+        side(&flipped(&xy()), Vec3::new(3.0, 4.0, 30.0), tol),
+        Some(false)
+    );
+    assert_eq!(side(&xy(), Vec3::new(1.0, 1.0, 0.0), tol), None);
+    assert_eq!(side(&xy(), Vec3::new(0.0, 0.0, 5e-10), tol), None);
+    // On the world's own axes every product is exact, so a height just past `tol` is proved
+    // even 100 km out.
+    assert_eq!(side(&xy(), Vec3::new(1e8, -1e8, 2e-9), tol), Some(true));
+    // A plane at a slant through the origin, and a point 100 km out on it: its height computes
+    // to 3.7e-9, past `tol`, but is 7.4e-10 on the given numbers (exact rational arithmetic),
+    // within it. The rounding of the two products, each of about 2.6e7, is larger than that gap:
+    // neither side is proved. A micrometre higher is.
+    let slant = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 0.27245581322708806, 0.9621682960058319],
+    };
+    let out = Vec3::new(0.0, 27245581.322708808, 96216829.6005832);
+    assert_eq!(side(&slant, out, tol), None);
+    assert_eq!(
+        side(&slant, Vec3::new(0.0, out.y, out.z + 1e-6), tol),
+        Some(true)
+    );
+    // The skewed plane and the point in it of the test above: the exact height is 6.5e-20, the
+    // computed one -3.0e-18, turned by the rounded cross product's own error. With no
+    // tolerance at all, the sign is still not proved.
+    let skewed = Frame {
+        origin: [0.0; 3],
+        x_axis: [0.7630602430259357, 0.5337981110040966, -0.6271414980178043],
+        y_axis: [
+            -0.2825470651847899,
+            -0.21302882140758705,
+            0.2364626900932829,
+        ],
+    };
+    let inside = Vec3::new(
+        -0.2427861617614619,
+        -0.17197831559588642,
+        0.20013036254154304,
+    );
+    assert_eq!(side(&skewed, inside, 0.0), None);
+    // Numbers that are not finite, and a tolerance that is negative, prove nothing.
+    assert_eq!(side(&xy(), Vec3::new(0.0, 0.0, f64::NAN), tol), None);
+    assert_eq!(side(&xy(), Vec3::new(0.0, 0.0, f64::INFINITY), tol), None);
+    assert_eq!(side(&xy(), Vec3::new(3.0, 4.0, 30.0), -1.0), None);
+    // Nor do a height or a bound that overflow: a point at the largest coordinates, and axes so
+    // long that their cross product does.
+    assert_eq!(side(&xy(), Vec3::new(f64::MAX, f64::MAX, 1.0), tol), None);
+    let huge = Frame {
+        origin: [0.0; 3],
+        x_axis: [1e200, 0.0, 0.0],
+        y_axis: [0.0, 1e200, 0.0],
+    };
+    assert_eq!(side(&huge, Vec3::new(0.0, 0.0, 1.0), tol), None);
+}
+
 /// Straight members (`member`): closed forms for the middle line, the extrusion range, trims to
 /// planes and butt joints, and the refusals.
 mod member {
@@ -3968,7 +5291,10 @@ mod member {
     use crate::eval::Frame;
     use crate::geom::vector3d::{Point3, Vec3};
     use crate::math::Vec2;
-    use crate::prism::member::{axis, butt, extent, to_plane, End, Member, Refusal, Side};
+    use crate::prism::member::{
+        axis, butt, extent, gap_moves, run_on, to_line, to_plane, to_point, End, Member, Refusal,
+        Side,
+    };
 
     fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Frame {
         Frame {
@@ -4163,6 +5489,135 @@ mod member {
         .is_none());
     }
 
+    /// A bar from 0 to 100 along x. A point at (150, 30, 7): its end moves to the plane square to
+    /// it there, x = 150 (148 with a gap of 2). A line through (150, −50) and (250, 50) in z = 0:
+    /// the plane through it nearest square to the bar has normal x less its part along the line,
+    /// (1, −1, 0) / √2, so the cut crosses the bar's middle line at x = 200. A line along the bar
+    /// gives no end; one with no direction is refused.
+    #[test]
+    fn a_trim_to_a_point_or_a_line_cuts_square_or_through_the_line() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let (which, cut) =
+            to_point(&m, &a, End::Nearer, Point3::new(150.0, 30.0, 7.0), 2.0).unwrap();
+        assert_eq!(which, 1);
+        assert!(
+            near(cut.origin.x, 148.0) && near(cut.normal.dot(Vec3::new(1.0, 0.0, 0.0)), 1.0),
+            "{cut:?}"
+        );
+        let along = Vec3::new(1.0, 1.0, 0.0);
+        let (which, cut) = to_line(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(150.0, -50.0, 0.0),
+            along,
+            0.0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(which, 1);
+        let n = Vec3::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
+        assert!(near(cut.normal.dot(n), 1.0), "{cut:?}");
+        // On the cut plane, where it crosses the middle line: (200, 0, 0).
+        assert!(
+            near((Point3::new(200.0, 0.0, 0.0) - cut.origin).dot(n), 0.0),
+            "{cut:?}"
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::RunsAlong
+        );
+        assert_eq!(
+            to_line(
+                &m,
+                &a,
+                End::Nearer,
+                Point3::new(0.0, 30.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                0.0
+            )
+            .unwrap_err(),
+            Refusal::Degenerate
+        );
+    }
+
+    /// A box's six faces (repeats among them): a move of 2 along each of the six, and for each of
+    /// the twelve square corners 2 along both of its faces' normals; opposite faces pair up for
+    /// none. Two faces 60° apart (a 120° corner) meet at 2 along each: 2 (a + b) / 1.5.
+    #[test]
+    fn gap_moves_stand_off_each_flat_face_and_fill_the_corners_between_them() {
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let moves = gap_moves(&axes, 2.0);
+        assert_eq!(moves.len(), 6 + 12, "{moves:?}");
+        assert!(
+            moves.contains(&[2.0, 0.0, 0.0]) && moves.contains(&[0.0, -2.0, 2.0]),
+            "{moves:?}"
+        );
+        assert!(!moves.contains(&[0.0, 0.0, 0.0]), "{moves:?}");
+        let (s, c) = (0.75f64.sqrt(), 0.5); // 60°
+        let moves = gap_moves(&[[1.0, 0.0, 0.0], [c, s, 0.0]], 2.0);
+        let m = moves[2];
+        assert!(
+            near(m[0] * 1.0, 2.0) && near(m[0] * c + m[1] * s, 2.0),
+            "{moves:?}"
+        );
+        assert!(gap_moves(&[[f64::NAN, 0.0, 0.0]], 2.0).is_empty());
+    }
+
+    /// A 10 × 10 bar from 0 to 100 along x run on to a box x 200…210: its end, nearer the box,
+    /// runs a section's reach (the diagonal, 10√2) past the box's far side, square; the point
+    /// kept is a reach in from the start, the one the cope must leave out half a reach short of
+    /// the cut. A box behind the start runs the start on, a reach before the box.
+    #[test]
+    fn a_run_on_goes_a_sections_reach_past_the_box() {
+        let m = bar_along_x(0.0, 100.0, 10.0);
+        let a = axis(&m, &[None, None]).unwrap();
+        let reach = 10.0 * std::f64::consts::SQRT_2;
+        let lo = Point3::new(200.0, -50.0, -50.0);
+        let hi = Point3::new(210.0, 50.0, 50.0);
+        let r = run_on(&m, &a, End::Nearer, lo, hi, Vec2::new(0.0, 0.0));
+        assert_eq!(r.which, 1);
+        assert!(
+            near(r.cut.origin.x, 210.0 + reach) && near(r.cut.normal.x, 1.0),
+            "{r:?}"
+        );
+        assert!(
+            near(r.keep.x, reach) && near(r.past.x, 210.0 + reach * 0.5),
+            "{r:?}"
+        );
+        let r = run_on(
+            &m,
+            &a,
+            End::Nearer,
+            Point3::new(-60.0, -5.0, -5.0),
+            Point3::new(-50.0, 5.0, 5.0),
+            Vec2::new(0.0, 0.0),
+        );
+        assert_eq!(r.which, 0);
+        assert!(
+            near(r.cut.origin.x, -60.0 - reach) && near(r.cut.normal.x, -1.0),
+            "{r:?}"
+        );
+        assert!(near(r.keep.x, 100.0 - reach), "{r:?}");
+    }
+
     /// A 45 × 45 post along +y at x = 0 (its section's x is world −x, y up) and a rail along +x
     /// from 100: the rail's start butts against the post's side facing it, x = 22.5, which is
     /// the post's left (−x of its section). Its right faces away; a parallel rail misses.
@@ -4324,7 +5779,7 @@ fn gusset_face_boundaries_are_measured_on_their_exact_curves() {
     // A parabola (w = 1) takes 2/3 of its control triangle; a hyperbola (w = cosh 1) takes
     // cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1; across w = 1 the share is continuous.
     assert!((conic_share(1.).unwrap() - 2. / 3.).abs() < 1e-15);
-    let (c, sh) = (1f64.cosh(), 1f64.sinh());
+    let (c, sh) = (det::cosh(1f64), det::sinh(1f64));
     assert!((conic_share(c).unwrap() - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12);
     for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
         assert!(
@@ -4439,4 +5894,30 @@ fn gusset_plan_keeps_the_joint_offset_contacts_and_fabrication_cuts() {
     }
     let negative = gusset::plan([&a, &b], dimensions, Placement::Negative).unwrap();
     assert_eq!((negative.start, negative.end), (-6.0, 0.0));
+}
+
+/// Two long edges running side by side closer than `eps` but not within `eps / 2` would halve
+/// down to `eps` along their whole length; the walk stops at its piece cap and leaves the
+/// overlap undecided instead of running out of memory.
+#[test]
+fn regions_overlap_caps_a_long_near_parallel_gap() {
+    use super::profile::regions_overlap;
+    let eps = 1e-6;
+    let low = rectangle(p(0.0, 0.0), p(128.0, 1.0));
+    let high = rectangle(p(0.0, 1.0 + 0.75 * eps), p(128.0, 2.0));
+    assert_eq!(regions_overlap(&low, &high, eps), None);
+}
+
+/// Two regions thinner than `eps` stacked on a shared edge have boundaries running together the
+/// same way, but no area in common: they are not reported as sharing area. Equal regions still
+/// are.
+#[test]
+fn regions_overlap_thin_regions_touching_along_an_edge_share_no_area() {
+    use super::profile::regions_overlap;
+    let eps = 1e-6;
+    let low = rectangle(p(0.0, 0.0), p(2.0, 0.25 * eps));
+    let high = rectangle(p(0.0, 0.25 * eps), p(2.0, 0.5 * eps));
+    assert_ne!(regions_overlap(&low, &high, eps), Some(true));
+    let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
+    assert_eq!(regions_overlap(&sq, &sq.clone(), eps), Some(true));
 }

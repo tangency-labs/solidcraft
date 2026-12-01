@@ -92,6 +92,9 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_into, BinormalEval, StepOffOptions};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
+/// The angle (10°, radians) every face at an edge must leave the classified face's binormal by
+/// for the sector test to decide at the edge, without stepping off it.
+pub(crate) const SECTOR_CLEAR_ANGLE: f64 = 10.0 * PI / 180.0;
 const OP_BBOX: &str = "query::edge::calculate_bounding_box";
 const OP_TIGHT: &str = "query::edge::calculate_tight_bounding_box";
 const OP_CLOSEST: &str = "query::edge::closest_point";
@@ -1147,8 +1150,8 @@ fn sector_classify(
 
         // when any of the binormal angles are less than 10 degrees then classify the
         // surfaces at an increased step off distance from the edge
-        if ang1 < 10.0 * PI / 180.0 || ang2 < 10.0 * PI / 180.0 || ang3 < 10.0 * PI / 180.0 {
-            if lamina_edge && ang2 > 10.0 * PI / 180.0 {
+        if ang1 < SECTOR_CLEAR_ANGLE || ang2 < SECTOR_CLEAR_ANGLE || ang3 < SECTOR_CLEAR_ANGLE {
+            if lamina_edge && ang2 > SECTOR_CLEAR_ANGLE {
                 return Ok(Some(RadialSectorClass::Inside));
             }
             // the binormals at the edge do not decide: the faces would be stepped off it
@@ -1530,6 +1533,7 @@ fn euclid_step_off(
 mod tests {
     use super::*;
     use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::math::det;
     use crate::topology::{
         Edge, Edgeuse, EdgeuseOwner, Region, Shell, Vertex, Vertexuse, VertexuseOwner,
     };
@@ -1693,7 +1697,7 @@ mod tests {
         assert!((gap(c.point) - c.distance).abs() < 1e-6, "{c:?}");
         for i in 0..360 {
             let a = f64::from(i).to_radians();
-            let p = Point3::new(5.0 * a.cos(), 5.0 * a.sin(), 0.0);
+            let p = Point3::new(5.0 * det::cos(a), 5.0 * det::sin(a), 0.0);
             assert!(c.distance <= gap(p) + 1e-6, "{p:?} is nearer than {c:?}");
         }
     }

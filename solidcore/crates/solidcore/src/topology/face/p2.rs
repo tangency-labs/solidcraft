@@ -1568,6 +1568,36 @@ impl QueryBrep for &mut Brep {
 
 /// `CalculateAnInternalPoint` on `b` (see [`QueryBrep`]).
 fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
+    interior_line_points(k, b, f, 0.45, true)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
+}
+
+/// Points inside face `f`, one in every interior interval of `CalculateAnInternalPoint`'s
+/// 20 constant-V then 20 constant-U UV lines, each at the fraction `at` of its interval: the
+/// first only when `first_only` (that routine's point). A face no line meets inside gives none.
+///
+/// # Errors
+///
+/// As [`calculate_an_internal_point`], but for a face with no interior interval.
+pub(crate) fn interior_line_samples(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    at: f64,
+) -> Result<Vec<Point3>> {
+    interior_line_points(k, b, f, at, false)
+}
+
+/// [`interior_line_samples`] on `b` (see [`QueryBrep`]).
+fn interior_line_points<B: QueryBrep>(
+    k: &Kernel,
+    b: B,
+    f: FaceId,
+    at: f64,
+    first_only: bool,
+) -> Result<Vec<Point3>> {
     // locals
     let face = b.brep().face(f)?;
     let uv_dom = face.uv_domain;
@@ -1599,6 +1629,7 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 
     let mut classification: CurveClassification<UvLineHandle> = CurveClassification::new(k);
     let mut uv_objects = UvLineObjects::new(b, f);
+    let mut points = Vec::new();
 
     // first for constant U then V isoparameter lines
     for ii in 0..2 {
@@ -1636,7 +1667,7 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
                     else {
                         continue;
                     };
-                    let curve_parameter = ivl.interval.evaluate(0.45);
+                    let curve_parameter = ivl.interval.evaluate(at);
                     let Ok(uv3) = uv_crv.evaluate_point(k, curve_parameter) else {
                         continue;
                     };
@@ -1657,14 +1688,17 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
                     let Ok(p) = surf.evaluate_point(k, Point2::new(uv3.x, uv3.y)) else {
                         continue;
                     };
-                    return Ok(p);
+                    points.push(p);
+                    if first_only {
+                        return Ok(points);
+                    }
                 }
             }
         }
     }
 
-    // arrive here when no curve classify to face
-    Err(SolidError::topology(OP, TopologyFailure::NoInteriorPoint))
+    // arrive here when no curve classify to face: none
+    Ok(points)
 }
 
 /// The result of [`points_in_face`].
@@ -3811,6 +3845,7 @@ mod tests {
     use crate::geom::attribute::ObjectKey;
     use crate::geom::object::ObjectRef;
     use crate::kernel::KernelOptions;
+    use crate::math::det;
     use crate::surface::plane::Plane;
     use crate::topology::{Face, Faceuse, Loopuse, ShellId};
 
@@ -4518,12 +4553,12 @@ mod tests {
             panic!("UV trim curve is not a B-spline");
         };
         let d = c.evaluate(t, 2, from_left, false).unwrap();
-        (d[1].x * d[2].y - d[1].y * d[2].x).abs() / d[1].length().powi(3)
+        (d[1].x * d[2].y - d[1].y * d[2].x).abs() / det::powi(d[1].length(), 3)
     }
 
     /// The angle from `a` to `b`, both in the UV plane.
     fn turn(a: Vec3, b: Vec3) -> f64 {
-        (a.x * b.y - a.y * b.x).atan2(a.dot(b)).abs()
+        det::atan2(a.x * b.y - a.y * b.x, a.dot(b)).abs()
     }
 
     /// #14257: an end 1e-4 beside its vertex, at end control legs of 4e-5. Upstream's move
@@ -4555,7 +4590,10 @@ mod tests {
         // every leg before the stop turns by atan(g / d_j): 0.36 degrees
         for i in 0..4 {
             let angle = turn(p0[i + 1] - p0[i], p1[i + 1] - p1[i]);
-            assert!((angle - (g / d_j).atan()).abs() < 1e-9, "leg {i}: {angle}");
+            assert!(
+                (angle - det::atan(g / d_j)).abs() < 1e-9,
+                "leg {i}: {angle}"
+            );
         }
         // tangent-continuous at the triple knot
         let (into, out) = (p1[3] - p1[2], p1[4] - p1[3]);

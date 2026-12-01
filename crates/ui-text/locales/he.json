@@ -1,4 +1,8 @@
 {
+  "policy.set_by_organization": "נקבע על ידי הארגון שלך",
+  "prefs.accent": "צבע הדגשה",
+  "prefs.accent_locked": "ערכת נושא זו שומרת על צבע ההדגשה שלה",
+  "prefs.accent_theme": "של ערכת הנושא",
   "prefs.anti_aliasing_amd_dx12": "החלקת הקצוות משתמשת ב־1× כי בדיקת ההפעלה לא ציירה דבר עם דגימה מרובה ועברה ב־1×. אפשר לבחור הגדרה אחרת למעלה; יש להפעיל מחדש כדי להחיל אותה אם הבדיקה עוברת.",
   "prefs.appearance.colour_vision_help": "משנה צבעים בעלי משמעות: מצבי סקיצה, צירים, כיפופים, ניתוחים וסמלים.",
   "prefs.appearance.interface_scale": "קנה מידה של הממשק",
@@ -252,5 +256,12 @@
   "prefs.windows_smooth_window_drag_help": "בזמן שגוררים את החלון בשורת הכותרת, SolidCraft לא מצייר דבר והחלון עוקב אחרי המצביע בצורה חלקה. הנפשות ומחווני התקדמות מושהים עד שמשחררים. כבוי: SolidCraft ממשיך לצייר במהלך הגרירה, והחלון עלול לנוע בצורה לא אחידה.",
   "prefs.zoom_stop_at_model": "עצירת הזום במודל",
   "prefs.zoom_stop_at_model_tip": "העכבר התלת־ממדי ויישום ההתקן מקרבים את המבט אל המשטח שבמרכז התצוגה; זום בגרירה שומר על נקודת תחילת הגרירה. כשהאפשרות כבויה, אפשר לעבור דרך המודל. הגלגלת ומחוות הצביטה משתמשות בנפרד בהגדרת הזום אל הסמן",
-  "prefs.zoom_toward_cursor": "זום, לכיוון הסמן"
+  "prefs.zoom_toward_cursor": "זום, לכיוון הסמן",
+  "ui.colour_vision": "ראיית צבעים",
+  "ui.colour_vision_deutan": "דויטרן",
+  "ui.colour_vision_mode": "מצב",
+  "ui.colour_vision_off": "כבוי",
+  "ui.colour_vision_protan": "פרוטן",
+  "ui.colour_vision_tritan": "טריטן",
+  "ui.theme": "ערכת נושא"
 }
