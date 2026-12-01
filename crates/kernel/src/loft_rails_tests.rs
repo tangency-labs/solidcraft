@@ -50,10 +50,24 @@ fn volume(b: &crate::Body) -> f64 {
 }
 
 /// How far `p` is from the nearest face's surface of the body.
-pub(crate) fn off(b: &crate::Body, p: Vec3) -> f64 {
+fn off(b: &crate::Body, p: Vec3) -> f64 {
+    off_faces(b, p, |_| true)
+}
+
+/// How far `p` is from the nearest curved face's surface of the body: a loft's walls, its planar
+/// caps left out.
+pub(crate) fn off_walls(b: &crate::Body, p: Vec3) -> f64 {
+    use solidcore_record::brep as rb;
+    off_faces(b, p, |s| !matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }))
+}
+
+/// How far `p` is from the nearest surface of the body's faces that `keep` takes (by the face's
+/// own surface, its NURBS where it has one).
+fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Surface) -> bool) -> f64 {
     b.record()
         .faces
         .iter()
+        .filter(|f| keep(f.nurbs.as_ref().unwrap_or(&f.surface)))
         .filter_map(|f| {
             let s = solidcraft_geom::brep::eval::SurfaceEval::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;

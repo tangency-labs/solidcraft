@@ -1275,12 +1275,13 @@ fn a_loft_through_a_spline_an_ellipse_and_a_spline_is_one_smooth_face() {
     // Its seam included.
     let crease = crate::loft_rails_tests::knot_crease(&b);
     assert!(crease < 1e-3, "the side creases by {crease}°");
-    // Each section is still its own curve: the wall passes through its points.
+    // Each section is still its own curve: the side wall passes through its points (the caps,
+    // which hold the end sections, left out).
     for (plane, r) in &sections {
         for seg in &r.outer.segs {
             for j in 0..=8 {
                 let p = plane.to_world(seg.point_at(f64::from(j) / 8.0));
-                let d = crate::loft_rails_tests::off(&b, p);
+                let d = crate::loft_rails_tests::off_walls(&b, p);
                 assert!(d < 1e-6, "{d} mm off at {p:?}");
             }
         }
