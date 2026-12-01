@@ -13512,8 +13512,7 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
                 }
                 for lump in entry_lumps {
                     let reentry = kernel::entry_rise::entry_lump_reentry(&lump, o, n, reach, top, slack);
-                    let max_z = kernel::transform_matrix(&lump, frame).and_then(|t| t.exact_bounds()).map(|t| t.max.z).ok();
-                    if reentry.is_none() && !max_z.is_some_and(|mz| mz > rise + (10.0 * slack).max(1e-4)) {
+                    if reentry.is_none() {
                         continue;
                     }
                     let upper_lo = rise + slack;
