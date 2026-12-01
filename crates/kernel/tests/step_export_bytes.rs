@@ -177,7 +177,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "0909a2e6b030bd2c"),
     ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),
-    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "441447bc3369d5cf"),
+    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "d4d26d8feb9acc2e"),
     ("(assembly)", "45b6ef6cf64529e2"),
 ];
 
