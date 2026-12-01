@@ -71,6 +71,23 @@ fn editing(level: ParamCheck) -> Session {
     s
 }
 
+/// A design saved before text for a number was refused still opens and rebuilds as it did. Auto
+/// Constrain saves the constraints it made, never the tolerance it was called with, so a saved
+/// sketch holds nothing that could be the text, and reopening reads the saved sketch, never the
+/// command's parameters again: the refusal reaches new calls only.
+#[test]
+fn a_saved_auto_constrained_sketch_reopens_the_same_though_text_for_the_tolerance_is_now_refused() {
+    let mut old = editing(ParamCheck::Off);
+    // What an old call with the text "0.1" did: it read the tolerance as left out.
+    old.execute("sketch.auto_constrain", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = old.doc.to_json();
+    assert!(!saved.contains("\"tolerance\":\"0.1\""), "{saved}");
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reopened.to_json(), saved);
+    let e = editing(ParamCheck::Off).execute("sketch.auto_constrain", &json!({"tolerance": "0.1"}));
+    assert!(e.is_err_and(|e| e.to_string().contains("`tolerance`")));
+}
+
 /// The same refusals in a sketch being edited, where the handlers go on to read the sketch, the
 /// curves and the points: strict says what the handler says.
 #[test]

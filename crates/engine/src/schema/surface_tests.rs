@@ -244,6 +244,36 @@ fn a_fairing_number_given_as_text_is_refused_naming_the_key() {
     }
 }
 
+/// A design saved before text for a number was refused still opens and rebuilds as it did. The
+/// fairing feature stores its strength and iterations as numbers (a text given for either was
+/// read as left out and saved as the default), and reopening reads the saved feature, never the
+/// command's parameters again, so the new refusal reaches new calls only.
+#[test]
+fn a_saved_fairing_reopens_with_its_old_result_though_text_for_a_number_is_now_refused() {
+    let mut old = shell(ParamCheck::Off);
+    old.execute("surface.fair", &json!({"body": "Shell", "tolerance": 1.0})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = old.doc.to_json();
+    let fair = saved.matches("\"strength\"").count();
+    assert_eq!(fair, 1, "{saved}");
+    // What an old call with the text "0.5" saved: the default strength, a number.
+    let strength = serde_json::from_str::<Value>(&saved).ok().and_then(|v| find_key(&v, "strength"));
+    assert_eq!(strength, Some(json!(1.0)), "{saved}");
+    let area = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Shell").unwrap().body).unwrap().area;
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+    assert!((area(&reopened) - area(&old)).abs() < 1e-6, "{} vs {}", area(&reopened), area(&old));
+    // A new call with the text is refused, the design is untouched.
+    let e = shell(ParamCheck::Off).execute("surface.fair", &json!({"body": "Shell", "tolerance": 1.0, "strength": "0.5"}));
+    assert!(e.is_err());
+}
+
+fn find_key(v: &Value, key: &str) -> Option<Value> {
+    match v {
+        Value::Object(o) => o.get(key).cloned().or_else(|| o.values().find_map(|x| find_key(x, key))),
+        Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+        _ => None,
+    }
+}
+
 /// #12627: the schemas take what the handlers take. Each call is checked against both the schema
 /// and the handler, with the check off, so the two can't drift apart: Offset Surface on the cube,
 /// Untrim on the plate and Fair Surface on the shell.
