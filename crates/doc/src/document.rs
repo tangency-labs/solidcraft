@@ -15,6 +15,9 @@ pub const MAX_FEATURES: usize = 10_000;
 pub const MAX_PARAMS: usize = 10_000;
 /// Limit the quadratic number of pair checks in a finger-joint feature.
 pub const MAX_FINGER_JOINT_BODIES: usize = 32;
+/// The rules a new loft pairs its sections by (`section_rules` of `FeatureKind::SurfaceLoft`):
+/// 1, the pieces of one drawn curve are one curve for the loft (#17014).
+pub const LOFT_SECTION_RULES: u32 = 1;
 /// Largest feature id a replayed feature may keep (`Document::insert_feature`): exact in JSON
 /// numbers, and far from overflowing the next id.
 pub const MAX_FEATURE_ID: u64 = 1 << 52;
@@ -3257,6 +3260,13 @@ pub enum FeatureKind {
         /// lofts save it; designs saved before it keep each wall along its skinned surface's normal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faced: bool,
+        /// Which rules pair the sections (#17014): [`LOFT_SECTION_RULES`] for a new loft, where
+        /// the pieces of one drawn curve (a spline's spans, an ellipse's quarters) are one curve
+        /// for the loft and only corners and the joints between separately drawn curves give
+        /// edges. Designs saved before it have none, and every stored piece of a section is a
+        /// curve of its own, as they always built (`format/pending/loft-section-runs.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section_rules: Option<u32>,
         /// A result whose shells close stays a surface body (#21969). New features save it;
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

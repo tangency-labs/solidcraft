@@ -599,8 +599,23 @@ fn surface_loft(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
     };
+    let section_rules = loft_section_rules(p, cmd)?;
     let stays_surface = stays_surface(p, cmd)?;
-    add_feature(s, p, FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface })
+    add_feature(s, p, FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, section_rules, stays_surface })
+}
+
+/// A loft's `section_rules`: left out, the rules a new loft pairs its sections by
+/// ([`solidcraft_doc::LOFT_SECTION_RULES`]); `null`, the rules of designs saved before them
+/// (every stored piece of a section a curve of its own), which a redefine of such a loft keeps.
+pub(crate) fn loft_section_rules(p: &Value, cmd: &str) -> Result<Option<u32>> {
+    match p.get("section_rules") {
+        None => Ok(Some(solidcraft_doc::LOFT_SECTION_RULES)),
+        Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n == u64::from(solidcraft_doc::LOFT_SECTION_RULES) => Ok(Some(solidcraft_doc::LOFT_SECTION_RULES)),
+            _ => Err(bad(cmd, "`section_rules` must be 1 (or null, for the rules of designs saved before them)")),
+        },
+    }
 }
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {

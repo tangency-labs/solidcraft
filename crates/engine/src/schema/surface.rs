@@ -867,6 +867,12 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Which rules pair the sections. Default: 1, the pieces of one drawn curve (a spline's
+    /// spans, an ellipse's quarters) are one curve for the loft, and only corners and the joints
+    /// between separately drawn curves give edges. Null: every stored piece of a section is a
+    /// curve of its own, as surface lofts saved before it build.
+    #[serde(default)]
+    pub section_rules: Option<u32>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
