@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource};
 
@@ -6946,6 +6947,38 @@ fn the_move_of_a_projected_or_fixed_point_says_which_one_it_is() {
     assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
 }
 
+/// #24823: a turn or scale about the origin leaves the origin where it is, so a line that ends on
+/// it turns with the rest and stays on it; a move that would take the origin away is still refused.
+#[test]
+fn a_turn_about_the_origin_keeps_a_line_that_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": ["origin", [0, -50]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}));
+    for center in [json!("origin"), json!([0, 0])] {
+        run(&mut s, "sketch.transform", json!({"angle": -90, "center": center, "entities": ["l1", "l2"]}));
+    }
+    let sk = sketch(&s);
+    let at = |id: &str| sk.points.iter().find(|p| p.id == id).map(|p| p.pos).unwrap();
+    let ends = |id: &str| {
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        let ids = c.kind.point_ids();
+        (sk.points[ids[0]].pos, sk.points[ids[1]].pos, sk.points[ids[0]].id.clone())
+    };
+    assert!(at("origin").len() < 1e-12);
+    // Two quarter turns clockwise: (0, -50) goes to (0, 50), (10, 0)..(20, 0) to (-10, 0)..(-20, 0).
+    let (a, b, first) = ends("l1");
+    assert_eq!(first, "origin");
+    assert!(a.len() < 1e-9 && (b - Vec2::new(0.0, 50.0)).len() < 1e-9, "{a:?} {b:?}");
+    let (a, b, _) = ends("l2");
+    assert!((a - Vec2::new(-10.0, 0.0)).len() < 1e-9 && (b - Vec2::new(-20.0, 0.0)).len() < 1e-9, "{a:?} {b:?}");
+    run(&mut s, "sketch.transform", json!({"factor": 2, "center": "origin", "entities": ["l1"]}));
+    assert!(at("origin").len() < 1e-12);
+    // About another centre the origin would move: refused, naming it.
+    let e = s.execute("sketch.transform", &json!({"angle": 90, "center": [5, 5], "entities": ["l1"]})).unwrap_err().to_string();
+    assert!(e.contains("point `origin` is fixed and cannot move"), "{e}");
+}
+
 /// Area of the closed cubic B-spline over `cv`, from the textbook closed form with indices wrapped
 /// (Piegl & Tiller, the uniform basis), sampled on every span.
 fn closed_cubic_area(cv: &[[f64; 2]]) -> f64 {
@@ -7073,6 +7106,36 @@ fn a_fillet_reaches_the_mirrored_corner_of_a_mirrored_copy() {
     assert_eq!(area.len(), 2, "{area:?}");
     let cut = 9.0 * (1.0 - std::f64::consts::PI / 4.0);
     assert!(close(area[0], 300.0 - cut) && close(area[1], 300.0 - cut), "{area:?}");
+}
+
+/// A second mirror of the original and its copy produces four symmetric corners.
+#[test]
+fn corner_tools_follow_two_successive_mirrors() {
+    for (command, size, cut) in
+        [("sketch.fillet", "radius", 9.0 * (1.0 - std::f64::consts::PI / 4.0)), ("sketch.chamfer.equal_distance", "distance", 4.5)]
+    {
+        let mut s = new_sketch();
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"closed": true, "points": [[-20, 5], [-20, 20], [-5, 20], [-5, 5]], "ids": ["left", "top", "right", "bottom"]}),
+        );
+        let mut curves = vec!["left".to_string(), "top".into(), "right".into(), "bottom".into()];
+        let first = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": "y"}));
+        curves.extend(ids(&first["curves"]));
+        assert_eq!(curves.len(), 8);
+        let second = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": "x"}));
+        assert_eq!(ids(&second["curves"]).len(), 8);
+        let mut params = json!({"point": "left.start"});
+        params[size] = json!(3);
+        let result = run(&mut s, command, params);
+        assert_eq!(result["sketch"]["solved"], true, "{result}");
+        assert_eq!(ids(&result["virtual_corners"]).len(), 4, "{result}");
+        assert_eq!(ids(&result["curves"]).len(), 4, "{result}");
+        let areas = profiles(&s);
+        assert_eq!(areas.len(), 4, "{areas:?}");
+        assert!(areas.iter().all(|&a| close(a, 225.0 - cut)), "{areas:?}");
+    }
 }
 
 /// #18075: a chamfer reaches the corner symmetric to the one it cuts, and keeps the distances it
@@ -7242,4 +7305,36 @@ fn offset_negative_user_param_symmetric_ladder_and_refusal() {
     assert!(e_shrink.contains("the values were not changed"), "{e_shrink}");
     assert_eq!(s.doc.to_json(), before);
     assert!(s.world_state().unwrap().sketch(1).is_some());
+}
+
+#[test]
+fn break_refuses_drawn_3d_curves_with_a_specific_message() {
+    let mut s = new_sketch();
+    let made = run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0]]}));
+    let line = ids(&made["curves"])[0].clone();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.move", json!({"entities": [format!("{line}.start")], "z": 60}));
+    let wire = sketch(&s).wires[0].id.clone();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for p in [json!({"curve": wire, "at": [150, 0]}), json!({"curve": wire, "points": [[150, 0]]})] {
+        let error = s.execute("sketch.break", &p).unwrap_err().to_string();
+        assert!(error.contains("Break supports curves in the sketch plane") && error.contains(&wire), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    let planar = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [200, 20]], "infer": false}))["curves"])[0].clone();
+    let result = run(&mut s, "sketch.break", json!({"curve": planar, "points": [[150, 20]]}));
+    assert_eq!(ids(&result["curves"]).len(), 2);
+}
+
+/// `translate` is how far to move, not a place, so a bad one is called a move (#23215).
+#[test]
+fn a_bad_translate_is_named_as_a_move_not_a_point() {
+    for cmd in ["sketch.move", "sketch.transform"] {
+        let mut s = new_sketch();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "connect": false}))["curves"])[0].clone();
+        let e = s.execute(cmd, &json!({"entities": [line], "translate": "far"})).expect_err("a bad translate is refused").to_string();
+        assert!(e.contains("`translate` must be a move [x, y]"), "{cmd}: {e}");
+    }
 }

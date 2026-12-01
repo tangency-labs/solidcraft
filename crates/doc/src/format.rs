@@ -1008,6 +1008,16 @@ fn finish_decode(
             if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
                 return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
             }
+            let max_segments = key.points.len().saturating_sub(1);
+            if key.easings.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more easings than segments", study.name)));
+            }
+            if key.curves.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more curve formulas than segments", study.name)));
+            }
+            if key.curves.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long curve formula", study.name)));
+            }
         }
     }
     if !all_unique(d.features.iter().map(|f| f.id))
@@ -1483,6 +1493,7 @@ mod tests {
                     height: "10 mm".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box 1"),
             )
@@ -1509,6 +1520,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Base"),
             )
@@ -2016,6 +2028,7 @@ mod tests {
             height: "twice".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let length = doc.feature(id).unwrap().param_names[0].clone();
@@ -2446,12 +2459,14 @@ mod tests {
                         to2: None,
                         to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
                         from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
                         extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2468,6 +2483,7 @@ mod tests {
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2487,6 +2503,8 @@ mod tests {
         // The extent is kept, and its From Object keeps starting at the face's level (#17639).
         let mut old_kind = old_kind;
         old_kind["extent"]["from_level"] = Value::Bool(true);
+        // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
+        old_kind["extent"]["pick_clamped"] = Value::Bool(true);
         old_kind["extent"]["from_curved_level"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
@@ -2743,6 +2761,7 @@ mod tests {
                     height: "5".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -2850,6 +2869,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some("Box1"),
             )
@@ -2940,6 +2960,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some(&format!("Box{i}")),
             )
@@ -2971,6 +2992,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -3014,6 +3036,7 @@ mod tests {
             height: "10".into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 
@@ -3842,7 +3865,13 @@ mod tests {
     /// directly without DOM expansion and preserves all validation and legacy upgrade behavior.
     #[test]
     fn direct_streaming_path_reads_current_version_without_value_dom_and_keeps_validation() {
-        assert!(!DESIGN.needs_upgrade(FORMAT, Some(&pending_names())));
+        // The header the writer gives a current design: `format_pending` only while changes are
+        // pending (`to_json`), so right after a release folds them it is absent, not `[]`.
+        let pending = pending_names();
+        let applied = (!pending.is_empty()).then_some(pending.as_slice());
+        let pending_field =
+            if pending.is_empty() { String::new() } else { format!(r#","format_pending":{}"#, serde_json::to_string(&pending).unwrap()) };
+        assert!(!DESIGN.needs_upgrade(FORMAT, applied));
         assert!(DESIGN.needs_upgrade(1, None));
 
         let mut d = Document::new("Streaming");
@@ -3869,19 +3898,15 @@ mod tests {
 
         // Streaming depth & float range checks preserve exact error contracts.
         let deep = format!(
-            r#"{{"format":"{}","format_pending":{},"name":"Deep","params":[],"features":[],"x":{}1{}}}"#,
+            r#"{{"format":"{}"{},"name":"Deep","params":[],"features":[],"x":{}1{}}}"#,
             format_string(FORMAT),
-            serde_json::to_string(&pending_names()).unwrap(),
+            pending_field,
             "[".repeat(70),
             "]".repeat(70)
         );
         assert_eq!(read(&deep).unwrap_err().to_string(), "damaged design: nested too deeply");
 
-        let huge_float = format!(
-            r#"{{"format":"{}","format_pending":{},"name":"Huge","params":[],"features":[],"x":1e10}}"#,
-            format_string(FORMAT),
-            serde_json::to_string(&pending_names()).unwrap()
-        );
+        let huge_float = format!(r#"{{"format":"{}"{},"name":"Huge","params":[],"features":[],"x":1e10}}"#, format_string(FORMAT), pending_field);
         let why = read(&huge_float).unwrap_err().to_string();
         assert!(why.starts_with("damaged design: the number ") && why.ends_with(" is out of range"), "{why}");
 
@@ -3902,11 +3927,8 @@ mod tests {
         assert_eq!(upgraded.appearances.bodies.get("Body1").map(|l| l.color), Some([51, 102, 153]));
 
         // Over-cap inline `drawings` arrays are rejected while streaming without collecting all items.
-        let mut too_many = format!(
-            r#"{{"format":"{}","format_pending":{},"name":"TooManyDrawings","params":[],"features":[],"drawings":["#,
-            format_string(FORMAT),
-            serde_json::to_string(&pending_names()).unwrap()
-        );
+        let mut too_many =
+            format!(r#"{{"format":"{}"{},"name":"TooManyDrawings","params":[],"features":[],"drawings":["#, format_string(FORMAT), pending_field);
         for i in 0..=crate::drawing::MAX_DRAWINGS {
             if i > 0 {
                 too_many.push(',');

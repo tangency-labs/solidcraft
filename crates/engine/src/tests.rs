@@ -1,7 +1,8 @@
 use solidcraft_geom::MeshGeom;
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::*;
 #[cfg(test)]
@@ -1507,6 +1508,7 @@ fn hostile_params_never_panic() {
         "direction",
         "distance",
         "distance2",
+        "distance3",
         "dot_grid",
         "drills",
         "drills_text",
@@ -1634,6 +1636,7 @@ fn hostile_params_never_panic() {
         "v",
         "value",
         "velocity",
+        "vertices",
         "view",
         "visual_style",
         "web",
@@ -1785,7 +1788,7 @@ fn only_own_ids_name_commands() {
     for old in ["Extrude", "SketchCreate", "FusionFilletEdgesCommand"] {
         assert!(find_command(old).is_none(), "{old}");
         let mut s = Session::default();
-        let err = s.execute(old, &serde_json::json!({})).unwrap_err();
+        let err = s.execute(old, &solidcraft_derive::json!({})).unwrap_err();
         assert!(matches!(err, crate::EngineError::UnknownCommand(_)), "{old}: {err}");
     }
 }
@@ -1795,7 +1798,7 @@ fn only_own_ids_name_commands() {
 #[test]
 fn unknown_commands_suggest_the_closest_ids() {
     let mut s = Session::default();
-    let mut msg = |id: &str| s.execute(id, &serde_json::json!({})).unwrap_err().to_string();
+    let mut msg = |id: &str| s.execute(id, &solidcraft_derive::json!({})).unwrap_err().to_string();
     assert_eq!(msg("file.open"), "unknown command `file.open` (did you mean `doc.open`, `panel.open` or `drawing.open`?)");
     assert!(msg("solid.extrud").starts_with("unknown command `solid.extrud` (did you mean `solid.extrude`"), "{}", msg("solid.extrud"));
     assert!(msg("tab.window.clsoe").starts_with("unknown command `tab.window.clsoe` (did you mean `tab.window.close`"));
@@ -3705,6 +3708,21 @@ fn threemf_export_open_insert() {
     run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     assert_eq!(s.model.state().bodies.len(), 3);
     assert!(rel(volume(&mut s), 2.0 * want) < 2e-3);
+    // A STEP of solids beside a mesh, hidden or not, writes the solids and names the mesh it
+    // left out (#24825); in a design with components too, where it is a STEP assembly.
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    run(&mut s, "browser.visibility", json!({"items": [mesh.clone()], "visible": false}));
+    for assembly in [false, true] {
+        if assembly {
+            run(&mut s, "component.create", json!({"name": "Pin"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+        }
+        let out = dir.join(format!("mix-{assembly}.step"));
+        let r = run(&mut s, "file.export", json!({"path": out.to_string_lossy()}));
+        assert_eq!(r["skipped"], json!([mesh.clone()]), "{r}");
+        let imp = solidcraft_kernel::step_import(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), if assembly { 3 } else { 2 }, "{r}");
+    }
     assert!(s.execute("file.insert_mesh", &json!({"path": dir.join("x.step").to_string_lossy()})).is_err());
     // An STL's unit scales it to millimetres as it is read: inches are 25.4 mm each. 3MF states its own.
     let mut inch = Session::default();
@@ -5329,7 +5347,8 @@ fn fillet_follows_its_edge_after_an_upstream_resize() {
 }
 
 mod naming {
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use solidcraft_derive::json;
     use solidcraft_geom::MeshGeom;
 
     use super::run;
@@ -8410,6 +8429,27 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, overlap their neighbours and together cover
+/// [0, 11]². The centre cell [5, 6]² is bounded only by edges of the four squares beside the middle
+/// one, none of which holds it, but the middle square [3, 8]² holds it, so it is no gap (#24857).
+/// The extrude with `profiles` left out is the box [0, 11]² x 1: 121, with 6 faces.
+#[test]
+fn default_extrude_profiles_keep_a_cell_another_crossing_loop_holds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for x in [0, 3, 6] {
+        for y in [0, 3, 6] {
+            run(&mut s, "sketch.line", json!({"points": [[x, y], [x + 5, y], [x + 5, y + 5], [x, y + 5]], "closed": true}));
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 1, "operation": "new", "body_name": "E"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let actual = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(actual, 121.0) < 1e-9, "{actual} vs 121");
+    assert_eq!(m["total"]["faces"].as_u64(), Some(6), "{m}");
+}
+
 /// The face of `body` whose normal points along +x, as a plane pick.
 fn side_face_pick(s: &Session, body: &str) -> Value {
     let world = s.world_state().unwrap();
@@ -8561,6 +8601,59 @@ fn a_picked_region_whose_outline_folds_back_for_micrometres_extrudes() {
         let body = state.bodies.iter().find(|b| b.name == "Coast").expect("the extruded body");
         let v = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
         assert!(rel(v, area * 10.0) < 1e-3, "{profiles}: {v} vs {}", area * 10.0);
+    }
+}
+
+/// A ring (circles of radius 124 and 120) with 40 teeth by a circular pattern, each tooth a 6 x 30
+/// rectangle from radius 90 to 120 whose outer side touches the inner circle at its middle
+/// (tangency-labs/solidcore#3448). The outer side's ends lie just outside the circle, so two
+/// slivers lie between each tooth and the ring, and the ring and a tooth touch only at points: at
+/// the tooth's outer corners and where its side touches the circle. Picked together, every tooth
+/// gives the same two bodies, the ring and the tooth. Before, the corner where the side touches
+/// the circle was passed as the rounding of the tangents fell: for 24 of the 40 teeth the merged
+/// outline joined the ring and the tooth at the touching points, and 12 of those failed to
+/// extrude (SMLib status 1001 or 1005) while the others built one body.
+///
+/// A sliver is the strip between the line at 120 and the circle over a half side of 3:
+/// s = 3 * 120 - (1.5 * sqrt(120² - 9) + 120²/2 * asin(3/120)). The ring is the annulus less
+/// the 80 slivers, a tooth its rectangle less its two.
+#[test]
+fn every_pattern_tooth_touching_a_ring_at_points_extrudes_beside_it() {
+    let mut s = Session::default();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 124}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 120}));
+    run(&mut s, "sketch.rectangle.three_point", json!({"p0": [-3, 90], "p1": [3, 90], "p2": [3, 120]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["l1", "l2", "l3", "l4"], "center": [0, 0], "count": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+    let ring_area = PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
+    let tooth_area = 180.0 - 2.0 * sliver;
+    let state = s.model.state();
+    let ss = state.sketch(id).unwrap();
+    let with_area = |a: f64| (0..ss.profiles.len()).filter(|&i| rel(ss.profiles[i].area, a) < 1e-9).collect::<Vec<_>>();
+    let ring = with_area(ring_area);
+    let teeth = with_area(tooth_area);
+    assert_eq!((ring.len(), teeth.len(), with_area(sliver).len()), (1, 40, 80), "{:?}", ss.profiles.iter().map(|p| p.area).collect::<Vec<_>>());
+    // The ring's walls: the outer cylinder, and per tooth its two sides and outer side and the
+    // arc to the next tooth; with the caps 163 faces, 322 vertices, 483 edges. A tooth is a
+    // four-sided prism (its two arcs on one circle are one wall).
+    let ring_body = (163, 483, 322, 6.0 * ring_area);
+    let tooth_body = (6, 12, 8, 6.0 * tooth_area);
+    for &k in &teeth {
+        let mut s2 = Session::new((*s.doc).clone());
+        let p = json!({"sketch": id, "distance": 6, "operation": "new", "profiles": [ring[0], k], "exact_regions": true});
+        let reply = s2.execute("solid.extrude", &p);
+        assert!(reply.is_ok(), "profile {k}: {reply:?}");
+        let state = s2.model.state();
+        let mut got: Vec<(usize, usize, usize, f64)> =
+            state.bodies.iter().map(|b| (b.body.face_count(), b.body.edge_count(), b.body.vertex_count(), b.body.volume_at(1e-8).unwrap())).collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(got.len(), 2, "profile {k}: {got:?}");
+        for (g, want) in got.iter().zip([tooth_body, ring_body]) {
+            assert_eq!((g.0, g.1, g.2), (want.0, want.1, want.2), "profile {k}: {got:?}");
+            assert!(rel(g.3, want.3) < 1e-9, "profile {k}: {} mm³ against {} mm³", g.3, want.3);
+        }
     }
 }
 

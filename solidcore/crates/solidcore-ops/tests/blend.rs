@@ -1370,6 +1370,67 @@ fn a_block_s_rounds_between_planes_take_their_closed_forms() {
     assert!(rel(volume(&body), 18000.0 + edge * r * r * 20.0) < 1e-9);
 }
 
+/// tangency-labs/solidcraft#24294: rounds on the upright edges of a cavity sealed inside a
+/// block, the pocket of an open block closed over by a lid. The block [-20, 20]^2 x [0, 21]
+/// less the cavity [-8, 8] x [-6, 6] x [10, 20] holds 33600 - 1920 = 31680; each R2 round
+/// of a right-angled inside corner fills the corner's square less its quarter disc,
+/// (1 - pi/4) 2^2, along the cavity's height 10. The round sits on the cavity's shell: its
+/// faces join the cavity's region, so the cavity stays empty and the corners it fills are
+/// material. Counts: the block's 6 faces, 12 edges, 8 vertices beside the cavity's; each
+/// round trades the cavity's upright edge for a face, two tangent lines, two arcs and two
+/// more vertices.
+#[test]
+fn rounds_on_the_upright_edges_of_a_sealed_cavity_fill_its_corners() {
+    use solidcore_ops::measure::PointClass as Class;
+    all_fixes();
+    let corners = [[-8.0, -6.0], [8.0, -6.0], [8.0, 6.0], [-8.0, 6.0]];
+    let r = 2.0;
+    for n in [1, 4] {
+        let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 21.0]).unwrap();
+        let cavity = make_box([-8.0, -6.0, 10.0], [16.0, 12.0, 10.0]).unwrap();
+        let body =
+            solidcore_ops::boolean::boolean(block, cavity, solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        assert!(rel(volume(&body), 31680.0) < 1e-12);
+        let edges: Vec<usize> = corners[..n]
+            .iter()
+            .map(|&[x, y]| edge_at(&body, [x, y, 15.0]))
+            .collect();
+        blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "{n} rounds"
+        );
+        let want = 31680.0 + n as f64 * (1.0 - PI / 4.0) * r * r * 10.0;
+        assert!(
+            rel(volume(&body), want) < 1e-9,
+            "{n} rounds: {} against {want}",
+            volume(&body)
+        );
+        assert_eq!(
+            body.counts().unwrap(),
+            [6 + 6 + n, 12 + 12 + 3 * n, 8 + 8 + 2 * n],
+            "{n} rounds"
+        );
+        // A point 0.2 in from both walls of a rounded corner is sqrt(2) 1.8 > R from the
+        // round's axis: inside the material the round adds. The cavity's middle stays void,
+        // under the lid and over the floor.
+        for &[x, y] in &corners[..n] {
+            let p = [x - 0.2 * x.signum(), y - 0.2 * y.signum(), 15.0];
+            assert_eq!(body.classify_point(p).unwrap(), Class::Inside, "{p:?}");
+        }
+        for (p, class) in [
+            ([0.0, 0.0, 15.0], Class::Outside),
+            ([0.0, 0.0, 20.5], Class::Inside),
+            ([0.0, 0.0, 5.0], Class::Inside),
+            ([30.0, 0.0, 10.0], Class::Outside),
+        ] {
+            assert_eq!(body.classify_point(p).unwrap(), class, "{n} rounds, {p:?}");
+        }
+    }
+}
+
 #[test]
 fn rounds_meet_a_chord_round_at_a_chamfered_notch() {
     all_fixes();
@@ -2678,6 +2739,107 @@ fn chamfers_by_sides_take_the_face_facing_a_direction() {
     assert!(rel(volume(&b), ABC) < 1e-12);
 }
 
+/// The slot bar with a post on its rounded end of the kernel case
+/// `24060-chamfer-slot-rim-running-into-post-foot` (its operand body `b8`), and its four top
+/// edges: the rims y = 10 and y = -10, the left arc and the post's foot (the half circle
+/// x <= 25 at z = 10), which the rims run into tangentially.
+fn slot_and_post() -> (Body, [usize; 4]) {
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "24060-chamfer-slot-rim-running-into-post-foot.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b8"].clone()).unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    let edges = [
+        [0.0, 10.0, 10.0],
+        [-35.0, 0.0, 10.0],
+        [0.0, -10.0, 10.0],
+        [15.0, 0.0, 10.0],
+    ]
+    .map(|p| nearest_edge(&b, p));
+    (b, edges)
+}
+
+/// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
+/// (as the application builds them, the first distance along the face facing up) are built in
+/// two turns as the chamfer of one distance is. Every wedge is a right angle, so Two Distances
+/// 1/1 and Distance + Angle 1/45 degrees are that chamfer: its 11 faces (the base's 7 and one
+/// bevel per edge) and its hand-derived volume (the kernel case's `method`). With unequal
+/// distances each edge keeps its first face through the turns: one step gives the convex edges
+/// chamfered first and the foot after, each 1 along the face facing up and 0.5 on the other,
+/// which the distances the other way round do not: the left arc's bevel and the foot's are
+/// half turns of a triangle of area 0.25 about the axis at radius 10, their centroids a third
+/// of the horizontal leg (1 or 0.5) off radius 10, so 1/6 apart (Pappus): the two results are
+/// about 2 * 0.25 * pi / 6 = 0.26 mm^3 apart, 1.6e-5 of the volume.
+#[test]
+fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
+    const V: f64 = 16_230.653_924_441;
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    // faces, edges, vertices
+    let counts = |b: &Body| {
+        let (_, r) = kernel_copy(b);
+        (
+            r.face_list().len(),
+            r.edge_list().len(),
+            r.vertex_list().len(),
+        )
+    };
+    for second in [ChamferSecond::Distance(1.0), ChamferSecond::Angle(PI / 4.0)] {
+        let (b, edges) = slot_and_post();
+        chamfer_sides_facing(&b, &edges, 1.0, second, up).unwrap();
+        assert_eq!(counts(&b), (11, 25, 16), "{second:?}");
+        assert!(rel(volume(&b), V) < 1e-9, "{second:?}: {}", volume(&b));
+    }
+    let (one_step, edges) = slot_and_post();
+    chamfer_sides_facing(&one_step, &edges, 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let (by_hand, edges) = slot_and_post();
+    chamfer_sides_facing(&by_hand, &edges[..3], 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let foot = nearest_edge(&by_hand, [15.0, 0.0, 10.0]);
+    chamfer_sides_facing(&by_hand, &[foot], 1.0, ChamferSecond::Distance(0.5), up).unwrap();
+    let (swapped, edges) = slot_and_post();
+    chamfer_sides_facing(&swapped, &edges, 0.5, ChamferSecond::Distance(1.0), up).unwrap();
+    assert_eq!(counts(&one_step), (11, 25, 16));
+    assert_eq!(counts(&one_step), counts(&by_hand));
+    let v = volume(&one_step);
+    assert!(rel(v, volume(&by_hand)) < 1e-9, "{v} {}", volume(&by_hand));
+    assert!(rel(v, volume(&swapped)) > 1e-6, "{v} {}", volume(&swapped));
+    // the same with each first face named through the body's order, as the rig replays it, and
+    // with the angle whose tangent is 0.5: in a right-angle wedge, 0.5 on the other face
+    let (named, edges) = slot_and_post();
+    let order = named.own_order();
+    let along = edges.map(|e| {
+        let [(f0, l0), (f1, l1)] =
+            solidcore_ops::edge_faces_along_ordered(&named, &order, e, up).unwrap();
+        if l1 > l0 {
+            f1
+        } else {
+            f0
+        }
+    });
+    let half = ChamferSecond::Distance(0.5);
+    solidcore_ops::chamfer_sides_ordered(&named, &order, &edges, &along, 1.0, half).unwrap();
+    let (angled, edges) = slot_and_post();
+    chamfer_sides_facing(
+        &angled,
+        &edges,
+        1.0,
+        ChamferSecond::Angle(0.5_f64.atan()),
+        up,
+    )
+    .unwrap();
+    for (name, b) in [("named", &named), ("angled", &angled)] {
+        assert_eq!(counts(b), (11, 25, 16), "{name}");
+        assert!(rel(volume(b), v) < 1e-9, "{name}: {} {v}", volume(b));
+    }
+}
+
 /// The chamfers by sides and the variable rounds take the contract in their `_with` forms: on
 /// the block, whose results are valid solids facing out, [`Contract::Proved`] builds the body
 /// [`Contract::Closed`] does (the plain call's), each of the six calls.
@@ -3122,6 +3284,115 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
         certified(&mut k, &record),
         blends,
         "other tolerances were taken as the same"
+    );
+}
+
+/// A kernel that writes a body to its record reads that record back without certifying its blends
+/// again: every blend face of a body is certified within its bound (docs/definitions-and-certificates.md
+/// §7 inv. 1) and its record rebuilds bit for bit (inv. 9), so the write keeps the certificate a
+/// reader would prove. Each fillet in SolidCraft gave its result back as a record that the next
+/// step (its own check, its bounds) read again, proving the round's net a second and a third time
+/// (T-1613: 1.5 s of a 2 s fillet). The body read back is the one written; a kernel with the memo
+/// off, or one that did not write the record, still certifies each blend.
+#[test]
+fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let blends = record
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Blend { .. }))
+        .count() as u64;
+    assert!(blends > 0, "the variable round kept no definition");
+    let kernel = |memo: bool| Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: memo,
+        ..Kernel::default()
+    };
+    let read = |k: &mut Kernel, r: &solidcore_record::brep::Brep| {
+        let before = k.work_counters.blends_recertified();
+        let (made, _) = solidcore_convert::brep::to_kernel(k, r, true).unwrap();
+        (k.work_counters.blends_recertified() - before, made)
+    };
+    for memo in [true, false] {
+        let mut k = kernel(memo);
+        let (first, mut made) = read(&mut k, &record);
+        assert_eq!(
+            first, blends,
+            "memo {memo}: the first read certifies each blend"
+        );
+        // what the read kept is let go: only the write below can keep a certificate
+        *k.recertify_memo.lock().unwrap() =
+            solidcore::surface::procedural_blend::convert::RecertifyMemo::default();
+        let (written, _) = solidcore_convert::brep::to_record(&mut k, &mut made).unwrap();
+        let (certified, mut again) = read(&mut k, &written);
+        assert_eq!(
+            certified,
+            if memo { 0 } else { blends },
+            "memo {memo}: reading back the record the kernel wrote"
+        );
+        let (rewritten, _) = solidcore_convert::brep::to_record(&mut k, &mut again).unwrap();
+        assert_eq!(
+            written, rewritten,
+            "memo {memo}: the body read back is another one"
+        );
+        // an unrelated kernel proves the record afresh
+        let (fresh, _) = read(&mut kernel(true), &written);
+        assert_eq!(
+            fresh, blends,
+            "memo {memo}: an unrelated kernel took the blends as certified"
+        );
+    }
+}
+
+/// A record's blend face keeps the UV trims the record gives its uses: the blend is its net with
+/// the definition over it, on the net's parameters, so the trims the record holds on the net (the
+/// blend's own, as written) are its trims still. Giving the face its definition back on read
+/// (`adopt_definitions`, `SetSurface`) dropped them, and the first check or bounds of each body
+/// read made them again, dropping points on the definition S and measuring each edge's gap on S
+/// for the fit (T-1613: a fifth of a fillet feature's work).
+#[test]
+fn a_records_blend_faces_keep_their_uv_trims_on_read() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut made, _) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    let blends: Vec<FaceId> = made
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            made.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)))
+        })
+        .collect();
+    assert!(
+        !blends.is_empty(),
+        "the variable round was read without its definition"
+    );
+    let before = k.work_counters.uv_trim_builds();
+    for f in blends {
+        solidcore::topology::face::p3::create_uv_trim_curves(&k, &mut made, f, false, None)
+            .unwrap();
+    }
+    assert_eq!(
+        k.work_counters.uv_trim_builds() - before,
+        0,
+        "a blend face read from its record made its UV trims again"
     );
 }
 
@@ -6681,6 +6952,157 @@ fn both_flat_face_rims_of_a_large_half_torus_blend_to_their_closed_forms() {
                 "{kind:?} a {a} b {b}: {actual} vs {expected}"
             );
         }
+    }
+}
+
+/// #19689 (stress corpus S9875): the upper half of a torus (ring radius 1.8, tube radius 0.6)
+/// with a R0.07 notch 0.3 deep centred on the outer rim of its flat face, `gap` from the
+/// torus's seam (the meridian at angle 0) to the notch's nearest side, both loops of the flat
+/// face rounded r 0.084 with their tangent chain. The seam splits the outer rim at (2.4, 0, 0)
+/// and leaves a piece of the rim `gap` long between the seam and the notch; below
+/// gap* = 2.4 sin(phi) - 0.07 = 0.0567020 (phi from the triangle of sides 2.4, 2.3091169 and
+/// 0.154: the axis, the outer round's plane rail and the notch round's) the corner at the notch
+/// lies past the seam, on the next piece's rail, and the round failed ("Unable to Trim Rail
+/// Curve"). The blend now turns the torus's seam into the widest gap the chain's arcs leave
+/// (the notch) first, so every gap builds. The sweep runs across gap*, and the far case puts
+/// the notch a quarter turn from the seam.
+///
+/// The body is the same solid turned about the axis for every gap, so each result is the same
+/// volume (up to rounding); and by parts:
+/// - the half torus, pi^2 1.8 0.6^2 = 6.3955037;
+/// - less the notch, the disc's part inside the tube, under min(0.3, the tube's height), by
+///   quadrature: 0.0013302 (6.3941735 unrounded);
+/// - less the inner rim's round, the whole turn by Pappus ([`half_torus_rim_blend_takes`]):
+///   0.0148199;
+/// - less the outer rim's round over the rim's 2 pi - 2 beta, 2 beta = 4 asin(0.07 / 4.8) =
+///   0.0583354 the angle the notch's chord takes off it: 0.0286071;
+/// - less the notch's round: the plane and the notch's wall meet square, the section
+///   r^2 (1 - pi/4) = 1.51433e-3 outside the wall with its centroid
+///   0.07 + r (10 - 3 pi) / (12 - 3 pi) = 0.0886671 from the notch's axis, over the notch arc's
+///   2 acos(0.07 / 4.8) = 3.1124250 rad inside the rim: 0.0004183.
+///
+/// V = 6.3503282. At each of the notch's two corners the rounds' sweeps, ended at the vertices'
+/// sections, differ from the corner's own volume only within the larger setback s = r of the
+/// vertex along each edge (the plane rails cross 0.0568 along the rim and 0.0450 along the
+/// notch's arc from it): at most 2 (`a_rim` + `a_notch`) 2 s a corner, `a_rim` the outer round's
+/// section (1.93174e-3) and `a_notch` the notch round's.
+#[test]
+fn a_half_torus_s_flat_rim_notched_beside_its_seam_rounds_at_every_gap() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let (ring, tube, notch_r, depth, r) = (1.8, 0.6, 0.07, 0.3, 0.084);
+    let rim = ring + tube;
+    let height = |rho: f64| (tube * tube - det::powi(rho - ring, 2)).max(0.0).sqrt();
+    // the notch's volume: the disc about (rim, 0) in polar coordinates about its centre
+    let notch = {
+        let (nt, ns) = (2000, 400);
+        let mut v = 0.0;
+        for i in 0..nt {
+            let t = (f64::from(i) + 0.5) * 2.0 * PI / f64::from(nt);
+            for j in 0..ns {
+                let s = (f64::from(j) + 0.5) * notch_r / f64::from(ns);
+                let (x, y) = (rim + s * det::cos(t), s * det::sin(t));
+                let rho = (x * x + y * y).sqrt();
+                v += height(rho).min(depth) * s;
+            }
+        }
+        v * (2.0 * PI / f64::from(nt)) * (notch_r / f64::from(ns))
+    };
+    // the outer round's section area, as `half_torus_rim_blend_takes` integrates its moment
+    let rim_area = {
+        let x = ring + (det::powi(tube - r, 2) - r * r).sqrt();
+        let foot_z = r * tube / (tube - r);
+        let n = 20_000;
+        let mut area = 0.0;
+        for i in 0..n {
+            let t = (f64::from(i) + 0.5) * PI / f64::from(n);
+            let z = foot_z * (1.0 - det::cos(t)) / 2.0;
+            let dz = foot_z * det::sin(t) / 2.0 * PI / f64::from(n);
+            let outer = ring + (tube * tube - z * z).sqrt();
+            let blend = x + (r * r - det::powi(z - r, 2)).max(0.0).sqrt();
+            area += (outer - blend).abs() * dz;
+        }
+        area
+    };
+    let chord = 4.0 * det::asin(notch_r / (2.0 * rim));
+    let notch_arc = 2.0 * det::acos(notch_r / (2.0 * rim));
+    let notch_section = r * r * (1.0 - PI / 4.0);
+    let notch_centroid = notch_r + r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let expected = PI * PI * ring * tube * tube
+        - notch
+        - half_torus_rim_blend_takes(ring, tube, r, -1.0, false)
+        - half_torus_rim_blend_takes(ring, tube, r, 1.0, false) * (2.0 * PI - chord) / (2.0 * PI)
+        - notch_section * notch_centroid * notch_arc;
+    let corners = 2.0 * (2.0 * (rim_area + notch_section) * 2.0 * r);
+    assert!((expected - 6.3503282).abs() < 5e-7, "{expected}");
+    assert!((corners - 2.3157e-3).abs() < 1e-6, "{corners}");
+    let gap_star = 0.056_702;
+    let mut volumes = Vec::new();
+    for gap in [
+        9e-5,
+        0.01,
+        0.05,
+        gap_star - 1e-3,
+        gap_star + 1e-3,
+        0.065,
+        0.1,
+        2.33,
+    ] {
+        let ring_body = revolve(
+            &[Curve::Arc {
+                center: [ring, 0.0, 0.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: tube,
+                start: 0.0,
+                end: 2.0 * PI,
+            }],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            2.0 * PI,
+            true,
+        )
+        .unwrap();
+        let below = make_box([-3.4, -3.4, -1.6], [6.8, 6.8, 1.6]).unwrap();
+        let half = boolean(ring_body, below, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        // the notch's centre on the rim, its nearest side `gap` from the seam's plane y = 0
+        let phi = det::asin((gap + notch_r) / rim);
+        let (c, s) = (det::cos(phi), det::sin(phi));
+        let cutter = make_cylinder([rim * c, rim * s, 0.0], notch_r, depth).unwrap();
+        let body = boolean(half, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let picks: Vec<_> = [
+            [0.0, -(ring - tube), 0.0],
+            [0.0, -rim, 0.0],
+            [(rim - notch_r) * c, (rim - notch_r) * s, 0.0],
+        ]
+        .into_iter()
+        .map(|point| nearest_edge(&body, point))
+        .collect();
+        let edges = tangent_chain(&body, None, &picks, &[], 2.0 * PI / 180.0)
+            .unwrap()
+            .members;
+        let result = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled);
+        let result = result.unwrap_or_else(|e| panic!("gap {gap}: {e:?}"));
+        assert!(result.dropped.iter().all(|dropped| !dropped), "gap {gap}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "gap {gap}: {}", report.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "gap {gap}");
+        let actual = volume(&body);
+        assert!(
+            (actual - expected).abs() <= corners,
+            "gap {gap}: {actual} vs {expected} +/- {corners}"
+        );
+        volumes.push((gap, actual));
+    }
+    // the same solid turned about the axis
+    let (_, first) = volumes[0];
+    for &(gap, v) in &volumes {
+        assert!(rel(v, first) < 1e-7, "gap {gap}: {v} vs {first}");
     }
 }
 
@@ -10405,6 +10827,82 @@ fn a_rib_s_top_round_past_its_rounded_feet_takes_off_their_slivers() {
     }
 }
 
+/// A box 35.7 x 14.7 x 4.3 at `corner` with the three edges at its corner (`corner` + (35.7,
+/// 14.7, 4.3)) rounded `first`, then the bottom edge into that corner rounded `second` with
+/// its tangent chain round the vertical round's foot. The rounded body and its volume.
+fn round_under_a_corner_round(corner: [f64; 3], first: f64, second: f64) -> (Body, f64) {
+    let [x, y, z] = corner;
+    let body = make_box(corner, [35.7, 14.7, 4.3]).unwrap();
+    let auto = BlendOptions {
+        turn: Turn::Auto,
+        ..BlendOptions::default()
+    };
+    let corner_edges: Vec<usize> = [
+        [x + 17.85, y + 14.7, z + 4.3],
+        [x + 35.7, y + 7.35, z + 4.3],
+        [x + 35.7, y + 14.7, z + 2.15],
+    ]
+    .iter()
+    .map(|&p| edge_at(&body, p))
+    .collect();
+    blend_with(
+        &body,
+        Blend::Round,
+        &corner_edges,
+        &[first],
+        &[],
+        Corners::Filled,
+        auto,
+    )
+    .unwrap();
+    let bottom = edge_at(&body, [x + 35.7, y + 3.675, z]);
+    let chain = tangent_chain(&body, None, &[bottom], &[], 2.0_f64.to_radians()).unwrap();
+    assert_eq!(
+        chain.members.len(),
+        3,
+        "the bottom edge, the round's foot and the next edge"
+    );
+    blend_with(
+        &body,
+        Blend::Round,
+        &chain.members,
+        &[second],
+        &[],
+        Corners::Filled,
+        auto,
+    )
+    .unwrap();
+    let volume = body.volume(1e-10).unwrap();
+    (body, volume)
+}
+
+/// #18461: a round just under the R 0.7 corner round beside it rolls round that round's foot
+/// as a thin surface of revolution (major radius 0.7 - r, 0.035 at most here). Its polar
+/// circle starts on that small radius, and its angles were measured from the NURB's end
+/// points: 250 mm from the origin they were off by the rounding of a coordinate over that
+/// radius, and SMLib's check refused the result (`SmSurfOfRevolution` Test #7, polar curve
+/// against sweep interval). At the origin the same rounds were valid. Now the polar circle
+/// takes the sweep interval, so the body is valid wherever it sits, with the volume it has at
+/// the origin.
+#[test]
+fn a_round_under_a_corner_round_is_valid_away_from_the_origin() {
+    all_fixes();
+    for second in [0.665, 0.6895, 0.693, 0.6972] {
+        let (far, far_volume) = round_under_a_corner_round([250.3, 120.7, -80.2], 0.7, second);
+        let report = far.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {second}: {report}");
+        let (near, near_volume) = round_under_a_corner_round([0.0; 3], 0.7, second);
+        assert!(
+            near.check(CheckLevel::All).unwrap().is_valid(),
+            "r {second} at the origin"
+        );
+        assert!(
+            (far_volume - near_volume).abs() <= 1e-9 * near_volume,
+            "r {second}: {far_volume} away, {near_volume} at the origin"
+        );
+    }
+}
+
 /// A square pocket 40 x 40 x 5 in a plate 90 x 90 x 8 with a round boss of radius 5 standing
 /// on its floor, `gap` from the wall on the side `(dx, dy)` (a unit step along x or y), and
 /// the pocket's floor loop and the boss's foot rounded `r`. The boss is a cylinder (its seam at
@@ -10577,5 +11075,678 @@ fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
                 "{case}: {got} vs closed form {want}"
             );
         }
+    }
+}
+
+/// SolidCraft #1370: a circular-arc swept handle whose flat upper end cap protrudes slightly
+/// outside a tapered cup cone leaves two mirror-symmetric 3x2 mixed-convexity corners (at +y
+/// and -y) where the concave cone/handle edge meets the convex end-cap rim. At each corner
+/// the concave fillet meets the extended end-cap plane in a curve whose two ends both lie on
+/// the cone (one at +y, one at -y); each corner must take the end nearest its own vertex
+/// rather than the first end on the face.
+#[test]
+fn symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end() {
+    use solidcore_ops::sweep::{sweep_placed, Curve, SweepFrame};
+    all_fixes();
+
+    let cup = make_cone([0.0, 0.0, 0.0], 33.5, 38.497, 88.0).unwrap();
+
+    // Circular profile (r = 6) in the YZ plane at (33.5, 0, 25), swept along an XZ arc
+    // through +X to (36.8, 0, 73).
+    let cx = 36.881_141_199_226_3_f64;
+    let cz = 48.880_984_042_553_195_f64;
+    let r_arc = (33.5_f64 - cx).hypot(25.0 - cz);
+    let a_start = (25.0_f64 - cz).atan2(33.5 - cx);
+    let a_end = (73.0_f64 - cz).atan2(36.8 - cx);
+
+    let profile = [Curve::Arc {
+        center: [33.5, 0.0, 25.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 6.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    }];
+    let path = [Curve::Arc {
+        center: [cx, 0.0, cz],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r_arc,
+        start: a_start,
+        end: a_end,
+    }];
+    let (handle, _, _) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
+    let base = solidcore_ops::boolean::boolean(cup, handle, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let base_vol = base.volume(1e-6).unwrap();
+
+    let (k, brep) = kernel_copy(&base);
+    let mut edges: Vec<usize> = Vec::new();
+    for (i, &e) in brep.edge_list().iter().enumerate() {
+        let ed = brep.edge(e).unwrap();
+        let mid_t = 0.5 * (ed.interval.min() + ed.interval.max());
+        let mid = ed
+            .curve
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, mid_t)
+            .unwrap();
+        let faces = edge::faces(&brep, e, None).unwrap();
+        if mid.x > 34.0 && mid.z > 60.0 && mid.z < 85.0 && faces.len() == 2 && faces[0] != faces[1]
+        {
+            let f0 = brep
+                .face(faces[0])
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .type_string();
+            let f1 = brep
+                .face(faces[1])
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .type_string();
+            if f0.contains("BSpline") || f1.contains("BSpline") {
+                edges.push(i);
+            }
+        }
+    }
+    assert_eq!(
+        edges.len(),
+        4,
+        "expected 3 cone/handle edges + 1 cap rim edge"
+    );
+
+    let mut prev_vol = base_vol;
+    for radius in [1.0, 1.5] {
+        let b = base.copy().unwrap();
+        let radii = vec![radius; edges.len()];
+        let out = blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("radius {radius}: {e:?}"));
+        assert!(
+            out.dropped.iter().all(|&d| !d) && out.holes.is_empty(),
+            "radius {radius}: incomplete blend {out:?}"
+        );
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "radius {radius}: {report}");
+
+        let vol = b.volume(1e-6).unwrap();
+        assert!(
+            vol > prev_vol,
+            "radius {radius}: expected concave junction fillet to increase volume ({vol} <= {prev_vol})"
+        );
+        prev_vol = vol;
+
+        // Every -y corner vertex must have a mirror-symmetric +y twin across y = 0.
+        let (_, blended_brep) = kernel_copy(&b);
+        let pts: Vec<[f64; 3]> = blended_brep
+            .vertex_list()
+            .iter()
+            .map(|&v| blended_brep.vertex(v).unwrap().point)
+            .filter(|p| p.x > 34.0 && p.z > 60.0 && p.z < 85.0)
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let neg_y: Vec<[f64; 3]> = pts.iter().copied().filter(|p| p[1] < -1e-4).collect();
+        assert_eq!(
+            neg_y.len(),
+            4,
+            "radius {radius}: expected 4 -y corner vertices"
+        );
+        for p in neg_y {
+            let mirror = [p[0], -p[1], p[2]];
+            let has_mirror = pts.iter().any(|q| {
+                let dx = q[0] - mirror[0];
+                let dy = q[1] - mirror[1];
+                let dz = q[2] - mirror[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() < 1e-4
+            });
+            assert!(
+                has_mirror,
+                "radius {radius}: -y corner vertex {p:?} missing +y mirror {mirror:?}"
+            );
+        }
+    }
+}
+
+/// Shell (both inward `-1.0` and outward `+1.0`, opening the `z = 0` bottom) of filleted parts
+/// crossing `TightCorner` faces (#17346 concave open pocket and convex rounded box): verifies that
+/// all four shells build valid solids (`check_solid` + `CheckLevel::All`) and satisfy:
+/// - the exact Steiner + Gauss-Bonnet midpoint identities
+///   `(V(-1) + V(+1)) / 2 == A_closed + 6 - 2*pi/3` (concave) and
+///   `(V(-1) + V(+1)) / 2 == A_closed + 2*pi/3` (convex); and
+/// - normal-flip symmetry of the `TightCorner` offset deviation between the 2 concave and 4 convex
+///   corners once the exact analytic `(r ± 1, R ± 1)` plane/cylinder offset volume is subtracted.
+#[test]
+fn tight_corner_filleted_parts_shell_in_both_directions() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+
+    // 1. Concave #17346 open pocket (40 x 20 x 20 minus 20 x 10 x 10 cut, r = 2, R = 5).
+    let make_concave_17346 = || {
+        let outer = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let cut = make_box([10.0, 0.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let part = boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap();
+        let v_edges = [
+            edge_at(&part, [10.0, 10.0, 15.0]),
+            edge_at(&part, [30.0, 10.0, 15.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let floor_edges = [
+            edge_at(&part, [10.0, 5.0, 10.0]),
+            edge_at(&part, [20.0, 10.0, 10.0]),
+            edge_at(&part, [30.0, 5.0, 10.0]),
+            edge_at(
+                &part,
+                [
+                    10.0 + 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0 - 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0,
+                ],
+            ),
+            edge_at(
+                &part,
+                [
+                    30.0 - 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0 - 2.0 * (1.0 - 0.5_f64.sqrt()),
+                    10.0,
+                ],
+            ),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &floor_edges,
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+
+    let v_concave = |lx: f64, ly: f64, lz: f64, px: f64, py: f64, pz: f64, r: f64, big_r: f64| {
+        let base = lx * ly * lz - px * py * pz + 2.0 * pz * (1.0 - 0.25 * PI) * r * r;
+        let straight = (px + 2.0 * py - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        base + straight + corners
+    };
+    let vk0 = v_concave(40.0, 20.0, 20.0, 20.0, 10.0, 10.0, 2.0, 5.0);
+    let vk_surrogate = [
+        vk0 - v_concave(38.0, 18.0, 19.0, 22.0, 10.0, 10.0, 3.0, 6.0),
+        v_concave(42.0, 22.0, 21.0, 18.0, 10.0, 10.0, 1.0, 4.0) - vk0,
+    ];
+
+    let mut concave_area = 0.0;
+    let mut concave_walls = [0.0; 2];
+    for (idx, (label, thickness)) in [
+        ("concave inward -1.0", -1.0_f64),
+        ("concave outward +1.0", 1.0_f64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let part = make_concave_17346();
+        let whole = part.volume(1e-8).unwrap();
+        concave_area = part.area(1e-8).unwrap();
+        let (_, order) = part.to_record().unwrap();
+        let bottom = part
+            .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(&part, &order, &[bottom], thickness)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let wall = part.volume(1e-8).unwrap();
+        assert!(
+            0.0 < wall && wall < whole,
+            "{label}: wall {wall} of {whole}"
+        );
+        assert!(
+            rel(wall, vk_surrogate[idx]) < 1e-4,
+            "{label}: wall {wall} vs surrogate {}",
+            vk_surrogate[idx]
+        );
+        concave_walls[idx] = wall;
+    }
+    let concave_closed_area = concave_area - 40.0 * 20.0;
+    let concave_steiner = concave_closed_area + 6.0 - (2.0 / 3.0) * PI;
+    let concave_avg = 0.5 * (concave_walls[0] + concave_walls[1]);
+    assert!(
+        rel(concave_avg, concave_steiner) < 1e-6,
+        "concave Steiner+GB: avg {concave_avg} vs {concave_steiner}"
+    );
+
+    // 2. Convex rounded box (40 x 20 x 20, r = 2 vertical corners, R = 5 top perimeter).
+    let make_convex_box = || {
+        let part = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let v_edges = [
+            edge_at(&part, [0.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 20.0, 10.0]),
+            edge_at(&part, [0.0, 20.0, 10.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let d = 2.0 * (1.0 - 0.5_f64.sqrt());
+        let top_edges = [
+            edge_at(&part, [20.0, 0.0, 20.0]),
+            edge_at(&part, [40.0, 10.0, 20.0]),
+            edge_at(&part, [20.0, 20.0, 20.0]),
+            edge_at(&part, [0.0, 10.0, 20.0]),
+            edge_at(&part, [d, d, 20.0]),
+            edge_at(&part, [40.0 - d, d, 20.0]),
+            edge_at(&part, [40.0 - d, 20.0 - d, 20.0]),
+            edge_at(&part, [d, 20.0 - d, 20.0]),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &top_edges,
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+
+    let v_convex = |lx: f64, ly: f64, lz: f64, r: f64, big_r: f64| {
+        let base = lx * ly * lz - 4.0 * lz * (1.0 - 0.25 * PI) * r * r;
+        let straight = (2.0 * (lx + ly) - 8.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 4.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * r * r);
+        base - straight - corners
+    };
+    let vc0 = v_convex(40.0, 20.0, 20.0, 2.0, 5.0);
+    let vc_surrogate = [
+        vc0 - v_convex(38.0, 18.0, 19.0, 1.0, 4.0),
+        v_convex(42.0, 22.0, 21.0, 3.0, 6.0) - vc0,
+    ];
+
+    let mut convex_area = 0.0;
+    let mut convex_walls = [0.0; 2];
+    for (idx, (label, thickness)) in [
+        ("convex inward -1.0", -1.0_f64),
+        ("convex outward +1.0", 1.0_f64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let part = make_convex_box();
+        let whole = part.volume(1e-8).unwrap();
+        convex_area = part.area(1e-8).unwrap();
+        let (_, order) = part.to_record().unwrap();
+        let bottom = part
+            .face_at(&order, [20.0, 10.0, 0.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(&part, &order, &[bottom], thickness)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let wall = part.volume(1e-8).unwrap();
+        assert!(
+            0.0 < wall && wall < whole,
+            "{label}: wall {wall} of {whole}"
+        );
+        assert!(
+            rel(wall, vc_surrogate[idx]) < 1e-4,
+            "{label}: wall {wall} vs surrogate {}",
+            vc_surrogate[idx]
+        );
+        convex_walls[idx] = wall;
+    }
+    let convex_bottom = 40.0 * 20.0 - 4.0 * (1.0 - 0.25 * PI) * 4.0;
+    let convex_closed_area = convex_area - convex_bottom;
+    let convex_steiner = convex_closed_area + (2.0 / 3.0) * PI;
+    let convex_avg = 0.5 * (convex_walls[0] + convex_walls[1]);
+    assert!(
+        rel(convex_avg, convex_steiner) < 1e-6,
+        "convex Steiner+GB: avg {convex_avg} vs {convex_steiner}"
+    );
+
+    // Normal-flip cross-symmetry between the 2 concave and 4 convex TightCorner offsets.
+    let delta_concave_in = concave_walls[0] - vk_surrogate[0];
+    let delta_concave_out = concave_walls[1] - vk_surrogate[1];
+    let delta_convex_in = convex_walls[0] - vc_surrogate[0];
+    let delta_convex_out = convex_walls[1] - vc_surrogate[1];
+    assert!(
+        (delta_concave_in - 0.5 * delta_convex_out).abs() < 1e-3,
+        "TightCorner outward/inward deviation mismatch: {delta_concave_in} vs {}",
+        0.5 * delta_convex_out
+    );
+    assert!(
+        (delta_concave_out - 0.5 * delta_convex_in).abs() < 1e-3,
+        "TightCorner inward/outward deviation mismatch: {delta_concave_out} vs {}",
+        0.5 * delta_convex_in
+    );
+}
+
+/// #17346 (`TestFillet01` at `R = 4` and `R = 5`) and convex rounded box (`R = 5`): verifies
+/// closed-form volumes to `1e-9` and G1 seam continuity across every edge bordering a
+/// `TightCorner` face using `continuity_report`.
+#[test]
+fn tight_corner_testfillet01_r4_and_seam_continuity_report() {
+    use solidcore_ops::continuity::{ContinuityTolerances, G1AllAlong};
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use solidcore_record::brep::Surface;
+
+    all_fixes();
+
+    let check_seams = |label: &str, body: &Body, want_tc_faces: usize, want_vol: f64| {
+        body.check_solid().unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        let got_vol = body.volume(1e-10).unwrap();
+        assert!(
+            rel(got_vol, want_vol) < 1e-9,
+            "{label}: got {got_vol:.12} want {want_vol:.12}"
+        );
+        let (record, order) = body.to_record().unwrap();
+        let is_tc: Vec<bool> = record
+            .faces
+            .iter()
+            .map(|f| matches!(f.surface, Surface::RationalSpline { .. }))
+            .collect();
+        assert_eq!(
+            is_tc.iter().filter(|&&b| b).count(),
+            want_tc_faces,
+            "{label}: TightCorner rational spline count"
+        );
+        let seams: Vec<usize> = record
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| e.uses.iter().any(|u| is_tc[u.face as usize]).then_some(idx))
+            .collect();
+        assert_eq!(
+            seams.len(),
+            want_tc_faces * 3,
+            "{label}: expected 3 non-degenerate boundary seams per TightCorner face"
+        );
+        let report = body
+            .continuity_report(
+                &order,
+                &seams,
+                9,
+                ContinuityTolerances {
+                    gap_mm: 1e-4,
+                    angle_rad: 1e-6,
+                    curvature_per_mm: 0.0,
+                    curvature_change_per_mm2: 0.0,
+                    curvature_change_rate_per_mm3: 0.0,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.unmeasured.is_empty(),
+            "{label}: unmeasured {:?}",
+            report.unmeasured
+        );
+        assert_eq!(report.seams.len(), seams.len());
+        let mut full_station_seams = 0usize;
+        for seam in &report.seams {
+            assert!(
+                matches!(seam.stations.len(), 8 | 9),
+                "{label} edge {}: unexpected station count {} (at most the single pole endpoint at P may be skipped)",
+                seam.edge,
+                seam.stations.len()
+            );
+            if seam.stations.len() == 9 {
+                full_station_seams += 1;
+            }
+            assert!(
+                seam.order_at_stations.is_some_and(|o| o >= 1),
+                "{label}: seam not G1: {seam:?}"
+            );
+            let max_gap = seam
+                .stations
+                .iter()
+                .map(|s| s.gap_mm)
+                .fold(0.0_f64, f64::max);
+            let max_angle = seam
+                .stations
+                .iter()
+                .map(|s| s.normal_angle_rad)
+                .fold(0.0_f64, f64::max);
+            assert!(
+                matches!(
+                    seam.g1_all_along,
+                    G1AllAlong::Tangent | G1AllAlong::Undecided
+                ),
+                "{label} edge {}: unexpected g1_all_along: {seam:?}",
+                seam.edge
+            );
+            assert!(
+                max_gap <= 1e-6 && max_angle <= 1e-6,
+                "{label} edge {}: gap={max_gap:.3e} angle={max_angle:.3e} g1={:?}",
+                seam.edge,
+                seam.g1_all_along
+            );
+        }
+        assert!(
+            full_station_seams >= want_tc_faces,
+            "{label}: expected at least {want_tc_faces} full 9-station seams (v=0 cylinder seams), got {full_station_seams}"
+        );
+    };
+
+    // 1. TestFillet01 at R = 4.0 and R = 5.0 over r = 2.0 vertical corners.
+    for big_r in [4.0_f64, 5.0_f64] {
+        let outer = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let cut = make_box([10.0, 0.0, 10.0], [20.0, 10.0, 10.0]).unwrap();
+        let part = boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap();
+        let v_edges = [
+            edge_at(&part, [10.0, 10.0, 15.0]),
+            edge_at(&part, [30.0, 10.0, 15.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let d = 2.0 * (1.0 - 0.5_f64.sqrt());
+        let floor_edges = [
+            edge_at(&part, [10.0, 5.0, 10.0]),
+            edge_at(&part, [20.0, 10.0, 10.0]),
+            edge_at(&part, [30.0, 5.0, 10.0]),
+            edge_at(&part, [10.0 + d, 10.0 - d, 10.0]),
+            edge_at(&part, [30.0 - d, 10.0 - d, 10.0]),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &floor_edges,
+            &[big_r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let base_r2 = 14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0;
+        let straight = (40.0 - 4.0 * big_r) * (1.0 - 0.25 * PI) * big_r * big_r;
+        let corners = 2.0 * (big_r / 3.0) * (big_r * big_r - (1.0 - 0.25 * PI) * 4.0);
+        check_seams(
+            &format!("TestFillet01 R={big_r}"),
+            &part,
+            2,
+            base_r2 + straight + corners,
+        );
+    }
+
+    // 2. Convex rounded box (40 x 20 x 20, r = 2 vertical, R = 5 top loop).
+    {
+        let part = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 20.0]).unwrap();
+        let v_edges = [
+            edge_at(&part, [0.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 0.0, 10.0]),
+            edge_at(&part, [40.0, 20.0, 10.0]),
+            edge_at(&part, [0.0, 20.0, 10.0]),
+        ];
+        blend(&part, Blend::Round, &v_edges, &[2.0], &[], Corners::Filled).unwrap();
+        let d = 2.0 * (1.0 - 0.5_f64.sqrt());
+        let top_edges = [
+            edge_at(&part, [20.0, 0.0, 20.0]),
+            edge_at(&part, [40.0, 10.0, 20.0]),
+            edge_at(&part, [20.0, 20.0, 20.0]),
+            edge_at(&part, [0.0, 10.0, 20.0]),
+            edge_at(&part, [d, d, 20.0]),
+            edge_at(&part, [40.0 - d, d, 20.0]),
+            edge_at(&part, [40.0 - d, 20.0 - d, 20.0]),
+            edge_at(&part, [d, 20.0 - d, 20.0]),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &top_edges,
+            &[5.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let base_r2 = 16_000.0 - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0;
+        let straight = (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0;
+        let corners = 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+        check_seams("convex box R=5", &part, 4, base_r2 - straight - corners);
+    }
+}
+
+// core#3429: a chamfer on a corner of an open square tube that shares its sheet body with a
+// separate circular tube, whose closed rims the chamfer does not touch.
+
+const TUBE_Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+fn tube_line(a: [f64; 2], b: [f64; 2]) -> Curve {
+    Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    }
+}
+
+fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
+    Curve::Arc {
+        center: [center[0], center[1], 0.0],
+        axis: TUBE_Z,
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    }
+}
+
+fn tube_walls(profile: &[Curve]) -> Body {
+    extrude(profile, TUBE_Z, 10.0, 0.0, DraftCorner::default(), false).unwrap()
+}
+
+fn tube_sheet(with_circle: bool) -> Body {
+    let p = [[0.0, 0.0], [80.0, 0.0], [80.0, 80.0], [0.0, 80.0]];
+    let square: Vec<Curve> = (0..4).map(|i| tube_line(p[i], p[(i + 1) % 4])).collect();
+    let b = tube_walls(&square);
+    if !with_circle {
+        return b;
+    }
+    let tube = tube_walls(&[tube_arc([35.0, 35.0], 15.0, 0.0, std::f64::consts::TAU)]);
+    solidcore_ops::stitch::sew(&[&b, &tube], 1e-6).unwrap().body
+}
+
+fn tube_faces(b: &Body) -> usize {
+    kernel_copy(b).1.face_list().len()
+}
+
+fn tube_level2_clean(b: &Body) {
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel as Level};
+    let (mut k, mut brep): (Kernel, _) = kernel_copy(b);
+    let check = check_brep(&mut k, &mut brep, Level::Level2).unwrap();
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+}
+
+fn tube_chamfered(b: &Body, before: usize, area: f64, d: f64, how: &str) {
+    assert_eq!(tube_faces(b), before + 1, "{how} {d}");
+    tube_level2_clean(b);
+    let (_, order) = b.to_record().unwrap();
+    let bevel = b
+        .planar_face_areas(&order)
+        .unwrap()
+        .into_iter()
+        .find(|(n, _)| n[0].abs() > 0.5 && n[1].abs() > 0.5)
+        .unwrap_or_else(|| panic!("{how} {d}: no bevel"))
+        .1;
+    assert!(
+        rel(bevel, d * std::f64::consts::SQRT_2 * 10.0) < 1e-6,
+        "{how} {d}: {bevel}"
+    );
+    let want = area - 2.0 * d * 10.0 + d * std::f64::consts::SQRT_2 * 10.0;
+    assert!(rel(b.area(1e-8).unwrap(), want) < 1e-6, "{how} {d}");
+}
+
+#[test]
+fn a_corner_of_a_two_shell_sheet_chamfers_beside_a_closed_rim() {
+    let input = tube_sheet(true);
+    let before = tube_faces(&input);
+    let area = input.area(1e-8).unwrap();
+    for d in [2.0, 5.0, 9.0, 20.0] {
+        let b = tube_sheet(true);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|error| panic!("equal {d}: {error}"));
+        tube_chamfered(&b, before, area, d, "equal");
+
+        let b = tube_sheet(true);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        chamfer_sides_facing(&b, &[e], d, ChamferSecond::Distance(d), [1.0, 0.0, 0.0])
+            .unwrap_or_else(|error| panic!("two distances {d}: {error}"));
+        tube_chamfered(&b, before, area, d, "two distances");
+    }
+    let b = tube_sheet(true);
+    let e = edge_at(&b, [0.0, 0.0, 5.0]);
+    blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap();
+    assert_eq!(tube_faces(&b), before + 1);
+    tube_level2_clean(&b);
+    let want = area - 2.0 * 5.0 * 10.0 + std::f64::consts::FRAC_PI_2 * 5.0 * 10.0;
+    assert!(rel(b.area(1e-8).unwrap(), want) < 1e-6, "round 5");
+}
+
+#[test]
+fn an_oversize_chamfer_on_the_two_shell_sheet_refuses_with_a_size() {
+    let b = tube_sheet(true);
+    let e = edge_at(&b, [0.0, 0.0, 5.0]);
+    let error = blend(&b, Blend::Chamfer, &[e], &[85.0], &[], Corners::Filled)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("too large"), "{error}");
+}
+
+#[test]
+fn the_square_tube_alone_still_chamfers() {
+    let input = tube_sheet(false);
+    let before = tube_faces(&input);
+    let area = input.area(1e-8).unwrap();
+    for d in [2.0, 5.0, 9.0, 20.0] {
+        let b = tube_sheet(false);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).unwrap();
+        tube_chamfered(&b, before, area, d, "square");
+    }
+}
+
+#[test]
+fn a_one_shell_sheet_with_an_arc_rim_chamfers() {
+    let chain = [
+        tube_line([0.0, 80.0], [0.0, 0.0]),
+        tube_line([0.0, 0.0], [80.0, 0.0]),
+        tube_arc(
+            [80.0, 40.0],
+            40.0,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2,
+        ),
+    ];
+    let input = tube_walls(&chain);
+    let before = tube_faces(&input);
+    let area = input.area(1e-8).unwrap();
+    for d in [2.0, 5.0, 9.0, 20.0] {
+        let b = tube_walls(&chain);
+        let e = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|error| panic!("arc rim {d}: {error}"));
+        tube_chamfered(&b, before, area, d, "arc rim");
     }
 }

@@ -630,7 +630,17 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     )
     .unwrap();
     let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();
-    let shelled = Body::from_kernel(super::run("shell_brep", |k| super::offset::shell_brep_full(k, &fin.kernel(), -0.2, &[])).unwrap());
+    // the kernel's shell with no face opened (`SmApiShellBrepFull`, convex edges extended, the
+    // results merged)
+    let shelled = Body::from_kernel(
+        super::run("shell_brep", |k| {
+            use solidcore::offset::offset_executive::p2::{OffsetOptions, ShellOptions};
+            let offset = OffsetOptions { distance: -0.2, extend_convex_edges: true, merge_results: true };
+            let options = ShellOptions { offset, create_offset_solid: true, merge_sheet_side_walls: true };
+            solidcore::offset::thin_features::shell_brep(k, &fin.kernel(), options, &[])
+        })
+        .unwrap(),
+    );
     let mut written = Vec::new();
     for (name, body, faces) in [("thickened", &fin, [6, 12, 8]), ("shelled", &shelled, [12, 24, 16])] {
         assert_eq!(counts(body).unwrap(), faces, "{name}");
@@ -712,6 +722,34 @@ fn a_planar_body_record_stabilizes_after_one_import() {
             assert!((lo[i] - expected_lo[i]).abs() < 1e-7);
             assert!((hi[i] - expected_hi[i]).abs() < 1e-7);
         }
+        rec = next;
+    }
+}
+
+/// #24663: a frustum 3.6 m from the origin (a countersink's cone, as #22596's holes cut it) comes
+/// back from the arrays the same once it has been read. The reader works the cone back out of its
+/// written NURBS form and keeps it on that form, so the form is written again as it was; made
+/// anew, its net walked by a few ulps on every round trip (35 to 50 of its numbers changed each
+/// time), and SolidCraft, which reads the body back after every feature, met a new cone each time.
+/// The record after the first import is a fixed point, and the frustum keeps its volume,
+/// `pi h / 3 (R^2 + R r + r^2)`.
+#[test]
+fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
+    use crate::Brep;
+    let (r, big, h) = (3.15, 6.5, 3.35);
+    let body = Brep::make_cone([3620.0, 30.0, 5.65], r, big, h).unwrap();
+    let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+    let first_bytes = serde_json::to_vec(&first).unwrap();
+    let counts = Brep::from_record(&first, true).unwrap().counts().unwrap();
+    let want = PI * h / 3.0 * (r * r + r * big + big * big);
+    let mut rec = first;
+    for round in 1..=6 {
+        let back = Brep::from_record(&rec, true).unwrap();
+        let next = back.to_native().unwrap();
+        assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "round {round}: record changed");
+        assert_eq!(back.counts().unwrap(), counts);
+        let v = back.volume(1e-9).unwrap();
+        assert!(rel(v, want) < 1e-9, "round {round}: volume {v} vs {want}");
         rec = next;
     }
 }

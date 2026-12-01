@@ -1430,6 +1430,169 @@ fn sheet(k: &mut Kernel, region: &Region2, tol: f64) -> Brep {
     acc
 }
 
+/// The outline of a 20 x 10 plate at (1, 1) with a half-disc notch of radius 2 in its bottom
+/// edge, and a cubic `d` long (bulging `d / 10` into the plate) between the notch's end and a
+/// vertex of the bottom edge: the shape of a notch whose wall passes `d` from the seam of a
+/// spline outline (SolidCraft #19690). Its area is 200 - 2 pi, less the bulge's `d^2 / 20`.
+fn notch_beside_a_vertex(d: f64) -> Region2 {
+    let line = |a: Point2, b: Point2| Seg2::Line { a, b };
+    let (x, y) = (12.0, 1.0);
+    Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(p(1.0, 1.0), p(8.0, 1.0)),
+                Seg2::Arc {
+                    center: p(10.0, 1.0),
+                    radius: 2.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Cubic {
+                    p0: p(x, y),
+                    p1: p(x + d / 3.0, y + d / 10.0),
+                    p2: p(x + d * 2.0 / 3.0, y + d / 10.0),
+                    p3: p(x + d, y),
+                },
+                line(p(x + d, y), p(21.0, 1.0)),
+                line(p(21.0, 1.0), p(21.0, 11.0)),
+                line(p(21.0, 11.0), p(1.0, 11.0)),
+                line(p(1.0, 11.0), p(1.0, 1.0)),
+            ],
+        },
+        holes: vec![],
+    }
+}
+
+/// #19690: a cubic shorter than ten times the tolerance, between a notch's end and a vertex of
+/// the outline, is a short segment the loop runs along: at the body's tolerance in #19690 the
+/// outline reads as one loop that keeps the cubic, of the outline's area, where it was split into
+/// the cubic alone (no area to turn by) and the rest. At a tolerance under a tenth of the cubic's
+/// length it is no short segment and the loop reads the same.
+#[test]
+fn a_cubic_shorter_than_the_loop_tolerance_beside_a_notch_keeps_its_loop_whole() {
+    let d = 1.762_07e-5;
+    let region = notch_beside_a_vertex(d);
+    let exact = 200.0 - 2.0 * PI - d * d / 20.0;
+    // the body's tolerance in #19690, 7.888224e-5: ten times it is 45 times `d`
+    for tol in [7.888_224e-5, 1e-7] {
+        let lp = region_loops(&region, tol).unwrap();
+        assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{tol}: {lp:?}");
+        let segs = &lp.material[0].segs;
+        assert!(
+            segs.len() == 7 && segs.iter().any(|s| matches!(s, Seg2::Cubic { .. })),
+            "{tol}: {lp:?}"
+        );
+        let area = lp.material[0].signed_area().unwrap();
+        assert!(
+            (area.value - exact).abs() <= 1e-9,
+            "{tol}: {area:?} vs {exact}"
+        );
+    }
+}
+
+/// A step in an edge shorter than ten times the tolerance is a short segment the loop runs along,
+/// not a point it passes twice: the loop stays whole, one piece of material with the step's
+/// area, where it was split into the step alone (no area to turn by) and the rest. A loop that
+/// does pass a point twice, two squares meeting at a corner, is still split there.
+#[test]
+fn a_step_shorter_than_the_loop_tolerance_keeps_its_loop_whole() {
+    let h = 2e-4;
+    let stepped = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(30.0, 0.0),
+            p(30.0, h),
+            p(60.0, h),
+            p(60.0, 20.0),
+            p(0.0, 20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&stepped, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    let area = lp.material[0].signed_area().unwrap();
+    assert!((area.value - (1200.0 - 30.0 * h)).abs() <= 1e-9, "{area:?}");
+    let pinched = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(10.0, 0.0),
+            p(10.0, 10.0),
+            p(20.0, 10.0),
+            p(20.0, 20.0),
+            p(10.0, 20.0),
+            p(10.0, 10.0),
+            p(0.0, 10.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&pinched, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+    let e = 4e-4;
+    let repeated = Region2 {
+        outer: polygon(&[
+            p(0.0, 0.0),
+            p(e, 0.0),
+            p(e, e),
+            p(0.0, e),
+            p(0.0, 0.0),
+            p(-20.0, 0.0),
+            p(-20.0, -20.0),
+            p(0.0, -20.0),
+        ]),
+        holes: vec![],
+    };
+    let lp = region_loops(&repeated, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (2, 0), "{lp:?}");
+}
+
+/// A curve is a short segment only where all of it lies near its start: a corner rounded by an
+/// arc shorter than ten times the tolerance keeps its loop whole, as a short step does, and a
+/// cubic that ends where it starts but runs far out between is no short segment, so the loop it
+/// leaves and comes back to is split there.
+#[test]
+fn a_curve_is_a_short_segment_only_where_all_of_it_lies_near_its_start() {
+    let r = 2e-5;
+    let mut segs = polygon(&[
+        p(r, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 10.0),
+        p(0.0, 10.0),
+        p(0.0, r),
+    ])
+    .segs;
+    segs.pop();
+    segs.push(Seg2::Arc {
+        center: p(r, r),
+        radius: r,
+        start: PI,
+        sweep: FRAC_PI_2,
+    });
+    let rounded = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&rounded, 6.3e-5).unwrap();
+    assert_eq!((lp.material.len(), lp.holes.len()), (1, 0), "{lp:?}");
+    let o = p(0.0, 0.0);
+    let mut segs = vec![Seg2::Cubic {
+        p0: o,
+        p1: p(10.0, 0.0),
+        p2: p(-10.0, 0.001),
+        p3: o,
+    }];
+    segs.extend(polygon(&[o, p(-20.0, 0.0), p(-20.0, -20.0), p(0.0, -20.0)]).segs);
+    let teardrop = Region2 {
+        outer: Loop2 { segs },
+        holes: vec![],
+    };
+    let lp = region_loops(&teardrop, 6.3e-5);
+    assert!(
+        lp.as_ref()
+            .map_or(true, |lp| lp.material.len() + lp.holes.len() == 2),
+        "{lp:?}"
+    );
+}
+
 /// A line ending a hair from an arc's start is welded onto the arc only when the move fits the
 /// line's own tolerance: a looser arc does not pull a tighter line off its curve. Two lines
 /// meet at their shared vertex.
@@ -4659,6 +4822,152 @@ fn regions_overlap_keeps_shared_edges_whole() {
     let (inside, near) = pieces_against(&disc, &disc.clone(), 1e-3).unwrap();
     assert!(!inside);
     assert!(near.len() <= 256, "{} near chords", near.len());
+}
+
+/// A long slanted line's box holds far more than the line. A boundary piece inside that box
+/// but clear of the line is decided where it lies: a square beyond a triangle's slant shares
+/// no area with it, one under the slant lies inside it, and two triangles drawn 0.22 apart
+/// along a leg share the corner between them.
+#[test]
+fn regions_overlap_decides_pieces_inside_the_box_of_a_slanted_edge() {
+    use super::profile::regions_overlap;
+    let eps = 1e-6;
+    let tri = |at: f64| Region2 {
+        outer: polygon(&[p(0.0, at), p(4.0, at), p(0.0, at + 4.0)]),
+        holes: vec![],
+    };
+    // the slant is x + y = 4: the square from (2.5, 2.5) lies past it, the one from (0.5, 0.5)
+    // under it, and the one from (1.5, 1.5) to (2.5, 2.5) across it
+    let beyond = rectangle(p(2.5, 2.5), p(3.5, 3.5));
+    let under = rectangle(p(0.5, 0.5), p(1.5, 1.5));
+    let across = rectangle(p(1.5, 1.5), p(2.5, 2.5));
+    assert_eq!(regions_overlap(&tri(0.0), &beyond, eps), Some(false));
+    assert_eq!(regions_overlap(&beyond, &tri(0.0), eps), Some(false));
+    assert_eq!(regions_overlap(&tri(0.0), &under, eps), Some(true));
+    assert_eq!(regions_overlap(&under, &tri(0.0), eps), Some(true));
+    assert_eq!(regions_overlap(&tri(0.0), &across, eps), Some(true));
+    // the same triangle 1 up its upright leg: the two share what lies between y = 1 and the
+    // lower slant; 4 up they only touch at the corner (0, 4)
+    assert_eq!(regions_overlap(&tri(0.0), &tri(1.0), eps), Some(true));
+    assert_eq!(regions_overlap(&tri(0.0), &tri(4.0), eps), Some(false));
+}
+
+/// A sweep's ends lie back to back where the path comes back onto the plane it left, heading
+/// the way it set out, less than the section's width from its start: a triangle with legs 0.3
+/// and 0.7 at (1.25, 12), drawn again 0.22 along its short leg, shares the triangle between
+/// 0.95 and 1.03. Moved a whole leg the two only touch at a corner; off the plane, facing the
+/// other way or leaning across it they are not back to back at all.
+#[test]
+fn a_section_drawn_twice_in_one_plane_lies_back_to_back_where_the_two_share_area() {
+    use super::profile::sections_back_to_back;
+    let tri = polygon(&[p(-12.0, 1.25), p(-12.0, 0.95), p(-11.3, 1.25)]).segs;
+    // the plane x = 0, the section's x along -z: its normal is +x
+    let on = |origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3]| Frame {
+        origin,
+        x_axis,
+        y_axis,
+    };
+    let start = on([0.0; 3], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+    let moved = |by: f64| on([0.0, by, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &moved(-0.22), ZONE),
+        Some(true)
+    );
+    // the path's end as the sweep reports it: a rounding off the plane
+    let rounded = on(
+        [6.98e-17, -0.22, 0.0],
+        [1.2e-16, 0.0, -1.0],
+        [0.0, 1.0, 0.0],
+    );
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &rounded, ZONE),
+        Some(true)
+    );
+    // a whole leg along, the corner (-12, 1.25) lands on the corner (-12, 0.95) and the two
+    // share that point alone; farther along they are apart
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &moved(-0.3), ZONE),
+        Some(false)
+    );
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &moved(-0.5), ZONE),
+        Some(false)
+    );
+    // the same place: every point shared
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &start, ZONE),
+        Some(true)
+    );
+    // off the plane by a thousandth
+    let lifted = on([1e-3, -0.22, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]);
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &lifted, ZONE),
+        Some(false)
+    );
+    // facing the other way: the sweep came back heading against its start
+    let facing = on([0.0, -0.22, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &facing, ZONE),
+        Some(false)
+    );
+    // leaning one degree about the line y = -0.11 of the plane, as a path one degree short
+    // of the plane ends: the section stands about 0.02 off it
+    let (sin, cos) = (det::sin(PI / 180.0), det::cos(PI / 180.0));
+    let leaning = on(
+        [-0.11 * sin, -0.22 + 0.11 * (1.0 - cos), 0.0],
+        [0.0, 0.0, -1.0],
+        [sin, cos, 0.0],
+    );
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &leaning, ZONE),
+        Some(false)
+    );
+    // turned in the plane: a square a quarter turn about its own centre covers itself
+    let sq = rectangle(p(-1.0, -1.0), p(1.0, 1.0)).outer.segs;
+    let turned = on([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    assert_eq!(
+        sections_back_to_back(&sq, &start, &turned, ZONE),
+        Some(true)
+    );
+    // a bar 4 by 1 turned a quarter turn and moved 5 across itself: clear of where it was
+    let bar = rectangle(p(-2.0, -0.5), p(2.0, 0.5)).outer.segs;
+    let away = on([0.0, 5.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    assert_eq!(
+        sections_back_to_back(&bar, &start, &away, ZONE),
+        Some(false)
+    );
+    assert_eq!(
+        sections_back_to_back(&tri, &start, &moved(-0.22), 0.0),
+        None
+    );
+    // segments that close no loop: undecided in one plane, and still not back to back off it
+    assert_eq!(
+        sections_back_to_back(&tri[..2], &start, &moved(-0.22), ZONE),
+        None
+    );
+    assert_eq!(
+        sections_back_to_back(&tri[..2], &start, &lifted, ZONE),
+        Some(false)
+    );
+}
+
+/// A flat list of segments is its loops one after another: each closes where it comes back to
+/// its own start, the first is the outer loop, and a loop left open makes no region.
+#[test]
+fn a_region_is_read_from_its_loops_segments_in_order() {
+    let outer = polygon(&[p(0.0, 0.0), p(4.0, 0.0), p(4.0, 4.0), p(0.0, 4.0)]);
+    let hole = polygon(&[p(1.0, 1.0), p(1.0, 2.0), p(2.0, 2.0), p(2.0, 1.0)]);
+    let flat: Vec<Seg2> = outer.segs.iter().chain(&hole.segs).copied().collect();
+    let region = Region2::of_loops(&flat, ZONE).unwrap();
+    assert_eq!(region.outer, outer);
+    assert_eq!(region.holes, vec![hole]);
+    assert_eq!(Region2::of_loops(&flat[..7], ZONE), None);
+    assert_eq!(Region2::of_loops(&[], ZONE), None);
+    // carried by a quarter turn and a shift, the shape and the loops' sense stay
+    let placed = region.placed(p(0.0, 1.0), p(10.0, 0.0));
+    assert_eq!(placed.outer.segs[0].start(), p(10.0, 0.0));
+    assert_eq!(placed.outer.segs[0].end(), p(10.0, 4.0));
+    assert_eq!(placed.signed_area().unwrap().value, 15.0);
 }
 
 #[test]
