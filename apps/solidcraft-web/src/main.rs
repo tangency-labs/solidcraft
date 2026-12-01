@@ -6,8 +6,10 @@
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
 //! host page (no application bar or start page; nothing kept in the browser; #8517),
 //! `?pen-record` writes a pen's raw events to the console, to record a test fixture (`pen`).
-//! `?touch-log` writes a warning for each finger that goes down: whether touchscreen navigation
-//! took it, and why not (`solidcraft_ui_egui::pen::TOUCH_LOG`).
+//! `?touch-log` (on by itself on a `beta.` host) writes warnings about fingers: each `touchstart`
+//! and finger `pointerdown` (its target, whether it was prevented), what eframe made of each
+//! frame's touches, and whether touchscreen navigation took a finger and why not
+//! (`solidcraft_ui_egui::pen::TOUCH_LOG`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -1528,9 +1530,14 @@ mod web {
             // First, so the pen's release is found among eframe's own events and everything after
             // sees the buttons the browser holds.
             let pen = self.pen.borrow_mut().take(&raw.events);
+            let from_eframe = crate::pen::touch_log().then(|| crate::pen::touch_frame_summary(&raw.events, pen.finger_down.is_some())).flatten();
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(ctx, raw);
+            if let Some(from_eframe) = from_eframe {
+                let to_app = crate::pen::touch_frame_summary(&raw.events, true).unwrap_or_default();
+                log::warn!("touch-log: frame from eframe: {from_eframe}; to the app: {to_app}");
+            }
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
             if let Some(delay) = self.wheel_gestures.update(raw, now, self.app.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
@@ -1798,7 +1805,24 @@ mod web {
                         }
                         let mouse_buttons = crate::mouse_buttons::install(&window, &mouse_canvas, &cc.egui_ctx);
                         let pen = crate::pen::install(&window, &mouse_canvas, &cc.egui_ctx, crate::query_flag(&query(), "pen-record"));
-                        solidcraft_ui_egui::pen::TOUCH_LOG.store(crate::query_flag(&query(), "touch-log"), std::sync::atomic::Ordering::Relaxed);
+                        // On by itself in the beta portal's sessions, which record console warnings.
+                        let beta = window.location().hostname().is_ok_and(|host| host.starts_with("beta."));
+                        if crate::query_flag(&query(), "touch-log") || beta {
+                            solidcraft_ui_egui::pen::TOUCH_LOG.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let touch_action = window
+                                .get_computed_style(&mouse_canvas)
+                                .ok()
+                                .flatten()
+                                .and_then(|style| style.get_property_value("touch-action").ok())
+                                .unwrap_or_default();
+                            log::warn!(
+                                "touch-log on: touchscreen navigation {}, chosen by the user {}, Pencil mode {}, canvas touch-action {touch_action:?}, touch points {}",
+                                app.preferences.touchscreen_navigation,
+                                app.preferences.touchscreen_navigation_set_by_user,
+                                app.preferences.pencil_mode,
+                                window.navigator().max_touch_points(),
+                            );
+                        }
                         let wheel_samples = crate::wheel_samples::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();

@@ -289,6 +289,46 @@ impl Backend {
 }
 
 #[cfg(target_arch = "wasm32")]
+/// `?touch-log` is on (`solidcraft_ui_egui::pen::TOUCH_LOG`).
+pub fn touch_log() -> bool {
+    solidcraft_ui_egui::pen::TOUCH_LOG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+/// For `?touch-log`: a frame's touches, presses and releases, in order, if it has any but moves
+/// (a frame of moves alone says nothing new), or `finger_down` says a finger went down.
+pub fn touch_frame_summary(events: &[egui::Event], finger_down: bool) -> Option<String> {
+    let parts: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::Touch { id, phase, pos, .. } => Some(format!("touch {} {phase:?} at {pos:?}", id.0)),
+            egui::Event::PointerButton { button, pressed, pos, .. } => {
+                Some(format!("{button:?} {} at {pos:?}", if *pressed { "press" } else { "release" }))
+            }
+            egui::Event::PointerGone => Some("pointer gone".to_owned()),
+            _ => None,
+        })
+        .collect();
+    let telling = events.iter().any(|e| match e {
+        egui::Event::Touch { phase, .. } => *phase != egui::TouchPhase::Move,
+        egui::Event::PointerButton { .. } => true,
+        _ => false,
+    });
+    (finger_down || telling).then(|| if parts.is_empty() { "nothing".to_owned() } else { parts.join(", ") })
+}
+
+#[cfg(target_arch = "wasm32")]
+/// What an event was aimed at, for `?touch-log`: the canvas, or an element's tag and id.
+fn target_name(e: &web_sys::Event) -> String {
+    use wasm_bindgen::JsCast;
+    match e.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+        Some(el) if el.tag_name().eq_ignore_ascii_case("canvas") => format!("the canvas #{}", el.id()),
+        Some(el) => format!("{} #{}", el.tag_name().to_lowercase(), el.id()),
+        None => "no element".to_owned(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 /// Listen on the window in the capture phase, so each event is noted before eframe's own
 /// listeners (on the canvas and the document) run a frame from it. `record` is `?pen-record`.
 pub fn install(
@@ -341,6 +381,16 @@ pub fn install(
                 let on_canvas = e.target().is_some_and(|t| canvas.is_same_node(t.dyn_ref::<web_sys::Node>()));
                 let mut backend = backend.borrow_mut();
                 if source == "touch" {
+                    if touch_log() {
+                        log::warn!(
+                            "touch-log: pointerdown of finger {} on {} at {:?}, cancelable {}, prevented {}",
+                            e.pointer_id(),
+                            target_name(e),
+                            egui::pos2(x, y),
+                            e.cancelable(),
+                            e.default_prevented()
+                        );
+                    }
                     backend.note_finger(on_canvas, egui::pos2(x, y));
                     return;
                 }
@@ -374,6 +424,16 @@ pub fn install(
                     let Some(touch) = list.get(i) else { continue };
                     let kind = js_sys::Reflect::get(&touch, &"touchType".into()).ok().and_then(|v| v.as_string());
                     let pos = to_points(touch.client_x(), touch.client_y());
+                    if touch_log() {
+                        log::warn!(
+                            "touch-log: touchstart of touch {} ({}) on {} at {pos:?}, cancelable {}, prevented {}",
+                            touch.identifier(),
+                            kind.as_deref().unwrap_or("no touchType"),
+                            target_name(&e),
+                            e.cancelable(),
+                            e.default_prevented()
+                        );
+                    }
                     backend.borrow_mut().note_touch(egui::TouchId::from(touch.identifier()), pos, kind.as_deref() == Some("stylus"));
                 }
             }),
@@ -917,6 +977,22 @@ mod tests {
         finger.push(format!(r#"{{"src":"touch","kind":"pointerup","id":9,"x":{x},"y":{y},"time":3220,"buttons":0,"on_canvas":true}}"#));
         finger.push(format!(r#"{{"src":"touchevent","kind":"touchend","id":0,"x":{x},"y":{y},"time":3220}}"#));
         assert_eq!(replay_page(&mut h, &finger.join("\n")), [true], "a finger drag moves the view");
+    }
+
+    /// `?touch-log` tells the frames where a finger came, went or pressed, not each move.
+    #[test]
+    fn the_touch_log_tells_the_frames_that_matter() {
+        let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase, pos: P, force: None };
+        assert_eq!(touch_frame_summary(&[Event::PointerMoved(P), touch(egui::TouchPhase::Move)], false), None);
+        assert_eq!(touch_frame_summary(&[], true).as_deref(), Some("nothing"), "a finger down with nothing from eframe");
+        let start = touch_frame_summary(
+            &[
+                Event::PointerButton { pos: P, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                touch(egui::TouchPhase::Start),
+            ],
+            false,
+        );
+        assert_eq!(start.as_deref(), Some("Primary press at [10.0 20.0], touch 0 Start at [10.0 20.0]"));
     }
 
     /// A tip pressed with a barrel button held, then both let go together (the lift reports no
