@@ -1269,6 +1269,11 @@ pub struct Tokens {
     pub axis_x: Color32,
     pub axis_y: Color32,
     pub axis_z: Color32,
+    /// The principal axes of inertia the Properties window draws from the centre of mass, in the
+    /// order it lists them: colours of their own, so they never read as X, Y and Z (#24488).
+    pub principal_axis_1: Color32,
+    pub principal_axis_2: Color32,
+    pub principal_axis_3: Color32,
     /// Construction planes.
     pub construction_plane: Color32,
     /// Construction axes and points.
@@ -1491,6 +1496,11 @@ impl Tokens {
         [self.axis_x, self.axis_y, self.axis_z]
     }
 
+    /// The principal axis colours, first to third.
+    pub const fn principal_axes(&self) -> [Color32; 3] {
+        [self.principal_axis_1, self.principal_axis_2, self.principal_axis_3]
+    }
+
     /// The tokens of the current theme and colour vision mode, the colours drawn in the 3D view
     /// from the view's own dark or light ([`viewport_dark`]).
     pub fn get() -> Tokens {
@@ -1673,6 +1683,9 @@ impl Tokens {
             axis_x: view.axis_x,
             axis_y: view.axis_y,
             axis_z: view.axis_z,
+            principal_axis_1: view.principal_axis_1,
+            principal_axis_2: view.principal_axis_2,
+            principal_axis_3: view.principal_axis_3,
             construction_plane: view.construction_plane,
             construction_geom: view.construction_geom,
             body: view.body,

@@ -193,6 +193,9 @@ impl Tokens {
             axis_x: Color32::from_rgb(220, 60, 60),
             axis_y: Color32::from_rgb(60, 170, 60),
             axis_z: Color32::from_rgb(60, 100, 230),
+            principal_axis_1: Color32::from_rgb(190, 50, 190),
+            principal_axis_2: Color32::from_rgb(0, 150, 150),
+            principal_axis_3: Color32::from_rgb(220, 140, 0),
             construction_plane: Color32::from_rgba_unmultiplied_const(249, 184, 134, 70),
             construction_geom: icon_primary(strokes::CONSTRUCTION_PRIMARY[0]),
             body: Color32::from_rgb(176, 186, 198),
@@ -462,6 +465,9 @@ impl Tokens {
         t.hover = Color32::from_rgb(54, 61, 74);
         t.hover_edge_halo = Color32::from_rgb(203, 203, 203);
         t.origin_point = Color32::from_rgb(214, 215, 218);
+        t.principal_axis_1 = Color32::from_rgb(220, 90, 220);
+        t.principal_axis_2 = Color32::from_rgb(120, 235, 225);
+        t.principal_axis_3 = Color32::from_rgb(245, 180, 60);
         t.joint_axis = Color32::from_rgb(110, 240, 250);
         t.viewport_top = Color32::from_rgb(46, 52, 64);
         t.viewport_bottom = Color32::from_rgb(46, 52, 64);
