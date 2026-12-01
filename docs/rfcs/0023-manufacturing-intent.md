@@ -13,12 +13,12 @@
 **Manufacturing intent lets you add things to the model without changing the model.** A sacrificial floor under a hole, a tapped thread, a heat-set insert bore: each is visible in the model and each is part of how the part gets made, but none of them is in the timeline or the B-rep. A design should be able to say how it is meant to be made, without changing what it is. Intent is a separate layer in the design file, next to the model and never inside it. It follows these rules.
 
 1. **Intent never adds a timeline row and never changes the B-rep.** It is not a feature. It is attached to faces by their exact names, so it follows the design when the design is edited.
-2. **A design-level fabrication mode picks the process.** The mode is none, FDM printing or CNC machining (more are listed under future work). A **Show manufacturing intent** toggle in the view draws the active intent in the model, whatever tool is open.
+2. **A design-level fabrication mode picks the process.** The mode is none, FDM printing or CNC machining (more are listed under future work). A **Show manufacturing intent** toggle in the viewer toolbar draws the active intent in the model, whatever tool is open. The saved values live in a Manufacturing tab in Document Settings.
 3. **One part, several processes.** An intent item can hold one value per mode. A hole is tapped M3x0.5 under CNC and takes an M3 heat-set insert under FDM. Same part, two ways; the model's hole stays as designed.
 4. **Export applies the active mode on a copy.** FDM 3MF and STL get generated geometry (bridge discs, insert bores). CNC STEP and drawings get thread callouts, not changed geometry. The design file and the model never contain generated geometry.
 5. **Nothing changes until a person picks a mode.** Existing designs have mode None, so their exports are unchanged. Nothing is added unless a person picks a fabrication mode.
 
-The core is generic: items attached to exact face names with an automatic, on or off state, a value per fabrication mode, a design-level mode, per-mode settings, one global overlay toggle, generic commands, and an export hook. Each kind of intent (print bridge, hole process) plugs into it as one module and one registry line. Print bridges are the first kind.
+The core is generic: items attached to exact face names with an automatic, on or off state, a value per fabrication mode, a design-level mode, per-mode settings, one view-only overlay toggle, a saved visibility (eye) per item, generic commands, and an export hook. Each kind of intent (print bridge, hole process) plugs into it as one module and one registry line. Print bridges are the first kind.
 
 This RFC defines that model. It is delivered in three pull requests (section 10): this RFC, then the layer with print bridges, then per-process hole intent.
 
@@ -83,16 +83,16 @@ The design stores one **fabrication mode**: None, FDM printing or CNC machining.
 - **FDM**: print bridges and heat-set insert bores apply. Print values (section 4.3) are in use.
 - **CNC**: tapped threads and other machining callouts apply. Print bridges do not.
 
-The mode is chosen in the same place as the **Show manufacturing intent** toggle (section 7) and through a command. Changing the mode changes the display and the next export. It never changes a body.
+The mode is chosen in the **Manufacturing** tab of Document Settings (section 7) and through a command. The **Show manufacturing intent** toggle is separate and sits in the viewer toolbar. Changing the mode changes the display and the next export. It never changes a body.
 
 ### 4.3 Per-mode settings
 
-Each mode can hold its own settings in the design. For FDM they are two values:
+Each mode can hold its own settings in the design. For FDM they are three values, all saved in the design and edited in the Manufacturing tab of Document Settings (the fabrication mode is the first):
 
 - **Print direction**, a vector, default +Z (up in the design's own axes).
 - **Layer height**, default 0.2 mm.
 
-These sit with the fabrication mode, not in Preferences. A design that never uses FDM stores nothing.
+The print bed is the body's lowest point along the print direction, and layer boundaries are multiples of the layer height from it (section 4.5). These sit with the fabrication mode, not in Preferences. A design that never uses FDM stores nothing.
 
 ### 4.3a Kinds: the extension point
 
@@ -119,25 +119,27 @@ Switching the mode switches what is shown and what is exported. The model's nomi
 Detection reads the exact B-rep, never a mesh. For the current print direction it looks for two shapes.
 
 1. **A downward-facing planar annulus or step where a smaller hole continues upward from a larger opening.** This is a counterbore printed upside down, or a hole that opens onto a ledge above. The step face points against the print direction, and a cylindrical wall of smaller radius rises from its inner loop.
-2. **A horizontal hole roof.** A cylindrical hole whose axis is perpendicular to the print direction. The bridge is a strip one layer thick at the plane tangent to the roof's top (the apex). Its outline is the hole's chord one layer height below the apex, along the hole's length, clipped to the hole's length. When the layer does not fit (the hole is too small for a chord one layer below the apex), no bridge is made and a warning says so.
+2. **A horizontal hole roof.** A cylindrical hole whose axis is perpendicular to the print direction. The bridge is a strip at the plane tangent to the roof's top (the apex). Its outline is the hole's chord one layer height below the apex, along the hole's length, clipped to the hole's length. Its thickness follows the layer rule below. When the layer does not fit (the hole is too small for a chord one layer below the apex), no bridge is made and a warning says so.
 
 Each finding is a **suggested bridge**: the plane, the outline to cover, and the face names involved. Detection is deterministic and runs on demand and while intent is shown; it does not run on every edit.
 
-A bridge's floor is one layer thick, from its plane by one layer height, covering its outline.
+A bridge's floor always fills one whole layer. It starts at the step plane, and its top snaps up to the next layer boundary at or above the step plus one layer height. Layer boundaries are multiples of the layer height from the print bed, which is the body's lowest point along the print direction. So an off-grid step can never yield a floor the slicer drops. The floor is therefore between one and two layer heights thick. It covers the bridge's outline.
 
 Each bridge has one of three states.
 
 | State | Meaning |
 |---|---|
 | Auto | Follows detection. A bridge exists while detection finds one. This is the default and stores nothing. |
-| On | A bridge exists even where detection does not suggest one, but only on a hole one of the two rules above finds. On a hole neither rule finds, the request is refused with a clear message. We never guess geometry. |
-| Off | No bridge, even where detection suggests one. |
+| On | A bridge exists even where detection does not suggest one. For a hole detection did not find, the bridge uses the circle the person picked (the picked circular edge's plane and outline), and a warning line says detection did not find it. The person decides which circles get a floor. This replaces the earlier rule that refused On for such holes. |
+| Off | No bridge, even where detection suggests one. When intent is shown, the item is drawn as a dashed ring outline, so it can be found and switched back. |
 
 Only On and Off are stored, as intent items keyed by the hole's face names. Every intent item uses the same three states. A person picks a hole's edge or face to cycle or set its state. Picking uses the shared selection controls; the tool offers Esc and Delete as the other tools do.
 
 ### 4.6 Display
 
-When **Show manufacturing intent** is on, the active mode's intent is drawn in the model as a host overlay, whatever tool is open: each active bridge as a translucent disc at the step plane, each suggested-but-off hole as an outlined ring, each heat-set insert as its bore outline, each tapped hole as a thread callout. The toggle is global to the view. Intent is not shown only inside one tool.
+When **Show manufacturing intent** is on, the active mode's intent is drawn in the model as a host overlay, whatever tool is open: each active bridge as a translucent disc at the step plane, each item set to Off as a dashed ring outline, each heat-set insert as its bore outline, each tapped hole as a thread callout. The toggle is global to the view and view-only: it is not saved with the design. Each item also has an eye (visibility), which is saved with the design, like a body's visibility. An item whose eye is off is not drawn, whatever the toggle says. Intent is not shown only inside one tool.
+
+A bridge floor is drawn as a translucent solid in the intent color: its top, bottom and side faces are all filled, with a darker outline on its edges. It is depth-tested, so it reads as an object sitting in the hole. In a section view its cut face is filled with the intent color too. Both colors are theme tokens with day and night values.
 
 The overlay is drawing only: it is not in the model tree's geometry, is not picked as part of the model, and is not exported by the view. Colors come from theme tokens, and the state is also written as text in the intent list, never by color alone.
 
@@ -147,7 +149,7 @@ Export applies the active fabrication mode **on a copy** of the model, at export
 
 | Export | Under FDM | Under CNC | Under none |
 |---|---|---|---|
-| 3MF, STL | One-layer bridge discs and insert bores, as generated geometry on the export copy | Unchanged | Unchanged |
+| 3MF, STL | Bridge discs (one to two layers thick, section 4.5) and insert bores, as generated geometry on the export copy | Unchanged | Unchanged |
 | STEP | Unchanged | Cosmetic thread callouts on tapped holes; the geometry is not modified | Unchanged |
 | Drawings | Unchanged | Thread callouts | Unchanged |
 | SolidCraft design file | Never holds generated geometry | Never holds generated geometry | Never holds generated geometry |
@@ -167,7 +169,7 @@ The design gains an optional **intent layer**, an optional `fabrication_mode`, a
   per_mode: { "cnc": { thread: "M3x0.5" }, "fdm": { insert: <preset name> } }, note?: string }
 ```
 
-Other values: `fabrication_mode` (`"none"`, `"fdm"` or `"cnc"`; absent means none), `print_direction` (three numbers) and `layer_height_mm` (a number); absent means the defaults. The intent layer holds items and values only: no meshes, no solids, no generated geometry.
+Other values: `fabrication_mode` (`"none"`, `"fdm"` or `"cnc"`; absent means none), `print_direction` (three numbers) and `layer_height_mm` (a number); absent means the defaults. Each item also has an optional `visible` boolean (absent means visible), saved with the design. The Show toggle is view state and is never saved. The intent layer holds items and values only: no meshes, no solids, no generated geometry.
 
 The change goes in one new file in `crates/doc/src/format/pending/`, per the repository's rule, with an older-design test: a design saved before this change opens with no intent, no mode and no change in any body or history row. No default changes for existing designs, so no legacy value is needed. New kinds and new modes are added by name; a reader that does not know a kind or a mode keeps it and writes it back untouched.
 
@@ -181,7 +183,7 @@ Each has an input and output schema; none opens a dialog when called by a script
 | `intent.settings.set` | Sets the active mode's settings (for FDM, print direction and layer height). |
 | `intent.list` | Lists intent items, optionally of one kind, with their state, per-mode values and whether each is detached. |
 | `intent.detect` | Returns suggestions, optionally for one kind (for print bridges: plane, outline, face names, state). Changes nothing. |
-| `intent.set` | Sets an item, or creates one from a face pick: its state (`auto`, `on`, `off`) and its value for a mode. Refused with a message where a kind cannot honor it. |
+| `intent.set` | Sets an item, or creates one from a face pick: its state (`auto`, `on`, `off`), its visibility (eye) and its value for a mode. For a bridge set On on a hole detection did not find, it uses the picked circle and returns a warning. Refused with a message where a kind cannot honor the request. |
 | `intent.show` | Turns the **Show manufacturing intent** overlay on or off (view state, not saved). |
 | `tool.manufacturing_intent` | Opens the intent panel for a person. |
 
@@ -189,8 +191,9 @@ The export commands (`file.save_mesh`, the 3MF, STL and STEP exports, and drawin
 
 ## 7. UI
 
-- A **Manufacturing intent** control in the view, with the fabrication mode choice (none, FDM, CNC) and the **Show manufacturing intent** toggle. This is one place, not one per tool.
-- An intent panel with a list of items (name, kind, state, the value for the active mode, suggested or not), a pick in the viewport that sets an item's state, and the print direction and layer height fields under FDM.
+- A **Manufacturing** tab in Document Settings holds the saved values: the fabrication mode (none, FDM, CNC), and under FDM the layer height and print direction.
+- A **Show manufacturing intent** toggle in the viewer toolbar. It is view-only and not saved. This is one place, not one per tool.
+- An intent panel with a list of items (name, kind, state, an eye for visibility, the value for the active mode, suggested or not) and a pick in the viewport that sets an item's state.
 - A line in the 3MF, STL, STEP and drawing export dialogs: **Apply manufacturing intent**, with what it will add (for example "3 bridges, 2 insert bores").
 - New strings go in `assets/locales/pending/`; no new Preferences rows; no new icon is required for the first version, and any added icon is original and recorded in ATTRIBUTION.
 - Detached items appear in the list with their reason, and can be deleted there.
