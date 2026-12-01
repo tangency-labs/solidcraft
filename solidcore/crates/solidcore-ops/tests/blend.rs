@@ -12015,3 +12015,142 @@ fn distance_angle_chamfer_on_rounded_pocket_in_cylinder_keeps_coherent_chain_sid
         );
     }
 }
+
+fn assert_no_crossed_planar_face_loops(body: &Body) {
+    let (rec, _) = body.to_record().unwrap();
+    let tol = 1e-5;
+    let side = |a: (f64, f64), b: (f64, f64), q: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= tol {
+            0.0
+        } else {
+            (dx * (q.1 - a.1) - dy * (q.0 - a.0)) / len
+        }
+    };
+    let cross = |s: &((f64, f64), (f64, f64)), t: &((f64, f64), (f64, f64))| {
+        let (d1, d2) = (side(s.0, s.1, t.0), side(s.0, s.1, t.1));
+        let (d3, d4) = (side(t.0, t.1, s.0), side(t.0, t.1, s.1));
+        ((d1 > tol && d2 < -tol) || (d1 < -tol && d2 > tol))
+            && ((d3 > tol && d4 < -tol) || (d3 < -tol && d4 > tol))
+    };
+    for (fi, f) in rec.faces.iter().enumerate() {
+        let solidcore_record::brep::Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = &f.surface
+        else {
+            continue;
+        };
+        let flat = |pt: [f64; 3]| {
+            let d = [pt[0] - origin[0], pt[1] - origin[1], pt[2] - origin[2]];
+            (
+                d[0] * u_axis[0] + d[1] * u_axis[1] + d[2] * u_axis[2],
+                d[0] * v_axis[0] + d[1] * v_axis[1] + d[2] * v_axis[2],
+            )
+        };
+        let mut segs = Vec::new();
+        for l in &f.loops {
+            if let solidcore_record::brep::Loop::Edges { edges } = l {
+                for eu in edges {
+                    let e = &rec.edges[eu.edge as usize];
+                    let p0 = rec.vertices[e.vertices[0] as usize].point;
+                    let p1 = rec.vertices[e.vertices[1] as usize].point;
+                    segs.push((flat(p0), flat(p1)));
+                }
+            }
+        }
+        for i in 0..segs.len() {
+            for j in (i + 1)..segs.len() {
+                assert!(
+                    !cross(&segs[i], &segs[j]),
+                    "planar face {fi} loop self-intersects: {:?} vs {:?}",
+                    segs[i],
+                    segs[j]
+                );
+            }
+        }
+    }
+}
+
+fn make_sloped_step_part(mirror_x: bool) -> Body {
+    let web = make_box([0.0, 0.0, -100.0], [20.0, 60.0, 100.0]).unwrap();
+    let x0 = if mirror_x { 20.0 } else { 0.0 };
+    let dir = if mirror_x {
+        [-1.0, 0.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let pts = [
+        [x0, 0.0, 0.0],
+        [x0, -80.0, -60.0],
+        [x0, -80.0, -100.0],
+        [x0, 0.0, -100.0],
+    ];
+    let profile: Vec<Curve> = (0..pts.len())
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect();
+    let cheek = extrude(&profile, dir, 16.0, 0.0, DraftCorner::default(), true).unwrap();
+    solidcore_ops::boolean::boolean(web, cheek, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn smooth_end_across_sloped_step_builds_without_crossed_faces() {
+    all_fixes();
+    for mirror_x in [false, true] {
+        let part = make_sloped_step_part(mirror_x);
+        let base_vol = volume(&part);
+        let x_mid = if mirror_x { 12.0 } else { 8.0 };
+        let e1 = edge_at(&part, [x_mid, 0.0, 0.0]);
+        for r in [5.0, 15.0] {
+            let b = part.copy().unwrap();
+            blend(&b, Blend::Round, &[e1], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("mirror_x={mirror_x} r={r}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "mirror_x={mirror_x} r={r}"
+            );
+            assert_eq!(
+                b.counts().unwrap(),
+                [11, 26, 17],
+                "mirror_x={mirror_x} r={r}"
+            );
+            assert!(volume(&b) < base_vol, "mirror_x={mirror_x} r={r}");
+            assert_no_crossed_planar_face_loops(&b);
+        }
+    }
+}
+
+#[test]
+fn adjacent_rounds_at_four_edge_step_corner_refuse_as_corner_unsupported() {
+    all_fixes();
+    let part = make_sloped_step_part(false);
+    let e1 = edge_at(&part, [8.0, 0.0, 0.0]);
+    let e2 = edge_at(&part, [18.0, 0.0, 0.0]);
+    for r in [3.0, 5.0, 15.0] {
+        let b = part.copy().unwrap();
+        let err = blend(&b, Blend::Round, &[e1, e2], &[r, r], &[], Corners::Filled).unwrap_err();
+        match err {
+            Error::CornerUnsupported {
+                why: Some(why),
+                at: Some(at),
+            } => {
+                assert!(
+                    why.contains("two rounds side by side round a vertex of four edges would meet in a step there"),
+                    "r={r}: unexpected reason: {why}"
+                );
+                assert!(
+                    (at[0] - 16.0).abs() < 1e-6 && at[1].abs() < 1e-6 && at[2].abs() < 1e-6,
+                    "r={r}: unexpected location: {at:?}"
+                );
+            }
+            other => panic!("r={r}: expected CornerUnsupported, got {other:?}"),
+        }
+    }
+}

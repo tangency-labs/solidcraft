@@ -3111,6 +3111,18 @@ impl<'target> FilletSession<'target> {
                     }
                     }
                 }
+                if corner.is_adjacent_four_edge_step_corner() {
+                    let location = crate::topology::vertex::point(target, vertex).ok();
+                    return Ok(CornerCreation::Refused {
+                        location,
+                        error: crate::blend::fillet_geom::p1::FilletErrorType::CornerUnsupported,
+                        comment:
+                            crate::blend::fillet_corner::p3::ADJACENT_FOUR_EDGES_STEP_CORNER
+                                .to_owned(),
+                        fit_edge: None,
+                        fit: None,
+                    });
+                }
                 let id = FilletCornerId(
                     u32::try_from(corners.len()).map_err(|_| invalid("too many corners"))?,
                 );
@@ -4293,7 +4305,16 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                     e,
                 )?)
             }
-            built => built,
+            built => {
+                if built.is_ok() {
+                    if let Some(corner) = corners.get_mut(id.0 as usize) {
+                        if corner.end_cap.is_some() {
+                            corner.split_smooth_end_at_step_face(k, target, pseudo, id)?;
+                        }
+                    }
+                }
+                built
+            }
         }
     }
 }
