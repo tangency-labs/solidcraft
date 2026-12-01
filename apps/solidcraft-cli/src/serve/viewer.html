@@ -747,38 +747,78 @@ button.badge:hover:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 0 10px;
   font-weight: 600;
   font-size: 12px;
   letter-spacing: 0.02em;
 }
 
-.inspector-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 6px 0;
-}
-
-.section {
-  border-bottom: 1px solid var(--border-subtle);
-  padding-bottom: 6px;
-  margin-bottom: 4px;
-}
-
-.section:last-child {
-  border-bottom: none;
-}
-
-.section-title {
+.panel-header-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 6px 10px 4px;
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-dim);
+  gap: 4px;
+}
+
+.browser-toolbar {
+  flex-shrink: 0;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.browser-filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.browser-filter-wrap input {
+  width: 100%;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 4px 22px 4px 8px;
+  font-size: 12px;
+  color: var(--text);
+  outline: none;
+}
+
+.browser-filter-wrap input:focus {
+  border-color: var(--accent);
+}
+
+.browser-filter-wrap input::placeholder {
+  color: var(--text-muted);
+}
+
+.browser-filter-clear {
+  position: absolute;
+  right: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 1;
+  display: none;
+}
+
+.browser-filter-clear.visible {
+  display: inline-flex;
+}
+
+.browser-filter-clear:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+.inspector-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 0 8px;
 }
 
 .empty-note {
@@ -788,111 +828,226 @@ button.badge:hover:not(:disabled) {
   font-style: italic;
 }
 
-.item-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 0 6px;
-}
-
-.tree-row {
+.browser-node-row {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 6px;
-  border-radius: 5px;
+  gap: 4px;
+  min-height: 25px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+  padding-right: 6px;
   font-size: 12px;
-  min-height: 28px;
-}
-
-.tree-row:hover {
-  background: rgba(255, 255, 255, 0.04);
-}
-
-.tree-row.dimmed {
-  opacity: 0.55;
-}
-
-.vis-btn {
-  padding: 2px 4px;
-  border: none;
-  background: transparent;
-  color: var(--text-dim);
   border-radius: 4px;
-  flex-shrink: 0;
+  margin: 0 4px;
+  user-select: none;
 }
 
-.vis-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text);
+.browser-node-row:hover {
+  background: rgba(255, 255, 255, 0.05);
 }
 
-.swatch {
-  width: 12px;
-  height: 12px;
-  border-radius: 3px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  flex-shrink: 0;
+.browser-node-row.clickable {
+  cursor: pointer;
 }
 
-.row-label {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.browser-node-row.dimmed {
+  opacity: 0.54;
 }
 
-.row-sub {
-  font-size: 11px;
-  color: var(--text-dim);
-  font-family: var(--font-mono);
-  flex-shrink: 0;
-}
-
-.feature-row {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 3px;
-}
-
-.feature-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.feature-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex-shrink: 0;
-}
-
-.feature-dot.suppressed {
-  background: var(--text-muted);
-}
-
-.feature-dot.error {
-  background: var(--err);
-}
-
-.feature-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.feature-name.suppressed {
+.browser-node-row.suppressed .browser-label {
   text-decoration: line-through;
   color: var(--text-dim);
 }
 
-.feature-err {
+.browser-disclosure {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 3px;
+  transition: transform 0.12s ease, color 0.12s ease;
+}
+
+.browser-disclosure:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.browser-disclosure.open svg {
+  transform: rotate(90deg);
+}
+
+.browser-disclosure-spacer {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.browser-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+}
+
+.browser-icon.kind-root,
+.browser-icon.kind-component {
+  color: #e4b46c;
+}
+
+.browser-icon.kind-settings {
+  color: #9ba5b4;
+}
+
+.browser-icon.kind-views,
+.browser-icon.kind-view {
+  color: #7ab3f5;
+}
+
+.browser-icon.kind-origin {
+  color: #9ba5b4;
+}
+
+.browser-icon.kind-origin_item.icon-point {
+  color: #e9c46a;
+}
+
+.browser-icon.kind-origin_item.icon-axis {
+  color: #8fb8ed;
+}
+
+.browser-icon.kind-origin_item.icon-plane,
+.browser-icon.kind-construction.icon-plane {
+  color: #e09f5a;
+}
+
+.browser-icon.kind-construction.icon-axis {
+  color: #8fb8ed;
+}
+
+.browser-icon.kind-construction.icon-point {
+  color: #e9c46a;
+}
+
+.browser-icon.kind-folder,
+.browser-icon.kind-group {
+  color: #c2b280;
+}
+
+.browser-icon.kind-body {
+  color: #8fb8ed;
+}
+
+.browser-icon.kind-sketch {
+  color: #6bc48e;
+}
+
+.browser-icon.kind-joint {
+  color: #d693e6;
+}
+
+.browser-icon.kind-feature {
+  color: #7eb8f7;
+}
+
+.browser-icon.kind-param {
+  color: #b7d3f7;
+}
+
+.swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  flex-shrink: 0;
+}
+
+.browser-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-label.kind-root {
+  font-weight: 600;
+}
+
+.browser-match {
+  background: rgba(58, 136, 238, 0.34);
+  color: #ffffff;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.browser-pill {
+  font-size: 10px;
+  line-height: 1.3;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-dim);
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+}
+
+.browser-pill.err {
+  background: var(--err-soft);
+  color: #ffb4ae;
+  border: 1px solid #7c3532;
+}
+
+.browser-pill.suppressed {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
+}
+
+.browser-pill.param-val {
+  color: #b7d3f7;
+  background: rgba(58, 136, 238, 0.14);
+}
+
+.browser-eye {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.browser-node-row:hover .browser-eye,
+.browser-eye.is-hidden {
+  opacity: 1;
+}
+
+.browser-eye:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.browser-eye.is-hidden {
+  color: var(--text-muted);
+}
+
+.browser-err-msg {
+  margin: 2px 8px 4px 28px;
   font-size: 11px;
   color: #f6a09a;
   background: var(--err-soft);
@@ -902,11 +1057,75 @@ button.badge:hover:not(:disabled) {
   word-break: break-word;
 }
 
+.browser-param-editor {
+  margin: 2px 8px 4px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.params-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  max-height: 36%;
+}
+
+.params-footer-toggle {
+  width: 100%;
+  border: none;
+  border-radius: 0;
+  background: var(--bg-panel-header);
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-start;
+}
+
+.params-footer-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.params-footer-toggle .badge {
+  margin-left: auto;
+}
+
+.params-footer-list {
+  overflow-y: auto;
+  padding: 4px 6px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.params-footer-list.collapsed {
+  display: none;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  min-height: 26px;
+}
+
 .param-row {
   flex-direction: column;
   align-items: stretch;
   gap: 4px;
-  padding: 6px;
+  padding: 5px 6px;
   background: rgba(0, 0, 0, 0.14);
   border: 1px solid transparent;
 }
@@ -926,7 +1145,7 @@ button.badge:hover:not(:disabled) {
   font-family: var(--font-mono);
   font-weight: 600;
   color: #b7d3f7;
-  font-size: 12px;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -942,7 +1161,7 @@ button.badge:hover:not(:disabled) {
   justify-content: space-between;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
-  padding: 3px 7px;
+  padding: 2px 6px;
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text);
@@ -2285,33 +2504,27 @@ button.badge:hover:not(:disabled) {
   <main class="workspace">
     <aside class="inspector" id="inspector-panel">
       <div class="panel-header">
-        <span>Model Inspector</span>
-        <button id="btn-refresh-state" title="Refresh model state">Refresh</button>
+        <span>Browser</span>
+        <div class="panel-header-actions">
+          <button type="button" id="btn-browser-expand-all" class="icon-btn-compact" title="Expand All">Expand All</button>
+          <button type="button" id="btn-browser-collapse-all" class="icon-btn-compact" title="Collapse All">Collapse All</button>
+          <button type="button" id="btn-refresh-state" class="icon-btn-compact" title="Refresh model state">Refresh</button>
+        </div>
       </div>
-      <div class="inspector-scroll">
-        <section class="section">
-          <div class="section-title">
-            <span>Bodies</span>
-            <span class="badge" id="bodies-count">0</span>
-          </div>
-          <div class="item-list" id="bodies-list"></div>
-        </section>
-
-        <section class="section">
-          <div class="section-title">
-            <span>Feature Timeline</span>
-            <span class="badge" id="features-count">0</span>
-          </div>
-          <div class="item-list" id="features-list"></div>
-        </section>
-
-        <section class="section">
-          <div class="section-title">
-            <span>Parameters</span>
-            <span class="badge" id="params-count">0</span>
-          </div>
-          <div class="item-list" id="params-list"></div>
-        </section>
+      <div class="browser-toolbar">
+        <div class="browser-filter-wrap">
+          <input type="search" id="browser-filter" placeholder="Filter browser…" autocomplete="off" spellcheck="false">
+          <button type="button" id="browser-filter-clear" class="browser-filter-clear" title="Clear filter">×</button>
+        </div>
+      </div>
+      <div class="inspector-scroll" id="browser-tree" role="tree" aria-label="Model Browser"></div>
+      <div class="params-footer" id="params-footer" style="display: none;">
+        <button type="button" class="params-footer-toggle" id="btn-params-footer-toggle" aria-expanded="true">
+          <span id="params-footer-chevron">▾</span>
+          <span>Parameters</span>
+          <span class="badge" id="params-footer-count">0</span>
+        </button>
+        <div class="params-footer-list" id="params-footer-list"></div>
       </div>
     </aside>
 
@@ -2623,6 +2836,13 @@ button.badge:hover:not(:disabled) {
     bodies: [],
     features: [],
     parameters: [],
+    namedViews: [],
+    browserTree: null,
+    browserFilter: "",
+    treeExpanded: new Set(),
+    treeCollapsed: new Set(),
+    editingTreeParam: null,
+    paramsFooterOpen: true,
     commands: [],
     commandsById: new Map(),
     commandsLoaded: false,
@@ -2700,16 +2920,20 @@ button.badge:hover:not(:disabled) {
     btnToggleInspector: document.getElementById("btn-toggle-inspector"),
     btnToggleChat: document.getElementById("btn-toggle-chat"),
     btnRefreshState: document.getElementById("btn-refresh-state"),
+    btnBrowserExpandAll: document.getElementById("btn-browser-expand-all"),
+    btnBrowserCollapseAll: document.getElementById("btn-browser-collapse-all"),
+    browserFilter: document.getElementById("browser-filter"),
+    browserFilterClear: document.getElementById("browser-filter-clear"),
+    browserTree: document.getElementById("browser-tree"),
+    paramsFooter: document.getElementById("params-footer"),
+    btnParamsFooterToggle: document.getElementById("btn-params-footer-toggle"),
+    paramsFooterChevron: document.getElementById("params-footer-chevron"),
+    paramsFooterCount: document.getElementById("params-footer-count"),
+    paramsFooterList: document.getElementById("params-footer-list"),
     btnFit: document.getElementById("btn-fit"),
     btnUndo: document.getElementById("btn-undo"),
     btnRedo: document.getElementById("btn-redo"),
     btnAuth: document.getElementById("btn-auth"),
-    bodiesCount: document.getElementById("bodies-count"),
-    bodiesList: document.getElementById("bodies-list"),
-    featuresCount: document.getElementById("features-count"),
-    featuresList: document.getElementById("features-list"),
-    paramsCount: document.getElementById("params-count"),
-    paramsList: document.getElementById("params-list"),
     viewportStage: document.getElementById("viewport-stage"),
     glCanvas: document.getElementById("gl-canvas"),
     snapshotImg: document.getElementById("snapshot-img"),
@@ -4760,6 +4984,8 @@ button.badge:hover:not(:disabled) {
     appState.bodies = Array.isArray(data.bodies) ? data.bodies : [];
     appState.features = Array.isArray(data.features) ? data.features : [];
     appState.parameters = Array.isArray(data.parameters) ? data.parameters : [];
+    appState.namedViews = Array.isArray(data.named_views) ? data.named_views : [];
+    appState.browserTree = data.browser_tree || null;
 
     renderTopbar();
     renderInspector();
@@ -4781,134 +5007,508 @@ button.badge:hover:not(:disabled) {
   }
 
   function renderInspector() {
-    renderBodies();
-    renderFeatures();
-    renderParameters();
+    renderBrowserTree();
+    renderParamsFooter();
   }
 
-  function renderBodies() {
-    const bodies = appState.bodies;
-    el.bodiesCount.textContent = String(bodies.length);
-    el.bodiesList.innerHTML = "";
-    if (!bodies.length) {
-      const empty = document.createElement("div");
-      empty.className = "empty-note";
-      empty.textContent = "No bodies yet";
-      el.bodiesList.appendChild(empty);
-      return;
+  function svgEl(pathsHtml, viewBox) {
+    return '<svg width="14" height="14" viewBox="' + (viewBox || "0 0 16 16") + '" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + pathsHtml + "</svg>";
+  }
+
+  const BROWSER_CHEVRON_SVG = '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.5L8 6L4.2 9.5"/></svg>';
+  const EYE_OPEN_SVG = svgEl('<path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.9"/>');
+  const EYE_CLOSED_SVG = svgEl('<path d="M2 2l12 12"/><path d="M5.4 4.2A6.6 6.6 0 018 3.8C12.1 3.8 14.5 8 14.5 8a10.4 10.4 0 01-2.2 2.7"/><path d="M9.7 11.9A6.6 6.6 0 018 12.2C3.9 12.2 1.5 8 1.5 8a10.5 10.5 0 012.7-3.1"/>');
+
+  function iconSvgForNode(node) {
+    const kind = node.kind || "";
+    const icon = node.icon || "";
+    if (kind === "root" && icon === "assembly") {
+      return svgEl('<path d="M5.5 2.2l4 2.1v4.4l-4 2.1-4-2.1V4.3z"/><path d="M1.5 4.3l4 2.1 4-2.1M5.5 6.4v4.4"/><path d="M10.5 6.8l4 2.1v4.2l-4 2.1-4-2.1V8.9"/>');
+    }
+    if (kind === "root" || kind === "component") {
+      return svgEl('<path d="M8 2l5 2.7v6.6L8 14l-5-2.7V4.7z"/><path d="M3 4.7L8 7.4l5-2.7M8 7.4V14"/>');
+    }
+    if (kind === "settings") {
+      return svgEl('<circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/>');
+    }
+    if (kind === "views" || kind === "view") {
+      return svgEl('<rect x="2" y="3.5" width="12" height="9" rx="1.5"/><circle cx="8" cy="8" r="2"/>');
+    }
+    if (kind === "origin") {
+      return svgEl('<path d="M4.5 11.5V3.5M4.5 11.5h8M4.5 11.5L2 14"/><circle cx="4.5" cy="11.5" r="1.2" fill="currentColor"/>');
+    }
+    if (icon === "point") {
+      return svgEl('<circle cx="8" cy="8" r="2.6" fill="currentColor"/><circle cx="8" cy="8" r="5" opacity="0.4"/>');
+    }
+    if (icon === "axis") {
+      return svgEl('<path d="M2.5 13.5L13.5 2.5"/><path d="M9.5 2.5h4v4"/>');
+    }
+    if (icon === "plane") {
+      return svgEl('<path d="M3 10.5L6.5 4h6.5L9.5 10.5z"/>');
+    }
+    if (icon === "history") {
+      return svgEl('<circle cx="8" cy="8" r="5.5"/><path d="M8 4.8V8l2.5 1.5"/>');
+    }
+    if (kind === "folder" || kind === "group") {
+      return svgEl('<path d="M2 4.5a1.2 1.2 0 011.2-1.2h3l1.3 1.4h5.3A1.2 1.2 0 0114 5.9v5.9a1.2 1.2 0 01-1.2 1.2H3.2A1.2 1.2 0 012 11.8z"/>');
+    }
+    if (kind === "body") {
+      if (icon === "mesh_body") {
+        return svgEl('<path d="M8 2l5.2 3v6L8 14l-5.2-3V5z"/><path d="M2.8 5L8 8l5.2-3M8 8v6M2.8 11L8 8l5.2 3"/>');
+      }
+      if (icon === "surface") {
+        return svgEl('<path d="M2.5 10.5c2-4 4.5-4.5 11-5-1.5 4.2-4.2 5.2-11 5z"/>');
+      }
+      return svgEl('<path d="M8 2l5.2 2.8v6.4L8 14l-5.2-2.8V4.8z" fill="currentColor" fill-opacity="0.16"/><path d="M2.8 4.8L8 7.6l5.2-2.8M8 7.6V14"/>');
+    }
+    if (kind === "sketch") {
+      return svgEl('<rect x="2.5" y="3.5" width="8.5" height="9" rx="1"/><path d="M10.5 2.5l3 3-5.2 5.2H5.5V7.9z"/>');
+    }
+    if (kind === "joint") {
+      return svgEl('<circle cx="5.2" cy="10.8" r="2.3"/><circle cx="10.8" cy="5.2" r="2.3"/><path d="M6.8 9.2l2.4-2.4"/>');
+    }
+    if (kind === "param") {
+      return svgEl('<path d="M4.2 13V4.8a2 2 0 012-2h1.2M3 7.2h3.5M9 7.8l4 4.6M13 7.8l-4 4.6"/>');
+    }
+    return svgEl('<rect x="3" y="3" width="10" height="10" rx="2"/><path d="M6 8h4M8 6v4"/>');
+  }
+
+  function isNodeOpen(node) {
+    if (appState.treeExpanded.has(node.id)) return true;
+    if (appState.treeCollapsed.has(node.id)) return false;
+    return Boolean(node.default_open);
+  }
+
+  function toggleNodeOpen(node) {
+    if (!node || !Array.isArray(node.children) || !node.children.length) return;
+    if (isNodeOpen(node)) {
+      appState.treeExpanded.delete(node.id);
+      appState.treeCollapsed.add(node.id);
+    } else {
+      appState.treeCollapsed.delete(node.id);
+      appState.treeExpanded.add(node.id);
+    }
+    renderBrowserTree();
+  }
+
+  function collectExpandableIds(node, includeRoot, out) {
+    if (!node) return;
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      if (includeRoot || node.kind !== "root") {
+        out.push(node.id);
+      }
+      for (let i = 0; i < node.children.length; i++) {
+        collectExpandableIds(node.children[i], true, out);
+      }
+    }
+  }
+
+  function expandAllBrowserNodes() {
+    if (!appState.browserTree) return;
+    const ids = [];
+    collectExpandableIds(appState.browserTree, true, ids);
+    for (let i = 0; i < ids.length; i++) {
+      appState.treeCollapsed.delete(ids[i]);
+      appState.treeExpanded.add(ids[i]);
+    }
+    renderBrowserTree();
+  }
+
+  function collapseAllBrowserNodes() {
+    if (!appState.browserTree) return;
+    const ids = [];
+    collectExpandableIds(appState.browserTree, false, ids);
+    if (appState.browserTree.id) {
+      appState.treeCollapsed.delete(appState.browserTree.id);
+      appState.treeExpanded.add(appState.browserTree.id);
+    }
+    for (let i = 0; i < ids.length; i++) {
+      appState.treeExpanded.delete(ids[i]);
+      appState.treeCollapsed.add(ids[i]);
+    }
+    renderBrowserTree();
+  }
+
+  function nodeMatchesFilter(node, query) {
+    if (!query) return true;
+    const label = (node.label || "").toLowerCase();
+    const badge = (node.badge || "").toLowerCase();
+    const visKey = (node.vis_key || "").toLowerCase();
+    return label.indexOf(query) !== -1 || badge.indexOf(query) !== -1 || visKey.indexOf(query) !== -1;
+  }
+
+  function filterBrowserNode(node, query) {
+    if (!node) return null;
+    if (!query) {
+      return { node: node, children: node.children || [], autoOpen: false };
+    }
+    const rawChildren = Array.isArray(node.children) ? node.children : [];
+    const filteredChildren = [];
+    for (let i = 0; i < rawChildren.length; i++) {
+      const child = filterBrowserNode(rawChildren[i], query);
+      if (child) filteredChildren.push(child);
+    }
+    const selfHit = nodeMatchesFilter(node, query);
+    if (!selfHit && filteredChildren.length === 0) {
+      return null;
+    }
+    return {
+      node: node,
+      children: filteredChildren,
+      autoOpen: filteredChildren.length > 0
+    };
+  }
+
+  function countLeafEntries(node) {
+    const children = Array.isArray(node.children) ? node.children : [];
+    if (node.kind === "folder" || node.kind === "group") {
+      let total = 0;
+      for (let i = 0; i < children.length; i++) {
+        if (children[i].kind === "group") {
+          total += countLeafEntries(children[i]);
+        } else {
+          total += 1;
+        }
+      }
+      return total;
+    }
+    return children.length;
+  }
+
+  function toggleNodeVisibility(node) {
+    if (!node || node.visible === null || node.visible === undefined) return;
+    const nextVisible = node.visible === false;
+    const kind = node.kind;
+    const visKey = node.vis_key;
+    let payload = null;
+
+    if (kind === "body" || kind === "sketch" || kind === "construction" || kind === "origin_item") {
+      if (visKey) payload = { items: [visKey], visible: nextVisible };
+    } else if (kind === "origin") {
+      if (visKey === "origin") {
+        payload = { folder: "origin", visible: nextVisible };
+      } else if (visKey) {
+        payload = { tree_folders: [visKey], visible: nextVisible };
+      }
+    } else if (kind === "folder" || kind === "group") {
+      if (visKey) payload = { tree_folders: [visKey], visible: nextVisible };
+    } else if (kind === "joint") {
+      const jid = Number(visKey);
+      if (Number.isFinite(jid)) payload = { joints: [jid], visible: nextVisible };
+    } else if (kind === "component" && visKey) {
+      const raw = visKey.indexOf("o:") === 0 ? visKey.slice(2) : visKey;
+      const pathNums = raw.split("/").filter(Boolean).map(Number).filter(function (n) { return Number.isFinite(n) && n > 0; });
+      if (pathNums.length > 0) {
+        payload = { paths: [pathNums], visible: nextVisible };
+      }
     }
 
-    for (let i = 0; i < bodies.length; i++) {
-      const body = bodies[i];
-      const row = document.createElement("div");
-      row.className = "tree-row" + (body.visible === false ? " dimmed" : "");
+    if (!payload) return;
+    executeCommand("browser.visibility", payload).catch(function (err) {
+      showToast("Visibility failed: " + err.message, "err");
+    });
+  }
 
-      const visBtn = document.createElement("button");
-      visBtn.className = "vis-btn";
-      visBtn.title = body.visible === false ? "Show body" : "Hide body";
-      visBtn.textContent = body.visible === false ? "Hidden" : "Shown";
-      visBtn.addEventListener("click", function () {
-        executeCommand("browser.visibility", {
-          items: [body.name],
-          visible: body.visible === false
-        }).catch(function (err) {
-          showToast("Visibility failed: " + err.message, "err");
+  function applyNamedView(viewKey) {
+    if (!viewKey) return;
+    const lower = viewKey.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(STANDARD_VIEWS, lower)) {
+      setStandardView(lower);
+      return;
+    }
+    for (let i = 0; i < appState.namedViews.length; i++) {
+      const nv = appState.namedViews[i];
+      if (nv && nv.name && nv.name.toLowerCase() === lower) {
+        if (Array.isArray(nv.target) && nv.target.length === 3) {
+          camera.target = [Number(nv.target[0]) || 0, Number(nv.target[1]) || 0, Number(nv.target[2]) || 0];
+        }
+        if (typeof nv.yaw === "number" && Number.isFinite(nv.yaw)) camera.yaw = nv.yaw;
+        if (typeof nv.pitch === "number" && Number.isFinite(nv.pitch)) camera.pitch = nv.pitch;
+        if (typeof nv.distance === "number" && Number.isFinite(nv.distance) && nv.distance > 0) camera.distance = nv.distance;
+        if (typeof nv.fov === "number" && Number.isFinite(nv.fov) && nv.fov > 0.05 && nv.fov < Math.PI) camera.fov = nv.fov;
+        onCameraChanged();
+        return;
+      }
+    }
+    setStandardView("iso");
+  }
+
+  function appendHighlightedText(target, text, query) {
+    if (!query) {
+      target.textContent = text;
+      return;
+    }
+    const lower = text.toLowerCase();
+    const idx = lower.indexOf(query);
+    if (idx === -1) {
+      target.textContent = text;
+      return;
+    }
+    if (idx > 0) target.appendChild(document.createTextNode(text.slice(0, idx)));
+    const mark = document.createElement("mark");
+    mark.className = "browser-match";
+    mark.textContent = text.slice(idx, idx + query.length);
+    target.appendChild(mark);
+    if (idx + query.length < text.length) {
+      target.appendChild(document.createTextNode(text.slice(idx + query.length)));
+    }
+  }
+
+  function createParamEditorForm(paramName, initialExpr, onClose) {
+    const wrap = document.createElement("div");
+    wrap.className = "browser-param-editor";
+
+    const form = document.createElement("form");
+    form.className = "param-edit-form";
+
+    const input = document.createElement("input");
+    input.className = "param-edit-input";
+    input.type = "text";
+    input.value = initialExpr || "";
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.className = "primary";
+    saveBtn.textContent = "Set";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+
+    const errLine = document.createElement("div");
+    errLine.className = "param-error";
+    errLine.style.display = "none";
+
+    cancelBtn.addEventListener("click", function () {
+      onClose();
+    });
+
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        onClose();
+      }
+    });
+
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      const expr = input.value.trim();
+      if (!expr) return;
+      saveBtn.disabled = true;
+      executeCommand("parameters.change", { name: paramName, expression: expr })
+        .then(function () {
+          onClose();
+          showToast("Updated " + paramName, "ok");
+        })
+        .catch(function (err) {
+          saveBtn.disabled = false;
+          errLine.textContent = err.message;
+          errLine.style.display = "block";
         });
-      });
+    });
 
+    form.appendChild(input);
+    form.appendChild(saveBtn);
+    form.appendChild(cancelBtn);
+    wrap.appendChild(form);
+    wrap.appendChild(errLine);
+    setTimeout(function () { input.focus(); input.select(); }, 10);
+    return wrap;
+  }
+
+  function renderBrowserNode(container, entry, depth, query) {
+    const node = query ? entry.node : entry;
+    const rawChildren = query ? entry.children : (Array.isArray(node.children) ? node.children : []);
+    const hasChildren = rawChildren.length > 0;
+    const isExpandableFolder = hasChildren || node.kind === "folder" || node.kind === "views" || node.kind === "settings" || node.kind === "origin";
+    const open = query ? Boolean(entry.autoOpen) : isNodeOpen(node);
+
+    const row = document.createElement("div");
+    const isDimmed = node.visible === false || Boolean(node.suppressed);
+    const isClickable = node.kind === "view" || node.kind === "param" || hasChildren;
+    row.className = "browser-node-row" +
+      (isDimmed ? " dimmed" : "") +
+      (node.suppressed ? " suppressed" : "") +
+      (isClickable ? " clickable" : "");
+    row.style.paddingLeft = (6 + depth * 13) + "px";
+    row.setAttribute("role", "treeitem");
+    if (isExpandableFolder) {
+      row.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+
+    if (hasChildren) {
+      const disc = document.createElement("button");
+      disc.type = "button";
+      disc.className = "browser-disclosure" + (open ? " open" : "");
+      disc.title = open ? "Collapse" : "Expand";
+      disc.innerHTML = BROWSER_CHEVRON_SVG;
+      disc.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        toggleNodeOpen(node);
+      });
+      row.appendChild(disc);
+    } else {
+      const spacer = document.createElement("span");
+      spacer.className = "browser-disclosure-spacer";
+      row.appendChild(spacer);
+    }
+
+    const iconEl = document.createElement("span");
+    iconEl.className = "browser-icon kind-" + (node.kind || "") + (node.icon ? " icon-" + node.icon : "");
+    iconEl.innerHTML = iconSvgForNode(node);
+    row.appendChild(iconEl);
+
+    if (Array.isArray(node.color) && node.color.length === 3) {
       const swatch = document.createElement("span");
       swatch.className = "swatch";
-      swatch.style.background = rgbCss(body.color);
-
-      const label = document.createElement("span");
-      label.className = "row-label";
-      label.textContent = body.name || ("Body " + (i + 1));
-      label.title = label.textContent;
-
-      row.appendChild(visBtn);
+      swatch.style.background = rgbCss(node.color);
       row.appendChild(swatch);
-      row.appendChild(label);
+    }
 
-      if (typeof body.opacity === "number" && body.opacity < 0.999) {
-        const op = document.createElement("span");
-        op.className = "row-sub";
-        op.textContent = Math.round(body.opacity * 100) + "%";
-        row.appendChild(op);
+    const label = document.createElement("span");
+    label.className = "browser-label" + (node.kind === "root" ? " kind-root" : "");
+    const labelText = node.label || node.id || "";
+    label.title = node.kind === "param" && node.vis_key ? (labelText + " = " + node.vis_key) : labelText;
+    appendHighlightedText(label, labelText, query);
+    row.appendChild(label);
+
+    if (node.kind === "body" && typeof node.opacity === "number" && node.opacity < 0.999) {
+      const opPill = document.createElement("span");
+      opPill.className = "browser-pill";
+      opPill.textContent = Math.round(node.opacity * 100) + "%";
+      row.appendChild(opPill);
+    }
+
+    if (node.kind === "folder" || node.kind === "group") {
+      const cnt = countLeafEntries(node);
+      if (cnt > 0 || node.kind === "folder") {
+        const cntPill = document.createElement("span");
+        cntPill.className = "browser-pill";
+        cntPill.textContent = String(cnt);
+        row.appendChild(cntPill);
       }
+    } else if (node.badge) {
+      const badgePill = document.createElement("span");
+      badgePill.className = "browser-pill" + (node.kind === "param" ? " param-val" : "");
+      badgePill.textContent = node.badge;
+      row.appendChild(badgePill);
+    }
 
-      el.bodiesList.appendChild(row);
+    if (node.suppressed) {
+      const supPill = document.createElement("span");
+      supPill.className = "browser-pill suppressed";
+      supPill.textContent = "suppressed";
+      row.appendChild(supPill);
+    }
+
+    if (node.error) {
+      const errPill = document.createElement("span");
+      errPill.className = "browser-pill err";
+      errPill.textContent = "err";
+      errPill.title = node.error;
+      row.appendChild(errPill);
+    }
+
+    if (node.visible !== null && node.visible !== undefined) {
+      const eye = document.createElement("button");
+      eye.type = "button";
+      eye.className = "browser-eye" + (node.visible ? "" : " is-hidden");
+      eye.title = node.visible ? "Hide" : "Show";
+      eye.innerHTML = node.visible ? EYE_OPEN_SVG : EYE_CLOSED_SVG;
+      eye.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        toggleNodeVisibility(node);
+      });
+      row.appendChild(eye);
+    }
+
+    if (node.kind === "view") {
+      row.addEventListener("click", function () {
+        applyNamedView(node.vis_key || node.label);
+      });
+    } else if (node.kind === "param") {
+      row.addEventListener("click", function () {
+        appState.editingTreeParam = appState.editingTreeParam === node.label ? null : node.label;
+        renderBrowserTree();
+      });
+    } else if (hasChildren) {
+      row.addEventListener("click", function () {
+        toggleNodeOpen(node);
+      });
+    }
+
+    container.appendChild(row);
+
+    if (node.error) {
+      const errBox = document.createElement("div");
+      errBox.className = "browser-err-msg";
+      errBox.textContent = node.error;
+      container.appendChild(errBox);
+    }
+
+    if (node.kind === "param" && appState.editingTreeParam === node.label) {
+      let currentExpr = node.vis_key || "";
+      for (let i = 0; i < appState.parameters.length; i++) {
+        if (appState.parameters[i].name === node.label) {
+          currentExpr = appState.parameters[i].expr || String(appState.parameters[i].value);
+          break;
+        }
+      }
+      container.appendChild(
+        createParamEditorForm(node.label, currentExpr, function () {
+          appState.editingTreeParam = null;
+          renderBrowserTree();
+        })
+      );
+    }
+
+    if (hasChildren && open) {
+      for (let i = 0; i < rawChildren.length; i++) {
+        renderBrowserNode(container, rawChildren[i], depth + 1, query);
+      }
     }
   }
 
-  function renderFeatures() {
-    const features = appState.features;
-    el.featuresCount.textContent = String(features.length);
-    el.featuresList.innerHTML = "";
-    if (!features.length) {
+  function renderBrowserTree() {
+    el.browserTree.innerHTML = "";
+    const root = appState.browserTree;
+    if (!root) {
       const empty = document.createElement("div");
       empty.className = "empty-note";
-      empty.textContent = "No features yet";
-      el.featuresList.appendChild(empty);
+      empty.textContent = "Loading model browser…";
+      el.browserTree.appendChild(empty);
       return;
     }
 
-    for (let i = 0; i < features.length; i++) {
-      const feat = features[i];
-      const row = document.createElement("div");
-      row.className = "tree-row feature-row" + (feat.suppressed ? " dimmed" : "");
-
-      const head = document.createElement("div");
-      head.className = "feature-head";
-
-      const dot = document.createElement("span");
-      dot.className = "feature-dot" + (feat.error ? " error" : (feat.suppressed ? " suppressed" : ""));
-
-      const name = document.createElement("span");
-      name.className = "feature-name" + (feat.suppressed ? " suppressed" : "");
-      name.textContent = feat.name || feat.kind || feat.id || ("Feature " + (i + 1));
-      name.title = name.textContent;
-
-      head.appendChild(dot);
-      head.appendChild(name);
-
-      if (feat.kind) {
-        const kind = document.createElement("span");
-        kind.className = "badge";
-        kind.textContent = feat.kind;
-        head.appendChild(kind);
+    const query = appState.browserFilter.trim().toLowerCase();
+    if (query) {
+      const filtered = filterBrowserNode(root, query);
+      if (!filtered) {
+        const empty = document.createElement("div");
+        empty.className = "empty-note";
+        empty.textContent = "No matching items";
+        el.browserTree.appendChild(empty);
+        return;
       }
-
-      if (feat.error) {
-        const errTag = document.createElement("span");
-        errTag.className = "badge err";
-        errTag.textContent = "err";
-        head.appendChild(errTag);
-      }
-
-      row.appendChild(head);
-
-      if (feat.error) {
-        const errBox = document.createElement("div");
-        errBox.className = "feature-err";
-        errBox.textContent = feat.error;
-        row.appendChild(errBox);
-      }
-
-      el.featuresList.appendChild(row);
+      renderBrowserNode(el.browserTree, filtered, 0, query);
+    } else {
+      renderBrowserNode(el.browserTree, root, 0, "");
     }
   }
 
-  function renderParameters() {
+  function renderParamsFooter() {
     const params = appState.parameters;
-    el.paramsCount.textContent = String(params.length);
-    el.paramsList.innerHTML = "";
     if (!params.length) {
-      const empty = document.createElement("div");
-      empty.className = "empty-note";
-      empty.textContent = "No parameters";
-      el.paramsList.appendChild(empty);
+      el.paramsFooter.style.display = "none";
       return;
     }
+    el.paramsFooter.style.display = "flex";
+    el.paramsFooterCount.textContent = String(params.length);
+    el.paramsFooterChevron.textContent = appState.paramsFooterOpen ? "▾" : "▸";
+    el.btnParamsFooterToggle.setAttribute("aria-expanded", appState.paramsFooterOpen ? "true" : "false");
+    el.paramsFooterList.classList.toggle("collapsed", !appState.paramsFooterOpen);
+    el.paramsFooterList.innerHTML = "";
+    if (!appState.paramsFooterOpen) return;
 
     for (let i = 0; i < params.length; i++) {
       const p = params[i];
@@ -4931,63 +5531,12 @@ button.badge:hover:not(:disabled) {
       row.appendChild(head);
 
       if (appState.editingParam === p.name) {
-        const form = document.createElement("form");
-        form.className = "param-edit-form";
-
-        const input = document.createElement("input");
-        input.className = "param-edit-input";
-        input.type = "text";
-        input.value = p.expr || String(p.value);
-
-        const saveBtn = document.createElement("button");
-        saveBtn.type = "submit";
-        saveBtn.className = "primary";
-        saveBtn.textContent = "Set";
-
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.textContent = "Cancel";
-
-        const errLine = document.createElement("div");
-        errLine.className = "param-error";
-        errLine.style.display = "none";
-
-        cancelBtn.addEventListener("click", function () {
+        const editor = createParamEditorForm(p.name, p.expr || String(p.value), function () {
           appState.editingParam = null;
-          renderParameters();
+          renderParamsFooter();
         });
-
-        input.addEventListener("keydown", function (ev) {
-          if (ev.key === "Escape") {
-            appState.editingParam = null;
-            renderParameters();
-          }
-        });
-
-        form.addEventListener("submit", function (ev) {
-          ev.preventDefault();
-          const expr = input.value.trim();
-          if (!expr) return;
-          saveBtn.disabled = true;
-          executeCommand("parameters.change", { name: p.name, expression: expr })
-            .then(function () {
-              appState.editingParam = null;
-              renderParameters();
-              showToast("Updated " + p.name, "ok");
-            })
-            .catch(function (err) {
-              saveBtn.disabled = false;
-              errLine.textContent = err.message;
-              errLine.style.display = "block";
-            });
-        });
-
-        form.appendChild(input);
-        form.appendChild(saveBtn);
-        form.appendChild(cancelBtn);
-        row.appendChild(form);
-        row.appendChild(errLine);
-        setTimeout(function () { input.focus(); input.select(); }, 10);
+        editor.style.margin = "0";
+        row.appendChild(editor);
       } else {
         const exprBtn = document.createElement("button");
         exprBtn.type = "button";
@@ -5004,12 +5553,12 @@ button.badge:hover:not(:disabled) {
         exprBtn.appendChild(editHint);
         exprBtn.addEventListener("click", function () {
           appState.editingParam = p.name;
-          renderParameters();
+          renderParamsFooter();
         });
         row.appendChild(exprBtn);
       }
 
-      el.paramsList.appendChild(row);
+      el.paramsFooterList.appendChild(row);
     }
   }
 
@@ -6900,6 +7449,28 @@ button.badge:hover:not(:disabled) {
       fetchState().catch(function (err) {
         showToast("Refresh failed: " + err.message, "err");
       });
+    });
+
+    el.btnBrowserExpandAll.addEventListener("click", expandAllBrowserNodes);
+    el.btnBrowserCollapseAll.addEventListener("click", collapseAllBrowserNodes);
+
+    el.browserFilter.addEventListener("input", function () {
+      appState.browserFilter = el.browserFilter.value;
+      el.browserFilterClear.classList.toggle("visible", Boolean(appState.browserFilter));
+      renderBrowserTree();
+    });
+
+    el.browserFilterClear.addEventListener("click", function () {
+      appState.browserFilter = "";
+      el.browserFilter.value = "";
+      el.browserFilterClear.classList.remove("visible");
+      renderBrowserTree();
+      el.browserFilter.focus();
+    });
+
+    el.btnParamsFooterToggle.addEventListener("click", function () {
+      appState.paramsFooterOpen = !appState.paramsFooterOpen;
+      renderParamsFooter();
     });
 
     document.querySelectorAll(".viewport-cam-bar [data-view]").forEach(function (btn) {

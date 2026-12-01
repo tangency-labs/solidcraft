@@ -546,6 +546,811 @@ fn bounds_json(b: solidcraft_engine::geom::Aabb3) -> Value {
     }
 }
 
+struct BrowserNode {
+    id: String,
+    kind: &'static str,
+    label: String,
+    icon: &'static str,
+    visible: Option<bool>,
+    vis_key: Option<String>,
+    color: Option<[u8; 3]>,
+    opacity: Option<f32>,
+    suppressed: bool,
+    error: Option<String>,
+    badge: Option<String>,
+    default_open: bool,
+    children: Vec<Value>,
+}
+
+impl BrowserNode {
+    fn into_json(self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "label": self.label,
+            "icon": self.icon,
+            "visible": self.visible,
+            "vis_key": self.vis_key,
+            "color": self.color,
+            "opacity": self.opacity,
+            "suppressed": self.suppressed,
+            "error": self.error,
+            "badge": self.badge,
+            "default_open": self.default_open,
+            "children": self.children,
+        })
+    }
+}
+
+fn occurrence_key(path: &[u64]) -> String {
+    use std::fmt::Write;
+    let mut key = String::from("o:");
+    for (i, id) in path.iter().enumerate() {
+        if i != 0 {
+            key.push('/');
+        }
+        let _ = write!(key, "{id}");
+    }
+    key
+}
+
+fn occurrence_vis_key(path: &[u64]) -> String {
+    use std::fmt::Write;
+    let mut key = String::new();
+    for (i, id) in path.iter().enumerate() {
+        if i != 0 {
+            key.push('/');
+        }
+        let _ = write!(key, "{id}");
+    }
+    key
+}
+
+fn format_param_badge(val: Option<f64>, expr: &str) -> Option<String> {
+    if let Some(v) = val {
+        let s = format!("{v:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" || trimmed.is_empty() { Some("0".to_string()) } else { Some(trimmed.to_string()) }
+    } else if !expr.is_empty() {
+        Some(expr.to_string())
+    } else {
+        None
+    }
+}
+
+fn feature_icon(kind: &solidcraft_engine::doc::FeatureKind) -> &'static str {
+    use solidcraft_engine::doc::FeatureKind;
+    match kind {
+        FeatureKind::Sketch { .. } => "sketch",
+        FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => "extrude",
+        FeatureKind::Revolve { .. } | FeatureKind::SurfaceRevolve { .. } => "revolve",
+        FeatureKind::Fillet { .. } | FeatureKind::SurfaceFillet { .. } => "fillet",
+        FeatureKind::Chamfer { .. } | FeatureKind::SurfaceChamfer { .. } => "chamfer",
+        FeatureKind::Box { .. } => "box",
+        FeatureKind::Cylinder { .. } => "cylinder",
+        FeatureKind::Sphere { .. } => "sphere",
+        FeatureKind::ConstructionPlane { .. } => "plane",
+        FeatureKind::ConstructionAxis { .. } => "axis",
+        FeatureKind::ConstructionPoint { .. } => "point",
+        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } | FeatureKind::MeshConvert { .. } => "import",
+        _ => "feature",
+    }
+}
+
+fn joint_kind_label(kind: solidcraft_engine::doc::joints::JointKind) -> &'static str {
+    use solidcraft_engine::doc::joints::JointKind;
+    match kind {
+        JointKind::Rigid => "Rigid",
+        JointKind::Revolute => "Revolute",
+        JointKind::Slider => "Slider",
+        JointKind::Cylindrical => "Cylindrical",
+        JointKind::PinSlot => "Pin-Slot",
+        JointKind::Planar => "Planar",
+        JointKind::Ball => "Ball",
+        JointKind::Parallel => "Parallel",
+        JointKind::Perpendicular => "Perpendicular",
+        JointKind::Angle => "Angle",
+        JointKind::PointOnPlane => "Point on Plane",
+        JointKind::PointOnLine => "Point on Line",
+        JointKind::LineOnPlane => "Line on Plane",
+    }
+}
+
+struct BrowserTreeCtx<'a> {
+    session: &'a Session,
+    model_state: &'a solidcraft_engine::doc::ModelState,
+    world_names: solidcraft_engine::doc::WorldNames<'a>,
+    world_body_map: std::collections::HashMap<&'a str, &'a solidcraft_engine::doc::ModelBody>,
+    comp_bodies: std::collections::HashMap<u64, Vec<usize>>,
+    comp_sketches: std::collections::HashMap<u64, Vec<usize>>,
+    comp_planes: std::collections::HashMap<u64, Vec<usize>>,
+    feature_errors: std::collections::HashMap<u64, String>,
+    occ_by_id: std::collections::HashMap<u64, &'a solidcraft_engine::doc::Occurrence>,
+    occ_children: std::collections::HashMap<u64, Vec<u64>>,
+    scheduled_placements: usize,
+}
+
+impl<'a> BrowserTreeCtx<'a> {
+    fn new(session: &'a Session, world: &'a solidcraft_engine::doc::ModelState, model_state: &'a solidcraft_engine::doc::ModelState) -> Self {
+        use solidcraft_engine::doc::{FeatureKind, WorldNames};
+        use std::collections::HashMap;
+
+        let world_names = WorldNames::new(&session.doc, model_state);
+        let mut world_body_map = HashMap::with_capacity(world.bodies.len());
+        for body in &world.bodies {
+            world_body_map.insert(body.name.as_str(), body);
+        }
+
+        let mut comp_bodies: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, comp) in session.doc.model_body_components(model_state).into_iter().enumerate() {
+            comp_bodies.entry(comp).or_default().push(i);
+        }
+
+        let mut comp_sketches: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut comp_planes: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, feature) in session.doc.features.iter().enumerate() {
+            if session.doc.marker.is_some_and(|marker| i >= marker) {
+                continue;
+            }
+            match feature.kind {
+                FeatureKind::Sketch { .. } => comp_sketches.entry(feature.component).or_default().push(i),
+                _ if feature.kind.is_construction() => comp_planes.entry(feature.component).or_default().push(i),
+                _ => {}
+            }
+        }
+
+        let mut feature_errors = HashMap::new();
+        for r in &session.model.results {
+            if let Some(err) = &r.error {
+                feature_errors.insert(r.id, err.clone());
+            }
+        }
+
+        let mut occ_by_id = HashMap::new();
+        let mut occ_children: HashMap<u64, Vec<u64>> = HashMap::new();
+        for occ in session.doc.active_occurrences() {
+            occ_by_id.entry(occ.id).or_insert(occ);
+            occ_children.entry(occ.parent).or_default().push(occ.id);
+        }
+        for (parent, ids) in &mut occ_children {
+            session.doc.sort_placements(*parent, ids);
+        }
+
+        Self {
+            session,
+            model_state,
+            world_names,
+            world_body_map,
+            comp_bodies,
+            comp_sketches,
+            comp_planes,
+            feature_errors,
+            occ_by_id,
+            occ_children,
+            scheduled_placements: 0,
+        }
+    }
+
+    fn build_folder_children(&self, comp: u64, path: Option<&[u64]>, folder: &str) -> Vec<Value> {
+        use solidcraft_engine::doc::{BrowserEntry, FeatureKind, MAX_GROUP_NESTING};
+        use std::collections::HashMap;
+
+        let prefix = path.map_or_else(|| format!("c{comp}"), occurrence_key);
+        let mut items: Vec<(String, Value)> = Vec::new();
+        match folder {
+            "bodies" => {
+                if let Some(indices) = self.comp_bodies.get(&comp) {
+                    for &i in indices {
+                        let Some(b) = self.model_state.bodies.get(i) else { continue };
+                        if self.session.body_removed_later(&b.name) {
+                            continue;
+                        }
+                        let world_name = match path {
+                            Some(p) if !p.is_empty() => self.world_names.name(&b.name, comp, p),
+                            _ => b.name.clone(),
+                        };
+                        let wb = self.world_body_map.get(world_name.as_str()).copied().unwrap_or(b);
+                        let color = body_color(self.session, wb);
+                        let opacity = (self.session.doc.model_body_opacity(wb) * self.session.display_opacity(&world_name)) as f32;
+                        let visible = self.session.body_visible(&world_name);
+                        let icon = if b.body.is_mesh() {
+                            "mesh_body"
+                        } else if b.is_surface() {
+                            "surface"
+                        } else {
+                            "body"
+                        };
+                        let node = BrowserNode {
+                            id: format!("b:{world_name}"),
+                            kind: "body",
+                            label: b.name.clone(),
+                            icon,
+                            visible: Some(visible),
+                            vis_key: Some(world_name),
+                            color: Some(color),
+                            opacity: Some(opacity),
+                            suppressed: false,
+                            error: None,
+                            badge: None,
+                            default_open: false,
+                            children: Vec::new(),
+                        }
+                        .into_json();
+                        items.push((b.name.clone(), node));
+                    }
+                }
+            }
+            "sketches" => {
+                if let Some(indices) = self.comp_sketches.get(&comp) {
+                    for &i in indices {
+                        let Some(f) = self.session.doc.features.get(i) else { continue };
+                        let visible = !self.session.visibility.hidden_sketches.contains(&f.id)
+                            && (self.session.visibility.shown_sketches.contains(&f.id)
+                                || !solidcraft_engine::view::sketch_consumed(self.session, f.id));
+                        let error = self.feature_errors.get(&f.id).cloned();
+                        let id = if path.is_some() { format!("{prefix}/s:{}", f.id) } else { format!("s:{}", f.id) };
+                        let node = BrowserNode {
+                            id,
+                            kind: "sketch",
+                            label: f.name.clone(),
+                            icon: "sketch",
+                            visible: Some(visible),
+                            vis_key: Some(f.id.to_string()),
+                            color: None,
+                            opacity: None,
+                            suppressed: f.suppressed,
+                            error,
+                            badge: None,
+                            default_open: false,
+                            children: Vec::new(),
+                        }
+                        .into_json();
+                        items.push((f.id.to_string(), node));
+                    }
+                }
+            }
+            _ => {
+                if let Some(indices) = self.comp_planes.get(&comp) {
+                    for &i in indices {
+                        let Some(f) = self.session.doc.features.get(i) else { continue };
+                        let visible = !self.session.visibility.hidden_origin.contains(&f.name);
+                        let error = self.feature_errors.get(&f.id).cloned();
+                        let id = if path.is_some() { format!("{prefix}/p:{}", f.id) } else { format!("p:{}", f.id) };
+                        let icon = match f.kind {
+                            FeatureKind::ConstructionAxis { .. } => "axis",
+                            FeatureKind::ConstructionPoint { .. } => "point",
+                            _ => "plane",
+                        };
+                        let node = BrowserNode {
+                            id,
+                            kind: "construction",
+                            label: f.name.clone(),
+                            icon,
+                            visible: Some(visible),
+                            vis_key: Some(f.id.to_string()),
+                            color: None,
+                            opacity: None,
+                            suppressed: f.suppressed,
+                            error,
+                            badge: None,
+                            default_open: false,
+                            children: Vec::new(),
+                        }
+                        .into_json();
+                        items.push((f.id.to_string(), node));
+                    }
+                }
+            }
+        }
+
+        let grouped = self.session.doc.browser_groups.iter().any(|g| g.component == comp && g.folder == folder);
+        if items.is_empty() && !grouped {
+            return Vec::new();
+        }
+        if !grouped && !self.session.doc.browser_order.contains_key(&format!("{comp}/{folder}")) {
+            return items.into_iter().map(|(_, n)| n).collect();
+        }
+
+        let mut index: HashMap<String, usize> = HashMap::with_capacity(items.len());
+        for (i, (k, _)) in items.iter().enumerate() {
+            index.entry(k.clone()).or_insert(i);
+        }
+        let mut pool: Vec<Option<Value>> = items.into_iter().map(|(_, v)| Some(v)).collect();
+        let mut take = |key: &str| index.get(key).and_then(|i| pool[*i].take());
+
+        fn build_group(
+            session: &Session,
+            comp: u64,
+            folder: &str,
+            prefix: &str,
+            group_id: u64,
+            left: usize,
+            take: &mut dyn FnMut(&str) -> Option<Value>,
+        ) -> Option<Value> {
+            let g = session.doc.browser_group(group_id)?;
+            let mut children = Vec::new();
+            for e in session.doc.ordered_entries(comp, folder, Some(group_id)) {
+                match e {
+                    BrowserEntry::Item(k) => {
+                        if let Some(node) = take(&k) {
+                            children.push(node);
+                        }
+                    }
+                    BrowserEntry::Group(child_id) if left > 0 => {
+                        if let Some(child_group) = build_group(session, comp, folder, prefix, child_id, left - 1, take) {
+                            children.push(child_group);
+                        }
+                    }
+                    BrowserEntry::Group(_) => {}
+                }
+            }
+            let key = format!("{prefix}/g{group_id}");
+            let visible = !session.folder_hidden(&key);
+            Some(
+                BrowserNode {
+                    id: key.clone(),
+                    kind: "group",
+                    label: g.name.clone(),
+                    icon: "folder",
+                    visible: Some(visible),
+                    vis_key: Some(key),
+                    color: None,
+                    opacity: None,
+                    suppressed: false,
+                    error: None,
+                    badge: None,
+                    default_open: true,
+                    children,
+                }
+                .into_json(),
+            )
+        }
+
+        let order = self.session.doc.ordered_entries(comp, folder, None);
+        let mut groups: HashMap<u64, Value> = HashMap::new();
+        for e in &order {
+            if let BrowserEntry::Group(id) = e
+                && let Some(group_node) = build_group(self.session, comp, folder, &prefix, *id, MAX_GROUP_NESTING, &mut take)
+            {
+                groups.insert(*id, group_node);
+            }
+        }
+
+        let mut out = Vec::new();
+        for e in order {
+            match e {
+                BrowserEntry::Group(id) => {
+                    if let Some(node) = groups.remove(&id) {
+                        out.push(node);
+                    }
+                }
+                BrowserEntry::Item(k) => {
+                    if let Some(node) = take(&k) {
+                        out.push(node);
+                    }
+                }
+            }
+        }
+        out.extend(pool.into_iter().flatten());
+        out
+    }
+
+    fn build_folder_node(&self, comp: u64, path: Option<&[u64]>, folder: &str, label: &str, default_open: bool, children: Vec<Value>) -> Value {
+        let prefix = path.map_or_else(|| format!("c{comp}"), occurrence_key);
+        let key = format!("{prefix}/{folder}");
+        let visible = !self.session.folder_hidden(&key);
+        BrowserNode {
+            id: key.clone(),
+            kind: "folder",
+            label: label.to_string(),
+            icon: "folder",
+            visible: Some(visible),
+            vis_key: Some(key),
+            color: None,
+            opacity: None,
+            suppressed: false,
+            error: None,
+            badge: None,
+            default_open,
+            children,
+        }
+        .into_json()
+    }
+
+    fn build_origin_node(&self, path: &[u64]) -> Value {
+        let component = !path.is_empty();
+        let folder_key = if component { solidcraft_engine::origins::folder(path) } else { "origin".to_string() };
+        let visible = if component {
+            !self.session.folder_hidden(&folder_key)
+        } else {
+            self.session.visibility.origin_hidden != Some(true)
+                && solidcraft_engine::origins::ITEMS.iter().any(|k| !self.session.visibility.hidden_origin.iter().any(|h| h == k))
+        };
+
+        let mut children = Vec::with_capacity(solidcraft_engine::origins::ITEMS.len());
+        for k in solidcraft_engine::origins::ITEMS {
+            let item_key = if component { solidcraft_engine::origins::key(path, k) } else { k.to_string() };
+            let item_id = if component { item_key.clone() } else { format!("origin:{k}") };
+            let icon = match k {
+                "O" => "point",
+                "X" | "Y" | "Z" => "axis",
+                _ => "plane",
+            };
+            let item_visible = !self.session.visibility.hidden_origin.iter().any(|h| h == &item_key);
+            children.push(
+                BrowserNode {
+                    id: item_id,
+                    kind: "origin_item",
+                    label: k.to_string(),
+                    icon,
+                    visible: Some(item_visible),
+                    vis_key: Some(item_key),
+                    color: None,
+                    opacity: None,
+                    suppressed: false,
+                    error: None,
+                    badge: None,
+                    default_open: false,
+                    children: Vec::new(),
+                }
+                .into_json(),
+            );
+        }
+
+        BrowserNode {
+            id: folder_key.clone(),
+            kind: "origin",
+            label: "Origin".to_string(),
+            icon: "origin",
+            visible: Some(visible),
+            vis_key: Some(folder_key),
+            color: None,
+            opacity: None,
+            suppressed: false,
+            error: None,
+            badge: None,
+            default_open: false,
+            children,
+        }
+        .into_json()
+    }
+
+    fn build_occurrence_nodes(&mut self, parent_comp: u64, parent_path: &[u64]) -> Vec<Value> {
+        if parent_path.len() >= solidcraft_engine::doc::MAX_PLACEMENT_DEPTH {
+            return Vec::new();
+        }
+        let Some(child_ids) = self.occ_children.get(&parent_comp).cloned() else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for occ_id in child_ids {
+            if self.scheduled_placements >= solidcraft_engine::doc::MAX_PLACEMENTS {
+                break;
+            }
+            if parent_path.contains(&occ_id) {
+                continue;
+            }
+            let Some(occ) = self.occ_by_id.get(&occ_id).copied() else {
+                continue;
+            };
+            self.scheduled_placements += 1;
+
+            let mut path = Vec::with_capacity(parent_path.len() + 1);
+            path.extend_from_slice(parent_path);
+            path.push(occ_id);
+
+            let key = occurrence_key(&path);
+            let vis_key = occurrence_vis_key(&path);
+            let visible = !self.session.occurrence_hidden(&path);
+            let enabled = self.session.occurrence_enabled(&path);
+
+            let mut children = Vec::new();
+            children.push(self.build_origin_node(&path));
+
+            let bodies = self.build_folder_children(occ.component, Some(&path), "bodies");
+            if !bodies.is_empty() || self.session.doc.browser_groups.iter().any(|g| g.component == occ.component && g.folder == "bodies") {
+                children.push(self.build_folder_node(occ.component, Some(&path), "bodies", "Bodies", true, bodies));
+            }
+            let sketches = self.build_folder_children(occ.component, Some(&path), "sketches");
+            if !sketches.is_empty() || self.session.doc.browser_groups.iter().any(|g| g.component == occ.component && g.folder == "sketches") {
+                children.push(self.build_folder_node(occ.component, Some(&path), "sketches", "Sketches", false, sketches));
+            }
+            let construction = self.build_folder_children(occ.component, Some(&path), "construction");
+            if !construction.is_empty() || self.session.doc.browser_groups.iter().any(|g| g.component == occ.component && g.folder == "construction")
+            {
+                children.push(self.build_folder_node(occ.component, Some(&path), "construction", "Construction", false, construction));
+            }
+
+            children.extend(self.build_occurrence_nodes(occ.component, &path));
+
+            let badge = if !enabled {
+                Some("Disabled".to_string())
+            } else if occ.grounded {
+                Some("Grounded".to_string())
+            } else {
+                None
+            };
+
+            out.push(
+                BrowserNode {
+                    id: key,
+                    kind: "component",
+                    label: occ.name.clone(),
+                    icon: "component",
+                    visible: Some(visible),
+                    vis_key: Some(vis_key),
+                    color: None,
+                    opacity: None,
+                    suppressed: false,
+                    error: None,
+                    badge,
+                    default_open: true,
+                    children,
+                }
+                .into_json(),
+            );
+        }
+        out
+    }
+}
+
+fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, param_entries: &[(&str, &str, Option<f64>)]) -> Value {
+    let model_state = s.model.state();
+    let mut ctx = BrowserTreeCtx::new(s, world, &model_state);
+    let mut root_children = Vec::new();
+
+    // 1. Document Settings (Units + Parameters)
+    let mut settings_children = Vec::with_capacity(1 + param_entries.len());
+    settings_children.push(
+        BrowserNode {
+            id: "units".to_string(),
+            kind: "settings",
+            label: format!("Units: {}", s.doc.units),
+            icon: "settings",
+            visible: None,
+            vis_key: None,
+            color: None,
+            opacity: None,
+            suppressed: false,
+            error: None,
+            badge: None,
+            default_open: false,
+            children: Vec::new(),
+        }
+        .into_json(),
+    );
+    for &(name, expr, val) in param_entries {
+        settings_children.push(
+            BrowserNode {
+                id: format!("param:{name}"),
+                kind: "param",
+                label: name.to_string(),
+                icon: "params",
+                visible: None,
+                vis_key: Some(expr.to_string()),
+                color: None,
+                opacity: None,
+                suppressed: false,
+                error: None,
+                badge: format_param_badge(val, expr),
+                default_open: false,
+                children: Vec::new(),
+            }
+            .into_json(),
+        );
+    }
+    root_children.push(
+        BrowserNode {
+            id: "docsettings".to_string(),
+            kind: "settings",
+            label: "Document Settings".to_string(),
+            icon: "settings",
+            visible: None,
+            vis_key: None,
+            color: None,
+            opacity: None,
+            suppressed: false,
+            error: None,
+            badge: None,
+            default_open: false,
+            children: settings_children,
+        }
+        .into_json(),
+    );
+
+    // 2. Named Views (TOP, FRONT, RIGHT, ISO + doc.named_views)
+    let mut view_children = Vec::with_capacity(4 + s.doc.named_views.len());
+    for (label, view_key) in [("TOP", "top"), ("FRONT", "front"), ("RIGHT", "right"), ("ISO", "iso")] {
+        view_children.push(
+            BrowserNode {
+                id: format!("stdview:{view_key}"),
+                kind: "view",
+                label: label.to_string(),
+                icon: "view",
+                visible: None,
+                vis_key: Some(view_key.to_string()),
+                color: None,
+                opacity: None,
+                suppressed: false,
+                error: None,
+                badge: None,
+                default_open: false,
+                children: Vec::new(),
+            }
+            .into_json(),
+        );
+    }
+    for nv in &s.doc.named_views {
+        view_children.push(
+            BrowserNode {
+                id: format!("view:{}", nv.name),
+                kind: "view",
+                label: nv.name.clone(),
+                icon: "perspective",
+                visible: None,
+                vis_key: Some(nv.name.clone()),
+                color: None,
+                opacity: None,
+                suppressed: false,
+                error: None,
+                badge: None,
+                default_open: false,
+                children: Vec::new(),
+            }
+            .into_json(),
+        );
+    }
+    root_children.push(
+        BrowserNode {
+            id: "namedviews".to_string(),
+            kind: "views",
+            label: "Named Views".to_string(),
+            icon: "folder",
+            visible: None,
+            vis_key: None,
+            color: None,
+            opacity: None,
+            suppressed: false,
+            error: None,
+            badge: None,
+            default_open: false,
+            children: view_children,
+        }
+        .into_json(),
+    );
+
+    // 3. Origin
+    root_children.push(ctx.build_origin_node(&[]));
+
+    // 4. Bodies (root component 0)
+    let root_bodies = ctx.build_folder_children(0, None, "bodies");
+    root_children.push(ctx.build_folder_node(0, None, "bodies", "Bodies", true, root_bodies));
+
+    // 5. Sketches (root component 0)
+    let root_sketches = ctx.build_folder_children(0, None, "sketches");
+    let sketches_open = !root_sketches.is_empty();
+    root_children.push(ctx.build_folder_node(0, None, "sketches", "Sketches", sketches_open, root_sketches));
+
+    // 6. Construction (root component 0, omitted if empty)
+    let root_construction = ctx.build_folder_children(0, None, "construction");
+    if !root_construction.is_empty() || s.doc.browser_groups.iter().any(|g| g.component == 0 && g.folder == "construction") {
+        root_children.push(ctx.build_folder_node(0, None, "construction", "Construction", false, root_construction));
+    }
+
+    // 7. Joints (omitted if empty)
+    if !s.doc.assembly.joints.is_empty() {
+        let joints_children: Vec<Value> = s
+            .doc
+            .assembly
+            .joints
+            .iter()
+            .map(|j| {
+                BrowserNode {
+                    id: format!("joint:{}", j.id),
+                    kind: "joint",
+                    label: j.name.clone(),
+                    icon: "joint",
+                    visible: Some(s.joint_visible(j.id)),
+                    vis_key: Some(j.id.to_string()),
+                    color: None,
+                    opacity: None,
+                    suppressed: j.suppressed,
+                    error: None,
+                    badge: Some(joint_kind_label(j.kind).to_string()),
+                    default_open: false,
+                    children: Vec::new(),
+                }
+                .into_json()
+            })
+            .collect();
+        let joints_visible = !s.folder_hidden("c0/joints");
+        root_children.push(
+            BrowserNode {
+                id: "c0/joints".to_string(),
+                kind: "folder",
+                label: "Joints".to_string(),
+                icon: "folder",
+                visible: Some(joints_visible),
+                vis_key: Some("c0/joints".to_string()),
+                color: None,
+                opacity: None,
+                suppressed: false,
+                error: None,
+                badge: None,
+                default_open: false,
+                children: joints_children,
+            }
+            .into_json(),
+        );
+    }
+
+    // 8. Sub-components / Occurrences
+    root_children.extend(ctx.build_occurrence_nodes(0, &[]));
+
+    // 9. History (Timeline features)
+    let history_children: Vec<Value> = s
+        .doc
+        .features
+        .iter()
+        .map(|f| {
+            let error = ctx.feature_errors.get(&f.id).cloned();
+            BrowserNode {
+                id: format!("feature:{}", f.id),
+                kind: "feature",
+                label: f.name.clone(),
+                icon: feature_icon(&f.kind),
+                visible: None,
+                vis_key: None,
+                color: None,
+                opacity: None,
+                suppressed: f.suppressed,
+                error,
+                badge: Some(f.kind.type_name().to_string()),
+                default_open: false,
+                children: Vec::new(),
+            }
+            .into_json()
+        })
+        .collect();
+    root_children.push(
+        BrowserNode {
+            id: "c0/history".to_string(),
+            kind: "folder",
+            label: "History".to_string(),
+            icon: "history",
+            visible: None,
+            vis_key: None,
+            color: None,
+            opacity: None,
+            suppressed: false,
+            error: None,
+            badge: None,
+            default_open: false,
+            children: history_children,
+        }
+        .into_json(),
+    );
+
+    let root_label = if s.doc.name.is_empty() { "Untitled".to_string() } else { s.doc.name.clone() };
+    BrowserNode {
+        id: "c0".to_string(),
+        kind: "root",
+        label: root_label,
+        icon: if s.doc.occurrences.is_empty() { "component" } else { "assembly" },
+        visible: None,
+        vis_key: None,
+        color: None,
+        opacity: None,
+        suppressed: false,
+        error: None,
+        badge: None,
+        default_open: true,
+        children: root_children,
+    }
+    .into_json()
+}
+
 fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Value) -> Result<Value, String> {
     let world = s.world_state().map_err(|e| e.to_string())?;
     let mut bodies = Vec::with_capacity(world.bodies.len());
@@ -577,6 +1382,7 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
 
     let (vals, _) = s.doc.param_values();
     let mut parameters = Vec::with_capacity(s.doc.params.len());
+    let mut param_entries = Vec::with_capacity(s.doc.params.len());
     for p in &s.doc.params {
         let value = vals.get(&p.name).map(|v| v.v).filter(|v| v.is_finite());
         parameters.push(json!({
@@ -584,7 +1390,26 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
             "expr": p.expr,
             "value": value,
         }));
+        param_entries.push((p.name.as_str(), p.expr.as_str(), value));
     }
+
+    let named_views: Vec<Value> = s
+        .doc
+        .named_views
+        .iter()
+        .map(|nv| {
+            json!({
+                "name": nv.name,
+                "target": [nv.target.x, nv.target.y, nv.target.z],
+                "yaw": nv.yaw,
+                "pitch": nv.pitch,
+                "distance": nv.distance,
+                "fov": nv.fov,
+            })
+        })
+        .collect();
+
+    let browser_tree = build_browser_tree(s, &world, &param_entries);
 
     Ok(json!({
         "revision": revision,
@@ -594,6 +1419,8 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
         "bodies": bodies,
         "features": features,
         "parameters": parameters,
+        "named_views": named_views,
+        "browser_tree": browser_tree,
     }))
 }
 

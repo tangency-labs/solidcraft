@@ -500,6 +500,122 @@ fn serve_no_token_loopback_state_scene_etag_snapshot_and_execute() {
     let state_param = http_get(addr, "/api/v1/state", None, &[]).json();
     let params = state_param["parameters"].as_array().unwrap();
     assert!(params.iter().any(|p| p["name"] == "wall_t" && p["expr"] == "4.5 mm" && p["value"] == 4.5), "{params:?}");
+
+    // Verify browser_tree hierarchy matches desktop Model Browser.
+    let tree = &state_param["browser_tree"];
+    assert_eq!(tree["kind"], "root");
+    assert_eq!(tree["default_open"], true);
+    let root_children = tree["children"].as_array().unwrap();
+    let find_child = |children: &[Value], label: &str| -> Value {
+        children.iter().find(|n| n["label"] == label).cloned().unwrap_or_else(|| panic!("missing browser_tree child `{label}` in {children:?}"))
+    };
+
+    let doc_settings = find_child(root_children, "Document Settings");
+    assert_eq!(doc_settings["kind"], "settings");
+    assert_eq!(doc_settings["default_open"], false);
+    let ds_children = doc_settings["children"].as_array().unwrap();
+    assert!(ds_children.iter().any(|n| n["kind"] == "settings" && n["label"].as_str().unwrap().starts_with("Units:")));
+    assert!(ds_children.iter().any(|n| n["kind"] == "param" && n["label"] == "wall_t"));
+
+    let named_views = find_child(root_children, "Named Views");
+    assert_eq!(named_views["kind"], "views");
+    assert_eq!(named_views["default_open"], false);
+    let view_labels: Vec<&str> = named_views["children"].as_array().unwrap().iter().filter_map(|n| n["label"].as_str()).collect();
+    assert_eq!(view_labels, vec!["TOP", "FRONT", "RIGHT", "ISO"]);
+
+    let origin = find_child(root_children, "Origin");
+    assert_eq!(origin["kind"], "origin");
+    assert_eq!(origin["default_open"], false);
+    let origin_labels: Vec<&str> = origin["children"].as_array().unwrap().iter().filter_map(|n| n["label"].as_str()).collect();
+    assert_eq!(origin_labels, vec!["O", "X", "Y", "Z", "XY", "XZ", "YZ"]);
+
+    let bodies_folder = find_child(root_children, "Bodies");
+    assert_eq!(bodies_folder["kind"], "folder");
+    assert_eq!(bodies_folder["default_open"], true);
+    let root_bodies = bodies_folder["children"].as_array().unwrap();
+    assert_eq!(root_bodies.len(), 1);
+    assert_eq!(root_bodies[0]["kind"], "body");
+    assert_eq!(root_bodies[0]["visible"], true);
+    assert_eq!(root_bodies[0]["color"].as_array().unwrap().len(), 3);
+
+    let sketches_folder = find_child(root_children, "Sketches");
+    assert_eq!(sketches_folder["kind"], "folder");
+
+    let history_folder = find_child(root_children, "History");
+    assert_eq!(history_folder["kind"], "folder");
+    assert_eq!(history_folder["default_open"], false);
+    assert!(!history_folder["children"].as_array().unwrap().is_empty());
+
+    // Create nested component occurrences with bodies and verify recursive browser_tree structure.
+    let mk_sub = http_post_json(addr, "/api/v1/execute", None, &json!({"command": "component.create", "params": {"name": "SubPart"}}), &[]);
+    assert_eq!(mk_sub.status, 200, "{}", mk_sub.text());
+    let mk_sub_box = http_post_json(
+        addr,
+        "/api/v1/execute",
+        None,
+        &json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 5, "body_name": "SubBlock"}}),
+        &[],
+    );
+    assert_eq!(mk_sub_box.status, 200, "{}", mk_sub_box.text());
+
+    let mk_inner = http_post_json(addr, "/api/v1/execute", None, &json!({"command": "component.create", "params": {"name": "InnerPart"}}), &[]);
+    assert_eq!(mk_inner.status, 200, "{}", mk_inner.text());
+    let mk_inner_box = http_post_json(
+        addr,
+        "/api/v1/execute",
+        None,
+        &json!({"command": "solid.box", "params": {"length": 4, "width": 4, "height": 4, "body_name": "InnerPin"}}),
+        &[],
+    );
+    assert_eq!(mk_inner_box.status, 200, "{}", mk_inner_box.text());
+
+    let state_assy = http_get(addr, "/api/v1/state", None, &[]).json();
+    let assy_children = state_assy["browser_tree"]["children"].as_array().unwrap();
+    let sub_node = assy_children
+        .iter()
+        .find(|n| n["kind"] == "component" && n["label"].as_str().is_some_and(|l| l.starts_with("SubPart")))
+        .unwrap_or_else(|| panic!("missing SubPart occurrence in {assy_children:?}"));
+    let sub_children = sub_node["children"].as_array().unwrap();
+    let sub_origin = find_child(sub_children, "Origin");
+    assert_eq!(sub_origin["kind"], "origin");
+    assert_eq!(sub_origin["children"].as_array().unwrap().len(), 7);
+    let sub_bodies = find_child(sub_children, "Bodies");
+    let sub_body = &sub_bodies["children"].as_array().unwrap()[0];
+    assert_eq!(sub_body["kind"], "body");
+    assert_eq!(sub_body["label"], "SubBlock");
+    let sub_world_name = sub_body["vis_key"].as_str().unwrap().to_string();
+    assert!(
+        state_assy["bodies"].as_array().unwrap().iter().any(|b| b["name"] == sub_world_name),
+        "placed vis_key `{sub_world_name}` missing from top-level bodies"
+    );
+
+    let inner_node = sub_children
+        .iter()
+        .find(|n| n["kind"] == "component" && n["label"].as_str().is_some_and(|l| l.starts_with("InnerPart")))
+        .unwrap_or_else(|| panic!("missing nested InnerPart occurrence in {sub_children:?}"));
+    let inner_children = inner_node["children"].as_array().unwrap();
+    assert_eq!(find_child(inner_children, "Origin")["children"].as_array().unwrap().len(), 7);
+    let inner_bodies = find_child(inner_children, "Bodies");
+    assert_eq!(inner_bodies["children"].as_array().unwrap()[0]["label"], "InnerPin");
+
+    // Hiding the placed body via browser.visibility updates browser_tree visible state.
+    let hide_sub = http_post_json(
+        addr,
+        "/api/v1/execute",
+        None,
+        &json!({"command": "browser.visibility", "params": {"items": [sub_world_name], "visible": false}}),
+        &[],
+    );
+    assert_eq!(hide_sub.status, 200, "{}", hide_sub.text());
+    let state_hidden = http_get(addr, "/api/v1/state", None, &[]).json();
+    let sub_node_after = state_hidden["browser_tree"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kind"] == "component" && n["label"].as_str().is_some_and(|l| l.starts_with("SubPart")))
+        .unwrap();
+    let sub_bodies_after = find_child(sub_node_after["children"].as_array().unwrap(), "Bodies");
+    assert_eq!(sub_bodies_after["children"][0]["visible"], false);
 }
 
 #[test]
