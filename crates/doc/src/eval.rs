@@ -12766,7 +12766,9 @@ pub(crate) struct HoleSpot<'a> {
 
 fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::SolvedSketch, limit: usize) -> Vec<HoleSpot<'a>> {
     // Two ids of one point (a point merged into another keeps its id through its curve, #24862)
-    // drill one hole, under the first id.
+    // drill one hole, in the place of the first id. It is named after the point's own id when the
+    // list holds it, as before such ids were read, so references to its faces still find them.
+    let listed: std::collections::BTreeSet<&str> = points.ids.iter().map(String::as_str).collect();
     let mut drilled = std::collections::BTreeSet::new();
     let mut spots: Vec<_> = points
         .ids
@@ -12774,7 +12776,8 @@ fn sketch_hole_spots<'a>(points: &'a crate::SketchPoints, sketch: &crate::Solved
         .filter_map(|id| {
             let i = sketch.sketch.resolve_point(id).filter(|i| drilled.insert(*i))?;
             let p = sketch.sketch.points.get(i)?;
-            Some(HoleSpot { at: sketch.plane.to_world(p.pos), point: Some(id) })
+            let name = listed.get(p.id.as_str()).copied().unwrap_or(id.as_str());
+            Some(HoleSpot { at: sketch.plane.to_world(p.pos), point: Some(name) })
         })
         .take(limit)
         .collect();
