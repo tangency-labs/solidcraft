@@ -1643,7 +1643,7 @@ impl Model {
                 if digest == 0 {
                     return Err(bad("saved model: import heals"));
                 }
-                if heal && let Some((_, step_digest)) = import_digests.steps.get(&id) {
+                if heal && let Some((_, step_digest, _)) = import_digests.steps.get(&id) {
                     import_digests.heals.insert(id, (*step_digest, ImportHeal::Digest(digest)));
                 }
             }

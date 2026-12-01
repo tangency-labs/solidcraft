@@ -2089,6 +2089,7 @@ impl SolveApp {
         self.session.set_validation(self.preferences.validation);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
+        dialogs_library::sync(&mut self.session, &self.preferences);
         if id == "timeline.play" {
             let reply = self.session.execute(id, &params).map_err(|e| e.to_string())?;
             let action = serde_json::from_value(reply["action"].clone()).map_err(|e| e.to_string())?;
@@ -4262,6 +4263,10 @@ impl SolveApp {
 
     /// Everything shown as selected, including the Assistant's temporary highlights.
     pub fn highlighted(&self) -> Vec<solidcraft_engine::Sel> {
+        // A colour previewed on the picked objects shows as it is, not under the selection's blue.
+        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live) {
+            return Vec::new();
+        }
         let mut v = self.session.selection.clone();
         if joint_handles::began_on(self).is_some() {
             // While dragging a Move handle on the GPU motion table, sub-body highlights
@@ -4475,6 +4480,14 @@ impl SolveApp {
         }
     }
 
+    /// Say why an opened design kept its saved linked bodies.
+    pub(crate) fn say_link_open_warning(&mut self, result: &Value) {
+        if let Some(warning) = result.get("link_warning").and_then(Value::as_str) {
+            let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+            self.set_status(language.format("document.link_warning", &[("warning", warning)]), false);
+        }
+    }
+
     /// Say what a design's signature check found (a `doc.open {verify: true}` or `file.verify`).
     pub(crate) fn say_signature(&mut self, result: &serde_json::Value) {
         let Some(signature) = result.get("signature") else { return };
@@ -4562,6 +4575,7 @@ impl SolveApp {
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
+        self.say_link_open_warning(&r);
         Ok(())
     }
 

@@ -878,6 +878,9 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    if reply.get("link_warning").is_some() {
+        return None;
+    }
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
         Some(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")))
@@ -1384,8 +1387,19 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
     let strip_rect = Rect::from_min_max(pos2(x, r.top()), r.right_bottom());
     let rows = BarRows::cached(app, ui);
     let mut heads = Vec::new();
+    let mut tails = Vec::new();
     let out = {
-        let mut steps = BarSteps { app: &mut *app, history: &history, strip: &strip, rows: &rows, reveal, marker, marker_view, heads: &mut heads };
+        let mut steps = BarSteps {
+            app: &mut *app,
+            history: &history,
+            strip: &strip,
+            rows: &rows,
+            reveal,
+            marker,
+            marker_view,
+            heads: &mut heads,
+            tails: &mut tails,
+        };
         history_bar::strip(ui, &bar, r, strip_rect, ("history_strip", history.within), &mut steps)
     };
     crate::semantic_content::set_timeline_feature_hover(app, out.hovered);
@@ -1425,11 +1439,13 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
                 let _ = app.run_heavy("timeline.roll_to", if slot >= n { json!({}) } else { json!({ "position": slot }) });
             }
             // Crossing the marker rolls the feature back or forward, in the same step.
-            // Dropped on an open folder's chip or past it, a feature may join it at its start.
+            // Dropped on an open folder's chip or past it, a feature may join it at its start; in
+            // its tray right of its last feature, at its end (#24332).
             history_bar::Action::Reorder { step, slot, before } => {
                 let x = ui.input(|i| i.pointer.hover_pos()).map_or(f32::NEG_INFINITY, |p| p.x);
                 let past: Vec<u64> = heads.iter().filter(|(_, left)| *left <= x).map(|(id, _)| *id).collect();
-                crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n), &past);
+                let within: Vec<u64> = tails.iter().filter(|(_, right)| x <= *right).map(|(id, _)| *id).collect();
+                crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n), &past, &within);
             }
         }
     }
@@ -1465,6 +1481,8 @@ struct BarSteps<'a> {
     marker_view: usize,
     /// Each open folder's id and its chip's left edge, as drawn.
     heads: &'a mut Vec<(u64, f32)>,
+    /// Each open folder's id and its tray's right edge, as drawn.
+    tails: &'a mut Vec<(u64, f32)>,
 }
 
 impl history_bar::Contents for BarSteps<'_> {
@@ -1489,6 +1507,8 @@ impl history_bar::Contents for BarSteps<'_> {
             .chain(app.dialog.as_ref().map(|dialog| dialog.items()).unwrap_or_default().iter().filter_map(feature_of))
             .collect();
         let editing = crate::timeline_scope::focus(app).unwrap_or(0);
+        // The open runs and folders the entries are in, innermost last: a folder's id, a run's none.
+        let mut open: Vec<Option<u64>> = Vec::new();
         for entry in history.entries.iter().copied() {
             let i = match entry {
                 crate::timeline_fold::Entry::Feature(i) => i,
@@ -1496,6 +1516,9 @@ impl history_bar::Contents for BarSteps<'_> {
                     let rect = s.chip(group.start, group.end, group.open, group.depth, |ui, p, at| {
                         crate::timeline_fold::group_chip(app, ui, p, at, &group, history, strip)
                     });
+                    if group.open {
+                        open.push(None);
+                    }
                     let holds = self.reveal.is_some_and(|k| group.start <= k && k < group.end && (!group.open || group.component == editing));
                     if reveal_once(s.ui(), &mut self.reveal, holds, rect, egui::Align::Min) {
                         app.tree.timeline_reveal = None;
@@ -1508,6 +1531,7 @@ impl history_bar::Contents for BarSteps<'_> {
                     });
                     if folder.open {
                         self.heads.push((folder.id, rect.left()));
+                        open.push(Some(folder.id));
                     }
                     let holds = self.reveal.is_some_and(|k| folder.start <= k && k < folder.end && !folder.open);
                     if reveal_once(s.ui(), &mut self.reveal, holds, rect, egui::Align::Min) {
@@ -1522,7 +1546,10 @@ impl history_bar::Contents for BarSteps<'_> {
                     continue;
                 }
                 crate::timeline_fold::Entry::End(_) => {
-                    s.end_tray();
+                    let right = s.end_tray();
+                    if let (Some(Some(id)), Some(right)) = (open.pop(), right) {
+                        self.tails.push((id, right));
+                    }
                     continue;
                 }
             };
@@ -2040,6 +2067,7 @@ mod tests {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
             body_name_template: None,
+            body_name_start: None,
             features: Vec::new(),
             bodies: Vec::new(),
             placements: Vec::new(),
@@ -2059,6 +2087,7 @@ mod tests {
                 start: None,
                 start_fraction: None,
                 follow_frame: true,
+                from_seed: true,
                 skip: Vec::new(),
                 skip_members: Vec::new(),
             },
@@ -4208,6 +4237,34 @@ mod tests {
         h.settle();
         assert_eq!(order(&h), ["B", "D", "A", "C"]);
         assert!(folder_names(&h, &[("One", &["A", "C"])]), "dropped left of the folder, it stays out: {:?}", folders(&h));
+    }
+
+    /// A feature dropped on the right half of an open folder's last feature, inside its tray,
+    /// joins the folder at its end; dropped past the tray, before the next feature, it stays out
+    /// (#24332).
+    #[test]
+    fn a_feature_dropped_after_an_open_folders_last_feature_joins_it_at_its_end() {
+        use crate::scenario::handle_at;
+        let mut h = boxes(&["A", "B", "C", "D", "E"]);
+        assert_eq!(h.call("ui.prefs", json!({"history_bar_groups": true}))["ok"], true);
+        h.app.run("timeline.group", json!({"name": "Mid", "features": ["B", "C"]})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "timeline-folder-chip:Mid"}})).unwrap();
+        let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+
+        // Past the tray, on D's left half: after the folder, as before.
+        let (d, e) = (handle_at("timeline:D").unwrap(), handle_at("timeline:E").unwrap());
+        h.step(&json!({"drag": [[e.x, e.y], [d.x - 12.0, d.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "C", "E", "D"]);
+        assert!(folder_names(&h, &[("Mid", &["B", "C"])]), "dropped past the tray, it stays out: {:?}", folders(&h));
+
+        // On C's right half, inside the tray: last in the folder.
+        let (c, d) = (handle_at("timeline:C").unwrap(), handle_at("timeline:D").unwrap());
+        h.step(&json!({"drag": [[d.x, d.y], [c.x + 12.0, c.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "C", "D", "E"]);
+        assert!(folder_names(&h, &[("Mid", &["B", "C", "D"])]), "dropped after the last feature in the tray, it joins it: {:?}", folders(&h));
     }
 
     /// An assembly's STEP file (here one cylinder placed twice) shows as one folded chip named

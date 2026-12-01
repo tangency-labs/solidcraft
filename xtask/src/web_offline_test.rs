@@ -759,10 +759,12 @@ const API_TEST: &str = r#"(async () => {
         const imported = await app.execute('parameters.import', {path: sharedPath});
         check(imported.imported.includes('newer_value'), 'save completion preserves the newer virtual file');
     }
+    // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
+    await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
-    await app.execute('file.save', {path: '/upload/linked-part.sc'});
+    await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
-    const linked = await app.execute('component.insert_design', {path: '/upload/linked-part.sc'});
+    const linked = await app.execute('component.insert_design', {path: '/opfs/linked-part.sc'});
     // The browser's persistence promise controls when Save can acknowledge this revision.
     const handle = FileSystemFileHandle.prototype;
     const createWritable = handle.createWritable;
@@ -823,8 +825,8 @@ const API_TEST: &str = r#"(async () => {
     check(!(await app.request('document.export')).dirty, 'successful OPFS save acknowledges its design');
     const links = await app.execute('component.links');
     check(links.links[0].found === true, 'linked part is found in browser storage');
-    check(links.links[0].path === '../upload/linked-part.sc', 'assembly stores a relative link');
-    check(links.links[0].file === '/upload/linked-part.sc', 'relative link resolves to a browser storage key');
+    check(links.links[0].path === 'linked-part.sc', 'assembly stores a relative link');
+    check(links.links[0].file === '/opfs/linked-part.sc', 'relative link resolves to a browser storage key');
     await app.request('ui.menu', {x: 200, y: 300, target: {type: 'occurrence', path: [linked.occurrence]}});
     let menu;
     for (let frame = 0; frame < 120; frame++) {
@@ -1140,8 +1142,8 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
     server.release();
-    // Usable: no page of v5 starts its app, so a real build's compute worker isn't kept yet.
-    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["usable"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
+    // The app and its Forms worker are one wasm (#24433), so a finished download is a complete build.
+    wait_for(&mut cdp, &state_js, "v5's download is finished, not dropped", |s| s["complete"].as_array().is_some_and(|c| c.contains(&json!(name5))))?;
     cdp.eval(update)?;
     wait_for(&mut cdp, &state_js, "the worker keeps build v6", keeps(5))?;
     step("overlapping downloads: v6 starts; v5's worker still finishes its own; v6 takes over", t);

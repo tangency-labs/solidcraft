@@ -21,6 +21,7 @@ pub(crate) const MARKER_RADIUS: f32 = 7.0;
 struct Key {
     session: u64,
     revision: u64,
+    editing: Option<u64>,
     component: u64,
     frame: [[f64; 4]; 4],
     command: &'static str,
@@ -32,6 +33,7 @@ impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
         self.session == other.session
             && self.revision == other.revision
+            && self.editing == other.editing
             && self.component == other.component
             && self.frame == other.frame
             && self.command == other.command
@@ -61,10 +63,12 @@ fn key_for_dialog(app: &SolveApp, dialog: &Dialog) -> Option<Key> {
     }
     let (command, params) = crate::dialogs::pattern_skip_params(app, dialog)?;
     let session = &app.session;
-    let component = dialog.editing.and_then(|(id, _)| session.doc.feature(id)).map_or(session.active_component, |feature| feature.component);
+    let editing = dialog.editing.map(|(id, _)| id);
+    let component = editing.and_then(|id| session.doc.feature(id)).map_or(session.active_component, |feature| feature.component);
     Some(Key {
         session: session.uid,
         revision: session.revision,
+        editing,
         component,
         frame: crate::dialogs::feature_frame(session, component),
         command,
@@ -79,7 +83,7 @@ fn cache_for_dialog<'a>(app: &'a SolveApp, dialog: &Dialog) -> Option<&'a Cache>
 }
 
 fn compute(key: Key, session: solidcraft_engine::Session) -> Cache {
-    match session.pattern_marker_info(key.command, &key.params) {
+    match session.pattern_marker_info_for_edit(key.command, &key.params, key.editing) {
         Ok(PatternMarkerInfo { groups, markers, unavailable_members }) => {
             let labels = marker_labels(&session.doc, &key.params, &markers);
             Cache { key, groups, markers, labels, unavailable_members, error: None }

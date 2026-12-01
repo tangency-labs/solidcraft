@@ -59,5 +59,12 @@
   "prefs.viewport": "Área de visualização",
   "prefs.wheel": "Roda",
   "prefs.wheel_trackpad": "Roda e trackpad",
-  "prefs.zoom_toward_cursor": "Zoom, em direção ao cursor"
+  "prefs.zoom_toward_cursor": "Zoom, em direção ao cursor",
+  "ui.colour_vision": "Visão das cores",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Modo",
+  "ui.colour_vision_off": "Desativado",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

@@ -140,7 +140,8 @@ pub fn pattern_member_catalogue(
     placements: &[Vec<u64>],
 ) -> Result<crate::PatternCatalogue> {
     let vals = doc.evaluation_values();
-    let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, features, bodies, placements)?;
+    let sources = super::PatternSources { features, bodies, placements, seed: None };
+    let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
     const MAX_CHOICES: usize = 100_000;
