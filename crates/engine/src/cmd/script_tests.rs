@@ -438,8 +438,17 @@ fn a_form_replays_from_its_script_and_its_inspect_result() {
     run(&mut s, "form.prototype.create", json!({"primitive": "box", "dimensions": [40, 40, 40], "segments": [1, 1, 1]}));
     run(&mut s, "form.prototype.commit", json!({"tolerance": 0.02}));
     assert!(volume(&mut s) > 0.0, "the Form makes a body");
-    let mut t = replay(&script(&mut s));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
     same(&mut s, &mut t);
+
+    // A Form step without its cage is still refused, and adds nothing.
+    let step = sc["commands"].as_array().unwrap().iter().find(|c| c["command"] == "timeline.add").unwrap();
+    let mut broken = step["params"]["feature"].clone();
+    broken["definition"] = json!({});
+    let mut v = Session::default();
+    assert!(v.execute("timeline.add", &json!({"feature": broken})).is_err());
+    assert!(v.doc.features.is_empty());
 
     let name = s.doc.features[0].name.clone();
     let inspected = run(&mut s, "timeline.inspect", json!({"feature": name}));
