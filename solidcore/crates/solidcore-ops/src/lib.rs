@@ -138,6 +138,7 @@ pub mod round_face;
 pub mod ruled_strip;
 pub mod scan_align;
 pub mod section_corners;
+pub mod section_reach;
 pub mod session;
 pub mod shaft_spline;
 pub mod sketch_arc;
