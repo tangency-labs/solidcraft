@@ -6000,7 +6000,11 @@ fn a_closed_shell_of_a_rounded_notched_spline_prism_names_its_refusal() {
             matches!(
                 e,
                 Error::OffsetRefused { ref why, .. }
-                    if !matches!(why, crate::OffsetRefusal::Phrase { defect: true, .. })
+                    if !matches!(
+                        why,
+                        crate::OffsetRefusal::Phrase { defect: true, .. }
+                            | crate::OffsetRefusal::Unsound { .. }
+                    )
             ) || matches!(
                 e,
                 Error::WallFolds { .. } | Error::WallsTouch | Error::NoRoom
