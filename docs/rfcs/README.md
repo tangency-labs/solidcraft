@@ -17,3 +17,4 @@ A Draft is discussed in the pull request that adds it. Once accepted, the work i
 | [0021](0021-cadmpeg-boundary.md) | cadmpeg behind one boundary, STEP ours | Draft |
 | [0022](0022-pdm-requirements.md) | PDM requirements: what people need from data management in and around SolidCraft | Draft |
 | [0023](0023-manufacturing-intent.md) | Manufacturing intent: add things to the model without changing it, starting with print bridges | Draft |
+| [0024](0024-error-model.md) | solidcore's error model: typed causes, stable kinds, a remedy, one public ops error | Draft |

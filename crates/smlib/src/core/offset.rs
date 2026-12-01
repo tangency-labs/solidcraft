@@ -124,7 +124,9 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
     let open = picked_faces(CALL, body, points, tolerance)?;
     let w = working_copy(CALL, body)?;
     let order = w.own_order();
-    match ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::shell(&w, &order, &open, thickness)) {
+    match ops_as(CALL, &[("brep", body)], offset_error, || {
+        solidcore_ops::offset::shell_with(&w, &order, &open, thickness, solidcore_ops::Contract::Closed)
+    }) {
         Ok(()) => Ok(w),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
         // came in, so its faces are the body's

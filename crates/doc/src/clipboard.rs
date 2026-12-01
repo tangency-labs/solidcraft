@@ -326,6 +326,18 @@ fn remap_plane(
     Ok(())
 }
 
+/// A plane attached to a face of body `old`, with the body's name `new` in it. `None` for any
+/// other plane.
+pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Option<PlaneRef> {
+    let anchor = crate::face_anchor::plane_face_anchor(plane).filter(|anchor| anchor.target.body == old)?;
+    // An attachment is remapped with its producer, which a rename keeps.
+    let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+    let bodies = BTreeMap::from([(old.to_string(), new.to_string())]);
+    let mut plane = plane.clone();
+    remap_plane(&mut plane, &ids, &bodies, 0, PlacementRemap::InPlace).ok()?;
+    Some(plane)
+}
+
 /// Map the selected occurrences inside the copied subtree through the destination's ancestors.
 /// A reference may keep a valid external placement in the same document.
 fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacements<'_>>, keep_external: bool) -> crate::Result<()> {
