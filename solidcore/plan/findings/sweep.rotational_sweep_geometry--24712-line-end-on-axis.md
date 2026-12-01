@@ -65,5 +65,16 @@ the fixtures. Each `near_axis` row now equals the `disc_*` row of the same line 
 | `gen0075` | 231 | 231 | 56792.068299 | 56792.068213 |
 
 `gen0249` loses the same block as the `near_axis` rows (a trim circle of a small radius).
-`gen0075` moves by 1.5e-9 relative; its inputs were not traced. `near_axis_in_tol_*_quarter`
-did not move: main's side-curve test already dropped the arc of radius 5e-7 there.
+`gen0075` moves by 1.5e-9 relative. Traced at 150b96c8c9: a line swept 0.001 degrees about an
+axis along y, B-rep tolerance 1e-4, so `eps` 1e-4. Its start, and that end's vertex, lie 9.42e-6
+from the axis, in the plane square to the axis through the base point, so the start's foot on the
+axis is the base point. The sweep takes that vertex as on the axis (it sweeps no arc), and the
+new cone has its apex at that foot, as for a line started on the axis; on main the apex was
+where the line, continued, meets the axis, not at the foot. The line and the cone near that end
+move by at most 9.42e-6, which fits the first block sum's change of 8.6e-5. `n` stays 231, the
+count of the rows started on the axis, before and after: on main no trim arc of radius 9.42e-6
+(1.6e-10 long over 0.001 degrees) was recorded either. The moved start stays 9.42e-6 from its vertex,
+within `eps`, so the guard of 8794b4cfa6 keeps the move.
+
+`near_axis_in_tol_*_quarter` did not move: main's side-curve test already dropped the arc of
+radius 5e-7 there.
