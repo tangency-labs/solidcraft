@@ -267,13 +267,7 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     let touches = |profile: &solidcraft_sketch::Profile| profile.outer_curves.iter().any(|id| stored.contains(id.as_str()));
     // 1. The loop alone still closes: take the pieces of the region it bounds.
     if stored.iter().all(|id| drawn(id)) {
-        let mut alone = sketch.clone();
-        for curve in &mut alone.curves {
-            if !stored.contains(curve.id.as_str()) {
-                curve.construction = true;
-            }
-        }
-        let loops = solidcraft_sketch::find_profiles(&alone);
+        let loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
         if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
             && let Some(region) = loops.get(index).map(|profile| &profile.region)
         {
@@ -368,16 +362,25 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
                         Err(error) => {
                             // Twins a change made (#23291): the curves bound several profiles
                             // now, and the sides saved with the loop name the one picked.
+                            let saved = saved_sides(loops, sides, k);
                             if matches!(error, solidcraft_sketch::CurvePick::Ambiguous(_))
-                                && let Some(index) = saved_sides(loops, sides, k).and_then(|sided| sided_twin(ss, sided))
+                                && let Some(index) = saved.and_then(|sided| sided_twin(ss, sided))
                             {
                                 if !indices.contains(&index) {
                                     indices.push(index);
                                 }
                                 continue;
                             }
+                            // A curve now cuts the region the saved sides name: its pieces, together.
+                            let pieces = || {
+                                let want = saved?.iter().map(|sided| (sided.curve.as_str(), sided.side)).collect();
+                                sided_pieces(ss, &want)
+                            };
                             let fallback = match (&error, notes.as_deref_mut()) {
-                                (solidcraft_sketch::CurvePick::Missing, Some(notes)) => fallback_loop(ss, curves).map(|found| (found, notes)),
+                                (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
+                                    fallback_loop(ss, curves).or_else(pieces).map(|found| (found, notes))
+                                }
+                                (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => pieces().map(|found| (found, notes)),
                                 _ => None,
                             };
                             let Some(((found, note), notes)) = fallback else {
@@ -726,6 +729,64 @@ fn sided_twin(ss: &SolvedSketch, sided: &[SidedCurve]) -> Option<usize> {
     }
 }
 
+/// `sketch` with every curve but those `keep` names turned to construction: the regions those
+/// curves alone bound.
+fn alone_sketch(sketch: &solidcraft_sketch::Sketch, keep: impl Fn(&str) -> bool) -> solidcraft_sketch::Sketch {
+    let mut alone = sketch.clone();
+    for curve in &mut alone.curves {
+        if !keep(curve.id.as_str()) {
+            curve.construction = true;
+        }
+    }
+    alone
+}
+
+/// The pieces a sided pick's region was cut into, with a note saying so: when the curves of
+/// `want` are all still drawn and alone bound one region on those sides, every profile inside it
+/// that touches one of them (islands inside it stay holes, as for [`fallback_loop`]'s step 1).
+/// Together they are the region that was picked, even when no piece touches every saved curve; a
+/// piece on the other side of a saved curve lies outside it and is never taken. `None` when the
+/// curves alone bound no such region, or several, or no profile lies inside it.
+fn sided_pieces(ss: &SolvedSketch, want: &std::collections::BTreeMap<&str, CurveSide>) -> Option<(Vec<usize>, String)> {
+    let sketch = &ss.sketch;
+    if want.is_empty() || want.len() > 512 || ss.profiles.len() > 10_000 {
+        return None;
+    }
+    let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
+    if !want.keys().all(|id| drawn(id)) {
+        return None;
+    }
+    let alone = alone_sketch(sketch, |id| want.contains_key(id));
+    let loops = solidcraft_sketch::find_profiles(&alone);
+    let same = |found: &std::collections::BTreeMap<String, CurveSide>| {
+        found.len() == want.len() && found.iter().all(|(id, side)| want.get(id.as_str()) == Some(side))
+    };
+    let mut regions = loops.iter().filter(|profile| curve_sides(&alone, profile).is_some_and(|found| same(&found)));
+    let region = regions.next()?;
+    if regions.next().is_some() {
+        return None;
+    }
+    let pieces: Vec<usize> = ss
+        .profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| {
+            profile.outer_curves.iter().any(|id| want.contains_key(id.as_str())) && region.contains(profile.region.interior_point())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if pieces.is_empty() {
+        return None;
+    }
+    let note = format!(
+        "the profile of {} that lies {} is cut by another curve now; using the {} pieces inside it",
+        ss.name,
+        sided_names(want),
+        pieces.len()
+    );
+    Some((pieces, note))
+}
+
 fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
     let side = |side: &CurveSide| match side {
         CurveSide::Inside => "inside",
@@ -738,10 +799,11 @@ fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
 
 /// The profiles saved by the sides of their curves ([`ProfileSel::SidedCurves`]). Each saved loop
 /// takes the one profile with the same curves on the same sides. When there is none (the
-/// regions changed) and `notes` is given (evaluating a feature), the profile that shares the most
-/// of the saved curves on the same sides, at least half of them, and lies on the other side of
-/// none; of those, the one with the fewest curves the loop did not have. A tie is an error. Two
-/// loops that land in one profile take it once.
+/// regions changed) and `notes` is given (evaluating a feature), the pieces a curve cut the saved
+/// region into, when the saved curves alone still bound it ([`sided_pieces`]); otherwise the
+/// profile that shares the most of the saved curves on the same sides, at least half of them, and
+/// lies on the other side of none; of those, the one with the fewest curves the loop did not have.
+/// A tie is an error. Two loops that land in one profile take it once.
 fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
     use std::collections::BTreeMap;
     if loops.is_empty() || loops.len() > MAX_SELECTIONS || ss.profiles.len() > 10_000 {
@@ -762,6 +824,16 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option
             [] => {
                 let lost = || DocError::Unknown(format!("profile {} in {}", sided_names(&want), ss.name));
                 let Some(notes) = notes.as_deref_mut() else { return Err(lost()) };
+                // A curve now cuts the region: its pieces, together.
+                if let Some((pieces, note)) = sided_pieces(ss, &want) {
+                    notes.push(note);
+                    for index in pieces {
+                        if !indices.contains(&index) {
+                            indices.push(index);
+                        }
+                    }
+                    continue;
+                }
                 let (index, shared) = sided_fallback(&sides, &want).ok_or_else(lost)?;
                 notes.push(format!(
                     "no profile of {} lies {} any more; using the profile that lies the same way on {shared} of those {} curves",
