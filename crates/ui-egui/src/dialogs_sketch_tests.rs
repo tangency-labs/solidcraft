@@ -1451,3 +1451,25 @@ fn project_and_intersect_dialogs_follow_palette_line_mode_changes() {
         assert!(sk.curves.iter().all(|c| !c.construction), "{cmd}: Normal mode produces normal curves");
     }
 }
+
+/// Centerline mode still turns projected lines into centerlines (#9945), although the Project
+/// dialog always sends its Construction checkbox.
+#[test]
+fn project_in_centerline_mode_makes_centerlines() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":10})).unwrap();
+    crate::sketch_palette::set_mode(&mut h.app, 2);
+    h.app.session.selection = vec![Sel::Body { name: "Plate".into() }];
+    h.app.start("sketch.project");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+
+    let sketch = h.app.session.active_sketch.expect("Project leaves the sketch active");
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(!sk.curves.is_empty(), "projected curves exist");
+    assert!(sk.curves.iter().all(|c| c.centerline), "Centerline mode makes the projected lines centerlines: {:?}", sk.curves);
+    crate::sketch_palette::set_mode(&mut h.app, 0);
+}
