@@ -3732,6 +3732,7 @@ mod tests {
             ComposerOutcome {
                 height: 0.0,
                 send_clicked: false,
+                mic_clicked: false,
                 stop_clicked: false,
                 enter: true,
                 steer: true,
