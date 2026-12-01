@@ -20,7 +20,8 @@ use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 use crate::sheet::FaceRole;
 
 use crate::sheet::FlatWork;
-use crate::sheet_surface::Piece;
+use crate::sheet_surface::{ConvertedEdge, Piece, PieceSource, RegionOrigins, charge_sources, split_sources, union_sources};
+use crate::sheet_surface_perforation::ModelledHole;
 use crate::{DocError, Result};
 
 /// How many times along a folded edge it is sampled, to tell a line or an arc.
@@ -53,25 +54,42 @@ type Run = Vec<Seg2>;
 
 /// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
 /// one smooth curve is two.
-fn runs(segs: &[Seg2]) -> Vec<Run> {
+fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Option<Vec<ConvertedEdge>>)> {
+    let source = if charge_sources(work, source, 2, false) { source } else { &[] };
     let free = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
     let smooth = |a: &Seg2, b: &Seg2| free(a) && free(b) && a.end_tangent().dot(b.start_tangent()) > 1.0 - 1e-9;
     let n = segs.len();
     let joins = |i: usize| segs.get((i + n - 1) % n).zip(segs.get(i)).is_some_and(|(a, b)| smooth(a, b));
     let Some(first) = (0..n).find(|i| !joins(*i)) else {
         let (head, tail) = segs.split_at(n / 2);
-        return [head, tail].into_iter().filter(|r| !r.is_empty()).map(<[Seg2]>::to_vec).collect();
+        return [(head, 0), (tail, n / 2)]
+            .into_iter()
+            .filter(|(r, _)| !r.is_empty())
+            .map(|(r, start)| {
+                let tags = (start..start + r.len()).map(|k| source.get(k).cloned().flatten()).collect::<Vec<_>>();
+                (r.to_vec(), union_sources(&tags, work))
+            })
+            .collect();
     };
     let mut out: Vec<Run> = Vec::new();
+    let mut tags: Vec<Vec<Option<Vec<ConvertedEdge>>>> = Vec::new();
     for k in 0..n {
         let i = (first + k) % n;
         let Some(seg) = segs.get(i) else { continue };
         match out.last_mut() {
-            Some(run) if k > 0 && joins(i) => run.push(*seg),
-            _ => out.push(vec![*seg]),
+            Some(run) if k > 0 && joins(i) => {
+                run.push(*seg);
+                if let Some(row) = tags.last_mut() {
+                    row.push(source.get(i).cloned().flatten());
+                }
+            }
+            _ => {
+                out.push(vec![*seg]);
+                tags.push(vec![source.get(i).cloned().flatten()]);
+            }
         }
     }
-    out
+    out.into_iter().zip(tags).map(|(run, tags)| (run, union_sources(&tags, work))).collect()
 }
 
 /// The point of a run `s` along it, from its start (0) to its end (1), each of its segments an
@@ -91,6 +109,10 @@ struct Cell {
     /// Loops its faces leave open with no wall: a bead's footprint, closed by the bead's own
     /// faces.
     open: Vec<Vec<Seg2>>,
+    origins: RegionOrigins,
+    /// The holes of perforations cut into the solid through it (#732), by their place in the
+    /// list the solid is built with: each touches nothing else, so it has walls of its own.
+    perforations: Vec<usize>,
 }
 
 impl Cell {
@@ -110,18 +132,21 @@ struct Folded<'a> {
 
 /// The folded solid of a developed sheet `t` thick: each of its flat's `pieces` (see
 /// [`crate::sheet_surface::pieces`]), carried into space by `fold`, with its `forms` (beads):
-/// each one's footprint left open in its panel's cell and its own faces sewn in; and the name
-/// `name` gives each face of it, by the piece and the part of it the face was made for.
+/// each one's footprint left open in its panel's cell and its own faces sewn in; with the holes
+/// of its perforations cut into the solid (`perforations`, #732) through their panels; and the
+/// name `name` gives each face of it, by the piece and the part of it the face was made for.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solid(
     dev: &Development,
     fold: &Fold,
     t: f64,
-    pieces: &[(Piece, Region2)],
+    pieces: PieceSource<'_>,
     forms: &[crate::sheet_surface_bead::Form],
+    perforations: &[ModelledHole],
     work: &mut FlatWork,
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
-    solid_of(&Folded { dev, fold: Some(fold), flat: None, t }, pieces, forms, work, name)
+    solid_of(&Folded { dev, fold: Some(fold), flat: None, t }, pieces, forms, perforations, work, name)
 }
 
 /// [`solid`] laid flat in the plane of the frame `flat` (the flat's): each piece a face of its own
@@ -133,23 +158,25 @@ pub(crate) fn solid_flat(
     dev: &Development,
     flat: Rigid3,
     t: f64,
-    pieces: &[(Piece, Region2)],
+    pieces: PieceSource<'_>,
+    perforations: &[ModelledHole],
     work: &mut FlatWork,
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
-    solid_of(&Folded { dev, fold: None, flat: Some(flat), t }, pieces, &[], work, name)
+    solid_of(&Folded { dev, fold: None, flat: Some(flat), t }, pieces, &[], perforations, work, name)
 }
 
-/// The solid of `pieces` where `f` carries them, with `forms` (see [`solid`]).
+/// The solid of `pieces` where `f` carries them, with `forms` and `perforations` (see [`solid`]).
 fn solid_of(
     f: &Folded<'_>,
-    pieces: &[(Piece, Region2)],
+    pieces: PieceSource<'_>,
     forms: &[crate::sheet_surface_bead::Form],
+    perforations: &[ModelledHole],
     work: &mut FlatWork,
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
     let t = f.t;
-    let mut cells = cells(pieces.to_vec(), work)?;
+    let mut cells = cells(pieces.geometry.to_vec(), pieces.origins, work)?;
     for form in forms {
         let centre = form.centre;
         let mine = |c: &Cell| {
@@ -160,13 +187,19 @@ fn solid_of(
         let cell = cells.iter_mut().find(|c| mine(c)).ok_or_else(|| DocError::Invalid("a bead lies on no panel of its sheet".into()))?;
         cell.open.push(form.open.clone());
     }
+    attach_perforations(&mut cells, perforations, work)?;
     for c in &mut cells {
-        c.outer = f.split_wide_roll_segs(c.piece, &c.outer);
-        for h in &mut c.holes {
-            *h = f.split_wide_roll_segs(c.piece, h);
+        (c.outer, c.origins.outer) = f.split_wide_roll_segs(c.piece, &c.outer, &c.origins.outer, work);
+        for (hi, h) in c.holes.iter_mut().enumerate() {
+            let tags = c.origins.holes.get(hi).cloned().unwrap_or_default();
+            let (geometry, tags) = f.split_wide_roll_segs(c.piece, h, &tags, work);
+            *h = geometry;
+            if let Some(slot) = c.origins.holes.get_mut(hi) {
+                *slot = tags;
+            }
         }
         for o in &mut c.open {
-            *o = f.split_wide_roll_segs(c.piece, o);
+            *o = f.split_wide_roll_segs(c.piece, o, &[], work).0;
         }
     }
     let near = |p: Vec2, q: Vec2| p.dist(q) < 1e-6;
@@ -191,17 +224,24 @@ fn solid_of(
     let mut names = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
         // Each run at both depths, once.
-        let runs: Vec<Vec<Run>> = c.loops().map(|l| runs(l)).collect();
+        let runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> =
+            c.loops().enumerate().map(|(li, l)| runs(l, c.origins.loop_at(li).unwrap_or(&[]), work)).collect();
         let edges: Vec<Vec<[EdgeSpec; 2]>> =
-            runs.iter().map(|l| l.iter().map(|r| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
+            runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
         let samples: Vec<Vec2> = c.loops().flatten().flat_map(|e| (0..SAMPLES).map(|k| e.point_at(k as f64 / SAMPLES as f64))).collect();
         let curved = c.loops().flatten().any(|e| !matches!(e, Seg2::Line { .. }));
         let center = c.outer.iter().map(Seg2::start).fold(Vec2::ZERO, |a, b| a + b) * (1.0 / c.outer.len().max(1) as f64);
+        // The holes of perforations cut into the solid: their runs and edges at both depths.
+        let holes: Vec<&ModelledHole> = c.perforations.iter().filter_map(|&k| perforations.get(k)).collect();
+        let hole_runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> = holes.iter().map(|h| self::runs(&h.outline.segs, &[], work)).collect();
+        let hole_edges: Vec<Vec<[EdgeSpec; 2]>> =
+            hole_runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
         // The face a thickness into the material (its loops as the flat's, about the normal
         // toward the material), and the surface (the other way round).
         for (side, depth, inside) in [(1, t, t * (1.0 - 1e-3)), (0, 0.0, t * 1e-3)] {
             let loops: Vec<Vec<EdgeSpec>> = edges
                 .iter()
+                .chain(&hole_edges)
                 .map(|l| -> Vec<EdgeSpec> {
                     let v = l.iter().filter_map(|pair| pair.get(side).cloned());
                     if side == 0 { v.rev().map(|e| e.reversed()).collect() } else { v.collect() }
@@ -214,7 +254,7 @@ fn solid_of(
         }
         // Walls along runs no other cell shares; none round an open loop.
         let walled = 1 + c.holes.len();
-        for (run, [bottom, top]) in runs.iter().take(walled).flatten().zip(edges.iter().take(walled).flatten()) {
+        for ((run, source), [bottom, top]) in runs.iter().take(walled).flatten().zip(edges.iter().take(walled).flatten()) {
             if let [e] = run.as_slice()
                 && shared(ci, c, e)?
             {
@@ -231,7 +271,24 @@ fn solid_of(
             let within = mid - Vec2::new(along.y, -along.x).normalized().unwrap_or_default() * 1e-3;
             let outward = pm - f.at(c.piece, within, t / 2.0)?;
             faces.push(FaceSpec { loops: vec![vec![bottom.clone(), up_b, top.reversed(), down_a]], surface, probe: Some((pm, outward)) });
-            names.push(name(c.piece, FaceRole::Wall { a, b, mid }));
+            names.push(name(c.piece, FaceRole::Wall { a, b, mid, source: source.clone() }));
+        }
+        // A perforation's hole touches nothing else: each of its runs has a wall.
+        for ((hole, runs), edges) in holes.iter().zip(&hole_runs).zip(&hole_edges) {
+            for (k, ((run, _), [bottom, top])) in runs.iter().zip(edges).enumerate() {
+                let (a, b) = (run_at(run, 0.0), run_at(run, 1.0));
+                let up_b = EdgeSpec::Line { a: f.at(c.piece, b, 0.0)?, b: f.at(c.piece, b, t)? };
+                let down_a = EdgeSpec::Line { a: f.at(c.piece, a, t)?, b: f.at(c.piece, a, 0.0)? };
+                let pm = f.at(c.piece, run_at(run, 0.5), t / 2.0)?;
+                // Out of the material is into the hole, toward its centre.
+                let outward = f.at(c.piece, hole.centre, t / 2.0)? - pm;
+                faces.push(FaceSpec {
+                    loops: vec![vec![bottom.clone(), up_b, top.reversed(), down_a]],
+                    surface: wall(bottom, top)?,
+                    probe: Some((pm, outward)),
+                });
+                names.push(name(c.piece, FaceRole::Perforation { feature: hole.feature, hole: hole.index, wall: k }));
+            }
         }
     }
     for form in forms {
@@ -250,6 +307,32 @@ fn solid_of(
     Ok((body, names))
 }
 
+/// Each hole of a perforation cut into the solid (#732) into the cell of its panel that holds its
+/// centre, by its place in `holes`. The field keeps its holes clear of the flat's edges, cut-outs
+/// and bends, and solidcore keeps them clear of the beads' footprints, so a hole touches nothing
+/// else of its cell. Work linear in the holes' edges.
+fn attach_perforations(cells: &mut [Cell], holes: &[ModelledHole], work: &mut FlatWork) -> Result<()> {
+    if holes.is_empty() {
+        return Ok(());
+    }
+    work.charge(holes.iter().map(|h| h.outline.segs.len()).sum::<usize>().saturating_mul(64))?;
+    // Each cell's outline and cut-outs once.
+    let outers: Vec<Loop2> = cells.iter().map(|c| Loop2 { segs: c.outer.clone() }).collect();
+    let cuts: Vec<Vec<Loop2>> = cells.iter().map(|c| c.holes.iter().map(|h| Loop2 { segs: h.clone() }).collect()).collect();
+    for (k, h) in holes.iter().enumerate() {
+        let on = |i: usize| cells.get(i).is_some_and(|c| c.piece == Piece::Panel(h.panel)) && outers.get(i).is_some_and(|o| o.contains(h.centre));
+        let found: Vec<usize> = (0..cells.len()).filter(|&i| on(i)).collect();
+        // Two cells of one panel: the one whose cut-outs leave the centre in its material.
+        let at = match found.as_slice() {
+            [i] => Some(*i),
+            _ => found.iter().copied().find(|&i| cuts.get(i).is_some_and(|g| !g.iter().any(|g| g.contains(h.centre)))),
+        };
+        let cell = at.and_then(|i| cells.get_mut(i)).ok_or_else(|| DocError::Invalid("a perforation hole lies on no panel of its sheet".into()))?;
+        cell.perforations.push(k);
+    }
+    Ok(())
+}
+
 /// The pieces as cells: edges shorter than the model's tolerance dropped (the sew welds their
 /// ends), and straight edges split where other cells' corners touch them, so that neighbors share
 /// whole edges. An arc of more than three quarters of a turn comes halved in the pieces
@@ -259,28 +342,61 @@ fn solid_of(
 /// Until the kernel (solidcore, #1597) sews edges that share only part of their length: keep
 /// every edge whole. That split is the kernel's limit, not the sheet's: it makes one edge of the
 /// flat two edges of the solid.
-fn cells(pieces: Vec<(Piece, Region2)>, work: &mut FlatWork) -> Result<Vec<Cell>> {
-    let clean = |l: Loop2| -> Vec<Seg2> { l.segs.into_iter().filter(|e| e.length() >= LINEAR_TOL).collect() };
+fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut FlatWork) -> Result<Vec<Cell>> {
+    let origins =
+        if charge_sources(work, origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 3, false) { origins } else { &[] };
+    let clean = |l: Loop2, tags: &[Option<Vec<ConvertedEdge>>]| {
+        let mut source = Vec::new();
+        let geometry = l
+            .segs
+            .into_iter()
+            .enumerate()
+            .filter(|(_, e)| e.length() >= LINEAR_TOL)
+            .map(|(k, e)| {
+                source.push(tags.get(k).cloned().flatten());
+                e
+            })
+            .collect::<Vec<_>>();
+        (geometry, source)
+    };
     let raw: Vec<Cell> = pieces
         .into_iter()
-        .filter_map(|(piece, r)| {
-            let outer = clean(r.outer);
-            (!outer.is_empty()).then(|| Cell {
-                piece,
-                outer,
-                holes: r.holes.into_iter().map(clean).filter(|h| !h.is_empty()).collect(),
-                open: Vec::new(),
-            })
+        .enumerate()
+        .filter_map(|(ri, (piece, r))| {
+            let source = origins.get(ri).cloned().unwrap_or_else(|| RegionOrigins::unknown(&r));
+            let (outer, outer_tags) = clean(r.outer, &source.outer);
+            (!outer.is_empty())
+                .then(|| Cell {
+                    piece,
+                    outer,
+                    holes: Vec::new(),
+                    open: Vec::new(),
+                    origins: RegionOrigins { outer: outer_tags, holes: Vec::new() },
+                    perforations: Vec::new(),
+                })
+                .map(|mut cell| {
+                    for (hi, h) in r.holes.into_iter().enumerate() {
+                        let (h, tags) = clean(h, source.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]));
+                        if !h.is_empty() {
+                            cell.holes.push(h);
+                            cell.origins.holes.push(tags);
+                        }
+                    }
+                    cell
+                })
         })
         .collect();
     let edges = raw.iter().map(|c| c.loops().map(Vec::len).sum::<usize>()).sum::<usize>();
     work.charge(edges.saturating_mul(edges).saturating_mul(4))?;
     let corners: Vec<Vec2> = raw.iter().flat_map(|c| c.loops().flatten().map(Seg2::start)).collect();
-    let split = |segs: &[Seg2]| -> Vec<Seg2> {
+    let mut split = |segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>]| {
         let mut v = Vec::with_capacity(segs.len());
-        for e in segs {
+        let mut tags = Vec::new();
+        for (k, e) in segs.iter().enumerate() {
+            let mut tag = source.get(k).cloned().flatten();
             let Seg2::Line { a, b } = *e else {
                 v.push(*e);
+                tags.push(tag);
                 continue;
             };
             let d = b - a;
@@ -295,19 +411,36 @@ fn cells(pieces: Vec<(Piece, Region2)>, work: &mut FlatWork) -> Result<Vec<Cell>
                 .collect();
             ts.sort_by(|x, y| x.total_cmp(y));
             ts.dedup_by(|x, y| (*x - *y).abs() * l < LINEAR_TOL);
+            if !ts.is_empty() {
+                tag = split_sources(&tag);
+            }
             let mut prev = a;
             for t in ts {
                 let q = a + d * t;
                 v.push(Seg2::Line { a: prev, b: q });
+                tags.push(if charge_sources(work, std::iter::once(&tag), 1, false) { tag.clone() } else { None });
                 prev = q;
             }
             v.push(Seg2::Line { a: prev, b });
+            tags.push(tag);
         }
-        v
+        (v, tags)
     };
     Ok(raw
         .iter()
-        .map(|c| Cell { piece: c.piece, outer: split(&c.outer), holes: c.holes.iter().map(|h| split(h)).collect(), open: Vec::new() })
+        .map(|c| {
+            let (outer, outer_tags) = split(&c.outer, &c.origins.outer);
+            let (holes, hole_tags) =
+                c.holes.iter().enumerate().map(|(hi, h)| split(h, c.origins.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]))).unzip();
+            Cell {
+                piece: c.piece,
+                outer,
+                holes,
+                open: Vec::new(),
+                origins: RegionOrigins { outer: outer_tags, holes: hole_tags },
+                perforations: Vec::new(),
+            }
+        })
         .collect())
 }
 
@@ -316,11 +449,22 @@ impl Folded<'_> {
     /// turn (`3π/2`) in half, so that its folded 3D arc keeps its ends well apart for three-point
     /// circle fitting (#21829; on a cone a 360° rim unfolds to less than 270° in the flat and is
     /// not caught by `sheet_surface::halved`).
-    fn split_wide_roll_segs(&self, piece: Piece, segs: &[Seg2]) -> Vec<Seg2> {
-        let Some(fold) = self.fold.filter(|_| self.flat.is_none()) else { return segs.to_vec() };
-        let (Piece::Panel(i) | Piece::Tab(_, i)) = piece else { return segs.to_vec() };
+    fn split_wide_roll_segs(
+        &self,
+        piece: Piece,
+        segs: &[Seg2],
+        source: &[Option<Vec<ConvertedEdge>>],
+        work: &mut FlatWork,
+    ) -> (Vec<Seg2>, Vec<Option<Vec<ConvertedEdge>>>) {
+        let source = if charge_sources(work, source, 3, false) { source } else { &[] };
+        let Some(fold) = self.fold.filter(|_| self.flat.is_none()) else {
+            return (segs.to_vec(), (0..segs.len()).map(|k| source.get(k).cloned().flatten()).collect());
+        };
+        let (Piece::Panel(i) | Piece::Tab(_, i)) = piece else {
+            return (segs.to_vec(), (0..segs.len()).map(|k| source.get(k).cloned().flatten()).collect());
+        };
         if fold.axis(i).is_none() {
-            return segs.to_vec();
+            return (segs.to_vec(), (0..segs.len()).map(|k| source.get(k).cloned().flatten()).collect());
         }
         let wide = |seg: &Seg2| -> bool {
             let mut prev: Option<f64> = None;
@@ -337,27 +481,34 @@ impl Folded<'_> {
             total.abs() > 1.5 * std::f64::consts::PI + 1e-6
         };
         let mut out = Vec::with_capacity(segs.len());
-        for &seg in segs {
+        let mut tags = Vec::new();
+        for (k, &seg) in segs.iter().enumerate() {
+            let tag = source.get(k).cloned().flatten();
             if wide(&seg) {
                 match seg {
                     Seg2::Arc { center, radius, start, sweep } => {
                         let half = sweep / 2.0;
                         out.push(Seg2::Arc { center, radius, start, sweep: half });
                         out.push(Seg2::Arc { center, radius, start: start + half, sweep: half });
+                        let tag = split_sources(&tag);
+                        tags.extend([tag.clone(), tag]);
                         continue;
                     }
                     Seg2::Line { a, b } => {
                         let mid = a.lerp(b, 0.5);
                         out.push(Seg2::Line { a, b: mid });
                         out.push(Seg2::Line { a: mid, b });
+                        let tag = split_sources(&tag);
+                        tags.extend([tag.clone(), tag]);
                         continue;
                     }
                     _ => {}
                 }
             }
             out.push(seg);
+            tags.push(tag);
         }
-        out
+        (out, tags)
     }
 
     fn bent(&self, zone: usize) -> Option<&Bent> {
