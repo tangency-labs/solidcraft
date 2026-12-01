@@ -251,7 +251,7 @@ pub struct OffsetExecutive {
     /// Not upstream: the faces of a local operation that move to surfaces of their own
     /// (the others keep theirs), for their neighbours' reach
     /// ([`super::reach::local_extension_reach`]).
-    moved_faces: Vec<FaceId>,
+    pub(super) moved_faces: Vec<FaceId>,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).

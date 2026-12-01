@@ -1351,6 +1351,165 @@ fn a_cones_top_moved_up_past_a_holes_reach_opens_the_hole_through_the_side() {
     b.to_record().unwrap();
 }
 
+/// #18301 (stress corpus S0561): the same frustum with the hole's axis at x = 8.79999, so it
+/// reaches r 9.99999 and its wall at the rim is 1e-5 thin, the body's tolerance. The boolean
+/// joins the hole's rim to the outer rim at one vertex, (10, 0, 50), where the side and the
+/// hole's wall meet along a curve tangent to the top. The local operation splits that vertex
+/// into one per loop (`split_moved_face_pinches`), so the top's two loops, moved, cross where
+/// the moved plane cuts the walls' meeting, and the hole opens through the side as above
+/// (`cut_passing_walls`). Its rim crosses the outer rim at y = +-h, h = 4.5527e-3, at 0.25
+/// degrees, below the angle tolerance, and the lens between the two rims there is 1e-5 wide
+/// (7.6 against 7.59999), within the face's tolerance: each rim's stretch there is placed by
+/// the side it leaves the crossing to.
+///
+/// The body is the frustum to 7.6 at z = 58 less the hole: the full disc from z = 40 to
+/// z0 = (25 - 9.99999) / 0.3 = 50.0000333, then its overlap with the side's circle up to 58,
+/// 52946.19784613412 (the issue's analytic value, which this quadrature reproduces). The
+/// bound: the volume integration's 1e-9 relative, as above, plus the 1e-5 notch at the new
+/// top, the most the result's tolerance can take or leave there: its area is at most the
+/// chord 2h times the depth 1e-5, and a patch of area a at
+/// most 58.5 from the origin (the body's farthest point) moves the divergence-theorem volume
+/// by at most 58.5 a: 58.5 * 9.11e-3 * 1e-5 = 5.33e-6.
+///
+/// Moved down 8 instead, the top misses the walls' meeting: the two loops come apart, each
+/// on its own vertex, and the hole is a blind hole 2 deep in the frustum to z = 42.
+///
+/// The same with the hole turned 30 degrees about the axis, so that neither wall's seam runs
+/// through the touch: each crosses the walls' meeting inside the other wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cones_top_moved_past_a_hole_touching_its_rim_splits_their_vertex() {
+    all_fixes();
+    let x = 8.79999;
+    // the hole about the cone's axis by `turn`: at 0 both seams run through the touch, turned
+    // they cross the walls' meeting inside the other wall
+    let make = |turn: f64| {
+        let cone = crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+        let hole =
+            make_cylinder([x * det::cos(turn), x * det::sin(turn), 40.0], 1.2, 10.0).unwrap();
+        crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let turned = |turn: f64, [px, py, pz]: [f64; 3]| {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        [c * px - s * py, s * px + c * py, pz]
+    };
+    let side = |z: f64| 25.0 - 0.3 * z;
+    let frustum = |h: f64| PI * h / 3.0 * (25.0 * 25.0 + 25.0 * side(h) + side(h) * side(h));
+    let top_of = |b: &Body, o: &Order| {
+        face(b, o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-4 && (bx.max().z - 50.0).abs() < 1e-4
+        })
+    };
+    let z0 = (25.0 - (x + 1.2)) / 0.3;
+    let hole =
+        PI * 1.2 * 1.2 * (z0 - 40.0) + integral(z0, 58.0, |z| discs_overlap(side(z), 1.2, x));
+    let want = frustum(58.0) - hole;
+    assert!(rel(want, 52946.19784613412) < 1e-12, "{want}");
+    // the rims cross at x = (7.6^2 - 1.2^2 + x^2) / 2x, y = +-h, before the turn
+    let at = (7.6 * 7.6 - 1.2 * 1.2 + x * x) / (2.0 * x);
+    let h = (7.6_f64 * 7.6 - at * at).sqrt();
+    let notch = 58.5 * 2.0 * h * 1e-5;
+
+    for turn in [0.0, PI / 6.0] {
+        // up 8: the hole opens through the side
+        let b = make(turn);
+        if turn == 0.0 {
+            assert_eq!(b.counts().unwrap(), [5, 6, 3], "the rims share one vertex");
+        }
+        let o = order(&b);
+        offset_faces(&b, &o, &[top_of(&b, &o)], 8.0)
+            .unwrap_or_else(|e| panic!("turn {turn}: {e:?}"));
+        let got = volume(&b);
+        assert!(
+            (got - 52946.19784613412).abs() <= 1e-9 * 52946.19784613412 + notch,
+            "turn {turn}: {got}"
+        );
+        if turn == 0.0 {
+            // faces: bottom, side, top, hole wall, hole floor; edges: the bottom rim, the
+            // side's seam up to z0, the top's rim, the hole's rim on the top between the
+            // crossings, the walls' meeting either side of the seams, the hole's seam up to
+            // z0, its floor's rim; vertices: the two seams' ends at z = 0 and z = 40, the
+            // crossings, and z0 on both seams
+            assert_eq!(b.counts().unwrap(), [5, 8, 5]);
+        }
+        for (point, wanted) in [
+            ([7.62, 0.0, 57.9], crate::PointClass::Outside),
+            ([x, 0.0, 55.0], crate::PointClass::Outside),
+            ([x, 0.0, 39.0], crate::PointClass::Inside),
+            ([4.0, 0.0, 57.9], crate::PointClass::Inside),
+        ] {
+            let point = turned(turn, point);
+            assert_eq!(
+                b.classify_point(point).unwrap(),
+                wanted,
+                "turn {turn}: {point:?}"
+            );
+        }
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "turn {turn}: {}", report.text);
+        // no edge the size of the tolerance: every two vertices lie farther apart than a
+        // hundred times the largest tolerance (the nearest two are the crossings, 2h = 9.1e-3
+        // apart), and the crossings are on the moved top's rim, where the walls' meeting ends
+        let record = b.to_record().unwrap().0;
+        let largest = record
+            .vertices
+            .iter()
+            .map(|v| v.tolerance)
+            .fold(0.0, f64::max);
+        for (i, v) in record.vertices.iter().enumerate() {
+            for w in record.vertices.iter().skip(i + 1) {
+                let d = (0..3)
+                    .map(|k| (v.point[k] - w.point[k]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(
+                    d > 100.0 * largest,
+                    "turn {turn}: {:?} {:?}",
+                    v.point,
+                    w.point
+                );
+            }
+        }
+        // (the top's vertices on the hole's rim: turned, the side's seam meets the top too)
+        let crossings: Vec<_> = record
+            .vertices
+            .iter()
+            .map(|v| turned(-turn, v.point))
+            .filter(|&[px, py, pz]| pz > 57.9 && ((px - x).hypot(py) - 1.2).abs() < 1e-4)
+            .collect();
+        assert_eq!(crossings.len(), 2, "turn {turn}");
+        for [px, py, pz] in crossings {
+            assert!(
+                (pz - 58.0).abs() < 1e-9 && (px.hypot(py) - 7.6).abs() < 1e-5,
+                "turn {turn}: {px} {py} {pz}"
+            );
+            // (along rims 0.25 degrees apart a point within 1e-8 of both lies up to 1e-8 /
+            // sin of that, 2.3e-6, along them)
+            assert!((py.abs() - h).abs() < 1e-5, "turn {turn}: {px} {py} {pz}");
+        }
+
+        // down 8: a blind hole 2 deep; faces as above, edges the two rims and seams, the
+        // bottom and the floor, vertices one on each of the two rims, the bottom's and the
+        // floor's
+        let b = make(turn);
+        let o = order(&b);
+        offset_faces(&b, &o, &[top_of(&b, &o)], -8.0)
+            .unwrap_or_else(|e| panic!("turn {turn}: {e:?}"));
+        let want = frustum(42.0) - PI * 1.2 * 1.2 * 2.0;
+        assert!(rel(volume(&b), want) < 1e-9, "turn {turn}: {}", volume(&b));
+        if turn == 0.0 {
+            assert_eq!(b.counts().unwrap(), [5, 6, 4]);
+        }
+        assert!(b.is_manifold_solid().unwrap());
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "turn {turn}: {}", report.text);
+    }
+}
+
 // Definitions and certificates §5: at tens of mm, coordinates within this floor agree.
 const PART_SCALE_FLOOR_MM: f64 = 1e-10;
 
