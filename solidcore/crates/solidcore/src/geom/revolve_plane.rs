@@ -220,7 +220,7 @@ pub fn sweep_end_cap_faces(
 }
 
 fn finite3(p: [f64; 3]) -> bool {
-    p.into_iter().all(|c| c.is_finite())
+    p.into_iter().all(f64::is_finite)
 }
 
 fn xy(p: [f64; 2]) -> (f64, f64) {
@@ -397,7 +397,7 @@ fn extremum_result(
     let a = -sigma * world.normal.dot(radial_hat);
     let b = -sigma * world.normal.dot(world.tangent);
     let turn = det::hypot(a, b);
-    if !(turn > NO_TURN) {
+    if turn.partial_cmp(&NO_TURN) != Some(core::cmp::Ordering::Greater) {
         return SweepToPlane::OutOfReach;
     }
     let sweep = det::atan2(b, a).rem_euclid(TWO_PI);
@@ -433,7 +433,7 @@ fn dominant_sign(segments: &[ProfileSeg], aff: Aff, tol: f64) -> Option<f64> {
         for t in critical_times(seg, aff) {
             let s = eval_scalar(seg, aff, t);
             let abs = s.abs();
-            if !(abs > tol) {
+            if abs.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
                 continue;
             }
             let replace = best.is_none_or(|(have, _)| abs >= have);
@@ -547,7 +547,7 @@ fn critical_times(seg: &ProfileSeg, aff: Aff) -> Vec<f64> {
             push_roots(&derivative_controls(&b), &mut ts);
         }
         ProfileSeg::Conic { a, apex, b, w } => {
-            conic_extrema(aff.at_pt(a), aff.at_pt(apex), aff.at_pt(b), w, &mut ts)
+            conic_extrema(aff.at_pt(a), aff.at_pt(apex), aff.at_pt(b), w, &mut ts);
         }
         ProfileSeg::Bezier { n, p } => {
             let degree = bezier_degree(n);
