@@ -50,7 +50,9 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{BlendRefusal, NotBlendable, SetbackTooShortWhy};
-use solidcore::blend::chain_seams::{seam_turns_off_chain, seams_back, turn_seams, TurnedSeam};
+use solidcore::blend::chain_seams::{
+    seam_turns_beside_chain_ends, seam_turns_off_chain, seams_back, turn_seams, TurnedSeam,
+};
 use solidcore::blend::chamfer_side::{faces_along, sides_kept_along_chains, wedge_at_middle};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -385,6 +387,8 @@ struct Stopped {
     /// each other's run-ons past free ends, where the session then failed
     /// (`FilletSession::run_ons_along_rails`, #24996). Built in turns either way.
     crossing: Vec<EdgeId>,
+    /// A rail leaves its support before the corner can close the blend.
+    rail_leaves_face: bool,
 }
 
 /// The kernel's reason for a blend too large, as ops names it; `None` for the reasons it does
@@ -1135,19 +1139,56 @@ fn pass(
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     let turns = seam_turns_off_chain(k, b, p.edges)?;
-    if turns.is_empty() {
+    if !turns.is_empty() {
+        return pass_turning_seams(k, b, p, stopped, turns);
+    }
+    let [selected] = p.edges else {
+        return pass_on(k, b, p, stopped, &[], None);
+    };
+    if !matches!(p.section, Section::Round(_))
+        || p.overflow.is_some()
+        || p.roll_over != RollOverStep::No
+        || !p.setbacks.is_empty()
+        || edge::is_closed(b, *selected)?
+    {
         return pass_on(k, b, p, stopped, &[], None);
     }
-    let (given, note) = (stopped.clone(), crate::session::note());
-    let first = b.with_rollback(
-        |b| pass_on(k, b, p.clone(), stopped, &[], None),
-        |r| !matches!(r, Ok(Err(Refused::Error(e))) if seam_crossing(e)),
+    let turns = match seam_turns_beside_chain_ends(k, b, p.edges) {
+        Ok(turns) if !turns.is_empty() => turns,
+        Err(error) if error.is_unported_or_cancelled() => return Err(error),
+        Ok(_) | Err(_) => return pass_on(k, b, p, stopped, &[], None),
+    };
+
+    // At an open end, the seam can split the boundary the rail follows (#24782).
+    // Keep a successful ordinary pass and retry only the end that needs both faces.
+    let (original, rail_leaves_face) = b.with_rollback(
+        |b| {
+            let result = pass_on(k, b, p.clone(), stopped, &[], None)?;
+            Ok((result, stopped.rail_leaves_face))
+        },
+        |result| !matches!(result, Ok((Err(_), true))),
     )?;
-    if !matches!(&first, Err(Refused::Error(e)) if seam_crossing(e)) {
-        return Ok(first);
+    if !rail_leaves_face || original.is_ok() {
+        return Ok(original);
     }
-    *stopped = given;
-    crate::session::note_back(note);
+    let mut retry = Stopped::default();
+    match pass_turning_seams(k, b, p, &mut retry, turns) {
+        Ok(Ok(made)) => {
+            *stopped = retry;
+            Ok(Ok(made))
+        }
+        Err(error) if error.is_unported_or_cancelled() => Err(error),
+        Ok(Err(_)) | Err(_) => Ok(original),
+    }
+}
+
+fn pass_turning_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turns: Vec<(FaceId, TurnedSeam)>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
     // a refusal names its entities by their places in the body as it was given, the one the
     // caller has back, not in the turned one
     let edges = b.edge_list().to_vec();
@@ -1273,6 +1314,8 @@ fn pass_on(
                             stopped.crossing.extend_from_slice(pair);
                         }
                     }
+                    stopped.rail_leaves_face =
+                        s.error_info().no_room_reason() == Some(NoRoomReason::RailLeavesFace);
                     let names = names.unwrap_or_else(|| Names::of(s.target()));
                     let (error, edge) = blend_failure(&s, e, call, names);
                     fit_edge = edge;
