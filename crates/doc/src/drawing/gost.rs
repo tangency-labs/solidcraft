@@ -11,14 +11,14 @@
 //! The figures draw some inner lines as main lines; a block has one inner width, so here they are all
 //! thin. The captions are typed Russian (a cell's text is the drawing's own data, not a message), set
 //! at GOST 2.304's sizes: 2.5 mm, and 1.8 mm in the change table's heading row, where a wider size
-//! leaves "Лист" and "Дата" no room. "Изм." is wider than its 7 mm column at 1.8 mm too: it is shown
-//! whole and noted, until a narrow GOST lettering font comes. The graphs GOST draws outside the block
-//! (19 to 23 and 26, turned, and 31 and 32 under the frame) aren't here.
+//! leaves "Лист" and "Дата" no room. "Изм." is wider than its 7 mm column at 1.8 mm too: it is set
+//! smaller to fit, whole, and noted, until a narrow GOST lettering font comes. The graphs GOST draws
+//! outside the block (19 to 23 and 26, turned, and 31 and 32 under the frame) aren't here.
 
 use solidcraft_geom::cell::{Content, Fit, Format, HAlign, Part, Source};
 use solidcraft_geom::drawing_sheet::{CentringMarkStart, DrawingBorderProfile, GridRule, LabelSides, Margins};
 use solidcraft_geom::title_block::{Cell, CellKind, TextCell, TitleBlock};
-use solidcore_record::Vec2;
+use solidcraft_kernel::api::Vec2;
 
 /// The frame's line and the blocks' outlines: GOST 2.303's thinnest main line.
 const MAIN_LINE_MM: f64 = 0.5;
@@ -33,8 +33,7 @@ const SMALL_MM: f64 = 2.5;
 /// the first two for graph 10, the role.
 const COLUMNS: [f64; 6] = [-185.0, -178.0, -168.0, -145.0, -130.0, -120.0];
 /// The change table's columns by name, and the heading row's captions.
-const CHANGE_COLUMNS: [(&str, &str); 5] =
-    [("number", "Изм."), ("sheet", "Лист"), ("document", "№ докум."), ("signature", "Подп."), ("date", "Дата")];
+const CHANGE_COLUMNS: [(&str, &str); 5] = [("number", "Изм."), ("sheet", "Лист"), ("document", "№ докум."), ("signature", "Подп."), ("date", "Дата")];
 /// Form 1's signatory rows, top to bottom, by name and graph 10's caption. The fourth has none, for
 /// a role the drawing's own.
 const SIGNATORIES: [(&str, &str); 6] = [
@@ -73,7 +72,7 @@ fn field(source: Source, key: &str) -> Part {
 /// A text cell `name` at `rect_mm` showing `parts`, `cap_mm` high, without a label: a GOST caption
 /// is a cell of its own.
 fn cell(name: String, rect_mm: [f64; 4], cap_mm: f64, align: HAlign, fit: Fit, parts: Vec<Part>) -> Cell {
-    Cell { name, rect_mm, label: None, kind: CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None }) }
+    Cell { name, rect_mm, label: None, kind: CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None }) }
 }
 
 /// `words` as typed parts: none for no words.
@@ -146,7 +145,14 @@ pub fn form_1(assembly: bool) -> TitleBlock {
         cell("mass".into(), [-35.0, 20.0, -18.0, 35.0], SMALL_MM, Centre, Fit::default(), vec![field(Component, "mass")]),
         cell("scale".into(), [-18.0, 20.0, 0.0, 35.0], 3.5, Centre, Fit::default(), vec![field(Sheet, "scale")]),
         cell("sheet".into(), [-50.0, 15.0, -30.0, 20.0], SMALL_MM, Left, Fit::default(), vec![Part::Text("Лист ".into()), field(Sheet, "number")]),
-        cell("sheet_count".into(), [-30.0, 15.0, 0.0, 20.0], SMALL_MM, Left, Fit::default(), vec![Part::Text("Листов ".into()), field(Sheet, "count")]),
+        cell(
+            "sheet_count".into(),
+            [-30.0, 15.0, 0.0, 20.0],
+            SMALL_MM,
+            Left,
+            Fit::default(),
+            vec![Part::Text("Листов ".into()), field(Sheet, "count")],
+        ),
         cell("legal_owner".into(), [-50.0, 0.0, 0.0, 15.0], 3.5, Centre, wrap, vec![field(Drawing, "organization")]),
     ]);
     cells.extend(right);

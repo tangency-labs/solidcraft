@@ -3,8 +3,8 @@ use solidcraft_geom::drawing_sheet::SheetSize;
 use solidcraft_geom::title_block;
 
 use super::*;
-use crate::drawing::{Sheet, gost};
 use crate::drawing::tests::plate;
+use crate::drawing::{Sheet, gost};
 
 fn made(name: &str) -> Drawing {
     built_in(name).unwrap_or_else(|| panic!("no built-in {name}")).unwrap()
@@ -314,7 +314,7 @@ fn words(block: &TitleBlock, name: &str) -> String {
 /// wouldn't in ISO's 0.7 and 0.35 mm lines. Each block fits the frame of every GOST size, an upright A4's exactly.
 #[test]
 fn gost_forms_are_cell_for_cell_its_figures() {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::Vec2;
     let tiled = |block: &TitleBlock| block.cells.iter().map(|c| (c.rect_mm[2] - c.rect_mm[0]) * (c.rect_mm[3] - c.rect_mm[1])).sum::<f64>();
     for assembly in [false, true] {
         let form = gost::form_1(assembly);
@@ -413,7 +413,7 @@ fn gost_forms_are_cell_for_cell_its_figures() {
 /// reference fields, zone labels, size label, centring or trimming marks.
 #[test]
 fn the_gost_frame_is_20_mm_on_the_left_and_5_elsewhere() {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::Vec2;
     let profile = gost::border();
     profile.validate().unwrap();
     let frame = profile.layout(&drawing_sheet::Sheet::standard(PaperSize::A3, Orientation::Landscape)).unwrap();
