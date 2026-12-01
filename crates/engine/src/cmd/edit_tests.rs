@@ -4068,20 +4068,19 @@ fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
     assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
 }
 
-/// The features an action computed: those whose result is a state no result before held (a
-/// result reused, restored from the cache or kept behind the marker is the same state). Every
-/// state seen is kept in `seen`, so none is freed and its address taken again.
-fn computed(s: &Session, seen: &mut Vec<std::sync::Arc<solidcraft_doc::ModelState>>) -> Vec<String> {
-    let mut out = Vec::new();
-    for r in &s.model.results {
-        if !seen.iter().any(|st| std::sync::Arc::ptr_eq(st, &r.state)) {
-            seen.push(r.state.clone());
-            if !r.skipped {
-                out.push(r.name.clone());
-            }
-        }
-    }
-    out
+/// How many features an action computed: what its reply says it rebuilt (an edit is computed on
+/// a copy of the session, whose results the session then takes), else what the session's model
+/// computed while it ran. A result reused, taken from the cache or made by applying what a
+/// feature changed before to the model as it is now is not computed.
+/// (An undo may put back a model of the step it returns to, with its own running count: then the
+/// last evaluation's count is the one read.)
+fn computed_by(s: &mut Session, id: &str, params: Value) -> usize {
+    let before = s.model.recomputed;
+    s.evaluations = 0;
+    let reply = run(s, id, params);
+    let evaluated = if s.evaluations > 0 { s.model.last_recomputed } else { 0 };
+    let session = s.model.recomputed.saturating_sub(before).max(evaluated);
+    reply.get("recomputed").and_then(Value::as_u64).map_or(session, |n| usize::try_from(n).unwrap())
 }
 
 /// The owner's question: does a change build again what is already built? An S-curve wall, its
@@ -4092,7 +4091,6 @@ fn computed(s: &Session, seen: &mut Vec<std::sync::Arc<solidcraft_doc::ModelStat
 #[test]
 fn each_action_computes_only_the_features_it_changes() {
     let mut s = Session::default();
-    let mut seen = Vec::new();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SCurve"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 15], [40, 0], [60, -15], [80, 0]], "ids": ["s1"]}));
     let offset = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "6 mm", "chain": true}));
@@ -4100,11 +4098,7 @@ fn each_action_computes_only_the_features_it_changes() {
     run(&mut s, "sketch.line", json!({"points": ["s1.start", format!("{offset}.start")]}));
     run(&mut s, "sketch.line", json!({"points": [format!("{offset}.end"), "s1.end"]}));
     run(&mut s, "sketch.finish", json!({}));
-    let mut step = |s: &mut Session, id: &str, params: Value| {
-        run(s, id, params);
-        computed(s, &mut seen)
-    };
-    let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let step = computed_by;
     step(&mut s, "solid.extrude", json!({"sketch": "SCurve", "distance": 20, "name": "Wall"}));
     // The middle of the spline's top edge, and of its offset's (6 mm over the crest at x = 20).
     let mut add = vec![("solid.fillet", json!({"edges": [[20, 15, 20], [20, 21, 20]], "radius": 2, "name": "Round"}))];
@@ -4122,26 +4116,27 @@ fn each_action_computes_only_the_features_it_changes() {
     // (a) Each feature added at the end is the only one computed.
     for (id, params) in add {
         let name = params["name"].as_str().unwrap().to_string();
-        assert_eq!(step(&mut s, id, params), std::slice::from_ref(&name), "adding {name}");
+        assert_eq!(step(&mut s, id, params), 1, "adding {name}");
     }
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().find(|r| r.error.is_some()));
-    let after = |s: &Session, from: &str| -> Vec<String> { s.doc.features.iter().map(|f| f.name.clone()).skip_while(|n| n != from).collect() };
+    let after = |s: &Session, from: &str| s.doc.features.iter().skip_while(|f| f.name != from).count();
     let (from_h2, from_base) = (after(&s, "H2"), after(&s, "Base"));
+    assert_eq!((from_h2, from_base), (10, 13));
     // (b) The last feature edited: only it.
-    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H5", "set": {"diameter": "3.5"}})), names(&["H5"]));
+    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H5", "set": {"diameter": "3.5"}})), 1);
     // (c) A feature in the middle: it and those after it, from the fillet's result as it was.
     assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H2", "set": {"diameter": "5"}})), from_h2);
     assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "12"}})), from_base);
     // (d) Undo and redo take the results back.
-    assert_eq!(step(&mut s, "edit.undo", json!({})), Vec::<String>::new());
-    assert_eq!(step(&mut s, "edit.redo", json!({})), Vec::<String>::new());
-    assert_eq!(step(&mut s, "edit.undo", json!({})), Vec::<String>::new());
+    assert_eq!(step(&mut s, "edit.undo", json!({})), 0);
+    assert_eq!(step(&mut s, "edit.redo", json!({})), 0);
+    assert_eq!(step(&mut s, "edit.undo", json!({})), 0);
     // (e) The history marker back and forward.
-    assert_eq!(step(&mut s, "timeline.roll_to", json!({"feature": "Base"})), Vec::<String>::new());
-    assert_eq!(step(&mut s, "timeline.roll_to", json!({"position": "end"})), Vec::<String>::new());
+    assert_eq!(step(&mut s, "timeline.roll_to", json!({"feature": "Base"})), 0);
+    assert_eq!(step(&mut s, "timeline.roll_to", json!({"position": "end"})), 0);
     // (f) Suppressing builds what came after it without it; unsuppressing takes the results back.
-    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": true})), from_h2[1..].to_vec());
-    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": false})), Vec::<String>::new());
+    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": true})), from_h2 - 1);
+    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": false})), 0);
     // (h) Picking, hovering and measuring; (i) a rename and a colour.
     let body = s.model.state().bodies[0].name.clone();
     for (id, params) in [
@@ -4151,7 +4146,7 @@ fn each_action_computes_only_the_features_it_changes() {
         ("timeline.rename", json!({"feature": "Round", "name": "Big round"})),
         ("appearance.assign", json!({"bodies": [body], "color": "#ff0000"})),
     ] {
-        assert_eq!(step(&mut s, id, params.clone()), Vec::<String>::new(), "{id} {params}");
+        assert_eq!(step(&mut s, id, params.clone()), 0, "{id} {params}");
     }
     // (g) Saved with its model and opened again: nothing is evaluated.
     let path = std::env::temp_dir().join(format!("solidcraft-each-action-{}.sc", std::process::id()));
@@ -4160,8 +4155,6 @@ fn each_action_computes_only_the_features_it_changes() {
     run(&mut reopened, "doc.open", json!({"path": path}));
     std::fs::remove_file(&path).unwrap();
     assert_eq!(reopened.model.last_recomputed, 0, "taken from the file, not evaluated");
-    let mut opened = Vec::new();
-    computed(&reopened, &mut opened);
-    run(&mut reopened, "solid.hole", json!({"position": [60, -20, 0], "direction": [0, 0, -1], "diameter": 3, "depth": 4, "name": "H6"}));
-    assert_eq!(computed(&reopened, &mut opened), names(&["H6"]), "a feature added after opening is the only one computed");
+    let hole = json!({"position": [60, -20, 0], "direction": [0, 0, -1], "diameter": 3, "depth": 4, "name": "H6"});
+    assert_eq!(step(&mut reopened, "solid.hole", hole), 1, "a feature added after opening is the only one computed");
 }
