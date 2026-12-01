@@ -84,6 +84,8 @@ pub(crate) struct State {
     placed: Vec<((u64, String), Result<Placement, String>)>,
     /// The window's context, from the last frame: a worker asks it to draw again.
     ctx: Option<egui::Context>,
+    /// Whether the window had the focus last frame: a screen gives the keys back when it loses it.
+    window_focused: bool,
 }
 
 fn clock_ms() -> u64 {
@@ -366,6 +368,10 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         app.plugin_screens.runs.retain(|run| run.plugin != plugin);
         app.set_status(message, true);
     }
+    // The window going to the background lets the keys go, as Escape does. A window that never
+    // had the focus (a test, a remote session) keeps playing.
+    let window_focused = ctx.input(|i| i.focused);
+    let blurred = std::mem::replace(&mut app.plugin_screens.window_focused, window_focused) && !window_focused;
     let Some(at) = app.plugin_screens.runs.iter().position(|run| run.focused) else { return };
     let mut release = false;
     let mut events = Vec::new();
@@ -390,7 +396,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         });
         input.modifiers
     });
-    let clicked_empty = ctx.input(|i| i.pointer.primary_clicked()) && !ctx.is_pointer_over_egui() && app.session.selection.is_empty();
+    let clicked = ctx.input(|i| i.pointer.primary_clicked());
     let run = &mut app.plugin_screens.runs[at];
     for (name, held, now) in [
         ("ShiftLeft", run.modifiers.shift, modifiers.shift),
@@ -410,7 +416,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             send(run, Msg::Input(Input::KeyUp(code.into())));
         }
     }
-    if release || clicked_empty || !ctx.input(|i| i.focused) {
+    if release || clicked || blurred {
         set_focus(run, false);
         let title = run.title.clone();
         app.set_status(say("ui.screen_paused", &title), false);
