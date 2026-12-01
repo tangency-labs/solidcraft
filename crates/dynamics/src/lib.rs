@@ -29,8 +29,8 @@ mod model;
 mod system;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 
 pub use integrate::simulate;
 pub use math::Mat3;

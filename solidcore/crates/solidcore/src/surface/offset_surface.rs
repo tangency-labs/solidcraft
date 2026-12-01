@@ -1152,6 +1152,24 @@ impl OffsetSurface {
         self.with_extension(|ext| self.point_with(k, ext, uv))
     }
 
+    /// The base surface's point at `uv`, extended past its domain as the offset is, with no
+    /// offset applied; an extension made serves this call only, as
+    /// [`OffsetSurface::evaluate_point`] evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Those of the base surface's evaluation and of its extension.
+    pub fn base_point_extending_for_call(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
+        // a base that is itself an offset is evaluated as itself, with the offset it carries
+        if matches!(self.surface.kind(), SurfaceKind::OffsetSurface(_)) {
+            return self.surface.evaluate_point(k, uv);
+        }
+        self.with_extension(|ext| {
+            let (surface, uv) = self.surface_in_use(k, ext, &self.surface, uv)?;
+            surface.evaluate_point(k, uv)
+        })
+    }
+
     /// [`OffsetSurface::evaluate_point`], storing an extension it makes in
     /// `m_pExtendedSurface` (upstream's `const` cast).
     ///
@@ -1478,8 +1496,15 @@ impl OffsetSurface {
     }
 
     /// The body of [`OffsetSurface::evaluate_point`] with the extension of the call.
-    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
-        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+    /// The surface `uv` is evaluated on, with `uv` on it: the base or its extension, as
+    /// [`OffsetSurface::select_surface`] picks it.
+    fn surface_in_use<'s>(
+        &self,
+        k: &Kernel,
+        ext: &'s mut Extension<'_>,
+        base: &'s Surface,
+        uv: Point2,
+    ) -> Result<(&'s Surface, Point2)> {
         let (use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
         let surface = if use_ext {
             ext.current().ok_or_else(|| {
@@ -1495,6 +1520,12 @@ impl OffsetSurface {
         } else {
             base
         };
+        Ok((surface, uv))
+    }
+
+    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
+        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+        let (surface, uv) = self.surface_in_use(k, ext, base, uv)?;
 
         // Optimization for zero offset distance
         if offset_distance == 0.0 {
@@ -3958,6 +3989,26 @@ mod tests {
         assert_eq!(p, Vec3::new(0.5, 0.5, 3.0));
         let twice = OffsetSurface::new(&k, 1.0, Surface::from(outer), true, SS_UNKNOWN).unwrap();
         assert!(twice.evaluate_point(&k, Point2::new(0.5, 0.5)).is_err());
+    }
+
+    /// A nested offset's base point is the inner offset's point, where its flattened distance
+    /// (here zero) would put the centre.
+    #[test]
+    fn a_nested_offsets_base_point_is_the_inner_offset_not_the_flattened_one() {
+        let k = Kernel::default();
+        let inner = OffsetSurface::new(&k, 2.0, plane(), true, SS_UNKNOWN).unwrap();
+        let outer = OffsetSurface::new(&k, -2.0, Surface::from(inner), true, SS_UNKNOWN).unwrap();
+        let uv = Point2::new(0.5, 0.5);
+        let centre = outer.evaluate_point(&k, uv).unwrap();
+        assert!(
+            (centre - Vec3::new(0.5, 0.5, 0.0)).length() < 1e-12,
+            "{centre:?}"
+        );
+        let base = outer.base_point_extending_for_call(&k, uv).unwrap();
+        assert!(
+            (base - Vec3::new(0.5, 0.5, 2.0)).length() < 1e-12,
+            "{base:?}"
+        );
     }
 
     #[test]

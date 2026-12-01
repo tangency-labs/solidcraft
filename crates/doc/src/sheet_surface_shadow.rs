@@ -796,7 +796,8 @@ pub(crate) fn shadow(
                 format!("leaves a recess in {name}: not supported yet at a slant, on a roll or in a bend")
             } else {
                 format!(
-                    "leaves walls that are not square to the sheet and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
+                    "{} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)",
+                    crate::sheet_surface_cuts::NOT_SQUARE
                 )
             });
         }

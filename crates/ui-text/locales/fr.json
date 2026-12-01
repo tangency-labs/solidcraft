@@ -1,4 +1,8 @@
 {
+  "policy.set_by_organization": "Défini par votre organisation",
+  "prefs.accent": "Couleur d’accentuation",
+  "prefs.accent_locked": "Ce thème conserve sa propre couleur d’accentuation",
+  "prefs.accent_theme": "Celle du thème",
   "prefs.anti_aliasing_amd_dx12": "L'anticrénelage est à 1× car la vérification au démarrage n'a rien dessiné avec le multiéchantillonnage et a réussi à 1×. Vous pouvez choisir un autre réglage ci-dessus ; redémarrez pour l'appliquer si la vérification réussit.",
   "prefs.appearance.colour_vision_help": "Modifie les couleurs porteuses de sens : états des esquisses, axes, pliages, analyses et icônes.",
   "prefs.appearance.interface_scale": "Échelle de l'interface",
@@ -169,5 +173,12 @@
   "prefs.wheel_trackpad": "Molette et pavé tactile",
   "prefs.zoom_stop_at_model": "Arrêter le zoom au modèle",
   "prefs.zoom_stop_at_model_tip": "La souris 3D et l'application du périphérique zooment vers la surface au milieu de la vue ; le zoom par glissement garde le point où le glissement a commencé. Désactivé : le zoom peut traverser le modèle. La molette et le pincement utilisent Zoom vers le curseur séparément",
-  "prefs.zoom_toward_cursor": "Zoom, vers le curseur"
+  "prefs.zoom_toward_cursor": "Zoom, vers le curseur",
+  "ui.colour_vision": "Vision des couleurs",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Mode",
+  "ui.colour_vision_off": "Désactivé",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Thème"
 }

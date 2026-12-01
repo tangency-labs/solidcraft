@@ -47,6 +47,8 @@
 //!   defeature continues on its own analytic surface; and a blend alone that neither
 //!   removal takes (a hole, a notch or a boss's wall cutting its rails or ends) comes off
 //!   the same way, as a group of one, its own seam no edge to another face.
+//!   Nor in the fork (#18277): a contact line the blend's own seam splits into two edges
+//!   (a rim round's circle starts away from the hole that cuts it) is one rail.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -418,6 +420,80 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// (not in the fork) One contact line of `blend` from `pieces`, the outer-loop edges
+/// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
+/// it is the only one, or when every piece has the same face across and the pieces join one
+/// another only at the ends of the blend's own seam (an edge whose only face is the blend),
+/// into one connected line. That is a rim round's line split where its circle starts, with
+/// a hole or notch cutting the round elsewhere (#18277): one line, which the face across
+/// follows whole. `None` for pieces that are not one line so split (cut apart by a boss
+/// standing on the blend, or meeting anywhere else).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn seam_split_rail(b: &Brep, blend: FaceId, pieces: &[EdgeId]) -> Result<Option<EdgeId>> {
+    let Some((&first, rest)) = pieces.split_first() else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(first));
+    }
+    let support = face_across(b, first, blend)?;
+    if support.is_none() {
+        return Ok(None);
+    }
+    for &piece in rest {
+        if face_across(b, piece, blend)? != support {
+            return Ok(None);
+        }
+    }
+    // the ends of the blend's own seam
+    let mut seam_ends = Vec::new();
+    for e in face_edges(b, blend)? {
+        let on = edge::faces(b, e, None)?;
+        if !on.is_empty() && on.iter().all(|&f| f == blend) {
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            seam_ends.extend([s, t].into_iter().flatten());
+        }
+    }
+    let mut ends = Vec::new();
+    for &piece in pieces {
+        let (s, t) = edge::start_end_vertices(b, piece)?;
+        let (Some(s), Some(t)) = (s, t) else {
+            return Ok(None);
+        };
+        ends.push([s, t]);
+    }
+    // every join at a seam end, and the pieces one line through such joins (from the first)
+    let mut joined: Vec<bool> = (0..ends.len()).map(|i| i == 0).collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (i, a) in ends.iter().enumerate() {
+            for (j, c) in ends.iter().enumerate().skip(i + 1) {
+                let common: Vec<_> = a.iter().filter(|v| c.contains(v)).collect();
+                if common.is_empty() {
+                    continue;
+                }
+                if !common.iter().all(|v| seam_ends.contains(*v)) {
+                    return Ok(None);
+                }
+                let at = |x: usize| joined.get(x).copied().unwrap_or(false);
+                if at(i) != at(j) {
+                    for x in [i, j] {
+                        if let Some(slot) = joined.get_mut(x) {
+                            *slot = true;
+                        }
+                    }
+                    grew = true;
+                }
+            }
+        }
+    }
+    Ok(joined.iter().all(|&j| j).then_some(first))
+}
+
 // ---- SmFollowed ------------------------------------------------------------------------
 
 /// One blend that follows a moved face (`SmFollowed`).
@@ -427,6 +503,9 @@ pub struct Followed {
     pub blend: Option<FaceId>,
     /// `aRails`.
     pub rails: [Option<EdgeId>; 2],
+    /// (not in the fork) The rails' other pieces, where the blend's own seam splits a
+    /// contact line into two edges: rails too, never end edges.
+    pub rail_pieces: Vec<EdgeId>,
     /// `eSolver`: [`FilletSolverType::ConstRadius`] or [`FilletSolverType::ConstDist`].
     pub solver: FilletSolverType,
     /// `dSize`: the radius, or the chord.
@@ -583,9 +662,11 @@ impl OffsetFacesExecutive {
                 {
                     continue;
                 }
-                let (&[rail0], &[rail1]) =
-                    (id.rail_edges_min.as_slice(), id.rail_edges_max.as_slice())
-                else {
+                // (each contact line one edge, or pieces the blend's own seam alone split)
+                let (Some(rail0), Some(rail1)) = (
+                    seam_split_rail(b, blend, &id.rail_edges_min)?,
+                    seam_split_rail(b, blend, &id.rail_edges_max)?,
+                ) else {
                     return Err(self.refuse(
                         OffsetFacesRefusal::Unsupported,
                         "a blend on a moved face has its contact line in pieces: it cannot be taken off and put back",
@@ -614,23 +695,30 @@ impl OffsetFacesExecutive {
                     let prim = primary_edgeuse(b, rail0)?
                         .ok_or_else(|| defect(RAIL_WITHOUT_PRIMARY_EDGEUSE, SM_ERR_NULL_POINTER))?;
                     let on0 = normalized_evaluate(k, b, prim, 0.5, false, false, true)?.point;
-                    let rail1_curve = edge::curve(b, rail1)?.ok_or_else(|| {
-                        failed(OffsetFailure::EdgeHasNoCurve { edge: Some(rail1) })
-                    })?;
                     let no_section = || failed(OffsetFailure::BlendSectionNotFound { face: blend });
-                    let d = rail1_curve.drop_point(
-                        k,
-                        &edge::interval(b, rail1)?,
-                        on0,
-                        None,
-                        tol,
-                        None,
-                        SolverOperation::Minimize,
-                    )?;
-                    if !d.success {
-                        return Err(no_section());
+                    // (the foot on the other rail: on its piece nearest, where the seam split
+                    // it)
+                    let mut foot: Option<(f64, crate::math::Point3)> = None;
+                    for &piece in &id.rail_edges_max {
+                        let curve = edge::curve(b, piece)?.ok_or_else(|| {
+                            failed(OffsetFailure::EdgeHasNoCurve { edge: Some(piece) })
+                        })?;
+                        let d = curve.drop_point(
+                            k,
+                            &edge::interval(b, piece)?,
+                            on0,
+                            None,
+                            tol,
+                            None,
+                            SolverOperation::Minimize,
+                        )?;
+                        if d.success && foot.is_none_or(|(best, _)| d.distance < best) {
+                            foot = Some((d.distance, curve.evaluate_point(k, d.parameter)?));
+                        }
                     }
-                    let on1 = rail1_curve.evaluate_point(k, d.parameter)?;
+                    let Some((_, on1)) = foot else {
+                        return Err(no_section());
+                    };
                     let surf = crate::topology::face::p2::surface(b, blend)?
                         .ok_or_else(|| failed(OffsetFailure::FaceHasNoSurface { face: blend }))?;
                     let domain = surf.natural_uv_domain_with_nurb(k)?;
@@ -688,9 +776,17 @@ impl OffsetFacesExecutive {
                         None,
                     ));
                 }
+                let rail_pieces = id
+                    .rail_edges_min
+                    .iter()
+                    .chain(&id.rail_edges_max)
+                    .copied()
+                    .filter(|&e| e != rail0 && e != rail1)
+                    .collect();
                 blends.push(Followed {
                     blend: Some(blend),
                     rails: [Some(rail0), Some(rail1)],
+                    rail_pieces,
                     solver,
                     size,
                     face_attrs: Vec::new(),
@@ -738,7 +834,7 @@ impl OffsetFacesExecutive {
                 FollowedBlendMark::add(b, across.map(EntityRef::Face), code)?;
             }
             for e in face_edges(b, blend)? {
-                if rb.rails.contains(&Some(e)) {
+                if rb.rails.contains(&Some(e)) || rb.rail_pieces.contains(&e) {
                     continue;
                 }
                 let Some(across) = face_across(b, e, blend)? else {
@@ -1514,6 +1610,7 @@ impl OffsetFacesExecutive {
                     sharp.ok_or_else(|| defect(REMOVAL_WITHOUT_SHARP_EDGE, SM_ERR_NULL_POINTER))?;
                 rb.blend = None; // deleted
                 rb.rails = [None, None];
+                rb.rail_pieces.clear();
                 rb.taken_off = true;
                 let base = code_term(ii) * MARK_STRIDE;
                 FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
@@ -1720,6 +1817,7 @@ impl OffsetFacesExecutive {
                 if let Some(rb) = blends.get_mut(lb) {
                     rb.blend = None; // deleted
                     rb.rails = [None, None];
+                    rb.rail_pieces.clear();
                     rb.taken_off = true;
                 }
             }
@@ -2190,6 +2288,7 @@ mod tests {
         let blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 2.0,
             face_attrs: vec![Attribute::long(20001, 7, Behavior::Copy)],
@@ -2235,6 +2334,7 @@ mod tests {
         let blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 1.0,
             face_attrs: Vec::new(),
@@ -2295,6 +2395,7 @@ mod tests {
         let mut blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 1.0,
             face_attrs: Vec::new(),
@@ -2347,6 +2448,7 @@ mod tests {
         let blends = [Followed {
             blend: None,
             rails: [None, None],
+            rail_pieces: Vec::new(),
             solver: FilletSolverType::ConstRadius,
             size: 3.5,
             face_attrs: Vec::new(),

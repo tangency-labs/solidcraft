@@ -47,6 +47,7 @@ pub use design::ProvenanceSummary;
 pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
+pub use design::design_content_sha256;
 pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
@@ -58,6 +59,8 @@ pub use design::read_design_file;
 pub use design::read_design_file_once;
 pub use design::read_design_geometry;
 pub use design::read_design_link_paths;
+pub use design::read_design_link_paths_bytes;
+pub use design::read_design_link_paths_file;
 pub use design::read_design_preview;
 pub use design::read_design_provenance;
 pub use design::read_design_provenance_chain;
@@ -471,7 +474,7 @@ fn placeholder_name(n: &str) -> bool {
 /// not made unique here: the Import feature numbers repeats, as for any import.
 pub fn flat_body_names(imp: &solidcraft_kernel::StepImport, chosen: &[String]) -> Vec<String> {
     // One root product is the import itself (its component); several are parts of it.
-    let below_root = usize::from(imp.tree.len() == 1);
+    let below_root = usize::from(imp.report.single_root);
     imp.bodies
         .iter()
         .enumerate()
@@ -510,10 +513,10 @@ pub struct StepFeature {
 }
 
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
-/// not UTF-8, which in a STEP or IGES file are names and descriptions.
+/// not UTF-8, which in a STEP file are names and descriptions.
 const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 
-/// STEP or IGES bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
+/// STEP bytes as text. UTF-8 stays as it is. Some exporters write names in the system's
 /// legacy encoding instead of Part 21 escapes (GBK from Chinese vendors, Shift_JIS from Japanese
 /// ones), so a name reads `圆角` rather than U+FFFD noise (#2344). The syntax itself is ASCII in
 /// every such encoding. The file is decoded string by string ([`step_pieces`]), and the legacy
@@ -528,7 +531,7 @@ const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
 ///   string that the legacy encoding cannot read shows that the file mixes encodings. Without
 ///   one, every string reads in the legacy encoding, as before. With one, a string stays UTF-8
 ///   when it has a three-byte character, as CJK text in UTF-8 has and chance UTF-8 seldom has.
-fn step_text(bytes: &[u8]) -> String {
+pub fn step_text(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
@@ -565,12 +568,48 @@ fn step_text(bytes: &[u8]) -> String {
     text
 }
 
+/// Guess from the same data columns the IGES parser joins. A code point may be split by a
+/// card's sequence number and newline. Decoding the physical file would count those as text.
+fn iges_encoding(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        return encoding_rs::UTF_8;
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    let mut sample = 0;
+    for line in bytes.split(|b| *b == b'\n') {
+        let data = match line.get(72) {
+            Some(b'G' | b'D') => &line[..72],
+            Some(b'P') => &line[..64],
+            Some(b'T') => break,
+            _ => continue,
+        };
+        detector.feed(data, false);
+        if !data.is_ascii() {
+            sample += data.len();
+        }
+        if sample >= ENCODING_SAMPLE_BYTES {
+            let guess = detector.guess(None, true);
+            if guess != encoding_rs::UTF_8 {
+                return guess;
+            }
+            // Keep validating UTF-8 in case a later name needs the legacy decoder.
+            sample = 0;
+        }
+    }
+    detector.feed(&[], true);
+    detector.guess(None, true)
+}
+
+fn iges_decoder(bytes: &[u8]) -> impl Fn(&[u8]) -> String {
+    let encoding = iges_encoding(bytes);
+    move |value| encoding.decode_without_bom_handling(value).0.into_owned()
+}
+
 /// `bytes` cut so that each quoted string (with its quotes) and each `/* */` comment is a piece
 /// of its own; the pieces put together are `bytes`. A `''` inside a string is a quote, and an
 /// unclosed string or comment runs to the end. No byte of a GBK, GB18030, Big5, Shift_JIS, EUC or
 /// UTF-8 character outside ASCII is `'`, `/` or `*`, so the cuts fall between characters. This
-/// only cuts the bytes for decoding; the STEP reader parses the text. IGES strings are not quoted
-/// (`12HJane O'Brien`), so an IGES file gets coarser pieces, down to one for the whole file.
+/// only cuts the bytes for decoding; the STEP reader parses the text.
 fn step_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
@@ -619,6 +658,11 @@ pub enum StepReader {
 }
 
 impl StepReader {
+    /// Whether this reader can select one body occurrence from this kind of file.
+    pub fn supports_body_selection(self, file: &str) -> bool {
+        self == Self::SolidCraft && is_step_path(file) && !is_iges_path(file) && !is_native_cad_path(file)
+    }
+
     /// `solidcraft` or `cadmpeg` (any case); `None` for anything else.
     pub fn parse(s: &str) -> Option<StepReader> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -636,6 +680,22 @@ pub fn step_import_feature_named(bytes: &[u8], file: &str, names: StepNames) -> 
 
 /// [`step_import_feature_named`], a STEP, IGES, FreeCAD or Rhino file read by `reader`.
 pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, reader: StepReader) -> Result<StepFeature> {
+    step_import_feature_selection(bytes, file, names, reader, None)
+}
+
+/// [`step_import_feature_read`] reading only the body occurrence `body_index` names, when one is
+/// given (see [`solidcraft_kernel::step_import_selection_shared`]). Only a STEP file read by
+/// SolidCraft's own reader can be selected from.
+pub fn step_import_feature_selection(
+    bytes: &[u8],
+    file: &str,
+    names: StepNames,
+    reader: StepReader,
+    body_index: Option<usize>,
+) -> Result<StepFeature> {
+    if body_index.is_some() && !reader.supports_body_selection(file) {
+        return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
+    }
     let _span = solidcraft_profile::span("import", "step_import_feature_named");
     limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
     if reader == StepReader::Cadmpeg && is_iges_path(file) {
@@ -651,15 +711,16 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     // are restated as STEP (the feature keeps that STEP text).
     let (text, iges_warnings) = if is_native_cad_path(file) {
         native_cad_to_step(bytes, file).map_err(IoError::Invalid)?
+    } else if is_iges_path(file) {
+        solidcraft_kernel::iges_to_step_bytes(bytes, &iges_decoder(bytes)).map_err(IoError::Invalid)?
     } else {
-        let text = step_text(bytes);
-        if is_iges_path(file) { solidcraft_kernel::iges_to_step(&text).map_err(IoError::Invalid)? } else { (text, Vec::new()) }
+        (step_text(bytes), Vec::new())
     };
     // The limit of a file being imported is the limit of its format, not the design file's
     // (#2721): the restated text is checked against the import limit, and the design file
     // limit applies to the design that is saved, which refuses it there.
     design::check_step_importable(&text)?;
-    let imp = solidcraft_kernel::step_import_shared(&text)?;
+    let imp = solidcraft_kernel::step_import_selection_shared(&text, body_index)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -674,6 +735,7 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     // The root product's name; else the only body's name; else the file name.
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
+        _ if body_index.is_some() && !imp.report.single_root => stem,
         ([root], _) if !generic_name(&root.name) => root.name.clone(),
         (_, [only]) if !generic_name(only) => only.clone(),
         _ => stem,
@@ -683,7 +745,14 @@ pub fn step_import_feature_read(bytes: &[u8], file: &str, names: StepNames, read
         name,
         body_names,
         invisible,
-        kind: solidcraft_doc::FeatureKind::Import { file: file_name, step: text.into(), components: imp.tree.clone(), skip, records: None },
+        kind: solidcraft_doc::FeatureKind::Import {
+            file: file_name,
+            step: text.into(),
+            components: imp.tree.clone(),
+            skip,
+            records: None,
+            body_index,
+        },
         warnings: iges_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
         import: imp,
     })
@@ -773,6 +842,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
             components: imp.tree.clone(),
             skip,
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
+            body_index: None,
         },
         warnings: decode_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
         import: imp,
@@ -812,6 +882,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
             components: imp.tree.clone(),
             skip: Vec::new(),
             records: Some(records),
+            body_index: None,
         },
         warnings: Vec::new(),
         import: imp,

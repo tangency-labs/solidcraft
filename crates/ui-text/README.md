@@ -34,6 +34,9 @@ carry into a worker thread.
 | `pin_system_language()` | Make the system language English, for tests outside this crate |
 | `each_english_message(f)` | Every English `(id, text)` |
 | `SHARED_ENGLISH` | The English shared catalogue (`locales/en.json`) as JSON, for a shared crate's tests of the ids it names |
+| `SHARED` | Every shared catalogue as `(language id, JSON)`, sorted by language id, one per file of `locales/` |
+| `shared_catalogue(language)` | One language's shared catalogue as JSON, or `None` |
+| `merge_shared(language, messages)` | Merge that language's shared messages into a host's own, keeping the host's text for an id both have; returns those ids |
 | `bidi::visual`, `bidi::visual_template`, `bidi::has_rtl`, `bidi::screen_order` | Right-to-left text in the order a left-to-right layout draws correctly |
 
 ## Installing catalogs
@@ -61,8 +64,11 @@ tests read English on every PC.
 ## Shared catalogues
 
 `locales/<language>.json` holds the messages the shared crates own: the Preferences window's
-words and the kit's Preferences pages (`prefs.*` ids, #17904). One file per language SolidCraft
-ships, with the same language ids as the app's `assets/locales`. The app's build merges each of
-these files into the app's catalog for that language, so an id lives in one of the two places
-only (`cargo xtask lists` checks it). A host that installs its own
-catalogues merges the same files the same way; a message it lacks reads as English, then as its id.
+words and the words of the kit's Preferences pages, mostly `prefs.*` ids (#17904) plus the few
+other ids a kit page reads, such as the Appearance page's `ui.theme`, `ui.colour_vision*` and
+`policy.set_by_organization`. One file per language that has any, with the same language ids as
+the app's `assets/locales`. The app's build merges each of these files into the app's catalog for
+that language, so an id lives in one of the two places only (`cargo xtask lists` checks it). A
+host that installs its own catalogues merges the same messages the same way, from `SHARED` or
+with `merge_shared`, without reading files at build time; a message it lacks reads as English,
+then as its id.
