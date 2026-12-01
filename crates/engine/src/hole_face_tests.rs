@@ -2705,3 +2705,74 @@ fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
         }
     }
 }
+
+/// A pocket 4 x 4 x 2 cut from the top (z = 0) of a 10 x 10 x 10 block (z -10..0), then a drilled
+/// hole d1.5, depth 2.3, tip 118 degrees at (0, 0, z0) pointing down; the volume it removes.
+fn pocket_hole_removed(z0: f64, extra: Value) -> (f64, Value) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -10], "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "pk"}));
+    run(&mut s, "sketch.line", json!({"points": [[-2, -2], [2, -2], [2, 2], [-2, 2], [-2, -2]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "pk", "operation": "cut", "distance": 2, "direction": "negative", "name": "pocket"}));
+    let before = volume(&mut s);
+    let mut params = json!({"position": [0, 0, z0], "direction": [0, 0, -1], "diameter": 1.5, "type": "drilled", "depth": 2.3, "tip_angle": "118 deg", "name": "h"});
+    if let (Some(p), Some(e)) = (params.as_object_mut(), extra.as_object()) {
+        p.extend(e.clone());
+    }
+    let reply = run(&mut s, "solid.hole", params);
+    (before - volume(&mut s), reply)
+}
+
+/// The case from the hole-start-over-an-opening report, with default options: a start in the
+/// plane of the top face, over the pocket's mouth, starts there, not on the floor. From z = 0 the
+/// drill passes 2 mm of air to the floor, then cuts 0.3 mm of the d1.5 bore and the 118 degree
+/// tip: pi r^2 0.3 + pi r^2 (r / tan 59 degrees) / 3 with r = 0.75 (0.795595850 mm3). Before the
+/// fix it started on the floor and removed pi r^2 2.3 + tip (4.329887586 mm3).
+#[test]
+fn a_hole_over_a_pockets_mouth_starts_in_the_plane_of_the_face_not_on_the_floor() {
+    let r = 0.75_f64;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let from_position = pi() * r * r * 0.3 + tip;
+    let (removed, reply) = pocket_hole_removed(0.0, json!({}));
+    assert!((removed - from_position).abs() < 1e-6, "removed {removed}, expected {from_position}");
+    assert!(reply["note"].is_null(), "{reply}");
+}
+
+/// `from_position` gives the same hole over the mouth, and a hole on the floor is the full one.
+#[test]
+fn a_hole_from_its_position_over_a_pockets_mouth_and_one_on_the_floor_are_unchanged() {
+    let r = 0.75_f64;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let (removed, _) = pocket_hole_removed(0.0, json!({"from_position": true}));
+    assert!((removed - (pi() * r * r * 0.3 + tip)).abs() < 1e-6, "{removed}");
+    let (removed, _) = pocket_hole_removed(-2.0, json!({}));
+    assert!((removed - (pi() * r * r * 2.3 + tip)).abs() < 1e-6, "{removed}");
+}
+
+/// A start truly in the air above the top face (z = 1) still moves down along the axis to the
+/// first face it meets: over the mouth that is the floor at z = -2, 3 mm below, and it says so.
+#[test]
+fn a_hole_in_the_air_above_a_pockets_mouth_still_snaps_to_the_first_face() {
+    let r = 0.75_f64;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let (removed, reply) = pocket_hole_removed(1.0, json!({}));
+    assert!((removed - (pi() * r * r * 2.3 + tip)).abs() < 1e-6, "{removed}");
+    let note = reply["note"].as_str().expect("the snap is reported");
+    assert!(note.contains("3 mm") && note.contains("first face"), "{note}");
+}
+
+/// A start in the plane of the top face but outside its outer loop (past the block's edge) keeps
+/// today's behaviour: it is not on a face, and it is refused.
+#[test]
+fn a_hole_in_the_plane_of_a_face_but_outside_its_outline_is_not_on_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -10], "body_name": "B"}));
+    let params = json!({"position": [8, 0, 0], "direction": [0, 0, -1], "diameter": 1.5, "type": "drilled", "depth": 2.3, "name": "h"});
+    let before = volume(&mut s);
+    let outcome = s.execute("solid.hole", &params);
+    match outcome {
+        Err(e) => assert!(e.to_string().contains("not on a face"), "{e}"),
+        Ok(v) => assert!(v["note"].is_null() && (before - volume(&mut s)).abs() < 1e-9, "{v}"),
+    }
+}

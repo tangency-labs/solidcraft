@@ -12728,7 +12728,11 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
                 inside = true;
                 continue;
             }
-            Ok(kernel::PointClass::Outside) => {}
+            Ok(kernel::PointClass::Outside) => {
+                if over_a_mouth(&b.body, p) {
+                    return FreeStart::On;
+                }
+            }
             Err(_) => continue,
         }
         let mut from = p;
@@ -12790,6 +12794,21 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     }
 }
 
+/// Whether `p`, in the air, lies in the plane of a flat face of `body` (within the body's own
+/// tolerance) and inside that face's OUTER trim loop: over an opening in the face (a pocket's
+/// mouth) it is on the face's plane, where a hole placed there starts. Not past the face's edge
+/// (the notch of an L-shaped face). Exact: solidcore's outline query, no mesh.
+fn over_a_mouth(body: &Body, p: Vec3) -> bool {
+    if body.is_mesh() {
+        return false;
+    }
+    let tol = body.record().tolerance.max(1e-9);
+    (0..body.face_count()).any(|face| {
+        body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
+            && matches!(body.point_within_face_outline(face, p, tol), Ok(Some(_)))
+    })
+}
+
 /// How many of the body's exact trimmed faces lie within [`HOLE_EDGE_BAND`] of `q` (more than one
 /// on an edge or a corner), measured by solidcore, no mesh; none where the kernel cannot tell.
 fn faces_at(body: &Body, q: Vec3) -> usize {
@@ -12826,10 +12845,7 @@ pub fn on_a_face_exactly(st: &ModelState, p: Vec3) -> bool {
         }
         match b.body.classify_point(p) {
             Ok(kernel::PointClass::OnBoundary) => true,
-            Ok(kernel::PointClass::Outside) => (0..b.body.face_count()).any(|face| {
-                b.body.planar_face(face).is_some_and(|plane| plane.height(p).abs() <= tol)
-                    && matches!(b.body.point_within_face_outline(face, p, tol), Ok(Some(_)))
-            }),
+            Ok(kernel::PointClass::Outside) => over_a_mouth(&b.body, p),
             Ok(kernel::PointClass::Inside) => b.body.faces_within(p, CURVED_FACE_BAND).unwrap_or_default().iter().any(|&(face, d)| {
                 let near = match kernel::face_surface(&b.body, face) {
                     Some(kernel::FaceSurface::Plane { .. }) => false,
@@ -12873,6 +12889,13 @@ fn hole_surface_start(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> (Vec3
     // A spot already on a named solid's face stays there. Prove that before asking a
     // nearby reference mesh to classify the spot or intersect the drill axis.
     if !scope.is_empty() && st.bodies.iter().any(|b| b.body.is_mesh()) && on_a_brep_face(st, p, scope) {
+        return (p, false);
+    }
+    // A start in the plane of a flat face, inside its outer loop, is on that face even over an
+    // opening in it (a pocket's mouth): it starts there, not on the floor below (#23613).
+    if p.is_finite()
+        && hole_targets(st, f).iter().any(|b| matches!(b.body.classify_point(p), Ok(kernel::PointClass::Outside)) && over_a_mouth(&b.body, p))
+    {
         return (p, false);
     }
     let (anywhere, on_boundary) = hole_on_surface_hit(st, p, dir, &[], true);
