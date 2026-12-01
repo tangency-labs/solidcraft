@@ -93,6 +93,7 @@ pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
+pub use design_link::component_link_open_warning;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::pending_icon as drawing_pending_icon;

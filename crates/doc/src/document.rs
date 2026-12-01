@@ -5527,9 +5527,10 @@ pub struct DesignLink {
     /// STEP source naming policy; absent for linked designs and older unlinked imports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_names: Option<String>,
-    /// SHA-256 of the source file's bytes as this design last read them ([`Self::file_digest`]):
-    /// opened again, this design tells which linked files changed meanwhile (#9739). Links made
-    /// before it was kept have none and are taken as up to date.
+    /// The source fingerprint as this design last read it. `content-v1:` prefixes a SHA-256
+    /// of the source's authored parts. An unprefixed SHA-256 covers the whole file
+    /// ([`Self::file_digest`]), as saved by older links or when only that digest is available.
+    /// Links made before either fingerprint have none and are taken as up to date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<String>,
     /// The importer that read the source, when it is an importer (a plugin's or another built-in
@@ -5615,7 +5616,7 @@ impl DesignLink {
         self.step_names.is_none() && self.importer.is_none()
     }
 
-    /// What [`Self::file_sha256`] keeps for a source file's `bytes`.
+    /// Whole-file digest, used by legacy links and when a content fingerprint is unavailable.
     pub fn file_digest(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(bytes))
