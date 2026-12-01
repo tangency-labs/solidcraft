@@ -280,7 +280,7 @@ const CERTIFIED_NET_DEGREE: usize = 12;
 /// points are on a line, or one is off the plane.
 fn plane_of_large_net(k: &Kernel, form: &BSplineSurface) -> Option<Implicit> {
     let (_, _, cps) = form.control_points().ok()?;
-    let mut points = Vec::with_capacity(cps.len());
+    let mut points = Vec::new();
     let mut size = 0.0_f64;
     for c in &cps {
         let w = if c.w == NOW { 1.0 } else { c.w };
