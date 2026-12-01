@@ -4640,8 +4640,8 @@ mod tests {
 
     /// One view's lines as the sheet cache keeps them: a 40 mm line.
     fn sheet_view(view: u64) -> SheetView {
-        use solidcore_record::{Seg2, Vec2};
         use solidcraft_geom::paper::{Group, Item, ObjectKind};
+        use solidcraft_kernel::api::{Seg2, Vec2};
         let line = Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(20.0, 0.0) };
         let stroke = Item::Stroke { path: vec![line], closed: false, width_mm: 0.35, pattern: None };
         SheetView {
@@ -4734,7 +4734,8 @@ mod tests {
         assert!(views_of(b"{").is_empty());
         // A line reaching past the paper scene's coordinate bound.
         let mut far = sheet_view(31);
-        let line = solidcore_record::Seg2::Line { a: solidcore_record::Vec2::new(0.0, 0.0), b: solidcore_record::Vec2::new(1e6, 0.0) };
+        let line =
+            solidcraft_kernel::api::Seg2::Line { a: solidcraft_kernel::api::Vec2::new(0.0, 0.0), b: solidcraft_kernel::api::Vec2::new(1e6, 0.0) };
         let stroke = solidcraft_geom::paper::Item::Stroke { path: vec![line], closed: false, width_mm: 0.35, pattern: None };
         Arc::make_mut(&mut far.group).items = vec![stroke];
         let mut two = entry.clone();
