@@ -2846,15 +2846,15 @@ impl Body {
                 (d.dot(u), d.dot(v))
             };
             // The face's boundary segments, in its plane: each edge followed at its own chord
-            // ([`edge_chord`]), or, where that is more than the cap, at the body's chord. A face
-            // too large for either is not checked.
-            let segments = |fine: bool| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
+            // ([`edge_chord`]) over `fine`, or, where that is more than the cap, at the body's
+            // chord. A face too large for either is not checked.
+            let segments = |fine: f64| -> Result<Option<Vec<((f64, f64), (f64, f64))>>> {
                 let mut segs = Vec::new();
                 for l in &f.loops {
                     let Loop::Edges { edges } = l else { continue };
                     for use_ in edges {
                         let e = self.record.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("edge reference".into()))?;
-                        let pts = edge_points(e, if fine { edge_chord(e, chord) } else { chord })?;
+                        let pts = edge_points(e, if fine > 0.0 { edge_chord(e, chord) / fine } else { chord })?;
                         segs.extend(pts.windows(2).filter_map(|q| Some((flat(*q.first()?), flat(*q.get(1)?)))));
                         if segs.len() > MAX_SEGMENTS {
                             return Ok(None);
@@ -2862,13 +2862,6 @@ impl Body {
                     }
                 }
                 Ok(Some(segs))
-            };
-            let all = match segments(true)? {
-                Some(s) => s,
-                None => match segments(false)? {
-                    Some(s) => s,
-                    None => continue,
-                },
             };
             // Proper crossings only: each segment's ends strictly on either side of the other.
             let side = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| {
@@ -2884,21 +2877,49 @@ impl Body {
             // Two segments cross only where their spans in u and in v overlap: sweep them in
             // order of their lowest u, keeping those still open there.
             let span = |s: &((f64, f64), (f64, f64))| (s.0.0.min(s.1.0), s.0.0.max(s.1.0), s.0.1.min(s.1.1), s.0.1.max(s.1.1));
-            let mut order: Vec<usize> = (0..all.len()).collect();
-            order.sort_by(|a, b| span(&all[*a]).0.total_cmp(&span(&all[*b]).0));
-            let mut open: Vec<usize> = Vec::new();
-            let mut bad = false;
-            'sweep: for &i in &order {
-                let (u0, _, v0, v1) = span(&all[i]);
-                open.retain(|&j| span(&all[j]).1 >= u0 - tol);
-                for &j in &open {
-                    let (_, _, w0, w1) = span(&all[j]);
-                    if w0 <= v1 + tol && v0 <= w1 + tol && cross(&all[i], &all[j]) {
-                        bad = true;
-                        break 'sweep;
+            let crosses = |all: &[((f64, f64), (f64, f64))]| {
+                let mut order: Vec<&((f64, f64), (f64, f64))> = all.iter().collect();
+                order.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+                let mut open: Vec<&((f64, f64), (f64, f64))> = Vec::new();
+                for s in order {
+                    let (u0, _, v0, v1) = span(s);
+                    open.retain(|t| span(t).1 >= u0 - tol);
+                    for t in &open {
+                        let (_, _, w0, w1) = span(t);
+                        if w0 <= v1 + tol && v0 <= w1 + tol && cross(s, t) {
+                            return true;
+                        }
                     }
+                    open.push(s);
                 }
-                open.push(i);
+                false
+            };
+            let Some(all) = (match segments(1.0)? {
+                Some(s) => Some(s),
+                None => segments(0.0)?,
+            }) else {
+                continue;
+            };
+            if !crosses(&all) {
+                continue;
+            }
+            // Polylines a chord off their curves can cross where the curves are less than two
+            // chords apart: two rims of a 1 mm wide face on a 1000 mm ring, followed at a
+            // thousandth of their size (#24998). Follow the edges ever closer, and the face is
+            // crossed only when its boundary still crosses with every edge within the tolerance
+            // of its curve (or when following it closer would pass the cap).
+            let mut fine = 1.0;
+            let mut bad = true;
+            while chord / fine > tol {
+                fine *= 8.0;
+                match segments(fine)? {
+                    Some(closer) if !crosses(&closer) => {
+                        bad = false;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
             }
             if bad {
                 let k = all.len().max(1) as f64;
