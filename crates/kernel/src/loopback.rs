@@ -223,6 +223,24 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::backend::Solidcore.extrude_tapered(plane, region, taper))
     }
 
+    fn revolve(
+        &self,
+        plane: &solidcore_record::Plane,
+        regions: &[solidcore_record::Region2],
+        axis: solidcraft_kernel_api::Axis2,
+        angle: f64,
+        whole: bool,
+        sides: solidcraft_kernel_api::RevolveSides<'_>,
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Some(
+            crate::backend::Solidcore
+                .revolve(plane, regions, axis, angle, whole, sides)
+                .map(|bodies| bodies.into_iter().map(Self::hold_made).collect())
+                .map_err(BackendError::from),
+        )
+    }
+
     fn loft(
         &self,
         sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
@@ -766,6 +784,37 @@ mod tests {
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.exact_bounds().unwrap(), want.exact_bounds().unwrap(), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+    }
+
+    /// With the loopback registered, a revolution (a part turn and a full turn, as drawn and
+    /// with arcs joined) is made by it and held by it, with the faces and the history solidcore
+    /// gives the same operation.
+    #[test]
+    fn a_registered_kernel_revolves() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let plane = Plane::XZ;
+        let profile = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(2.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 3.0), Vec2::new(2.0, 3.0)]),
+            holes: Vec::new(),
+        };
+        let (o, d) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0));
+        let make = || {
+            vec![
+                ("quarter", crate::revolve(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::FRAC_PI_2).unwrap()),
+                ("whole", crate::revolve_whole(&plane, std::slice::from_ref(&profile), o, d, std::f64::consts::TAU).unwrap()),
+                ("joining arcs", crate::revolve_joining_arcs(&plane, std::slice::from_ref(&profile), o, d, 1.0).unwrap()),
+            ]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        for ((what, got), (_, want)) in got.iter().zip(&want) {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (got, want) in got.iter().zip(want) {
+                assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+                assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+                assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+            }
         }
     }
 

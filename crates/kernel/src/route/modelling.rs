@@ -176,6 +176,9 @@ pub fn revolve_whole_sides(
 }
 
 fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: f64, whole: bool, sides: RevolveSides<'_>) -> Result<Vec<Body>> {
+    if let Some(made) = held_make_each(OpKind::Revolve, |k| k.revolve(plane, regions, Axis2 { origin, dir }, angle, whole, sides)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run_each(
         &crate::backend::Occt,

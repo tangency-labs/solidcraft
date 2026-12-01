@@ -582,6 +582,23 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `regions` on `plane` turned by `angle` (radians) about `axis` (plane coordinates), faces
+    /// as `sides` says; `whole` asks for the whole revolution's form where the angle is a full
+    /// turn. One body per region that stays apart, in the regions' order, each held by this
+    /// kernel with its history over no operands. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn revolve(
+        &self,
+        _plane: &crate::Plane,
+        _regions: &[crate::Region2],
+        _axis: crate::Axis2,
+        _angle: f64,
+        _whole: bool,
+        _sides: crate::RevolveSides<'_>,
+    ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
     /// A body this kernel stored ([`HeldBody::store`]), held by it again: what opening a design
     /// from its model cache reads. An error (another version of the kernel wrote it, say) is a
     /// cache miss: the design replays. `None`: the kernel reads no stored bodies back.
