@@ -176,6 +176,7 @@ pub mod log_file;
 mod look_at_tests;
 #[cfg(test)]
 mod manage_dialogs_tests;
+pub mod manufacturing_settings;
 mod material_card_review;
 mod material_editor;
 
@@ -937,6 +938,8 @@ pub struct SolveApp {
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
+    /// The Manufacturing window of Document Settings (the fabrication mode and its settings).
+    pub manufacturing_settings: Option<manufacturing_settings::ManufacturingSettings>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
@@ -1400,6 +1403,7 @@ impl SolveApp {
             last_fillet_radius: String::new(),
             params: None,
             design_properties: None,
+            manufacturing_settings: None,
             sketch_report: None,
             design_report: None,
             bom: None,
@@ -5636,6 +5640,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        manufacturing_settings::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());

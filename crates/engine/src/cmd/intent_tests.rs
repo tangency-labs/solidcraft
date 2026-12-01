@@ -18,10 +18,15 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 /// opens downward: when printed with +Z up, the step at z = 4 hangs over it and the hole of
 /// radius 3 rises from it. Otherwise it is cut from the top face, so the step at z = 6 faces up.
 fn plate(from_below: bool) -> Session {
+    plate_with(from_below, 4.0, 6.0)
+}
+
+/// [`plate`] with the counterbore `depth` deep and the narrow hole `diameter` mm across.
+fn plate_with(from_below: bool, depth: f64, diameter: f64) -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
     let at = if from_below { json!({"position": [15, 15, 0], "direction": [0, 0, 1]}) } else { json!({"position": [15, 15, 10]}) };
-    let mut hole = json!({"diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4});
+    let mut hole = json!({"diameter": diameter, "type": "counterbore", "cb_diameter": 11, "cb_depth": depth});
     for (k, v) in at.as_object().cloned().unwrap_or_default() {
         hole[k] = v;
     }
@@ -33,6 +38,12 @@ fn plate(from_below: bool) -> Session {
 /// The design is made by printing.
 fn fdm(s: &mut Session) {
     run(s, "intent.mode.set", json!({"mode": "fdm"}));
+}
+
+/// Make the plate's bridge a one-layer floor (the default for a hole this wide is criss-cross),
+/// held by the face under `point`.
+fn floor_style(s: &mut Session, point: [f64; 3]) {
+    run(s, "intent.set", json!({"body": "Plate", "point": point, "value": {"mode": "fdm", "text": "floor"}}));
 }
 
 fn detect(s: &mut Session) -> Vec<Value> {
@@ -170,6 +181,7 @@ fn objects(path: &std::path::Path) -> Vec<Vec<f64>> {
 fn a_3mf_export_adds_a_layer_thick_disc_only_with_the_option_and_step_never_does() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
     run(&mut s, "intent.settings.set", json!({"layer_height": 0.25}));
     // Default: the design has an active bridge, so the file holds the plate and the disc.
     let with = dir.path().join("with.3mf");
@@ -216,6 +228,7 @@ fn a_3mf_export_adds_a_layer_thick_disc_only_with_the_option_and_step_never_does
 fn an_stl_export_adds_the_disc_too() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
     let facets = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default().matches("facet normal").count();
     let with = dir.path().join("with.stl");
     run(&mut s, "file.export_stl", json!({"path": with.to_string_lossy(), "ascii": true}));
@@ -278,6 +291,7 @@ fn mode_none_exports_unchanged_fdm_adds_bridges_and_cnc_does_not() {
     assert!(s.doc.manufacturing_intent.is_default(), "an export never writes to the design");
     // FDM: the step of the counterbore gets its floor, by default.
     run(&mut s, "intent.mode.set", json!({"mode": "fdm"}));
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
     assert_eq!(written_objects(&mut s, dir.path(), "fdm.3mf", json!({})), 2);
     assert_eq!(written_objects(&mut s, dir.path(), "fdm-off.3mf", json!({"apply_intent": false})), 1);
     // CNC has no print bridge: the file is the plate alone, and the choices made are kept.
@@ -300,6 +314,7 @@ fn a_file_laid_on_print_faces_still_gets_its_floors() {
     // file export's, and each floor turns with its body.
     let dir = tempfile::tempdir().expect("a temp folder");
     let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
     assert_eq!(written_objects(&mut s, dir.path(), "laid.3mf", json!({"lay_on_print_faces": true})), 2);
     assert_eq!(written_objects(&mut s, dir.path(), "laid-off.3mf", json!({"lay_on_print_faces": true, "apply_intent": false})), 1);
     run(&mut s, "intent.mode.set", json!({"mode": "none"}));
@@ -307,23 +322,37 @@ fn a_file_laid_on_print_faces_still_gets_its_floors() {
 }
 
 #[test]
-fn an_on_override_where_no_rule_finds_anything_is_refused() {
-    let mut s = plate(true);
-    // A saved choice for a hole that is then filled in: its wall is no longer found.
-    run(&mut s, "intent.set", json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "state": "off"}));
-    let wall = detect(&mut s)[0]["target"][0].as_str().unwrap_or_default().to_string();
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "corner": [10, 10, 0], "operation": "join"}));
+fn an_on_override_where_no_rule_finds_anything_uses_the_picked_circle_with_a_warning() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    // Cut from the top, the counterbore's step faces up: no rule finds a hole that needs a floor.
+    let mut s = plate(false);
     assert!(detect(&mut s).is_empty());
-    let e = s.execute("intent.set", &json!({"body": "Plate", "face": wall, "state": "on"})).unwrap_err().to_string();
-    assert!(e.contains("refused") && e.contains("print_bridge") && e.contains("nothing is guessed"), "{e}");
-    assert_eq!(s.doc.manufacturing_intent.items[0].state, solidcraft_doc::IntentState::Off, "the saved choice is untouched");
-    // Auto forgets it, as it does for a hole that is found.
-    run(&mut s, "intent.set", json!({"body": "Plate", "face": wall, "state": "auto"}));
-    assert!(s.doc.manufacturing_intent.items.is_empty());
-    // A pick that no rule finds anything at is refused the same way, and so is an unknown kind.
+    // A pick that is on no circle is refused, whatever it asks for.
     let e = s.execute("intent.set", &json!({"body": "Plate", "point": [1.0, 1.0, 10.0], "state": "on"})).unwrap_err().to_string();
     assert!(e.contains("no manufacturing intent"), "{e}");
-    assert!(s.execute("intent.set", &json!({"body": "Plate", "point": [1.0, 1.0, 10.0], "kind": "thread"})).is_err());
+    // On at the circle where the narrow hole meets the step (z = 6) takes that circle as the floor.
+    let r = run(&mut s, "intent.set", json!({"body": "Plate", "point": [18.0, 15.0, 6.0], "state": "on", "value": {"mode": "fdm", "text": "floor"}}));
+    let item = &r["item"];
+    assert!(item["state"] == "on" && item["active"] == true && item["detected"] == false && item["variant"] == "picked", "{r}");
+    assert!(near(item["radius_mm"].as_f64().unwrap_or(0.), 3.), "{r}");
+    assert!(r["param_warnings"].as_array().is_some_and(|w| !w.is_empty()), "a warning line: {r}");
+    assert_eq!(s.doc.manufacturing_intent.items.len(), 1);
+    // The export adds a floor from the picked circle's plane (z = 6, the bed at 0: 6.0 to 6.2) and says so.
+    let path = dir.path().join("picked.3mf");
+    let out = run(&mut s, "file.export_3mf", json!({"path": path.to_string_lossy()}));
+    let objs = objects(&path);
+    assert_eq!(objs.len(), 2, "{out}");
+    let disc = objs.iter().find(|zs| zs.iter().all(|z| *z >= 6. - 1e-6 && *z <= 6.2 + 1e-6)).expect("the floor");
+    assert!(disc.iter().any(|z| near(*z, 6.2)), "{disc:?}");
+    let state = s.world_state().expect("state");
+    let mut copy = s.doc.painted(&state);
+    let made = crate::intent::apply_on_copy(&s.doc, &mut copy, &[], solidcraft_io::Format::ThreeMf, None).expect("a copy");
+    assert!(made.warnings.iter().any(|w| w.contains("picked")), "{:?}", made.warnings);
+    // It survives a save and keeps its eye; a saved on whose circle is gone is listed, not drawn.
+    assert_eq!(run(&mut s, "intent.list", json!({}))["items"][0]["variant"], "picked");
+    // Auto forgets it as it does any choice (its style value too).
+    run(&mut s, "intent.set", json!({"body": "Plate", "point": [18.0, 15.0, 6.0], "state": "auto", "value": {"mode": "fdm"}}));
+    assert!(s.doc.manufacturing_intent.items.is_empty());
     // With the mode none the refusal says why.
     run(&mut s, "intent.mode.set", json!({"mode": "none"}));
     let e = s.execute("intent.set", &json!({"body": "Plate", "point": [19.0, 15.0, 4.0]})).unwrap_err().to_string();
@@ -334,6 +363,7 @@ fn an_on_override_where_no_rule_finds_anything_is_refused() {
 fn an_items_eye_hides_it_from_the_view_not_from_the_export() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
     let drawn = |s: &mut Session| {
         let world = s.world_state().expect("state");
         crate::intent::overlays(&s.doc, &world, s.doc.fabrication_mode()).expect("overlays")
@@ -382,4 +412,75 @@ fn an_overlay_is_no_geometry_a_ray_through_it_meets_the_model() {
     assert!(none(0) && none(1), "{after}");
     assert_eq!(after["hits"][2][0]["body"], "Plate", "{after}");
     assert_eq!(world.bodies.len(), bodies_before, "the model holds no body for it");
+}
+
+/// What the export's copy gains: the volume of the bodies added to it, and how many.
+fn added(s: &mut Session) -> (f64, usize) {
+    let state = s.world_state().expect("state");
+    let mut copy = s.doc.painted(&state);
+    let added = crate::intent::apply_on_copy(&s.doc, &mut copy, &[], solidcraft_io::Format::ThreeMf, None).expect("a copy to add to");
+    let volume = added.names.iter().map(|n| copy.bodies.iter().find(|b| &b.name == n).and_then(|b| b.body.volume_at(1e-6)).expect("a volume")).sum();
+    (volume, added.names.len())
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-3 * b.abs()
+}
+
+/// Where a floor lies along the layers: a step at 3.3 mm in 0.2 mm layers gives a floor from 3.3
+/// to 3.6 (the next layer boundary at or above 3.5), a step on the grid (3.2) gives 3.2 to 3.4.
+#[test]
+fn a_floor_fills_one_whole_layer_on_the_grid() {
+    for (depth, top) in [(3.3, 3.6), (3.2, 3.4)] {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut s = plate_with(true, depth, 6.0);
+        floor_style(&mut s, [19.0, 15.0, depth]);
+        let path = dir.path().join("grid.3mf");
+        run(&mut s, "file.export_3mf", json!({"path": path.to_string_lossy()}));
+        let objs = objects(&path);
+        let disc = objs.iter().find(|zs| zs.iter().all(|z| *z >= depth - 1e-6 && *z <= top + 1e-6)).expect("the floor");
+        let (lo, hi) = disc.iter().fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(*z), h.max(*z)));
+        assert!(near(lo, depth) && near(hi, top), "{depth}: {lo} to {hi}");
+    }
+}
+
+/// The criss-cross bridge: two layers over the counterbore, no drilling. The first is the
+/// counterbore's outline (radius 5.5) less a slot as wide as the hole (radius 3), the second the
+/// outline less a square the hole's diameter on a side; the step is on the grid (z = 4), so each
+/// is 0.2 mm thick.
+#[test]
+fn a_criss_cross_bridge_has_the_slot_and_the_square_openings() {
+    let (big, small, layer) = (5.5_f64, 3.0_f64, 0.2);
+    let disc = std::f64::consts::PI * big * big;
+    let slot = 2.0 * (small * (big * big - small * small).sqrt() + big * big * (small / big).asin());
+    let first = disc - slot;
+    let second = disc - 4.0 * small * small;
+    // The default for a hole this wide (6 mm, at least two 0.45 mm lines across) is criss-cross.
+    let mut s = plate(true);
+    let (volume, count) = added(&mut s);
+    assert!(count >= 2, "two slabs at least: {count}");
+    assert!(close(volume, (first + second) * layer), "{volume} against {}", (first + second) * layer);
+    // Said so, it is the same.
+    run(&mut s, "intent.set", json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "value": {"mode": "fdm", "text": "criss_cross"}}));
+    assert!(close(added(&mut s).0, (first + second) * layer));
+    // The floor style is one disc of the hole's radius.
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    let (volume, count) = added(&mut s);
+    assert_eq!(count, 1);
+    assert!(close(volume, std::f64::consts::PI * small * small * layer), "{volume}");
+    // A style that is neither is refused.
+    assert!(s.execute("intent.set", &json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "value": {"mode": "fdm", "text": "zigzag"}})).is_err());
+}
+
+/// The default style follows the hole's size: a hole under two line widths across (0.9 mm) gets
+/// the floor.
+#[test]
+fn the_default_style_picks_by_the_holes_diameter() {
+    let layer = 0.2;
+    let mut thin = plate_with(true, 4.0, 0.8);
+    let (volume, count) = added(&mut thin);
+    assert_eq!(count, 1, "a floor");
+    assert!(close(volume, std::f64::consts::PI * 0.4 * 0.4 * layer), "{volume}");
+    let mut wide = plate_with(true, 4.0, 1.0);
+    assert!(added(&mut wide).1 >= 2, "criss-cross");
 }

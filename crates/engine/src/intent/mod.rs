@@ -11,7 +11,10 @@
 //! # Kinds
 //!
 //! A kind is one type that implements [`IntentKind`], in its own module, plus one line in
-//! [`REGISTRY`]. The commands (`intent.*`), the overlay, the export hook and the saved format
+//! [`REGISTRY`]. A kind is known by its string id (the name saved in the design), looked up by
+//! id ([`kind`]); its per-item values are typed, serializable data ([`IntentValue`]) that the
+//! design keeps and the kind reads; nothing in the core matches on a closed set of kinds. That
+//! is the shape a plugin could register kinds into later; there is no plugin API now. The commands (`intent.*`), the overlay, the export hook and the saved format
 //! are all generic and need no change for a new kind. [`print_bridge`] is the first.
 //!
 //! # Items and states
@@ -25,7 +28,7 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, FabricationMode, IntentState, ModelBody, ModelState};
+use solidcraft_doc::{Document, FabricationMode, IntentState, IntentValue, ModelBody, ModelState};
 use solidcraft_io::Format;
 
 pub mod print_bridge;
@@ -177,6 +180,25 @@ pub trait IntentKind: Sync {
         &[]
     }
 
+    /// Check a value an item is about to keep for `mode` (`intent.set`'s `value`), in the kind's
+    /// own words. Default: any value of a mode in [`IntentKind::value_modes`] is fine.
+    fn check_value(&self, _mode: FabricationMode, _value: &IntentValue) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The face names that hold a thing at a picked point where no rule found one (for print
+    /// bridges, the two faces of a picked circular edge), when the kind lets a person say `on`
+    /// there. Default none: the kind takes only what its search finds.
+    fn pick_edge(&self, _cx: &Ctx, _body: &ModelBody, _point: [f64; 3]) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Build again the thing a saved `on` item holds by `faces` on `body`, where the search no
+    /// longer finds it (a picked circle). Default none.
+    fn restore(&self, _cx: &Ctx, _body: &ModelBody, _faces: &[String]) -> Option<Suggestion> {
+        None
+    }
+
     /// Search the exact model for the things this kind's rules find in `cx.mode`.
     fn detect(&self, cx: &Ctx) -> Result<Vec<Suggestion>, String>;
 
@@ -253,16 +275,21 @@ pub fn report(doc: &Document, state: &ModelState, mode: FabricationMode, only: O
         for x in intent.items.iter().filter(|x| x.kind == k.id()) {
             let first = x.target.faces.first().cloned().unwrap_or_default();
             if !matched.contains(&(x.target.body.clone(), first)) {
+                // An `on` the search does not find stands on what was picked (a kind that can
+                // build it again does); anything else is only listed.
+                let restored = (x.state == IntentState::On)
+                    .then(|| cx.state.bodies.iter().find(|b| b.definition_name() == x.target.body).and_then(|b| k.restore(&cx, b, &x.target.faces)))
+                    .flatten();
                 out.push(Entry {
                     kind: x.kind.clone(),
-                    instance: x.target.body.clone(),
+                    instance: restored.as_ref().map_or_else(|| x.target.body.clone(), |r| r.instance.clone()),
                     body: x.target.body.clone(),
                     target: x.target.faces.clone(),
                     state: x.state,
                     visible: x.visible,
                     detected: false,
-                    active: false,
-                    suggestion: None,
+                    active: restored.is_some(),
+                    suggestion: restored,
                 });
             }
         }
@@ -280,8 +307,10 @@ pub fn overlays(doc: &Document, state: &ModelState, mode: FabricationMode) -> Re
 pub fn overlays_of(doc: &Document, state: &ModelState, mode: FabricationMode, entries: &[Entry]) -> Overlays {
     let cx = Ctx { doc, state, mode };
     let mut out = Overlays::default();
-    for e in entries.iter().filter(|e| e.detected) {
-        out.found += 1;
+    for e in entries.iter().filter(|e| e.suggestion.is_some()) {
+        if e.detected {
+            out.found += 1;
+        }
         if e.active {
             out.active += 1;
         }

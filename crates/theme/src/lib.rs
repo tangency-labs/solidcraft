@@ -1287,6 +1287,10 @@ pub struct Tokens {
     pub joint_axis: Color32,
     /// New surface in a feature preview.
     pub preview_add: Color32,
+    /// The manufacturing intent's floor (a print bridge) drawn as a translucent solid: its faces.
+    pub intent_floor: Color32,
+    /// The manufacturing intent's floor: its edges, darker than the fill.
+    pub intent_floor_edge: Color32,
     /// The surface of a body a feature preview creates (New Body), apart from a join (#1805).
     pub preview_new: Color32,
     /// Proposed sketch geometry, distinct from blue selections.
@@ -1682,6 +1686,8 @@ impl Tokens {
             joint_manipulator: view.joint_manipulator,
             joint_axis: view.joint_axis,
             preview_add: view.preview_add,
+            intent_floor: view.intent_floor,
+            intent_floor_edge: view.intent_floor_edge,
             preview_new: view.preview_new,
             preview_sketch: view.preview_sketch,
             preview_cut: view.preview_cut,

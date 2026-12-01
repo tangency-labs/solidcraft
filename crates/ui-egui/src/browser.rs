@@ -2514,6 +2514,25 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
             app.start("document.metadata");
         }
     }
+    // The fabrication mode and its settings: saved with the design (#21070).
+    let manufacturing = format!(
+        "{}: {}",
+        solidcraft_ui_text::tr_by_id("ui.intent.manufacturing"),
+        solidcraft_ui_text::tr_by_id(&format!("ui.intent.mode_{}", app.session.doc.fabrication_mode().name()))
+    );
+    if node_row(
+        rows,
+        Spec { key: "manufacturing_settings", ..Default::default() },
+        Row { depth: depth + 1, icon: "settings", label: &manufacturing, ..Default::default() },
+    )
+    .clicked
+    {
+        if app.manufacturing_settings.is_some() {
+            crate::manufacturing_settings::close(app);
+        } else {
+            crate::manufacturing_settings::open(app);
+        }
+    }
 }
 
 /// The origin point, axes and planes, as `(key, icon, thing lit for it)`.

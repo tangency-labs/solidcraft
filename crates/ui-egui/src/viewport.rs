@@ -7733,6 +7733,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     hover_drawn(&crate::snap_wake::lit_face(app)).hash(&mut h);
     hovered_body(app).hash(&mut h);
     app.preferences.show_selected_hidden_edges.hash(&mut h);
+    crate::dialogs_intent::scene_key(app).hash(&mut h);
     app.viewport.hover_feature.hash(&mut h);
     app.viewport.hover_bodies.hash(&mut h);
     crate::select_other::hovered_body(app).hash(&mut h);
@@ -9273,6 +9274,8 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
             sc.selected_instanced.len(),
         );
     }
+    // The manufacturing intent: a translucent green solid in the scene, depth-tested (#21070).
+    crate::dialogs_intent::scene(app, &mut sc);
     sc
 }
 

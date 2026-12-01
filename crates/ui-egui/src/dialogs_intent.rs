@@ -1,13 +1,17 @@
-//! Manufacturing intent in the app (#21070, RFC 0023). The Manufacturing Intent tool is an
-//! editor: the design's fabrication mode, the FDM settings (print direction, layer height), and
-//! what a pick does to the item under it (the next of auto, off, on; or one of them), where the
-//! first kind is the print bridge. The view draws every visible item that applies in the
-//! design's mode as a host overlay (a translucent floor over a hole that would print
-//! unsupported) whatever tool is open, with the View menu's Show manufacturing intent on, or
-//! while this tool is open. Nothing is added to the model: an overlay is no geometry, so it is
-//! never picked, snapped to, measured or sectioned, and an export adds the intent to its own
-//! copy. Each change is a command (`intent.mode.set`, `intent.settings.set`, `intent.set`), so
-//! it undoes.
+//! Manufacturing intent in the app (#21070, RFC 0023). The Manufacturing Intent tool edits what a
+//! pick does to the item under it (the next of auto, off, on; or one of them), where the first
+//! kind is the print bridge. The design's fabrication mode and FDM settings are saved with the
+//! design and edited in Document Settings, Manufacturing (`manufacturing_settings`); whether the
+//! view shows the intent is a view toggle of the viewer toolbar (`intent_shown`, not saved).
+//!
+//! The view draws every visible item that applies in the design's mode as a host overlay
+//! whatever tool is open, with the toggle on, or while this tool is open: an active floor is a
+//! translucent green solid built into the viewport's scene (`scene`: its faces and a darker line
+//! along its edges, depth-tested against the model so the plate hides it where it is in front),
+//! and an item set to Off is a dashed ring outline (`overlay`). Nothing is added to the model:
+//! an overlay is no geometry, so it is never picked, snapped to, measured or sectioned, and an
+//! export adds the intent to its own copy. Each change is a command (`intent.set`), so it
+//! undoes.
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -21,52 +25,26 @@ use solidcraft_theme::Tokens;
 
 use crate::{
     SolveApp,
-    dialogs::{Kind, check},
+    dialogs::Kind,
     selection::{EDGES, FACES, SelInput},
-    ui_kit::{choice_row, expr_row, row},
+    ui_kit::choice_row,
     viewport::Proj,
 };
 
 /// The id of the command the dialog is the form of.
 const COMMAND: &str = "intent.set";
 
-/// The directions the tool offers, as the layers' up: +Z first (the design default). A design
-/// direction that is none of them is kept as it is (the last choice).
-const AXES: [[f64; 3]; 6] = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
-/// The index that keeps the design's own direction.
-const AS_SET: usize = 6;
-/// The modes the picker lists, in order.
-const MODES: &[FabricationMode] = FabricationMode::ALL;
-
 #[derive(Clone, Debug)]
 pub struct Intent {
-    /// An index into [`MODES`]: the design's fabrication mode when OK is pressed.
-    pub mode: usize,
-    /// The layer height, as typed ("0.2 mm").
-    pub layer_height: String,
-    /// An index into [`AXES`], or [`AS_SET`].
-    pub direction: usize,
     /// What a pick does: 0 the next of off, on, auto; 1 auto; 2 on; 3 off.
     pub state: usize,
 }
 
-impl Intent {
-    fn chosen(&self) -> FabricationMode {
-        MODES.get(self.mode).copied().unwrap_or_default()
-    }
-}
-
-pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
+pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if id != COMMAND {
         return None;
     }
-    let intent = &app.session.doc.manufacturing_intent;
-    let direction = AXES.iter().position(|a| *a == intent.fdm.direction).unwrap_or(AS_SET);
-    // The tool edits print bridges today: a design with no mode starts it in FDM, where they are.
-    let mode = if intent.mode.is_none() { FabricationMode::Fdm } else { intent.mode };
-    let mode = MODES.iter().position(|m| *m == mode).unwrap_or(1);
-    let tool = Intent { mode, layer_height: format!("{} mm", intent.fdm.layer_height), direction, state: 0 };
-    Some((Kind::Intent(tool), vec![SelInput::new("ui.intent.items", EDGES | FACES, true)]))
+    Some((Kind::Intent(Intent { state: 0 }), vec![SelInput::new("ui.intent.items", EDGES | FACES, true)]))
 }
 
 pub fn title() -> &'static str {
@@ -74,28 +52,6 @@ pub fn title() -> &'static str {
 }
 
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
-    let mut enter = false;
-    choice_row(
-        ui,
-        tr!(app, "ui.intent.mode"),
-        "intent_mode",
-        &mut c.mode,
-        &[tr!(app, "ui.intent.mode_none"), tr!(app, "ui.intent.mode_fdm"), tr!(app, "ui.intent.mode_cnc")],
-    );
-    if c.chosen() == FabricationMode::Fdm {
-        let labels = [
-            tr!(app, "ui.intent.up_z"),
-            tr!(app, "ui.intent.down_z"),
-            tr!(app, "ui.intent.up_x"),
-            tr!(app, "ui.intent.down_x"),
-            tr!(app, "ui.intent.up_y"),
-            tr!(app, "ui.intent.down_y"),
-            tr!(app, "ui.intent.as_set"),
-        ];
-        let available = if c.direction == AS_SET { labels.len() } else { labels.len() - 1 };
-        choice_row(ui, tr!(app, "ui.intent.direction"), "intent_direction", &mut c.direction, &labels[..available]);
-        enter |= expr_row(ui, tr!(app, "ui.intent.layer_height"), &mut c.layer_height);
-    }
     choice_row(
         ui,
         tr!(app, "ui.intent.pick_sets"),
@@ -103,12 +59,10 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
         &mut c.state,
         &[tr!(app, "ui.intent.next"), tr!(app, "ui.intent.auto"), tr!(app, "ui.intent.on"), tr!(app, "ui.intent.off")],
     );
-    let mut shown = app.intent_shown.get();
-    row(ui, tr!(app, "ui.intent.show"), |ui| check(ui, &mut shown));
-    app.intent_shown.set(shown);
-    let shown_now = computed(app, c.chosen());
+    let mode = app.session.doc.fabrication_mode();
+    let shown_now = computed(app, mode);
     let overlays = &shown_now.overlays;
-    let message = if c.chosen().is_none() {
+    let message = if mode.is_none() {
         tr!(app, "ui.intent.mode_is_none").to_string()
     } else if overlays.found == 0 {
         tr!(app, "ui.intent.none").to_string()
@@ -116,21 +70,13 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut Intent) -> bool {
         tr!(app, "ui.intent.found", found = &overlays.found.to_string(), active = &overlays.active.to_string())
     };
     crate::ui_kit::text(ui, &message, crate::ui_kit::Text::Hint("intent_found"));
-    enter
+    false
 }
 
-/// The commands OK runs: the mode, its settings, then one `intent.set` for each pick.
+/// The commands OK runs: one `intent.set` for each pick.
 pub fn commands(app: &SolveApp, c: &Intent, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    let mode = c.chosen();
+    let mode = app.session.doc.fabrication_mode();
     let mut out = Vec::new();
-    if mode != app.session.doc.fabrication_mode() {
-        out.push(("intent.mode.set".to_string(), json!({"mode": mode.name()})));
-    }
-    if mode == FabricationMode::Fdm {
-        let layer = c.layer_height.trim().trim_end_matches("mm").trim().parse::<f64>().map_err(|_| tr!(app, "error.intent_layer").to_string())?;
-        let direction = AXES.get(c.direction).copied().unwrap_or(app.session.doc.manufacturing_intent.fdm.direction);
-        out.push(("intent.settings.set".to_string(), json!({"mode": "fdm", "direction": direction, "layer_height": layer})));
-    }
     let state = ["toggle", "auto", "on", "off"].get(c.state).copied().unwrap_or("toggle");
     for pick in crate::selection::items(inputs, 0) {
         let (Sel::Face { body, point, .. } | Sel::Edge { body, point, .. }) = pick else { continue };
@@ -192,42 +138,83 @@ pub(crate) fn shown(app: &SolveApp) -> bool {
     app.intent_shown.get() || tool(app).is_some()
 }
 
-/// Draw the intent as a host overlay over the model: what an export applies in the preview
-/// colour, what is switched off dim. Drawn by the painter only: it is not in the model, so no
-/// pick, snap, measure or section ever meets it.
+/// What the viewport's scene must be rebuilt for: whether the intent is drawn, and what.
+pub(crate) fn scene_key(app: &SolveApp) -> usize {
+    let mode = app.session.doc.fabrication_mode();
+    if !shown(app) || mode.is_none() { 0 } else { Rc::as_ptr(&computed(app, mode)) as usize }
+}
+
+/// The active items as a translucent green solid in the viewport's scene: triangles of its top,
+/// bottom and side faces in the `intent_floor` token and a darker line along its rims in
+/// `intent_floor_edge`. They go in the scene's translucent and line passes, which test depth
+/// against the model: the plate hides the floor where it is in front, and a section clips it as
+/// it clips the rest. The section's cap is the model's own fill and is not extended over the
+/// floor's cut. Not pickable, not snappable: the scene's pick lists never hear of it.
+pub(crate) fn scene(app: &SolveApp, sc: &mut crate::gpu::GpuScene) {
+    let mode = app.session.doc.fabrication_mode();
+    if !shown(app) || mode.is_none() {
+        return;
+    }
+    let t = Tokens::get();
+    let fill = sc.color(crate::viewport::c4(t.intent_floor));
+    let edge = sc.color(crate::viewport::c4(t.intent_floor_edge));
+    for item in computed(app, mode).overlays.items.iter().filter(|i| i.active) {
+        for shape in &item.shapes {
+            match shape {
+                OverlayShape::Triangles(triangles) => {
+                    for tri in triangles {
+                        for p in tri {
+                            sc.trans_tri([p[0] as f32, p[1] as f32, p[2] as f32], [0.0; 3], fill);
+                        }
+                    }
+                }
+                OverlayShape::Polyline { points, closed } => {
+                    let at = |p: &[f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+                    for w in points.windows(2) {
+                        sc.line(at(&w[0]), at(&w[1]), edge, 1.5, false);
+                    }
+                    if *closed && let (Some(first), Some(last)) = (points.first(), points.last()) {
+                        sc.line(at(last), at(first), edge, 1.5, false);
+                    }
+                }
+                OverlayShape::Label { .. } => {}
+            }
+        }
+    }
+}
+
+/// Draw what the scene does not: an item set to Off is a dashed ring outline (not hidden, not a
+/// solid), and the kinds' labels. Painted by the 2D painter, so no pick, snap, measure or section
+/// ever meets it.
 pub(crate) fn overlay(app: &SolveApp, painter: &Painter, proj: &Proj) {
     if !shown(app) {
         return;
     }
-    let mode = tool(app).map_or_else(|| app.session.doc.fabrication_mode(), Intent::chosen);
+    let mode = app.session.doc.fabrication_mode();
     if mode.is_none() {
         return;
     }
     let t = Tokens::get();
     let at = |p: [f64; 3]| proj.to_screen(Vec3::new(p[0], p[1], p[2]));
     for item in &computed(app, mode).overlays.items {
-        let fill = if item.active { t.preview_add.gamma_multiply(0.45) } else { t.warning.gamma_multiply(0.2) };
-        let line = if item.active { t.preview_add } else { t.warning };
         for shape in &item.shapes {
             match shape {
-                OverlayShape::Triangles(triangles) => {
-                    for [a, b, c] in triangles {
-                        let (Some(a), Some(b), Some(c)) = (at(*a), at(*b), at(*c)) else { continue };
-                        painter.add(egui::Shape::convex_polygon(vec![a, b, c], fill, Stroke::NONE));
-                    }
-                }
-                OverlayShape::Polyline { points, closed } => {
-                    let screen: Vec<egui::Pos2> = points.iter().filter_map(|p| at(*p)).collect();
+                OverlayShape::Polyline { points, closed } if !item.active => {
+                    let mut screen: Vec<egui::Pos2> = points.iter().filter_map(|p| at(*p)).collect();
                     if screen.len() == points.len() && screen.len() >= 2 {
-                        let stroke = Stroke::new(1.5, line);
-                        painter.add(if *closed { egui::Shape::closed_line(screen, stroke) } else { egui::Shape::line(screen, stroke) });
+                        if *closed && let Some(first) = screen.first().copied() {
+                            screen.push(first);
+                        }
+                        painter.extend(egui::Shape::dashed_line(&screen, Stroke::new(1.5, t.intent_floor_edge), 5.0, 4.0));
                     }
                 }
                 OverlayShape::Label { at: p, text } => {
                     if let Some(pos) = at(*p) {
-                        painter.text(pos, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), line);
+                        let colour = if item.active { t.intent_floor_edge } else { t.warning };
+                        painter.text(pos, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), colour);
                     }
                 }
+                _ => {}
             }
         }
     }

@@ -137,6 +137,7 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
 /// Lay the bodies of `state` named in `bodies` (all of them when it is empty) on their print faces.
 /// A body that is one of several parts of a 3MF object (`parts`, `objects: component`) stays as it
 /// lies, so the object keeps its shape: turning one part on its own would pull it out of the rest.
+#[cfg(test)]
 pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)]) -> Laid {
     lay_on_print_faces_with(s, state, bodies, parts, &[])
 }

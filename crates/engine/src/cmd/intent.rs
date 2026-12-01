@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SOLID", "INSPECT")
         .contract(&SET_CONTRACT)
         .output(crate::schema::output_schema_for::<SetResult>)
-        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); mode?: read the intent as this mode (default the design's) → {item}: auto follows the search, on applies wherever the search finds the thing, off never applies. On is refused where no rule finds anything: nothing is guessed. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
+        .params("body; kind?: print_bridge (default the first kind that finds something there); face?: the item's first face by persistent name | point?: [x, y, z] on one of its faces or the edge between them, in mm; state?: auto | on | off | toggle (default toggle: auto, off, on, auto); visible?: bool (the item's eye in the view, apart from state); value?: {mode, number? | text? | flag?} (for kinds that take one; none of the three forgets it); mode?: read the intent as this mode (default the design's) → {item}: auto follows the search, on applies wherever the search finds the thing, off never applies. On where no rule finds anything is allowed at a picked circular edge (point on it): the floor uses that circle, with a warning in param_warnings (the item is then `detected: false`, variant `picked`); anywhere else it is refused, nothing is guessed. A print bridge's value, in the fdm mode, is its style as text: `floor` (one whole layer across the hole, drilled out) or `criss_cross` (no drilling: two layers over the counterbore, the first its outline less a slot as wide as the hole, the second the outline less a square the hole's diameter across); the default is criss_cross for a hole at least two 0.45 mm line widths across, else floor. A floor fills whole layers: it starts at the step plane and its top snaps up to the next multiple of the layer height from the body's lowest point along the print direction. Saved in the design as manufacturing intent, held by the exact face name so it follows edits that keep the face. The body's shape never changes. Undoable"),
 ];
 
 const MODE_CONTRACT: crate::schema::TypedContract<crate::schema::intent::ModeSetParams> = crate::schema::TypedContract::new();
@@ -187,10 +187,9 @@ fn value_change(cmd: &str, p: &Value, kind: &str) -> Result<ValueChange> {
         Some(v) => v,
     };
     let mode = mode_arg(cmd, v, "mode")?.ok_or_else(|| bad(cmd, "`value` needs its `mode`"))?;
-    let takes = intent::kind(kind).is_some_and(|k| k.value_modes().contains(&mode));
-    if !takes {
+    let Some(k) = intent::kind(kind).filter(|k| k.value_modes().contains(&mode)) else {
         return Err(bad(cmd, format!("the kind `{kind}` takes no value in the {} mode", mode.name())));
-    }
+    };
     let number = v.get("number").filter(|x| !x.is_null());
     let text = v.get("text").filter(|x| !x.is_null());
     let flag = v.get("flag").filter(|x| !x.is_null());
@@ -198,15 +197,21 @@ fn value_change(cmd: &str, p: &Value, kind: &str) -> Result<ValueChange> {
         (None, None, None) => Ok(ValueChange::Clear(mode)),
         (Some(n), None, None) => {
             let n = n.as_f64().and_then(crate::params::finite).ok_or_else(|| bad(cmd, "`value.number` must be a finite number"))?;
-            Ok(ValueChange::Set(mode, IntentValue::Number { value: n }))
+            let v = IntentValue::Number { value: n };
+            k.check_value(mode, &v).map_err(|e| bad(cmd, e))?;
+            Ok(ValueChange::Set(mode, v))
         }
         (None, Some(t), None) => {
             let t = t.as_str().ok_or_else(|| bad(cmd, "`value.text` must be text"))?;
-            Ok(ValueChange::Set(mode, IntentValue::Text { value: t.to_string() }))
+            let v = IntentValue::Text { value: t.to_string() };
+            k.check_value(mode, &v).map_err(|e| bad(cmd, e))?;
+            Ok(ValueChange::Set(mode, v))
         }
         (None, None, Some(f)) => {
             let f = f.as_bool().ok_or_else(|| bad(cmd, "`value.flag` must be true or false"))?;
-            Ok(ValueChange::Set(mode, IntentValue::Flag { value: f }))
+            let v = IntentValue::Flag { value: f };
+            k.check_value(mode, &v).map_err(|e| bad(cmd, e))?;
+            Ok(ValueChange::Set(mode, v))
         }
         _ => Err(bad(cmd, "give one of `value.number`, `value.text` and `value.flag`")),
     }
@@ -237,43 +242,74 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(cmd, "give `face` or `point`, one of them")),
     };
-    let Some(target) = target else {
+    let wants_on = crate::params::str_(p, "state") == Some("on");
+    let mut warnings: Vec<String> = Vec::new();
+    // Where no rule finds a thing, `on` at a picked point takes what was picked (a kind that can
+    // build it from the pick, as print bridges do from a circular edge), and says so.
+    let picked = match (target, at) {
+        (None, Some(point)) if wants_on => {
+            let cx = intent::Ctx { doc: &s.doc, state: &world, mode };
+            let faces =
+                intent::kinds().into_iter().filter(|k| kind.as_deref().is_none_or(|id| id == k.id()) && k.modes().contains(&mode)).find_map(|k| {
+                    let faces = k.pick_edge(&cx, body, [point.x, point.y, point.z])?;
+                    k.restore(&cx, body, &faces).map(|_| (k.id().to_string(), faces))
+                });
+            if faces.is_some() {
+                warnings.push("no rule finds anything to bridge at that edge: the floor uses the circle you picked".to_string());
+            }
+            faces
+        }
+        _ => None,
+    };
+    if target.is_none() && picked.is_none() {
         let why = if mode.is_none() {
             "the design's fabrication mode is none, so no kind has anything to say: set a mode with intent.mode.set, or pass `mode`"
+        } else if wants_on {
+            "no rule of any kind finds anything at that face in this mode, and the pick is not on a circular edge to use"
         } else {
             "no rule of any kind finds anything at that face in this mode"
         };
         return Err(bad(cmd, format!("no manufacturing intent there: {why}")));
+    }
+    let (kind_id, faces, current) = match (target, picked) {
+        (_, Some((kind_id, faces))) => (kind_id, faces, IntentState::Auto),
+        (Some(t), None) => (t.kind.clone(), t.target.clone(), t.state),
+        (None, None) => return Err(bad(cmd, "no manufacturing intent there")),
     };
     let next = match crate::params::str_(p, "state").unwrap_or("toggle") {
-        "toggle" if p.get("state").is_none_or(Value::is_null) && (p.get("visible").is_some() || p.get("value").is_some()) => target.state,
-        "toggle" => target.state.next(),
+        "toggle" if p.get("state").is_none_or(Value::is_null) && (p.get("visible").is_some() || p.get("value").is_some()) => current,
+        "toggle" => current.next(),
         other => IntentState::parse(other).ok_or_else(|| bad(cmd, "`state` must be auto, on, off or toggle"))?,
     };
-    if next == IntentState::On && !target.detected {
-        return Err(bad(
-            cmd,
-            format!(
-                "no `{}` rule finds anything at `{}` now, so `on` is refused: an override can't add what no rule finds (nothing is guessed). Use `off` or `auto` to forget the saved choice",
-                target.kind,
-                target.target.first().map_or("", String::as_str)
-            ),
-        ));
+    // A saved choice for a thing the search no longer finds can be turned on only where the kind
+    // can build it again from what it holds (a picked circle).
+    if next == IntentState::On && target.is_some_and(|t| t.suggestion.is_none()) {
+        let cx = intent::Ctx { doc: &s.doc, state: &world, mode };
+        let rebuilt =
+            intent::kind(&kind_id).zip(world.bodies.iter().find(|b| b.definition_name() == key)).and_then(|(k, b)| k.restore(&cx, b, &faces));
+        if rebuilt.is_none() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "no `{kind_id}` rule finds anything at `{}` now, so `on` is refused: nothing is guessed. Pick the circular edge itself to use that circle, or use `off` or `auto` to forget the saved choice",
+                    faces.first().map_or("", String::as_str)
+                ),
+            ));
+        }
     }
     let visible = match p.get("visible") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err(bad(cmd, "`visible` must be true or false")),
     };
-    let change = value_change(cmd, p, &target.kind)?;
-    let (kind_id, faces) = (target.kind.clone(), target.target.clone());
+    let change = value_change(cmd, p, &kind_id)?;
     let first = faces.first().cloned().unwrap_or_default();
     s.doc_mut().set_intent_item(&kind_id, &key, &faces, next, change, visible).map_err(|e| bad(cmd, e.to_string()))?;
     let world = s.world_state()?;
     let now = report(s, cmd, &world, mode, Some(&kind_id))?;
     let out =
         now.iter().find(|f| f.body == key && f.target.first().is_some_and(|t| *t == first)).map(item).ok_or_else(|| bad(cmd, "the item is gone"))?;
-    reply(SetResult { item: out, param_warnings: Vec::new() })
+    reply(SetResult { item: out, param_warnings: warnings })
 }
 
 #[cfg(test)]

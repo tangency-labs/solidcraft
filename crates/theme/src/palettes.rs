@@ -203,6 +203,8 @@ impl Tokens {
             joint_manipulator: Color32::from_rgb(235, 157, 0),
             joint_axis: Color32::from_rgb(0, 95, 110),
             preview_add: Color32::from_rgb(112, 160, 226),
+            intent_floor: Color32::from_rgba_unmultiplied_const(46, 170, 84, 120),
+            intent_floor_edge: Color32::from_rgb(20, 104, 46),
             preview_new: Color32::from_rgb(240, 225, 105),
             preview_sketch: Color32::from_rgb(32, 190, 96),
             preview_cut: Color32::from_rgba_unmultiplied_const(232, 84, 44, 110),
@@ -463,6 +465,8 @@ impl Tokens {
         t.hover_edge_halo = Color32::from_rgb(203, 203, 203);
         t.origin_point = Color32::from_rgb(214, 215, 218);
         t.joint_axis = Color32::from_rgb(110, 240, 250);
+        t.intent_floor = Color32::from_rgba_unmultiplied_const(86, 214, 120, 110);
+        t.intent_floor_edge = Color32::from_rgb(34, 140, 66);
         t.viewport_top = Color32::from_rgb(46, 52, 64);
         t.viewport_bottom = Color32::from_rgb(46, 52, 64);
         t.grid = Color32::from_rgb(59, 65, 76);
