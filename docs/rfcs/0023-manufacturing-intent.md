@@ -39,6 +39,14 @@ So two examples drive the design.
 
 The same issue asks the larger question: where do manufacturing details for every process (FDM, CNC, laser, sheet metal, molding) belong? Its answer, which we adopt here, is that core SolidCraft owns what is wanted and where it applies, and a specific destination (a slicer, a CAM program) owns how to say it.
 
+### 2.1a Three tiers
+
+Manufacturing intent has three tiers, and each has a clear home.
+
+1. **Core: the intent layer and process-neutral kinds.** The layer (items by exact face name, a value per fabrication mode, the design-level mode, the overlay and the export hook) is core. So are kinds that mean the same thing for every process, such as a hole's fit and tolerance class.
+2. **Process kinds register through the kinds registry.** Print bridges (floor and criss-cross), heat-set inserts, and hollowing with drain holes for resin are process kinds. They can ship built in or, later, come from plugins, using the same registry (section 4.3a).
+3. **Setup workspaces read the intent; they don't author it.** A 3D-print setup workspace, or CAM (RFC 0020, #23738), reads the design's intent and uses it. Intent is authored on the model, so it stays with the design whatever workspace or tool later consumes it.
+
 ### 2.2 What this RFC does not cover
 
 [RFC 0020 (#23738)](https://github.com/tangency-labs/solidcraft/pull/23738) proposes a Manufacture workspace for CAM and powder-bed builds: toolpaths, setups, stock, plates, supports and slices that regenerate when the design changes. This RFC stays out of that.
@@ -226,6 +234,8 @@ Listed, not designed here:
 - More fabrication modes: laser cutting, sheet metal, resin printing, molding, each with its own intent kinds and checks.
 - Other FDM intents: seam position, support enforce and block, modifier and infill regions, per-region settings written into 3MF.
 - Other CNC intents: setups, tolerances, and fixture or tab hints.
+- Process-neutral kinds in core: hole fit and tolerance class (a hole says "M3 clearance, normal fit" once, and each mode turns that into its own size or callout).
+- Hollowing with drain holes for resin printing, as a process kind.
 - Slicer hand-off that passes intent through a slicer's own project format, possibly through RFC 0018 targets.
 
 ## 10. Delivery
