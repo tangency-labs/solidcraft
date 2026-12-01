@@ -6,8 +6,8 @@
 
 use std::f64::consts::SQRT_2;
 
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Contour, PointClass, SmlibCheck, box_solid, transform_matrix, validity};
 
 use super::*;

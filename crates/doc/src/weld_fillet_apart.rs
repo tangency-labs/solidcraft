@@ -30,7 +30,7 @@
 //! along the joint gives one section, its legs grown by the largest gap (the notice names both
 //! ends). Corners between welds, spans and shaped ends are not built here.
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, FillFailure, FillOptions, KernelError, affine, extrude_planar_regions, fill_channel, profiles};
 
 use crate::weld::WeldSettings;
