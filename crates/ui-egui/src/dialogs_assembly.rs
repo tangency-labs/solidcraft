@@ -1902,7 +1902,10 @@ fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> O
 pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let t = Tokens::get();
     let mut enter = false;
-    let problem = joint_problem(app, k, inputs);
+    // The dialog is temporarily taken out of app while its rows are drawn.
+    // Use the form itself, just as the preview does when the dialog is present.
+    let offset_draft = matches!(&*k, Asm::Joint(f) if pending_offset_form(app, ui.ctx(), f));
+    let problem = joint_problem(app, k, inputs, offset_draft);
     match k {
         Asm::FromBodies => {
             ui.add(egui::Label::new(tr!(app, "ui.components_from_bodies_hint")).wrap());
@@ -2679,6 +2682,10 @@ pub(crate) fn alignment_side(k: &Kind, input: usize) -> Option<usize> {
 pub(crate) fn pending_offset(app: &SolveApp, ctx: &egui::Context) -> bool {
     let Some(d) = app.dialog.as_ref() else { return false };
     let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    pending_offset_form(app, ctx, f)
+}
+
+fn pending_offset_form(app: &SolveApp, ctx: &egui::Context, f: &JointForm) -> bool {
     if f.as_built || ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
         return false;
     }
@@ -3116,7 +3123,7 @@ pub(crate) fn body_of(sel: &Sel) -> Option<&str> {
 /// quiet, and no option seems to do anything (#1239). With it, the bodies Create Components from
 /// Bodies would part (none when that would not help). The usual case is every pick on one
 /// component: a STEP file with several parts often brings them as bodies of one component.
-fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String, Vec<String>)> {
+fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput], offset_draft: bool) -> Option<(String, Vec<String>)> {
     let Asm::Joint(f) = k else { return None };
     let picks: Vec<&Sel> = if f.as_built {
         sel_items(inputs, 0).iter().collect()
@@ -3162,6 +3169,11 @@ fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Option<(String
             [body] => (tr!("joint.one_body", body = body.as_str()), Vec::new()),
             _ => (tr!("joint.one_component", bodies = &bodies.join(", ")), bodies),
         });
+    }
+    // Keep the structural pick warnings above. Do not evaluate draft offsets
+    // solely to draw a warning; OK still uses the ordinary command validation.
+    if offset_draft {
+        return None;
     }
     commands(app, k, inputs).err().map(|e| (e, Vec::new()))
 }

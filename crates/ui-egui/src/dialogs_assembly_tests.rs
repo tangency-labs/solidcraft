@@ -1287,6 +1287,53 @@ fn typing_negative_joint_offset_keeps_focus_until_committed() {
     assert!(h.app.dialog.is_none());
 }
 
+/// Creation also has a command-derived warning above the form (#24762).
+#[test]
+fn creating_a_joint_defers_the_offset_warning_until_the_editor_commits() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    for point in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 0.0)] {
+        d.pick(&h.app.session, face_sel(&h.app.session, point).unwrap());
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+    f.show_position = true;
+    h.app.dialog = Some(d);
+    h.call("ui.resize", json!({"width":1600,"height":1000}));
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:Offset Y"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    let editor = h.ctx.memory(|m| m.focused()).expect("offset editor has focus");
+    h.step(&json!({"text":"-"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(k) = &d.kind else { panic!("joint form") };
+    let error = joint_problem(&h.app, k, &d.inputs, false).expect("a committed incomplete offset would be refused").0;
+    let status = format!("dialog:status:{error}");
+    assert!(pending_offset(&h.app, &h.ctx));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(editor));
+    assert!(h.app.preview.error.is_none());
+    assert!(crate::scenario::rect_of(&status).is_none(), "the creation warning must stay hidden while typing");
+    assert!(apply_commands(&h.app, d).is_err(), "a draft cannot be committed");
+    h.step(&json!({"text":"71.20"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(editor));
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("joint form") };
+    assert!((crate::length_input::eval(&h.app.session.doc, &f.offset[1], ValueKind::Length).unwrap() + 71.2).abs() < 1e-9);
+    assert!(apply_commands(&h.app, d).is_ok());
+    // A later incomplete edit must become a normal warning on blur.
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"-"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:Name"}})).unwrap();
+    h.frames(3);
+    assert!(!pending_offset(&h.app, &h.ctx));
+    assert!(crate::scenario::rect_of(&status).is_some(), "the committed invalid offset must be reported");
+}
+
 /// Editing a zero offset uses the saved attachment axes of the rotated component.
 #[test]
 fn editing_zero_offsets_uses_the_saved_rotated_attachment_axes() {
@@ -2217,7 +2264,7 @@ fn joint_on_a_further_instance_after_the_first_is_jointed() {
     assert!(matches!(&pick, Sel::Face { body, .. } if body.contains("B:2")), "{pick:?}");
     let d = run_dialog(&mut app, [bottom, Vec3::new(20.0, 10.0, 5.0)]);
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    assert_eq!(joint_problem(&app, k, &d.inputs), None);
+    assert_eq!(joint_problem(&app, k, &d.inputs, false), None);
     let preview = preview_commands(&app, &d).unwrap();
     let params = &preview[0].1;
     let side_on_copy = |p: &Value| ["a", "b"].into_iter().find(|s| p[*s]["occurrence"] == copy);
@@ -2364,7 +2411,7 @@ fn picks_on_one_component_say_why_and_offer_components() {
     app.start("joint.as_built");
     let d = app.dialog.take().unwrap();
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    assert_eq!(joint_problem(&app, k, &d.inputs).map(|p| p.1), Some(bodies.clone()));
+    assert_eq!(joint_problem(&app, k, &d.inputs, false).map(|p| p.1), Some(bodies.clone()));
     // Two faces of one body: pick another part (nothing to part).
     app.session.selection.clear();
     app.start("joint.create");
@@ -2372,7 +2419,7 @@ fn picks_on_one_component_say_why_and_offer_components() {
     d.pick(&app.session, face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
     d.pick(&app.session, face_sel(&app.session, Vec3::new(10.0, 10.0, 0.0)).unwrap());
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    assert_eq!(joint_problem(&app, k, &d.inputs).map(|p| p.1), Some(vec![]));
+    assert_eq!(joint_problem(&app, k, &d.inputs, false).map(|p| p.1), Some(vec![]));
     // A face of each body.
     app.start("joint.create");
     let mut d = app.dialog.take().unwrap();
@@ -2583,7 +2630,7 @@ fn click_row_at(h: &mut crate::scenario::Harness, path: &[u64]) {
 fn as_built_hint(h: &crate::scenario::Harness) -> Option<Vec<String>> {
     let d = h.app.dialog.as_ref().expect("As-Built is open");
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    joint_problem(&h.app, k, &d.inputs).map(|p| p.1)
+    joint_problem(&h.app, k, &d.inputs, false).map(|p| p.1)
 }
 
 /// #21842: a component with two bodies picked by its Browser row, or selected when As-Built
@@ -4501,7 +4548,7 @@ fn joint_origin_picked_on_a_repeated_sub_assembly_is_on_that_copy() {
         d.pick(&app.session, face_sel(&app.session, Vec3::new(x, 25.0, 10.0)).unwrap());
     }
     let Kind::Assembly(k) = &d.kind else { panic!("{:?}", d.kind) };
-    assert_eq!(joint_problem(&app, k, &d.inputs), None);
+    assert_eq!(joint_problem(&app, k, &d.inputs, false), None);
     // Edit Joint shows a side on the second copy on that copy's part.
     app.run("component.create", json!({"name": "Probe", "parent": "root", "grounded": false})).unwrap();
     app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [50, -30, 0]})).unwrap();
