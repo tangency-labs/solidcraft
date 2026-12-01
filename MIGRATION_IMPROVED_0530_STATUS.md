@@ -113,6 +113,29 @@ Changed files:
 
 Added a geometry-level regression test: a 10 mm block translated 2 mm becomes 12 mm high; a further 5° draft rotates the selected face and yields the expected height change.
 
+### 6. Mate Workspace — Standard / Advanced / Mechanical / Analysis
+
+Ports the old Mate workspace navigation while keeping the current 0.53.0 Assembly forms and engine commands.
+
+- **Standard:** Geometric Mate and Lock Current Position (As-built/Rigid).
+- **Advanced:** Revolute with angle limits, Slider with distance limits, and Motion Link.
+- **Mechanical:** Hinge, Pin–Slot, Gear, Rack-and-Pinion, Screw and Cam.
+- **Analysis:** on a Constrain dialog, enables the saved-assembly degrees-of-freedom analysis and retains the existing live preview toggle.
+- A scoped Mate list opens the corresponding existing Edit Joint or Constrain dialog.
+- The Mate group follows the dialog when switching between commands or opening a joint from the list.
+- Renames only the user-facing Assembly command/title to **Mate**; the underlying command ID `assembly.constraint.create` stays unchanged for existing macros and API clients.
+
+Changed files:
+- `crates/ui-egui/src/dialogs.rs`
+- `crates/ui-egui/src/dialogs_assembly.rs`
+- `crates/ui-egui/src/dialogs_constrain.rs`
+- `crates/ui-egui/src/dialogs_constrain_tests.rs`
+- `crates/engine/src/cmd/assembly_constraint.rs`
+- `assets/locales/en.json`
+- `assets/locales/vi.json`
+
+Added a UI test for the default Standard group, all four tabs and the scoped Mate list.
+
 ## Existing 0.53.0 features — preserve upstream
 
 The upstream 0.53.0 source already contains multi-document tabs, linked-component Edit in Place, asynchronous file-operation queue/progress/cancellation, occurrence drag, quick menu and navigation systems, as well as single-occurrence Ground/Unground. Do not overwrite these modules with the older 0.49.1 versions. Port any remaining behavior surgically after comparing exact APIs.
