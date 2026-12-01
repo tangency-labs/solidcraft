@@ -228,6 +228,15 @@ fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
     // By the point's id, as a centre too, and as a second curve at the same corner.
     run(&mut session, "sketch.circle.center", json!({"center":id,"radius":2}));
     run(&mut session, "sketch.line", json!({"points":[[60,-70],id],"connect":false}));
+    // The commands that do not connect the points they add.
+    run(&mut session, "sketch.spline.fit_point", json!({"points":[id,[70,-60],[80,-75]]}));
+    run(&mut session, "sketch.spline.control_point", json!({"points":[id,[50,-80],[60,-90],[75,-90]]}));
+    run(&mut session, "sketch.conic", json!({"start":id,"end":[90,-60],"apex":[70,-40]}));
+    run(&mut session, "sketch.arc.tangent", json!({"start":id,"end":[-20,-60]}));
+    let other = format!("{}.start", offset["curves"][2].as_str().unwrap());
+    run(&mut session, "sketch.blend_curve", json!({"a":id,"b":other}));
+    run(&mut session, "sketch.construction_line", json!({"at":id,"through":[100,-90]}));
+    run(&mut session, "sketch.construction_line.horizontal", json!({"at":id}));
     run(&mut session, "sketch.finish", json!({}));
     run(&mut session, "sketch.edit", json!({"sketch":sketch}));
     run(&mut session, "sketch.line", json!({"points":[[80,80],[90,90]]}));

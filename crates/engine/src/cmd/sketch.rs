@@ -1031,7 +1031,7 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
 /// fixed and nothing else may run through them. A new curve (index `first_curve` on) that was drawn
 /// from such a corner gets a point of its own there, coincident with the corner. Returns the new
 /// points and the constraints.
-fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Result<(Vec<usize>, Vec<String>)> {
+pub(super) fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Result<(Vec<usize>, Vec<String>)> {
     let corners: std::collections::BTreeSet<usize> = sk
         .offsets
         .iter()
@@ -1061,6 +1061,22 @@ fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Result<(Vec<usiz
         cons.push(add_c(sk, ConstraintKind::Coincident { p: n, q })?);
     }
     Ok((own.into_values().collect(), cons))
+}
+
+/// [`edit`] for a drawing command that does not connect the points it adds, with a step returning
+/// (curve ids, constraint ids): see [`untie_offset_corners`].
+pub(super) fn edit_untied(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>)>,
+) -> Result<((Vec<String>, Vec<String>), Value)> {
+    edit(s, p, cmd, false, |sk, doc| {
+        let first_curve = sk.curves.len();
+        let (curves, mut cons) = f(sk, doc)?;
+        cons.extend(untie_offset_corners(sk, first_curve)?.1);
+        Ok((curves, cons))
+    })
 }
 
 /// `edit` for drawing commands whose step returns (curve ids, constraint ids): the points it
