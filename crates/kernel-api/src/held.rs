@@ -543,6 +543,45 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `regions` on `plane` extruded from `start` to `end` along its normal, side faces as
+    /// `sides` says: one body per region that stays apart, in the regions' order, each held by
+    /// this kernel with its history over no operands (the side faces swept from the profile's
+    /// segments, the caps). `None`: the router runs solidcore's.
+    fn extrude(
+        &self,
+        _plane: &crate::Plane,
+        _regions: &[crate::Region2],
+        _start: f64,
+        _end: f64,
+        _sides: crate::ExtrudeSides<'_>,
+    ) -> Option<Result<Vec<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
+
+    /// The material of `regions` on `plane` (overlapping ones merged) extruded from `start` to
+    /// `end` along its normal, as one body held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's.
+    fn extrude_material(
+        &self,
+        _plane: &crate::Plane,
+        _regions: &[crate::Region2],
+        _start: f64,
+        _end: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// One region on `plane` extruded with sloping sides as `taper` says, held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    fn extrude_tapered(
+        &self,
+        _plane: &crate::Plane,
+        _region: &crate::Region2,
+        _taper: &crate::Taper,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A body this kernel stored ([`HeldBody::store`]), held by it again: what opening a design
     /// from its model cache reads. An error (another version of the kernel wrote it, say) is a
     /// cache miss: the design replays. `None`: the kernel reads no stored bodies back.
