@@ -1223,12 +1223,16 @@ fn composing_noisy_frames_keeps_the_box_turn_a_rotation() {
     assert!(solidcraft_doc::is_placement(&frame), "the frame is within the placement tolerance");
     for step in 1..=1000 {
         kind.transform_geometry(&frame);
-        let solidcraft_doc::FeatureKind::Box { turn, .. } = &kind else { unreachable!() };
-        let turn = turn.expect("a turned box");
+        let solidcraft_doc::FeatureKind::Box { turn: Some(turn), .. } = &kind else {
+            assert!(step == 0, "step {step}: the box has a turn");
+            continue;
+        };
+        let turn = *turn;
         assert!(solidcraft_doc::is_turn(&turn), "step {step}: {turn:?}");
         if step <= 3 || step == 1000 {
             let mut doc = solidcraft_doc::Document::default();
-            doc.add_feature(kind.clone(), None).unwrap_or_else(|e| panic!("step {step}: add: {e}"));
+            let added = doc.add_feature(kind.clone(), None);
+            assert!(added.is_ok(), "step {step}: add: {:?}", added.err());
             let reopened = solidcraft_doc::Document::from_json(&doc.to_json());
             assert!(reopened.is_ok(), "step {step}: reopens: {:?}", reopened.err());
         }
