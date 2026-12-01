@@ -138,6 +138,27 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
     fn shell(&self, body: &dyn HeldBody, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::shell(Self::own(body)?, open, thickness))
     }
+
+    fn sweep(
+        &self,
+        plane: &solidcore_record::Plane,
+        region: &solidcore_record::Region2,
+        path: &[solidcraft_kernel_api::PathSpan],
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.sweep(plane, region, path, options))
+    }
+
+    fn loft(
+        &self,
+        sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.loft(sections, rails, fit))
+    }
 }
 
 /// The loopback kernel's version, as it tags the bodies it stores
@@ -597,6 +618,28 @@ mod tests {
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, a sweep and a loft are made by it and held by it, with the
+    /// faces and the history solidcore gives the same operation.
+    #[test]
+    fn a_registered_kernel_sweeps_and_lofts() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0)]);
+        let region = Region2 { outer: square.clone(), holes: Vec::new() };
+        let path = [crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(0.0, 0.0, 10.0) }];
+        let top = Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let sections =
+            [(plane, square.clone()), (top, Loop2::polygon(&[Vec2::new(1.0, 1.0), Vec2::new(3.0, 1.0), Vec2::new(3.0, 3.0), Vec2::new(1.0, 3.0)]))];
+        let (want_sweep, want_loft) = (crate::sweep(&plane, &region, &path).unwrap(), crate::loft(&sections).unwrap());
+        let (swept, lofted) =
+            crate::held_kernel::with(Arc::new(LoopbackKernel), || (crate::sweep(&plane, &region, &path).unwrap(), crate::loft(&sections).unwrap()));
+        for (what, got, want) in [("sweep", &swept, &want_sweep), ("loft", &lofted, &want_loft)] {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
     }
 
     /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:
