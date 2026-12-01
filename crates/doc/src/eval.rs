@@ -11225,7 +11225,9 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> 
             None => hole_faces_outward(st, p, tol, &[])?,
         }
     };
-    let normals: Vec<Vec3> = raw.into_iter().flatten().filter_map(|n| n.normalized()).collect();
+    // Every face at the spot that has a normal counts, whatever body it is on; a face with none
+    // (an apex, a pole) adds nothing and never refuses the hole.
+    let normals: Vec<Vec3> = raw.unwrap_or_default().into_iter().filter_map(|n| n.normalized()).collect();
     if normals.is_empty() || normals.iter().any(|n| n.dot(dir) < -1e-9) {
         return Ok(dir);
     }
@@ -11236,39 +11238,21 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> 
 }
 
 /// Exact outward normals of the faces within `tol` of `p` on the bodies in `scope` (every
-/// non-mesh body when `scope` is empty). `None` when no such face is that close. A body whose
-/// exact box misses `p` is skipped. A body the kernel can't answer for at `p` fails the hole,
-/// naming the body: skipping it would drill the saved direction past a face it never looked at.
+/// non-mesh body when `scope` is empty). `None` when no
+/// such face is that close. A face with no normal at the spot (an apex, a pole) adds none: the
+/// faces that have one decide. A body whose exact box misses `p` is skipped. A body the kernel
+/// can't answer for at `p` fails the hole, naming the body: skipping it would drill the saved
+/// direction past a face it never looked at.
 fn hole_faces_outward(st: &ModelState, p: Vec3, tol: f64, scope: &[String]) -> Result<Option<Vec<Vec3>>> {
     let mut on_face = false;
     let mut normals = Vec::new();
-    // A face with no normal at the spot (an apex) leaves its side of the point unknown, so no
-    // other face there may decide the direction: that mix is refused.
-    let unknown = std::cell::Cell::new(false);
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
-        let found = hole_body_normals(
-            b.body.exact_bounds(),
-            || b.body.faces_within(p, tol),
-            |face| {
-                let n = hole_face_normal(&b.body, face, p, tol)?;
-                if n.is_none() {
-                    unknown.set(true);
-                }
-                Ok(n)
-            },
-            p,
-            tol,
-        )
-        .map_err(|e| DocError::Invalid(format!("the hole can't tell which way the faces of {} face at its point: {e}", b.name)))?;
+        let found = hole_body_normals(b.body.exact_bounds(), || b.body.faces_within(p, tol), |face| hole_face_normal(&b.body, face, p, tol), p, tol)
+            .map_err(|e| DocError::Invalid(format!("the hole can't tell which way the faces of {} face at its point: {e}", b.name)))?;
         if let Some(found) = found {
             on_face = true;
             normals.extend(found);
         }
-    }
-    if unknown.get() && !normals.is_empty() {
-        return Err(DocError::Invalid(
-            "the hole can't tell which way the faces at its point face: a face there has no normal and another face would decide for it".into(),
-        ));
     }
     Ok(on_face.then_some(normals))
 }

@@ -2183,3 +2183,43 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
     }
     assert!(bad.is_empty(), "{bad}");
 }
+
+/// What a hole refused or cut: `Err` when the command refused, else each body's volume loss.
+fn hole_cut(s: &mut Session, bodies: &[&str], hole: Value) -> Result<Vec<f64>, String> {
+    let before: Vec<f64> = bodies.iter().map(|b| body_volume(s, b)).collect();
+    s.execute("solid.hole", &hole).map_err(|e| e.to_string())?;
+    Ok(bodies.iter().zip(before).map(|(b, v)| v - body_volume(s, b)).collect())
+}
+
+/// A hole at a cone's apex, where the cone has no normal, with a block whose side face holds the
+/// apex, is as valid as it is without the block: the faces that have a normal decide, and the
+/// apex never refuses the hole. A cone of radius 5 and height 10 (apex (0, 0, 10)), volume
+/// pi 5^2 10 / 3 = 261.80; a block "Under" 10 x 2 x 2 from (-10, -1, 9), volume 40, whose x = 0
+/// face (normal +X) holds the apex; together 301.80. The hole is diameter 1, depth 2 at the apex.
+/// Along +X (out of the block's face, so mirrored in), along -X and with no direction it enters
+/// the block: the block loses the cylinder pi 0.5^2 2 = 1.571 and the cone only a sliver of its
+/// tip (at most the tip above z = 9.5, pi 0.25^2 0.5 / 3 = 0.033): 301.80 - 1.60 = 300.20.
+/// Along +Z the block's face is edge-on (its normal is square to the direction), so the
+/// direction is kept: the cone is not touched and the block loses the half of the cylinder
+/// that lies in x < 0 between z = 10 and its top at z = 11, pi 0.5^2 1 / 2 = 0.393.
+#[test]
+fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
+    for dir in [Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0]), None, Some([0.0, 0.0, 1.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 0, "height": 10, "body_name": "Cone"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 2, "height": 2, "corner": [-10, -1, 9], "body_name": "Under"}));
+        let mut hole = json!({"position": [0, 0, 10], "diameter": 1, "depth": 2, "name": "H"});
+        if let Some(d) = dir {
+            hole["direction"] = json!(d);
+        }
+        let cut = hole_cut(&mut s, &["Cone", "Under"], hole).unwrap_or_else(|e| panic!("direction {dir:?} refused: {e}"));
+        if dir == Some([0.0, 0.0, 1.0]) {
+            assert!(cut[0].abs() < 1e-6, "+Z leaves the cone alone: {cut:?}");
+            assert!((cut[1] - std::f64::consts::PI * 0.125).abs() < 1e-3, "+Z cut {cut:?}");
+        } else {
+            assert!((cut[1] - std::f64::consts::PI * 0.25 * 2.0).abs() < 1e-3, "the block loses the cylinder, direction {dir:?}: {cut:?}");
+            assert!(cut[0] > 0.0 && cut[0] < 0.033, "the cone loses a sliver of its tip, direction {dir:?}: {cut:?}");
+            assert!((volume(&mut s) - 300.2).abs() < 0.01, "301.80 - 1.60, direction {dir:?}");
+        }
+    }
+}
