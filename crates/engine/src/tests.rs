@@ -3707,6 +3707,21 @@ fn threemf_export_open_insert() {
     run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     assert_eq!(s.model.state().bodies.len(), 3);
     assert!(rel(volume(&mut s), 2.0 * want) < 2e-3);
+    // A STEP of solids beside a mesh, hidden or not, writes the solids and names the mesh it
+    // left out (#24825); in a design with components too, where it is a STEP assembly.
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    run(&mut s, "browser.visibility", json!({"items": [mesh.clone()], "visible": false}));
+    for assembly in [false, true] {
+        if assembly {
+            run(&mut s, "component.create", json!({"name": "Pin"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+        }
+        let out = dir.join(format!("mix-{assembly}.step"));
+        let r = run(&mut s, "file.export", json!({"path": out.to_string_lossy()}));
+        assert_eq!(r["skipped"], json!([mesh.clone()]), "{r}");
+        let imp = solidcraft_kernel::step_import(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(imp.bodies.len(), if assembly { 3 } else { 2 }, "{r}");
+    }
     assert!(s.execute("file.insert_mesh", &json!({"path": dir.join("x.step").to_string_lossy()})).is_err());
     // An STL's unit scales it to millimetres as it is read: inches are 25.4 mm each. 3MF states its own.
     let mut inch = Session::default();
