@@ -516,6 +516,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
+    draw_normal_arrows(app, painter, proj, &d);
     if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
         labels.start_frame();
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -3449,6 +3450,90 @@ pub(crate) fn projected_rotation_angle(
     }
     Some((a + b) / 2.0)
 }
+/// The normal arrows of Reverse Normal and Thicken (#24925): one on each picked surface face, from
+/// a point on it, the way it will face once Reverse Normal turns it over, or the way Thicken
+/// grows the wall (both ways when Symmetric, against the normal for a negative thickness). The
+/// mesh only places the arrow on the face; the direction is the face's exact normal there.
+pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
+    use crate::dialogs_surface::Surf;
+    let sides: &[f64] = match &d.kind {
+        Kind::Surface(Surf::ReverseNormal) => &[-1.0],
+        Kind::Surface(Surf::Thicken { symmetric: true, .. }) => &[1.0, -1.0],
+        Kind::Surface(Surf::Thicken { thickness, .. }) => match crate::length_input::eval(&app.session.doc, thickness, ValueKind::Length) {
+            Ok(t) if t < 0.0 => &[-1.0],
+            _ => &[1.0],
+        },
+        _ => return Vec::new(),
+    };
+    let st = crate::open_meshing::session_world(&app.session);
+    let mut out = Vec::new();
+    for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
+        let picks: Vec<(String, usize, Vec3)> = match item {
+            Sel::Face { body, index, point } => vec![(body.clone(), *index, *point)],
+            Sel::Body { name } => {
+                st.body(name).map(|b| face_spots(&b.mesh()).into_iter().map(|(f, p)| (name.clone(), f, p)).collect()).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        for (body, face, at) in picks {
+            let Some(b) = st.body(&body) else { continue };
+            if b.body.is_mesh() {
+                continue;
+            }
+            if let Ok(Some(n)) = b.body.face_normal_at(face, at) {
+                out.extend(sides.iter().map(|s| (at, n * *s)));
+            }
+        }
+    }
+    out
+}
+
+/// A point on each face of a display mesh, to draw on: the corner nearest the face's middle, so it
+/// lies on the face's surface even where the face is curved.
+fn face_spots(m: &Mesh) -> Vec<(usize, Vec3)> {
+    let mut mid: Vec<(Vec3, f64)> = Vec::new();
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        let Some([a, b, c]) = m.tri(t) else { continue };
+        let f = *f as usize;
+        if mid.len() <= f {
+            mid.resize(f + 1, (Vec3::ZERO, 0.0));
+        }
+        if let Some(slot) = mid.get_mut(f) {
+            slot.0 = slot.0 + a + b + c;
+            slot.1 += 3.0;
+        }
+    }
+    let mut best: Vec<Option<(f64, Vec3)>> = vec![None; mid.len()];
+    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+        let (Some(slot), Some((sum, count))) = (best.get_mut(*f as usize), mid.get(*f as usize)) else { continue };
+        let centre = *sum * (1.0 / count.max(1.0));
+        for p in t.iter().filter_map(|i| m.positions.get(*i as usize)) {
+            let d = (*p - centre).len();
+            if slot.is_none_or(|(e, _)| d < e) {
+                *slot = Some((d, *p));
+            }
+        }
+    }
+    best.into_iter().enumerate().filter_map(|(f, s)| s.map(|(_, p)| (f, p))).collect()
+}
+
+fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
+    let arrows = normal_arrows(app, d);
+    if arrows.is_empty() {
+        return;
+    }
+    let ink = Tokens::get().manipulator;
+    let step = app.cam.half_height() * 0.01;
+    for (at, n) in arrows {
+        let (Some(a), Some(b)) = (proj.to_screen(at), proj.to_screen(at + n * step)) else { continue };
+        let v = b - a;
+        if v.length() < 1e-3 {
+            continue;
+        }
+        arrow(painter, a, a + v.normalized() * 48.0, ink);
+    }
+}
+
 fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
     arrow_wide(painter, a, b, col, 2.0);
 }
