@@ -5713,8 +5713,13 @@ mod workspace_menu_tests {
         assert!(bloco.body.smlib_refused().is_none());
         assert!(crate::browser_defects::body_tip(&h.app.session.model, bloco).is_some());
         assert!(crate::refused_part::needs_repair(&h.app.session.model, bloco));
-        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Bloco"]), Some("Bloco".to_string()));
-        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, ["Clean"]), None);
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &st, ["Bloco"]), Some("Bloco".to_string()));
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &st, ["Clean"]), None);
+        // When placement fails (`session_world` returns an empty state), root bodies still fall back to `model.state()`.
+        assert_eq!(
+            crate::refused_part::needs_repair_among(&h.app.session.model, &solidcraft_engine::doc::ModelState::default(), ["Bloco"]),
+            Some("Bloco".to_string())
+        );
 
         for in_browser in [true, false] {
             let bloco_menu = body_items(&h.app, &["Bloco".to_string()], in_browser);
@@ -5723,6 +5728,21 @@ mod workspace_menu_tests {
             let clean_menu = body_items(&h.app, &["Clean".to_string()], in_browser);
             assert!(clean_menu.iter().all(|i| i.id != crate::refused_part::REPAIR), "clean box should not offer Repair Part");
         }
+
+        // A second placement of a needs-repair body exists only in the placed world state.
+        h.app.run("component.from_bodies", json!({"bodies": ["Bloco"]})).unwrap();
+        let comp = h.app.session.doc.components.last().unwrap().id;
+        h.app.run("occurrence.copy", json!({"component": comp, "translate": [20, 0, 0]})).unwrap();
+        let model_st = h.app.session.model.state();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let placed = world
+            .bodies
+            .iter()
+            .find(|b| b.name.starts_with("Bloco ("))
+            .map(|b| b.name.as_str())
+            .expect("second placement of imported body in world state");
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &model_st, [placed]), None);
+        assert_eq!(crate::refused_part::needs_repair_among(&h.app.session.model, &world, [placed]), Some(placed.to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1256,15 +1256,17 @@ impl Dialog {
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
             "sketch.intersect" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchIntersect { bodies, projection_link: true, construction: s.project_construction },
+                    Kind::SketchIntersect { bodies, projection_link: true, construction },
                     vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true)],
                 )
             }
             "sketch.project" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchProject { bodies, projection_link: true, construction: s.project_construction },
+                    Kind::SketchProject { bodies, projection_link: true, construction },
                     vec![if bodies {
                         SelInput::new("ui.sketch_project_geometry", BODIES, true)
                     } else {
@@ -4988,7 +4990,8 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
             let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
                 let names = crate::refused_part::operands(app, &c, &d.items());
-                crate::refused_part::needs_repair_among(&app.session.model, names.iter().map(String::as_str))
+                let world = crate::open_meshing::session_world(&app.session);
+                crate::refused_part::needs_repair_among(&app.session.model, &world, names.iter().map(String::as_str))
             });
             let mut apply_fit: Option<String> = None;
             let mut run_repair: Option<String> = None;

@@ -6401,6 +6401,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 about: Some(ScaleAbout::Centre),
                 factor: "1.1".into(),
                 factors: None,
+                keeps_thread_records: false,
             },
             Some("ScaleB"),
         )
@@ -7844,6 +7845,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             about: None,
             factor: "2".into(),
             factors: None,
+            keeps_thread_records: false,
         },
         None,
     )
@@ -9470,6 +9472,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 about: Some(ScaleAbout::Centre),
                 factor: "0.8".into(),
                 factors: None,
+                keeps_thread_records: false,
             },
             Some("ArmScale"),
         )

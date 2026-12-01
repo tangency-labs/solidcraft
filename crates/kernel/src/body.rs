@@ -1126,13 +1126,26 @@ impl Body {
         given.or_else(|| self.record().edges.get(edge).map(edge_exact_of))
     }
 
+    /// Face `face`'s surface exactly (canonical index), in the exchange form
+    /// ([`solidcraft_kernel_api::FaceExact`]): what comparing a free-form face with another
+    /// takes. `None` past the body's faces. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_exact`]) and reads its record (counted here) only
+    /// when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_exact(&self, face: usize) -> Option<solidcraft_kernel_api::FaceExact> {
+        match self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)) {
+            Err(()) => None,
+            Ok(Some(exact)) => Some(exact),
+            Ok(None) => self.record().faces.get(face).map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.clone() }),
+        }
+    }
+
     /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
     /// index in it: the body's own record for a body solidcore holds. For a body another kernel
-    /// holds, a record of that edge alone, made from the exact curve, vertices and tolerance its
-    /// kernel gives ([`Body::edge_exact`], [`Body::vertex_point`]), when every face the edge
-    /// bounds is one its kernel says is not a cylinder: an edge of a cylinder is read along the
-    /// cylinder's axis by that face ([`Body::cylinder_edge_projection`]), which takes the faces.
-    /// Its record (counted here) otherwise.
+    /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and
+    /// face surfaces its kernel gives ([`Body::edge_exact`], [`Body::vertex_point`]), when its
+    /// kernel names the surface of every face the edge bounds. Its record (counted here)
+    /// otherwise.
     #[track_caller]
     fn projection_record(&self, edge: usize) -> (std::sync::Arc<Brep>, usize) {
         if let Some(alone) = self.held_edge_record(edge) {
@@ -1148,12 +1161,17 @@ impl Body {
     }
 
     /// A record of edge `edge` of a body another kernel holds alone ([`Body::projection_record`]):
-    /// no faces, the edge's vertices (one for a closed edge) and the edge on its exact curve.
-    /// `None` when no other kernel holds the body, or its kernel does not give all of it.
+    /// the edge's vertices (one for a closed edge), the edge on its exact curve, and the
+    /// cylinders it bounds as faces with no loops, which the edge uses: an edge of a cylinder is
+    /// read along the cylinder's axis by that face ([`Body::cylinder_edge_projection`]). The
+    /// other faces it bounds are left out (only a cylinder is read). `None` when no other kernel
+    /// holds the body, or its kernel does not give all of it.
     fn held_edge_record(&self, edge: usize) -> Option<Brep> {
         use solidcraft_kernel_api::HeldSurface;
         let RecordCell::Held(cell) = &self.record else { return None };
         let topology = crate::topology::BodyTopology::Held(cell.topology()?);
+        let mut faces = Vec::new();
+        let mut uses = Vec::new();
         for face in topology.edge_faces(edge) {
             match self.held_face_surface(face)? {
                 HeldSurface::Plane { .. }
@@ -1161,7 +1179,20 @@ impl Body {
                 | HeldSurface::Sphere { .. }
                 | HeldSurface::Torus { .. }
                 | HeldSurface::Spline => {}
-                HeldSurface::Cylinder { .. } | HeldSurface::Other => return None,
+                HeldSurface::Cylinder { origin, axis, radius } => {
+                    // Only the axis (x × y) and a point on it are read of the frame.
+                    let [x_axis, y_axis] = solidcore_ops::affine::frame_axes(axis, [1.0, 0.0, 0.0])
+                        .or_else(|_| solidcore_ops::affine::frame_axes(axis, [0.0, 1.0, 0.0]))
+                        .ok()?;
+                    uses.push(brep::EdgeUseRef { face: u32::try_from(faces.len()).ok()?, r#loop: 0, position: 0, upper: false });
+                    faces.push(brep::Face {
+                        surface: Surface::Cylinder { frame: brep::Frame { origin, x_axis, y_axis }, radius },
+                        nurbs: None,
+                        domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]],
+                        loops: Vec::new(),
+                    });
+                }
+                HeldSurface::Other => return None,
             }
         }
         let [v0, v1] = topology.edge_vertices(edge)?;
@@ -1186,8 +1217,8 @@ impl Body {
             tolerance,
             regions: Vec::new(),
             shells: Vec::new(),
-            faces: Vec::new(),
-            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses: Vec::new() }],
+            faces,
+            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses }],
             vertices,
         })
     }
@@ -2405,7 +2436,9 @@ impl Body {
     }
 
     /// Rough heap footprint, for the evaluation cache's byte budget: the B-rep topology is what
-    /// makes a kept timeline snapshot expensive, so it dominates the estimate.
+    /// makes a kept timeline snapshot expensive, so it dominates the estimate. A body another
+    /// kernel holds is counted by the topology its kernel gives ([`Body::topology`]), with no
+    /// record made for it.
     pub fn retained_bytes(&self) -> usize {
         if let Some(m) = &self.mesh {
             return m
@@ -2415,8 +2448,8 @@ impl Body {
                 .saturating_add(m.triangles.len().saturating_mul(12))
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
         }
-        let uses: usize = self.record.faces.iter().flat_map(|f| &f.loops).map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 1 }).sum();
-        self.record.faces.len() * 2048 + uses * (512 + 96)
+        let topology = self.topology();
+        topology.face_count() * 2048 + topology.loop_places() * (512 + 96)
     }
 
     /// The body's triangles, `t` from its exact surfaces: SolidCraft's one mesher (the planner,
@@ -2727,6 +2760,15 @@ impl Body {
     fn flagged(&self, mut m: Mesh) -> Result<Mesh> {
         self.flag_mesh_edges(&mut m);
         Ok(m)
+    }
+
+    /// Whether [`Body::mesh`] gives this body's mesh with its edges flagged by
+    /// [`Body::flag_mesh_edges`] for this body itself: a B-rep body solidcore meshes through
+    /// the recent meshes ([`crate::mesh_cache`], found by this record, split lines and size,
+    /// all the flags read). Not a placed copy (flagged for its original), a body keeping its
+    /// own meshes (kept by record only), a body another kernel holds or a mesh body.
+    pub(crate) fn mesh_flagged_for_itself(&self) -> bool {
+        !self.is_mesh() && self.held_body().is_none() && self.display_of.is_none() && self.memo().filter(|memo| memo.meshes).is_none()
     }
 
     /// Classify display edges from polylines and face adjacency in this body's coordinates and
