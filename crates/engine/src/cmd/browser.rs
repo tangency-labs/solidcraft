@@ -249,6 +249,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default",
     ),
     CommandSpec::new("browser.collapse_all", "Collapse All", crate::checked!("browser.collapse_all", collapse_all))
+        .key("Shift+C")
         .icon("folder")
         .noundo()
         .contract(&FOLD_CONTRACT)
