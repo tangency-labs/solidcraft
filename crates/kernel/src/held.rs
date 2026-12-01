@@ -553,4 +553,26 @@ mod tests {
         let plain = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         assert!(plain.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME));
     }
+
+    /// Two boxes the registered kernel holds are intersected by that kernel: the result is held
+    /// by it and carries its history renumbered over both operands, and no record of any of the
+    /// three is asked for. Boxes apart leave nothing.
+    #[test]
+    fn a_registered_kernel_intersects_the_bodies_it_holds() {
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+            let b = crate::box_solid(Vec3::new(5.0, 0.0, 2.0), Vec3::new(20.0, 10.0, 8.0)).unwrap();
+            let both = crate::boolean(&a, &b, crate::BoolOp::Intersect).unwrap().unwrap();
+            let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
+            assert_eq!(probe(&both), Some(0), "the probe holds the result: {:?}", record_reads().sites);
+            let bounds = both.outline_bounds();
+            assert_eq!((bounds.min, bounds.max), (Vec3::new(5.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 8.0)));
+            let history = both.history().expect("the kernel's history, renumbered");
+            assert_eq!((history.operands, history.faces.len(), history.edges.len()), (2, 6, 12));
+            assert_eq!((probe(&a), probe(&b)), (Some(0), Some(0)), "{:?}", record_reads().sites);
+            let apart = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 1.0, 1.0)).unwrap();
+            assert!(crate::boolean(&a, &apart, crate::BoolOp::Intersect).unwrap().is_none(), "boxes apart share nothing");
+        });
+    }
 }

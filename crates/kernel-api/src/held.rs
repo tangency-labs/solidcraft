@@ -409,4 +409,17 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     fn primitive(&self, _p: &crate::Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
+
+    /// `a` with `b` by `op`, both bodies this kernel holds, held by it; `Ok(None)` when nothing
+    /// is left. The result gives its history over `[a, b]` ([`HeldBody::history`], origins in
+    /// the operands' own ids), which the router renumbers and checks. `None`: the router runs
+    /// solidcore's boolean on the operands' records.
+    fn boolean(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _op: crate::BoolOp,
+    ) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
+        None
+    }
 }
