@@ -942,3 +942,81 @@ fn paste_keeps_a_bore_in_a_component_turned_about_x() {
         assert_bore_of(&reopened, "Plate (2)", component, &format!("{what} reopened"));
     }
 }
+
+/// A box made while a component turned 30 degrees about X is active is square to that component,
+/// as it was before boxes could carry a turn: it stores no turn, and in the world its edges run
+/// along the component's axes (a 10 mm cube then spans 10 in X and 10 (cos 30 + sin 30) in Y and Z).
+#[test]
+fn a_new_box_in_a_turned_component_is_square_to_the_component() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "30 deg"}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
+    assert!(matches!(feature.kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {:?}", feature.kind);
+    let bounds = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+    let span = 10.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let (dx, dy, dz) = (bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y, bounds.max.z - bounds.min.z);
+    assert!(
+        (dx - 10.0).abs() < 1e-6 && (dy - span).abs() < 1e-6 && (dz - span).abs() < 1e-6,
+        "world extent {dx} x {dy} x {dz}, expected 10 x {span} x {span}"
+    );
+}
+
+/// Editing a box that was moved into a turned component keeps its turn: lengthening the plate
+/// from 40 to 50 leaves the bore at (9, 8) in the world and the plate 50 x 30 x 6 less the bore.
+#[test]
+fn editing_a_moved_box_keeps_its_turn_and_its_bore() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let (mut s, component) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let turn_of = |s: &Session| match &s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().kind {
+        solidcraft_doc::FeatureKind::Box { turn, .. } => *turn,
+        _ => None,
+    };
+    let before = turn_of(&s);
+    assert!(before.is_some(), "the move turned the box");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": name, "command": "solid.box", "params": {"corner": [0, 0, 0], "length": 50, "width": 30, "height": 6, "body_name": "Plate"}}),
+    );
+    assert_eq!(turn_of(&s), before, "the edit keeps the turn");
+    let state = s.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    assert_eq!(plate.component, component);
+    let expected = 50.0 * 30.0 * 6.0 - std::f64::consts::PI * 2.0 * 2.0 * 6.0;
+    let actual = plate.measure().unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "plate volume {actual}, expected {expected}");
+    let probe = |x: f64, y: f64| plate.body.classify_point(Vec3::new(x, y, 3.0)).unwrap();
+    assert_eq!(probe(9.0, 8.0), Outside, "the bore stays at (9, 8) in the world");
+    assert_eq!(probe(13.0, 8.0), Inside, "material beside the bore");
+    assert_eq!(probe(45.0, 8.0), Inside, "the lengthened end is material");
+}
+
+/// The step that puts a new feature's world geometry into the active component's frame
+/// (`to_active_frame_geometry`) leaves a box square to the component: its corner moves, its turn
+/// stays as it was (none for a new box). Only a move or paste turns a box.
+#[test]
+fn putting_a_new_box_into_a_turned_active_component_adds_no_turn() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "30 deg"}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    let e = |v: &str| solidcraft_doc::Expr::new(v.to_string());
+    let mut kind = solidcraft_doc::FeatureKind::Box {
+        corner: [e("0"), e("10"), e("0")],
+        length: e("10"),
+        width: e("10"),
+        height: e("10"),
+        operation: solidcraft_doc::Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    crate::cmd::component::to_active_frame_geometry(&s, &mut kind);
+    assert!(matches!(kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {kind:?}");
+}

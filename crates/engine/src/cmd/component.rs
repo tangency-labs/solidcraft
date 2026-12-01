@@ -2003,7 +2003,17 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
         return;
     }
     if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
+        // A new box is square to its component: only its corner goes into the frame. The turn a
+        // box gets is for one that moves or is pasted into a turned component, which keeps its
+        // place in the world (`transform_geometry` on that path).
+        let box_turn = match kind {
+            FeatureKind::Box { turn, .. } => Some(*turn),
+            _ => None,
+        };
         kind.transform_geometry(&inv);
+        if let (Some(kept), FeatureKind::Box { turn, .. }) = (box_turn, kind) {
+            *turn = kept;
+        }
     }
 }
 
