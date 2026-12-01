@@ -109,6 +109,7 @@ fn opening_after_a_selection_is_off_by_default() {
     assert!(!crate::prefs::Prefs::default().quick_menu_after_selection);
     let mut h = sketch();
     h.app.menu.quick.click = Some((egui::pos2(200.0, 200.0), 0.0));
+    h.app.menu.quick.click_in_view = true;
     h.app.session.selection = vec![curve("l2"), curve("l1")];
     h.frames(30);
     assert!(h.app.viewport.context_menu.is_none());
@@ -125,6 +126,7 @@ fn with_the_preference_a_selecting_click_opens_the_menu() {
     h.app.synthetic.push(egui::Event::PointerMoved(at));
     h.frames(1);
     h.app.menu.quick.click = Some((at, h.ctx.input(|i| i.time)));
+    h.app.menu.quick.click_in_view = true;
     h.app.session.selection = vec![curve("l2"), curve("l1")];
     for _ in 0..40 {
         h.frames(1);
