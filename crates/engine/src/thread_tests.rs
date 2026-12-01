@@ -2727,6 +2727,34 @@ fn tapped_hole_designation_follows_text_parameter_and_drill_size() {
     run(&mut s, "config.activate", json!({"row":"Small"}));
     check(&s, 5.0, 0.8);
 }
+#[test]
+fn tapped_hole_designation_follows_a_text_expression() {
+    let thread = "'M' + number(max(m_left, 2 mm) / (1 mm), 0)";
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"m_left", "expression":"5 mm"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    run(&mut s, "solid.hole", json!({"position":[10,10,10],"thread":thread,"depth":8}));
+    let major = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.threads.len(), 1);
+        state.threads[0].major_diameter
+    };
+    assert!((major(&s) - 5.0).abs() < 1e-9);
+    run(&mut s, "parameters.change", json!({"name":"m_left", "expression":"4 mm"}));
+    assert!((major(&s) - 4.0).abs() < 1e-9);
+    run(&mut s, "parameters.change", json!({"name":"m_left", "expression":"1 mm"}));
+    assert!((major(&s) - 2.0).abs() < 1e-9, "max() clamps to M2");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((major(&reopened) - 2.0).abs() < 1e-9);
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"m_left", "expression":"5 mm"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
+    let error =
+        s.execute("solid.hole", &json!({"position":[10,10,10],"thread":"'X' + number(m_left / (1 mm), 0)","depth":8})).unwrap_err().to_string();
+    assert!(error.contains("unknown tapped thread `X5`"), "{error}");
+}
+
 /// A plain `solid.move` (no copy) must carry the body's thread record with the body.
 /// The record keeps the thread feature's id and its hand; a rigid turn does not flip that hand,
 /// and a body left out of the move keeps the record it had. A copied move is covered above.
