@@ -620,6 +620,9 @@ pub(super) fn build(
         if let Some(shape) = source.collision_shapes.get(old) {
             scratch.doc_mut().collision_shapes.insert(new.clone(), *shape);
         }
+        if let Some(meta) = source.body_metadata.get(old) {
+            scratch.doc_mut().body_metadata.insert(new.clone(), meta.clone());
+        }
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }

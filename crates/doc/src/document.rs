@@ -3995,6 +3995,9 @@ pub struct Feature {
     /// rigidly with it, while moves of the sketch's own component still propagate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
+    /// Typed object metadata attached to this feature, sketch, or construction datum (#23211).
+    #[serde(default, skip_serializing_if = "crate::MetadataMap::is_empty")]
+    pub metadata: crate::MetadataMap,
     #[serde(flatten)]
     pub kind: FeatureKind,
 }
@@ -4303,6 +4306,9 @@ pub struct Document {
     /// What a body looks like to a simulator, by body name; a body not listed is `Auto`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub collision_shapes: std::collections::BTreeMap<String, CollisionShape>,
+    /// Typed object metadata per body, by body name (#23211).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_metadata: std::collections::BTreeMap<String, crate::MetadataMap>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -4641,6 +4647,7 @@ impl Document {
             body_offsets: Default::default(),
             materials: Default::default(),
             collision_shapes: Default::default(),
+            body_metadata: Default::default(),
             print_faces: Default::default(),
             user_materials: Vec::new(),
             appearances: Default::default(),
@@ -4678,6 +4685,9 @@ impl Document {
         }
         if let Some(shape) = self.collision_shapes.remove(old) {
             self.collision_shapes.insert(new.to_string(), shape);
+        }
+        if let Some(meta) = self.body_metadata.remove(old) {
+            self.body_metadata.insert(new.to_string(), meta);
         }
         if let Some(mut face) = self.print_faces.remove(old) {
             face.body = new.to_string();
@@ -4813,25 +4823,62 @@ impl Document {
     /// compared and copied here, and nowhere else.
     fn with_part_properties_of(&self, other: &Document) -> Option<Document> {
         let same = self.metadata == other.metadata
+            && self.body_metadata == other.body_metadata
             && self.components.iter().zip(&other.components).all(|(c, o)| c.metadata == o.metadata && c.properties == o.properties)
-            && self.occurrences.iter().zip(&other.occurrences).all(|(c, o)| c.bom_type == o.bom_type)
+            && self.occurrences.iter().zip(&other.occurrences).all(|(c, o)| c.bom_type == o.bom_type && c.metadata == o.metadata)
+            && self.features.iter().zip(&other.features).all(|(a, b)| a.metadata == b.metadata)
             && self.assembly.item_numbers == other.assembly.item_numbers;
         if same {
             return None;
         }
         let mut out = self.clone();
         out.metadata.clone_from(&other.metadata);
+        out.body_metadata.clone_from(&other.body_metadata);
         out.assembly.item_numbers.clone_from(&other.assembly.item_numbers);
         out.drawings.clone_from(&other.drawings);
-        // Paired by position: if the components or placements themselves differ, so do the designs.
+        // Paired by position: if the components, placements or features themselves differ, so do the designs.
         for (c, o) in out.components.iter_mut().zip(&other.components) {
             c.metadata.clone_from(&o.metadata);
             c.properties.clone_from(&o.properties);
         }
         for (c, o) in out.occurrences.iter_mut().zip(&other.occurrences) {
             c.bom_type = o.bom_type;
+            c.metadata.clone_from(&o.metadata);
+        }
+        for (a, b) in out.features.iter_mut().zip(&other.features) {
+            a.metadata.clone_from(&b.metadata);
         }
         Some(out)
+    }
+
+    /// Unified read view of metadata on any supported object target (#23211).
+    ///
+    /// Legacy `document.metadata` and `component.metadata` are converted on read via
+    /// [`crate::Metadata::to_metadata_map`], preserving namespaced JSON entries.
+    /// Returns `None` if the target component, occurrence, or feature does not exist.
+    /// For [`crate::MetadataTarget::Body`], returns an empty map when the body has no metadata yet.
+    pub fn object_metadata(&self, target: &crate::MetadataTarget) -> Option<crate::MetadataMap> {
+        match target {
+            crate::MetadataTarget::Design => Some(self.metadata.to_metadata_map()),
+            crate::MetadataTarget::Component(id) => {
+                if *id == 0 {
+                    Some(self.metadata.to_metadata_map())
+                } else {
+                    self.components.iter().find(|c| c.id == *id).map(|c| c.metadata.to_metadata_map())
+                }
+            }
+            crate::MetadataTarget::Occurrence(id) => self.occurrences.iter().find(|o| o.id == *id).map(|o| o.metadata.clone()),
+            crate::MetadataTarget::Body(name) => Some(self.body_metadata.get(name).cloned().unwrap_or_default()),
+            crate::MetadataTarget::Feature(id) => self.feature(*id).map(|f| f.metadata.clone()),
+        }
+    }
+
+    /// Effective metadata for an occurrence: its component's metadata overridden by any entries
+    /// set directly on the occurrence. Returns `None` if the occurrence does not exist.
+    pub fn effective_occurrence_metadata(&self, occurrence_id: u64) -> Option<crate::MetadataMap> {
+        let occ = self.occurrences.iter().find(|o| o.id == occurrence_id)?;
+        let base = self.object_metadata(&crate::MetadataTarget::Component(occ.component)).unwrap_or_default();
+        Some(occ.metadata.merged_over(&base))
     }
 
     /// Only appearances (body, face and component looks) changed: evaluation never reads them, so
@@ -5353,6 +5400,7 @@ impl Document {
             link_threads: Vec::new(),
             touching: Touching::Separate,
             profile_frame: None,
+            metadata: Default::default(),
             kind,
         };
         self.place_feature(f);

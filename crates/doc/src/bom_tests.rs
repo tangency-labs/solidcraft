@@ -281,6 +281,7 @@ fn all_levels_lists_at_each_cap_and_refuses_one_more() {
         grounded: false,
         bom_type: None,
         expressed_moves: Vec::new(),
+        metadata: Default::default(),
     };
     doc.occurrences.extend((1..MAX_PLACEMENTS as u64).map(|i| placement(base + i)));
     let all = listed(&doc, view(View::AllLevels)).unwrap();
@@ -501,6 +502,7 @@ fn a_damaged_files_structure_is_listed_or_refused_never_followed_forever() {
         grounded: false,
         bom_type: None,
         expressed_moves: Vec::new(),
+        metadata: Default::default(),
     };
     // An occurrence of a component that isn't there has no row and counts nowhere.
     doc.occurrences.push(ghost(900, 999, 0));

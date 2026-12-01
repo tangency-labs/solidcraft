@@ -3033,6 +3033,7 @@ mod tests {
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: Default::default(),
         });
         Ok(id)
     }
@@ -3093,7 +3094,17 @@ mod tests {
     }
 
     fn occurrence(id: u64, component: u64, parent: u64, name: String) -> crate::Occurrence {
-        crate::Occurrence { id, component, parent, name, transform: crate::IDENTITY, grounded: false, expressed_moves: Vec::new(), bom_type: None }
+        crate::Occurrence {
+            id,
+            component,
+            parent,
+            name,
+            transform: crate::IDENTITY,
+            grounded: false,
+            expressed_moves: Vec::new(),
+            bom_type: None,
+            metadata: Default::default(),
+        }
     }
 
     /// A small design with components to place while loading. Components share a name or have

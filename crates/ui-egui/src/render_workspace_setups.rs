@@ -509,6 +509,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         materials,
         print_faces,
         collision_shapes,
+        body_metadata,
         user_materials,
         appearances,
         body_components,

@@ -1244,6 +1244,7 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
+        metadata: Default::default(),
     });
     let mid = doc
         .add_feature(

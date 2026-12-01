@@ -3724,6 +3724,7 @@ mod tests {
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
+            metadata: Default::default(),
         };
         // Component 1 sits at the root twice (its first occurrence is the frame its children sit
         // in), component 2 inside 1 and component 3 inside 2.
@@ -3761,6 +3762,7 @@ mod tests {
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: Default::default(),
         };
         // Component 3 sits in component 2, which sits in component 1: the deeper the occurrence,
         // the lower its id.

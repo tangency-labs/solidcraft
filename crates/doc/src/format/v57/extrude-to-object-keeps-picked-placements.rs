@@ -41,6 +41,7 @@ pub fn step(v: &mut Value) -> Result<()> {
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: Default::default(),
         });
     }
     if occurrences.is_empty() {

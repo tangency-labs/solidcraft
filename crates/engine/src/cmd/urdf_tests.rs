@@ -664,6 +664,7 @@ fn urdf_warns_when_placements_are_cut_off() {
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
+            metadata: Default::default(),
         });
     }
     // A component placed twice with a part nested in it, next to the deep chain: its copy is
@@ -681,6 +682,7 @@ fn urdf_warns_when_placements_are_cut_off() {
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
+            metadata: Default::default(),
         };
         doc.occurrences.insert(0, o);
     }

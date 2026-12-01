@@ -3239,6 +3239,9 @@ fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd
             if let Some(shape) = s.doc.collision_shapes.get(source).copied() {
                 s.doc_mut().collision_shapes.insert(copy.clone(), shape);
             }
+            if let Some(meta) = s.doc.body_metadata.get(source).cloned() {
+                s.doc_mut().body_metadata.insert(copy.clone(), meta);
+            }
         }
     }
     Ok(())

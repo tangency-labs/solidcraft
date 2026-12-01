@@ -1097,6 +1097,7 @@ mod tests {
             grounded,
             bom_type: None,
             expressed_moves: Vec::new(),
+            metadata: Default::default(),
         };
         // 1 frame (grounded), 2 cam, 3-6 a rigid chain to the guide 7, 8 the piston, 9 crank, 10 rod.
         let mut doc = Document { occurrences: (1..=10).map(|id| occ(id, id == 1)).collect(), ..Document::default() };
@@ -1184,6 +1185,7 @@ mod tests {
             grounded,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: Default::default(),
         };
         let comp = |id: u64, name: &str| crate::Component { id, name: name.to_string(), ..crate::Component::default() };
 

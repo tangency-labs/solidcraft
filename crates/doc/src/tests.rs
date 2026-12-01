@@ -2209,6 +2209,7 @@ fn browser_pruning_cuts_bad_parents_and_drops_stale_and_repeated_entries() {
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
+        metadata: Default::default(),
     });
     let deep = MAX_GROUP_NESTING as u64 + 2;
     doc.browser_groups = vec![
@@ -2284,6 +2285,7 @@ fn browser_data_survives_a_save_and_old_designs_read_unchanged() {
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
+            metadata: Default::default(),
         });
     }
     doc.browser_groups = vec![browser_group(2, 0, "bodies", None, &[item("Lid"), group(3)]), browser_group(3, 0, "bodies", Some(2), &[item("Base")])];
