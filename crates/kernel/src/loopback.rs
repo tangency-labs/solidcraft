@@ -141,7 +141,9 @@ impl HeldBody for Loopback {
     }
 
     fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
-        Some(Ok(crate::topology::of_record(self.body.record())))
+        // Its topology is its record's, read without moving a placed copy's record (as
+        // solidcore's own body reads it, [`Body::topology`]).
+        Some(Ok(crate::topology::of_record(self.body.record.topology())))
     }
 
     fn history(&self) -> Option<Result<solidcraft_kernel_api::HeldHistory, BackendError>> {
@@ -215,6 +217,14 @@ impl HeldBody for Loopback {
     fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
         let t = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_tolerance(v));
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
+    fn moved(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        // solidcore's own placed copy: its record moved when first read, and only when solidcore
+        // moves it exactly ([`Body::moved_lazily`]); else the router moves the record.
+        let motion = crate::placement::Rigid::of_matrix(&matrix)?;
+        let body = self.body.moved_lazily(motion, matrix)?;
+        Some(Ok(Arc::new(Loopback { body })))
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
@@ -439,6 +449,34 @@ mod tests {
                 assert_eq!(crate::cylinder_face_at(&held, p), crate::cylinder_face_at(&solid, p), "{what}: at {p:?}");
             }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:
+    /// the same box, edges and faces as the part's record moved by solidcore, no record read of
+    /// the part or the copy. Moved twice, it is the part moved by both motions.
+    #[test]
+    fn a_held_part_is_placed_by_its_kernel_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        // Columns: a quarter turn about z, then a shift.
+        let turn = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [30.0, -4.0, 2.5, 1.0]];
+        let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 100.0, 0.0, 1.0]];
+        for (what, solid) in [("box", boxed()), ("drilled box", drilled)] {
+            let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+            let placed = crate::transform_matrix(&held, turn).unwrap();
+            let placed_twice = crate::transform_matrix(&placed, shift).unwrap();
+            assert!(placed.held_body().is_some() && placed_twice.held_body().is_some(), "{what}: a placed copy stays held");
+            for (h, m) in [(&placed, turn), (&placed_twice, solidcore_ops::affine::then(&turn, &shift).unwrap())] {
+                let s = crate::transform_matrix(&solid, m).unwrap();
+                assert_eq!(h.exact_bounds().unwrap(), s.exact_bounds().unwrap(), "{what}");
+                assert_eq!(h.face_count(), s.face_count(), "{what}");
+                assert_eq!(h.edge_faces_and_points(), s.edge_faces_and_points(), "{what}");
+                assert_eq!(h.history().map(|x| x.faces.len()), s.history().map(|x| x.faces.len()), "{what}");
+            }
+            for b in [&held, &placed, &placed_twice] {
+                assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+            }
         }
     }
 
