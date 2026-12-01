@@ -45,7 +45,7 @@ pub use dimensioned::dimension_roles;
 use dimensioned::draw as draw_dimensioned;
 use drag::drag_entity;
 
-/// The `connect` parameter every drawing command takes (see `connect_points`).
+/// The `connect` parameter every drawing command takes (see `connect_points_except`).
 macro_rules! connect_doc {
     () => {
         "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is made coincident with it)"
@@ -973,22 +973,19 @@ fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize>
     Some(if remove < survive { survive - 1 } else { survive })
 }
 
+fn connect_points_remapping(sk: &mut Sketch, first: usize, p: &Value, remap: &mut [usize]) -> Result<Vec<String>> {
+    connect_points_except(sk, first, p, &[], remap)
+}
+
 /// New points (index `first` on) that land on an existing point get merged into it when both
 /// are plain points, or get a coincident constraint when either is special (origin, linked,
 /// expression-driven, fixed, pattern/offset-owned); `connect: false` leaves them free.
 /// A point placed by parameter expressions is never tied: it follows its expressions, and a
 /// Coincident to where the expressions happened to come to at draw time conflicts with the
 /// next parameter change (#10703).
-fn connect_points(sk: &mut Sketch, first: usize, p: &Value) -> Result<Vec<String>> {
-    connect_points_except(sk, first, p, &[], &mut [])
-}
-
-fn connect_points_remapping(sk: &mut Sketch, first: usize, p: &Value, remap: &mut [usize]) -> Result<Vec<String>> {
-    connect_points_except(sk, first, p, &[], remap)
-}
-
-/// [`connect_points`], leaving out the new points `joined`: those the command has itself joined
-/// to an existing point (a rectangle corner snapped to a model vertex, see [`join_snapped`]),
+///
+/// The new points `joined` are left out: those the command has itself joined to an existing
+/// point (a rectangle corner snapped to a model vertex, see [`join_snapped`]),
 /// which are not joined again, to that point or to another at the same place. Any caller-owned
 /// point indices in `remap` are updated whenever a merged point is removed.
 fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
@@ -1067,7 +1064,7 @@ fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Result<(Vec<usiz
 }
 
 /// `edit` for drawing commands whose step returns (curve ids, constraint ids): the points it
-/// adds are connected to the existing points they land on (see [`connect_points`]).
+/// adds are connected to the existing points they land on (see [`connect_points_except`]).
 pub(super) fn draw(
     s: &mut Session,
     p: &Value,
