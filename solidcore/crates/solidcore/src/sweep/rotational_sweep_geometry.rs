@@ -1830,6 +1830,26 @@ mod tests {
         assert_eq!(s.face_tol, -1.0);
     }
 
+    /// A line whose end lies within `eps` of the axis is revolved from that end moved
+    /// onto the axis (tangency-labs/solidcraft#24712), but not when the move would take
+    /// the end further than `eps` from its vertex: the edge, its curve's end 0.92 `eps`
+    /// from its vertex, still sweeps, and is not refused as ending 1.2 `eps` off it.
+    #[test]
+    fn a_line_end_moved_onto_the_axis_stays_at_its_vertex() {
+        let k = Kernel::default();
+        let g = z_sweep(90.0);
+        // the sweep's `eps`: the larger of its own and the B-rep's tolerance
+        let eps = crate::geom::tol::ZONE_TOL_3D.max(g.eps());
+        let (vertex, end) = (Vec3::new(0.8 * eps, 0.0, 0.0), Vec3::new(2.0, 0.0, 1.0));
+        let curve_start = Vec3::new(0.6 * eps, 0.0, 0.9 * eps);
+        assert!((curve_start - vertex).length() < eps);
+        let line = Line::create_line_segment(3, curve_start, end, None).unwrap();
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let (b, e) = wire_on(Curve::from(line), vertex, end, unit);
+        let s = g.edge_sweep_higher(&k, &b, e).unwrap();
+        assert!(s.surface.is_some());
+    }
+
     /// Every line and circular arc swept a part turn is its analytic surface, never
     /// inside out, laid out so that its boundary makes the loop the B-spline surface of
     /// revolution (`make_analytics` off) makes (tangency-labs/solidcraft#14425).
