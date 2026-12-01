@@ -1722,6 +1722,12 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     // What this placement shows decides the rows that act on it. The component's own bodies don't:
     // a sub-assembly built from parts defined in another component owns none (#22710).
     let has_bodies = !bodies.is_empty();
+    entries.insert(
+        0,
+        act("ui.openPartInPosition", app.tr("ui.selection_open_part"), "open")
+            .with(json!({"path": path}))
+            .on(has_bodies),
+    );
     let selected_paths = crate::browser::selected_occurrence_paths(app, path);
     let selected_occurrences: std::collections::BTreeSet<u64> = selected_paths
         .iter()
@@ -2992,6 +2998,15 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 let _ = app.run("component.activate", p);
             }
         }
+        "ui.openPartInPosition" => {
+            if let Some(path) = p.get("path").and_then(Value::as_array)
+                .and_then(|ids| ids.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
+            {
+                if let Err(error) = crate::quick_menu::open_part_in_position(app, path) {
+                    app.set_status(error, true);
+                }
+            }
+        }
         "ui.editInPlace" => {
             if let Some(component) = id_of(&p, "component") {
                 let path = p["path"].as_array().map(|path| path.iter().filter_map(Value::as_u64).collect());
@@ -4105,8 +4120,8 @@ fn select_breadcrumb(app: &mut SolveApp, selected: Sel) {
 }
 
 fn show_selection_corner(app: &mut SolveApp, ctx: &egui::Context) {
-    if !app.preferences.selection_breadcrumbs
-        || app.preferences.selection_breadcrumbs_at_pointer
+    let part_view = crate::documents::part_workspace(app);
+    if ((!app.preferences.selection_breadcrumbs || app.preferences.selection_breadcrumbs_at_pointer) && !part_view)
         || app.home.open
         || app.tool.is_some()
         || app.dialog.is_some()
@@ -4115,20 +4130,37 @@ fn show_selection_corner(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let Some(view) = app.viewport.rect else { return };
     crate::browser::prepare_body_paths_with(app, Some(ctx));
-    let crumbs = crate::quick_menu::breadcrumbs(app);
-    if crumbs.is_empty() {
+    let crumbs = if app.preferences.selection_breadcrumbs && !app.preferences.selection_breadcrumbs_at_pointer {
+        crate::quick_menu::breadcrumbs(app)
+    } else {
+        Vec::new()
+    };
+    if crumbs.is_empty() && !part_view {
         return;
     }
     let mut selected = None;
+    let mut back = false;
     Container::new(ctx, Surface::Popup)
         .area(egui::Id::new("sc_selection_breadcrumbs"))
         .fixed_pos(view.left_top() + egui::vec2(12.0, 12.0))
         .constrain(true)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            selected = draw_selection_breadcrumbs(ui, &crumbs);
+            ui.horizontal_wrapped(|ui| {
+                if part_view {
+                    back = ui.small_button(app.tr("ui.selection_back_to_assembly")).clicked();
+                }
+                if !crumbs.is_empty() {
+                    if part_view {
+                        ui.label("›");
+                    }
+                    selected = draw_selection_breadcrumbs(ui, &crumbs);
+                }
+            });
         });
-    if let Some(item) = selected {
+    if back {
+        crate::documents::finish_embedded_part(app);
+    } else if let Some(item) = selected {
         select_breadcrumb(app, item);
     }
 }
