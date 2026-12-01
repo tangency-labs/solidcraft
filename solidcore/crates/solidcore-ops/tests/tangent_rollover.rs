@@ -5015,3 +5015,34 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
         }
     }
 }
+
+/// An L-bracket whose inside faces are both 35 mm long (`40x20x5` joined with `5x20x40`) refuses
+/// a 36 mm concave round with `RailLeavesFace` just below 35 mm (matching
+/// `every-l-bracket-inside-bend-r36-refused`): rolling onto both sharp far edges at once lies
+/// within the tangency tolerance (1.57 deg < 10 deg), so neither side rolls.
+#[test]
+fn l_bracket_past_both_faces_refuses_round() {
+    fixes();
+    let foot = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]).unwrap();
+    let wall = make_box([0.0, 0.0, 0.0], [5.0, 20.0, 40.0]).unwrap();
+    let bracket = boolean(foot, wall, BooleanOp::Union).unwrap().unwrap();
+    let e = edge_at(&bracket, [5.0, 10.0, 5.0]);
+    let err = blend_with(
+        &bracket,
+        Blend::Round,
+        &[e],
+        &[36.0],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_err();
+    match err {
+        Error::TooLarge {
+            size,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        } => assert!((34.8..=35.0).contains(&size), "size={size}"),
+        other => panic!("expected RailLeavesFace TooLarge around 34.9, got {other:?}"),
+    }
+}

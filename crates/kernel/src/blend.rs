@@ -379,6 +379,67 @@ fn blended_within(body: &Body, slab: &Body, rounded: &Body, keep: &Body, bounds:
 /// A step of [`carried_on_round`] that failed, and why.
 type FailedStep = (&'static str, String);
 
+/// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
+/// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
+/// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
+/// angle past half the kernel's angle tolerance from `other`'s normal (0.25°, whereas an exact fit
+/// is tangent to `other` within that bound and edge-contact rollover is at least 0.5°).
+fn rolled_off_other_face(rec: &Faces, e: usize, c_face: usize, carried: &Body, rounded: &Body, along: Vec3) -> Result<bool> {
+    use crate::history::FaceOrigin;
+    let Some(other) = rec.faces_of(e).into_iter().map(|f| f as usize).find(|&f| f != c_face) else {
+        return Ok(false);
+    };
+    let (Some(ch), Some(rh)) = (carried.history(), rounded.history()) else {
+        return Ok(false);
+    };
+    let on_carried = |orig: usize| {
+        ch.faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.origins.contains(&FaceOrigin::Face { operand: 0, face: orig }))
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let other_on_carried = on_carried(other);
+    let survives = |f: usize| rh.faces.iter().any(|rf| rf.origins.contains(&FaceOrigin::Face { operand: 0, face: f }));
+    if other_on_carried.iter().any(|&oc| survives(oc)) {
+        return Ok(false);
+    }
+    let own_on_carried = on_carried(c_face);
+    let rf = Faces::of(rounded)?;
+    let cos_bound = 0.25_f64.to_radians().cos();
+    for (bf, prov) in rh.faces.iter().enumerate() {
+        if !prov.origins.iter().any(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. })) {
+            continue;
+        }
+        for u in rf.uses(bf) {
+            let ue = u.edge as usize;
+            let adj = rf.faces_of(ue);
+            let touches_own = adj.iter().any(|&af| {
+                rh.faces
+                    .get(af as usize)
+                    .is_some_and(|p| own_on_carried.iter().any(|&oc| p.origins.contains(&FaceOrigin::Face { operand: 0, face: oc })))
+            });
+            if touches_own {
+                continue;
+            }
+            let Some(edge_rec) = rf.rec.edges.get(ue) else { continue };
+            let mid_t = 0.5 * (edge_rec.interval[0] + edge_rec.interval[1]);
+            let Some(dir) = curve_tangent(edge_rec.parameters(), mid_t) else { continue };
+            if dir.dot(along).abs() <= 0.99 {
+                continue;
+            }
+            let Some(p) = CurveEval::new(edge_rec.parameters()).ok().and_then(|c| c.point(mid_t)) else { continue };
+            if let (Some(bn), Some(on)) = (rf.normal_at(bf, p, 1e-2), rec.normal_at(other, p, 1e-2))
+                && bn.dot(on) < cos_bound
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// [`concave_overflow_round`]'s steps.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
@@ -418,6 +479,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         let what = "joining the slab to the body";
         let carried = crate::boolean(body, &slab, crate::BoolOp::Union).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         let rounded = blend(&carried).map_err(|_| None)?;
+        let rolled_onto_other = rolled_off_other_face(&rec, e, c.face, &carried, &rounded, v(c.along)).map_err(failed("checking the rolled face"))?;
         let what = "cutting the carried-on body from the blended one";
         let fill = crate::boolean(&rounded, &carried, crate::BoolOp::Cut).map_err(failed(what))?.ok_or_else(|| nothing(what))?;
         // the face itself, by its index, for its sheet
@@ -452,6 +514,24 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
             Err(first) => (blended_within(body, &slab, &rounded, &keep, bounds, room).ok_or(first)?, false),
         };
         let joined = closed(body, joined).map_err(failed("checking that the result is closed"))?;
+        if rolled_onto_other {
+            let carried_survives = if history {
+                joined
+                    .history()
+                    .is_some_and(|h| h.faces.iter().any(|f| f.origins.contains(&crate::history::FaceOrigin::Face { operand: 0, face: c.face })))
+            } else {
+                let jfaces = Faces::of(&joined).map_err(failed("checking the carried face"))?;
+                let n = v(c.along).cross(v(c.across));
+                let orig = v(c.origin);
+                (0..jfaces.rec.faces.len()).any(|f| {
+                    jfaces.plane_normal(f).is_some_and(|fnm| fnm.dot(n) > 1.0 - 1e-6)
+                        && jfaces.uses(f).next().and_then(|u| jfaces.ends(u.edge as usize)).is_some_and(|(p, _)| (p - orig).dot(n).abs() < 1e-4)
+                })
+            };
+            if !carried_survives {
+                return Err(None);
+            }
+        }
         let what = "measuring the result";
         if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
             Ok(if history { over_body_alone(joined, body, e) } else { joined.without_history() })
@@ -4169,6 +4249,25 @@ mod tests {
         }
         let too_large = crate::chamfer(&body, &pick, 85.0).map(|_| ()).unwrap_err().to_string();
         assert!(too_large.contains("that fits"), "{too_large}");
+    }
+
+    /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
+    /// refused with SMLib's largest fitting radius (34.9), rather than carrying one face on and
+    /// rolling onto the other's sharp top edge; at r = 35 it fits both faces exactly.
+    #[test]
+    fn an_l_bracket_inside_bend_past_both_faces_is_refused() {
+        let foot = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
+        let wall = crate::box_solid(Vec3::ZERO, Vec3::new(5.0, 20.0, 40.0)).unwrap();
+        let bracket = crate::boolean(&foot, &wall, crate::BoolOp::Union).unwrap().unwrap();
+        let pick = [Vec3::new(5.0, 10.0, 5.0)];
+        let (fit, _) = fillet_removing(&bracket, &pick, 35.0, FilletTurn::Mitre).unwrap();
+        let want = 7500.0 + 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 35.0 * 35.0;
+        assert!((crate::measure(&fit).unwrap().volume - want).abs() < 1e-6);
+        let err = fillet_removing(&bracket, &pick, 36.0, FilletTurn::Mitre).unwrap_err();
+        match err {
+            KernelError::TooLarge(why) => assert!(why.contains("34.9"), "{why}"),
+            other => panic!("expected TooLarge naming 34.9, got {other:?}"),
+        }
     }
 }
 
