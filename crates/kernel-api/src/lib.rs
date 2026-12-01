@@ -56,6 +56,7 @@ pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten, Exchange, StepRefused};
 pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
+pub use held::{Certainty, Rigor};
 pub use held::{
     EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell,
     HeldSurface, HeldTopology, StoredBody, Validity,

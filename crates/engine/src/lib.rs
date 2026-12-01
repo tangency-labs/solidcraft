@@ -5556,6 +5556,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         text_params,
@@ -5609,6 +5610,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *format_pending == b.format_pending
         && *name == b.name
         && *units == b.units
+        && *certify_geometry == b.certify_geometry
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params

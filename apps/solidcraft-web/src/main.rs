@@ -1865,6 +1865,9 @@ mod web {
 fn main() {
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
+    // ask, always certify).
+    solidcraft_engine::kernel::rigor::follow_designs();
     // The same wasm runs the Forms compute worker (`compute-worker.js` starts it in a worker): there
     // it answers the page's checks, previews and transforms, with no window, UI or GPU.
     if compute_worker::start() {

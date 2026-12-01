@@ -410,6 +410,10 @@ impl ExactRound {
     /// surface from them, a net off it; those of reading the supports' quadrics and the
     /// net's NURBS form.
     pub fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
+        // "Certify geometry" off takes an exact construction as it is (§4.7)
+        if k.uncertified() {
+            return Ok(0.0);
+        }
         if self.class == ExactClass::Circle {
             self.supports_distance(k, net)?;
             return Ok(0.0);

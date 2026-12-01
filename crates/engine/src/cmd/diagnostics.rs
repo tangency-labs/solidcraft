@@ -100,7 +100,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              from now on: after every sweep, boolean and blend (each_step), once on the bodies each feature makes or changes \
              (each_feature, the default; a body it refuses still fails its feature, with the check's reason), or never (off, \
              experimental). Results already there stand until their features are computed again (timeline.compute_all). \
-             The app's preference of the same name sets it. Returns {mode, previous}",
+             The app's preference of the same name sets it. prove?: bool (default false: check the bodies now, proving the faces \
+             built with Certify Geometry off first). Returns {mode, previous, proved?: {bodies, proved, checked, unchecked, not_proved}}",
         ),
     CommandSpec::new("diagnostics.crash_test", "Crash Test", crate::checked!("diagnostics.crash_test", crash_test))
         .any_part()
@@ -199,8 +200,35 @@ fn validation(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(mode) = mode {
         s.set_validation(mode);
     }
-    let out = crate::schema::diagnostics::ValidationReply { mode: s.validation().into(), previous: previous.into() };
+    let proved = match p.get("prove") {
+        None | Some(Value::Null | Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(prove_bodies(s, cmd)?),
+        Some(_) => return Err(bad(cmd, "`prove` must be true or false")),
+    };
+    let out = crate::schema::diagnostics::ValidationReply { mode: s.validation().into(), previous: previous.into(), proved };
     serde_json::to_value(out).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
+}
+
+/// Proves the faces every body of the design was built with Certify Geometry off
+/// ([`solidcraft_kernel::Body::prove`]), as a check of the bodies asks first.
+fn prove_bodies(s: &Session, cmd: &str) -> Result<crate::schema::diagnostics::FacesProved> {
+    use solidcraft_kernel::rigor::Certainty;
+    let mut out = crate::schema::diagnostics::FacesProved::default();
+    for b in &s.model.state().bodies {
+        if b.body.unchecked_faces().is_empty() {
+            continue;
+        }
+        let proof = b.body.prove(None).map_err(|e| bad(cmd, format!("{}: {e}", b.name)))?;
+        out.bodies += 1;
+        out.proved += proof.count(Certainty::Proved);
+        out.checked += proof.count(Certainty::Checked);
+        let unchecked = proof.count(Certainty::Unchecked);
+        out.unchecked += unchecked;
+        if unchecked > 0 {
+            out.not_proved.push(b.name.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Rows `diagnostics.profile` returns at most.

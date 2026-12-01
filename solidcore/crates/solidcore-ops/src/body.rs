@@ -31,7 +31,9 @@ use solidcore::{Brep, EntityRef, Vec3};
 /// The faces a record's open shells use backward, which a body built from its data turns over
 /// ([`Body::turn_over_listed`]).
 pub use solidcore_convert::brep::backward_sheet_faces;
-use solidcore_convert::brep::{to_kernel, to_record, turn_to_record_side, Order, Unsupported};
+use solidcore_convert::brep::{
+    to_kernel_unchecked, to_record, turn_to_record_side, Order, Unsupported,
+};
 use solidcore_record::brep::Brep as Record;
 
 use crate::error::status;
@@ -738,17 +740,34 @@ impl Body {
     /// [`Error::Unsupported`] for what the conversion does not carry yet; the kernel's error by
     /// its type.
     pub fn from_record(record: &Record, trusted: bool) -> Result<(Body, Order)> {
+        Body::from_record_unchecked(record, trusted, &[])
+    }
+
+    /// [`Body::from_record`] of a record whose blend faces `unchecked` (record face indices,
+    /// sorted) were built with "Certify geometry" off: they are taken with their stated bounds
+    /// and marked, never refused for want of a proof ([`Body::unchecked_faces`],
+    /// [`Body::prove_unchecked`]).
+    ///
+    /// # Errors
+    /// As [`Body::from_record`]; [`Error::Record`] for `unchecked` not sorted.
+    pub fn from_record_unchecked(
+        record: &Record,
+        trusted: bool,
+        unchecked: &[usize],
+    ) -> Result<(Body, Order)> {
         let mut out = None;
         let mut refusal = None;
-        let made = run("brep::to_kernel", |k| match to_kernel(k, record, trusted) {
-            Ok((b, order)) => {
-                out = Some(order);
-                Ok(Some(b))
-            }
-            Err(Unsupported::Kernel(e)) => Err(e),
-            Err(e) => {
-                refusal = Some(refused(e));
-                Ok(None)
+        let made = run("brep::to_kernel", |k| {
+            match to_kernel_unchecked(k, record, trusted, unchecked) {
+                Ok((b, order)) => {
+                    out = Some(order);
+                    Ok(Some(b))
+                }
+                Err(Unsupported::Kernel(e)) => Err(e),
+                Err(e) => {
+                    refusal = Some(refused(e));
+                    Ok(None)
+                }
             }
         });
         if let Some(e) = refusal {

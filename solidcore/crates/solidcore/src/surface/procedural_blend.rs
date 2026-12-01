@@ -328,6 +328,11 @@ pub struct BlendDefinition {
     /// `m_lSerial`: the definition's identity for the station memo, new whenever the
     /// definition is made or moved (`Renew`), never reused while it is held.
     pub(crate) identity: Arc<DefinitionIdentity>,
+    /// Not the fork's: built with "Certify geometry" off ([`Kernel::certify_geometry`]),
+    /// `bound` is the construction's sampled estimate, not proved. [`ProceduralBlend::recertify`]
+    /// proves it on a certifying kernel and never refuses it (docs/definitions-and-certificates.md
+    /// §4.7).
+    pub(crate) uncertified: bool,
 }
 
 /// The inputs of [`ProceduralBlend::create`] (`SmProceduralBlend::Create`'s arguments).
@@ -387,6 +392,7 @@ impl ProceduralBlend {
             map_b,
             swapped,
             identity: _,
+            uncertified,
         } = def;
         d.tag(0xB1E4);
         net.content(d)?;
@@ -419,6 +425,10 @@ impl ProceduralBlend {
         d.f64(map_b[0]);
         d.f64(map_b[1]);
         d.bool(*swapped);
+        // (a certified definition's content is as it was before the mark)
+        if *uncertified {
+            d.tag(0xB1E5);
+        }
         Some(())
     }
 }
@@ -623,6 +633,23 @@ fn new_identity() -> Arc<DefinitionIdentity> {
     Arc::new(DefinitionIdentity::default())
 }
 
+/// What proving a blend's net gave ([`ProceduralBlend::prove`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Proof {
+    /// Proved within its stated bound: the distance proved.
+    Proved(f64),
+    /// Not within its stated bound, but within [`UNCERTIFIED_CEILING`] times it: the bound
+    /// proved.
+    Rebounded(f64),
+    /// Not proved.
+    NotProved,
+}
+
+/// How far past its stated bound a net built with "Certify geometry" off is proved before it
+/// is called not proved ([`ProceduralBlend::prove`]): the construction aims its bound at a tenth
+/// of the blend's tolerance, so ten times it is about the tolerance itself.
+pub const UNCERTIFIED_CEILING: f64 = 10.0;
+
 impl ProceduralBlend {
     /// `SmProceduralBlend::Create`: a blend by its definition on the net `net`, every
     /// input copied.
@@ -733,6 +760,7 @@ impl ProceduralBlend {
             map_b: [1.0, 1.0],
             swapped: false,
             identity: new_identity(),
+            uncertified: false,
         };
         Ok(Self {
             net: net.copy(),
@@ -1323,12 +1351,90 @@ impl ProceduralBlend {
     /// is an operand ([`crate::blend::fillet_section::recertify`]). Returns the distance
     /// proved, at most the bound.
     ///
+    /// With "Certify geometry" off ([`Kernel::uncertified`]) the bound is taken as it is
+    /// stated, and so is the bound of a net built with it off
+    /// ([`ProceduralBlend::is_uncertified`]), which is never refused: it is proved only when
+    /// something asks for the proof ([`ProceduralBlend::prove`];
+    /// docs/definitions-and-certificates.md §4.7).
+    ///
     /// # Errors
     ///
-    /// Those of [`crate::blend::fillet_section::recertify::recertify`]: a net not proved
-    /// within the bound, or not a net of its definition's stations, is refused.
+    /// Those of [`crate::blend::fillet_section::recertify::recertify`]: a certified net not
+    /// proved within the bound, or not a net of its definition's stations, is refused.
     pub fn recertify(&self, k: &Kernel) -> Result<f64> {
+        if k.uncertified() || self.def.uncertified {
+            return Ok(self.def.bound);
+        }
         crate::blend::fillet_section::recertify::recertify(k, self)
+    }
+
+    /// Whether the net was built with "Certify geometry" off: its bound is a sampled
+    /// estimate, not proved ([`ProceduralBlend::prove`] proves it).
+    #[must_use]
+    pub const fn is_uncertified(&self) -> bool {
+        self.def.uncertified
+    }
+
+    /// Marks the net as built with "Certify geometry" off (its bound is the construction's
+    /// sampled estimate).
+    pub(crate) fn mark_uncertified(&mut self) {
+        self.def.uncertified = true;
+    }
+
+    /// Proves a net built with "Certify geometry" off, on a certifying kernel: within its
+    /// stated bound ([`Proof::Proved`]); failing that within [`UNCERTIFIED_CEILING`] times it,
+    /// the bound then the one proved ([`Proof::Rebounded`], as a net edited after it was built
+    /// is bounded again, #17015); or neither ([`Proof::NotProved`]). A certified net is proved
+    /// as [`ProceduralBlend::recertify`] proves it, and a net the proof refuses is
+    /// [`Proof::NotProved`] too. Nothing is refused: the caller decides.
+    ///
+    /// # Errors
+    ///
+    /// A cancel and an empty fuel tank; every other failure of the proof is
+    /// [`Proof::NotProved`].
+    pub fn prove(&self, k: &Kernel) -> Result<Proof> {
+        let passes = |e: &SolidError| e.is_cancelled() || e.is_out_of_fuel();
+        // (the proof runs certified whatever the caller's setting: it is what is asked for)
+        let view;
+        let k = if k.uncertified() {
+            view = Kernel {
+                certify_geometry: true,
+                ..k.metadata_view(&k.context)
+            };
+            &view
+        } else {
+            k
+        };
+        match crate::blend::fillet_section::recertify::recertify(k, self) {
+            Ok(b) => return Ok(Proof::Proved(b)),
+            Err(e) if passes(&e) => return Err(e),
+            Err(_) => {}
+        }
+        let ceiling = UNCERTIFIED_CEILING * self.def.bound;
+        match crate::blend::fillet_section::recertify::rebound(k, self, ceiling) {
+            Ok(Some(b)) => Ok(Proof::Rebounded(b)),
+            Err(e) if passes(&e) => Err(e),
+            Ok(None) | Err(_) => Ok(Proof::NotProved),
+        }
+    }
+
+    /// [`ProceduralBlend::prove`], and the blend certified by what it proved: its bound the
+    /// one proved and its mark cleared. A net not proved keeps its bound and its mark.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ProceduralBlend::prove`].
+    pub fn prove_in_place(&mut self, k: &Kernel) -> Result<Proof> {
+        let proof = self.prove(k)?;
+        match proof {
+            Proof::Proved(_) => self.def.uncertified = false,
+            Proof::Rebounded(b) => {
+                self.def.bound = b;
+                self.def.uncertified = false;
+            }
+            Proof::NotProved => {}
+        }
+        Ok(proof)
     }
 
     /// The floor of the bound (#2388): a forward error bound, at part scale at rounding
@@ -2077,6 +2183,7 @@ impl BlendDefinition {
             map_b: self.map_b,
             swapped: self.swapped,
             identity: Arc::clone(&self.identity),
+            uncertified: self.uncertified,
         }
     }
 }

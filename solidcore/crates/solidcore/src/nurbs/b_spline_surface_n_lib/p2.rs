@@ -3548,7 +3548,18 @@ fn face_sided_patch(
     if twisted.is_rational() || bar.is_rational() {
         return Ok(None);
     }
-    let bar_lower = coons_side_lower_bounds(k, bar, sides)?;
+    // "Certify geometry" off (`Kernel::uncertified`): the seam check's readings at its stations
+    // stand for the proved lower bounds, and a candidate the readings take is not proved too
+    let uncertified = k.uncertified();
+    let bar_lower = if uncertified {
+        let read = coons_side_seams(k, bar, sides, f64::INFINITY)?;
+        read.map(|r| match r {
+            SideSeam::Read(a) => a,
+            SideSeam::Free => None,
+        })
+    } else {
+        coons_side_lower_bounds(k, bar, sides)?
+    };
     let surfaced = std::array::from_fn(|i| matches!(surfaces.get(i), Some(Some(_))));
     let Some(limit) = seam_limit(target, &bar_lower, surfaced) else {
         return Ok(None);
@@ -3557,6 +3568,9 @@ fn face_sided_patch(
         let cand_seams = coons_side_seams(k, cand, sides, limit)?;
         if !read_within(&cand_seams, limit) {
             return Ok(false);
+        }
+        if uncertified {
+            return Ok(true);
         }
         certified_within(k, cand, &cand_seams, limit, sides, CERTIFY_PIECES)
     };

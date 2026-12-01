@@ -54,6 +54,7 @@ mod fill;
 mod fillet_setback_tests;
 pub mod finger_joint;
 mod form_cell;
+pub mod rigor;
 pub use solidcore_ops::form_curves;
 mod freeform;
 pub mod fuzz;
@@ -631,6 +632,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use rigor::with_rigor;
 pub use route::split_body;
 pub use route::split_body_by_faces;
 pub use route::split_body_by_sheet_where_it_cuts;

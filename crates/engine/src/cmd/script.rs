@@ -262,6 +262,9 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     if doc.units != "mm" {
         out.push(step("document.units", json!({"units": doc.units})));
     }
+    if doc.certify_geometry {
+        out.push(step("document.certify_geometry", json!({"on": true})));
+    }
     // Design properties, in one step. Keys `document.metadata.set` would refuse (a well-known
     // key holding something other than text, a key another tool wrote outside the rules) are
     // listed as left out instead of failing the replay.

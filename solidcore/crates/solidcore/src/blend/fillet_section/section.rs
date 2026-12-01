@@ -709,6 +709,185 @@ impl StationSystem<'_> {
     }
 }
 
+/// The factor a span's sampled error is taken at as its bound with "Certify geometry" off
+/// ([`sampled_span_error`]). A cubic Hermite span's error is at most `h^4 / 384` times its
+/// largest fourth derivative, reached at its middle where that derivative is constant, and the
+/// samples include the middle: the factor covers a fourth derivative that varies along the
+/// span. Measured on the benchmark designs and the fillet rig, the net's largest distance from
+/// its definition on a dense grid was at most 0.50 of the bound so taken.
+const SAMPLED_SAFETY: f64 = 2.0;
+
+/// "Certify geometry" off ([`Kernel::uncertified`]): a span's error estimated by sampling, in
+/// place of [`gn_certify_span_reusing`]'s proof. At a quarter, half and three quarters of the
+/// span the station is solved from the definition, and the span's Hermite rows (as the net
+/// builds them: the end station's rows on the pieces before it) are compared, as rational
+/// sections, with the station's own section at nine points across; the feet's uv Hermite
+/// curves are compared on the forms the station solve evaluates the same way. Returns the
+/// largest distance times [`SAMPLED_SAFETY`], or infinity where a sample is not solved (the
+/// caller then halves the span). `before_memo` keeps each end station's series on the pieces
+/// before it, solved once.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank; every other failure is an infinite estimate.
+fn sampled_span_error(
+    k: &Kernel,
+    sys: &StationSystem<'_>,
+    nf: &NetForm,
+    a: &GnStation,
+    b: &GnStation,
+    before_memo: &mut std::collections::HashMap<u64, GnStation>,
+) -> Result<f64> {
+    let ld = nf.width();
+    // the end station with its series on the pieces before it (as `build` solves it)
+    let bb = if let Some(st) = before_memo.get(&b.s.to_bits()) {
+        *st
+    } else {
+        let mut st = *b;
+        match sys.solve_before(k, &mut st) {
+            Ok(()) => {}
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Err(_) => return Ok(f64::INFINITY),
+        }
+        before_memo.insert(b.s.to_bits(), st);
+        st
+    };
+    let (Ok(ra), Ok(rb)) = (nf.station_rows(a), nf.station_rows(&bb)) else {
+        return Ok(f64::INFINITY);
+    };
+    let mut before = bb;
+    if bb.sided {
+        before.x = bb.xl;
+        before.f = bb.fl;
+        before.v = bb.vl;
+        before.wds = bb.wdsl;
+    }
+    let Ok(own) = nf.station_rows(&before) else {
+        return Ok(f64::INFINITY);
+    };
+    let mut rb_own = rb.clone();
+    rb_own.v = own.v;
+    rb_own.w = own.w;
+    let (hh, hw) = nf.span(a, &ra, &bb, &rb_own);
+    let h = bb.s - a.s;
+    // a rational section of homogeneous points and weights at u (de Casteljau)
+    let section_at = |pts: &[Vec3], ws: &[f64], u: f64| -> Vec3 {
+        let mut c: Vec<(Vec3, f64)> = pts.iter().copied().zip(ws.iter().copied()).collect();
+        while c.len() > 1 {
+            c = c
+                .windows(2)
+                .map(|w| match w {
+                    [(p, a), (q, b)] => (*p * (1.0 - u) + *q * u, (1.0 - u) * a + u * b),
+                    _ => (Vec3::new(f64::NAN, f64::NAN, f64::NAN), f64::NAN),
+                })
+                .collect();
+        }
+        c.first()
+            .map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), |(p, w)| {
+                *p * (1.0 / w)
+            })
+    };
+    let mut err = 0.0_f64;
+    for t in [0.25, 0.5, 0.75] {
+        k.check_cancelled(OP_CERTIFY)?;
+        let s = a.s + t * h;
+        let mut seed = [0.0_f64; 4];
+        for (c, sc) in seed.iter_mut().enumerate() {
+            *sc = (1.0 - t) * param(a, c, 0, 0) + t * param(&bb, c, 0, 0);
+        }
+        let st = match sys.solve_after(k, s, seed, None) {
+            Ok(st) => st,
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Err(_) => return Ok(f64::INFINITY),
+        };
+        let Ok(rs) = nf.station_rows(&st) else {
+            return Ok(f64::INFINITY);
+        };
+        // the station's own section: its rows as a span of no length
+        let (eh, ew) = nf.span(&st, &rs, &st, &rs);
+        // the Hermite rows at t, row by row across (de Casteljau along s)
+        let b3 = [
+            det::powi(1.0 - t, 3),
+            3.0 * t * det::powi(1.0 - t, 2),
+            3.0 * t * t * (1.0 - t),
+            det::powi(t, 3),
+        ];
+        let mut hp = Vec::with_capacity(ld);
+        let mut hwv = Vec::with_capacity(ld);
+        for j in 0..ld {
+            let mut p = Vec3::new(0.0, 0.0, 0.0);
+            let mut w = 0.0;
+            for (i, bi) in b3.iter().enumerate() {
+                p += hh
+                    .get(i * ld + j)
+                    .copied()
+                    .unwrap_or(Vec3::new(f64::NAN, 0.0, 0.0))
+                    * *bi;
+                w += hw.get(i * ld + j).copied().unwrap_or(f64::NAN) * *bi;
+            }
+            hp.push(p);
+            hwv.push(w);
+        }
+        let ep: Vec<Vec3> = eh.iter().take(ld).copied().collect();
+        let ewv: Vec<f64> = ew.iter().take(ld).copied().collect();
+        if ep.len() != ld || ewv.len() != ld {
+            return Ok(f64::INFINITY);
+        }
+        for iu in 0..=8 {
+            let u = f64::from(iu) / 8.0;
+            let d = (section_at(&hp, &hwv, u) - section_at(&ep, &ewv, u)).length();
+            if !d.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            err = smax(err, d);
+        }
+        // the feet's uv Hermite curves, on their faces
+        for f in 0..2 {
+            let mut uv = [0.0_f64; 2];
+            for (c, x) in uv.iter_mut().enumerate() {
+                let q = 2 * f + c;
+                let v0 = param(a, q, 0, 0);
+                let v1 = param(&bb, q, 0, 0);
+                let d0 = param(a, q, 1, 0) * h;
+                let d1 = param_in(&bb, q, 1, 0) * h;
+                let h00 = 2.0 * t * t * t - 3.0 * t * t + 1.0;
+                let h10 = t * t * t - 2.0 * t * t + t;
+                let h01 = -2.0 * t * t * t + 3.0 * t * t;
+                let h11 = t * t * t - t * t;
+                *x = h00 * v0 + h10 * d0 + h01 * v1 + h11 * d1;
+            }
+            let Some(face) = sys.faces.get(f) else {
+                continue;
+            };
+            // (on the form the station solve evaluates: a support's NURBS form, a blend's
+            // definition)
+            let [u, v] = uv;
+            let at = Point2::new(u, v);
+            let p = if matches!(face.kind(), SurfaceKind::ProceduralBlend(_)) {
+                face.evaluate_point(k, at)
+            } else {
+                match super::station::as_b_spline(k, face) {
+                    Ok(Some(bs)) => bs.evaluate_point(at),
+                    _ => face.evaluate_point(k, at),
+                }
+            };
+            let Ok(p) = p else {
+                continue;
+            };
+            let d = (p - foot(&st, f, 0, 0)).length();
+            if !d.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            err = smax(err, d);
+        }
+    }
+    Ok(err * SAMPLED_SAFETY)
+}
+
 /// The failure of a build that returned no surface where it does not check the solver's
 /// feet: only a build with the feet check returns none.
 fn no_surface_built() -> SolidError {
@@ -1724,7 +1903,17 @@ impl GnSectionFsg {
 
         // the certificate
         let (mut stations, bound, spans, [certifications, halvings]) = self.certify(
-            k, faces, leader, stations, r, side, tr, tol, equal_area, gn_law,
+            k,
+            faces,
+            leader,
+            stations,
+            r,
+            side,
+            tr,
+            tol,
+            equal_area,
+            gn_law,
+            law_round.is_some(),
         )?;
         self.certified_bound = bound;
         self.certified_spans = spans;
@@ -1958,9 +2147,13 @@ impl GnSectionFsg {
             bound: self.certified_bound + rounding,
             chamfer,
         };
-        let blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
+        let mut blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
             Self::is_valid(order as usize, w)
         })?;
+        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it
+        if k.uncertified() {
+            blend.mark_uncertified();
+        }
         Ok(Some((Surface::from(blend), new_center)))
     }
 
@@ -1985,7 +2178,28 @@ impl GnSectionFsg {
         tol: f64,
         equal_area: bool,
         law: Option<&GnLaw<'_>>,
+        net_law: bool,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
+        // "Certify geometry" off: each span is decided by its sampled error, not proved
+        let uncertified = k.uncertified();
+        let sampled_sys = StationSystem {
+            faces,
+            leader: center,
+            r,
+            side,
+            tr,
+            n: self.order,
+            equal_area,
+            law,
+        };
+        let sampled_form = NetForm {
+            n: self.order,
+            thumbweight: self.thumbweight,
+            equal_area,
+            law: net_law,
+        };
+        let mut sampled_before: std::collections::HashMap<u64, GnStation> =
+            std::collections::HashMap::new();
         let ([n0, n1], mut defs) = certificate_faces(k, faces, self.order, law.is_some())?;
         let any_defs = defs.faces.iter().any(Option::is_some);
         let face_n = [&n0, &n1];
@@ -2200,6 +2414,34 @@ impl GnSectionFsg {
                             },
                         ));
                     };
+                    if uncertified {
+                        *bj = sampled_span_error(
+                            k,
+                            &sampled_sys,
+                            &sampled_form,
+                            a,
+                            b,
+                            &mut sampled_before,
+                        )?;
+                        *lj = None;
+                        if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
+                            let stalled_here = match parent {
+                                Some(p) if p.is_finite() && bj.is_finite() => *bj > 0.5 * p,
+                                _ => false,
+                            };
+                            *count = if stalled_here { *count + 1 } else { 0 };
+                            if *bj > target && *count >= MAX_STALLED_HALVINGS {
+                                return Err(SolidError::NotConverged {
+                                    operation: OP_CERTIFY,
+                                    iterations: rounds,
+                                });
+                            }
+                        }
+                        if *bj > target {
+                            all = false;
+                        }
+                        continue;
+                    }
                     // a bound over the target is only ever halved below, never read
                     let mut reuse = SpanReuse {
                         inherit: lj.as_deref(),

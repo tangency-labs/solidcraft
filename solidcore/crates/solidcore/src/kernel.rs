@@ -1606,6 +1606,13 @@ pub struct Kernel {
     /// shortcuts never change a result, only the time; `false` builds and runs
     /// everything in full, to check that.
     pub memoize_curve_caches: bool,
+    /// Not upstream: "Certify geometry" (`true` by default, every proof as before). Off, the
+    /// operations that build approximations of a definition (a blend's net, a corner patch, an
+    /// offset sheet) decide their refinement by sampling the definition instead of proving the
+    /// bound, mark what they build uncertified, and a record's stated bound is taken as it is
+    /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
+    /// call; the kernel never changes it.
+    pub certify_geometry: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -1841,6 +1848,7 @@ impl Kernel {
             context: context.metadata_copy(),
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: k.memoize_curve_caches,
+            certify_geometry: k.certify_geometry,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -1905,6 +1913,13 @@ impl Kernel {
 }
 
 impl Kernel {
+    /// Whether this kernel skips the build-time proofs ("Certify geometry" off): the negation of
+    /// [`Kernel::certify_geometry`].
+    #[must_use]
+    pub const fn uncertified(&self) -> bool {
+        !self.certify_geometry
+    }
+
     /// Creates a kernel from options.
     #[must_use]
     pub fn new(options: &KernelOptions) -> Self {
@@ -1915,6 +1930,7 @@ impl Kernel {
             context: Context::default(),
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
+            certify_geometry: true,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),

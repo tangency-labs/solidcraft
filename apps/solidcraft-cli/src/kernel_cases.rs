@@ -1043,6 +1043,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("kernel-cases: --validation= must be each_step, each_feature or off, not `{m}`"))?,
         None => solidcraft_engine::kernel::Validation::default(),
     };
+    // `--certify=off`: the cases' designs are built as a design with "Certify geometry" off is
+    // (sampled bounds), for comparing the two; default on, every proof (the rig's own mode).
+    match args.iter().find_map(|a| a.strip_prefix("--certify=")) {
+        None | Some("on") => {}
+        Some("off") => solidcraft_engine::kernel::rigor::follow_designs(),
+        Some(m) => return Err(format!("kernel-cases: --certify= must be on or off, not `{m}`")),
+    }
     // `--export=DIR`: each case's kernel operations, their input records and its expected values
     // go to DIR/<area>/<case>.json, the corpus for solidcore's rig.
     let export = args.iter().find_map(|a| a.strip_prefix("--export=")).map(std::path::PathBuf::from);

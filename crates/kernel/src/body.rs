@@ -58,6 +58,20 @@ impl Movable {
 pub(crate) struct Placing {
     movable: std::sync::OnceLock<Movable>,
     identity: std::sync::OnceLock<std::sync::Arc<crate::history::History>>,
+    /// The faces (indices in the record's face order, sorted) the kernel built with
+    /// [`crate::rigor::Rigor::Fast`] and has not proved ([`Body::unchecked_faces`]); empty: every
+    /// face is proved, as every body was before the setting. Kept here, on the application's
+    /// side and not in the record, with what else a body's placed copies share: they have its
+    /// faces. Handed to the kernel whenever the record goes in again, so the kernel takes those
+    /// faces as built and never refuses them for want of a proof.
+    pub(crate) fast: Vec<usize>,
+}
+
+impl Placing {
+    /// A record's placing, nothing worked out yet, its faces `fast` unchecked.
+    pub(crate) fn unchecked(fast: Vec<usize>) -> Placing {
+        Placing { fast, ..Placing::default() }
+    }
 }
 
 /// A record moved by a rigid motion when first read ([`RecordCell::Moved`]).
@@ -977,7 +991,14 @@ impl Body {
     /// record's import, and a body evaluated afresh would then differ from the same body read
     /// back from a file. Every operation starts from the record's import ([`Body::smlib`]).
     pub(crate) fn from_smlib_record(record: Brep) -> Result<Body> {
-        Ok(Body::made(Body::bare(solid_record(record)?, None)))
+        Body::from_smlib_record_unchecked(record, Vec::new())
+    }
+
+    /// [`Body::from_smlib_record`], the faces `fast` (record face indices) built with
+    /// [`crate::rigor::Rigor::Fast`] and not proved ([`Body::unchecked_faces`]): kept with the
+    /// body as the build keeps it, held or not.
+    pub(crate) fn from_smlib_record_unchecked(record: Brep, fast: Vec<usize>) -> Result<Body> {
+        Ok(Body::made(Body::bare(solid_record(record)?, None).with_unchecked_faces(fast)))
     }
 
     /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
@@ -1416,7 +1437,7 @@ impl Body {
             return answer;
         }
         let releases = self.smlib.releases();
-        match solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record(&self.record, true)) {
+        match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
             Ok(b) => Ok(self.smlib.keep(b, releases)),
             Err(e) => {
                 let why = Refusal::of(&self.record, &e);
@@ -1443,7 +1464,7 @@ impl Body {
         if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
             return self.smlib();
         }
-        match solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record(&self.record, true)) {
+        match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
             Ok(b) => Ok(std::sync::Arc::new(b)),
             // the refusal as [`Body::smlib`] gives it, and keeps it
             Err(_) => self.smlib(),
@@ -1790,7 +1811,8 @@ impl Body {
         solidcraft_smlib::start();
         // Converted outside the cell, and without taking the turn to make it: a failure callback
         // that asked about this body again would otherwise wait for the form it is part of making.
-        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record(&self.record, true)) {
+        let fast = self.unchecked_faces();
+        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
                 Err(ops_failure(what, e))
             }

@@ -372,6 +372,37 @@ and radius R, on its control points alone.
 `eval/sphere.rs` (`a_great_circle_arc_is_on_its_sphere_near_and_far`,
 `hostile_numbers_are_refused`) and `tests/wr697_ball_patch.rs`.
 
+### 4.7 Certify geometry off
+
+`Kernel::certify_geometry` (on by default) is a caller's choice per call. Off
+(`Kernel::uncertified`), the constructions that refine an approximation until a proof holds decide
+it by sampling the definition instead, and nothing they build is refused for want of a proof:
+
+- **A blend's net** (`section.rs`, private `certify`): the stations are placed as before (knot
+  lines, the solver's stations), and each span is halved while its sampled error is over the
+  target (a tenth of the tolerance). The error is the largest distance, at a quarter, half and
+  three quarters of the span, between the span's Hermite rows and the section solved there,
+  compared as rational sections at nine points across, and between the feet's uv Hermite curves
+  and the feet, on the forms the station solve evaluates; times two (`SAMPLED_SAFETY`). It is
+  stored as the bound and the blend is marked (`ProceduralBlend::is_uncertified`). The mark is
+  the kernel's own, in memory: a record carries no mark, and a caller that kept which faces it
+  built so says so when it reads the record again (`adopt_unchecked_definitions`,
+  `solidcore_convert::brep::to_kernel_unchecked`), and the blend is marked again. Over the benchmark designs and the fillet rig the net's largest distance from
+  its definition on a 33 × 33 grid was at most half the bound so stored.
+- **A Coons corner patch** (`face_sided_patch`): the seam check's readings at its stations stand
+  for the proved lower bounds, and a candidate the readings take is not proved too.
+- **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
+  again on the sheet (`sheet_bound`).
+- **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`,
+  `ExactRound::recertify`, an offset sheet's), and no proof is remembered
+  (`Kernel::recertify_memo` holds only proofs).
+
+A marked blend is never refused, whatever the reader's setting: its bound is taken as stated until
+something asks for the proof (`ProceduralBlend::prove`): within its stated bound, else within
+`UNCERTIFIED_CEILING` times it (the bound then the one proved, as `rebound` bounds an edited net),
+else not proved, and the caller decides what that means (an export warns). `prove_in_place` keeps
+what it proved and clears the mark. A certified blend reads as before.
+
 ## 5. Exactness classes
 
 Every face is in one of three classes:

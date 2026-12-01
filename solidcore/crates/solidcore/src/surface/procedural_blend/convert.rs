@@ -843,7 +843,10 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
                 // a blend on a face is certified within its bound (docs/definitions-and-certificates.md
                 // §7 inv. 1), and its record rebuilds bit for bit (inv. 9): the proof a reader of this
                 // record would run again on this kernel is kept as finished
-                if let Some(key) = proof_key(k, PROOF_PROCEDURAL, &rec) {
+                // (one built with "Certify geometry" off is not: its reader proves it)
+                if let Some(key) =
+                    proof_key(k, PROOF_PROCEDURAL, &rec).filter(|_| !pb.is_uncertified())
+                {
                     remember_proof(k, key, pb.def.bound);
                 }
                 Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition))))
@@ -951,8 +954,12 @@ pub fn definition_surface(
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
             let keyed = offset_proof_record(d, &net);
-            let proved =
-                proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, &sheet))?;
+            // "Certify geometry" off takes the stated bound as it is (§4.7)
+            let proved = if k.uncertified() {
+                d.bound
+            } else {
+                proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, &sheet))?
+            };
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
@@ -1073,8 +1080,13 @@ fn proved_remembered(
     Ok(bound)
 }
 
-/// Keeps `bound` as the proof of `key` in the kernel's [`RecertifyMemo`].
+/// Keeps `bound` as the proof of `key` in the kernel's [`RecertifyMemo`]. A kernel with
+/// "Certify geometry" off keeps nothing: what it takes as stated it has not proved, and the memo
+/// is shared with kernels that certify.
 fn remember_proof(k: &Kernel, key: String, bound: f64) {
+    if k.uncertified() {
+        return;
+    }
     k.recertify_memo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1221,6 +1233,57 @@ fn put_back_uv_trims(b: &mut crate::topology::Brep, held: Vec<HeldTrim>) -> Resu
         let r = b.edgeuse_mut(eu)?;
         r.uv_trim_curve = Some(c);
         r.drop_curve_fail = fail;
+    }
+    Ok(())
+}
+
+/// [`adopt_definitions`] for faces the caller knows were built with "Certify geometry" off
+/// (docs/definitions-and-certificates.md §4.7): a procedural blend's definition is made from
+/// the record and marked ([`ProceduralBlend::is_uncertified`]), its stated bound taken as it is
+/// and never refused; any other definition is adopted as [`adopt_definitions`] adopts it.
+///
+/// # Errors
+///
+/// Those of [`adopt_definitions`], but for a procedural blend's net not certified.
+pub fn adopt_unchecked_definitions(
+    k: &Kernel,
+    b: &mut crate::topology::Brep,
+    key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
+    faces: &[(FaceId, FaceDefinition)],
+) -> Result<()> {
+    for (f, definition) in faces {
+        let FaceDefinition::Procedural(d) = definition else {
+            adopt_definitions(k, b, key_of, &[(*f, definition.clone())])?;
+            continue;
+        };
+        let face = *f;
+        let made = {
+            let surface =
+                b.face(face)?.surface.as_ref().ok_or_else(|| {
+                    SolidError::invalid_input(OP_ADOPT, "a face without a surface")
+                })?;
+            let Some(form) = as_b_spline(k, surface)? else {
+                return Err(SolidError::invalid_input(
+                    OP_ADOPT,
+                    "a blend face's net is not a NURBS surface",
+                ));
+            };
+            let record = ProceduralBlendRecord {
+                definition: (**d).clone(),
+                net: surface_record(&form)?,
+            };
+            let mut pb = from_record(k, &record)?;
+            pb.mark_uncertified();
+            Surface::from(pb)
+        };
+        crate::topology::face::p1::set_surface(
+            k,
+            b,
+            face,
+            key_of(EntityRef::Face(face)),
+            made,
+            true,
+        )?;
     }
     Ok(())
 }
