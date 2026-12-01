@@ -1301,7 +1301,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000000);
             }
-            let _ = command.spawn();
+            if let Ok(mut child) = command.spawn() {
+                std::thread::spawn(move || child.wait());
+            }
         })),
         open_path: Some(Box::new(open_with::open_with_default_app)),
         open_bytes: None,
@@ -1989,11 +1991,31 @@ fn main() -> eframe::Result {
     // for, this one starts on the plain path (`startup::SafeGraphics`). Decided and saved before
     // any graphics device is created, so a launch that dies in the driver counts. An out-of-memory
     // loss does not force safe graphics / software rendering (#23651).
+    // Failures are counted per app build and graphics drivers: an update of either tries the
+    // graphics driver again (#24655).
     let tracked = control_port.is_none();
     let previous_failed = failed_starts > 0 || after_driver_loss;
+    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT, gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
-        Some(path) => match startup::update_safe_graphics(path, |record| record.begin(previous_failed, tracked, safe_mode)) {
-            Ok(reason) => reason,
+        Some(path) => match startup::update_safe_graphics(path, |record| {
+            if let Some((failures, sticky)) = record.for_build(&safe_build) {
+                log::info!(
+                    "graphics: forgot {failures} failed full-graphics launch(es){} from another build or other graphics drivers; trying the graphics driver again",
+                    if sticky { " that kept safe graphics mode on" } else { "" }
+                );
+            }
+            let reason = record.begin(previous_failed, tracked, safe_mode);
+            (reason, record.failures)
+        }) {
+            Ok((reason, failures)) => {
+                if let Some(reason) = reason {
+                    log::warn!(
+                        "graphics: {}; drawing on the software renderer",
+                        startup::safe_graphics_why(reason, failures, failed_starts, after_driver_loss)
+                    );
+                }
+                reason
+            }
             Err(reason) => {
                 log::warn!("graphics: safe graphics record not saved: {reason}");
                 (safe_mode || (tracked && previous_failed)).then_some(startup::SafeGraphicsReason::Failed)

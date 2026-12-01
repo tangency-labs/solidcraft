@@ -7,8 +7,9 @@ use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::HeldSurface;
 
 use crate::offset::{Surf, surf_of};
 use crate::{Body, KernelError, Result};
@@ -50,7 +51,47 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
     if b.is_mesh() {
         return None;
     }
+    if let Some(held) = b.held_face_surface(face) {
+        return of_held(held);
+    }
     surface_of(b.record(), face).or_else(|| torus_of_face(b, face))
+}
+
+/// The analytic surface a held body's kernel gave ([`Body::held_face_surface`]); `None` for a
+/// spline or other surface, or a direction with no length.
+fn of_held(s: HeldSurface) -> Option<FaceSurface> {
+    let unit = |v: [f64; 3]| UnitVec3::from_unit(Vec3::from(v));
+    Some(match s {
+        HeldSurface::Plane { point, normal } => FaceSurface::Plane { normal: unit(normal)?, point: Vec3::from(point) },
+        HeldSurface::Cylinder { origin, axis, radius } => FaceSurface::Cylinder { origin: Vec3::from(origin), axis: unit(axis)?, radius },
+        HeldSurface::Cone { apex, axis, half_angle } => FaceSurface::Cone { apex: Vec3::from(apex), axis: unit(axis)?, half_angle },
+        HeldSurface::Sphere { center, radius } => FaceSurface::Sphere { center: Vec3::from(center), radius },
+        HeldSurface::Torus { center, axis, major, minor } => FaceSurface::Torus { center: Vec3::from(center), axis: unit(axis)?, major, minor },
+        HeldSurface::Spline | HeldSurface::Other => return None,
+    })
+}
+
+/// `s` as a held body's kernel gives it ([`HeldSurface`]), for the loopback kernel.
+#[cfg(any(test, feature = "backend-loopback"))]
+pub(crate) fn to_held(s: FaceSurface) -> HeldSurface {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    match s {
+        FaceSurface::Plane { normal, point } => HeldSurface::Plane { point: arr(point), normal: arr(normal.vec()) },
+        FaceSurface::Cylinder { origin, axis, radius } => HeldSurface::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
+        FaceSurface::Cone { apex, axis, half_angle } => HeldSurface::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
+        FaceSurface::Sphere { center, radius } => HeldSurface::Sphere { center: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } => HeldSurface::Torus { center: arr(center), axis: arr(axis.vec()), major, minor },
+    }
+}
+
+/// What the record labels face `face` of `b` when no analytic surface was found on it, as a
+/// held body's kernel gives it: [`HeldSurface::Spline`] or [`HeldSurface::Other`].
+#[cfg(any(test, feature = "backend-loopback"))]
+pub(crate) fn held_label(b: &Body, face: usize) -> HeldSurface {
+    match b.record().faces.get(face).map(|f| label_kind(&f.surface)) {
+        Some(FaceSurfaceKind::Spline) => HeldSurface::Spline,
+        _ => HeldSurface::Other,
+    }
 }
 
 /// What kind of surface a face lies on, with the defining data of an analytic one
@@ -84,7 +125,11 @@ impl FaceSurfaceKind {
             Some(surface) if well_formed(&surface) => FaceSurfaceKind::Analytic(surface),
             Some(_) => FaceSurfaceKind::Other,
             None if b.is_mesh() => FaceSurfaceKind::Other,
-            None => b.record().faces.get(face).map_or(FaceSurfaceKind::Other, |f| label_kind(&f.surface)),
+            None => match b.held_face_surface(face) {
+                Some(HeldSurface::Spline) => FaceSurfaceKind::Spline,
+                Some(_) => FaceSurfaceKind::Other,
+                None => b.record().faces.get(face).map_or(FaceSurfaceKind::Other, |f| label_kind(&f.surface)),
+            },
         }
     }
 }
@@ -103,6 +148,41 @@ fn label_kind(surface: &Surface) -> FaceSurfaceKind {
         | Surface::BallPatch { .. }
         | Surface::Torus { .. } => FaceSurfaceKind::Other,
         Surface::PlacedRevolution { .. } | Surface::Blend { .. } | Surface::Sweep { .. } => FaceSurfaceKind::Other,
+    }
+}
+
+/// What kind of surface a face is held as, by its kernel's own label ([`face_label`]): a face
+/// labelled a plane, a B-spline or NURBS surface, or anything else. Unlike [`face_surface_kind`]
+/// no surface is recognised in another (a flat spline is a spline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceLabel {
+    /// A plane whose outward side the kernel reads.
+    Plane,
+    /// A B-spline or NURBS surface.
+    Spline,
+    /// Any other surface, a face of a mesh body, or an index past the body's faces.
+    Other,
+}
+
+/// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
+/// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
+/// answers; a body solidcore holds reads its record's label (a plane given by a frame or by
+/// three points).
+pub fn face_label(b: &Body, face: usize) -> FaceLabel {
+    if b.is_mesh() {
+        return FaceLabel::Other;
+    }
+    if let Some(held) = b.held_face_surface(face) {
+        return match held {
+            HeldSurface::Plane { .. } => FaceLabel::Plane,
+            HeldSurface::Spline => FaceLabel::Spline,
+            _ => FaceLabel::Other,
+        };
+    }
+    match b.record().faces.get(face).map(|f| &f.surface) {
+        Some(Surface::Plane { .. } | Surface::PlaneThrough { .. }) => FaceLabel::Plane,
+        Some(Surface::Spline { .. } | Surface::RationalSpline { .. }) => FaceLabel::Spline,
+        _ => FaceLabel::Other,
     }
 }
 
@@ -126,6 +206,15 @@ fn well_formed(s: &FaceSurface) -> bool {
 /// What kind of surface face `face` (in face order) of `b` lies on ([`FaceSurfaceKind`]).
 #[must_use]
 pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
+    // A held body's kernel is asked once, not again for the label of a face with no analytic
+    // surface.
+    if let Some(held) = (!b.is_mesh()).then(|| b.held_face_surface(face)).flatten() {
+        return match (of_held(held), held) {
+            (Some(surface), _) if well_formed(&surface) => FaceSurfaceKind::Analytic(surface),
+            (None, HeldSurface::Spline) => FaceSurfaceKind::Spline,
+            _ => FaceSurfaceKind::Other,
+        };
+    }
     FaceSurfaceKind::of_found(b, face, face_surface(b, face))
 }
 
@@ -477,19 +566,11 @@ pub fn edge_circle(b: &Body, edge: usize) -> Option<EdgeCircle> {
     if b.is_mesh() {
         return None;
     }
-    let record = b.record();
-    let e = record.edges.get(edge)?;
-    let c = CurveEval::new(e.parameters()).ok()?;
-    let [t0, t1] = e.interval;
+    let c = b.edge_curve(edge)?;
+    let [t0, t1] = c.interval();
     let (start, end) = (c.point(t0)?, c.point(t1)?);
-    if let Curve::Circle { frame, radius } = &e.curve {
-        // The edge runs counter-clockwise about the frame's z from its start to its end, over the
-        // angles of its interval on the circle itself (a NURBS form is parameterised otherwise).
-        let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).unit()?;
-        let closed = e.vertices[0] == e.vertices[1];
-        let [a0, a1] = solidcore_ops::label::edge_curve_interval(e)?;
-        let angle = if closed { std::f64::consts::TAU } else { (a1 - a0).min(std::f64::consts::TAU) };
-        return Some(EdgeCircle { center: Vec3::from(frame.origin), axis, radius: *radius, start, end, angle });
+    if let crate::EdgeCurveKind::Circle { center, axis, radius, span } = c.kind() {
+        return Some(EdgeCircle { center, axis, radius, start, end, angle: span });
     }
     let tol = (b.size() * 1e-7).max(1e-9) * 100.0;
     let samples: Vec<Vec3> = (0..=24).map(|i| c.point(t0 + (t1 - t0) * f64::from(i) / 24.0)).collect::<Option<_>>()?;
