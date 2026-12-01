@@ -109,8 +109,8 @@ Each shown image, canvas or decal, becomes one more `<visual>` of the link:
 **File → Export SDF Model…** writes the model with its kinematics. The `file.export_sdf` and
 `file.export` commands write one link unless given `kinematics: true`, or `expand_linked: true`
 (which implies it). With it, the export writes every link and joint: a link per placement of a
-component, with its inertial, visual and collision, and `fixed`, `continuous`, `revolute` and
-`prismatic` joints with limits, effort, velocity and dynamics. `expand_linked` also reads linked
+component, with its inertial, visual and collision, and `fixed`, `revolute` and `prismatic`
+joints with limits, effort, velocity and dynamics. `expand_linked` also reads linked
 child documents as for the URDF ([Linked sub-assemblies](urdf.md#linked-sub-assemblies)), naming
 elements by the occurrence path, sanitized (`Arm:1/Shoulder` is `Arm_1_Shoulder`). `pose` is
 `current` (default) or `reference` (all joints at zero, moved into their limits); limits are
@@ -123,7 +123,7 @@ a joint position controller can drive, with a limit per axis where the design gi
 | SolidCraft joint | In `model.sdf` |
 |---|---|
 | Rigid | `fixed` |
-| Revolute | `revolute` (with limits) or `continuous` (without) |
+| Revolute | `revolute`, with its limits; without limits, with no `<limit>`, so it turns freely (Gazebo Sim's DART physics builds a `continuous` joint as a fixed one) |
 | Slider | `prismatic` (without limits: ±1000 m, with a warning) |
 | Cylindrical | `revolute` then `prismatic` |
 | Pin slot | `prismatic` then `revolute` |
@@ -139,8 +139,8 @@ warning. A joint that would close a loop is left out with a warning, as the mode
 **Copies of a sub-assembly.** In SolidCraft the copies of a sub-assembly share the joints inside
 it, and move together. In the model, each copy has its own copies of those joints, with the same
 type and limits, named after the copy (`Switch_2_Turn` for joint `Turn` in `Switch:2`), so the
-simulation moves each copy on its own. A copy inside a flexible occurrence of a linked subassembly
-is still held fixed where it is, with a warning.
+simulation moves each copy on its own. A flexible occurrence of a linked subassembly already has
+joints of its own in the design: each of its copies hangs on those, with their names and values.
 
 **Meshes and decals.** The links of a component share its one STL, and a mesh or an image whose
 content another one has (an STL compared without its header) is written once, so a part placed

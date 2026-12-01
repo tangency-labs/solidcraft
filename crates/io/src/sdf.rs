@@ -502,11 +502,13 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     }
     for (j, joint_name) in walked.model.joints.iter().zip(&joint_names) {
         let (Some(parent), Some(child)) = (link_names.get(j.parent), link_names.get(j.child)) else { continue };
-        let kind = match (j.step, j.limit) {
-            (Step::Fixed, _) => "fixed",
-            (Step::Revolute, None) => "continuous",
-            (Step::Revolute, Some(_)) => "revolute",
-            (Step::Prismatic, _) => "prismatic",
+        // A revolute without a limit is a `revolute` with no `<limit>`, which turns freely (SDFormat
+        // defaults its limits to ±1e16): Gazebo Sim's DART physics has no `continuous` joint, and
+        // builds one as a fixed joint.
+        let kind = match j.step {
+            Step::Fixed => "fixed",
+            Step::Revolute => "revolute",
+            Step::Prismatic => "prismatic",
         };
         written += 1;
         joints += &format!(

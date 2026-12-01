@@ -1158,10 +1158,25 @@ impl<'a> Tree<'a> {
     /// of the same joints, so that each copy moves on its own. The parent is the matching link of
     /// the same copy of the sub-assembly when the joint is inside it, else the link the first
     /// placement hangs on (a part outside the sub-assembly), at the copy's own place. A copy
-    /// inside a flexible occurrence of a linked subassembly, or whose way back cannot be
-    /// followed, is fixed on its parent placement's link, as [`Self::copies`] fixes it.
-    fn jointed_copies(&mut self, jointed: &HashSet<u64>) {
+    /// inside a flexible occurrence of a linked subassembly hangs on that occurrence's own joint
+    /// (one of `further`, which the design moves on its own), with that joint's name and value. A
+    /// copy whose way back cannot be followed is fixed on its parent placement's link, as
+    /// [`Self::copies`] fixes it. Returns the joints of `further` a copy hangs on.
+    fn jointed_copies(&mut self, jointed: &HashSet<u64>, further: &[Joint]) -> HashSet<u64> {
         let doc = self.doc;
+        // Each further copy's own joint by the placements of its two sides, either way round.
+        let side_path = |s: &JointOrigin| {
+            let mut path = canonical(doc, s.occurrence);
+            path.extend(s.inside.iter().copied());
+            path
+        };
+        let mut own: HashMap<(Vec<u64>, Vec<u64>), &Joint> = HashMap::new();
+        for j in further {
+            let (a, b) = (side_path(&j.a), side_path(&j.b));
+            own.insert((a.clone(), b.clone()), j);
+            own.insert((b, a), j);
+        }
+        let mut used: HashSet<u64> = HashSet::new();
         let placements = doc.placements();
         if placements.len() > MAX_PLACEMENTS || placements.iter().any(|p| p.1.len() > MAX_PLACEMENT_DEPTH) {
             self.notes.push(Note::Text(format!(
@@ -1211,7 +1226,8 @@ impl<'a> Tree<'a> {
             let before = pending.len();
             let mut waiting = Vec::new();
             for c in pending {
-                match self.mirror(&c, first_new_link, first_new_joint, &by_path, &frames, &hung) {
+                let made = Made { first_new_link, first_new_joint, by_path: &by_path, frames: &frames, hung: &hung, own: &own };
+                match self.mirror(&c, &made, &mut used) {
                     CopyHang::Hung => {
                         hung.insert(c.link);
                     }
@@ -1234,22 +1250,14 @@ impl<'a> Tree<'a> {
             }
             pending = waiting;
         }
+        used
     }
 
-    /// Hang copy `c` as its first placement hangs ([`Self::jointed_copies`]).
-    fn mirror(
-        &mut self,
-        c: &CopyLink,
-        first_new_link: usize,
-        first_new_joint: usize,
-        by_path: &HashMap<Vec<u64>, usize>,
-        frames: &HashMap<usize, Mat>,
-        hung: &HashSet<usize>,
-    ) -> CopyHang {
+    /// Hang copy `c` as its first placement hangs ([`Self::jointed_copies`]); `used` gains the
+    /// copy's own joint when it hangs on one.
+    fn mirror(&mut self, c: &CopyLink, made: &Made<'_>, used: &mut HashSet<u64>) -> CopyHang {
+        let Made { first_new_link, first_new_joint, by_path, frames, hung, own } = *made;
         let doc = self.doc;
-        if c.path.iter().any(|&o| flexible(doc, o)) {
-            return CopyHang::Fixed;
-        }
         // The joints from the first placement's parent link down to it, through the links a joint
         // of several steps makes on the way (which have no placement), parent first.
         let mut chain: Vec<usize> = Vec::new();
@@ -1271,17 +1279,30 @@ impl<'a> Tree<'a> {
         let Some(parent_path) = self.model.links.get(parent).and_then(|l| l.path.get(self.base_path.len()..)).map(<[u64]>::to_vec) else {
             return CopyHang::Fixed;
         };
-        let Some(copy_parent) = self.copy_of(&parent_path, c).and_then(|p| by_path.get(&[self.base_path.as_slice(), p.as_slice()].concat()).copied())
-        else {
+        let Some(copy_parent_path) = self.copy_of(&parent_path, c) else { return CopyHang::Fixed };
+        let Some(copy_parent) = by_path.get(&[self.base_path.as_slice(), copy_parent_path.as_slice()].concat()).copied() else {
             return CopyHang::Fixed;
         };
         if copy_parent >= first_new_link && !hung.contains(&copy_parent) {
             return CopyHang::Waiting;
         }
-        let (Some(parent_frame), Some(copy_parent_frame)) = (frames.get(&parent).copied(), frames.get(&copy_parent).copied()) else {
-            return CopyHang::Fixed;
+        // The first joint's frame in the copy's parent link. On the same parent as the first
+        // placement (a part outside the copied sub-assembly): moved to the copy's place. On the
+        // parent's own placement in the copy: where the first joint is on the first parent's
+        // placement, as each parent's mesh sits in its link.
+        let to_copy: Mat = if copy_parent == parent {
+            let Some(parent_frame) = frames.get(&parent).copied() else { return CopyHang::Fixed };
+            let Some(into_parent) = mat_inverse(&parent_frame) else { return CopyHang::Fixed };
+            mat_mul(&into_parent, &mat_mul(&c.turn, &parent_frame))
+        } else {
+            let mesh = |l: usize| self.model.links.get(l).map(|l| l.mesh_origin);
+            let (Some(copy_mesh), Some(first_mesh)) = (mesh(copy_parent), mesh(parent)) else { return CopyHang::Fixed };
+            let Some(from_first_mesh) = mat_inverse(&first_mesh) else { return CopyHang::Fixed };
+            mat_mul(&copy_mesh, &from_first_mesh)
         };
-        let Some(into_copy_parent) = mat_inverse(&copy_parent_frame) else { return CopyHang::Fixed };
+        // In a flexible occurrence of a linked subassembly, the copy's own joint between the same
+        // two parts: the copy moves by its own value, under its own name.
+        let own_joint = own.get(&(copy_parent_path, c.path.clone())).copied();
         // What tells this copy's joints apart from the first placement's: the copy of the
         // sub-assembly it is in (`Panel_2` of `Panel_2/Switch_1`).
         let differs = c.path.iter().zip(&c.first_path).position(|(a, b)| a != b).unwrap_or(0);
@@ -1298,12 +1319,20 @@ impl<'a> Tree<'a> {
                 self.model.links.push(Link { name, ..virtual_link });
                 self.model.links.len() - 1
             };
-            // The first joint from the copy's parent, at the copy's place; the rest as they were.
-            let origin = if k == 0 { mat_mul(&into_copy_parent, &mat_mul(&c.turn, &mat_mul(&parent_frame, &source.origin))) } else { source.origin };
-            // The first placement's joint name behind the copy's (`Switch_2_Turn` for `Turn`).
-            let name = self.take(&format!("{label}/{}", source.name));
-            self.model.joints.push(UrdfJoint { name, parent: from, child: to, origin, ..source });
+            // The first joint from the copy's parent; the rest as they were.
+            let origin = if k == 0 { mat_mul(&to_copy, &source.origin) } else { source.origin };
+            let (name, step_source) = if let Some(g) = own_joint {
+                let name = if k == last { self.take(&g.name) } else { self.take(&format!("{}/dof{}", g.name, k + 1)) };
+                (name, source.source.map(|(_, dof)| (scoped(self.scope, g.id), dof)))
+            } else {
+                // The first placement's joint name behind the copy's (`Switch_2_Turn` for `Turn`).
+                (self.take(&format!("{label}/{}", source.name)), source.source)
+            };
+            self.model.joints.push(UrdfJoint { name, parent: from, child: to, origin, source: step_source, ..source });
             from = to;
+        }
+        if let Some(g) = own_joint {
+            used.insert(g.id);
         }
         CopyHang::Hung
     }
@@ -1372,6 +1401,19 @@ impl<'a> Tree<'a> {
             self.weld(c.link, "another placement of a nested component: fixed on its parent's link");
         }
     }
+}
+
+/// What [`Tree::jointed_copies`] has made so far, for [`Tree::mirror`]: where the links and
+/// joints it added start, each placement's link by its path, each link's frame, the copies hung
+/// already, and each further copy's own joint by the paths of its two sides.
+#[derive(Clone, Copy)]
+struct Made<'m> {
+    first_new_link: usize,
+    first_new_joint: usize,
+    by_path: &'m HashMap<Vec<u64>, usize>,
+    frames: &'m HashMap<usize, Mat>,
+    hung: &'m HashSet<usize>,
+    own: &'m HashMap<(Vec<u64>, Vec<u64>), &'m Joint>,
 }
 
 /// Whether copy `c`'s parent placement is a copy too that is not hung yet.
@@ -1714,6 +1756,10 @@ fn on_copies(doc: &Document, j: &Joint) -> Option<Joint> {
     Some(moved)
 }
 
+/// Why a joint on a flexible copy of a further placement is left out of a robot that holds such
+/// copies fixed (URDF, MJCF), or whose copy could not be hung on it.
+const FURTHER_COPY: &str = "it is on a flexible copy of a further placement: the robot has links for the subassembly's first placement only, and holds this one as a fixed copy";
+
 /// Walk one design: its links and joints are added to `run`'s model, then the linked designs it
 /// expands each hang on their placement's link.
 fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ctx: ScopeCtx) -> Result<()> {
@@ -1774,15 +1820,19 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     // A flexible occurrence's own joints join its copies of the occurrences inside it: on the
     // links the tree has for those, as this design holds them (posed).
     let on_inner: Vec<Option<Joint>> = all.iter().map(|j| on_copies(doc, j)).collect();
+    // The joints on further placements' flexible copies, which [`Tree::jointed_copies`] hangs
+    // those copies on.
+    let mut further: Vec<Joint> = Vec::new();
     for (given, moved) in all.iter().zip(&on_inner).filter(|(j, _)| !j.suppressed).take(joints::MAX_JOINTS) {
         let j = moved.as_ref().unwrap_or(given);
         let fa =
             joints::resolve_origin(doc, st, &j.a).ok().map(|frame| j.offset_frame_a(frame)).filter(|_| joints::resolve_origin(doc, st, &j.b).is_ok());
         match fa {
+            _ if (on_further_copy(doc, &given.a) || on_further_copy(doc, &given.b)) && options.jointed_copies => further.push(given.clone()),
             // A side on a further placement's copy is not usable, however well it resolves: the tree
             // has no link for it, and the joint would move the first placement's.
             _ if on_further_copy(doc, &given.a) || on_further_copy(doc, &given.b) => {
-                let why = "it is on a flexible copy of a further placement: the robot has links for the subassembly's first placement only, and holds this one as a fixed copy";
+                let why = FURTHER_COPY;
                 tree.notes.push(Note::Text(format!("joint `{}` is skipped: {why}", j.name)));
                 tree.skip(&j.name, why.to_string(), None);
             }
@@ -1853,7 +1903,11 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         }
     }
     if options.jointed_copies {
-        tree.jointed_copies(&jointed);
+        let used = tree.jointed_copies(&jointed, &further);
+        for j in further.iter().filter(|j| !used.contains(&j.id)) {
+            tree.notes.push(Note::Text(format!("joint `{}` is skipped: {FURTHER_COPY}", j.name)));
+            tree.skip(&j.name, FURTHER_COPY.to_string(), None);
+        }
     } else {
         tree.copies(&jointed);
     }
