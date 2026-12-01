@@ -3999,3 +3999,39 @@ fn move_can_break_an_existing_link_cycle_when_the_source_path_disappears() {
     assert!((volume(&mut fresh) - 2000.0).abs() < 1e-6);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn warns_about_polygon(reply: &Value) -> bool {
+    reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("polygon") && w.contains("plain lines"))))
+}
+
+/// A design whose polygon record is out of step with its lines opens as plain lines and says so;
+/// inserting it as a linked design says so too, on a first read, on a later read through the
+/// evaluation cache from a fresh session, and when the assembly holding the link is reopened.
+#[test]
+fn inserting_a_design_with_a_stale_polygon_record_reports_the_note_every_time() {
+    let dir = folder("stale-polygon-note");
+    let mut maker = Session::default();
+    run(&mut maker, "solid.box", json!({"length": 12, "width": 9, "height": 4, "corner": [0, 0, 0]}));
+    run(&mut maker, "sketch.create", json!({"plane": "XY", "name": "Tab"}));
+    run(&mut maker, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 7, "sides": 5, "angle": 0}));
+    run(&mut maker, "sketch.finish", json!({}));
+    let mut design: Value = serde_json::from_str(&maker.doc.to_json()).unwrap();
+    let feature = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Tab").unwrap();
+    feature["sketch"]["polygons"][0]["sides"] = json!(6);
+    let file = dir.join("stale.json");
+    std::fs::write(&file, design.to_string()).unwrap();
+
+    let mut s = Session::default();
+    let first = run(&mut s, "component.insert_design", json!({"path": file, "reuse": true}));
+    assert!(warns_about_polygon(&first), "first insert: {first}");
+    let mut fresh = Session::default();
+    let second = run(&mut fresh, "component.insert_design", json!({"path": file, "reuse": true}));
+    assert!(warns_about_polygon(&second), "insert from a fresh session: {second}");
+
+    let assembly = dir.join("assembly.sc");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": false}));
+    let mut cold = Session::default();
+    let reopened = run(&mut cold, "doc.open", json!({"path": assembly}));
+    assert!(warns_about_polygon(&reopened), "reopened assembly: {reopened}");
+    let _ = std::fs::remove_dir_all(dir);
+}
