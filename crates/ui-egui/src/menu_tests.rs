@@ -167,6 +167,22 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     assert!(!editing.iter().any(|i| i.label == "Edit Sketch"), "{:?}", labels(&editing));
 }
 
+#[test]
+fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert!(h.app.session.doc.feature(sketch).is_some(), "the scripted sketch is retained");
+
+    act(&mut h.app, &Target::Sketch { id: sketch }, "3D Brush");
+    assert_eq!(h.app.session.active_sketch, Some(sketch));
+    assert!(h.app.tool.as_ref().is_some_and(|tool| tool.cmd == crate::brush_3d::COMMAND));
+    h.app.finish_sketch();
+    h.settle();
+
+    assert!(h.app.session.doc.feature(sketch).is_none());
+}
+
 /// The History bar names the edit item as the Browser does: Edit Sketch on a sketch, Edit
 /// Feature on any other feature (#14366).
 #[test]
@@ -981,7 +997,7 @@ fn modify_delete_with_nothing_selected_asks_for_a_pick() {
     app.run("select.clear", json!({})).unwrap();
     app.start("timeline.delete");
     let (message, _, error) = app.status.clone().expect("a hint");
-    assert!(!error && message == app.tr("ui.delete_select_first"), "{message:?} error: {error}");
+    assert!(!error && message == app.tr_by_id("ui.delete_select_first"), "{message:?} error: {error}");
     assert!(!message.contains('`'), "no parameter names: {message}");
     assert_eq!(app.session.doc.features.len(), n, "nothing deleted");
     app.run("select.set", json!({"items": [{"type": "plane", "name": "Plane1"}]})).unwrap();
@@ -1216,6 +1232,45 @@ fn browser_feature_menu_confirms_dependent_changes_before_deleting() {
 }
 
 #[test]
+fn mixed_delete_confirms_before_removing_unselected_sketch_geometry() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let part = app.run("component.create", json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
+    let sketch = app.run("sketch.create", json!({"plane": "XY", "name": "Marked sketch"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]})).unwrap();
+    let stroke = app.run("sketch.brush_3d", json!({"points": [[0, 0, 3], [4, 5, 3]]})).unwrap()["curves"][0].clone();
+    assert!(stroke.is_string());
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+
+    let saved = app.session.doc.to_json();
+    let params = json!({"components": [part], "items": [{"type": "external_sketch_curve", "sketch": sketch, "id": stroke}]});
+    crate::delete::request(&mut app, params.clone());
+    let pending = app.menu.confirm.as_ref().expect("asks before deleting the rest of the sketch");
+    assert_eq!(pending.report["deleted"], json!(["Marked sketch"]));
+    assert_eq!(app.session.doc.to_json(), saved);
+    assert!(crate::delete::confirm(&mut app, false));
+    assert_eq!(app.session.doc.to_json(), saved);
+    crate::delete::request(&mut app, params);
+    assert!(crate::delete::confirm(&mut app, true));
+    assert!(app.session.doc.feature(sketch).is_none());
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), saved);
+}
+
+#[test]
+fn deleting_the_last_ink_stroke_removes_the_empty_sketch_without_confirmation() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let sketch = app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let stroke = app.run("sketch.brush_3d", json!({"points": [[0, 0, 3], [4, 5, 3]]})).unwrap()["curves"][0].clone();
+    assert!(stroke.is_string());
+    app.run("sketch.finish", json!({})).unwrap();
+
+    crate::delete::request(&mut app, json!({"items": [{"type": "external_sketch_curve", "sketch": sketch, "id": stroke}]}));
+    assert!(app.menu.confirm.is_none());
+    assert!(app.session.doc.feature(sketch).is_none());
+}
+
+#[test]
 fn menu_delete_items_use_the_same_path() {
     let mut app = sample_app();
     let b = body(&app);
@@ -1283,7 +1338,7 @@ fn canvas_menu_hides_renames_calibrates_and_deletes() {
     let items = context_menu::items(&app, &t);
     for label in ["Edit Canvas", "Calibrate", "Straighten", "Delete"] {
         let item = find(&items, label);
-        assert!(!item.enabled && item.tip.as_deref() == Some(solidcraft_ui_text::tr("browser.canvas_locked")), "{label}: {item:?}");
+        assert!(!item.enabled && item.tip.as_deref() == Some(solidcraft_ui_text::tr_by_id("browser.canvas_locked")), "{label}: {item:?}");
     }
     assert!(find(&items, "Show/Hide").enabled && find(&items, "Rename").enabled);
     app.tree.picked_canvases = vec![id];
@@ -3063,6 +3118,9 @@ mod browser_rows {
     #[test]
     fn a_click_elsewhere_moves_or_closes_an_open_menu() {
         let mut h = harness();
+        // Tall enough that the body's menu opens below its row, leaving the rows above it uncovered.
+        h.call("ui.resize", serde_json::json!({"width": 1600, "height": 1200}));
+        h.frames(3);
         let half = vec2(0.5, 0.5);
         let plate = crate::scenario::handle_at("row:Plate").expect("Plate row");
         let origin = crate::scenario::handle_at("row:Origin").expect("Origin row");
@@ -3099,7 +3157,8 @@ mod browser_rows {
 /// #8570: Insert Design lists the designs open in other tabs. One click inserts a saved one; one
 /// with unsaved changes inserts its saved file and says so; one never saved is greyed out, as there
 /// is no file to link. Browse… opens the file picker. Alone, or with the preference off, the
-/// button goes straight to the picker, as before.
+/// button goes straight to the picker, as before. A picked design opens Insert Design's options
+/// panel, whose OK inserts it.
 #[test]
 fn insert_design_offers_the_other_open_designs_then_browse() {
     let mut h = crate::scenario::Harness::new();
@@ -3114,12 +3173,20 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
     };
     let linked = |app: &SolveApp, file: &str| app.session.doc.links.values().filter(|l| l.path.ends_with(file)).count();
     let menu_open = |app: &SolveApp| app.viewport.context_menu.is_some() && app.menu.target == Target::InsertDesign;
+    // A picked design opens Insert Design's options panel; its OK inserts it.
+    let ok = |h: &mut crate::scenario::Harness| {
+        h.frames(2);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::InsertDesign(_))), "the options panel");
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        assert!(h.app.dialog.is_none(), "OK closes the panel: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    };
 
     // Alone: the picker, as before.
     h.step(&json!({"choose_file": "none.solidcraft"})).unwrap();
     h.app.start("component.insert_design");
     assert!(!menu_open(&h.app));
     h.frames(3);
+    ok(&mut h);
     // The picked file is read beside the window (#11593); `run` refuses until that is done (#14390).
     h.settle();
     context_menu::close(&mut h.app);
@@ -3154,11 +3221,16 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
 
     // Each is read beside the window, as a file picked under Browse… is (#11593).
     act(&mut h.app, &Target::InsertDesign, &names[0]);
+    h.frames(2);
+    // The panel's OK, run here so the read is caught before a frame finishes it.
+    let Some(crate::dialogs::Kind::InsertDesign(panel)) = h.app.dialog.take().map(|d| d.kind) else { panic!("the options panel") };
+    crate::dialogs_insert_design::run(&mut h.app, &panel).unwrap();
     assert!(h.app.file_load.busy(), "the design is read off the window thread");
     h.settle();
     assert_eq!(linked(&h.app, "bracket.solidcraft"), 1);
     assert!(h.app.status.as_ref().is_none_or(|(s, _, _)| !s.contains("unsaved")), "{:?}", h.app.status);
     act(&mut h.app, &Target::InsertDesign, &names[1]);
+    ok(&mut h);
     h.settle();
     assert_eq!(linked(&h.app, "plate.solidcraft"), 1);
     assert!(
@@ -3171,6 +3243,7 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
     h.step(&json!({"choose_file": "bracket.solidcraft"})).unwrap();
     act(&mut h.app, &Target::InsertDesign, "Browse…");
     h.frames(3);
+    ok(&mut h);
     h.settle();
     assert_eq!(linked(&h.app, "bracket.solidcraft"), 2);
 
@@ -3181,6 +3254,7 @@ fn insert_design_offers_the_other_open_designs_then_browse() {
     h.app.start("component.insert_design");
     assert!(!menu_open(&h.app));
     h.frames(3);
+    ok(&mut h);
     h.settle();
     assert_eq!(linked(&h.app, "plate.solidcraft"), 2);
 }
@@ -3575,4 +3649,124 @@ fn a_whole_body_selection_holds_every_shown_body_and_ctrl_click_takes_one_out() 
         .collect();
     assert_eq!(app.session.selection, others);
     assert!(!app.session.selection_all_bodies);
+}
+
+/// Opacity's rows: Custom Opacity, a line, then 0% to 100% by tens.
+fn opacity_rows() -> Vec<String> {
+    let mut rows = vec!["Custom Opacity".to_string(), String::new()];
+    rows.extend((0..=10).map(|n| format!("{}%", n * 10)));
+    rows
+}
+
+fn opacity_of(app: &SolveApp, t: &Target) -> Item {
+    let rows = context_menu::items(app, t);
+    let at = rows.iter().position(|i| i.label == "Show/Hide").unwrap_or_else(|| panic!("no Show/Hide for {t:?}"));
+    let item = rows[at + 1].clone();
+    assert_eq!((item.id.as_str(), item.label.as_str(), item.enabled), ("ui.opacity", "Opacity", true), "directly under Show/Hide: {t:?}");
+    let labels: Vec<String> = item.children.iter().map(|i| if i.is_sep() { String::new() } else { i.label.clone() }).collect();
+    assert_eq!(labels, opacity_rows());
+    item
+}
+
+fn current(item: &Item) -> Vec<String> {
+    item.children.iter().filter(|i| i.shortcut == "current").map(|i| i.label.clone()).collect()
+}
+
+#[test]
+fn opacity_is_under_show_hide_of_bodies_faces_edges_components_and_placements() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    app.run("component.create", json!({"name": "K"})).unwrap();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "KB"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let k = app.session.doc.components.iter().find(|c| c.name == "K").unwrap().id;
+    let first = app.session.doc.occurrence_of(k).unwrap().id;
+    let second = app.run("occurrence.copy", json!({"occurrence": first, "translate": [0, 30, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    for t in [
+        Target::Body { name: "Block".into() },
+        Target::Component { id: 0 },
+        Target::Component { id: k },
+        Target::Occurrence { path: vec![first] },
+        Target::Occurrence { path: vec![second] },
+    ] {
+        assert_eq!(current(&opacity_of(&app, &t)), ["100%"], "{t:?}");
+    }
+    for item in [
+        json!({"type": "body", "name": "Block"}),
+        json!({"type": "face", "body": "Block", "point": [5, 5, 10]}),
+        json!({"type": "edge", "body": "Block", "point": [5, 0, 10]}),
+    ] {
+        app.run("select.set", json!({"items": [item]})).unwrap();
+        opacity_of(&app, &Target::Viewport);
+        act(&mut app, &Target::Viewport, "40%");
+        assert_eq!(app.session.visibility.opacity.body("Block"), 40, "{item}");
+        assert_eq!(current(&opacity_of(&app, &Target::Viewport)), ["40%"]);
+        act(&mut app, &Target::Viewport, "100%");
+        assert!(app.session.visibility.opacity.is_empty());
+    }
+    // One placement, not its copy; a percentage between the tens checks Custom Opacity.
+    act(&mut app, &Target::Occurrence { path: vec![second] }, "30%");
+    assert_eq!((app.session.visibility.opacity.placement(&[first]), app.session.visibility.opacity.placement(&[second])), (100, 30));
+    app.run("browser.opacity", json!({"percent": 35, "paths": [[second]]})).unwrap();
+    assert_eq!(current(&opacity_of(&app, &Target::Occurrence { path: vec![second] })), ["Custom Opacity"]);
+    assert_eq!(current(&opacity_of(&app, &Target::Occurrence { path: vec![first] })), ["100%"]);
+    // Nowhere else.
+    app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.doc.features.iter().find(|f| f.name == "S").unwrap().id;
+    for t in [Target::Sketch { id: sketch }, Target::OriginPlane { name: "XY".into() }, Target::OriginAxis { name: "X".into() }] {
+        assert!(context_menu::entries(&app, &t).iter().all(|i| i.id != "ui.opacity"), "{t:?}");
+    }
+}
+
+#[test]
+fn opacity_of_a_selected_row_sets_the_selection_and_of_another_row_only_itself() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (i, name) in ["A", "B", "C"].iter().enumerate() {
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20 * i, 0, 0], "body_name": name})).unwrap();
+    }
+    app.run("select.set", json!({"items": [{"type": "body", "name": "A"}, {"type": "body", "name": "B"}]})).unwrap();
+    act(&mut app, &Target::Body { name: "A".into() }, "20%");
+    let set = |app: &SolveApp| ["A", "B", "C"].map(|b| app.session.visibility.opacity.body(b));
+    assert_eq!(set(&app), [20, 20, 100]);
+    act(&mut app, &Target::Body { name: "C".into() }, "0%");
+    assert_eq!(set(&app), [20, 20, 0]);
+    // Different percentages mark none.
+    app.run("select.set", json!({"items": [{"type": "body", "name": "A"}, {"type": "body", "name": "C"}]})).unwrap();
+    assert_eq!(current(&opacity_of(&app, &Target::Body { name: "A".into() })), Vec::<String>::new());
+    let undo = app.session.undo.len();
+    act(&mut app, &Target::Body { name: "A".into() }, "100%");
+    assert_eq!((set(&app), app.session.undo.len()), ([100, 20, 100], undo + 1), "one undo step");
+}
+
+/// The check is on the percentage's own row, or on Custom Opacity when it has none; choosing
+/// another moves it, and undo moves it back.
+#[test]
+fn opacity_checks_the_row_of_the_percentage_set() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("A", 0), ("B", 20)] {
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    let a = Target::Body { name: "A".into() };
+    let set = |app: &mut SolveApp, percent: u8| drop(app.run("browser.opacity", json!({"percent": percent, "bodies": ["A"]})).unwrap());
+    let checked = |app: &SolveApp| current(&opacity_of(app, &Target::Body { name: "A".into() }));
+    for percent in 0..=100u8 {
+        set(&mut app, percent);
+        let row = if percent % 10 == 0 { format!("{percent}%") } else { "Custom Opacity".to_string() };
+        assert_eq!(checked(&app), [row], "{percent}%");
+    }
+    set(&mut app, 35);
+    act(&mut app, &a, "70%");
+    assert_eq!(checked(&app), ["70%"], "choosing another takes the check off Custom Opacity");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(checked(&app), ["Custom Opacity"]);
+    set(&mut app, 40);
+    assert_eq!(checked(&app), ["40%"], "a custom percentage with a row of its own checks that row");
+    // Both selected: the same custom percentage checks it, different ones check nothing.
+    app.run("select.set", json!({"items": [{"type": "body", "name": "A"}, {"type": "body", "name": "B"}]})).unwrap();
+    app.run("browser.opacity", json!({"percent": 35, "bodies": ["A", "B"]})).unwrap();
+    assert_eq!(checked(&app), ["Custom Opacity"]);
+    set(&mut app, 36);
+    assert_eq!(checked(&app), Vec::<String>::new());
 }

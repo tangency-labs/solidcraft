@@ -43,6 +43,7 @@
 //! converting a command removes its line, and nothing is added to it. How to write a contract,
 //! with the shared types and a checklist: docs/book/src/dev/schemas.md.
 
+pub mod assembly_stability;
 mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
@@ -94,10 +95,13 @@ pub mod drawing_view;
 pub mod edit;
 pub mod end_cap;
 pub mod face_edits;
+pub mod fastener_rationalize;
 pub mod features;
 pub mod features_more;
 pub mod file;
 pub mod file_library;
+pub mod file_locks;
+pub mod forms_prototype;
 pub mod frame;
 pub mod frame_plate;
 pub mod gusset;
@@ -175,6 +179,7 @@ pub mod sketch_inspect;
 pub mod sketch_links;
 pub mod sketch_merge_lines;
 pub mod sketch_modify;
+pub mod sketch_pierce;
 pub mod sketch_project;
 pub mod sketch_session;
 pub mod sketch_shapes;
@@ -185,12 +190,15 @@ pub mod surface;
 pub mod surface_analysis;
 pub mod surface_blend;
 pub mod surface_boundary;
+pub mod surface_fillet;
 pub mod surface_match;
 pub mod surface_midsurface;
 pub mod surface_morph;
+pub mod surface_offset_curve;
 pub mod surface_profile;
 pub mod surface_ruled;
 pub mod tab_layouts;
+pub mod tab_slot;
 pub mod tab_views;
 pub mod tab_windows;
 pub mod timeline_clipboard;
@@ -198,6 +206,7 @@ pub mod ui_prefs;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
+pub mod where_used;
 
 pub use check::Contract;
 pub use check::Issue;
@@ -209,6 +218,8 @@ pub use check::output_schema_for;
 pub(crate) use check::read;
 pub use check::run_checked;
 pub use check::run_checked_as;
+pub(crate) use check::run_detached_checked;
+pub use check::run_read_query_checked;
 pub use types::*;
 
 /// A command's `run` that checks the call against the contract command `$id` publishes

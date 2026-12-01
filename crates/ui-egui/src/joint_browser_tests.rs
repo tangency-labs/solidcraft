@@ -194,6 +194,69 @@ fn a_limit_that_holds_a_linked_joint_changes_how_free_its_parts_are() {
     assert_eq!(bright(&h), [drive, follow], "cleared, the link moves C again");
 }
 
+/// Which joints Drive Joints lists: non-rigid, unsuppressed joints whose two parts can still move
+/// against each other (even when limited), plus cross-joint motion-link drivers whose target moves.
+#[test]
+fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
+    use solidcraft_engine::doc::joints::{Joint, JointKind, MotionLink};
+    use std::collections::BTreeMap;
+    let h = harness();
+    let template = h.app.session.doc.assembly.joints[0].clone();
+    let (ground, part, other) = (template.a.occurrence, template.b.occurrence, u64::MAX);
+    let joint = |id: u64, kind: JointKind, a: u64, b: u64, limits: usize, suppressed: bool| {
+        let mut j: Joint = template.clone();
+        (j.id, j.kind, j.suppressed) = (id, kind, suppressed);
+        (j.a.occurrence, j.b.occurrence) = (a, b);
+        j.limits = vec![Some((-1.0, 1.0)); limits];
+        j
+    };
+    let link = |a: u64, b: u64| MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
+    let pair = (ground.min(part), ground.max(part));
+    let other_pair = (part.min(other), part.max(other));
+    let dof = BTreeMap::from([(ground, 0), (part, 1), (other, 2)]);
+    let pairs = BTreeMap::from([(pair, 0), (other_pair, 1)]);
+
+    let joints = vec![
+        joint(1, JointKind::Rigid, ground, part, 0, false),
+        joint(2, JointKind::Revolute, ground, part, 0, false),
+        joint(3, JointKind::Slider, part, other, 1, false),
+        joint(4, JointKind::Revolute, part, part, 0, false),
+        joint(5, JointKind::Revolute, ground, other, 0, true),
+        joint(6, JointKind::Slider, ground, other, 0, false),
+    ];
+    let links = vec![link(5, 3), link(2, 2)];
+
+    let got: Vec<u64> = crate::joint_symbols::drivable_joints(&joints, &links, &dof, &pairs).into_iter().collect();
+    // 1: rigid; 2: pair_dof == 0 and only self-linked; 3: pair_dof == 1 (limits don't exclude);
+    // 4: self-joint; 5: suppressed dial driving movable joint 3; 6: pair missing -> world dof max(0, 2) = 2 > 0.
+    assert_eq!(got, [3, 5, 6]);
+
+    // When target 3 is also locked (pair_dof == 0), suppressed dial 5 is no longer drivable.
+    let all_locked = BTreeMap::from([(pair, 0), (other_pair, 0)]);
+    let got_locked: Vec<u64> = crate::joint_symbols::drivable_joints(&joints[..5], &[link(5, 3)], &dof, &all_locked).into_iter().collect();
+    assert!(got_locked.is_empty(), "{got_locked:?}");
+}
+
+/// Adding a rigid group or second locking joint invalidates the cached freedom solve so
+/// `joint_symbols::drivable` omits the newly constrained joint.
+#[test]
+fn drivable_updates_when_rigid_group_or_joint_locks_pair() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30), ("C", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.app.run("joint.as_built", json!({"type": "slider", "name": "Axis", "a": "A:1", "b": "B:1", "at": {"point": [30, 10, 5]}})).unwrap();
+    h.app.run("joint.as_built", json!({"type": "slider", "name": "Second", "a": "B:1", "b": "C:1", "at": {"point": [60, 10, 5]}})).unwrap();
+    h.frames(2);
+    let [axis, second] = ["Axis", "Second"].map(|name| id(&h, name));
+    let drivable = |h: &Harness| crate::joint_symbols::drivable(&h.app.session).iter().copied().collect::<Vec<_>>();
+    assert_eq!(drivable(&h), [axis, second]);
+
+    let (b, c) = (occurrence(&h, "B:1"), occurrence(&h, "C:1"));
+    h.app.run("joint.rigid_group", json!({"occurrences": [b, c]})).unwrap();
+    h.frames(2);
+    assert_eq!(drivable(&h), [axis], "rigid group locks B and C together");
+}
+
 /// Components A (grounded) and B joined by a revolute "Hinge", and C held by a rigid "Glue".
 fn harness() -> Harness {
     let mut h = Harness::new();
@@ -671,7 +734,7 @@ fn a_constraint_row_shows_its_rule() {
     use solidcraft_engine::doc::joints::{Constraint, JointKind};
     let (icon, tip) = crate::dialogs_assembly::joint_look(JointKind::Planar, Some(Constraint::Mate));
     assert_eq!(icon, "constraint_mate");
-    assert_eq!(tip, solidcraft_ui_text::format("constrain.row_tip", &[("rule", crate::dialogs_constrain::label(Constraint::Mate))]));
+    assert_eq!(tip, tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(Constraint::Mate)));
     assert!(!tip.to_lowercase().contains("planar"), "{tip}");
     assert_eq!(crate::dialogs_assembly::joint_look(JointKind::Planar, None), ("joint", "Planar joint".to_string()));
     let mut icons = std::collections::BTreeSet::new();

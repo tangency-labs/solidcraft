@@ -48,10 +48,9 @@ impl BodyHistory for History {
     fn identity(body: &Body) -> History {
         let faces =
             (0..body.face_count()).map(|face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept }).collect();
-        let edges = edge_faces(body.record.topology())
-            .into_iter()
-            .enumerate()
-            .map(|(edge, faces)| EdgeProv { faces, origins: vec![EdgeOrigin::Edge { operand: 0, edge }] })
+        let topology = body.topology();
+        let edges = (0..topology.edge_count())
+            .map(|edge| EdgeProv { faces: topology.edge_faces(edge), origins: vec![EdgeOrigin::Edge { operand: 0, edge }] })
             .collect();
         History { operands: 1, faces, edges }
     }

@@ -475,6 +475,20 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::contains_pointer(app, p)
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
+        || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
+}
+
+/// Quick measurement's open X, Y and Z distances (#24308): the measured line and its X, Y and Z
+/// path with their labels, drawn and dragged as the Measure tool's are.
+fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    let Some(r) = app.quick_measure.details().cloned() else { return };
+    let mut labels = std::mem::take(&mut app.quick_measure.labels);
+    labels.start_frame();
+    if !ui.input(|i| i.pointer.primary_down()) {
+        labels.grab = None;
+    }
+    measure_line(app, ui, painter, proj, &r, None, &mut labels, false);
+    app.quick_measure.labels = labels;
 }
 
 /// Draw the manipulator and the value box (called by the viewport after the model is drawn).
@@ -485,6 +499,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if app.applying.is_some() {
         return;
     }
+    quick_measure_paths(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else { return };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
@@ -868,10 +883,15 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                 .unwrap_or_default();
             let reach = solidcraft_engine::doc::through_all_distance(&state, &plane, 0.0, &targets).ok()?;
-            // On the side the extrude goes: the kept Distance's sign picks it, as in the model.
+            // On the side the extrude goes: the kept Distance's sign picks it, as in the model,
+            // unless the extrude edited is an older design's, whose side is Direction's alone.
             let kept = match &d.kind {
                 Kind::Extrude { distance, .. } => crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).ok(),
                 _ => None,
+            };
+            let kept = match d.editing.and_then(|(id, _)| app.session.doc.feature(id)).map(|f| &f.kind) {
+                Some(solidcraft_engine::doc::FeatureKind::Extrude { extent, .. }) => solidcraft_engine::doc::through_all_kept_distance(extent, kept),
+                _ => kept,
             };
             Some(solidcraft_engine::doc::through_all_side(reach, kept))
         })
@@ -928,7 +948,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         | Kind::OffsetFaces { .. } => true,
         // An extent is a length, never below zero.
         Kind::PatternRect { .. } => !pattern_extent,
-        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. } | crate::sketch_modify_ui::Mod::PatternRect { .. }) => true,
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => true,
+        Kind::SketchModify(k @ crate::sketch_modify_ui::Mod::PatternRect { .. }) => k.pattern_arrow_signed(false),
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Offset { mode, .. }) => !crate::sketch_modify_ui::offset_symmetric(*mode),
         _ => false,
     };
@@ -1058,9 +1079,15 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     }
     if let Some(n2) = pattern_dir2(app, d) {
         let solid_pattern = matches!(d.kind, Kind::PatternRect { .. });
+        // A sketch pattern's Extent 2 stays above zero; its Spacing 2 may reverse (#5497).
+        let signed2 = match &d.kind {
+            Kind::SketchModify(k) => k.pattern_arrow_signed(true),
+            _ => true,
+        };
         let spacing2 = match &mut d.kind {
             Kind::PatternRect { spacing2, .. } if distance2.uses_spacing() => Some(spacing2),
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::PatternRect { spacing2, .. }) => Some(spacing2),
+            // A sketch pattern's second arrow sets the length its distance type shows (#23878).
+            Kind::SketchModify(k) => k.pattern_length2(),
             _ => None,
         };
         if let Some(spacing2) = spacing2 {
@@ -1077,7 +1104,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                     bs,
                     n2,
                     l2,
-                    true,
+                    signed2,
                     egui::Id::unique("sc_manipulator2"),
                     half_height,
                     0.0,
@@ -2516,6 +2543,9 @@ pub struct MeasureLabels {
     gap_drawn: Vec<Option<egui::Rect>>,
     /// The dragged label's offset when the button went down (while it is held).
     grab: Option<egui::Vec2>,
+    /// The offset the pointer is on in the panel (X, Y or Z as 0, 1, 2): the view then draws
+    /// only that one of the three.
+    pub(crate) hovered_axis: Option<usize>,
 }
 
 impl MeasureLabels {
@@ -2795,15 +2825,19 @@ fn measure_components(
         if !distance.is_finite() {
             continue;
         }
+        // Another offset is hovered in the panel: this one keeps its place but is not drawn.
+        let shown = labels.hovered_axis.is_none_or(|hovered| hovered == i);
         let screen =
             proj.to_screen(start).zip(proj.to_screen(end)).filter(|(sa, sb)| sa.is_finite() && sb.is_finite() && (*sb - *sa).length_sq().is_finite());
         let (at, offset) = if let Some((sa, sb)) = screen {
             let leg = sb - sa;
             if leg.length_sq() > 1.0 {
-                painter.extend(crate::ui_kit::dashed_line(&[sa, sb], painter.clip_rect(), Stroke::new(1.5, color), 5.0, 3.0));
                 let normal = vec2(-leg.y, leg.x).normalized();
-                for p in [sa, sb] {
-                    painter.line_segment([p - normal * 3.0, p + normal * 3.0], Stroke::new(1.0, color));
+                if shown {
+                    painter.extend(crate::ui_kit::dashed_line(&[sa, sb], painter.clip_rect(), Stroke::new(1.5, color), 5.0, 3.0));
+                    for p in [sa, sb] {
+                        painter.line_segment([p - normal * 3.0, p + normal * 3.0], Stroke::new(1.0, color));
+                    }
                 }
                 (sa + leg * 0.5, normal * 20.0)
             } else {
@@ -2838,12 +2872,15 @@ fn measure_components(
             }
         }
         let rect = moved_label(proj, rect, labels.offset(i + 1));
+        occupied.push(rect);
+        if !shown {
+            continue;
+        }
         painter.line_segment([at, rect.center()], Stroke::new(0.8, color));
         painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, color), egui::StrokeKind::Inside);
         painter.galley(rect.min + vec2(5.0, 3.0), galley, t.text);
         let handle = format!("measure:label:{axis}");
         crate::scenario::publish_target(&handle, rect);
-        occupied.push(rect);
         drag_label(ui, labels, i + 1, rect);
     }
 }

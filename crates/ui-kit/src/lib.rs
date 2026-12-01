@@ -18,6 +18,9 @@ pub mod nav_bar;
 pub mod nav_bar_layout;
 pub mod navigation_bar;
 pub mod panel_runtime;
+pub mod plugin_ui;
+pub mod prefs_appearance;
+pub mod prefs_appearance_page;
 pub mod prefs_window;
 pub mod ribbon;
 pub mod start_page;
@@ -91,6 +94,7 @@ pub mod reveal;
 mod review;
 mod search;
 mod selection_bar;
+mod selection_menu;
 pub mod settings_search;
 mod shortcuts;
 mod sphere;
@@ -171,6 +175,7 @@ pub use layout::*;
 pub use look_chain::LookStep;
 pub use look_chain::look_chain;
 pub use menu::Item;
+pub use menu::ItemDetail;
 pub use menu::ItemIcon;
 pub use menu::LIST_W;
 pub use menu::Menu;
@@ -247,6 +252,7 @@ pub use search::CommandSearch;
 pub use search::SearchBadge;
 pub use search::SearchFieldGeometry;
 pub use selection_bar::{SelectionAction, SelectionBar, SelectionBarResponse};
+pub use selection_menu::*;
 pub use shortcuts::*;
 pub use sphere::FinishKind;
 pub use sphere::Sphere;
@@ -290,6 +296,8 @@ mod blur_plan_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "gallery_tests.rs"]
 pub mod gallery;
+#[cfg(test)]
+mod prefs_appearance_tests;
 #[cfg(test)]
 mod slider_tests;
 #[cfg(any(test, feature = "test-support"))]

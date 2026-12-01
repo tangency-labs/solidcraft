@@ -29,6 +29,9 @@ macro_rules! layout_preferences {
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
+            /// With the History in the Browser, each component lists its features straight under its
+            /// row, after its folders, instead of in a History folder. Off by default: the folder.
+            browser_history_without_folder: bool = false, PAGE_LAYOUT;
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find
@@ -115,6 +118,9 @@ macro_rules! layout_preferences {
             library_folder: String = String::new(), PAGE_LAYOUT;
             library_open: bool = false, PAGE_LAYOUT;
             library_size: LibrarySize = LibrarySize::default(), PAGE_LAYOUT;
+            /// The order the parts library lists a folder's cards in: by name (folders first) or
+            /// by the files' date modified, each ascending or descending. Name A–Z, as before.
+            library_sort: LibrarySort = LibrarySort::default(), PAGE_LAYOUT;
             library_subfolder: String = String::new(), PAGE_LAYOUT;
             /// Preview panel placement and reflow while dragging. Off shows the drop outline.
             live_panel_drag_preview: bool = true, PAGE_LAYOUT;
