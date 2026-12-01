@@ -14,8 +14,8 @@ use std::sync::mpsc::Receiver;
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Session;
-use solidcraft_engine::doc::{Mat, apply_point, mat_inverse, mat_mul};
-use solidcraft_engine::geom::{Aabb3, MeshGeom};
+use solidcraft_engine::doc::{Mat, apply_point, apply_vector, mat_inverse, mat_mul};
+use solidcraft_engine::geom::{Aabb3, MeshGeom, Vec3Geom};
 
 use crate::SolveApp;
 use crate::gpu::{GpuScene, INSTANCE_SIZE, InstanceLook, InstancedMesh, SharedTris};
@@ -51,6 +51,8 @@ pub struct PartContext {
     pub bounds: Aabb3,
     /// The part's tab was opened for this edit, so Finish Edit closes it again.
     pub opened: bool,
+    /// A view transformed from the assembly into this part's local coordinate frame.
+    camera: Option<solidcraft_viewport::Camera>,
 }
 
 /// Update Links run on the assembly while its part is edited in place.
@@ -79,6 +81,8 @@ pub struct EditInPlace {
     refresh: Option<Refresh>,
     /// `component.edit_in_place` is run by the window ([`open`]), not as a command: its open may ask.
     ask: bool,
+    /// Keep the assembly's current view, transformed into the linked part's local frame.
+    keep_view: bool,
 }
 
 impl EditInPlace {
@@ -199,16 +203,15 @@ fn add_transformed_bounds(bounds: &mut Aabb3, local: &Aabb3, m: &Mat) {
 /// The bodies of `session` around its linked component `component`, in that component's frame
 /// at `placement`: how many, their grouped instanced meshes and their extent. `None` when the
 /// placement is gone.
-fn snapshot(session: &Session, component: u64, placement: &[u64]) -> Option<(usize, Vec<ContextMesh>, Aabb3)> {
+fn snapshot(session: &Session, placement: &[u64]) -> Option<(usize, Vec<ContextMesh>, Aabb3)> {
     let frame = session.occurrence_placement(placement).ok().and_then(|p| mat_inverse(&p.world))?;
     let world = crate::open_meshing::session_world(session);
     let (mut bodies, mut meshes, mut bounds) = (0, Vec::<ContextMesh>::new(), Aabb3::default());
     let mut by_mesh: HashMap<usize, (Arc<solidcraft_engine::geom::Mesh>, Aabb3, Option<usize>)> = HashMap::new();
-    // The part's own bodies are not around it: a linked assembly's are also those of the
-    // components its link keeps for the assembly's own.
-    let kept = session.doc.links.get(&component).and_then(|link| link.tree.as_ref());
-    let own = |c: u64| c == component || kept.is_some_and(|tree| tree.components.values().any(|k| *k == c));
-    for b in world.bodies.iter().filter(|b| !own(b.component) && session.body_visible(&b.name)) {
+    // Exclude only this exact placement: the same component definition may be instanced elsewhere,
+    // and a subassembly may contain bodies defined by several nested components.
+    let edited: std::collections::HashSet<_> = session.occurrence_bodies(placement, true).ok()?.into_iter().collect();
+    for b in world.bodies.iter().filter(|b| !edited.contains(&b.name) && session.body_visible(&b.name)) {
         let (mesh, placed) = b.mesh_in_place();
         let m = mat_mul(&frame, &placed);
         bodies += 1;
@@ -249,6 +252,24 @@ pub(crate) fn open(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>) {
     app.edit_in_place.ask = true;
     let _ = app.run("component.edit_in_place", params);
     app.edit_in_place.ask = false;
+}
+
+/// Open the linked source while retaining the assembly's current view, expressed in the part frame.
+pub(crate) fn open_in_position(app: &mut SolveApp, component: u64, path: Vec<u64>) {
+    app.edit_in_place.keep_view = true;
+    open(app, component, Some(path));
+    app.edit_in_place.keep_view = false;
+}
+
+fn source_camera(app: &SolveApp, placement: &[u64]) -> Option<solidcraft_viewport::Camera> {
+    let frame = mat_inverse(&app.session.occurrence_placement(placement).ok()?.world)?;
+    let (right, _, back) = app.cam.basis();
+    let right = apply_vector(&frame, right);
+    let mut camera = app.cam.looking_from(apply_vector(&frame, back));
+    let (local_right, local_up, _) = camera.basis();
+    camera.roll = right.dot(local_up).atan2(right.dot(local_right));
+    camera.target = apply_point(&frame, app.cam.target);
+    Some(camera)
 }
 
 /// `component.edit_in_place` ran: `result` names the component and its placement, and the window
@@ -347,7 +368,7 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
         }
     }
     let placement = path.unwrap_or_else(|| app.session.doc.first_path(component));
-    let Some((bodies, meshes, bounds)) = snapshot(&app.session, component, &placement) else {
+    let Some((bodies, meshes, bounds)) = snapshot(&app.session, &placement) else {
         return Err(app.tr_label("ui.relink_not_linked").to_string());
     };
     let opened = crate::documents::session_at(app, &part).is_none();
@@ -360,6 +381,7 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
         bodies,
         meshes: Arc::new(meshes),
         bounds,
+        camera: app.edit_in_place.keep_view.then(|| source_camera(app, &placement)).flatten(),
         opened,
     };
     Ok((context, link))
@@ -376,8 +398,13 @@ pub(crate) fn attach(app: &mut SolveApp) {
     if let Some(old) = app.edit_in_place.active.as_ref().filter(|c| crate::documents::same_path(&c.part, &context.part)) {
         context.opened |= old.opened;
     }
+    let camera = context.camera;
     app.edit_in_place.active = Some(context);
-    app.fit_view();
+    if let Some(camera) = camera {
+        app.cam = camera;
+    } else {
+        app.fit_view();
+    }
 }
 
 /// The name of the design shown, while it reads its links for a part edited in place (it is
