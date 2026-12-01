@@ -93,6 +93,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "cone",
             json!({"type": "cone", "base": ["cone.x", "cone.y", "cone.z"], "radius": "cone.radius", "top_radius": "cone.top_radius", "height": "cone.height"}),
         ),
+        (
+            "cone_references",
+            json!({"type": "cone", "base": o, "radius": "cone.radius", "top_radius": "cone.top_radius", "height": "cone.height",
+                "references": [{"edge": o, "distance": "cone.reference1"}, {"edge": o, "distance": "cone.reference2"}]}),
+        ),
         ("combine", json!({"type": "combine", "target": "A", "tools": ["B"], "operation": "join"})),
         (
             "finger_joint",
@@ -449,6 +454,9 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "hole_drilled" | "hole_counterbore" | "hole_countersink" => json!({"to": p(4.0)}),
         "cylinder_references" => {
             json!({"references": [{"edge": p(11.0), "distance": "cyl.reference1"}, {"edge": p(12.0), "distance": "cyl.reference2"}]})
+        }
+        "cone_references" => {
+            json!({"references": [{"edge": p(11.0), "distance": "cone.reference1"}, {"edge": p(12.0), "distance": "cone.reference2"}]})
         }
         "hole_references" => {
             json!({"references": [{"edge": p(11.0), "distance": "hole.reference1"}, {"edge": p(12.0), "distance": "hole.reference2"}]})

@@ -132,27 +132,35 @@ pub(crate) fn inputs() -> [SelInput; 2] {
     REFERENCES.map(|label| SelInput::new(label, EDGES, false).tip("dialog.reference_edge_tip"))
 }
 
-/// The Cylinder window's inputs: where it stands (a face, or a vertex), then the reference edges.
-pub(crate) fn cylinder_inputs() -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Face", PLANAR_FACES | FACES | VERTICES, false).tip("dialog.cylinder_face_tip")];
+/// The Cylinder (or Cone, #24230) window's inputs: where it stands (a face, or a vertex), then the
+/// reference edges.
+pub(crate) fn cylinder_inputs(cmd: &str) -> Vec<SelInput> {
+    let tip = if cmd == "solid.cone" { "dialog.cone_face_tip" } else { "dialog.cylinder_face_tip" };
+    let mut v = vec![SelInput::new("Face", PLANAR_FACES | FACES | VERTICES, false).tip(tip)];
     v.extend(inputs());
     v
 }
 
-/// Does `d` take reference edges: a Single hole's dialog, or a Cylinder's?
+/// Is `cmd` a primitive that stands on a face by reference edges: the Cylinder (#6380) or the Cone
+/// (#24230)?
+pub(crate) fn stands(cmd: &str) -> bool {
+    matches!(cmd, "solid.cylinder" | "solid.cone")
+}
+
+/// Does `d` take reference edges: a Single hole's dialog, or a Cylinder's or a Cone's?
 pub(crate) fn takes(d: &Dialog) -> bool {
     match &d.kind {
         Kind::Hole { opts, .. } => !opts.multiple,
-        Kind::Primitive { cmd, .. } => *cmd == "solid.cylinder",
+        Kind::Primitive { cmd, .. } => stands(cmd),
         _ => false,
     }
 }
 
-/// A Cylinder stands where its Face input is picked: on a planar face, along its normal (as it
-/// stood when it is the place it already has); nowhere picked, at the origin.
+/// A Cylinder (or Cone) stands where its Face input is picked: on a planar face, along its normal
+/// (as it stood when it is the place it already has); nowhere picked, at the origin.
 fn cylinder_place(s: &Session, d: &mut Dialog) {
     let picked = d.inputs.first().and_then(|i| i.items.first()).cloned();
-    let Kind::Primitive { cmd: "solid.cylinder", at, .. } = &mut d.kind else { return };
+    let Kind::Primitive { cmd: "solid.cylinder" | "solid.cone", at, .. } = &mut d.kind else { return };
     let to = match picked {
         Some(Sel::Face { body, index, point }) => Some((point, crate::dialogs::planar_face(s, &body, index).map(|(_, n)| n))),
         Some(Sel::Vertex { point, .. }) => Some((point, None)),

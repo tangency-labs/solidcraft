@@ -185,6 +185,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "top_radius? | top_diameter?: expr (the top circle; default 0: a full cone ending in an apex); ",
             "base?: [x,y,z] (centre of the base circle: numbers in mm or length expressions; default: the origin); ",
             "axis?: X|Y|Z|[x,y,z] (default Z); ",
+            "references?: as solid.cylinder's (up to two straight edges of the face it stands on with their distances, or one circle with an offset; with a numeric base only); ",
             "operation?, touching?, targets?: [body], name?, body_name?",
         )),
     CommandSpec::new("solid.fillet", "Fillet", crate::checked!("solid.fillet", fillet)).begins_edit()
@@ -1242,8 +1243,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
             (Vec::new(), solidcraft_doc::hole_reference::reference_edge_names(&s.model.state(), position.0, &edges))
         }
-        // A cylinder's reference edges (#6380) are edges of the body it stands on.
-        FeatureKind::Cylinder { base, references, .. } if !references.is_empty() => {
+        // A cylinder's (#6380) or a cone's (#24230) reference edges are edges of the body it stands on.
+        FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
             (Vec::new(), solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state(), base, references))
         }
         // A conversion's bend edges are edges of the body it converts.
@@ -2459,18 +2460,7 @@ fn prim_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &height, Kind::Length, cmd, "height")?;
     let base = point_param(s, p, "base", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let (axis_exprs, axis) = axis_expr_param(s, p, cmd)?;
-    // Reference edges (#6380), as a Single hole's: the base centre sits at these distances from
-    // straight edges of the face it stands on, and `base` keeps where those put it.
-    let references = hole_reference_params(s, p, cmd)?;
-    let base = if references.is_empty() {
-        base
-    } else {
-        let at = p
-            .get("base")
-            .and_then(vec3)
-            .ok_or_else(|| bad(cmd, "`references` place a cylinder by its `base` given as numbers, not length expressions"))?;
-        point_expr(referenced_centre(s, cmd, &references, at, -axis)?)
-    };
+    let (base, references) = standing_references(s, p, cmd, base, axis)?;
     add_feature(s, p, FeatureKind::Cylinder { base, axis: axis_exprs, radius, height, operation: operation(p, cmd)?, references })
 }
 
@@ -2513,8 +2503,31 @@ fn prim_cone(s: &mut Session, p: &Value) -> Result<Value> {
         check_expr(s, e, Kind::Length, cmd, n)?;
     }
     let base = point_param(s, p, "base", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
-    let (axis, _) = axis_expr_param(s, p, cmd)?;
-    add_feature(s, p, FeatureKind::Cone { base, axis, radius, top_radius, height, operation: operation(p, cmd)? })
+    let (axis_exprs, axis) = axis_expr_param(s, p, cmd)?;
+    let (base, references) = standing_references(s, p, cmd, base, axis)?;
+    add_feature(s, p, FeatureKind::Cone { base, axis: axis_exprs, radius, top_radius, height, operation: operation(p, cmd)?, references })
+}
+
+/// A cylinder's (#6380) or a cone's (#24230) reference edges, as a Single hole's: the base centre
+/// sits at their distances from straight edges of the face it stands on (or on a circle's centre),
+/// and the returned base keeps where those put it.
+fn standing_references(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+    base: solidcraft_doc::PointExpr,
+    axis: Vec3,
+) -> Result<(solidcraft_doc::PointExpr, Vec<solidcraft_doc::HoleReference>)> {
+    let references = hole_reference_params(s, p, cmd)?;
+    if references.is_empty() {
+        return Ok((base, references));
+    }
+    let what = if cmd == "solid.cone" { "cone" } else { "cylinder" };
+    let at = p
+        .get("base")
+        .and_then(vec3)
+        .ok_or_else(|| bad(cmd, format!("`references` place a {what} by its `base` given as numbers, not length expressions")))?;
+    Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis)?), references))
 }
 
 /// What [`edge_points`] found: a point on each edge, in its body's frame, and the body the
@@ -5877,7 +5890,7 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
     })
 }
 
-/// Where reference edges (#37) put a hole's (or a cylinder's) centre picked at `at` on a flat
+/// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
 /// face, `dir` into it: at their distances from the edges, which must be straight edges at the
 /// given points, and cross.
 fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3) -> Result<Vec3> {
@@ -5901,7 +5914,11 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     let frame = solidcraft_doc::hole_reference::reference_frame(&st, at, dir, &edges, true).map_err(|e| bad(cmd, e.to_string()))?;
     let centre = frame.place(at, &distances).map_err(|e| bad(cmd, e.to_string()))?;
     if !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, centre) {
-        let what = if cmd == "solid.cylinder" { "cylinder's base" } else { "hole's centre" };
+        let what = match cmd {
+            "solid.cylinder" => "cylinder's base",
+            "solid.cone" => "cone's base",
+            _ => "hole's centre",
+        };
         return Err(bad(cmd, format!("the reference distances put the {what} off its face")));
     }
     Ok(centre)
