@@ -222,6 +222,7 @@ The IO crate now pins `parasolid-core` v0.4.0 at immutable upstream commit `e388
 - Full raw-stream parsing and source B-rep mapping when a reviewed built-in exact/family profile exists.
 - An explicit `sch_*.sch_txt` catalog path for schemas outside the built-in profile set; the catalog ID must exactly match the transmit stream's provider-schema ID.
 - A summary with body/face/edge/vertex counts, assembly/instance counts, topology validity, completeness and diagnostic count.
+- An opt-in ignored real-file test plus `scripts/parasolid-preflight.ps1`; the script locates the local `sch_100040.sch_txt` catalog or accepts an explicit path, then prints the source mapper's report.
 
 The parsed model remains a Parasolid source model. It is not yet converted to `solidcore_record::brep::Brep` or `ImportRecords`. The adapter deliberately does not insert geometry into an active design, advertise the file in the Open dialog, infer source units, or convert assembly transforms.
 
@@ -236,7 +237,8 @@ Changed files for this step:
 - `Cargo.lock` — locked exact Git revision
 - `crates/io/Cargo.toml` — IO dependency
 - `crates/io/src/lib.rs` — public module
-- `crates/io/src/parasolid.rs` — source inspection, parsing and summary API
+- `crates/io/src/parasolid.rs` — source inspection, parsing, summary API and optional real-fixture test
+- `scripts/parasolid-preflight.ps1` — Windows local-fixture preflight
 
 ### Remaining direct-import work
 
