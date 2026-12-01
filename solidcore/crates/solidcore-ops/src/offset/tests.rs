@@ -1156,12 +1156,13 @@ fn a_dome_inset_by_its_radius_or_more_stays_solid() {
 }
 
 /// The capsule with its dome split in two at z = 12, a band and a cap, shelled 1 inward and
-/// open at both (#13704). The side's offset run on meets the dome's sphere at z = 13, on the
-/// cap, past the band the side borders: mated to the band's surface, the side's offset does
-/// not close with the band's own edges, that offset is refused, and the shell is made with
-/// the edge bridged instead, as it was before: cut flat where the dome begins,
-/// V = 250 pi - 144 pi. (The dome kept up to the inner wall, as where it is one face, would
-/// be 124 pi; this case records that the shell still builds.)
+/// open at both (#13704). The side's offset run on meets the dome's sphere at z = 13,
+/// sqrt 10 from the edge, on the cap: past the band the side borders, whose other edge, the
+/// circle at z = 12, is only 2 from the edge. The band does not hold the strip up to the
+/// crossing, so the case is the bridged one, decided before anything is built: the step from
+/// the edge to its offset is capped and the body is cut flat where the dome begins, as before
+/// the change. V = 250 pi - pi 16 9 = 106 pi: the cylinder less the cavity r 4 from z 1 to 10.
+/// (Mating the side to a dome in several faces, which would give 124 pi, is not built.)
 #[test]
 fn a_capsule_whose_open_dome_is_two_faces_still_shells_with_its_rim_bridged() {
     all_fixes();

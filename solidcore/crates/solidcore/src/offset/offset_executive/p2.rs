@@ -3611,71 +3611,16 @@ fn run_shell_offset(
         None
     };
     let Some((mut source, open)) = regularized else {
-        return shell_offset_bridging_where_refused(
+        let mut executive = configured_shell_executive(original, options, faces);
+        executive.use_creator_tangency_tol(kernel);
+        return executive.do_solid_offset(
             kernel,
-            original,
-            options,
-            faces,
+            Some(original),
+            SolidOffsetOptions::default(),
             notifications,
         );
     };
     super::isolated::shell_offset(kernel, &mut source, options, &open, notifications)
-}
-
-/// The shell's offset of `source` (`faces` open): the solid offset of its executive. Not
-/// upstream (solidcraft#13704): where an offset that mated a wall to the open face it was
-/// tangent to (`record_open_face_crossings`) is refused, the offset is made again with
-/// every such edge bridged, the construction before that one, and that offset or its
-/// refusal stands: a body that shelled with its tangent openings bridged still does. The
-/// notification stores are put back as they were before the first offset; `source` keeps
-/// only the UV trim curves the first made, which the second would make as well. A
-/// cancellation, or an unported step, is passed on.
-///
-/// # Errors
-///
-/// Those of `do_solid_offset`.
-pub(super) fn shell_offset_bridging_where_refused(
-    kernel: &mut Kernel,
-    source: &mut Brep,
-    options: ShellOptions,
-    faces: &[FaceId],
-    notifications: &mut OffsetNotifications<'_>,
-) -> Result<Brep> {
-    // only an inset with open faces can mate one of their tangent edges
-    let saved = (!faces.is_empty() && options.offset.distance < 0.0).then(|| {
-        (
-            notifications.records.clone(),
-            notifications.attributes.clone(),
-        )
-    });
-    let mut executive = configured_shell_executive(source, options, faces);
-    executive.use_creator_tangency_tol(kernel);
-    let first = executive.do_solid_offset(
-        kernel,
-        Some(&mut *source),
-        SolidOffsetOptions::default(),
-        notifications,
-    );
-    match (first, saved) {
-        (Err(refused), Some((records, attributes)))
-            if executive.mated_tangent_openings()
-                && !refused.is_cancelled()
-                && !refused.is_unported() =>
-        {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            let mut executive = configured_shell_executive(source, options, faces);
-            executive.use_creator_tangency_tol(kernel);
-            executive.set_bridge_tangent_openings(true);
-            executive.do_solid_offset(
-                kernel,
-                Some(source),
-                SolidOffsetOptions::default(),
-                notifications,
-            )
-        }
-        (first, _) => first,
-    }
 }
 
 fn shell_difference(

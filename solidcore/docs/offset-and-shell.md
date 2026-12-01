@@ -389,10 +389,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   faces meet at an angle, on the open face's side of the old edge, and the open face keeps the
   zone up to the crossing (a capsule open at its dome,
   `a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall`,
-  `solidcore-ops/src/offset/tests.rs`). The crossing is not proved to lie inside the open
-  face's own boundary: where the offset with such edges mated is refused, it is made again
-  with every one bridged (`shell_offset_bridging_where_refused`, `p2.rs`), and that offset or
-  its refusal stands.
+  `solidcore-ops/src/offset/tests.rs`). The open face must hold the strip up to the crossing
+  (`holds`): its other edges stay farther from the tangent edge than the crossing does, an
+  edge that starts on the tangent edge counting as a side of the strip by its other end.
+  A dome cut off or split below the crossing is bridged. The case is decided before any
+  edge is built.
 - **The merge** joins the offset faces into one body. When it leaves two or more finite regions,
   an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve

@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 
 use super::attributes;
-use super::p2::{shell_offset_bridging_where_refused, OffsetNotifications, ShellOptions};
+use super::p2::{
+    configured_shell_executive, OffsetNotifications, ShellOptions, SolidOffsetOptions,
+};
 use crate::error::{EntityRef, Result};
 use crate::geom::attribute::AttributeStore;
 use crate::kernel::Kernel;
@@ -55,7 +57,14 @@ pub(super) fn shell_offset(
     };
     let outcome = (|| {
         attributes::seed_attributes(source, private.original_key_of, private.attributes)?;
-        shell_offset_bridging_where_refused(kernel, source, options, open, &mut private)
+        let mut executive = configured_shell_executive(source, options, open);
+        executive.use_creator_tangency_tol(kernel);
+        executive.do_solid_offset(
+            kernel,
+            Some(&mut *source),
+            SolidOffsetOptions::default(),
+            &mut private,
+        )
     })();
     source.set_key(saved_key);
     let mut cavity = outcome?;

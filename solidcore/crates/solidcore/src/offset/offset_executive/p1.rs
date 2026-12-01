@@ -270,13 +270,6 @@ pub struct OffsetExecutive {
     /// and of an inset shell's edges where a wall tangent to an open face has an offset that
     /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
-    /// Not upstream (solidcraft#13704): every tangent edge of an open face is bridged, none
-    /// mated ([`Self::record_open_face_crossings`] records nothing): set for the second
-    /// shell where the first, with such edges mated, was refused.
-    bridge_tangent_openings: bool,
-    /// Not upstream (solidcraft#13704): whether [`Self::record_open_face_crossings`] found
-    /// an edge to mate in this offset.
-    mated_tangent_openings: bool,
     /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
     /// convex round thinner than the wall), mated across instead of offset
     /// (`m_sCollapsedFaces`).
@@ -371,8 +364,6 @@ impl OffsetExecutive {
             kept_faceuses: BTreeSet::new(),
             kept_extension_restored: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
-            bridge_tangent_openings: false,
-            mated_tangent_openings: false,
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
             inverted_faces: BTreeSet::new(),
@@ -890,18 +881,6 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    /// Not upstream (solidcraft#13704): makes [`Self::record_open_face_crossings`] record
-    /// nothing, so that every tangent edge of an open face is bridged.
-    pub(super) fn set_bridge_tangent_openings(&mut self, bridge: bool) {
-        self.bridge_tangent_openings = bridge;
-    }
-
-    /// Not upstream (solidcraft#13704): whether this offset mated a tangent edge of an open
-    /// face instead of bridging it ([`Self::record_open_face_crossings`]).
-    pub(super) const fn mated_tangent_openings(&self) -> bool {
-        self.mated_tangent_openings
-    }
-
     /// Not upstream (solidcraft#13704): for an inset shell with open faces, finds the edges
     /// where a wall runs smoothly into an open face and the wall's offset, a plane, cone or
     /// cylinder run straight on across the edge, crosses the open face's surface on that
@@ -911,9 +890,9 @@ impl OffsetExecutive {
     /// whose faces meet at an angle, the wall ending on the open face, instead of bridged
     /// from the edge to its offset. The wall's margin is raised to the crossing's distance
     /// from the edge and one offset, so that its extension holds the crossing. The rule:
-    /// bridge unless the crossing is certified; an edge not decided keeps the bridge. Where
-    /// the offset with such edges mated is refused, the shell is made again with every one
-    /// bridged ([`super::p2::shell_offset_bridging_where_refused`]).
+    /// bridge unless the crossing is certified and the open face's other boundary edges
+    /// are clear of it; an edge not decided keeps the bridge. The case is decided here,
+    /// from the input's geometry, before any edge is built.
     ///
     /// Run once every face has its offset (the walls' offset surfaces are read from the
     /// offset body) and before any edge is mated.
@@ -928,8 +907,7 @@ impl OffsetExecutive {
         kernel: &Kernel,
         original: &mut Brep,
     ) -> Result<()> {
-        if self.bridge_tangent_openings
-            || self.shell_faces.is_empty()
+        if self.shell_faces.is_empty()
             || !self.local_faces.is_empty()
             || !self.inset
             || !self.extend_convex_edges
@@ -993,7 +971,6 @@ impl OffsetExecutive {
                 }
             }
         }
-        self.mated_tangent_openings = !found.is_empty();
         if !found.is_empty() {
             // An open face has no reach of its own: it is extended by the largest recorded
             // (`original_extension_margin`). The crossings lie inside the open faces, so they

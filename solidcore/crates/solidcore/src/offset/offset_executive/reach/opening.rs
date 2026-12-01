@@ -18,8 +18,10 @@
 //!
 //! The rule: bridge, unless the wall's offset is a plane, cone or cylinder whose straight
 //! lines across the edge are certified here to cross the open face's surface, for every
-//! point along the whole edge, more than the body's tolerance inside the open face's side.
-//! Anything else, and anything undecided, keeps the bridge.
+//! point along the whole edge, more than the body's tolerance inside the open face's side,
+//! and the open face's other boundary edges are clear of that crossing ([`holds`]). Anything
+//! else, and anything undecided, keeps the bridge. The case is decided from the input's
+//! geometry before anything is built: nothing is built, found refused and built again.
 //!
 //! The certificate is a line's meeting with a quadric ([`along_line`], [`plan_of`]), in
 //! rounded interval arithmetic over pieces of the edge's parameters, never at samples. The
@@ -40,22 +42,23 @@
 //!
 //! ARGUED, not checked by a certificate: a ruling is built from the stored axis taken as a
 //! unit vector, so the line lies on its cone only within the rounding of that axis; the
-//! crossing it proves is of that line. Nor is the crossing proved to lie inside the open
-//! face's own boundary, only on its surface on its side of the edge. The decision chooses
-//! between two constructions, and the body either makes is checked by the shell as before.
+//! crossing it proves is of that line. And [`holds`] takes an edge of the open face that
+//! starts on the tangent edge for a side of the strip between the edge and the crossing,
+//! from where its other end lies, not from its whole course. The body the mated edge makes
+//! is checked by the shell as any other.
 //!
 //! Bounds: no recursion; the pieces are halved by [`interval_maximum`] under its caps.
 
 use super::{
-    along_line, edge_nurbs, exact_class, interval_maximum, mean_value, plan_of, plane_trace,
-    point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact, Implicit, Ivl, PieceBound,
-    Plan, Slack, Trace,
+    along_line, edge_nurbs, edge_pieces, euclidean, exact_class, interval_maximum, mean_value,
+    plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact,
+    Implicit, Ivl, PieceBound, Plan, Slack, Trace,
 };
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
-use crate::topology::{edge, Brep, EdgeuseId};
+use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
 
@@ -107,6 +110,107 @@ fn ruling(p: Dv, cone: &Implicit) -> Option<Trace> {
         foot2: foot.dot(foot),
         u: u.scale(one / uu.sqrt()),
     })
+}
+
+/// A box holding edge `e`: its Bézier pieces' control points, each grown by the error it
+/// may carry (the convex hull property); `None` for an edge whose curve has no such pieces
+/// or a weight not certified positive.
+fn edge_box(b: &Brep, e: EdgeId) -> Result<Option<([f64; 3], [f64; 3])>> {
+    let Some(pieces) = edge_pieces(b, e)? else {
+        return Ok(None);
+    };
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for piece in &pieces {
+        let Some(points) = euclidean(piece) else {
+            return Ok(None);
+        };
+        for (p, err) in points {
+            for ((l, h), c) in lo.iter_mut().zip(hi.iter_mut()).zip([p.x, p.y, p.z]) {
+                *l = l.min(c - err);
+                *h = h.max(c + err);
+            }
+        }
+    }
+    Ok(lo.iter().zip(&hi).all(|(l, h)| l <= h).then_some((lo, hi)))
+}
+
+/// The distance between two boxes: no two points, one in each, are nearer.
+fn box_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
+    let mut sum = 0.0;
+    for (((al, ah), bl), bh) in a.0.iter().zip(&a.1).zip(&b.0).zip(&b.1) {
+        let gap = (al - bh).max(bl - ah).max(0.0);
+        sum += gap * gap;
+    }
+    sqrt(sum)
+}
+
+/// Whether the open face `face` holds the strip between its tangent edge `e` (the edge of
+/// `open_use`) and the crossing found `reach` from it: every point of that strip is within
+/// `reach` of the edge, so the strip is clear of every other edge of the face that stays
+/// farther than `reach` and the tolerance from the edge's box. Decided on boxes of control
+/// points, from below:
+///
+/// - the face's own seam (both its uses on the face) bounds nothing;
+/// - an edge that shares no vertex with `e` must be clear of it as a whole (a dome cut off
+///   below the crossing, or split there into a second face, is not: the wall's offset would
+///   be mated to a surface whose face ends before the crossing);
+/// - an edge that starts on `e` is a side of the strip (a slot's round end between its two
+///   flat faces): its other end must be clear.
+///
+/// `false` where an edge has no box, so the edge is bridged.
+fn holds(
+    b: &Brep,
+    open_use: EdgeuseId,
+    e: EdgeId,
+    face: FaceId,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(of_e), Some(faceuse)) = (edge_box(b, e)?, eu::faceuse(b, open_use)?) else {
+        return Ok(false);
+    };
+    let (e0, e1) = edge::start_end_vertices(b, e)?;
+    let clear = reach + tolerance;
+    for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
+        for u in loopuse::edgeuses(b, lu, None, None)? {
+            let Some(g) = eu::edge(b, u)? else {
+                continue;
+            };
+            if g == e {
+                continue;
+            }
+            if let Some(r) = eu::radial(b, u)? {
+                if r != u && eu::face(b, r)? == Some(face) {
+                    continue;
+                }
+            }
+            let ends = edge::start_end_vertices(b, g)?;
+            let on_e = |v: Option<crate::topology::VertexId>| v.is_some() && (v == e0 || v == e1);
+            if on_e(ends.0) || on_e(ends.1) {
+                for v in [ends.0, ends.1] {
+                    if on_e(v) {
+                        continue;
+                    }
+                    let Some(v) = v else {
+                        return Ok(false);
+                    };
+                    let p = vertex::point(b, v)?;
+                    let at = ([p.x, p.y, p.z], [p.x, p.y, p.z]);
+                    if box_gap(&at, &of_e) <= clear {
+                        return Ok(false);
+                    }
+                }
+            } else {
+                let Some(of_g) = edge_box(b, g)? else {
+                    return Ok(false);
+                };
+                if box_gap(&of_g, &of_e) <= clear {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// One piece of the edge ([`opening_crossing`]): the line `trace` gives through each of its
@@ -197,7 +301,8 @@ fn piece(
 /// edge of the crossing, or `None` where the crossing is not certified (the wall's offset
 /// has no straight lines across the edge, they never meet the open surface there or meet
 /// it only within the body's tolerance of the edge, the surfaces are of classes not decided
-/// here, or a piece stayed undecided under the caps).
+/// here, a piece stayed undecided under the caps, or the open face does not hold the strip
+/// up to the crossing, [`holds`]).
 ///
 /// # Errors
 ///
@@ -276,12 +381,11 @@ pub fn opening_crossing(
         k.check_cancelled(OP)?;
         Ok(piece(over, mid, dt, &*trace, &target, &into, tolerance))
     };
-    Ok(
-        match interval_maximum(&cn, interval, &f, tolerance, Slack::Tolerance)? {
-            Some((reach, false, true)) if reach.is_finite() => Some(reach),
-            _ => None,
-        },
-    )
+    let reach = match interval_maximum(&cn, interval, &f, tolerance, Slack::Tolerance)? {
+        Some((reach, false, true)) if reach.is_finite() => reach,
+        _ => return Ok(None),
+    };
+    Ok(holds(b, open_use, e, face, reach, tolerance)?.then_some(reach))
 }
 
 #[cfg(test)]
@@ -335,6 +439,16 @@ mod tests {
             matches!(taus.as_slice(), [a, b] if (a + 3.0).abs() < 1e-12 && (b - 3.0).abs() < 1e-12),
             "{taus:?}"
         );
+    }
+
+    /// Two boxes 3 apart along x and 4 along z are 5 apart; boxes that overlap are 0 apart.
+    #[test]
+    fn the_gap_between_boxes_is_their_nearest_distance() {
+        let a = ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let b = ([4.0, 0.5, 5.0], [6.0, 2.0, 7.0]);
+        assert!((box_gap(&a, &b) - 5.0).abs() < 1e-15 && (box_gap(&b, &a) - 5.0).abs() < 1e-15);
+        let c = ([0.5, 0.5, 0.5], [3.0, 3.0, 3.0]);
+        assert!(box_gap(&a, &c).abs() < 1e-15);
     }
 
     /// A cone's ruling: the cone r 2 at z = 0 widening by 1 per unit of z, about z. Beside
