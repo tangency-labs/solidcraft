@@ -14,6 +14,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "body_index",
             "envelope",
             "flatten",
             "folder",

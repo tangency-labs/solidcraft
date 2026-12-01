@@ -43,6 +43,7 @@
 //! converting a command removes its line, and nothing is added to it. How to write a contract,
 //! with the shared types and a checklist: docs/book/src/dev/schemas.md.
 
+pub mod assembly_stability;
 mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
