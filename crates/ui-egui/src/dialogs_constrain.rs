@@ -36,6 +36,8 @@ pub struct ConstrainForm {
     pub lock_rotation: bool,
     /// Move enclosing subassemblies as rigid units when mating references on nested parts.
     pub rigid_subassemblies: bool,
+    /// Resolve and display the saved assembly freedom only in the Analysis workspace.
+    pub analyze_saved: bool,
     /// Why the last Apply, Suppress, Delete or Edit was refused.
     pub error: Option<String>,
     /// The two parts (a's occurrence, b's) the last rule was applied to: their rules stay listed
@@ -356,6 +358,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
                         center_pair: f.center_pair,
                         lock_rotation: f.lock_rotation,
                         rigid_subassemblies: f.rigid_subassemblies,
+                        analyze_saved: f.analyze_saved,
                         ..start_form()
                     };
                     sync_inputs(app, f, inputs, active);
@@ -405,14 +408,18 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
         if let Some(id) = load_id {
             load(app, f, inputs, active, id);
         }
-        // A root datum is held even when picked on the second side.
-        let moving = if b == 0 { a } else { b };
-        let (text, warn) = match app.preview.placed.as_ref().filter(|_| parts.is_some()) {
-            Some(reply) => freedom(&app.session.doc, reply, moving),
-            None => saved_freedom(app, f, moving),
-        };
-        let r = status_line(ui, &text, if warn { StatusTone::Warning } else { StatusTone::Dim });
-        crate::scenario::publish_handle("dialog:constrain_status", r.rect.center());
+        // With an active preview, report its live degrees of freedom. The saved design is
+        // resolved on demand in the Analysis workspace, so ordinary Mate picking stays cheap.
+        let preview = app.preview.placed.as_ref().filter(|_| parts.is_some());
+        if preview.is_some() || f.analyze_saved {
+            let moving = if b == 0 { a } else { b };
+            let (text, warn) = match preview {
+                Some(reply) => freedom(&app.session.doc, reply, moving),
+                None => saved_freedom(app, f, moving),
+            };
+            let r = status_line(ui, &text, if warn { StatusTone::Warning } else { StatusTone::Dim });
+            crate::scenario::publish_handle("dialog:constrain_status", r.rect.center());
+        }
     }
     if let Some(e) = &f.error {
         status_line(ui, e, StatusTone::Error);
