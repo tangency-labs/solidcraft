@@ -1304,9 +1304,13 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
         v.extend(enable_item(app, &occ_paths));
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
-    } else if has(|s| matches!(s, Sel::Profile { .. })) {
+    } else if let Some(sketch) = sel.iter().find_map(|s| if let Sel::Profile { sketch, .. } = s { Some(*sketch) } else { None }) {
+        // Extrude and Revolve act on the picked profile. The sketch's own menu follows, as on a
+        // sketch curve, so the sketch can be edited or moved to another plane from here (#22106).
+        // Its whole-sketch Extrude and Revolve are left out: the profile's ones replace them.
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.revolve", "Revolve"));
+        v.extend(sketch_items(app, sketch, true).into_iter().filter(|i| i.id != "ui.extrudeSketch" && i.id != "ui.revolveSketch"));
     } else {
         // Empty space, or a plane: both lead with Create Sketch (#3032). On a plane it sketches
         // there, with Look At beside it; on empty space it is the toolbar's, which asks for the

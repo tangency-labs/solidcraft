@@ -167,6 +167,33 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     assert!(!editing.iter().any(|i| i.label == "Edit Sketch"), "{:?}", labels(&editing));
 }
 
+/// A right-click inside a finished sketch's closed shape (a profile) keeps Extrude and Revolve for
+/// that profile, and also offers the sketch's own entries, Edit Sketch and Redefine Sketch Plane
+/// among them (#22106).
+#[test]
+fn a_sketch_profile_in_the_viewport_offers_the_sketch_menu() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = app.session.world_state().unwrap().sketches.first().expect("the design has one sketch").feature;
+    app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let labels = items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+    // Extrude and Revolve act on the selected profile, as before, and appear once each.
+    assert_eq!(find(&items, "Extrude").id, "solid.extrude");
+    assert_eq!(find(&items, "Revolve").id, "solid.revolve");
+    assert_eq!(labels.iter().filter(|l| *l == "Extrude").count(), 1, "{labels:?}");
+    assert_eq!(labels.iter().filter(|l| *l == "Revolve").count(), 1, "{labels:?}");
+    let redefine = find(&items, "Redefine Sketch Plane");
+    assert_eq!(redefine.params, Some(json!({"sketch": sketch})));
+    let edit = find(&items, "Edit Sketch");
+    assert_eq!(edit.params, Some(json!({"sketch": sketch})));
+    assert!(edit.enabled);
+    context_menu::run_item(&mut app, &edit, pos2(0.0, 0.0));
+    assert_eq!(app.session.active_sketch, Some(sketch), "Edit Sketch opens the sketch whose profile was right-clicked");
+}
+
 #[test]
 fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
