@@ -2079,12 +2079,32 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// as it at its own parameters, and takes the form as its NURB),
 /// the cone keeps the found placement, radius and semi-angle and the written net to the last bit,
 /// and the next round trip writes the same numbers. Where the form does not prove the cone found,
-/// the cone stays as found.
+/// or the cone built on it is not the found one to the last bit ([`same_cone`]), the cone stays as
+/// found: the build reads the generator's heights again off the form's ends, and a ring's cone
+/// whose found heights ran from 0 came back from -1e-32, which a round on its edge then refused
+/// ("the fillet is larger than the faces beside its edges allow", #20931's ring at four ribs).
 fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
     match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
-        Ok(Some(on_form)) => Ok(on_form),
+        Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok(on_form),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
-        Ok(None) | Err(_) => Ok(found),
+        Ok(Some(_) | None) | Err(_) => Ok(found),
+    }
+}
+
+/// Whether two cones are one analytic cone to the last bit: placement, radius, semi-angle and
+/// conventions, sweep angles and the generator's height range ([`cone_on_its_form`]).
+fn same_cone(a: &Surface, b: &Surface) -> bool {
+    match (a.kind(), b.kind()) {
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
+            let (ra, rb) = (a.rev(), b.rev());
+            a.canonical() == b.canonical()
+                && ra.position() == rb.position()
+                && ra.step_uv_domain() == rb.step_uv_domain()
+                && ra.start_angle_deg().to_bits() == rb.start_angle_deg().to_bits()
+                && ra.end_angle_deg().to_bits() == rb.end_angle_deg().to_bits()
+                && ra.swap_uv() == rb.swap_uv()
+        }
+        _ => false,
     }
 }
 
