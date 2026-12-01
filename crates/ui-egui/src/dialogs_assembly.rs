@@ -445,6 +445,124 @@ impl Asm {
     }
 }
 
+/// Groups shown in the Mate workspace. These are UI routes, not new joint types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MateGroup {
+    Standard,
+    Advanced,
+    Mechanical,
+    Analysis,
+}
+
+/// Mate workspace: the most-used geometric mates first, then limited/mechanical joints,
+/// analysis controls and the joints already present in the active edit scope.
+pub(crate) fn mate_workspace(app: &SolveApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
+    let Some(group) = dialog.mate_group else { return };
+    let tr = solidcraft_ui_text::tr;
+    let mut selected = group;
+    ui.horizontal_wrapped(|ui| {
+        for (tab, label) in [
+            (MateGroup::Standard, "ui.mate_standard"),
+            (MateGroup::Advanced, "ui.mate_advanced"),
+            (MateGroup::Mechanical, "ui.mate_mechanical"),
+            (MateGroup::Analysis, "ui.mate_analysis"),
+        ] {
+            if ui.selectable_label(selected == tab, tr(label)).clicked() {
+                selected = tab;
+            }
+        }
+    });
+
+    let mut command: Option<&str> = None;
+    let mut kind: Option<usize> = None;
+    let mut limits = false;
+    if selected != group
+        && selected == MateGroup::Standard
+        && !matches!(&dialog.kind, Kind::Assembly(Asm::Constrain(_)))
+    {
+        command = Some("assembly.constraint.create");
+    }
+    let mut joint = |label: &str, key: &str, limited: bool| {
+        if ui.button(tr(label)).clicked() {
+            command = Some("joint.create");
+            kind = TYPES.iter().position(|value| *value == key);
+            limits = limited;
+        }
+    };
+    match selected {
+        MateGroup::Standard => {
+            if ui.button(tr("ui.mate_lock_in_place")).clicked() {
+                command = Some("joint.as_built");
+                kind = TYPES.iter().position(|value| *value == "rigid");
+            } else if !matches!(&dialog.kind, Kind::Assembly(Asm::Constrain(_)))
+                && ui.button(tr("ui.mate_geometry")).clicked()
+            {
+                command = Some("assembly.constraint.create");
+            }
+        }
+        MateGroup::Advanced => {
+            joint("ui.mate_limit_angle", "revolute", true);
+            joint("ui.mate_limit_distance", "slider", true);
+            if ui.button(solidcraft_ui_text::tr_label("Motion Link")).clicked() {
+                command = Some("joint.motion_link");
+            }
+        }
+        MateGroup::Mechanical => {
+            joint("ui.mate_hinge", "revolute", false);
+            joint("ui.mate_pin_slot", "pin_slot", false);
+            for (id, label) in [
+                ("joint.gear", "Gear"),
+                ("joint.rack_pinion", "Rack and Pinion"),
+                ("joint.screw", "Screw"),
+                ("joint.cam", "Cam"),
+            ] {
+                if ui.button(solidcraft_ui_text::tr_label(label)).clicked() {
+                    command = Some(id);
+                }
+            }
+        }
+        MateGroup::Analysis => {}
+    }
+
+    if let Some(id) = command
+        && let Some((form, inputs)) = start(app, id)
+    {
+        *dialog = Dialog::new(form, inputs);
+        if let (Kind::Assembly(Asm::Joint(form)), Some(kind)) = (&mut dialog.kind, kind) {
+            form.kind = kind;
+            form.show_limits = limits;
+        }
+    }
+    dialog.mate_group = Some(selected);
+
+    if let Kind::Assembly(Asm::Constrain(form)) = &mut dialog.kind {
+        form.analyze_saved = selected == MateGroup::Analysis;
+        ui.checkbox(&mut dialog.preview_enabled, tr("ui.mate_preview"));
+    }
+
+    egui::CollapsingHeader::new(tr("ui.mate_list")).show(ui, |ui| {
+        let mut edit = None;
+        for joint in app
+            .session
+            .doc
+            .assembly
+            .joints
+            .iter()
+            .filter(|joint| crate::timeline_scope::joint_in_edit_scope(app, joint))
+        {
+            let (_, label) = joint_look(joint.kind, joint.constraint);
+            if ui.button(&joint.name).on_hover_text(label).clicked() {
+                edit = Some(joint.id);
+            }
+        }
+        if let Some(mut next) = edit.and_then(|id| open_joint(app, id)) {
+            next.mate_group = Some(selected);
+            *dialog = next;
+        }
+    });
+    ui.separator();
+}
+
 /// The dialog for an assembly command: its state and selection inputs.
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let s = &app.session;
