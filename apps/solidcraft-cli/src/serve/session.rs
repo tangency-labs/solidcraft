@@ -2,11 +2,13 @@
 //! revision tracking, SSE broadcast bus, display mesh extraction, and snapshot rendering.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::UNIX_EPOCH;
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -87,6 +89,12 @@ enum EngineJob {
     Scene { if_none_match: Option<String>, reply: Sender<Result<SceneResponse, String>> },
     Snapshot { query: SnapshotQuery, reply: Sender<Result<Vec<u8>, String>> },
     Execute { command: String, params: Value, reply: Sender<Result<(Value, u64), String>> },
+    Commands { reply: Sender<Value> },
+    ListFiles { reply: Sender<Result<Value, String>> },
+    OpenFile { rel_path: String, reply: Sender<Result<Value, String>> },
+    SaveFile { rel_path: Option<String>, reply: Sender<Result<Value, String>> },
+    NewDesign { reply: Sender<Result<Value, String>> },
+    ExportBytes { format: String, reply: Sender<Result<(String, &'static str, Vec<u8>), String>> },
     McpRpc { value: Value, reply: Sender<Option<Value>> },
     CallTool { name: String, args: Value, reply: Sender<(Value, u64)> },
     ToolDefs { reply: Sender<Vec<Value>> },
@@ -146,6 +154,42 @@ impl EngineHandle {
         let (reply, rx) = mpsc::channel();
         self.tx.send(EngineJob::ToolDefs { reply }).map_err(|_| "engine thread stopped".to_string())?;
         rx.recv().map_err(|_| "engine thread dropped reply".to_string())
+    }
+
+    pub fn commands_json(&self) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::Commands { reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())
+    }
+
+    pub fn list_files(&self) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::ListFiles { reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
+    }
+
+    pub fn open_file(&self, rel_path: &str) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::OpenFile { rel_path: rel_path.to_string(), reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
+    }
+
+    pub fn save_file(&self, rel_path: Option<&str>) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::SaveFile { rel_path: rel_path.map(str::to_string), reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
+    }
+
+    pub fn new_design(&self) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::NewDesign { reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
+    }
+
+    pub fn export_bytes(&self, format: &str) -> Result<(String, &'static str, Vec<u8>), String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::ExportBytes { format: format.to_string(), reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
     }
 }
 
@@ -221,6 +265,10 @@ pub fn spawn_engine(init: EngineInit) -> Result<(EngineHandle, JoinHandle<()>), 
         session.register_render_job_host(host).map_err(|e| e.to_string())?;
     }
 
+    let data_dir = match init.dir.as_ref() {
+        Some(d) => Some(std::fs::canonicalize(d).map_err(|e| format!("serve: --dir {}: {e}", d.display()))?),
+        None => None,
+    };
     let allowed: Vec<PathBuf> = init.dir.into_iter().collect();
     let scope = solidcraft_mcp::agent_scope(allowed).with_design(session.path.as_deref());
     let sse = Arc::new(SseBus::default());
@@ -230,7 +278,7 @@ pub fn spawn_engine(init: EngineInit) -> Result<(EngineHandle, JoinHandle<()>), 
     let handle = std::thread::Builder::new()
         .name("solidcraft-serve-engine".into())
         .spawn(move || {
-            run_engine_loop(session, scope, init.mcp_options, rx, sse_thread);
+            run_engine_loop(session, scope, data_dir, init.mcp_options, rx, sse_thread);
         })
         .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
@@ -241,6 +289,7 @@ struct EngineState {
     headless: Rc<RefCell<Headless>>,
     mcp_server: McpServer,
     scope: PathScope,
+    data_dir: Option<PathBuf>,
     mcp_options: McpOptions,
     serve_revision: u64,
     last_fingerprint: (String, u64, u64),
@@ -266,13 +315,33 @@ impl EngineState {
         self.serve_revision
     }
 
+    fn bump_revision(&mut self) -> u64 {
+        let prev = self.serve_revision;
+        let rev = self.sync_revision();
+        if rev == prev {
+            self.serve_revision = self.serve_revision.saturating_add(1);
+            self.cached_scene = None;
+            let open_path = self.headless.borrow().session.path.clone();
+            self.scope = self.scope.clone().with_design(open_path.as_deref());
+            self.sse.broadcast("revision", json!({"revision": self.serve_revision}));
+        }
+        self.serve_revision
+    }
+
     fn current_scope(&self) -> PathScope {
         let open_path = self.headless.borrow().session.path.clone();
         self.scope.clone().with_design(open_path.as_deref())
     }
 }
 
-fn run_engine_loop(session: Session, scope: PathScope, mcp_options: McpOptions, rx: Receiver<EngineJob>, sse: Arc<SseBus>) {
+fn run_engine_loop(
+    session: Session,
+    scope: PathScope,
+    data_dir: Option<PathBuf>,
+    mcp_options: McpOptions,
+    rx: Receiver<EngineJob>,
+    sse: Arc<SseBus>,
+) {
     let mut headless = Headless::new(session);
     let initial_drev = headless.session.design_revision();
     let initial_fp = (headless.session.document_id.clone(), headless.session.revision, initial_drev);
@@ -281,8 +350,17 @@ fn run_engine_loop(session: Session, scope: PathScope, mcp_options: McpOptions, 
     let mcp_server =
         McpServer::new(Box::new(SharedHeadlessBackend(Rc::clone(&shared)))).with_path_scope(Some(scope.clone())).with_options(mcp_options);
 
-    let mut state =
-        EngineState { headless: shared, mcp_server, scope, mcp_options, serve_revision: 1, last_fingerprint: initial_fp, cached_scene: None, sse };
+    let mut state = EngineState {
+        headless: shared,
+        mcp_server,
+        scope,
+        data_dir,
+        mcp_options,
+        serve_revision: 1,
+        last_fingerprint: initial_fp,
+        cached_scene: None,
+        sse,
+    };
 
     for job in rx {
         match job {
@@ -331,6 +409,33 @@ fn run_engine_loop(session: Session, scope: PathScope, mcp_options: McpOptions, 
                 let res = vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute(&command, &params).map_err(|e| e.to_string()));
                 let rev = state.sync_revision();
                 let _ = reply.send(res.map(|val| (val, rev)));
+            }
+            EngineJob::Commands { reply } => {
+                let val = {
+                    let h = state.headless.borrow();
+                    commands_json(&h.session)
+                };
+                let _ = reply.send(val);
+            }
+            EngineJob::ListFiles { reply } => {
+                let res = list_files(state.data_dir.as_deref());
+                let _ = reply.send(res);
+            }
+            EngineJob::OpenFile { rel_path, reply } => {
+                let res = open_file(&mut state, &rel_path);
+                let _ = reply.send(res);
+            }
+            EngineJob::SaveFile { rel_path, reply } => {
+                let res = save_file(&mut state, rel_path.as_deref());
+                let _ = reply.send(res);
+            }
+            EngineJob::NewDesign { reply } => {
+                let res = new_design(&mut state);
+                let _ = reply.send(res);
+            }
+            EngineJob::ExportBytes { format, reply } => {
+                let res = export_bytes(&mut state, &format);
+                let _ = reply.send(res);
             }
             EngineJob::McpRpc { value, reply } => {
                 let mcp_tool_name = mcp_tool_call_name(&value);
@@ -593,4 +698,394 @@ fn render_snapshot(s: &Session, q: &SnapshotQuery) -> Result<Vec<u8>, String> {
     let scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, Guides::default()).map_err(|e| e.to_string())?;
     let png = solidcraft_engine::capture::png(&scene, &cam, q.width, q.height)?;
     Ok(png.bytes)
+}
+
+const MAX_LIST_DEPTH: usize = 8;
+const MAX_LIST_FILES: usize = 500;
+
+struct StaticCommandEntry {
+    spec: &'static solidcraft_engine::CommandSpec,
+    category: String,
+    input_schema: Value,
+}
+
+fn command_category(spec: &solidcraft_engine::CommandSpec) -> String {
+    if !spec.tab.is_empty() && !spec.panel.is_empty() {
+        format!("{} / {}", spec.tab, spec.panel)
+    } else if !spec.tab.is_empty() {
+        spec.tab.to_string()
+    } else {
+        spec.id.split('.').next().unwrap_or("general").to_string()
+    }
+}
+
+fn static_command_entries() -> &'static [StaticCommandEntry] {
+    static ENTRIES: std::sync::OnceLock<Vec<StaticCommandEntry>> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        solidcraft_engine::command_specs()
+            .into_iter()
+            .map(|spec| StaticCommandEntry {
+                spec,
+                category: command_category(spec),
+                input_schema: spec.contract.map(|c| c.input_schema().to_value()).unwrap_or(Value::Null),
+            })
+            .collect()
+    })
+}
+
+pub(crate) fn commands_json(s: &Session) -> Value {
+    let entries = static_command_entries();
+    let mut commands = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let info = entry.spec.info(s);
+        commands.push(json!({
+            "id": entry.spec.id,
+            "label": entry.spec.label,
+            "category": entry.category,
+            "tab": entry.spec.tab,
+            "panel": entry.spec.panel,
+            "icon": entry.spec.icon,
+            "shortcut": entry.spec.shortcut,
+            "description": entry.spec.params,
+            "enabled": info.enabled,
+            "disabled_reason": info.disabled_reason,
+            "planned": entry.spec.planned,
+            "input_schema": entry.input_schema,
+        }));
+    }
+    json!({ "commands": commands })
+}
+
+fn path_to_slash_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_cad_or_design_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(ext.to_ascii_lowercase().as_str(), "sc" | "solidcraft" | "json" | "step" | "stp" | "stl" | "3mf" | "obj" | "gltf" | "glb")
+}
+
+fn strip_non_hidden_rel(root: &Path, canonical: &Path, empty_msg: &str) -> Result<String, String> {
+    let rel = canonical.strip_prefix(root).map_err(|_| "forbidden: path is outside configured --dir root".to_string())?;
+    if rel.as_os_str().is_empty() {
+        return Err(empty_msg.to_string());
+    }
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp
+            && part.to_string_lossy().starts_with('.')
+        {
+            return Err("forbidden: hidden files and folders are not allowed".to_string());
+        }
+    }
+    Ok(path_to_slash_string(rel))
+}
+
+fn resolve_in_data_dir(root: &Path, raw_path: &str, must_exist: bool) -> Result<(PathBuf, String), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("forbidden: path contains null byte".to_string());
+    }
+    if trimmed.contains('\\') {
+        return Err("forbidden: backslashes are not allowed in paths".to_string());
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err("forbidden: path traversal (`..`) is not allowed".to_string());
+    }
+
+    let raw = Path::new(trimmed);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        let mut clean_rel = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                Component::Normal(part) => {
+                    let s = part.to_string_lossy();
+                    if s.starts_with('.') {
+                        return Err(format!("forbidden: hidden path component `{s}` is not allowed"));
+                    }
+                    clean_rel.push(part);
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err("forbidden: path escapes workspace root".to_string());
+                }
+            }
+        }
+        if clean_rel.as_os_str().is_empty() {
+            return Err("path must name a file".to_string());
+        }
+        root.join(&clean_rel)
+    };
+
+    if must_exist {
+        let canonical = match std::fs::canonicalize(&candidate) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if raw.is_absolute() && !candidate.starts_with(root) {
+                    return Err("forbidden: path is outside configured --dir root".to_string());
+                }
+                return Err(format!("file not found: {trimmed}"));
+            }
+            Err(e) => return Err(format!("cannot access `{trimmed}`: {e}")),
+        };
+        if !canonical.is_file() {
+            return Err(format!("`{trimmed}` is not a regular file"));
+        }
+        let rel_str = strip_non_hidden_rel(root, &canonical, "path must name a file, not the root directory")?;
+        return Ok((canonical, rel_str));
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.is_dir() {
+            return Err(format!("`{trimmed}` is a directory"));
+        }
+        let canonical =
+            std::fs::canonicalize(&candidate).map_err(|_| "forbidden: symlink target cannot be resolved inside --dir root".to_string())?;
+        let rel_str = strip_non_hidden_rel(root, &canonical, "path must name a file")?;
+        return Ok((canonical, rel_str));
+    }
+
+    let Some(file_name) = candidate.file_name() else {
+        return Err("path must name a file".to_string());
+    };
+    if file_name.to_string_lossy().starts_with('.') {
+        return Err("forbidden: hidden files are not allowed".to_string());
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = vec![file_name.to_os_string()];
+    let mut cursor = candidate.parent();
+    let resolved_ancestor = loop {
+        let Some(anc) = cursor else {
+            return Err("forbidden: path is outside configured --dir root".to_string());
+        };
+        match std::fs::canonicalize(anc) {
+            Ok(c) => break c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(anc).is_ok() {
+                    return Err("forbidden: dangling symlink in path".to_string());
+                }
+                let Some(name) = anc.file_name() else {
+                    return Err("forbidden: path is outside configured --dir root".to_string());
+                };
+                let s = name.to_string_lossy();
+                if s.starts_with('.') || s == ".." {
+                    return Err("forbidden: invalid or hidden folder in path".to_string());
+                }
+                tail.push(name.to_os_string());
+                cursor = anc.parent();
+            }
+            Err(e) => return Err(format!("cannot resolve parent directory: {e}")),
+        }
+    };
+
+    let anc_rel = resolved_ancestor.strip_prefix(root).map_err(|_| "forbidden: path is outside configured --dir root".to_string())?;
+    for comp in anc_rel.components() {
+        if let Component::Normal(part) = comp
+            && part.to_string_lossy().starts_with('.')
+        {
+            return Err("forbidden: hidden folders are not allowed".to_string());
+        }
+    }
+
+    let mut final_rel = anc_rel.to_path_buf();
+    let mut final_abs = resolved_ancestor;
+    for part in tail.into_iter().rev() {
+        if part.to_string_lossy().starts_with('.') {
+            return Err("forbidden: hidden files and folders are not allowed".to_string());
+        }
+        final_abs.push(&part);
+        final_rel.push(&part);
+    }
+    Ok((final_abs, path_to_slash_string(&final_rel)))
+}
+
+fn collect_files_in_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Value>) -> Result<(), String> {
+    let entries_iter = std::fs::read_dir(dir).map_err(|e| format!("cannot read directory {}: {e}", dir.display()))?;
+    let mut entries: Vec<std::fs::DirEntry> = entries_iter.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        if out.len() >= MAX_LIST_FILES {
+            break;
+        }
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let entry_path = entry.path();
+        if ft.is_dir() {
+            if depth < MAX_LIST_DEPTH {
+                collect_files_in_dir(root, &entry_path, depth + 1, out)?;
+            }
+            continue;
+        }
+        if ft.is_symlink() {
+            let Ok(canon) = std::fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if !canon.is_file() {
+                continue;
+            }
+            let Ok(canon_rel) = canon.strip_prefix(root) else {
+                continue;
+            };
+            if canon_rel.components().any(|c| matches!(c, Component::Normal(p) if p.to_string_lossy().starts_with('.'))) {
+                continue;
+            }
+        } else if !ft.is_file() {
+            continue;
+        }
+
+        if !is_cad_or_design_extension(&entry_path) {
+            continue;
+        }
+        let Ok(rel) = entry_path.strip_prefix(root) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&entry_path) else {
+            continue;
+        };
+        let size = meta.len();
+        let modified_ms =
+            meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0u64, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        out.push(json!({
+            "path": path_to_slash_string(rel),
+            "name": name.as_ref(),
+            "size": size,
+            "modified_ms": modified_ms,
+        }));
+    }
+    Ok(())
+}
+
+fn list_files(data_dir: Option<&Path>) -> Result<Value, String> {
+    let root = data_dir.ok_or_else(|| "no --dir workspace folder configured".to_string())?;
+    let mut files = Vec::new();
+    collect_files_in_dir(root, root, 0, &mut files)?;
+    Ok(json!({
+        "root": root.display().to_string(),
+        "files": files,
+    }))
+}
+
+fn open_file(state: &mut EngineState, rel_path: &str) -> Result<Value, String> {
+    let root = state.data_dir.as_deref().ok_or_else(|| "no --dir workspace folder configured".to_string())?;
+    let (abs_path, norm_rel) = resolve_in_data_dir(root, rel_path, true)?;
+    let abs_str = abs_path.to_string_lossy().into_owned();
+    let scope_now = state.current_scope();
+    vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("doc.open", &json!({ "path": abs_str })).map_err(|e| e.to_string()))?;
+    let rev = state.bump_revision();
+    let design_name = state.headless.borrow().session.doc.name.clone();
+    Ok(json!({
+        "opened": norm_rel,
+        "revision": rev,
+        "design_name": design_name,
+    }))
+}
+
+fn save_file(state: &mut EngineState, rel_path: Option<&str>) -> Result<Value, String> {
+    let root = state.data_dir.as_deref().ok_or_else(|| "no --dir workspace folder configured".to_string())?;
+    let scope_now = state.current_scope();
+
+    let (cmd, params, norm_rel) = match rel_path {
+        Some(raw) => {
+            let (abs_path, norm_rel) = resolve_in_data_dir(root, raw, false)?;
+            if let Some(parent) = abs_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("cannot create parent folder: {e}"))?;
+            }
+            let abs_str = abs_path.to_string_lossy().into_owned();
+            let same_path = state.headless.borrow().session.path.as_deref() == Some(abs_str.as_str());
+            let cmd = if same_path { "file.save" } else { "file.save_as" };
+            (cmd, json!({ "path": abs_str }), norm_rel)
+        }
+        None => {
+            let current = state.headless.borrow().session.path.clone().ok_or_else(|| "the design has no file yet: provide `path`".to_string())?;
+            let current_abs = if Path::new(&current).is_absolute() {
+                current
+            } else {
+                std::fs::canonicalize(&current).map(|p| p.to_string_lossy().into_owned()).unwrap_or(current)
+            };
+            let (_abs_path, norm_rel) = resolve_in_data_dir(root, &current_abs, false)?;
+            ("file.save", json!({}), norm_rel)
+        }
+    };
+
+    vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute(cmd, &params).map_err(|e| e.to_string()))?;
+    let rev = state.sync_revision();
+    Ok(json!({
+        "saved": norm_rel,
+        "revision": rev,
+    }))
+}
+
+fn new_design(state: &mut EngineState) -> Result<Value, String> {
+    let scope_now = state.current_scope();
+    vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("file.new", &json!({})).map_err(|e| e.to_string()))?;
+    let rev = state.bump_revision();
+    let design_name = state.headless.borrow().session.doc.name.clone();
+    Ok(json!({
+        "revision": rev,
+        "design_name": design_name,
+    }))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sanitize_download_stem(name: &str) -> String {
+    let cleaned: String = name.trim().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+    let trimmed = cleaned.trim_matches(['.', '_']);
+    if trimmed.is_empty() { "design".to_string() } else { trimmed.to_string() }
+}
+
+fn export_bytes(state: &mut EngineState, format: &str) -> Result<(String, &'static str, Vec<u8>), String> {
+    static EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let normalized = format.trim().to_ascii_lowercase();
+    let (ext, content_type) = match normalized.as_str() {
+        "step" => ("step", "model/step"),
+        "stl" => ("stl", "model/stl"),
+        "3mf" => ("3mf", "model/3mf"),
+        "obj" => ("obj", "model/obj"),
+        other => return Err(format!("unsupported export format `{other}` (expected step, stl, 3mf, or obj)")),
+    };
+
+    let base_dir = solidcraft_mcp::scratch_dir().unwrap_or_else(vfs::temp_dir);
+    let seq = EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = base_dir.join(format!("export-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("failed to create export directory: {e}"))?;
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let temp_file = temp_dir.join(format!("export.{ext}"));
+    let temp_file_str = temp_file.to_string_lossy().into_owned();
+    let scope_now = state.current_scope();
+    vfs::scoped(Some(scope_now), || {
+        state.headless.borrow_mut().session.execute("file.export", &json!({ "path": temp_file_str, "format": ext })).map_err(|e| e.to_string())
+    })?;
+
+    let bytes = std::fs::read(&temp_file).map_err(|e| format!("failed to read exported {ext} file: {e}"))?;
+    let stem = sanitize_download_stem(&state.headless.borrow().session.doc.name);
+    let filename = format!("{stem}.{ext}");
+    Ok((filename, content_type, bytes))
 }

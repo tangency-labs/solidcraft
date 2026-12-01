@@ -339,7 +339,17 @@ fn serve_auth_health_viewer_and_cors_origin_checks() {
     assert_eq!(health.json(), json!({"ok": true}));
 
     // Protected endpoints require Bearer token.
-    for path in ["/api/v1/state", "/api/v1/scene", "/api/v1/snapshot", "/api/v1/agents", "/api/v1/chat/history", "/api/v1/events"] {
+    for path in [
+        "/api/v1/state",
+        "/api/v1/scene",
+        "/api/v1/snapshot",
+        "/api/v1/agents",
+        "/api/v1/chat/history",
+        "/api/v1/events",
+        "/api/v1/commands",
+        "/api/v1/files",
+        "/api/v1/export?format=stl",
+    ] {
         assert_eq!(http_get(addr, path, None, &[]).status, 401, "{path} without token");
         assert_eq!(http_get(addr, path, Some("wrong-token-0123456789abcdef0123456789"), &[]).status, 401, "{path} with wrong token");
     }
@@ -350,6 +360,14 @@ fn serve_auth_health_viewer_and_cors_origin_checks() {
         401
     );
     assert_eq!(http_post_json(addr, "/api/v1/execute", None, &json!({"command": "file.new"}), &[]).status, 401);
+    for path in ["/api/v1/files/new", "/api/v1/files/open", "/api/v1/files/save"] {
+        assert_eq!(http_post_json(addr, path, None, &json!({}), &[]).status, 401, "{path} without token");
+        assert_eq!(
+            http_post_json(addr, path, Some("wrong-token-0123456789abcdef0123456789"), &json!({}), &[]).status,
+            401,
+            "{path} with wrong token"
+        );
+    }
     assert_eq!(http_post_json(addr, "/mcp", None, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}), &[]).status, 401);
 
     // Valid token works.
@@ -910,4 +928,153 @@ fn serve_agent_discovery_rescan_and_runtime_switching() {
             .status,
         400
     );
+}
+
+#[test]
+fn serve_commands_files_new_open_save_traversal_and_export() {
+    let dir = TempDir::new("files-export");
+    let workspace = dir.path().join("workspace");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Seed workspace with hidden entries and a non-CAD file that must be skipped by /api/v1/files.
+    std::fs::create_dir_all(workspace.join(".hidden_dir")).unwrap();
+    std::fs::write(workspace.join(".hidden.sc"), b"ignored").unwrap();
+    std::fs::write(workspace.join(".hidden_dir/inside.sc"), b"ignored").unwrap();
+    std::fs::write(workspace.join("notes.txt"), b"ignored").unwrap();
+    std::fs::write(outside.join("secret.sc"), b"outside").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.sc"), workspace.join("escape_link.sc")).unwrap();
+
+    let (_guard, addr, _) = spawn_serve(&dir, &["--listen", "127.0.0.1:0", "--no-token", "--dir", workspace.to_str().unwrap()], &[]);
+    let mut sse = open_sse(addr, None);
+
+    // 1. GET /api/v1/commands includes solid.box with input_schema.
+    let cmds_resp = http_get(addr, "/api/v1/commands", None, &[]);
+    assert_eq!(cmds_resp.status, 200);
+    let cmds_json = cmds_resp.json();
+    let cmds = cmds_json["commands"].as_array().unwrap();
+    let solid_box = cmds.iter().find(|c| c["id"] == "solid.box").expect("missing solid.box in /api/v1/commands");
+    assert_eq!(solid_box["label"], "Box");
+    assert!(!solid_box["category"].as_str().unwrap().is_empty());
+    assert!(!solid_box["description"].as_str().unwrap().is_empty());
+    assert!(solid_box["input_schema"]["properties"]["length"].is_object());
+    assert!(solid_box["input_schema"]["properties"]["width"].is_object());
+    assert!(solid_box["input_schema"]["properties"]["height"].is_object());
+
+    // Wrong methods on new routes return 405.
+    assert_eq!(http_post_json(addr, "/api/v1/commands", None, &json!({}), &[]).status, 405);
+    assert_eq!(http_post_json(addr, "/api/v1/files", None, &json!({}), &[]).status, 405);
+    assert_eq!(http_get(addr, "/api/v1/files/new", None, &[]).status, 405);
+    assert_eq!(http_get(addr, "/api/v1/files/open", None, &[]).status, 405);
+    assert_eq!(http_get(addr, "/api/v1/files/save", None, &[]).status, 405);
+    assert_eq!(http_post_json(addr, "/api/v1/export", None, &json!({}), &[]).status, 405);
+
+    // 2. Build a box, save to nested path in workspace, and verify GET /api/v1/files.
+    let exec_resp =
+        http_post_json(addr, "/api/v1/execute", None, &json!({"command": "solid.box", "params": {"length": 25, "width": 15, "height": 10}}), &[]);
+    assert_eq!(exec_resp.status, 200, "{}", exec_resp.text());
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], 2);
+
+    let save_resp = http_post_json(addr, "/api/v1/files/save", None, &json!({"path": "models/box_one.sc"}), &[]);
+    assert_eq!(save_resp.status, 200, "{}", save_resp.text());
+    let save_json = save_resp.json();
+    assert_eq!(save_json["saved"], "models/box_one.sc");
+    if save_json["revision"].as_u64().unwrap() > 2 {
+        assert_eq!(wait_for_event(&mut sse, "revision")["revision"], save_json["revision"]);
+    }
+
+    // Saving without explicit path uses current design path inside --dir.
+    let save_again = http_post_json(addr, "/api/v1/files/save", None, &json!({}), &[]);
+    assert_eq!(save_again.status, 200, "{}", save_again.text());
+    assert_eq!(save_again.json()["saved"], "models/box_one.sc");
+
+    let files_resp = http_get(addr, "/api/v1/files", None, &[]);
+    assert_eq!(files_resp.status, 200, "{}", files_resp.text());
+    let files_json = files_resp.json();
+    let files = files_json["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "unexpected files listed: {files:?}");
+    assert_eq!(files[0]["path"], "models/box_one.sc");
+    assert_eq!(files[0]["name"], "box_one.sc");
+    assert!(files[0]["size"].as_u64().unwrap() > 0);
+    assert!(files[0]["modified_ms"].is_u64());
+
+    // 3. Export binary downloads (stl, step, 3mf, obj) and reject invalid format.
+    let stl_resp = http_get(addr, "/api/v1/export?format=stl", None, &[]);
+    assert_eq!(stl_resp.status, 200, "{}", stl_resp.text());
+    assert_eq!(stl_resp.header("content-type"), Some("model/stl"));
+    let disp = stl_resp.header("content-disposition").unwrap();
+    assert!(disp.starts_with("attachment; filename=\"") && disp.ends_with(".stl\""), "{disp}");
+    assert!(stl_resp.body.len() > 84, "STL too small: {}", stl_resp.body.len());
+
+    let step_resp = http_get(addr, "/api/v1/export?format=step", None, &[]);
+    assert_eq!(step_resp.status, 200, "{}", step_resp.text());
+    assert!(String::from_utf8_lossy(&step_resp.body).contains("ISO-10303-21;"));
+
+    let mf3_resp = http_get(addr, "/api/v1/export?format=3mf", None, &[]);
+    assert_eq!(mf3_resp.status, 200, "{}", mf3_resp.text());
+    assert!(mf3_resp.body.starts_with(b"PK"));
+
+    let obj_resp = http_get(addr, "/api/v1/export?format=obj", None, &[]);
+    assert_eq!(obj_resp.status, 200, "{}", obj_resp.text());
+    assert!(String::from_utf8_lossy(&obj_resp.body).contains("v "));
+
+    assert_eq!(http_get(addr, "/api/v1/export?format=bogus", None, &[]).status, 400);
+
+    // Drop exported STL into workspace so we can verify STL import via /api/v1/files/open too.
+    std::fs::write(workspace.join("exported.stl"), &stl_resp.body).unwrap();
+
+    // 4. POST /api/v1/files/new resets the session and bumps revision.
+    let new_resp = http_post_json(addr, "/api/v1/files/new", None, &json!({}), &[]);
+    assert_eq!(new_resp.status, 200, "{}", new_resp.text());
+    let new_json = new_resp.json();
+    assert_eq!(new_json["design_name"], "Untitled");
+    let rev_new = new_json["revision"].as_u64().unwrap();
+    assert!(rev_new >= 3);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_new);
+
+    let state_empty = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state_empty["bodies"].as_array().unwrap().len(), 0);
+
+    // 5. POST /api/v1/files/open reopens saved .sc design and bumps revision.
+    let open_sc = http_post_json(addr, "/api/v1/files/open", None, &json!({"path": "models/box_one.sc"}), &[]);
+    assert_eq!(open_sc.status, 200, "{}", open_sc.text());
+    let open_sc_json = open_sc.json();
+    assert_eq!(open_sc_json["opened"], "models/box_one.sc");
+    let rev_open = open_sc_json["revision"].as_u64().unwrap();
+    assert!(rev_open > rev_new);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_open);
+
+    let state_reopened = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state_reopened["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(state_reopened["bodies"][0]["bounds"]["max"], json!([25.0, 15.0, 10.0]));
+
+    // Also open an STL file into the live session.
+    let open_stl = http_post_json(addr, "/api/v1/files/open", None, &json!({"path": "exported.stl"}), &[]);
+    assert_eq!(open_stl.status, 200, "{}", open_stl.text());
+    assert_eq!(open_stl.json()["opened"], "exported.stl");
+    let rev_stl = open_stl.json()["revision"].as_u64().unwrap();
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], rev_stl);
+    assert_eq!(http_get(addr, "/api/v1/state", None, &[]).json()["bodies"].as_array().unwrap().len(), 1);
+
+    // 6. Path traversal, outside-root, and hidden dot-file/folder paths are rejected (400/403).
+    let outside_abs = outside.join("secret.sc").to_string_lossy().into_owned();
+    let outside_new_abs = outside.join("new.sc").to_string_lossy().into_owned();
+    for bad in
+        ["../outside/secret.sc", "models/../../outside/secret.sc", "..\\outside\\secret.sc", ".hidden.sc", ".hidden_dir/inside.sc", &outside_abs]
+    {
+        let r_open = http_post_json(addr, "/api/v1/files/open", None, &json!({"path": bad}), &[]);
+        assert!(matches!(r_open.status, 400 | 403), "open `{bad}` got {} {}", r_open.status, r_open.text());
+    }
+    #[cfg(unix)]
+    {
+        let r_link = http_post_json(addr, "/api/v1/files/open", None, &json!({"path": "escape_link.sc"}), &[]);
+        assert!(matches!(r_link.status, 400 | 403), "symlink open got {} {}", r_link.status, r_link.text());
+    }
+    for bad in ["../escape.sc", "models/../../escape.sc", ".hidden_save.sc", ".hidden_dir/save.sc", &outside_new_abs] {
+        let r_save = http_post_json(addr, "/api/v1/files/save", None, &json!({"path": bad}), &[]);
+        assert!(matches!(r_save.status, 400 | 403), "save `{bad}` got {} {}", r_save.status, r_save.text());
+    }
 }

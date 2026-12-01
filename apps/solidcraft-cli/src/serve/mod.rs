@@ -724,6 +724,21 @@ fn dispatch_request(head: &http::RequestHead, body: &[u8], writer: &mut TcpStrea
         }
         ("POST", "/api/v1/chat/approve") => handle_chat_approve(body, writer, shared, meta),
         ("POST", "/api/v1/execute") => handle_execute(body, writer, shared, meta),
+        ("GET", "/api/v1/commands") => match shared.engine.commands_json() {
+            Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
+            Err(e) => write_json(writer, 500, "Internal Server Error", &json!({"error": e}), &meta).is_ok(),
+        },
+        ("GET", "/api/v1/files") => match shared.engine.list_files() {
+            Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
+            Err(e) => write_file_error(writer, &e, &meta),
+        },
+        ("POST", "/api/v1/files/new") => match shared.engine.new_design() {
+            Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
+            Err(e) => write_json(writer, 400, "Bad Request", &json!({"error": e}), &meta).is_ok(),
+        },
+        ("POST", "/api/v1/files/open") => handle_files_open(body, writer, shared, meta),
+        ("POST", "/api/v1/files/save") => handle_files_save(body, writer, shared, meta),
+        ("GET", "/api/v1/export") => handle_export(head, writer, shared, meta),
         (_, "/mcp") => handle_mcp(head, body, writer, shared, meta),
         (_, path) if is_known_route(path) => {
             let allow = allowed_methods(path);
@@ -750,6 +765,12 @@ fn is_known_route(path: &str) -> bool {
             | "/api/v1/chat/stop"
             | "/api/v1/chat/approve"
             | "/api/v1/execute"
+            | "/api/v1/commands"
+            | "/api/v1/files"
+            | "/api/v1/files/new"
+            | "/api/v1/files/open"
+            | "/api/v1/files/save"
+            | "/api/v1/export"
             | "/mcp"
     )
 }
@@ -763,10 +784,19 @@ fn allowed_methods(path: &str) -> &'static str {
         | "/api/v1/snapshot"
         | "/api/v1/events"
         | "/api/v1/agents"
-        | "/api/v1/chat/history" => "GET",
-        "/api/v1/agents/rescan" | "/api/v1/agents/select" | "/api/v1/chat" | "/api/v1/chat/stop" | "/api/v1/chat/approve" | "/api/v1/execute" => {
-            "POST"
-        }
+        | "/api/v1/chat/history"
+        | "/api/v1/commands"
+        | "/api/v1/files"
+        | "/api/v1/export" => "GET",
+        "/api/v1/agents/rescan"
+        | "/api/v1/agents/select"
+        | "/api/v1/chat"
+        | "/api/v1/chat/stop"
+        | "/api/v1/chat/approve"
+        | "/api/v1/execute"
+        | "/api/v1/files/new"
+        | "/api/v1/files/open"
+        | "/api/v1/files/save" => "POST",
         "/mcp" => "POST, DELETE",
         _ => "",
     }
@@ -845,6 +875,91 @@ fn handle_execute(body: &[u8], writer: &mut TcpStream, shared: &ServerShared, me
         Ok((result, revision)) => write_json(writer, 200, "OK", &json!({"result": result, "revision": revision}), &meta).is_ok(),
         Err(msg) => write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
     }
+}
+
+fn write_file_error(writer: &mut TcpStream, msg: &str, meta: &ResponseMeta) -> bool {
+    if let Some(rest) = msg.strip_prefix("forbidden:") {
+        write_json(writer, 403, "Forbidden", &json!({"error": rest.trim()}), meta).is_ok()
+    } else {
+        write_json(writer, 400, "Bad Request", &json!({"error": msg}), meta).is_ok()
+    }
+}
+
+fn handle_files_open(body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
+    let payload = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(msg) => return write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
+    };
+    let Some(path) = payload.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return write_json(writer, 400, "Bad Request", &json!({"error": "`path` must be a non-empty string"}), &meta).is_ok();
+    };
+    match shared.engine.open_file(path) {
+        Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
+        Err(msg) => write_file_error(writer, &msg, &meta),
+    }
+}
+
+fn handle_files_save(body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
+    let rel_path = if body.is_empty() {
+        None
+    } else {
+        let payload = match parse_json_body(body) {
+            Ok(v) => v,
+            Err(msg) => return write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
+        };
+        match payload.get("path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return write_json(writer, 400, "Bad Request", &json!({"error": "`path` must not be empty"}), &meta).is_ok();
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return write_json(writer, 400, "Bad Request", &json!({"error": "`path` must be a string"}), &meta).is_ok();
+            }
+        }
+    };
+    match shared.engine.save_file(rel_path.as_deref()) {
+        Ok(val) => write_json(writer, 200, "OK", &val, &meta).is_ok(),
+        Err(msg) => write_file_error(writer, &msg, &meta),
+    }
+}
+
+fn handle_export(head: &http::RequestHead, writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
+    let format = head.query_params().into_iter().find(|(k, _)| k == "format").map(|(_, v)| v).unwrap_or_default();
+    let trimmed = format.trim();
+    if trimmed.is_empty() {
+        return write_json(writer, 400, "Bad Request", &json!({"error": "`format` query parameter is required (step, stl, 3mf, or obj)"}), &meta)
+            .is_ok();
+    }
+    match shared.engine.export_bytes(trimmed) {
+        Ok((filename, content_type, bytes)) => write_attachment(writer, content_type, &filename, &bytes, &meta).is_ok(),
+        Err(msg) => write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
+    }
+}
+
+fn write_attachment(writer: &mut TcpStream, content_type: &str, filename: &str, body: &[u8], meta: &ResponseMeta) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut buf = Vec::with_capacity(256 + body.len());
+    let conn = if meta.keep_alive { "keep-alive" } else { "close" };
+    let _ = write!(
+        buf,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nCache-Control: {}\r\nConnection: {conn}\r\n",
+        body.len(),
+        meta.cache_control,
+    );
+    if let Some(origin) = meta.cors_origin.as_deref() {
+        let _ = write!(
+            buf,
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, If-None-Match\r\nAccess-Control-Expose-Headers: ETag, Mcp-Session-Id, Content-Disposition\r\nVary: Origin\r\n"
+        );
+    }
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(body);
+    writer.write_all(&buf)?;
+    writer.flush()
 }
 
 fn handle_mcp(head: &http::RequestHead, body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {

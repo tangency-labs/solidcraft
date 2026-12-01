@@ -16,12 +16,15 @@ AI credentials on the host.
 +-----------------------------------+        HTTPS / HTTP        +--------------------------+
 | Host (solidcraft-cli serve)       | <------------------------> | Browser (viewer.html)    |
 |                                   |  GET /                     |                          |
-|  - Engine Session (B-rep, undo)   |  GET /api/v1/state         |  - WebGL2 mesh + edges   |
-|  - Tessellator & PNG Snapshotter  |  GET /api/v1/scene (ETag)  |  - PNG snapshot fallback |
-|  - Host Agent (direct / cli / api)|  GET /api/v1/snapshot      |  - Bodies/Timeline/Param |
-|  - Host CLI Discovery & Config    |  GET /api/v1/agents        |  - Agent switcher & modal|
+|  - Engine Session (B-rep, undo)   |  GET /api/v1/state         |  - Menu Bar & 8-Tab Ribbon
+|  - Command Registry & JSON Schemas|  GET /api/v1/commands      |  - Schema Tool Dialogs   |
+|  - Tessellator & PNG Snapshotter  |  GET /api/v1/scene (ETag)  |  - Ctrl+K Command Palette|
+|  - Host Agent (direct / cli / api)|  GET /api/v1/snapshot      |  - WebGL2 mesh + PNG     |
+|  - Host CLI Discovery & Config    |  GET /api/v1/agents        |  - Host Folder Open/Save |
 |  - Shared /mcp endpoint           |  GET /api/v1/events (SSE)  |  - Agent chat & approvals|
-|  - Folder-scoped VFS (--dir)      |  POST /api/v1/chat, /exec  |  - Token in sessionStorage
+|  - Folder-scoped VFS & Export     |  GET/POST /api/v1/files*   |  - Token in sessionStorage
+|                                   |  GET /api/v1/export        |                          |
+|                                   |  POST /api/v1/chat, /exec  |                          |
 +-----------------------------------+                            +--------------------------+
 ```
 
@@ -200,9 +203,49 @@ emits a `revision` SSE event, so the browser viewer updates live without reloadi
 The browser UI served at `/` is a single self-contained HTML document (`viewer.html`) with no
 external CDN scripts, fonts, or build step:
 
-- **Top bar**: design name, live revision badge, camera presets (**Iso**, **Front**, **Top**,
-  **Right**, **Fit**), render mode toggle (**WebGL2 Mesh** vs **Server Snapshot**), **Undo** /
-  **Redo** (`edit.undo` / `edit.redo`), **Save** (`file.save`), and **Token** modal trigger.
+- **Desktop-style Top Menu Bar**:
+  - **File**: **New Design** (`POST /api/v1/files/new`), **Open from Host Folder…** (modal backed
+    by `GET /api/v1/files` and `POST /api/v1/files/open`), **Save** (`POST /api/v1/files/save`),
+    **Save As…** (relative path inside the host workspace), **Export** (**STEP**, **STL**, **3MF**,
+    **OBJ** via `GET /api/v1/export?format=...` with the `Authorization: Bearer` header and Blob
+    download), and **Token / Auth…**.
+  - **Edit**: **Undo** (`edit.undo`, `Ctrl+Z`), **Redo** (`edit.redo`, `Ctrl+Y`), **Add Parameter…**
+    (`parameters.add`), and **Command Palette…** (`Ctrl+K`).
+  - **View**: standard camera presets (**Isometric**, **Front**, **Back**, **Top**, **Bottom**,
+    **Left**, **Right**, **Fit All**), renderer switcher (**Render: WebGL2 Mesh** / **Render:
+    Server Snapshot PNG**), and panel toggles (**Toggle Left Inspector**, **Toggle Right Agent
+    Chat**, **Collapse/Expand Ribbon**).
+  - **Create**: quick access to `solid.box`, `solid.cylinder`, `solid.sphere`, `sketch.new` /
+    `sketch.create`, `feature.extrude` / `solid.extrude`, `feature.revolve` / `solid.revolve`,
+    `feature.loft` / `solid.loft`, and `feature.sweep` / `solid.sweep`.
+  - **Modify**: quick access to `feature.fillet` / `solid.fillet`, `feature.chamfer` /
+    `solid.chamfer`, `feature.shell` / `solid.shell`, `feature.draft` / `solid.draft`,
+    `feature.mirror` / `solid.mirror`, `feature.pattern_linear` / `solid.pattern.rectangular`,
+    `feature.combine` / `solid.combine`, and `feature.split` / `solid.split_body`.
+  - **Inspect**: **Measure** (`inspect.measure`), **Mass Properties**, and **Section Analysis**.
+  - **Agent**: **Configure Host Agents…**, **Rescan Host CLIs**, and **Toggle Approval (Auto / Ask)**.
+  - **Right-side status & quick actions**: SSE connection indicator, active design name, live
+    revision badge, **Undo** / **Redo** quick buttons, clickable **Render Mode** badge, **Commands
+    (Ctrl+K)** trigger, panel toggles, and **Token** button.
+- **Collapsible Ribbon Tab Bar**:
+  - Eight CAD tabs populated dynamically from `GET /api/v1/commands`: **Model**, **Curves**,
+    **Surface**, **Sheet Metal**, **Assemble**, **Construct**, **Inspect**, and **Manage**.
+  - Each tab organizes the most common CAD tools into labeled groups (with inline SVG icons),
+    provides a **More…** popover listing all remaining host commands in that tab, and includes a
+    live **Filter tools…** input plus a collapse/expand toggle.
+- **Dynamic Command Parameter Dialog & Command Palette (`Ctrl+K`)**:
+  - Clicking any parameterized ribbon or menu command opens a modal populated from the command's
+    JSON Schema (`input_schema`), rendering typed controls (numbers, expressions, integers, booleans,
+    enums, strings, and JSON arrays/objects) with required markers (`*`) and defaults, plus a
+    collapsible **Raw JSON params** editor kept in sync with the form.
+  - **Run on Host** sends `POST /api/v1/execute`, displays any returned result or error directly in
+    the dialog, and refreshes the 3D scene and inspector automatically.
+  - Pressing `Ctrl+K` (or clicking **Commands (Ctrl+K)**) opens the **Command Palette** to search
+    and launch any command from `GET /api/v1/commands` with keyboard navigation.
+- **Host Folder Open / Save As Modal**:
+  - Lists design files under the host `--dir` root via `GET /api/v1/files` with live filename/path
+    filtering, file sizes, and timestamps; clicking a row opens the design (`POST /api/v1/files/open`),
+    and the **Save As** bar saves to a relative host path (`POST /api/v1/files/save`).
 - **Left collapsible inspector**:
   - **Bodies**: colour swatch, opacity, and visibility toggle (`browser.visibility`).
   - **Feature Timeline**: feature names, kinds, suppression state, and inline error diagnostics.
@@ -210,8 +253,9 @@ external CDN scripts, fonts, or build step:
 - **Center 3D viewport**:
   - **WebGL2 Mesh (primary)**: interactive shaded triangle mesh + sharp edge wireframe renderer
     with Blinn-Phong lighting, adaptive Z-up ground grid and XYZ origin axes, orientation triad,
-    smooth orbit (left drag), pan (right/middle/Shift+left drag), zoom (wheel), auto-fit on first
-    load, and HTTP `ETag` caching on `/api/v1/scene`.
+    quick top-right camera preset bar (**Iso**, **Front**, **Top**, **Right**, **Fit**), smooth
+    orbit (left drag), pan (right/middle/Shift+left drag), zoom (wheel), auto-fit on first load,
+    and HTTP `ETag` caching on `/api/v1/scene`.
   - **Server Snapshot (fallback / toggle)**: automatically activated if WebGL2 is unavailable, or
     selected manually at any time. Fetches host-rendered PNG frames via `fetch()` with the
     `Authorization` header and renders them via Blob object URLs so tokens never appear in URLs.
@@ -233,6 +277,12 @@ is active.
 | `GET /` | — | `text/html` (`viewer.html`) |
 | `GET /api/v1/health` | — | `200 OK` `{"ok": true}` |
 | `GET /api/v1/state` | — | `200 OK` `{revision, design_name, auth_required, agent, bodies, features, parameters}` |
+| `GET /api/v1/commands` | — | `200 OK` `{"commands": [{id, label, category, description, input_schema}]}` |
+| `GET /api/v1/files` | — | `200 OK` `{"root": "...", "files": [{path, name, size, modified_ms}]}` |
+| `POST /api/v1/files/new` | `{}` | `200 OK` `{"revision": N, "design_name": "..."}` |
+| `POST /api/v1/files/open` | `{"path": "..."}` | `200 OK` `{"opened": "...", "revision": N, "design_name": "..."}` |
+| `POST /api/v1/files/save` | `{"path"?: "..."}` | `200 OK` `{"saved": "...", "revision": N}` |
+| `GET /api/v1/export` | `?format=step\|stl\|3mf\|obj` | `200 OK` binary file download |
 | `GET /api/v1/agents` | — | `200 OK` `{active_id, agents: [{id, name, kind, installed, login, program, args, api_url, model, api_key_env, install_hint}]}` |
 | `POST /api/v1/agents/rescan` | `{}` | `200 OK` same JSON payload as `GET /api/v1/agents` |
 | `POST /api/v1/agents/select` | `{"id": "..."}`, `custom_cli`, or `custom_api` payload (optional `"approval": "auto"\|"ask"`) | `200 OK` updated active agent JSON (or `409 Conflict` if a turn is running) |

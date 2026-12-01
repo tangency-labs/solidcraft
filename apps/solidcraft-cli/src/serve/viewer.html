@@ -118,35 +118,44 @@ button.success:hover:not(:disabled) {
   height: 100%;
 }
 
-/* Top bar */
-.topbar {
-  height: 44px;
+/* Top Menu Bar */
+.menubar {
+  height: 34px;
   flex-shrink: 0;
-  background: var(--bg-app);
+  background: #171a20;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 10px;
+  padding: 0 8px;
   gap: 8px;
-  overflow-x: auto;
+  position: relative;
+  z-index: 40;
+  user-select: none;
 }
 
-.topbar-group {
+.menubar-left,
+.menubar-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
+}
+
+.menubar-right {
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   font-weight: 600;
-  font-size: 13px;
+  font-size: 12.5px;
   letter-spacing: 0.01em;
-  padding-right: 4px;
+  padding: 0 6px 0 2px;
+  flex-shrink: 0;
 }
 
 .brand-sub {
@@ -154,9 +163,125 @@ button.success:hover:not(:disabled) {
   font-weight: 400;
 }
 
+.menu-bar-list {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.menu-item {
+  position: relative;
+}
+
+.menu-trigger {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.menu-trigger:hover,
+.menu-item.open .menu-trigger {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.menu-dropdown {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  min-width: 228px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  padding: 4px;
+  display: none;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 80;
+}
+
+.menu-item.open .menu-dropdown {
+  display: flex;
+}
+
+.menu-entry {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  border-radius: 4px;
+  padding: 5px 9px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+
+.menu-entry:hover:not(:disabled) {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.menu-entry:hover:not(:disabled) .menu-kbd {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.menu-entry-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.menu-check {
+  width: 12px;
+  display: inline-block;
+  text-align: center;
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.menu-entry:hover:not(:disabled) .menu-check {
+  color: #ffffff;
+}
+
+.menu-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.menu-sep {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 6px;
+}
+
+.menu-section-lbl {
+  padding: 3px 9px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.icon-btn-compact {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+
 .divider {
   width: 1px;
-  height: 20px;
+  height: 18px;
   background: var(--border);
   margin: 0 2px;
   flex-shrink: 0;
@@ -169,9 +294,9 @@ button.success:hover:not(:disabled) {
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
-  padding: 3px 8px;
-  font-size: 12px;
-  max-width: 240px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  max-width: 220px;
 }
 
 .design-name {
@@ -192,6 +317,15 @@ button.success:hover:not(:disabled) {
   background: var(--bg-panel-header);
   border: 1px solid var(--border);
   color: var(--text-dim);
+}
+
+button.badge {
+  cursor: pointer;
+}
+
+button.badge:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .badge.accent {
@@ -255,6 +389,329 @@ button.success:hover:not(:disabled) {
 .segmented button:hover:not(.active):not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+/* Ribbon Tab Bar */
+.ribbon {
+  flex-shrink: 0;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 30;
+  user-select: none;
+}
+
+.ribbon-tabs-row {
+  height: 30px;
+  background: #21252d;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 0 8px;
+  gap: 8px;
+}
+
+.ribbon.collapsed .ribbon-tabs-row {
+  border-bottom: none;
+}
+
+.ribbon-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  overflow-x: auto;
+  min-width: 0;
+  height: 100%;
+}
+
+.ribbon-tab {
+  border: 1px solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: 5px 5px 0 0;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  height: 27px;
+}
+
+.ribbon-tab:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.ribbon-tab.active {
+  background: var(--bg-panel);
+  border-color: var(--border);
+  color: #ffffff;
+  position: relative;
+}
+
+.ribbon-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--bg-panel);
+}
+
+.ribbon-tab.active::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 0 0 2px 2px;
+}
+
+.ribbon-tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 3px;
+  flex-shrink: 0;
+}
+
+.ribbon-filter-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.ribbon-filter-input {
+  width: 150px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 2px 22px 2px 7px;
+  font-size: 11.5px;
+  color: var(--text);
+  outline: none;
+}
+
+.ribbon-filter-input:focus {
+  border-color: var(--accent);
+  width: 190px;
+}
+
+.ribbon-filter-clear {
+  position: absolute;
+  right: 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 0 4px;
+  font-size: 11px;
+  display: none;
+}
+
+.ribbon-filter-clear.visible {
+  display: inline-flex;
+}
+
+.ribbon-body {
+  display: flex;
+  align-items: stretch;
+  padding: 5px 8px 4px;
+  gap: 6px;
+  overflow-x: auto;
+  min-height: 66px;
+  background: var(--bg-panel);
+}
+
+.ribbon.collapsed .ribbon-body {
+  display: none;
+}
+
+.ribbon-group {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding-right: 8px;
+  border-right: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.ribbon-group:last-child {
+  border-right: none;
+  padding-right: 0;
+}
+
+.ribbon-group-items {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ribbon-group-label {
+  font-size: 10px;
+  color: var(--text-muted);
+  text-align: center;
+  margin-top: 3px;
+  letter-spacing: 0.02em;
+}
+
+.ribbon-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 54px;
+  max-width: 82px;
+  height: 46px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.15;
+}
+
+.ribbon-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.ribbon-btn svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  color: #a9c7f0;
+}
+
+.ribbon-btn-label {
+  max-width: 74px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ribbon-btn.more-btn svg {
+  color: var(--text-dim);
+}
+
+.ribbon-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 0 6px;
+}
+
+.ribbon-more-popover {
+  position: fixed;
+  width: 340px;
+  max-height: 400px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
+  display: none;
+  flex-direction: column;
+  z-index: 90;
+  overflow: hidden;
+}
+
+.ribbon-more-popover.open {
+  display: flex;
+}
+
+.ribbon-more-head {
+  padding: 8px 10px;
+  background: var(--bg-panel-header);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ribbon-more-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ribbon-more-search {
+  width: 100%;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+  outline: none;
+}
+
+.ribbon-more-search:focus {
+  border-color: var(--accent);
+}
+
+.ribbon-more-list {
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ribbon-more-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 5px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  white-space: normal;
+}
+
+.ribbon-more-item:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.ribbon-more-item-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ribbon-more-item-label {
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.ribbon-more-item-id {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.ribbon-more-item-desc {
+  font-size: 11px;
+  color: var(--text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* Main workspace layout */
@@ -598,6 +1055,35 @@ button.success:hover:not(:disabled) {
   color: var(--text-dim);
   max-width: 320px;
   pointer-events: none;
+}
+
+.viewport-cam-bar {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 6;
+  background: rgba(24, 27, 34, 0.84);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  backdrop-filter: blur(4px);
+}
+
+.viewport-cam-bar button {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 3px 7px;
+  font-size: 11px;
+  border-radius: 4px;
+}
+
+.viewport-cam-bar button:hover {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 /* Right Agent Chat sidebar */
@@ -1169,6 +1655,406 @@ button.success:hover:not(:disabled) {
   margin-top: 2px;
 }
 
+.modal-body select,
+.modal-body textarea {
+  width: 100%;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  outline: none;
+}
+
+.modal-body input[type="number"] {
+  width: 100%;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  outline: none;
+}
+
+.modal-body select:focus,
+.modal-body textarea:focus,
+.modal-body input[type="number"]:focus {
+  border-color: var(--accent);
+}
+
+/* Dynamic Command Parameter Dialog */
+.cmd-meta-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cmd-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.schema-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.schema-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+
+.schema-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.schema-field-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: #b7d3f7;
+}
+
+.req-star {
+  color: #f6a09a;
+  margin-left: 3px;
+}
+
+.schema-field-type {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.schema-field-desc {
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.35;
+}
+
+.schema-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.schema-check-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.schema-optional-group {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  background: rgba(0, 0, 0, 0.12);
+}
+
+.schema-optional-group summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  user-select: none;
+  padding: 2px 0;
+}
+
+.schema-optional-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.cmd-raw-details {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 7px 10px;
+  background: var(--bg-card);
+}
+
+.cmd-raw-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  user-select: none;
+}
+
+.cmd-raw-textarea {
+  margin-top: 8px;
+  min-height: 92px;
+  resize: vertical;
+}
+
+.cmd-result-box {
+  background: var(--ok-soft);
+  border: 1px solid #2f6948;
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  display: none;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cmd-result-box.visible {
+  display: flex;
+}
+
+.cmd-result-head {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #9ae6b4;
+}
+
+.cmd-result-pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  max-height: 150px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+
+/* Command Palette (Ctrl+K) */
+.modal-backdrop.palette-backdrop {
+  align-items: flex-start;
+  padding-top: 72px;
+}
+
+.palette-modal {
+  max-width: 600px;
+}
+
+.palette-search-bar {
+  padding: 10px 12px;
+  background: var(--bg-panel-header);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.palette-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--text);
+  outline: none;
+}
+
+.palette-input:focus {
+  border-color: var(--accent);
+}
+
+.palette-list {
+  max-height: 380px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.palette-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 5px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  white-space: normal;
+}
+
+.palette-item:hover,
+.palette-item.selected {
+  background: var(--accent-soft);
+  border-color: #355c8c;
+}
+
+.palette-item-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.palette-item-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.palette-item-label {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.palette-item-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #9cc7f5;
+}
+
+.palette-item-desc {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.palette-footer {
+  padding: 7px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-panel-header);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+/* Host Folder Open / Save Modal */
+.files-root-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+
+.files-root-path {
+  font-family: var(--font-mono);
+  color: #b7d3f7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-list {
+  max-height: 250px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.file-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.file-row-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.file-row-name {
+  font-weight: 500;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-row-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.files-save-box {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.files-save-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.files-save-row input {
+  flex: 1;
+  min-width: 0;
+}
+
 @media (max-width: 600px) {
   .agent-form-grid {
     grid-template-columns: 1fr;
@@ -1191,48 +2077,200 @@ button.success:hover:not(:disabled) {
 </head>
 <body>
 <div class="app-shell">
-  <header class="topbar">
-    <div class="topbar-group">
-      <button id="btn-toggle-inspector" title="Toggle Inspector panel">Inspector</button>
-      <div class="brand">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <!-- Desktop-style Top Menu Bar -->
+  <header class="menubar" id="menubar">
+    <div class="menubar-left">
+      <div class="brand" title="SolidCraft Host Viewer">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <polygon points="12,2 21,7 12,12 3,7" fill="#5aa2f8"/>
           <polygon points="3,7 12,12 12,22 3,17" fill="#2c63aa"/>
           <polygon points="21,7 21,17 12,22 12,12" fill="#3a88ee"/>
         </svg>
-        <span>SolidCraft <span class="brand-sub">Host Viewer</span></span>
+        <span>SolidCraft</span>
       </div>
+
+      <nav class="menu-bar-list" aria-label="Main Menu">
+        <div class="menu-item" data-menu="file">
+          <button type="button" class="menu-trigger">File</button>
+          <div class="menu-dropdown" role="menu">
+            <button type="button" class="menu-entry" data-action="file.new">
+              <span class="menu-entry-label">New Design</span>
+            </button>
+            <button type="button" class="menu-entry" data-action="file.open">
+              <span class="menu-entry-label">Open from Host Folder…</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-entry" data-action="file.save">
+              <span class="menu-entry-label">Save</span>
+              <span class="menu-kbd">Ctrl+S</span>
+            </button>
+            <button type="button" class="menu-entry" data-action="file.save_as">
+              <span class="menu-entry-label">Save As…</span>
+            </button>
+            <div class="menu-sep"></div>
+            <div class="menu-section-lbl">Export</div>
+            <button type="button" class="menu-entry" data-export="step">
+              <span class="menu-entry-label">Export STEP (.step)</span>
+            </button>
+            <button type="button" class="menu-entry" data-export="stl">
+              <span class="menu-entry-label">Export STL (.stl)</span>
+            </button>
+            <button type="button" class="menu-entry" data-export="3mf">
+              <span class="menu-entry-label">Export 3MF (.3mf)</span>
+            </button>
+            <button type="button" class="menu-entry" data-export="obj">
+              <span class="menu-entry-label">Export OBJ (.obj)</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-entry" data-action="auth">
+              <span class="menu-entry-label">Token / Auth…</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="menu-item" data-menu="edit">
+          <button type="button" class="menu-trigger">Edit</button>
+          <div class="menu-dropdown" role="menu">
+            <button type="button" class="menu-entry" data-action="edit.undo">
+              <span class="menu-entry-label">Undo</span>
+              <span class="menu-kbd">Ctrl+Z</span>
+            </button>
+            <button type="button" class="menu-entry" data-action="edit.redo">
+              <span class="menu-entry-label">Redo</span>
+              <span class="menu-kbd">Ctrl+Y</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-entry" data-cmd="parameters.add">
+              <span class="menu-entry-label">Add Parameter…</span>
+            </button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-entry" data-action="palette">
+              <span class="menu-entry-label">Command Palette…</span>
+              <span class="menu-kbd">Ctrl+K</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="menu-item" data-menu="view">
+          <button type="button" class="menu-trigger">View</button>
+          <div class="menu-dropdown" role="menu">
+            <div class="menu-section-lbl">Camera</div>
+            <button type="button" class="menu-entry" data-view="iso"><span class="menu-entry-label">Isometric</span></button>
+            <button type="button" class="menu-entry" data-view="front"><span class="menu-entry-label">Front</span></button>
+            <button type="button" class="menu-entry" data-view="back"><span class="menu-entry-label">Back</span></button>
+            <button type="button" class="menu-entry" data-view="top"><span class="menu-entry-label">Top</span></button>
+            <button type="button" class="menu-entry" data-view="bottom"><span class="menu-entry-label">Bottom</span></button>
+            <button type="button" class="menu-entry" data-view="left"><span class="menu-entry-label">Left</span></button>
+            <button type="button" class="menu-entry" data-view="right"><span class="menu-entry-label">Right</span></button>
+            <button type="button" class="menu-entry" data-action="view.fit"><span class="menu-entry-label">Fit All</span></button>
+            <div class="menu-sep"></div>
+            <div class="menu-section-lbl">Renderer</div>
+            <button type="button" class="menu-entry" id="menu-mode-webgl" data-action="render.webgl">
+              <span class="menu-entry-label"><span class="menu-check" id="chk-mode-webgl">✓</span>Render: WebGL2 Mesh</span>
+            </button>
+            <button type="button" class="menu-entry" id="menu-mode-snapshot" data-action="render.snapshot">
+              <span class="menu-entry-label"><span class="menu-check" id="chk-mode-snapshot"></span>Render: Server Snapshot PNG</span>
+            </button>
+            <div class="menu-sep"></div>
+            <div class="menu-section-lbl">Panels</div>
+            <button type="button" class="menu-entry" data-action="toggle.inspector">
+              <span class="menu-entry-label"><span class="menu-check" id="chk-inspector">✓</span>Toggle Left Inspector</span>
+            </button>
+            <button type="button" class="menu-entry" data-action="toggle.chat">
+              <span class="menu-entry-label"><span class="menu-check" id="chk-chat">✓</span>Toggle Right Agent Chat</span>
+            </button>
+            <button type="button" class="menu-entry" data-action="toggle.ribbon">
+              <span class="menu-entry-label"><span class="menu-check" id="chk-ribbon">✓</span>Collapse/Expand Ribbon</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="menu-item" data-menu="create">
+          <button type="button" class="menu-trigger">Create</button>
+          <div class="menu-dropdown" role="menu">
+            <div class="menu-section-lbl">Primitives</div>
+            <button type="button" class="menu-entry" data-cmd="solid.box"><span class="menu-entry-label">Box</span><span class="menu-kbd">solid.box</span></button>
+            <button type="button" class="menu-entry" data-cmd="solid.cylinder"><span class="menu-entry-label">Cylinder</span><span class="menu-kbd">solid.cylinder</span></button>
+            <button type="button" class="menu-entry" data-cmd="solid.sphere"><span class="menu-entry-label">Sphere</span><span class="menu-kbd">solid.sphere</span></button>
+            <div class="menu-sep"></div>
+            <div class="menu-section-lbl">Sketch &amp; Features</div>
+            <button type="button" class="menu-entry" data-cmd="sketch.new,sketch.create"><span class="menu-entry-label">New Sketch</span><span class="menu-kbd">sketch</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.extrude,solid.extrude"><span class="menu-entry-label">Extrude</span><span class="menu-kbd">extrude</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.revolve,solid.revolve"><span class="menu-entry-label">Revolve</span><span class="menu-kbd">revolve</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.loft,solid.loft"><span class="menu-entry-label">Loft</span><span class="menu-kbd">loft</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.sweep,solid.sweep"><span class="menu-entry-label">Sweep</span><span class="menu-kbd">sweep</span></button>
+          </div>
+        </div>
+
+        <div class="menu-item" data-menu="modify">
+          <button type="button" class="menu-trigger">Modify</button>
+          <div class="menu-dropdown" role="menu">
+            <button type="button" class="menu-entry" data-cmd="feature.fillet,solid.fillet"><span class="menu-entry-label">Fillet</span><span class="menu-kbd">fillet</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.chamfer,solid.chamfer"><span class="menu-entry-label">Chamfer</span><span class="menu-kbd">chamfer</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.shell,solid.shell"><span class="menu-entry-label">Shell</span><span class="menu-kbd">shell</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.draft,solid.draft"><span class="menu-entry-label">Draft</span><span class="menu-kbd">draft</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-entry" data-cmd="feature.mirror,solid.mirror"><span class="menu-entry-label">Mirror</span><span class="menu-kbd">mirror</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.pattern_linear,solid.pattern.rectangular"><span class="menu-entry-label">Linear / Rect Pattern</span><span class="menu-kbd">pattern</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.combine,solid.combine"><span class="menu-entry-label">Combine</span><span class="menu-kbd">combine</span></button>
+            <button type="button" class="menu-entry" data-cmd="feature.split,solid.split_body,solid.split_face"><span class="menu-entry-label">Split</span><span class="menu-kbd">split</span></button>
+          </div>
+        </div>
+
+        <div class="menu-item" data-menu="inspect">
+          <button type="button" class="menu-trigger">Inspect</button>
+          <div class="menu-dropdown" role="menu">
+            <button type="button" class="menu-entry" data-cmd="inspect.measure"><span class="menu-entry-label">Measure</span><span class="menu-kbd">inspect.measure</span></button>
+            <button type="button" class="menu-entry" data-cmd="inspect.mass_properties,component.properties"><span class="menu-entry-label">Mass Properties</span><span class="menu-kbd">properties</span></button>
+            <button type="button" class="menu-entry" data-cmd="inspect.section,section.create"><span class="menu-entry-label">Section Analysis</span><span class="menu-kbd">section</span></button>
+          </div>
+        </div>
+
+        <div class="menu-item" data-menu="agent">
+          <button type="button" class="menu-trigger">Agent</button>
+          <div class="menu-dropdown" role="menu">
+            <button type="button" class="menu-entry" data-action="agent.configure"><span class="menu-entry-label">Configure Host Agents…</span></button>
+            <button type="button" class="menu-entry" data-action="agent.rescan"><span class="menu-entry-label">Rescan Host CLIs</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-entry" data-action="agent.toggle_approval">
+              <span class="menu-entry-label">Toggle Approval (Auto / Ask)</span>
+              <span class="menu-kbd" id="menu-approval-state">auto</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+    </div>
+
+    <div class="menubar-right">
       <div class="design-pill" title="Active design and state revision">
         <span class="status-dot connecting" id="conn-dot"></span>
         <span class="design-name" id="design-name">Untitled</span>
         <span class="badge accent" id="rev-badge">rev 0</span>
       </div>
-    </div>
-
-    <div class="topbar-group">
-      <div class="segmented" role="group" aria-label="Camera view presets">
-        <button data-view="iso" title="Isometric view">Iso</button>
-        <button data-view="front" title="Front view">Front</button>
-        <button data-view="top" title="Top view">Top</button>
-        <button data-view="right" title="Right view">Right</button>
-        <button id="btn-fit" title="Fit model in view">Fit</button>
-      </div>
-      <div class="divider"></div>
-      <div class="segmented" role="group" aria-label="Viewport render mode">
-        <button id="btn-mode-webgl" class="active" title="Interactive WebGL2 mesh renderer">WebGL2 Mesh</button>
-        <button id="btn-mode-snapshot" title="Server-rendered PNG snapshots">Server Snapshot</button>
-      </div>
-    </div>
-
-    <div class="topbar-group">
-      <button id="btn-undo" title="Undo (edit.undo)">Undo</button>
-      <button id="btn-redo" title="Redo (edit.redo)">Redo</button>
-      <button id="btn-save" title="Save design (file.save)">Save</button>
-      <div class="divider"></div>
-      <button id="btn-auth" title="Configure Bearer authentication token">Token</button>
-      <button id="btn-toggle-chat" title="Toggle Agent Chat sidebar">Chat</button>
+      <button type="button" id="btn-undo" class="icon-btn-compact" title="Undo (edit.undo)">Undo</button>
+      <button type="button" id="btn-redo" class="icon-btn-compact" title="Redo (edit.redo)">Redo</button>
+      <button type="button" id="render-mode-badge" class="badge" title="Click to toggle WebGL2 Mesh / Server Snapshot PNG">WebGL2</button>
+      <button type="button" id="btn-palette" class="icon-btn-compact" title="Command Palette (Ctrl+K)">Commands (Ctrl+K)</button>
+      <button type="button" id="btn-toggle-inspector" class="icon-btn-compact" title="Toggle Left Inspector">Inspector</button>
+      <button type="button" id="btn-toggle-chat" class="icon-btn-compact" title="Toggle Right Agent Chat">Chat</button>
+      <button type="button" id="btn-auth" class="icon-btn-compact" title="Configure Bearer authentication token">Token</button>
     </div>
   </header>
+
+  <!-- Desktop-style Ribbon Tab Bar -->
+  <nav class="ribbon" id="ribbon" aria-label="CAD Tool Ribbon">
+    <div class="ribbon-tabs-row">
+      <div class="ribbon-tabs" id="ribbon-tabs" role="tablist"></div>
+      <div class="ribbon-tab-actions">
+        <div class="ribbon-filter-wrap">
+          <input id="ribbon-filter" class="ribbon-filter-input" type="text" placeholder="Filter tools…" autocomplete="off" aria-label="Filter host commands">
+          <button type="button" id="ribbon-filter-clear" class="ribbon-filter-clear" title="Clear filter">×</button>
+        </div>
+        <button type="button" id="btn-toggle-ribbon" class="icon-btn-compact" title="Collapse/Expand Ribbon">▲</button>
+      </div>
+    </div>
+    <div class="ribbon-body" id="ribbon-body"></div>
+  </nav>
 
   <main class="workspace">
     <aside class="inspector" id="inspector-panel">
@@ -1271,9 +2309,16 @@ button.success:hover:not(:disabled) {
       <canvas id="gl-canvas"></canvas>
       <img id="snapshot-img" alt="Server-rendered CAD snapshot">
       <canvas id="triad-canvas" width="84" height="84"></canvas>
+      <div class="viewport-cam-bar" role="group" aria-label="Quick camera presets">
+        <button type="button" data-view="iso" title="Isometric view">Iso</button>
+        <button type="button" data-view="front" title="Front view">Front</button>
+        <button type="button" data-view="top" title="Top view">Top</button>
+        <button type="button" data-view="right" title="Right view">Right</button>
+        <button type="button" id="btn-fit" title="Fit model in view">Fit</button>
+      </div>
       <div class="viewport-banner" id="viewport-banner"></div>
       <div class="empty-viewport-hint" id="empty-viewport-hint">
-        No solid bodies yet. Use the Agent Chat on the right to model a part or run a command.
+        No solid bodies yet. Use the Ribbon toolbar above, press Ctrl+K, or use Agent Chat on the right to model a part.
       </div>
       <div class="viewport-hud" id="viewport-hud">
         <span id="hud-mode">WebGL2</span>
@@ -1358,26 +2403,97 @@ button.success:hover:not(:disabled) {
   </div>
 </div>
 
-<!-- Save As Path Modal (used when file.save needs an explicit path) -->
-<div class="modal-backdrop" id="save-modal" role="dialog" aria-modal="true" aria-labelledby="save-modal-title">
-  <div class="modal">
+<!-- Ribbon More Commands Popover -->
+<div class="ribbon-more-popover" id="ribbon-more-popover" role="dialog" aria-label="More commands">
+  <div class="ribbon-more-head">
+    <div class="ribbon-more-title">
+      <span id="ribbon-more-title-text">More Tools</span>
+      <button type="button" id="btn-ribbon-more-close" class="icon-btn-compact">Close</button>
+    </div>
+    <input id="ribbon-more-search" class="ribbon-more-search" type="text" placeholder="Search commands in tab…" autocomplete="off">
+  </div>
+  <div class="ribbon-more-list" id="ribbon-more-list"></div>
+</div>
+
+<!-- Host Folder Open / Save As Modal -->
+<div class="modal-backdrop" id="files-modal" role="dialog" aria-modal="true" aria-labelledby="files-modal-title">
+  <div class="modal modal-wide">
     <div class="modal-header">
-      <span id="save-modal-title">Save Design on Host</span>
-      <button id="btn-save-close" aria-label="Close">Close</button>
+      <span id="files-modal-title">Host Folder — Open / Save Design</span>
+      <button type="button" id="btn-files-close" aria-label="Close">Close</button>
     </div>
     <div class="modal-body">
-      <p class="modal-note">
-        This design has no file path yet. Enter a destination path inside the host server's allowed directory.
-      </p>
+      <div class="files-root-bar">
+        <span class="files-root-path" id="files-root-path">Host folder: —</span>
+        <button type="button" id="btn-files-refresh" class="icon-btn-compact" title="Reload host folder listing">Refresh</button>
+      </div>
       <label>
-        Host file path
-        <input id="save-path-input" type="text" placeholder="design.sc">
+        Filter files
+        <input id="files-filter-input" type="text" placeholder="Filter by filename or path…" autocomplete="off">
       </label>
-      <div class="modal-err" id="save-modal-err"></div>
+      <div class="files-list" id="files-list">
+        <div class="empty-note">Loading host files…</div>
+      </div>
+      <form class="files-save-box" id="files-save-form">
+        <label>
+          Save As relative path (inside host folder)
+          <div class="files-save-row">
+            <input id="files-save-input" type="text" placeholder="design.sc" autocomplete="off">
+            <button type="submit" id="btn-files-save" class="primary">Save As</button>
+          </div>
+        </label>
+      </form>
+      <div class="modal-err" id="files-modal-err"></div>
     </div>
     <div class="modal-footer">
-      <button id="btn-save-cancel">Cancel</button>
-      <button id="btn-save-confirm" class="primary">Save</button>
+      <button type="button" id="btn-files-cancel">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Dynamic Command Parameter Dialog -->
+<div class="modal-backdrop" id="command-modal" role="dialog" aria-modal="true" aria-labelledby="cmd-modal-title">
+  <div class="modal modal-wide">
+    <div class="modal-header">
+      <span id="cmd-modal-title">Run Command</span>
+      <button type="button" id="btn-cmd-close" aria-label="Close">Close</button>
+    </div>
+    <form class="modal-body" id="cmd-modal-form-wrap">
+      <div class="cmd-meta-bar">
+        <span class="badge accent" id="cmd-modal-id">command.id</span>
+        <span class="badge" id="cmd-modal-cat">category</span>
+      </div>
+      <p class="cmd-desc" id="cmd-modal-desc"></p>
+      <div class="schema-form" id="cmd-modal-form"></div>
+      <details class="cmd-raw-details" id="cmd-raw-details">
+        <summary>Raw JSON params</summary>
+        <textarea id="cmd-raw-json" class="cmd-raw-textarea" spellcheck="false">{}</textarea>
+        <div class="param-error" id="cmd-raw-err" style="display:none; margin-top:4px;"></div>
+      </details>
+      <div class="modal-err" id="cmd-modal-err"></div>
+      <div class="cmd-result-box" id="cmd-modal-result">
+        <div class="cmd-result-head" id="cmd-modal-result-head">Execution succeeded</div>
+        <pre class="cmd-result-pre" id="cmd-modal-result-pre"></pre>
+      </div>
+    </form>
+    <div class="modal-footer">
+      <button type="button" id="btn-cmd-cancel">Cancel</button>
+      <button type="button" id="btn-cmd-run" class="primary">Run on Host</button>
+    </div>
+  </div>
+</div>
+
+<!-- Command Palette (Ctrl+K) -->
+<div class="modal-backdrop palette-backdrop" id="palette-modal" role="dialog" aria-modal="true" aria-label="Command Palette">
+  <div class="modal palette-modal">
+    <div class="palette-search-bar">
+      <input id="palette-input" class="palette-input" type="text" placeholder="Search SolidCraft commands by name, id, or description…" autocomplete="off">
+      <button type="button" id="btn-palette-close" class="icon-btn-compact">Esc</button>
+    </div>
+    <div class="palette-list" id="palette-list"></div>
+    <div class="palette-footer">
+      <span id="palette-count">0 commands</span>
+      <span>↑↓ navigate · Enter launch · Esc close</span>
     </div>
   </div>
 </div>
@@ -1493,6 +2609,21 @@ button.success:hover:not(:disabled) {
     bodies: [],
     features: [],
     parameters: [],
+    commands: [],
+    commandsById: new Map(),
+    commandsLoaded: false,
+    activeRibbonTab: "model",
+    ribbonCollapsed: false,
+    ribbonFilter: "",
+    openMenuName: null,
+    morePopoverTab: null,
+    activeDialogCommand: null,
+    dialogFieldBindings: [],
+    dialogRawDirty: false,
+    paletteFiltered: [],
+    paletteSelectedIdx: 0,
+    hostFilesRoot: "",
+    hostFiles: [],
     scene: null,
     sceneEtag: null,
     sceneRevision: -1,
@@ -1524,20 +2655,39 @@ button.success:hover:not(:disabled) {
 
   // DOM refs
   const el = {
+    menubar: document.getElementById("menubar"),
     connDot: document.getElementById("conn-dot"),
     designName: document.getElementById("design-name"),
     revBadge: document.getElementById("rev-badge"),
+    renderModeBadge: document.getElementById("render-mode-badge"),
+    btnPalette: document.getElementById("btn-palette"),
+    menuModeWebgl: document.getElementById("menu-mode-webgl"),
+    menuModeSnapshot: document.getElementById("menu-mode-snapshot"),
+    chkModeWebgl: document.getElementById("chk-mode-webgl"),
+    chkModeSnapshot: document.getElementById("chk-mode-snapshot"),
+    chkInspector: document.getElementById("chk-inspector"),
+    chkChat: document.getElementById("chk-chat"),
+    chkRibbon: document.getElementById("chk-ribbon"),
+    menuApprovalState: document.getElementById("menu-approval-state"),
+    ribbon: document.getElementById("ribbon"),
+    ribbonTabs: document.getElementById("ribbon-tabs"),
+    ribbonBody: document.getElementById("ribbon-body"),
+    ribbonFilter: document.getElementById("ribbon-filter"),
+    ribbonFilterClear: document.getElementById("ribbon-filter-clear"),
+    btnToggleRibbon: document.getElementById("btn-toggle-ribbon"),
+    ribbonMorePopover: document.getElementById("ribbon-more-popover"),
+    ribbonMoreTitleText: document.getElementById("ribbon-more-title-text"),
+    btnRibbonMoreClose: document.getElementById("btn-ribbon-more-close"),
+    ribbonMoreSearch: document.getElementById("ribbon-more-search"),
+    ribbonMoreList: document.getElementById("ribbon-more-list"),
     inspector: document.getElementById("inspector-panel"),
     chatSidebar: document.getElementById("chat-sidebar"),
     btnToggleInspector: document.getElementById("btn-toggle-inspector"),
     btnToggleChat: document.getElementById("btn-toggle-chat"),
     btnRefreshState: document.getElementById("btn-refresh-state"),
-    btnModeWebgl: document.getElementById("btn-mode-webgl"),
-    btnModeSnapshot: document.getElementById("btn-mode-snapshot"),
     btnFit: document.getElementById("btn-fit"),
     btnUndo: document.getElementById("btn-undo"),
     btnRedo: document.getElementById("btn-redo"),
-    btnSave: document.getElementById("btn-save"),
     btnAuth: document.getElementById("btn-auth"),
     bodiesCount: document.getElementById("bodies-count"),
     bodiesList: document.getElementById("bodies-list"),
@@ -1572,12 +2722,39 @@ button.success:hover:not(:disabled) {
     btnAuthClose: document.getElementById("btn-auth-close"),
     btnAuthClear: document.getElementById("btn-auth-clear"),
     btnAuthSubmit: document.getElementById("btn-auth-submit"),
-    saveModal: document.getElementById("save-modal"),
-    savePathInput: document.getElementById("save-path-input"),
-    saveModalErr: document.getElementById("save-modal-err"),
-    btnSaveClose: document.getElementById("btn-save-close"),
-    btnSaveCancel: document.getElementById("btn-save-cancel"),
-    btnSaveConfirm: document.getElementById("btn-save-confirm"),
+    filesModal: document.getElementById("files-modal"),
+    filesModalTitle: document.getElementById("files-modal-title"),
+    filesRootPath: document.getElementById("files-root-path"),
+    btnFilesRefresh: document.getElementById("btn-files-refresh"),
+    filesFilterInput: document.getElementById("files-filter-input"),
+    filesList: document.getElementById("files-list"),
+    filesSaveForm: document.getElementById("files-save-form"),
+    filesSaveInput: document.getElementById("files-save-input"),
+    btnFilesSave: document.getElementById("btn-files-save"),
+    filesModalErr: document.getElementById("files-modal-err"),
+    btnFilesClose: document.getElementById("btn-files-close"),
+    btnFilesCancel: document.getElementById("btn-files-cancel"),
+    commandModal: document.getElementById("command-modal"),
+    cmdModalTitle: document.getElementById("cmd-modal-title"),
+    cmdModalId: document.getElementById("cmd-modal-id"),
+    cmdModalCat: document.getElementById("cmd-modal-cat"),
+    cmdModalDesc: document.getElementById("cmd-modal-desc"),
+    cmdModalForm: document.getElementById("cmd-modal-form"),
+    cmdRawDetails: document.getElementById("cmd-raw-details"),
+    cmdRawJson: document.getElementById("cmd-raw-json"),
+    cmdRawErr: document.getElementById("cmd-raw-err"),
+    cmdModalErr: document.getElementById("cmd-modal-err"),
+    cmdModalResult: document.getElementById("cmd-modal-result"),
+    cmdModalResultHead: document.getElementById("cmd-modal-result-head"),
+    cmdModalResultPre: document.getElementById("cmd-modal-result-pre"),
+    btnCmdClose: document.getElementById("btn-cmd-close"),
+    btnCmdCancel: document.getElementById("btn-cmd-cancel"),
+    btnCmdRun: document.getElementById("btn-cmd-run"),
+    paletteModal: document.getElementById("palette-modal"),
+    paletteInput: document.getElementById("palette-input"),
+    paletteList: document.getElementById("palette-list"),
+    paletteCount: document.getElementById("palette-count"),
+    btnPaletteClose: document.getElementById("btn-palette-close"),
     agentModal: document.getElementById("agent-modal"),
     agentModalErr: document.getElementById("agent-modal-err"),
     btnAgentClose: document.getElementById("btn-agent-close"),
@@ -1752,7 +2929,1715 @@ button.success:hover:not(:disabled) {
     return data;
   }
 
-  // --- Auth & Save Modals ---
+  // --- Host Commands, Menu Bar, Ribbon, Palette & File Modals ---
+
+  const RIBBON_TABS = [
+    {
+      id: "model",
+      label: "Model",
+      prefixes: ["solid.", "feature.", "face.", "body.", "mesh."],
+      categories: ["solid", "model", "feature", "create", "modify", "boolean"],
+      groups: [
+        {
+          label: "Primitives",
+          tools: [
+            { ids: ["solid.box"], label: "Box", icon: "box" },
+            { ids: ["solid.cylinder"], label: "Cylinder", icon: "cylinder" },
+            { ids: ["solid.sphere"], label: "Sphere", icon: "sphere" }
+          ]
+        },
+        {
+          label: "Create",
+          tools: [
+            { ids: ["feature.extrude", "solid.extrude"], label: "Extrude", icon: "extrude" },
+            { ids: ["feature.revolve", "solid.revolve"], label: "Revolve", icon: "revolve" },
+            { ids: ["feature.sweep", "solid.sweep"], label: "Sweep", icon: "sweep" },
+            { ids: ["feature.loft", "solid.loft"], label: "Loft", icon: "loft" },
+            { ids: ["solid.hole", "feature.hole"], label: "Hole", icon: "hole" },
+            { ids: ["solid.thread", "feature.thread"], label: "Thread", icon: "thread" }
+          ]
+        },
+        {
+          label: "Modify",
+          tools: [
+            { ids: ["feature.fillet", "solid.fillet"], label: "Fillet", icon: "fillet" },
+            { ids: ["feature.chamfer", "solid.chamfer"], label: "Chamfer", icon: "chamfer" },
+            { ids: ["feature.shell", "solid.shell"], label: "Shell", icon: "shell" },
+            { ids: ["feature.draft", "solid.draft"], label: "Draft", icon: "draft" },
+            { ids: ["feature.combine", "solid.combine"], label: "Combine", icon: "combine" },
+            { ids: ["feature.split", "solid.split_body", "solid.split_face"], label: "Split", icon: "split" }
+          ]
+        },
+        {
+          label: "Pattern & Move",
+          tools: [
+            { ids: ["feature.mirror", "solid.mirror"], label: "Mirror", icon: "mirror" },
+            { ids: ["feature.pattern_linear", "solid.pattern.rectangular", "solid.pattern.circular"], label: "Pattern", icon: "pattern" },
+            { ids: ["solid.scale", "feature.scale"], label: "Scale", icon: "scale" },
+            { ids: ["occurrence.move", "solid.move", "feature.move"], label: "Move", icon: "move" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "curves",
+      label: "Curves",
+      prefixes: ["sketch.", "curve."],
+      categories: ["sketch", "curves", "curve", "2d", "3d sketch"],
+      groups: [
+        {
+          label: "Sketch",
+          tools: [
+            { ids: ["sketch.new", "sketch.create"], label: "New Sketch", icon: "sketch" },
+            { ids: ["sketch.finish"], label: "Finish", icon: "check" },
+            { ids: ["sketch.solve"], label: "Solve", icon: "compute" }
+          ]
+        },
+        {
+          label: "Draw",
+          tools: [
+            { ids: ["sketch.line", "sketch.line.two_point", "sketch.line.midpoint"], label: "Line", icon: "line" },
+            { ids: ["sketch.circle", "sketch.circle.center"], label: "Circle", icon: "circle" },
+            { ids: ["sketch.arc.three_point", "sketch.arc.center_point", "sketch.arc.tangent"], label: "Arc", icon: "arc" },
+            { ids: ["sketch.rectangle", "sketch.rectangle.two_point"], label: "Rectangle", icon: "rect" },
+            { ids: ["sketch.slot.center_point", "sketch.slot"], label: "Slot", icon: "slot" },
+            { ids: ["sketch.spline.fit_point", "sketch.spline"], label: "Spline", icon: "spline" },
+            { ids: ["sketch.polygon"], label: "Polygon", icon: "polygon" },
+            { ids: ["sketch.text"], label: "Text", icon: "text" }
+          ]
+        },
+        {
+          label: "Modify & 3D",
+          tools: [
+            { ids: ["sketch.offset"], label: "Offset", icon: "offset" },
+            { ids: ["sketch.trim"], label: "Trim", icon: "trim" },
+            { ids: ["sketch.project"], label: "Project", icon: "project" },
+            { ids: ["sketch.3d", "curve.3d", "sketch.3d.line"], label: "3D Curve", icon: "spline" },
+            { ids: ["sketch.helix", "curve.helix"], label: "Helix", icon: "helix" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "surface",
+      label: "Surface",
+      prefixes: ["surface."],
+      categories: ["surface"],
+      groups: [
+        {
+          label: "Create",
+          tools: [
+            { ids: ["surface.extrude"], label: "Extrude", icon: "extrude" },
+            { ids: ["surface.revolve"], label: "Revolve", icon: "revolve" },
+            { ids: ["surface.loft"], label: "Loft", icon: "loft" },
+            { ids: ["surface.patch", "surface.boundary"], label: "Patch", icon: "surface" }
+          ]
+        },
+        {
+          label: "Modify",
+          tools: [
+            { ids: ["surface.offset"], label: "Offset", icon: "offset" },
+            { ids: ["surface.stitch"], label: "Stitch", icon: "combine" },
+            { ids: ["surface.trim"], label: "Trim", icon: "trim" },
+            { ids: ["surface.thicken"], label: "Thicken", icon: "shell" },
+            { ids: ["surface.reverse_normal", "surface.reverse"], label: "Reverse", icon: "mirror" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "sheet",
+      label: "Sheet Metal",
+      prefixes: ["sheet.", "tab.", "weld."],
+      categories: ["sheet", "sheet metal", "sheet_metal"],
+      groups: [
+        {
+          label: "Flanges & Bends",
+          tools: [
+            { ids: ["sheet.base_flange", "sheet.convert", "sheet.tab"], label: "Base Flange", icon: "sheet" },
+            { ids: ["sheet.flange", "sheet.edge_flange"], label: "Edge Flange", icon: "flange" },
+            { ids: ["sheet.hem"], label: "Hem", icon: "arc" },
+            { ids: ["sheet.bend", "sheet.path_flange"], label: "Bend", icon: "fillet" }
+          ]
+        },
+        {
+          label: "Unfold & Pattern",
+          tools: [
+            { ids: ["sheet.unfold"], label: "Unfold", icon: "sheet" },
+            { ids: ["sheet.fold", "sheet.refold"], label: "Fold", icon: "flange" },
+            { ids: ["sheet.flat_pattern"], label: "Flat Pattern", icon: "rect" },
+            { ids: ["sheet.corner_relief", "sheet.corner_join"], label: "Corner Relief", icon: "chamfer" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "assemble",
+      label: "Assemble",
+      prefixes: ["component.", "joint.", "assembly.", "motion.", "occurrence.", "bom.", "contact.", "explode."],
+      categories: ["assemble", "assembly", "component", "joint", "motion"],
+      groups: [
+        {
+          label: "Components",
+          tools: [
+            { ids: ["component.create", "component.new"], label: "New Component", icon: "component" },
+            { ids: ["occurrence.ground"], label: "Ground", icon: "pin" },
+            { ids: ["bom.export", "bom.list", "component.list"], label: "BOM", icon: "list" }
+          ]
+        },
+        {
+          label: "Joints & Motion",
+          tools: [
+            { ids: ["joint.create", "joint.add"], label: "Joint", icon: "joint" },
+            { ids: ["occurrence.align", "assembly.align"], label: "Align", icon: "align" },
+            { ids: ["motion.animate", "joint.drive", "motion.study"], label: "Motion", icon: "play" },
+            { ids: ["interference.check", "assembly.interference"], label: "Interference", icon: "inspect" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "construct",
+      label: "Construct",
+      prefixes: ["construct.", "datum."],
+      categories: ["construct", "datum", "plane", "axis"],
+      groups: [
+        {
+          label: "Planes",
+          tools: [
+            { ids: ["construct.plane.offset", "construct.offset_plane"], label: "Offset Plane", icon: "plane" },
+            { ids: ["construct.plane.at_angle", "construct.plane_at_angle"], label: "Angle Plane", icon: "plane" },
+            { ids: ["construct.plane.midplane", "construct.midplane"], label: "Midplane", icon: "plane" }
+          ]
+        },
+        {
+          label: "Axes & Points",
+          tools: [
+            { ids: ["construct.axis", "construct.axis.two_points", "construct.axis.cylinder"], label: "Axis", icon: "axis" },
+            { ids: ["construct.point", "construct.point.vertex"], label: "Point", icon: "point" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "inspect",
+      label: "Inspect",
+      prefixes: ["inspect.", "measure.", "clearance.", "interference.", "compare.", "drawing.check", "section."],
+      categories: ["inspect", "measure", "analysis", "clearance"],
+      groups: [
+        {
+          label: "Measure",
+          tools: [
+            { ids: ["inspect.measure"], label: "Measure", icon: "ruler" },
+            { ids: ["inspect.mass_properties", "component.properties"], label: "Mass Props", icon: "scale" },
+            { ids: ["clearance.check", "inspect.clearance"], label: "Clearance", icon: "inspect" },
+            { ids: ["interference.check", "inspect.interference"], label: "Interference", icon: "inspect" }
+          ]
+        },
+        {
+          label: "Analysis",
+          tools: [
+            { ids: ["inspect.section", "section.create"], label: "Section", icon: "split" },
+            { ids: ["drawing.check"], label: "Check Drawing", icon: "check" },
+            { ids: ["inspect.zebra"], label: "Zebra", icon: "surface" },
+            { ids: ["inspect.draft"], label: "Draft", icon: "draft" }
+          ]
+        }
+      ]
+    },
+    {
+      id: "manage",
+      label: "Manage",
+      prefixes: ["parameters.", "config.", "appearance.", "material.", "view.", "render.", "library.", "settings.", "expr.", "browser.", "select.", "edit.", "file.", "doc.", "document.", "drawing.", "plugin.", "diagnostics.", "timeline."],
+      categories: ["manage", "parameters", "config", "appearance", "material", "view"],
+      groups: [
+        {
+          label: "Parameters & Config",
+          tools: [
+            { ids: ["parameters.add"], label: "Add Param", icon: "params" },
+            { ids: ["parameters.list"], label: "Parameters", icon: "list" },
+            { ids: ["config.add", "config.list", "config.activate"], label: "Configs", icon: "config" }
+          ]
+        },
+        {
+          label: "Appearance & Material",
+          tools: [
+            { ids: ["appearance.assign", "appearance.set", "appearance.list"], label: "Appearance", icon: "palette" },
+            { ids: ["material.assign", "material.set", "material.list"], label: "Material", icon: "sphere" }
+          ]
+        },
+        {
+          label: "View",
+          tools: [
+            { ids: ["view.save", "view.camera"], label: "Save View", icon: "camera" }
+          ]
+        }
+      ]
+    }
+  ];
+
+  function toolIconSvg(kind) {
+    const common = 'viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
+    switch (kind) {
+      case "box":
+        return "<svg " + common + '><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>';
+      case "cylinder":
+        return "<svg " + common + '><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v12c0 1.66 3.13 3 7 3s7-1.34 7-3V6"/></svg>';
+      case "sphere":
+        return "<svg " + common + '><circle cx="12" cy="12" r="8"/><ellipse cx="12" cy="12" rx="8" ry="3.2"/></svg>';
+      case "extrude":
+        return "<svg " + common + '><rect x="5" y="13" width="14" height="6" rx="1"/><path d="M12 12V4m0 0l-3 3m3-3l3 3"/></svg>';
+      case "revolve":
+        return "<svg " + common + '><path d="M12 3v18"/><path d="M16 7a5 5 0 0 1 0 10"/><path d="M8 17a5 5 0 0 1 0-10"/></svg>';
+      case "sweep":
+        return "<svg " + common + '><path d="M5 18c2-8 12-4 14-12"/><circle cx="5" cy="18" r="2.2"/><circle cx="19" cy="6" r="2.2"/></svg>';
+      case "loft":
+        return "<svg " + common + '><ellipse cx="12" cy="6" rx="5" ry="2.2"/><rect x="5" y="15" width="14" height="4" rx="1"/><path d="M7 6.5L5 15M17 6.5l2 8.5"/></svg>';
+      case "hole":
+        return "<svg " + common + '><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="3"/></svg>';
+      case "thread":
+        return "<svg " + common + '><path d="M8 4v16M16 4v16M7 7l10 2M7 11l10 2M7 15l10 2"/></svg>';
+      case "fillet":
+        return "<svg " + common + '><path d="M5 19V9a4 4 0 0 1 4-4h10"/><path d="M5 19h14"/></svg>';
+      case "chamfer":
+        return "<svg " + common + '><path d="M5 19V10l5-5h9"/><path d="M5 19h14"/></svg>';
+      case "shell":
+        return "<svg " + common + '><rect x="4" y="5" width="16" height="14" rx="1"/><rect x="8" y="9" width="8" height="6"/></svg>';
+      case "draft":
+        return "<svg " + common + '><path d="M7 19L9 5h6l2 14H7z"/></svg>';
+      case "combine":
+        return "<svg " + common + '><circle cx="9.5" cy="12" r="5"/><circle cx="14.5" cy="12" r="5"/></svg>';
+      case "split":
+        return "<svg " + common + '><rect x="4" y="6" width="6" height="12" rx="1"/><rect x="14" y="6" width="6" height="12" rx="1"/><path d="M12 3v18"/></svg>';
+      case "mirror":
+        return "<svg " + common + '><path d="M12 3v18"/><path d="M4 8l5 4-5 4V8zM20 8l-5 4 5 4V8z"/></svg>';
+      case "pattern":
+        return "<svg " + common + '><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>';
+      case "scale":
+        return "<svg " + common + '><rect x="4" y="11" width="9" height="9" rx="1"/><path d="M11 4h9v9"/><path d="M13 11l7-7"/></svg>';
+      case "move":
+        return "<svg " + common + '><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></svg>';
+      case "sketch":
+        return "<svg " + common + '><path d="M4 20h4l10-10-4-4L4 16v4z"/><path d="M13 7l4 4"/></svg>';
+      case "line":
+        return "<svg " + common + '><path d="M5 19L19 5"/><circle cx="5" cy="19" r="1.8"/><circle cx="19" cy="5" r="1.8"/></svg>';
+      case "circle":
+        return "<svg " + common + '><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="1.3"/></svg>';
+      case "arc":
+        return "<svg " + common + '><path d="M5 17a9 9 0 0 1 14-9"/><circle cx="5" cy="17" r="1.5"/><circle cx="19" cy="8" r="1.5"/></svg>';
+      case "rect":
+        return "<svg " + common + '><rect x="4" y="6" width="16" height="12" rx="1"/></svg>';
+      case "slot":
+        return "<svg " + common + '><rect x="3" y="8" width="18" height="8" rx="4"/></svg>';
+      case "spline":
+        return "<svg " + common + '><path d="M4 17c3-10 7 6 10-4s3-6 6-6"/><circle cx="4" cy="17" r="1.5"/><circle cx="20" cy="7" r="1.5"/></svg>';
+      case "polygon":
+        return "<svg " + common + '><polygon points="12,3 20,8 17,18 7,18 4,8"/></svg>';
+      case "text":
+        return "<svg " + common + '><path d="M5 6h14M12 6v13M9 19h6"/></svg>';
+      case "offset":
+        return "<svg " + common + '><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>';
+      case "trim":
+        return "<svg " + common + '><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M7.5 16L17 5M16.5 16L7 5"/></svg>';
+      case "project":
+        return "<svg " + common + '><rect x="4" y="14" width="16" height="5" rx="1"/><circle cx="12" cy="6" r="3"/><path d="M9 10l-2 4M15 10l2 4"/></svg>';
+      case "helix":
+        return "<svg " + common + '><path d="M7 5c5 0 10 2 10 4s-10 2-10 4 10 2 10 4-5 3-10 3"/></svg>';
+      case "surface":
+        return "<svg " + common + '><path d="M4 15c4-6 12 2 16-4v6c-4 6-12-2-16 4v-6z"/></svg>';
+      case "sheet":
+        return "<svg " + common + '><path d="M4 6h10l6 6v6H4V6z"/><path d="M14 6v6h6"/></svg>';
+      case "flange":
+        return "<svg " + common + '><path d="M4 17h10V7h6"/></svg>';
+      case "component":
+        return "<svg " + common + '><path d="M12 3l6 3.5v7L12 17l-6-3.5v-7L12 3z"/><circle cx="12" cy="10" r="1.5"/></svg>';
+      case "joint":
+        return "<svg " + common + '><circle cx="7" cy="12" r="3.5"/><circle cx="17" cy="12" r="3.5"/><path d="M10.5 12h3"/></svg>';
+      case "align":
+        return "<svg " + common + '><path d="M4 5v14M8 9h10M8 15h6"/></svg>';
+      case "pin":
+        return "<svg " + common + '><path d="M12 17v4M8 4h8l-1.5 6 2.5 3H7l2.5-3L8 4z"/></svg>';
+      case "play":
+        return "<svg " + common + '><polygon points="6,4 19,12 6,20"/></svg>';
+      case "plane":
+        return "<svg " + common + '><polygon points="4,15 10,6 20,9 14,18"/></svg>';
+      case "axis":
+        return "<svg " + common + '><path d="M4 18L20 6"/><path d="M15 6h5v5"/></svg>';
+      case "point":
+        return "<svg " + common + '><circle cx="12" cy="12" r="3"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3"/></svg>';
+      case "ruler":
+        return "<svg " + common + '><path d="M3 16L16 3l5 5L8 21 3 16z"/><path d="M12 7l2 2M9 10l2 2M6 13l2 2"/></svg>';
+      case "inspect":
+        return "<svg " + common + '><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.2-4.2"/></svg>';
+      case "params":
+        return "<svg " + common + '><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="17" r="2" fill="currentColor"/></svg>';
+      case "config":
+        return "<svg " + common + '><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16M10 10v10"/></svg>';
+      case "palette":
+        return "<svg " + common + '><circle cx="12" cy="12" r="8"/><circle cx="9" cy="10" r="1.2" fill="currentColor"/><circle cx="14" cy="9" r="1.2" fill="currentColor"/><circle cx="15" cy="14" r="1.2" fill="currentColor"/></svg>';
+      case "camera":
+        return "<svg " + common + '><rect x="3" y="6" width="18" height="13" rx="2"/><circle cx="12" cy="12.5" r="3.2"/></svg>';
+      case "check":
+        return "<svg " + common + '><path d="M5 13l4 4L19 7"/></svg>';
+      case "compute":
+        return "<svg " + common + '><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>';
+      case "list":
+        return "<svg " + common + '><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>';
+      case "more":
+        return "<svg " + common + '><circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></svg>';
+      default:
+        return "<svg " + common + '><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 12h6M12 9v6"/></svg>';
+    }
+  }
+
+  function resolveCommandCandidate(candidates) {
+    const list = Array.isArray(candidates) ? candidates : String(candidates || "").split(",");
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i].trim();
+      if (id && appState.commandsById.has(id)) {
+        return appState.commandsById.get(id);
+      }
+    }
+    return null;
+  }
+
+  function commandMatchesTab(cmd, tab) {
+    const id = String(cmd.id || "").toLowerCase();
+    const cat = String(cmd.category || "").toLowerCase();
+    for (let i = 0; i < tab.prefixes.length; i++) {
+      if (id.startsWith(tab.prefixes[i])) return true;
+    }
+    for (let i = 0; i < tab.categories.length; i++) {
+      if (cat === tab.categories[i] || cat.indexOf(tab.categories[i]) !== -1) return true;
+    }
+    return false;
+  }
+
+  function getCommandsForTab(tab) {
+    const matched = [];
+    for (let i = 0; i < appState.commands.length; i++) {
+      const c = appState.commands[i];
+      if (commandMatchesTab(c, tab)) {
+        matched.push(c);
+      }
+    }
+    if (tab.id === "manage") {
+      // Ensure every command not claimed by tabs 0..6 is reachable in Manage -> More
+      for (let i = 0; i < appState.commands.length; i++) {
+        const c = appState.commands[i];
+        let claimed = false;
+        for (let t = 0; t < RIBBON_TABS.length - 1; t++) {
+          if (commandMatchesTab(c, RIBBON_TABS[t])) {
+            claimed = true;
+            break;
+          }
+        }
+        if (!claimed && matched.indexOf(c) === -1) {
+          matched.push(c);
+        }
+      }
+    }
+    return matched;
+  }
+
+  function hasSchemaProperties(cmd) {
+    const schema = cmd && cmd.input_schema;
+    if (!schema || typeof schema !== "object") return false;
+    if (schema.properties && Object.keys(schema.properties).length > 0) return true;
+    if (Array.isArray(schema.allOf)) {
+      for (let i = 0; i < schema.allOf.length; i++) {
+        const sub = resolveSchemaNode(schema.allOf[i], schema);
+        if (sub && sub.properties && Object.keys(sub.properties).length > 0) return true;
+      }
+    }
+    return false;
+  }
+
+  function launchCommand(cmdOrCandidates, fallbackLabel) {
+    let cmd = null;
+    let fallbackId = "";
+    if (typeof cmdOrCandidates === "string") {
+      cmd = resolveCommandCandidate(cmdOrCandidates);
+      fallbackId = cmdOrCandidates.split(",")[0].trim();
+    } else if (cmdOrCandidates && typeof cmdOrCandidates === "object") {
+      cmd = cmdOrCandidates;
+      fallbackId = cmd.id;
+    }
+    if (!cmd) {
+      if (!fallbackId) return;
+      cmd = {
+        id: fallbackId,
+        label: fallbackLabel || fallbackId,
+        category: "",
+        description: appState.commandsLoaded
+          ? "Command metadata not in host registry; you can still run with raw JSON params."
+          : "Host command registry not yet loaded; enter JSON params or wait for connection.",
+        input_schema: null
+      };
+    }
+
+    const immediateIds = {
+      "edit.undo": "Undid last change",
+      "edit.redo": "Redid change",
+      "sketch.finish": "Finished sketch",
+      "sketch.solve": "Solved sketch"
+    };
+    if (!hasSchemaProperties(cmd) && (immediateIds[cmd.id] || cmd.input_schema !== null)) {
+      executeCommand(cmd.id, {})
+        .then(function (data) {
+          const msg = immediateIds[cmd.id] || ("Executed " + (cmd.label || cmd.id));
+          showToast(msg, "ok");
+          if (data && data.result && typeof data.result === "object" && Object.keys(data.result).length > 0 && !immediateIds[cmd.id]) {
+            openCommandDialog(cmd, data.result);
+          }
+        })
+        .catch(function (err) {
+          showToast((cmd.label || cmd.id) + " failed: " + err.message, "err");
+        });
+      return;
+    }
+
+    openCommandDialog(cmd);
+  }
+
+  async function fetchCommands() {
+    const data = await apiJson("/api/v1/commands");
+    const list = Array.isArray(data && data.commands) ? data.commands : [];
+    appState.commands = list;
+    appState.commandsById.clear();
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id) {
+        appState.commandsById.set(list[i].id, list[i]);
+      }
+    }
+    appState.commandsLoaded = true;
+    renderRibbon();
+    if (el.paletteModal.classList.contains("open")) {
+      renderPaletteList();
+    }
+    return list;
+  }
+
+  // --- Ribbon Rendering ---
+
+  function renderRibbonTabs() {
+    el.ribbonTabs.innerHTML = "";
+    for (let i = 0; i < RIBBON_TABS.length; i++) {
+      const tab = RIBBON_TABS[i];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ribbon-tab" + (appState.activeRibbonTab === tab.id ? " active" : "");
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", appState.activeRibbonTab === tab.id ? "true" : "false");
+      btn.textContent = tab.label;
+      btn.addEventListener("click", function () {
+        closeMorePopover();
+        appState.activeRibbonTab = tab.id;
+        if (appState.ribbonCollapsed) {
+          setRibbonCollapsed(false);
+        }
+        renderRibbon();
+      });
+      el.ribbonTabs.appendChild(btn);
+    }
+  }
+
+  function makeRibbonToolButton(cmd, label, iconKind) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ribbon-btn";
+    btn.title = (cmd.label || label) + " (" + cmd.id + ")" + (cmd.description ? "\n" + cmd.description : "");
+    btn.innerHTML = toolIconSvg(iconKind || "default") + '<span class="ribbon-btn-label">' + escapeHtml(label || cmd.label || cmd.id) + "</span>";
+    btn.addEventListener("click", function () {
+      closeMorePopover();
+      launchCommand(cmd, label);
+    });
+    return btn;
+  }
+
+  function renderRibbonBody() {
+    el.ribbonBody.innerHTML = "";
+    const filter = appState.ribbonFilter.trim().toLowerCase();
+
+    if (filter) {
+      const matches = appState.commands.filter(function (c) {
+        return (c.id && c.id.toLowerCase().indexOf(filter) !== -1) ||
+          (c.label && c.label.toLowerCase().indexOf(filter) !== -1) ||
+          (c.category && c.category.toLowerCase().indexOf(filter) !== -1) ||
+          (c.description && c.description.toLowerCase().indexOf(filter) !== -1);
+      });
+      const group = document.createElement("div");
+      group.className = "ribbon-group";
+      const items = document.createElement("div");
+      items.className = "ribbon-group-items";
+      if (!matches.length) {
+        const empty = document.createElement("div");
+        empty.className = "ribbon-empty";
+        empty.textContent = appState.commandsLoaded ? ('No host commands match "' + appState.ribbonFilter.trim() + '".') : "Loading host commands…";
+        items.appendChild(empty);
+      } else {
+        const limit = Math.min(matches.length, 24);
+        for (let i = 0; i < limit; i++) {
+          items.appendChild(makeRibbonToolButton(matches[i], matches[i].label || matches[i].id, "default"));
+        }
+        if (matches.length > limit) {
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "ribbon-btn more-btn";
+          moreBtn.innerHTML = toolIconSvg("more") + '<span class="ribbon-btn-label">+' + (matches.length - limit) + " All</span>";
+          moreBtn.addEventListener("click", function () {
+            openPalette(appState.ribbonFilter.trim());
+          });
+          items.appendChild(moreBtn);
+        }
+      }
+      const lbl = document.createElement("div");
+      lbl.className = "ribbon-group-label";
+      lbl.textContent = "Search Results (" + matches.length + ")";
+      group.appendChild(items);
+      group.appendChild(lbl);
+      el.ribbonBody.appendChild(group);
+      return;
+    }
+
+    let activeTab = RIBBON_TABS[0];
+    for (let i = 0; i < RIBBON_TABS.length; i++) {
+      if (RIBBON_TABS[i].id === appState.activeRibbonTab) {
+        activeTab = RIBBON_TABS[i];
+        break;
+      }
+    }
+
+    const pinnedIds = new Set();
+    for (let g = 0; g < activeTab.groups.length; g++) {
+      const grp = activeTab.groups[g];
+      const groupEl = document.createElement("div");
+      groupEl.className = "ribbon-group";
+      const itemsEl = document.createElement("div");
+      itemsEl.className = "ribbon-group-items";
+
+      let addedInGroup = 0;
+      for (let t = 0; t < grp.tools.length; t++) {
+        const spec = grp.tools[t];
+        const resolved = resolveCommandCandidate(spec.ids);
+        if (resolved) {
+          pinnedIds.add(resolved.id);
+          itemsEl.appendChild(makeRibbonToolButton(resolved, spec.label || resolved.label, spec.icon));
+          addedInGroup++;
+        } else if (!appState.commandsLoaded) {
+          const stub = { id: spec.ids[0], label: spec.label, category: activeTab.label, description: "", input_schema: null };
+          itemsEl.appendChild(makeRibbonToolButton(stub, spec.label, spec.icon));
+          addedInGroup++;
+        }
+      }
+
+      if (addedInGroup > 0) {
+        const lbl = document.createElement("div");
+        lbl.className = "ribbon-group-label";
+        lbl.textContent = grp.label;
+        groupEl.appendChild(itemsEl);
+        groupEl.appendChild(lbl);
+        el.ribbonBody.appendChild(groupEl);
+      }
+    }
+
+    const tabCommands = getCommandsForTab(activeTab);
+    const remaining = tabCommands.filter(function (c) { return !pinnedIds.has(c.id); });
+
+    // If pinned tools had sparse matches, surface up to 6 extra host commands in a group
+    if (el.ribbonBody.children.length === 0 && remaining.length > 0) {
+      const extraGroup = document.createElement("div");
+      extraGroup.className = "ribbon-group";
+      const extraItems = document.createElement("div");
+      extraItems.className = "ribbon-group-items";
+      const showCount = Math.min(remaining.length, 10);
+      for (let i = 0; i < showCount; i++) {
+        extraItems.appendChild(makeRibbonToolButton(remaining[i], remaining[i].label || remaining[i].id, "default"));
+        pinnedIds.add(remaining[i].id);
+      }
+      const extraLbl = document.createElement("div");
+      extraLbl.className = "ribbon-group-label";
+      extraLbl.textContent = activeTab.label;
+      extraGroup.appendChild(extraItems);
+      extraGroup.appendChild(extraLbl);
+      el.ribbonBody.appendChild(extraGroup);
+    }
+
+    const allTabRemaining = tabCommands.filter(function (c) { return !pinnedIds.has(c.id); });
+    if (tabCommands.length > 0 || appState.commandsLoaded) {
+      const moreGroup = document.createElement("div");
+      moreGroup.className = "ribbon-group";
+      const moreItems = document.createElement("div");
+      moreItems.className = "ribbon-group-items";
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "ribbon-btn more-btn";
+      moreBtn.title = "Browse all commands in " + activeTab.label + " (" + tabCommands.length + " total)";
+      const countText = allTabRemaining.length > 0 ? ("More (" + allTabRemaining.length + ")") : "More…";
+      moreBtn.innerHTML = toolIconSvg("more") + '<span class="ribbon-btn-label">' + escapeHtml(countText) + "</span>";
+      moreBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        openMorePopover(activeTab, moreBtn);
+      });
+      moreItems.appendChild(moreBtn);
+      const moreLbl = document.createElement("div");
+      moreLbl.className = "ribbon-group-label";
+      moreLbl.textContent = "All Tools";
+      moreGroup.appendChild(moreItems);
+      moreGroup.appendChild(moreLbl);
+      el.ribbonBody.appendChild(moreGroup);
+    }
+  }
+
+  function renderRibbon() {
+    renderRibbonTabs();
+    renderRibbonBody();
+  }
+
+  function setRibbonCollapsed(collapsed) {
+    appState.ribbonCollapsed = Boolean(collapsed);
+    el.ribbon.classList.toggle("collapsed", appState.ribbonCollapsed);
+    el.btnToggleRibbon.textContent = appState.ribbonCollapsed ? "▼" : "▲";
+    el.chkRibbon.textContent = appState.ribbonCollapsed ? "" : "✓";
+    setTimeout(resizeViewport, 40);
+  }
+
+  function openMorePopover(tab, anchorBtn) {
+    appState.morePopoverTab = tab;
+    el.ribbonMoreTitleText.textContent = tab.label + " Commands";
+    el.ribbonMoreSearch.value = "";
+    renderMorePopoverList();
+
+    const rect = anchorBtn.getBoundingClientRect();
+    const left = Math.min(rect.left, Math.max(8, window.innerWidth - 352));
+    const top = Math.min(rect.bottom + 4, window.innerHeight - 240);
+    el.ribbonMorePopover.style.left = left + "px";
+    el.ribbonMorePopover.style.top = top + "px";
+    el.ribbonMorePopover.classList.add("open");
+    setTimeout(function () { el.ribbonMoreSearch.focus(); }, 15);
+  }
+
+  function closeMorePopover() {
+    el.ribbonMorePopover.classList.remove("open");
+    appState.morePopoverTab = null;
+  }
+
+  function renderMorePopoverList() {
+    el.ribbonMoreList.innerHTML = "";
+    const tab = appState.morePopoverTab;
+    if (!tab) return;
+    const q = el.ribbonMoreSearch.value.trim().toLowerCase();
+    const cmds = getCommandsForTab(tab).filter(function (c) {
+      if (!q) return true;
+      return (c.id && c.id.toLowerCase().indexOf(q) !== -1) ||
+        (c.label && c.label.toLowerCase().indexOf(q) !== -1) ||
+        (c.description && c.description.toLowerCase().indexOf(q) !== -1);
+    });
+    if (!cmds.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = "No matching commands in " + tab.label + ".";
+      el.ribbonMoreList.appendChild(empty);
+      return;
+    }
+    for (let i = 0; i < cmds.length; i++) {
+      const c = cmds[i];
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "ribbon-more-item";
+      item.innerHTML =
+        '<div class="ribbon-more-item-top">' +
+          '<span class="ribbon-more-item-label">' + escapeHtml(c.label || c.id) + "</span>" +
+          '<span class="ribbon-more-item-id">' + escapeHtml(c.id) + "</span>" +
+        "</div>" +
+        (c.description ? '<div class="ribbon-more-item-desc">' + escapeHtml(c.description) + "</div>" : "");
+      item.addEventListener("click", function () {
+        closeMorePopover();
+        launchCommand(c);
+      });
+      el.ribbonMoreList.appendChild(item);
+    }
+  }
+
+  // --- Top Menu Bar ---
+
+  function closeMenus() {
+    appState.openMenuName = null;
+    document.querySelectorAll(".menu-item.open").forEach(function (node) {
+      node.classList.remove("open");
+    });
+  }
+
+  function openMenu(name) {
+    document.querySelectorAll(".menu-item").forEach(function (node) {
+      const match = node.getAttribute("data-menu") === name;
+      node.classList.toggle("open", match);
+    });
+    appState.openMenuName = name;
+  }
+
+  async function newDesign() {
+    const data = await apiJson("/api/v1/files/new", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    appState.hasAutoFitted = false;
+    appState.sceneEtag = null;
+    if (data && typeof data.revision === "number") {
+      appState.revision = data.revision;
+    }
+    if (data && data.design_name) {
+      appState.designName = data.design_name;
+    }
+    await Promise.all([fetchState(false), refreshViewportData()]);
+    showToast("Created new design: " + appState.designName, "ok");
+  }
+
+  async function saveDesign() {
+    try {
+      const data = await apiJson("/api/v1/files/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      if (data && typeof data.revision === "number") {
+        appState.revision = data.revision;
+      }
+      await fetchState(false);
+      showToast("Saved " + (data && data.saved ? data.saved : appState.designName), "ok");
+    } catch (err) {
+      const msg = err.message || "";
+      if (/path|file|no path|save as|unnamed/i.test(msg)) {
+        openFilesModal("save");
+      } else {
+        showToast("Save failed: " + msg, "err");
+      }
+    }
+  }
+
+  async function exportDesign(format) {
+    try {
+      const res = await apiFetch("/api/v1/export?format=" + encodeURIComponent(format));
+      if (!res.ok) {
+        const text = await res.text();
+        let msg = "HTTP " + res.status;
+        if (text) {
+          try {
+            const parsed = JSON.parse(text);
+            msg = parsed.error || parsed.message || msg;
+          } catch (_e) {
+            msg = text;
+          }
+        }
+        throw new Error(msg);
+      }
+      const cd = res.headers.get("Content-Disposition") || "";
+      let filename = ((appState.designName || "design").replace(/[^a-zA-Z0-9._-]+/g, "_")) + "." + format;
+      const m = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(cd);
+      if (m && m[1]) {
+        filename = decodeURIComponent(m[1]);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 2500);
+      showToast("Exported " + filename, "ok");
+    } catch (err) {
+      if (!/Unauthorized/.test(err.message)) {
+        showToast("Export failed: " + err.message, "err");
+      }
+    }
+  }
+
+  function handleMenuAction(action) {
+    switch (action) {
+      case "file.new":
+        newDesign().catch(function (err) { showToast("New design failed: " + err.message, "err"); });
+        break;
+      case "file.open":
+        openFilesModal("open");
+        break;
+      case "file.save":
+        saveDesign();
+        break;
+      case "file.save_as":
+        openFilesModal("save");
+        break;
+      case "auth":
+        openAuthModal("");
+        break;
+      case "edit.undo":
+        executeCommand("edit.undo", {})
+          .then(function () { showToast("Undid last change", "ok"); })
+          .catch(function (err) { showToast("Undo failed: " + err.message, "err"); });
+        break;
+      case "edit.redo":
+        executeCommand("edit.redo", {})
+          .then(function () { showToast("Redid change", "ok"); })
+          .catch(function (err) { showToast("Redo failed: " + err.message, "err"); });
+        break;
+      case "palette":
+        openPalette("");
+        break;
+      case "view.fit":
+        fitCameraToScene(false);
+        break;
+      case "render.webgl":
+        setRenderMode("webgl");
+        break;
+      case "render.snapshot":
+        setRenderMode("snapshot");
+        break;
+      case "toggle.inspector":
+        el.inspector.classList.toggle("collapsed");
+        el.chkInspector.textContent = el.inspector.classList.contains("collapsed") ? "" : "✓";
+        setTimeout(resizeViewport, 170);
+        break;
+      case "toggle.chat":
+        el.chatSidebar.classList.toggle("collapsed");
+        el.chkChat.textContent = el.chatSidebar.classList.contains("collapsed") ? "" : "✓";
+        setTimeout(resizeViewport, 170);
+        break;
+      case "toggle.ribbon":
+        setRibbonCollapsed(!appState.ribbonCollapsed);
+        break;
+      case "agent.configure":
+        openAgentModal();
+        break;
+      case "agent.rescan":
+        rescanAgents().catch(function () {});
+        break;
+      case "agent.toggle_approval":
+        appState.agent.approval = appState.agent.approval === "ask" ? "auto" : "ask";
+        renderAgentHeader();
+        showToast("Tool approval mode: " + appState.agent.approval, "ok");
+        break;
+    }
+  }
+
+  // --- Host Folder Open / Save As Modal ---
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return "";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function formatTimestamp(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    try {
+      return new Date(n).toLocaleString();
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function setFilesModalError(msg) {
+    if (msg) {
+      el.filesModalErr.textContent = msg;
+      el.filesModalErr.style.display = "block";
+    } else {
+      el.filesModalErr.textContent = "";
+      el.filesModalErr.style.display = "none";
+    }
+  }
+
+  async function fetchHostFiles() {
+    setFilesModalError("");
+    el.filesList.innerHTML = '<div class="empty-note">Loading host files…</div>';
+    try {
+      const data = await apiJson("/api/v1/files");
+      appState.hostFilesRoot = (data && data.root) || "";
+      appState.hostFiles = Array.isArray(data && data.files) ? data.files : [];
+      el.filesRootPath.textContent = "Host folder: " + (appState.hostFilesRoot || "(default)");
+      renderFilesList();
+    } catch (err) {
+      el.filesList.innerHTML = '<div class="empty-note">Could not list host files.</div>';
+      setFilesModalError(err.message);
+    }
+  }
+
+  function renderFilesList() {
+    el.filesList.innerHTML = "";
+    const q = el.filesFilterInput.value.trim().toLowerCase();
+    const filtered = appState.hostFiles.filter(function (f) {
+      if (!q) return true;
+      return (f.name && f.name.toLowerCase().indexOf(q) !== -1) ||
+        (f.path && f.path.toLowerCase().indexOf(q) !== -1);
+    });
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = appState.hostFiles.length
+        ? "No host files match the filter."
+        : "No design files found in host folder. Use Save As below to save one.";
+      el.filesList.appendChild(empty);
+      return;
+    }
+    for (let i = 0; i < filtered.length; i++) {
+      const f = filtered[i];
+      const row = document.createElement("div");
+      row.className = "file-row";
+      row.title = "Click to open " + f.path;
+
+      const main = document.createElement("div");
+      main.className = "file-row-main";
+      const nameEl = document.createElement("div");
+      nameEl.className = "file-row-name";
+      nameEl.textContent = f.name || f.path;
+      const pathEl = document.createElement("div");
+      pathEl.className = "file-row-path";
+      pathEl.textContent = f.path;
+      main.appendChild(nameEl);
+      main.appendChild(pathEl);
+
+      const meta = document.createElement("div");
+      meta.className = "file-row-meta";
+      const sizeSpan = document.createElement("span");
+      sizeSpan.textContent = formatBytes(f.size);
+      const timeSpan = document.createElement("span");
+      timeSpan.textContent = formatTimestamp(f.modified_ms);
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "icon-btn-compact primary";
+      openBtn.textContent = "Open";
+      openBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        openHostFile(f.path);
+      });
+
+      meta.appendChild(sizeSpan);
+      if (timeSpan.textContent) meta.appendChild(timeSpan);
+      meta.appendChild(openBtn);
+
+      row.appendChild(main);
+      row.appendChild(meta);
+      row.addEventListener("click", function () {
+        openHostFile(f.path);
+      });
+      el.filesList.appendChild(row);
+    }
+  }
+
+  async function openHostFile(path) {
+    setFilesModalError("");
+    try {
+      const data = await apiJson("/api/v1/files/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: path })
+      });
+      appState.hasAutoFitted = false;
+      appState.sceneEtag = null;
+      if (data && typeof data.revision === "number") {
+        appState.revision = data.revision;
+      }
+      if (data && data.design_name) {
+        appState.designName = data.design_name;
+      }
+      closeFilesModal();
+      await Promise.all([fetchState(false), refreshViewportData()]);
+      showToast("Opened " + (data && data.opened ? data.opened : path), "ok");
+    } catch (err) {
+      setFilesModalError("Open failed: " + err.message);
+    }
+  }
+
+  async function saveHostFileAs(path) {
+    const clean = String(path || "").trim();
+    if (!clean) {
+      setFilesModalError("Enter a relative file path inside the host folder.");
+      return;
+    }
+    setFilesModalError("");
+    el.btnFilesSave.disabled = true;
+    try {
+      const data = await apiJson("/api/v1/files/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: clean })
+      });
+      if (data && typeof data.revision === "number") {
+        appState.revision = data.revision;
+      }
+      closeFilesModal();
+      await fetchState(false);
+      showToast("Saved to " + (data && data.saved ? data.saved : clean), "ok");
+    } catch (err) {
+      setFilesModalError("Save failed: " + err.message);
+    } finally {
+      el.btnFilesSave.disabled = false;
+    }
+  }
+
+  function openFilesModal(mode) {
+    setFilesModalError("");
+    el.filesFilterInput.value = "";
+    el.filesSaveInput.value = ((appState.designName || "design").replace(/[^a-zA-Z0-9._-]+/g, "_") + ".sc");
+    el.filesModalTitle.textContent = mode === "save" ? "Save Design As — Host Folder" : "Open / Save Design — Host Folder";
+    el.filesModal.classList.add("open");
+    fetchHostFiles();
+    setTimeout(function () {
+      if (mode === "save") {
+        el.filesSaveInput.focus();
+        el.filesSaveInput.select();
+      } else {
+        el.filesFilterInput.focus();
+      }
+    }, 25);
+  }
+
+  function closeFilesModal() {
+    el.filesModal.classList.remove("open");
+  }
+
+  // --- Dynamic Command Parameter Dialog ---
+
+  function lookupRef(ref, rootSchema) {
+    if (!ref || typeof ref !== "string" || !rootSchema) return null;
+    if (!ref.startsWith("#/")) return null;
+    const parts = ref.slice(2).split("/");
+    let cur = rootSchema;
+    for (let i = 0; i < parts.length; i++) {
+      const key = parts[i].replace(/~1/g, "/").replace(/~0/g, "~");
+      if (cur && typeof cur === "object" && key in cur) {
+        cur = cur[key];
+      } else {
+        return null;
+      }
+    }
+    return cur;
+  }
+
+  function resolveSchemaNode(node, rootSchema, visited) {
+    if (!node || typeof node !== "object") return {};
+    const seen = visited || new Set();
+    let cur = node;
+    if (cur.$ref && !seen.has(cur.$ref)) {
+      seen.add(cur.$ref);
+      const target = lookupRef(cur.$ref, rootSchema);
+      if (target && typeof target === "object") {
+        const merged = Object.assign({}, resolveSchemaNode(target, rootSchema, seen), cur);
+        delete merged.$ref;
+        cur = merged;
+      }
+    }
+    return cur;
+  }
+
+  function analyzeFieldSchema(rawNode, rootSchema) {
+    const node = resolveSchemaNode(rawNode, rootSchema);
+    const info = {
+      description: node.description || "",
+      defaultValue: node.default,
+      kind: "json", // number | integer | expr | boolean | enum | string | array | object | json
+      enumValues: null,
+      typeLabel: "",
+      placeholder: "",
+      minItems: node.minItems,
+      maxItems: node.maxItems
+    };
+
+    function unwrapUnion(n, depth) {
+      if (!n || typeof n !== "object" || (depth || 0) > 6) return n;
+      const branches = n.anyOf || n.oneOf;
+      if (!Array.isArray(branches)) return n;
+      const resolved = branches.map(function (b) { return resolveSchemaNode(b, rootSchema); });
+      const nonNull = resolved.filter(function (b) { return b && b.type !== "null"; });
+      if (nonNull.length === 1) {
+        return unwrapUnion(Object.assign({}, nonNull[0], {
+          description: n.description || nonNull[0].description,
+          default: n.default !== undefined ? n.default : nonNull[0].default
+        }), (depth || 0) + 1);
+      }
+      // Check enum/const across branches (e.g. oneOf [{const:"new"}, {const:"join"}])
+      const consts = [];
+      let allConsts = nonNull.length > 0;
+      for (let i = 0; i < nonNull.length; i++) {
+        if (nonNull[i].const !== undefined) {
+          consts.push(nonNull[i].const);
+        } else if (Array.isArray(nonNull[i].enum)) {
+          for (let j = 0; j < nonNull[i].enum.length; j++) consts.push(nonNull[i].enum[j]);
+        } else {
+          allConsts = false;
+          break;
+        }
+      }
+      if (allConsts && consts.length > 0) {
+        return Object.assign({}, n, { enum: consts });
+      }
+      // Check number + string expression union (LengthExpr / AngleExpr / NumberExpr)
+      const types = nonNull.map(function (b) { return b.type; });
+      if (nonNull.length === 2 && types.indexOf("number") !== -1 && types.indexOf("string") !== -1) {
+        return Object.assign({}, n, { _exprUnion: true });
+      }
+      return n;
+    }
+
+    const eff = unwrapUnion(node);
+    if (!info.description && eff.description) info.description = eff.description;
+    if (info.defaultValue === undefined && eff.default !== undefined) info.defaultValue = eff.default;
+
+    if (Array.isArray(eff.enum) && eff.enum.length > 0) {
+      info.kind = "enum";
+      info.enumValues = eff.enum;
+      info.typeLabel = "enum";
+      return info;
+    }
+    if (eff.const !== undefined) {
+      info.kind = "enum";
+      info.enumValues = [eff.const];
+      info.typeLabel = "const";
+      return info;
+    }
+    if (eff._exprUnion) {
+      info.kind = "expr";
+      info.typeLabel = "number | expr";
+      info.placeholder = "e.g. 20 or w / 2";
+      return info;
+    }
+
+    let t = eff.type;
+    if (Array.isArray(t)) {
+      const nonNullTypes = t.filter(function (x) { return x !== "null"; });
+      if (nonNullTypes.length === 2 && nonNullTypes.indexOf("number") !== -1 && nonNullTypes.indexOf("string") !== -1) {
+        info.kind = "expr";
+        info.typeLabel = "number | expr";
+        info.placeholder = "e.g. 20 or expression";
+        return info;
+      }
+      t = nonNullTypes[0] || "string";
+    }
+
+    if (t === "number") {
+      info.kind = "number";
+      info.typeLabel = "number";
+      info.placeholder = "0";
+    } else if (t === "integer") {
+      info.kind = "integer";
+      info.typeLabel = "integer";
+      info.placeholder = "0";
+    } else if (t === "boolean") {
+      info.kind = "boolean";
+      info.typeLabel = "boolean";
+    } else if (t === "string") {
+      info.kind = "string";
+      info.typeLabel = "string";
+    } else if (t === "array") {
+      info.kind = "array";
+      info.typeLabel = "array (JSON)";
+      info.placeholder = eff.minItems === 3 && eff.maxItems === 3 ? "[0, 0, 0]" : "[]";
+    } else if (t === "object" || eff.properties) {
+      info.kind = "object";
+      info.typeLabel = "object (JSON)";
+      info.placeholder = "{}";
+    } else {
+      info.kind = "json";
+      info.typeLabel = "json";
+      info.placeholder = "";
+    }
+    return info;
+  }
+
+  function collectSchemaProperties(schema, rootSchema) {
+    const props = {};
+    const required = new Set();
+    if (!schema || typeof schema !== "object") return { props: props, required: required };
+
+    function absorb(s) {
+      const node = resolveSchemaNode(s, rootSchema);
+      if (node.properties && typeof node.properties === "object") {
+        const keys = Object.keys(node.properties);
+        for (let i = 0; i < keys.length; i++) {
+          props[keys[i]] = node.properties[keys[i]];
+        }
+      }
+      if (Array.isArray(node.required)) {
+        for (let i = 0; i < node.required.length; i++) {
+          required.add(node.required[i]);
+        }
+      }
+      if (Array.isArray(node.allOf)) {
+        for (let i = 0; i < node.allOf.length; i++) {
+          absorb(node.allOf[i]);
+        }
+      }
+    }
+
+    absorb(schema);
+    return { props: props, required: required };
+  }
+
+  function setCmdModalError(msg) {
+    if (msg) {
+      el.cmdModalErr.textContent = msg;
+      el.cmdModalErr.style.display = "block";
+    } else {
+      el.cmdModalErr.textContent = "";
+      el.cmdModalErr.style.display = "none";
+    }
+  }
+
+  function setCmdModalResult(data) {
+    if (!data) {
+      el.cmdModalResult.classList.remove("visible");
+      el.cmdModalResultPre.textContent = "";
+      return;
+    }
+    const revNote = typeof data.revision === "number" ? (" (rev " + data.revision + ")") : "";
+    el.cmdModalResultHead.textContent = "Executed on host" + revNote;
+    el.cmdModalResultPre.textContent = formatJson(data.result !== undefined ? data.result : data);
+    el.cmdModalResult.classList.add("visible");
+  }
+
+  function readFormParams() {
+    const params = {};
+    const bindings = appState.dialogFieldBindings;
+    for (let i = 0; i < bindings.length; i++) {
+      const b = bindings[i];
+      const info = b.info;
+      if (info.kind === "boolean") {
+        if (b.touched || b.required || info.defaultValue !== undefined) {
+          if (b.input.checked || b.required || (b.touched && info.defaultValue === true)) {
+            params[b.name] = Boolean(b.input.checked);
+          }
+        }
+        continue;
+      }
+      const raw = String(b.input.value || "").trim();
+      if (raw === "") continue;
+
+      if (info.kind === "number") {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) throw new Error("Field `" + b.name + "` must be a valid number.");
+        params[b.name] = n;
+      } else if (info.kind === "integer") {
+        const n = parseInt(raw, 10);
+        if (!Number.isFinite(n) || String(n) !== raw) throw new Error("Field `" + b.name + "` must be an integer.");
+        params[b.name] = n;
+      } else if (info.kind === "expr") {
+        if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(raw)) {
+          params[b.name] = Number(raw);
+        } else {
+          params[b.name] = raw;
+        }
+      } else if (info.kind === "enum") {
+        const idx = b.input.selectedIndex;
+        if (idx >= 0 && b.optionValues && b.optionValues[idx] !== undefined) {
+          params[b.name] = b.optionValues[idx];
+        } else {
+          params[b.name] = raw;
+        }
+      } else if (info.kind === "array" || info.kind === "object" || info.kind === "json") {
+        try {
+          params[b.name] = JSON.parse(raw);
+        } catch (_e) {
+          if (info.kind === "json" && !raw.startsWith("{") && !raw.startsWith("[")) {
+            params[b.name] = raw;
+          } else {
+            throw new Error("Field `" + b.name + "` must be valid JSON.");
+          }
+        }
+      } else {
+        params[b.name] = b.input.value;
+      }
+    }
+    return params;
+  }
+
+  function syncRawJsonFromForm() {
+    if (appState.dialogRawDirty) return;
+    try {
+      const obj = readFormParams();
+      el.cmdRawJson.value = JSON.stringify(obj, null, 2);
+      el.cmdRawErr.style.display = "none";
+    } catch (_e) {
+      // Partial user typing (e.g., incomplete JSON array) — leave raw JSON intact
+    }
+  }
+
+  function syncFormFromRawJson() {
+    const text = el.cmdRawJson.value.trim();
+    if (!text) {
+      el.cmdRawErr.style.display = "none";
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      el.cmdRawErr.textContent = "JSON parse error: " + err.message;
+      el.cmdRawErr.style.display = "block";
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      el.cmdRawErr.textContent = "Params must be a JSON object {...}.";
+      el.cmdRawErr.style.display = "block";
+      return;
+    }
+    el.cmdRawErr.style.display = "none";
+    const bindings = appState.dialogFieldBindings;
+    for (let i = 0; i < bindings.length; i++) {
+      const b = bindings[i];
+      const hasVal = Object.prototype.hasOwnProperty.call(parsed, b.name);
+      const val = hasVal ? parsed[b.name] : undefined;
+      if (b.info.kind === "boolean") {
+        b.input.checked = Boolean(val);
+        b.touched = hasVal;
+      } else if (b.info.kind === "enum") {
+        if (!hasVal) {
+          b.input.value = "";
+        } else {
+          const matchIdx = b.optionValues.findIndex(function (ov) { return ov === val; });
+          if (matchIdx >= 0) {
+            b.input.selectedIndex = matchIdx;
+          }
+        }
+      } else if (b.info.kind === "array" || b.info.kind === "object" || b.info.kind === "json") {
+        b.input.value = hasVal ? (typeof val === "string" ? val : JSON.stringify(val)) : "";
+      } else {
+        b.input.value = hasVal && val !== null && val !== undefined ? String(val) : "";
+      }
+    }
+  }
+
+  function buildFieldElement(name, rawProp, isRequired, rootSchema) {
+    const info = analyzeFieldSchema(rawProp, rootSchema);
+    const wrap = document.createElement("div");
+    wrap.className = "schema-field";
+
+    const head = document.createElement("div");
+    head.className = "schema-field-head";
+    const nameEl = document.createElement("span");
+    nameEl.className = "schema-field-name";
+    nameEl.innerHTML = escapeHtml(name) + (isRequired ? '<span class="req-star" title="Required">*</span>' : "");
+    const typeEl = document.createElement("span");
+    typeEl.className = "schema-field-type";
+    typeEl.textContent = info.typeLabel + (isRequired ? " · required" : "");
+    head.appendChild(nameEl);
+    head.appendChild(typeEl);
+    wrap.appendChild(head);
+
+    let inputEl;
+    const binding = { name: name, info: info, required: isRequired, touched: false, input: null, optionValues: [] };
+
+    if (info.kind === "boolean") {
+      const row = document.createElement("label");
+      row.className = "schema-check-row";
+      inputEl = document.createElement("input");
+      inputEl.type = "checkbox";
+      if (typeof info.defaultValue === "boolean") {
+        inputEl.checked = info.defaultValue;
+      }
+      const txt = document.createElement("span");
+      txt.textContent = "Enable " + name;
+      row.appendChild(inputEl);
+      row.appendChild(txt);
+      wrap.appendChild(row);
+      inputEl.addEventListener("change", function () {
+        binding.touched = true;
+        appState.dialogRawDirty = false;
+        syncRawJsonFromForm();
+      });
+    } else if (info.kind === "enum") {
+      inputEl = document.createElement("select");
+      if (!isRequired) {
+        const blank = document.createElement("option");
+        blank.value = "";
+        blank.textContent = info.defaultValue !== undefined ? ("(default: " + info.defaultValue + ")") : "(unset)";
+        inputEl.appendChild(blank);
+        binding.optionValues.push(undefined);
+      }
+      for (let i = 0; i < info.enumValues.length; i++) {
+        const val = info.enumValues[i];
+        const opt = document.createElement("option");
+        opt.value = String(val);
+        opt.textContent = String(val);
+        if (info.defaultValue !== undefined && info.defaultValue === val) {
+          opt.selected = true;
+        }
+        inputEl.appendChild(opt);
+        binding.optionValues.push(val);
+      }
+      wrap.appendChild(inputEl);
+      inputEl.addEventListener("change", function () {
+        appState.dialogRawDirty = false;
+        syncRawJsonFromForm();
+      });
+    } else if (info.kind === "array" || info.kind === "object") {
+      inputEl = document.createElement("textarea");
+      inputEl.rows = info.kind === "object" ? 3 : 2;
+      inputEl.placeholder = info.placeholder;
+      if (info.defaultValue !== undefined) {
+        inputEl.value = JSON.stringify(info.defaultValue);
+      }
+      wrap.appendChild(inputEl);
+      inputEl.addEventListener("input", function () {
+        appState.dialogRawDirty = false;
+        syncRawJsonFromForm();
+      });
+    } else {
+      inputEl = document.createElement("input");
+      if (info.kind === "number" || info.kind === "integer") {
+        inputEl.type = "number";
+        inputEl.step = info.kind === "integer" ? "1" : "any";
+      } else {
+        inputEl.type = "text";
+      }
+      if (info.placeholder) inputEl.placeholder = info.placeholder;
+      if (info.defaultValue !== undefined && info.defaultValue !== null) {
+        inputEl.value = String(info.defaultValue);
+      }
+      wrap.appendChild(inputEl);
+      inputEl.addEventListener("input", function () {
+        appState.dialogRawDirty = false;
+        syncRawJsonFromForm();
+      });
+    }
+
+    binding.input = inputEl;
+    appState.dialogFieldBindings.push(binding);
+
+    if (info.description) {
+      const desc = document.createElement("div");
+      desc.className = "schema-field-desc";
+      desc.textContent = info.description;
+      wrap.appendChild(desc);
+    }
+
+    return wrap;
+  }
+
+  function openCommandDialog(cmd, initialResult) {
+    appState.activeDialogCommand = cmd;
+    appState.dialogFieldBindings = [];
+    appState.dialogRawDirty = false;
+
+    el.cmdModalTitle.textContent = cmd.label || cmd.id;
+    el.cmdModalId.textContent = cmd.id;
+    el.cmdModalCat.textContent = cmd.category || "command";
+    el.cmdModalCat.style.display = cmd.category ? "inline-flex" : "none";
+    el.cmdModalDesc.textContent = cmd.description || "";
+    el.cmdModalDesc.style.display = cmd.description ? "block" : "none";
+    el.cmdModalForm.innerHTML = "";
+    el.cmdRawErr.style.display = "none";
+    setCmdModalError("");
+    setCmdModalResult(initialResult ? { result: initialResult } : null);
+
+    const schema = cmd.input_schema;
+    const collected = collectSchemaProperties(schema, schema);
+    const propNames = Object.keys(collected.props);
+
+    if (!propNames.length) {
+      const note = document.createElement("div");
+      note.className = "empty-note";
+      note.textContent = schema
+        ? "This command takes no structured parameters. Click Run on Host or edit Raw JSON params below."
+        : "No parameter schema provided. Enter Raw JSON params below if needed.";
+      el.cmdModalForm.appendChild(note);
+      el.cmdRawDetails.open = !schema;
+      el.cmdRawJson.value = "{}";
+    } else {
+      el.cmdRawDetails.open = false;
+      const reqNames = propNames.filter(function (k) { return collected.required.has(k); });
+      const optNames = propNames.filter(function (k) { return !collected.required.has(k); });
+
+      for (let i = 0; i < reqNames.length; i++) {
+        el.cmdModalForm.appendChild(buildFieldElement(reqNames[i], collected.props[reqNames[i]], true, schema));
+      }
+
+      if (optNames.length > 0) {
+        if (reqNames.length === 0 && optNames.length <= 6) {
+          for (let i = 0; i < optNames.length; i++) {
+            el.cmdModalForm.appendChild(buildFieldElement(optNames[i], collected.props[optNames[i]], false, schema));
+          }
+        } else {
+          const det = document.createElement("details");
+          det.className = "schema-optional-group";
+          det.open = reqNames.length === 0 || optNames.length <= 4;
+          const sum = document.createElement("summary");
+          sum.textContent = "Optional parameters (" + optNames.length + ")";
+          const list = document.createElement("div");
+          list.className = "schema-optional-list";
+          for (let i = 0; i < optNames.length; i++) {
+            list.appendChild(buildFieldElement(optNames[i], collected.props[optNames[i]], false, schema));
+          }
+          det.appendChild(sum);
+          det.appendChild(list);
+          el.cmdModalForm.appendChild(det);
+        }
+      }
+      syncRawJsonFromForm();
+    }
+
+    el.commandModal.classList.add("open");
+    setTimeout(function () {
+      if (appState.dialogFieldBindings.length > 0 && appState.dialogFieldBindings[0].input) {
+        appState.dialogFieldBindings[0].input.focus();
+      } else {
+        el.btnCmdRun.focus();
+      }
+    }, 25);
+  }
+
+  function closeCommandDialog() {
+    el.commandModal.classList.remove("open");
+    appState.activeDialogCommand = null;
+  }
+
+  async function runCommandDialog() {
+    const cmd = appState.activeDialogCommand;
+    if (!cmd) return;
+    setCmdModalError("");
+    let params;
+    try {
+      if (el.cmdRawDetails.open || appState.dialogRawDirty || appState.dialogFieldBindings.length === 0) {
+        const rawText = el.cmdRawJson.value.trim();
+        params = rawText ? JSON.parse(rawText) : {};
+        if (!params || typeof params !== "object" || Array.isArray(params)) {
+          throw new Error("Raw JSON params must be a JSON object.");
+        }
+      } else {
+        params = readFormParams();
+      }
+    } catch (err) {
+      setCmdModalError(err.message);
+      return;
+    }
+
+    el.btnCmdRun.disabled = true;
+    el.btnCmdRun.textContent = "Running…";
+    try {
+      const data = await executeCommand(cmd.id, params);
+      setCmdModalResult(data || { result: "ok" });
+      showToast("Executed " + (cmd.label || cmd.id), "ok");
+    } catch (err) {
+      setCmdModalError(err.message);
+    } finally {
+      el.btnCmdRun.disabled = false;
+      el.btnCmdRun.textContent = "Run on Host";
+    }
+  }
+
+  // --- Command Palette (Ctrl+K) ---
+
+  function openPalette(initialQuery) {
+    closeMenus();
+    closeMorePopover();
+    el.paletteInput.value = initialQuery || "";
+    appState.paletteSelectedIdx = 0;
+    renderPaletteList();
+    el.paletteModal.classList.add("open");
+    setTimeout(function () {
+      el.paletteInput.focus();
+      el.paletteInput.select();
+    }, 15);
+  }
+
+  function closePalette() {
+    el.paletteModal.classList.remove("open");
+  }
+
+  function scoreCommandMatch(cmd, queryLower, tokens) {
+    if (!queryLower) return 1;
+    const id = String(cmd.id || "").toLowerCase();
+    const label = String(cmd.label || "").toLowerCase();
+    const cat = String(cmd.category || "").toLowerCase();
+    const desc = String(cmd.description || "").toLowerCase();
+    let score = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (id === t) score += 20;
+      else if (id.startsWith(t)) score += 10;
+      else if (id.indexOf(t) !== -1) score += 6;
+      else if (label.startsWith(t)) score += 8;
+      else if (label.indexOf(t) !== -1) score += 5;
+      else if (cat.indexOf(t) !== -1) score += 3;
+      else if (desc.indexOf(t) !== -1) score += 1;
+      else return 0;
+    }
+    if (id === queryLower) score += 50;
+    return score;
+  }
+
+  function renderPaletteList() {
+    const q = el.paletteInput.value.trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    const scored = [];
+    for (let i = 0; i < appState.commands.length; i++) {
+      const c = appState.commands[i];
+      const s = scoreCommandMatch(c, q, tokens);
+      if (s > 0) scored.push({ cmd: c, score: s });
+    }
+    scored.sort(function (a, b) {
+      if (b.score !== a.score) return b.score - a.score;
+      return String(a.cmd.id).localeCompare(String(b.cmd.id));
+    });
+
+    const capped = scored.slice(0, 80).map(function (x) { return x.cmd; });
+    appState.paletteFiltered = capped;
+    if (appState.paletteSelectedIdx >= capped.length) {
+      appState.paletteSelectedIdx = Math.max(0, capped.length - 1);
+    }
+
+    el.paletteCount.textContent = scored.length + " of " + appState.commands.length + " commands";
+    el.paletteList.innerHTML = "";
+    if (!capped.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = appState.commandsLoaded
+        ? "No matching host commands."
+        : "Command list not loaded yet (connect to host server first).";
+      el.paletteList.appendChild(empty);
+      return;
+    }
+
+    for (let i = 0; i < capped.length; i++) {
+      const c = capped[i];
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "palette-item" + (i === appState.paletteSelectedIdx ? " selected" : "");
+      item.innerHTML =
+        '<div class="palette-item-top">' +
+          '<span class="palette-item-left">' +
+            '<span class="palette-item-label">' + escapeHtml(c.label || c.id) + "</span>" +
+            (c.category ? '<span class="badge">' + escapeHtml(c.category) + "</span>" : "") +
+          "</span>" +
+          '<span class="palette-item-id">' + escapeHtml(c.id) + "</span>" +
+        "</div>" +
+        (c.description ? '<div class="palette-item-desc">' + escapeHtml(c.description) + "</div>" : "");
+      item.addEventListener("click", function () {
+        closePalette();
+        launchCommand(c);
+      });
+      el.paletteList.appendChild(item);
+    }
+  }
+
+  function updatePaletteSelection(delta) {
+    const len = appState.paletteFiltered.length;
+    if (!len) return;
+    appState.paletteSelectedIdx = (appState.paletteSelectedIdx + delta + len) % len;
+    const items = el.paletteList.querySelectorAll(".palette-item");
+    items.forEach(function (node, idx) {
+      node.classList.toggle("selected", idx === appState.paletteSelectedIdx);
+    });
+    const active = items[appState.paletteSelectedIdx];
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  // --- Auth & Agent Modals ---
 
   function openAuthModal(errMsg) {
     el.authTokenInput.value = appState.token;
@@ -1768,17 +4653,6 @@ button.success:hover:not(:disabled) {
 
   function closeAuthModal() {
     el.authModal.classList.remove("open");
-  }
-
-  function openSaveModal(defaultPath) {
-    el.savePathInput.value = defaultPath || ((appState.designName || "design").replace(/[^a-zA-Z0-9._-]+/g, "_") + ".sc");
-    el.saveModalErr.style.display = "none";
-    el.saveModal.classList.add("open");
-    setTimeout(function () { el.savePathInput.focus(); }, 20);
-  }
-
-  function closeSaveModal() {
-    el.saveModal.classList.remove("open");
   }
 
   function setAgentModalError(msg) {
@@ -2799,8 +5673,12 @@ button.success:hover:not(:disabled) {
       mode = "snapshot";
     }
     appState.renderMode = mode;
-    el.btnModeWebgl.classList.toggle("active", mode === "webgl");
-    el.btnModeSnapshot.classList.toggle("active", mode === "snapshot");
+    if (el.renderModeBadge) {
+      el.renderModeBadge.textContent = mode === "webgl" ? "WebGL2" : "Snapshot";
+      el.renderModeBadge.className = mode === "webgl" ? "badge accent" : "badge warn";
+    }
+    if (el.chkModeWebgl) el.chkModeWebgl.textContent = mode === "webgl" ? "✓" : "";
+    if (el.chkModeSnapshot) el.chkModeSnapshot.textContent = mode === "snapshot" ? "✓" : "";
     el.glCanvas.style.display = mode === "webgl" ? "block" : "none";
     el.snapshotImg.style.display = mode === "snapshot" ? "block" : "none";
     el.hudMode.textContent = mode === "webgl" ? "WebGL2" : "Server Snapshot";
@@ -3048,6 +5926,7 @@ button.success:hover:not(:disabled) {
     const approval = appState.agent.approval === "ask" ? "ask" : "auto";
     el.btnApprovalAuto.classList.toggle("active", approval === "auto");
     el.btnApprovalAsk.classList.toggle("active", approval === "ask");
+    if (el.menuApprovalState) el.menuApprovalState.textContent = approval;
 
     el.directHintBar.style.display = isDirectAgent() ? "flex" : "none";
   }
@@ -3848,14 +6727,107 @@ button.success:hover:not(:disabled) {
   // --- Wire UI Actions ---
 
   function bindUiActions() {
+    // Top Menu Bar dropdowns
+    document.querySelectorAll(".menu-item").forEach(function (item) {
+      const name = item.getAttribute("data-menu");
+      const trigger = item.querySelector(".menu-trigger");
+      if (trigger) {
+        trigger.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          closeMorePopover();
+          if (appState.openMenuName === name) {
+            closeMenus();
+          } else {
+            openMenu(name);
+          }
+        });
+      }
+      item.addEventListener("mouseenter", function () {
+        if (appState.openMenuName && appState.openMenuName !== name) {
+          openMenu(name);
+        }
+      });
+    });
+
+    document.querySelectorAll(".menu-entry").forEach(function (entry) {
+      entry.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        closeMenus();
+        const action = entry.getAttribute("data-action");
+        const expFmt = entry.getAttribute("data-export");
+        const cmdAttr = entry.getAttribute("data-cmd");
+        const viewAttr = entry.getAttribute("data-view");
+        if (action) {
+          handleMenuAction(action);
+        } else if (expFmt) {
+          exportDesign(expFmt);
+        } else if (cmdAttr) {
+          const lblEl = entry.querySelector(".menu-entry-label");
+          launchCommand(cmdAttr, lblEl ? lblEl.textContent : cmdAttr);
+        } else if (viewAttr) {
+          setStandardView(viewAttr);
+        }
+      });
+    });
+
+    document.addEventListener("click", function (ev) {
+      if (appState.openMenuName && !ev.target.closest(".menu-item")) {
+        closeMenus();
+      }
+      if (el.ribbonMorePopover.classList.contains("open") &&
+          !ev.target.closest("#ribbon-more-popover") &&
+          !ev.target.closest(".more-btn")) {
+        closeMorePopover();
+      }
+    });
+
+    // Ribbon controls
+    el.btnToggleRibbon.addEventListener("click", function () {
+      closeMorePopover();
+      setRibbonCollapsed(!appState.ribbonCollapsed);
+    });
+
+    el.ribbonFilter.addEventListener("input", function () {
+      appState.ribbonFilter = el.ribbonFilter.value;
+      el.ribbonFilterClear.classList.toggle("visible", Boolean(appState.ribbonFilter));
+      if (appState.ribbonCollapsed && appState.ribbonFilter.trim()) {
+        setRibbonCollapsed(false);
+      }
+      renderRibbonBody();
+    });
+
+    el.ribbonFilterClear.addEventListener("click", function () {
+      appState.ribbonFilter = "";
+      el.ribbonFilter.value = "";
+      el.ribbonFilterClear.classList.remove("visible");
+      renderRibbonBody();
+      el.ribbonFilter.focus();
+    });
+
+    el.btnRibbonMoreClose.addEventListener("click", closeMorePopover);
+    el.ribbonMoreSearch.addEventListener("input", renderMorePopoverList);
+
+    // Quick menu-bar right controls & viewport camera bar
     el.btnToggleInspector.addEventListener("click", function () {
-      el.inspector.classList.toggle("collapsed");
-      setTimeout(resizeViewport, 170);
+      handleMenuAction("toggle.inspector");
     });
 
     el.btnToggleChat.addEventListener("click", function () {
-      el.chatSidebar.classList.toggle("collapsed");
-      setTimeout(resizeViewport, 170);
+      handleMenuAction("toggle.chat");
+    });
+
+    el.btnPalette.addEventListener("click", function () {
+      openPalette("");
+    });
+
+    el.renderModeBadge.addEventListener("click", function () {
+      if (appState.renderMode === "webgl") {
+        setRenderMode("snapshot");
+      } else if (appState.webglSupported) {
+        setRenderMode("webgl");
+      } else {
+        showToast("WebGL2 is unavailable in this browser", "err");
+      }
     });
 
     el.btnRefreshState.addEventListener("click", function () {
@@ -3864,7 +6836,7 @@ button.success:hover:not(:disabled) {
       });
     });
 
-    document.querySelectorAll("[data-view]").forEach(function (btn) {
+    document.querySelectorAll(".viewport-cam-bar [data-view]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         setStandardView(btn.getAttribute("data-view"));
       });
@@ -3874,37 +6846,12 @@ button.success:hover:not(:disabled) {
       fitCameraToScene(false);
     });
 
-    el.btnModeWebgl.addEventListener("click", function () {
-      setRenderMode("webgl");
-    });
-
-    el.btnModeSnapshot.addEventListener("click", function () {
-      setRenderMode("snapshot");
-    });
-
     el.btnUndo.addEventListener("click", function () {
-      executeCommand("edit.undo", {})
-        .then(function () { showToast("Undid last change", "ok"); })
-        .catch(function (err) { showToast("Undo failed: " + err.message, "err"); });
+      handleMenuAction("edit.undo");
     });
 
     el.btnRedo.addEventListener("click", function () {
-      executeCommand("edit.redo", {})
-        .then(function () { showToast("Redid change", "ok"); })
-        .catch(function (err) { showToast("Redo failed: " + err.message, "err"); });
-    });
-
-    el.btnSave.addEventListener("click", function () {
-      executeCommand("file.save", {})
-        .then(function () { showToast("Design saved on host", "ok"); })
-        .catch(function (err) {
-          const msg = err.message || "";
-          if (/path|file|no path|save as|unnamed/i.test(msg)) {
-            openSaveModal();
-          } else {
-            showToast("Save failed: " + msg, "err");
-          }
-        });
+      handleMenuAction("edit.redo");
     });
 
     el.btnAuth.addEventListener("click", function () {
@@ -3940,26 +6887,67 @@ button.success:hover:not(:disabled) {
       }
     });
 
-    el.btnSaveClose.addEventListener("click", closeSaveModal);
-    el.btnSaveCancel.addEventListener("click", closeSaveModal);
-
-    el.btnSaveConfirm.addEventListener("click", function () {
-      const path = el.savePathInput.value.trim();
-      if (!path) return;
-      el.btnSaveConfirm.disabled = true;
-      executeCommand("file.save", { path: path })
-        .then(function () {
-          el.btnSaveConfirm.disabled = false;
-          closeSaveModal();
-          showToast("Saved to " + path, "ok");
-        })
-        .catch(function (err) {
-          el.btnSaveConfirm.disabled = false;
-          el.saveModalErr.textContent = err.message;
-          el.saveModalErr.style.display = "block";
-        });
+    // Host Folder Open / Save As modal
+    el.btnFilesClose.addEventListener("click", closeFilesModal);
+    el.btnFilesCancel.addEventListener("click", closeFilesModal);
+    el.filesModal.addEventListener("click", function (ev) {
+      if (ev.target === el.filesModal) closeFilesModal();
+    });
+    el.btnFilesRefresh.addEventListener("click", function () {
+      fetchHostFiles();
+    });
+    el.filesFilterInput.addEventListener("input", renderFilesList);
+    el.filesSaveForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      saveHostFileAs(el.filesSaveInput.value);
     });
 
+    // Dynamic Command Parameter Dialog
+    el.btnCmdClose.addEventListener("click", closeCommandDialog);
+    el.btnCmdCancel.addEventListener("click", closeCommandDialog);
+    el.commandModal.addEventListener("click", function (ev) {
+      if (ev.target === el.commandModal) closeCommandDialog();
+    });
+    el.btnCmdRun.addEventListener("click", runCommandDialog);
+    document.getElementById("cmd-modal-form-wrap").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      runCommandDialog();
+    });
+    el.cmdRawJson.addEventListener("input", function () {
+      appState.dialogRawDirty = true;
+      syncFormFromRawJson();
+    });
+
+    // Command Palette (Ctrl+K)
+    el.btnPaletteClose.addEventListener("click", closePalette);
+    el.paletteModal.addEventListener("click", function (ev) {
+      if (ev.target === el.paletteModal) closePalette();
+    });
+    el.paletteInput.addEventListener("input", function () {
+      appState.paletteSelectedIdx = 0;
+      renderPaletteList();
+    });
+    el.paletteInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        updatePaletteSelection(1);
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        updatePaletteSelection(-1);
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        const chosen = appState.paletteFiltered[appState.paletteSelectedIdx];
+        if (chosen) {
+          closePalette();
+          launchCommand(chosen);
+        }
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        closePalette();
+      }
+    });
+
+    // Agent Controls & Modal
     el.btnApprovalAuto.addEventListener("click", function () {
       appState.agent.approval = "auto";
       renderAgentHeader();
@@ -4062,9 +7050,67 @@ button.success:hover:not(:disabled) {
         });
     });
 
+    // Global keyboard shortcuts
     document.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape" && el.agentModal.classList.contains("open")) {
-        closeAgentModal();
+      const mod = ev.ctrlKey || ev.metaKey;
+      if (mod && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        if (el.paletteModal.classList.contains("open")) {
+          closePalette();
+        } else {
+          openPalette("");
+        }
+        return;
+      }
+      if (mod && ev.key.toLowerCase() === "s") {
+        ev.preventDefault();
+        saveDesign();
+        return;
+      }
+
+      const tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : "";
+      const isEditingText = tag === "input" || tag === "textarea" || tag === "select" || (ev.target && ev.target.isContentEditable);
+      if (mod && !isEditingText && !document.querySelector(".modal-backdrop.open")) {
+        if (ev.key.toLowerCase() === "z" && !ev.shiftKey) {
+          ev.preventDefault();
+          handleMenuAction("edit.undo");
+          return;
+        }
+        if (ev.key.toLowerCase() === "y" || (ev.key.toLowerCase() === "z" && ev.shiftKey)) {
+          ev.preventDefault();
+          handleMenuAction("edit.redo");
+          return;
+        }
+      }
+
+      if (ev.key === "Escape") {
+        if (appState.openMenuName) {
+          closeMenus();
+          return;
+        }
+        if (el.ribbonMorePopover.classList.contains("open")) {
+          closeMorePopover();
+          return;
+        }
+        if (el.paletteModal.classList.contains("open")) {
+          closePalette();
+          return;
+        }
+        if (el.commandModal.classList.contains("open")) {
+          closeCommandDialog();
+          return;
+        }
+        if (el.filesModal.classList.contains("open")) {
+          closeFilesModal();
+          return;
+        }
+        if (el.agentModal.classList.contains("open")) {
+          closeAgentModal();
+          return;
+        }
+        if (el.authModal.classList.contains("open")) {
+          closeAuthModal();
+        }
       }
     });
 
@@ -4092,6 +7138,7 @@ button.success:hover:not(:disabled) {
     try {
       await fetchState(false);
       await Promise.all([
+        fetchCommands().catch(function () {}),
         fetchAgents().catch(function () {}),
         fetchChatHistory().catch(function () {}),
         refreshViewportData()
@@ -4108,8 +7155,10 @@ button.success:hover:not(:disabled) {
   function boot() {
     appState.webglSupported = initWebGL2();
     if (!appState.webglSupported) {
-      el.btnModeWebgl.disabled = true;
-      el.btnModeWebgl.title = "WebGL2 is unavailable in this browser";
+      if (el.menuModeWebgl) {
+        el.menuModeWebgl.disabled = true;
+        el.menuModeWebgl.title = "WebGL2 is unavailable in this browser";
+      }
       setRenderMode("snapshot", true);
       showToast("WebGL2 unavailable — switched to Server Snapshot mode", "");
     } else {
@@ -4117,6 +7166,7 @@ button.success:hover:not(:disabled) {
       scheduleRenderLoop();
     }
 
+    renderRibbon();
     bindViewportControls();
     bindUiActions();
     drawTriad();
