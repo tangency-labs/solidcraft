@@ -1657,7 +1657,25 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
         }
         Kind::OffsetFaces { distance } => {
-            enter |= expr_row(ui, "Distance", distance);
+            if d.editing.is_none() {
+                let tr = solidcraft_ui_text::tr;
+                choice_row(
+                    ui,
+                    tr("ui.face_move_mode"),
+                    "face_move_mode",
+                    &mut d.face_move_mode,
+                    &[tr("ui.face_move_offset"), tr("ui.face_move_translate"), tr("ui.face_move_rotate")],
+                );
+                if d.face_move_mode != 0 {
+                    choice_row(ui, tr("ui.face_move_axis"), "face_move_axis", &mut d.face_move_axis, &["X", "Y", "Z"]);
+                }
+            }
+            if d.face_move_mode == 2 {
+                enter |= expr_row(ui, solidcraft_ui_text::tr("ui.face_move_angle"), &mut d.face_move_angle);
+            } else {
+                enter |= expr_row(ui, "Distance", distance);
+            }
+            ui_kit::options(ui, "move_face_options", &mut [(solidcraft_ui_text::tr("ui.move_face_exact_preview"), &mut d.preview_enabled)]);
         }
         Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
             for (label, v) in ["X Distance", "Y Distance", "Z Distance"].into_iter().zip(translate) {
