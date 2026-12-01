@@ -6975,6 +6975,123 @@ fn a_screenshot_card_hides_the_path_until_details() {
     assert!(h.widget("Result").is_some() && h.widget(path).is_some(), "Details holds the full path");
 }
 
+/// A single standalone `Item::Tool` stays flat without a group toggle header.
+#[test]
+fn a_single_tool_call_stays_flat_without_a_group_header() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let n = h.app.agent_chat.items.len();
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "solo".into(),
+        title: "execute: solid.extrude".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Completed),
+        input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
+        output: None,
+    });
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tools:{n}")).is_none(), "single tool call has no group toggle");
+    assert!(h.widget("1 command").is_none(), "single tool call shows no group count header");
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_some(), "the standalone card is shown");
+    assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
+}
+
+/// A run of two or more consecutive `Item::Tool` calls starts expanded with a group header,
+/// collapses on a single click to show the live count, failure badge, and active command hint,
+/// keeps its collapsed state as more streamed tools arrive, and re-expands on click.
+#[test]
+fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let n = h.app.agent_chat.items.len();
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t1".into(),
+        title: "execute: solid.extrude".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Completed),
+        input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
+        output: None,
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t2".into(),
+        title: "save".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::Failed),
+        input: Some(json!({"path": "/home/me/block.solidcraft"})),
+        output: None,
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t3".into(),
+        title: "mcp__github__create_issue".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+    });
+    h.frames(3);
+
+    // Default expanded: header, failure badge, and all cards are visible.
+    let toggle = handle_at(&format!("agent_chat:tools:{n}")).expect("tool group toggle handle");
+    assert!(h.widget("3 commands").is_some(), "header shows total command count");
+    assert!(h.widget("1 failed").is_some(), "header shows failure badge");
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_some());
+    assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
+    assert!(h.widget("Save block.solidcraft").is_some());
+    assert!(h.widget("mcp__github__create_issue").is_some());
+
+    // Single click on the disclosure toggle collapses the card list while keeping count, failure badge, and active command hint.
+    h.call("ui.click", json!({"x": toggle.x, "y": toggle.y}));
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "cards hide when collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_none());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_none());
+    assert!(h.widget("Extrude Sketch1 by 10 mm").is_none());
+    assert!(h.widget("Save block.solidcraft").is_none());
+    assert!(h.widget("3 commands").is_some(), "collapsed header keeps total command count");
+    assert!(h.widget("1 failed").is_some(), "collapsed header keeps failure badge");
+    assert!(h.widget("mcp__github__create_issue").is_some(), "collapsed header shows active command hint");
+
+    // Streaming another tool item at the end of the run preserves the collapsed state and updates live.
+    if let Item::Tool { status, .. } = &mut h.app.agent_chat.items[n + 2] {
+        *status = Some(ToolStatus::Completed);
+    }
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t4".into(),
+        title: "execute: solid.fillet".into(),
+        kind: String::new(),
+        status: Some(ToolStatus::InProgress),
+        input: Some(json!({"command": "solid.fillet", "params": {"edges": [[0, 0, 0]], "radius": 2}})),
+        output: None,
+    });
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "collapsed state survives streamed tool additions");
+    assert!(h.widget("mcp__github__create_issue").is_none(), "finished tool leaves active hint");
+    assert!(h.widget("4 commands").is_some(), "live command count updates");
+    assert!(h.widget("1 failed").is_some(), "failure count remains");
+    assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some(), "new active tool summary appears in collapsed header");
+
+    // Clicking the header summary text re-expands all tool cards.
+    let header_label = h.widget("4 commands").expect("clickable header count label");
+    h.call("ui.click", json!({"x": header_label[0], "y": header_label[1]}));
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_some());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 3)).is_some());
+    assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
+    assert!(h.widget("Save block.solidcraft").is_some());
+    assert!(h.widget("mcp__github__create_issue").is_some());
+    assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
+}
+
 /// The composer's input box fills its parent composer area on all four sides, in every layout:
 /// the only inset left is the text's own padding inside the box (no second margin around it).
 #[test]

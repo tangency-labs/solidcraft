@@ -2621,23 +2621,35 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     continue;
                 }
                 let cards = chat.items.iter().skip(n).take_while(|next| matches!(next, Item::Tool { .. })).count();
+                let run = &chat.items[n..n + cards];
                 ui_kit::assistant_tool_frame(ui, false, |ui| {
                     ui.spacing_mut().item_spacing.y = Tokens::get().space_2;
-                    for (offset, next) in chat.items.iter().skip(n).take(cards).enumerate() {
-                        if let Item::Tool { title, kind, status, input, output, .. } = next {
-                            let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
-                            let call = ToolCall {
-                                title,
-                                summary: words.as_deref(),
-                                kind,
-                                status: *status,
-                                input: input.as_ref(),
-                                output: output.as_deref(),
-                                stamp: chat.stamp(n + offset),
-                                now,
-                                live: busy,
-                            };
-                            tool_card(ui, n + offset, &call);
+                    let mut open = true;
+                    if cards >= 2 {
+                        let id = Id::unique(("agent_chat_tools", n));
+                        open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+                        if tool_group_header(ui, n, id, open, run, units) {
+                            open = !open;
+                            ui.data_mut(|d| d.insert_temp(id, open));
+                        }
+                    }
+                    if open {
+                        for (offset, next) in run.iter().enumerate() {
+                            if let Item::Tool { title, kind, status, input, output, .. } = next {
+                                let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
+                                let call = ToolCall {
+                                    title,
+                                    summary: words.as_deref(),
+                                    kind,
+                                    status: *status,
+                                    input: input.as_ref(),
+                                    output: output.as_deref(),
+                                    stamp: chat.stamp(n + offset),
+                                    now,
+                                    live: busy,
+                                };
+                                tool_card(ui, n + offset, &call);
+                            }
                         }
                     }
                 });
@@ -3466,6 +3478,88 @@ struct ToolCall<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DETAIL: usize = 8000;
 
+/// Display text for a tool call and whether it should use monospace.
+#[cfg(not(target_arch = "wasm32"))]
+fn tool_label(title: &str, words: Option<&str>) -> (String, bool) {
+    if let Some(words) = words {
+        return (words.to_owned(), false);
+    }
+    let head = title.split_whitespace().next().unwrap_or_default();
+    if crate::agent_label::is_mcp_id(head) {
+        return (crate::agent_label::name(head), false);
+    }
+    (summary::plain_title(title), true)
+}
+
+/// Summary of the currently active command in a collapsed tool run, preferring `InProgress`.
+#[cfg(not(target_arch = "wasm32"))]
+fn active_tool_label(items: &[Item], units: summary::Units<'_>) -> Option<String> {
+    let active = items.iter().find(|item| matches!(item, Item::Tool { status: Some(ToolStatus::InProgress), .. })).or_else(|| {
+        items.iter().find(|item| matches!(item, Item::Tool { status, .. } if !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))))
+    });
+    let Some(Item::Tool { title, input, output, .. }) = active else {
+        return None;
+    };
+    let words = summary::summary(title, input.as_ref(), output.as_deref(), false, units);
+    let (label, _) = tool_label(title, words.as_deref());
+    let compact = compact_text(label.trim(), 60);
+    (!compact.is_empty()).then_some(compact)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn header_click_label(ui: &mut egui::Ui, text: RichText, truncate: bool) -> egui::Response {
+    let mut label = egui::Label::new(text).sense(Sense::click()).selectable(false);
+    if truncate {
+        label = label.truncate();
+    }
+    ui.add(label).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Single-click header for a run of two or more consecutive tool calls; returns whether it toggled.
+#[cfg(not(target_arch = "wasm32"))]
+fn tool_group_header(ui: &mut egui::Ui, n: usize, id: Id, open: bool, items: &[Item], units: summary::Units<'_>) -> bool {
+    let t = Tokens::get();
+    let count = items.len();
+    let failed = items.iter().filter(|item| matches!(item, Item::Tool { status: Some(ToolStatus::Failed), .. })).count();
+    let active = (!open).then(|| active_tool_label(items, units)).flatten();
+    ui.push_id(id, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), Sense::hover());
+            let tip = if open { tr!("ui.agent_chat_tools_hide") } else { tr!("ui.agent_chat_tools_show") };
+            let arrow = ui_kit::disclosure_button_at(ui, rect, open, tip);
+            solidcraft_ui_registry::publish_handle(&format!("agent_chat:tools:{n}"), arrow.rect.center());
+            let count_str = count.to_string();
+            let count_text = if count == 1 {
+                tr!("ui.agent_chat_tools_count_one", count = &count_str)
+            } else {
+                tr!("ui.agent_chat_tools_count_other", count = &count_str)
+            };
+            let mut toggled = arrow.clicked();
+            toggled |= header_click_label(ui, RichText::new(count_text).semibold().color(t.text).size(t.font_caption), false).clicked();
+            if failed > 0 {
+                let failed_str = failed.to_string();
+                let failed_text = if failed == 1 {
+                    tr!("ui.agent_chat_tools_failed_one", count = &failed_str)
+                } else {
+                    tr!("ui.agent_chat_tools_failed_other", count = &failed_str)
+                };
+                toggled |= header_click_label(ui, RichText::new("·").color(t.text_dim).size(t.font_small), false).clicked();
+                toggled |= header_click_label(ui, RichText::new(failed_text).color(t.error).size(t.font_small), false).clicked();
+            }
+            if let Some(active_name) = active {
+                toggled |= header_click_label(ui, RichText::new("·").color(t.text_dim).size(t.font_small), false).clicked();
+                toggled |= header_click_label(ui, RichText::new(&active_name).color(t.text_dim).size(t.font_small), true)
+                    .backing_on_hover_text(&active_name)
+                    .clicked();
+            }
+            toggled
+        })
+        .inner
+    })
+    .inner
+}
+
 /// A tool call as a card: its state and what it did in words on one line (the agent's own title
 /// when there are none); a click on the line unfolds Details, the raw arguments and what it
 /// returned.
@@ -3503,15 +3597,11 @@ fn tool_card(ui: &mut egui::Ui, n: usize, call: &ToolCall) {
                     time_label(ui, n, &call.stamp, call.now);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = match call.summary {
-                        Some(words) => RichText::new(words).size(t.font_caption).color(t.text),
-                        None if crate::agent_label::is_mcp_id(call.title.split_whitespace().next().unwrap_or_default()) => {
-                            RichText::new(crate::agent_label::name(call.title.split_whitespace().next().unwrap_or_default()))
-                                .size(t.font_caption)
-                                .color(t.text)
-                        }
-                        None => RichText::new(summary::plain_title(call.title)).monospace().size(t.font_caption).color(t.text),
-                    };
+                    let (label, monospace) = tool_label(call.title, call.summary);
+                    let mut text = RichText::new(label).size(t.font_caption).color(t.text);
+                    if monospace {
+                        text = text.monospace();
+                    }
                     ui.add(egui::Label::new(text).truncate().selectable(false)).backing_on_hover_text(call.title);
                 });
             });
