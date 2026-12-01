@@ -214,6 +214,17 @@ pub struct FaceExact {
     pub form: Option<Surface>,
 }
 
+/// A held body in its kernel's own serialised form, for the model cache ([`HeldBody::store`]),
+/// which the router tags with the kernel's name. A build reads it back only through that kernel,
+/// and only from the same version of it; any other build replays the design's timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredBody {
+    /// The version of the kernel that wrote it.
+    pub version: String,
+    /// The body as the kernel writes it.
+    pub bytes: Vec<u8>,
+}
+
 /// What kind of curve an edge of a held body runs on ([`HeldCurve::kind`]): the kernel's own
 /// kind for the curve, not its shape (a straight B-spline is a spline).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -325,6 +336,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
     /// the router reads the record's.
     fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        None
+    }
+
+    /// The body in the kernel's own serialised form, for the model cache: what the same version
+    /// of the kernel reads back as this body exactly, its faces, edges and vertices numbered as
+    /// they are. `None`: the router stores the body's record.
+    fn store(&self) -> Option<Result<StoredBody, BackendError>> {
         None
     }
 

@@ -80,6 +80,20 @@ pub fn hold(body: Body) -> Body {
     held
 }
 
+/// The loopback kernel's version, as it tags the bodies it stores
+/// ([`solidcraft_kernel_api::HeldBody::store`]).
+const VERSION: &str = concat!("loopback (solidcraft-kernel ", env!("CARGO_PKG_VERSION"), ")");
+
+/// The body the loopback kernel stored as `stored` ([`HeldBody::store`]: solidcore's native file
+/// of the body it holds), held by it again. `Err` for another version's.
+pub(crate) fn restore(stored: &solidcraft_kernel_api::StoredBody) -> crate::Result<Body> {
+    if stored.version != VERSION {
+        return Err(crate::KernelError::Invalid(format!("native B-rep: a body of {}, not {VERSION}", stored.version)));
+    }
+    let body = crate::native::decode_record_body(&stored.bytes, Body::from_record_unheld)?;
+    Ok(hold(body))
+}
+
 /// A body the loopback kernel holds: solidcore's body, which answers in the record's own
 /// numbering, so nothing is renumbered.
 #[derive(Debug)]
@@ -163,6 +177,11 @@ impl HeldBody for Loopback {
         Some(
             curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))),
         )
+    }
+
+    fn store(&self) -> Option<Result<solidcraft_kernel_api::StoredBody, BackendError>> {
+        let bytes = crate::native::encode_native_body(&self.body).map_err(BackendError::from);
+        Some(bytes.map(|bytes| solidcraft_kernel_api::StoredBody { version: VERSION.to_owned(), bytes }))
     }
 
     fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel_api::FaceExact, BackendError>> {
@@ -340,6 +359,36 @@ mod tests {
         let held = hold(drilled.clone());
         assert_eq!(held.retained_bytes(), drilled.retained_bytes());
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The model cache stores a held body in its kernel's own form, with no record made, and
+    /// reads it back held by that kernel: the same record, colour and size. A body of a kernel
+    /// the build does not have, or of another version of it, is not read (the design replays).
+    #[test]
+    fn a_held_body_is_stored_in_its_kernels_form_and_read_back_held() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap().with_color(Some([0.25, 0.5, 0.75]));
+        let held = hold(drilled.clone());
+        let bytes = crate::encode_native_body(&held).unwrap();
+        assert!(bytes.starts_with(crate::native::HELD_MAGIC));
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        let back = crate::decode_native_body(&bytes).unwrap();
+        assert_eq!(back.held_body().map(|b| b.backend()), Some(BackendId(NAME)));
+        assert_eq!(back.record(), drilled.record());
+        assert_eq!((back.color, back.size), (drilled.color, drilled.size));
+        // A solidcore body's file is as it was.
+        assert_eq!(crate::encode_native_body(&drilled).unwrap(), crate::encode_native_body(&crate::decode_native_body(&crate::encode_native_body(&drilled).unwrap()).unwrap()).unwrap());
+        // Retagged in place, the same length, so the header still reads.
+        let retag = |from: &str, to: &str| {
+            assert_eq!(from.len(), to.len());
+            let at = bytes.windows(from.len()).position(|w| w == from.as_bytes()).unwrap();
+            let mut b = bytes.clone();
+            b.splice(at..at + from.len(), to.bytes());
+            b
+        };
+        assert!(crate::decode_native_body(&retag(NAME, "loopbacc")).is_err(), "another kernel's body");
+        assert!(crate::decode_native_body(&retag(VERSION, &VERSION.replace(')', "]"))).is_err(), "another version's body");
+        assert!(crate::decode_native_body(&retag(VERSION, VERSION)).is_ok());
     }
 
     #[test]

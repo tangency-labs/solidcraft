@@ -947,6 +947,13 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None)))
     }
 
+    /// [`Body::from_record`] as solidcore holds it, whatever kernel the build holds the bodies
+    /// solidcore makes with: what the loopback kernel holds ([`crate::loopback::restore`]).
+    #[cfg(feature = "backend-loopback")]
+    pub(crate) fn from_record_unheld(record: Brep) -> Result<Body> {
+        Ok(Body::bare(solid_record(record)?, None))
+    }
+
     /// The body of SMLib's export of a B-rep (its record, in canonical order). The SMLib body
     /// the export came from is not kept: the export is not exact to the bit (its parameters,
     /// radians, pcurves), so that body measures and operates a little differently from the
