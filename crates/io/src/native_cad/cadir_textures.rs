@@ -30,12 +30,12 @@ const COORDINATES: &str = "st";
 
 /// The texture coordinates of `positions` (in the frame `to_mesh` takes the body's definition
 /// frame to) under `plan`'s projection; `None` when the projection or a point is not finite.
-pub(super) fn coordinates(positions: &[solidcore_record::Vec3], plan: &SurfacePlan, to_mesh: &Mat) -> Option<TextureCoordinates> {
-    let v3 = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+pub(super) fn coordinates(positions: &[solidcraft_kernel::api::record::Vec3], plan: &SurfacePlan, to_mesh: &Mat) -> Option<TextureCoordinates> {
+    let v3 = |a: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(a[0], a[1], a[2]);
     let origin = apply_point(to_mesh, v3(plan.origin));
     let (u, v) = (apply_vector(to_mesh, v3(plan.u)), apply_vector(to_mesh, v3(plan.v)));
     // The projection's own layout maths, written out: no model decision is made here.
-    let dot = |a: solidcore_record::Vec3, b: solidcore_record::Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let dot = |a: solidcraft_kernel::api::record::Vec3, b: solidcraft_kernel::api::record::Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
     let (uu, vv) = (dot(u, u), dot(v, v));
     if !(uu > 0.0 && vv > 0.0 && uu.is_finite() && vv.is_finite()) {
         return None;
@@ -253,7 +253,7 @@ pub(super) fn same(a: &SurfacePlan, b: &SurfacePlan, glass: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
 
     fn plan(flip_v: bool) -> SurfacePlan {
         SurfacePlan {

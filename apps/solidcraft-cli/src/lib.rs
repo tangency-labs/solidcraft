@@ -228,6 +228,38 @@ fn is_cli_name(program: &std::ffi::OsStr) -> bool {
 }
 
 /// Runs the command this process's arguments name, as `solidcraft-cli` does.
+/// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
+/// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
+/// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
+/// kernel with the `kernel-probe` feature, for testing the seam.
+pub fn compiled_kernels() -> Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>> {
+    type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+    #[cfg(feature = "kernel-probe")]
+    let probe: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    #[cfg(not(feature = "kernel-probe"))]
+    let probe: Option<Kernel> = None;
+    probe.into_iter().collect()
+}
+
+/// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
+/// binary picks its kernel. Called once at start by the window and the CLI.
+pub fn install_kernel() -> Option<&'static str> {
+    solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
+}
+
+/// After a run with another kernel registered: every fallback to solidcore it made, and the
+/// records of held bodies read, so no operation ran on solidcore unseen.
+fn report_kernel(kernel: &str) {
+    let fallbacks = solidcraft_engine::kernel::held_kernel::fallbacks();
+    let total: u64 = fallbacks.iter().map(|(_, n)| n).sum();
+    solidcraft_engine::note!("kernel {kernel}: {total} fallback(s) to solidcore");
+    for (what, n) in &fallbacks {
+        solidcraft_engine::note!("  {n:>6}  {what}");
+    }
+    let reads = solidcraft_engine::kernel::record_reads();
+    solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
+}
+
 pub fn run() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
@@ -238,6 +270,7 @@ pub fn run() -> ExitCode {
     logger::init(&mut args);
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    let kernel = install_kernel();
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):
     // record from here, and print the table when the command ends.
     let profiling = match args.first().map(String::as_str) {
@@ -301,6 +334,9 @@ pub fn run() -> ExitCode {
                 solidcraft_engine::note!("warning: SOLIDCRAFT_KERNEL_PROFILE {path}: not written: {e}");
             }
         }
+    }
+    if let Some(kernel) = kernel {
+        report_kernel(kernel);
     }
     // The device that drew this run's pictures closes before the process exits: with it open, a
     // driver's exit handler can crash after the work is done (#19431).

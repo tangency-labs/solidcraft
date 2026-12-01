@@ -70,6 +70,8 @@ pub struct OpenStretch {
     pub t: [f64; 2],
     /// Its two ends on the run.
     pub run: [[f64; 3]; 2],
+    /// The gap at its two ends, taken along the run from the run's own.
+    pub gap: [f64; 2],
 }
 
 impl Body {
@@ -147,33 +149,41 @@ impl Body {
     }
 
     /// The stretches of `run` (another body's contact, from [`Body::edges_on_faces`] or
-    /// [`flush_edges`]) that this body leaves open beside it, `air` that contact's own
-    /// ([`q::open_stretches`]): where this body does not stand on it. All of it when this body
-    /// keeps clear. This body is only read.
+    /// [`flush_edges`], or a stretch of one this gave) that this body leaves open beside it,
+    /// `gap` and `air` that contact's own ([`q::open_stretches`]): where this body does not stand
+    /// on it, with the gap at each stretch's ends. All of it when this body keeps clear. This
+    /// body is only read.
     ///
     /// # Errors
-    /// [`Error::Argument`] for a `tol` that is not finite and positive or a coordinate that is
-    /// not finite; the kernel's error (a run of no length among them).
+    /// [`Error::Argument`] for a `tol` that is not finite and positive or a coordinate or gap
+    /// that is not finite; the kernel's error (a run of no length among them).
     pub fn open_stretches(
         &self,
         run: [[f64; 3]; 2],
+        gap: [f64; 2],
         air: [f64; 3],
         tol: f64,
     ) -> Result<Vec<OpenStretch>> {
         let finite = |p: [f64; 3]| p.iter().all(|x| x.is_finite());
-        if !(tol.is_finite() && tol > 0.0 && run.iter().all(|&p| finite(p)) && finite(air)) {
+        if !(tol.is_finite()
+            && tol > 0.0
+            && run.iter().all(|&p| finite(p))
+            && finite(air)
+            && gap.iter().all(|g| g.is_finite()))
+        {
             return Err(Error::Argument);
         }
         let run = run.map(point);
         let air = point(air);
         let open = with_body("open_stretches", self, |k, b| {
-            q::open_stretches(k, b, run, air, tol).map(Ok)
+            q::open_stretches(k, b, run, gap, air, tol).map(Ok)
         })??;
         Ok(open
             .into_iter()
             .map(|o| OpenStretch {
                 t: o.t,
                 run: o.run.map(array),
+                gap: o.gap,
             })
             .collect())
     }
