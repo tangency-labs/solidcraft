@@ -25,7 +25,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
     let mut held = Vec::new();
     for i in 0..6 {
         let imp = empty();
-        remember_in(&mut cache, (i, 200), false, &imp, false);
+        remember_in(&mut cache, (i, 200, None), false, &imp, false);
         held.push(imp);
     }
     assert_eq!(cache.len(), 6, "all six externally owned imports remain findable");
@@ -34,14 +34,14 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
     }
     drop(held);
     let next = empty();
-    remember_in(&mut cache, (6, 200), false, &next, false);
+    remember_in(&mut cache, (6, 200, None), false, &next, false);
     assert_eq!(cache.len(), 1, "dead weak entries are removed on the next import");
 
     let mut held = Vec::new();
     let mut small_cache = Vec::new();
     for i in 0..6 {
         let imp = empty();
-        remember_in(&mut small_cache, (i, 100), false, &imp, true);
+        remember_in(&mut small_cache, (i, 100, None), false, &imp, true);
         held.push(imp);
     }
     assert_eq!(small_cache.len(), 6, "small imports still owned externally retain their lookups");
@@ -50,7 +50,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
     assert!(small_cache[..2].iter().all(|r| r.import.upgrade().is_none()), "the oldest small imports are released");
     assert!(small_cache[2..].iter().all(|r| r.import.upgrade().is_some()), "the four newest small imports remain cached");
     let seventh = empty();
-    remember_in(&mut small_cache, (6, 100), false, &seventh, true);
+    remember_in(&mut small_cache, (6, 100, None), false, &seventh, true);
     assert_eq!(small_cache.len(), 4, "a new import prunes dead lookups and caps the retained small imports");
     assert_eq!(small_cache.iter().filter(|r| r._small.is_some()).count(), 4);
 }
@@ -6719,9 +6719,9 @@ fn a_heal_stopped_with_one_worker_fails_the_import_uncached() {
         reading.rd.check_outcomes = vec![checks::Outcome::NeedsRepair(failed_as_read())];
         reading.rd.instances = heals.instances;
         reading.rd.uses = heals.uses;
-        (text_key(&text), reading)
+        (text_key(&text, None), reading)
     };
-    let cached = |key: (u64, usize)| RECENT.lock().unwrap().iter().any(|r| r.key == key && r.import.strong_count() > 0);
+    let cached = |key: ImportKey| RECENT.lock().unwrap().iter().any(|r| r.key == key && r.import.strong_count() > 0);
     let (key, read) = reading("stopped heal, one worker");
     let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
@@ -6763,7 +6763,8 @@ fn with_the_heal_preference_off_a_failing_part_stays_as_read() {
             reading.rd.uses = heals.uses;
             reading.finish_shared().expect("read")
         };
-        let cached = |heal: bool| RECENT.lock().unwrap().iter().any(|r| r.key == text_key(&text) && r.heal == heal && r.import.strong_count() > 0);
+        let cached =
+            |heal: bool| RECENT.lock().unwrap().iter().any(|r| r.key == text_key(&text, None) && r.heal == heal && r.import.strong_count() > 0);
         let as_read = read(false);
         let issues = as_read.report.checks.wait().expect("ended");
         assert!(as_read.report.checks.heals().is_none(), "nothing healed");
@@ -8187,6 +8188,27 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
         let m = measure(body).unwrap();
         assert!(rel(m.volume, 12.0 * std::f64::consts::PI) < 1e-6, "shift {shift}: volume {}", m.volume);
     }
+}
+
+/// `body_index` selects one body occurrence: an index past the last is refused, a selection is
+/// cached apart from the whole read, and the selected body is the one the whole read has there.
+#[test]
+fn a_selected_step_body_is_read_alone_and_cached_apart() {
+    let text = step_export(
+        &[&box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap(), &box_solid(Vec3::new(5.0, 0.0, 0.0), Vec3::new(9.0, 2.0, 3.0)).unwrap()],
+        "pair",
+    )
+    .unwrap();
+    assert_ne!(text_key(&text, None), text_key(&text, Some(1)));
+    let whole = step_import_shared(&text).unwrap();
+    assert_eq!(whole.bodies.len(), 2);
+    let second = step_import_selection_shared(&text, Some(1)).unwrap();
+    assert_eq!(second.bodies.len(), 1);
+    let (a, b) = (measure(&whole.bodies[1].body).unwrap(), measure(&second.bodies[0].body).unwrap());
+    assert!((a.volume - b.volume).abs() < 1e-9, "{} {}", a.volume, b.volume);
+    assert!((b.volume - 4.0 * 2.0 * 3.0).abs() < 1e-6, "{}", b.volume);
+    let error = step_import_selection_shared(&text, Some(2)).expect_err("past the last body").to_string();
+    assert!(error.contains("body_index 2") && error.contains("out of range"), "{error}");
 }
 
 /// #21738: a closed shell written consistently, but facing inward (every face's sense and its

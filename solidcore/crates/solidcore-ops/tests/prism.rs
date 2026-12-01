@@ -611,6 +611,60 @@ fn ellipse(c: Vec2, a: f64, b: f64) -> Loop2 {
     }
 }
 
+/// #19690: a 20 x 10 plate at (1, 1) with a half-disc notch of radius 2 in its bottom edge, and
+/// a cubic `d` = 1.76207e-5 long between the notch's end and a vertex of the edge, as a notch
+/// whose wall passes a hair from a spline outline's seam leaves. At the sheet body's own
+/// tolerance, 7.888224e-5 (ten times it is 45 times `d`), the region crossed with a larger
+/// rectangle is the plate less the notch, 200 - 2 pi; the cubic's own bulge, `d^2 / 20`, is
+/// finer than that tolerance. Before, the cubic was split off the outline as a loop of its own
+/// and the boolean refused it.
+#[test]
+fn an_outline_with_a_segment_shorter_than_the_tolerance_crosses_a_region() {
+    all_fixes();
+    let d = 1.762_07e-5;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let (x, y) = (12.0, 1.0);
+    let notched = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(v(1.0, 1.0), v(8.0, 1.0)),
+                Seg2::Arc {
+                    center: v(10.0, 1.0),
+                    radius: 2.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Cubic {
+                    p0: v(x, y),
+                    p1: v(x + d / 3.0, y + d / 10.0),
+                    p2: v(x + d * 2.0 / 3.0, y + d / 10.0),
+                    p3: v(x + d, y),
+                },
+                line(v(x + d, y), v(21.0, 1.0)),
+                line(v(21.0, 1.0), v(21.0, 11.0)),
+                line(v(21.0, 11.0), v(1.0, 11.0)),
+                line(v(1.0, 11.0), v(1.0, 1.0)),
+            ],
+        },
+        holes: vec![],
+    };
+    let panel = rectangle(Vec2::ZERO, v(22.0, 12.0));
+    let exact = 200.0 - 2.0 * PI;
+    let out = planar_regions_boolean(
+        std::slice::from_ref(&notched),
+        std::slice::from_ref(&panel),
+        BooleanOp::Intersect,
+        7.888_224e-5,
+    )
+    .unwrap();
+    assert!(out.len() == 1 && out[0].holes.is_empty(), "{out:?}");
+    assert!(
+        (area(&out[0]) - exact).abs() < 1e-9,
+        "{} vs {exact}",
+        area(&out[0])
+    );
+}
+
 #[test]
 fn free_form_cut_outs_stay_exact_whole_or_cut() {
     all_fixes();

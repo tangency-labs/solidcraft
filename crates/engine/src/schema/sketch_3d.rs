@@ -1,6 +1,6 @@
 //! Contracts and result types for the commands in `cmd/sketch_3d.rs`: `sketch.create3d`,
 //! `sketch.line3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.arc3d`,
-//! `sketch.point3d` and `sketch.move3d`.
+//! `sketch.point3d`, `sketch.move3d` and `sketch.blend_curve3d`.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether the sketch has 3D Sketch on, a wire
@@ -277,6 +277,77 @@ pub struct Move3dParams {
     pub sketch: Option<SketchTarget>,
 }
 
+/// Join an end of one 3D curve to an end of another with one curve that is tangent to both where
+/// it meets them. The ends are those of curves drawn in the 3D sketch (3D Line, 3D Arc, 3D
+/// Spline, 3D Control Point Spline) or of model edges included in it with `sketch.include_3d`.
+/// The new curve is a 3D control point spline of four control points. Needs 3D Sketch on for the
+/// sketch (`sketch.options` with `sketch_3d: true`). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = blend_ends_required)]
+pub struct BlendCurve3dParams {
+    // Optional in the type and required in the schema, as `Line3dParams::points`.
+    /// The end the new curve starts on: a 3D curve's id and `.start` or `.end`, such as `w1.end`.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CurveEnd")]
+    pub a: Option<CurveEnd>,
+    /// The end the new curve ends on, named the same way, such as `w2.start`.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CurveEnd")]
+    pub b: Option<CurveEnd>,
+    /// The sketch the curves are in: its feature id or its name. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+/// What `sketch.blend_curve3d` says of an `a` or `b` that names no curve end.
+pub const CURVE_END_MUST: &str = "must be an end of a 3D curve, such as `w1.end` or `w2.start`";
+
+/// An end of a 3D sketch curve as `sketch.blend_curve3d` takes it: the curve's id, then `.start`
+/// or `.end`. Whether the sketch has that curve is the handler's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveEnd {
+    /// The curve's id.
+    pub curve: String,
+    /// Whether the end is where the curve ends, not where it starts.
+    pub at_end: bool,
+}
+
+impl CurveEnd {
+    /// The end `v` names, when it is text of that form.
+    pub fn read(v: &Value) -> Option<CurveEnd> {
+        let (curve, role) = v.as_str()?.rsplit_once('.')?;
+        let at_end = match role {
+            "start" => false,
+            "end" => true,
+            _ => return None,
+        };
+        (!curve.is_empty() && curve.len() <= 512).then(|| CurveEnd { curve: curve.to_string(), at_end })
+    }
+}
+
+impl<'de> Deserialize<'de> for CurveEnd {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        CurveEnd::read(&Value::deserialize(d)?).ok_or_else(|| D::Error::custom(CURVE_END_MUST))
+    }
+}
+
+impl JsonSchema for CurveEnd {
+    fn schema_name() -> Cow<'static, str> {
+        "CurveEnd".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "pattern": "^.+\\.(start|end)$", "maxLength": 518})
+    }
+}
+
+fn blend_ends_required(schema: &mut Schema) {
+    require(schema, "a");
+    require(schema, "b");
+}
+
 /// A key that, once given (`null` included), must parse as `T`, as the handlers read it.
 fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
@@ -535,8 +606,8 @@ impl JsonSchema for FitIndex {
     }
 }
 
-/// What `sketch.line3d`, `sketch.spline3d`, `sketch.spline3d.control_point` and `sketch.arc3d`
-/// return.
+/// What `sketch.line3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.arc3d` and
+/// `sketch.blend_curve3d` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Curves3dResult {
     /// The ids of the curves drawn: one per segment for a line, one for a spline or an arc.
