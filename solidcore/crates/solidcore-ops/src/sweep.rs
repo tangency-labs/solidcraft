@@ -97,6 +97,7 @@ use crate::{Error, Result};
 type Out<T> = std::result::Result<T, Error>;
 
 pub mod birail;
+pub mod centerline;
 pub mod controlled;
 pub mod railed;
 mod record;

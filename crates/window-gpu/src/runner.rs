@@ -252,6 +252,33 @@ struct Viewport {
     /// The window opens hidden and is shown after its first frame is painted, as eframe does, so
     /// it never shows blank, and AccessKit can attach to it before it shows.
     show_after_paint: bool,
+    /// The pointer its last UI pass asked for, kept through logic passes.
+    pointer: Pointer,
+}
+
+/// The pointer a window's widgets asked for: an icon, or a picture of its own.
+#[derive(Clone, Default)]
+struct Pointer {
+    icon: egui::CursorIcon,
+    image: Option<egui::CustomCursorImage>,
+}
+
+impl Pointer {
+    fn of(output: &egui::PlatformOutput) -> Self {
+        Self { icon: output.cursor_icon, image: output.cursor_image.clone() }
+    }
+}
+
+/// A logic pass's output for a window whose last UI pass asked for `pointer`. A logic pass draws
+/// no widgets, so its output asks for the arrow. Applied as it is, every control request (each
+/// connected MCP server sends one twice a second, and an agent at work many more) turned the
+/// pointer over a text box or a button into the arrow until the next frame, so it flickered. The
+/// window keeps the pointer of its last UI pass; the logic pass's commands (copying, opening a
+/// link) still go through. The input method is kept by the app's own logic (#24656).
+fn keep_pointer(mut output: egui::PlatformOutput, pointer: &Pointer) -> egui::PlatformOutput {
+    output.cursor_icon = pointer.icon;
+    output.cursor_image = pointer.image.clone();
+    output
 }
 
 impl Viewport {
@@ -269,6 +296,7 @@ impl Viewport {
             pending_delta: Default::default(),
             repaint_at: Some(Instant::now()),
             show_after_paint: false,
+            pointer: Pointer::default(),
         }
     }
 
@@ -489,6 +517,7 @@ impl Shared {
         if let Some(viewport) = self.viewports.get_mut(&id) {
             viewport.info.events.clear();
             viewport.pending_delta.append(textures_delta);
+            viewport.pointer = Pointer::of(&platform_output);
             if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut()) {
                 match event_loop {
                     Some(event_loop) => state.handle_platform_output_with_event_loop(&window, event_loop, platform_output),
@@ -728,7 +757,7 @@ impl Runner<'_> {
         if let Some(viewport) = shared.viewports.get_mut(&ViewportId::ROOT)
             && let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
         {
-            state.handle_platform_output_with_event_loop(&window, event_loop, output.platform_output);
+            state.handle_platform_output_with_event_loop(&window, event_loop, keep_pointer(output.platform_output, &viewport.pointer));
         }
         for (id, commands) in output.viewport_commands {
             let ctx = shared.ctx.clone();
@@ -1138,6 +1167,37 @@ mod tests {
         assert_eq!(throttled_repaint_at(now, asked, false), asked, "a visible window keeps its time");
         let later = now + Duration::from_millis(500);
         assert_eq!(throttled_repaint_at(now, later, true), later, "a later request stays later");
+    }
+
+    /// The UI pass of a window showing a text box.
+    fn text_box_pass(ctx: &egui::Context, events: Vec<egui::Event>) -> (egui::FullOutput, egui::Rect) {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() };
+        let mut text = String::new();
+        let mut rect = egui::Rect::NOTHING;
+        let output = ctx.run_ui(raw, |ui| rect = ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("text box"))).rect);
+        (output, rect)
+    }
+
+    /// The pointer over the Assistant's text box, or a field of the Add agent dialog, flickered
+    /// between the text cursor and the arrow while AI apps were connected: each control request
+    /// runs a logic pass, whose output asks for the arrow. The window keeps the pointer of its
+    /// last UI pass, and the logic pass's own commands still go through.
+    #[test]
+    fn a_logic_pass_keeps_the_pointer_of_the_last_ui_pass() {
+        let ctx = egui::Context::default();
+        let (_, rect) = text_box_pass(&ctx, Vec::new());
+        let _ = text_box_pass(&ctx, vec![egui::Event::PointerMoved(rect.center())]);
+        let (ui, _) = text_box_pass(&ctx, Vec::new());
+        assert_eq!(ui.platform_output.cursor_icon, egui::CursorIcon::Text, "the text cursor over the text box");
+        let pointer = super::Pointer::of(&ui.platform_output);
+
+        let logic = ctx.run_logic(&egui::RawInput::default(), |ctx| ctx.copy_text("copied".into()));
+        assert_eq!(logic.platform_output.cursor_icon, egui::CursorIcon::Default, "a logic pass alone asks for the arrow");
+
+        let applied = super::keep_pointer(logic.platform_output, &pointer);
+        assert_eq!(applied.cursor_icon, egui::CursorIcon::Text, "the pointer stays the text cursor");
+        assert_eq!(applied.commands, vec![egui::OutputCommand::CopyText("copied".into())], "the logic pass's copy still happens");
     }
 
     #[test]

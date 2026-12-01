@@ -11,6 +11,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-solidcore-record = { workspace = true }
 solidcraft-kernel = { workspace = true }
 thiserror = { workspace = true }

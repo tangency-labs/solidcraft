@@ -33,6 +33,9 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
 }
 
 fn primitive(p: &Primitive) -> Result<Body> {
+    if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
+        return Ok(Body::held(held));
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
         let named =
@@ -200,6 +203,9 @@ fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: 
 /// everything or an intersection of disjoint bodies. The result carries its exact history
 /// ([`Body::history`]) over the operands `[a, b]` where the kernel reports it.
 pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    if let Some(made) = held_boolean(a, b, op) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Boolean, &[a, b], |k, f| match f {
         [fa, fb] => k.boolean(fa, fb, op),
@@ -212,10 +218,71 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// A body the registered kernel ([`super::held_kernel`]) makes from profiles alone (a sweep, a
+/// loft), held by it, with its history renumbered and checked over no operands. `None` when no
+/// kernel is registered or it does not take the operation: solidcore runs it.
+fn held_make(
+    op: OpKind,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+    ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Body>> {
+    let made = super::held_kernel::run(op.name(), ask)?;
+    let result = Body::held(made);
+    Some(match result.kernel_history(Some(&[])) {
+        Some(Ok(history)) => result.with_history(history, &[]),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    })
+}
+
+/// `op` on a body the registered kernel holds ([`super::held_kernel`]), made by that kernel and
+/// held by it, with its history renumbered and checked over `[body]`. `None` when no kernel is
+/// registered, it does not hold the body, or it does not take the operation: solidcore runs it.
+fn held_one(
+    body: &Body,
+    op: OpKind,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &dyn solidcraft_kernel_api::HeldBody,
+    ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Body>> {
+    let held = body.held_body()?;
+    let made = super::held_kernel::run(op.name(), |k| if held.backend() == k.backend() { ask(k, held) } else { None })?;
+    let result = Body::held(made);
+    Some(match result.kernel_history(Some(&[body])) {
+        Some(Ok(history)) => result.with_history(history, &[body]),
+        Some(Err(e)) => Err(e),
+        None => Ok(result),
+    })
+}
+
+/// The boolean of two bodies the registered kernel holds ([`super::held_kernel`]), made by that
+/// kernel and held by it, with its history renumbered and checked over `[a, b]`. `None` when no
+/// kernel is registered, it does not hold both bodies, or it does not take the boolean: solidcore
+/// runs it then.
+fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    let (ha, hb) = (a.held_body()?, b.held_body()?);
+    let made = super::held_kernel::run(OpKind::Boolean.name(), |k| {
+        let ours = |h: &dyn solidcraft_kernel_api::HeldBody| h.backend() == k.backend();
+        if ours(ha) && ours(hb) { k.boolean(ha, hb, op) } else { None }
+    })?;
+    let Some(made) = made else { return Some(Ok(None)) };
+    let body = Body::held(made);
+    Some(match body.kernel_history(Some(&[a, b])) {
+        Some(Ok(history)) => body.with_history(history, &[a, b]).map(Some),
+        Some(Err(e)) => Err(e),
+        None => Ok(Some(body)),
+    })
+}
+
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
 /// faces around the edges is refused with [`crate::KernelError::TooLarge`] ([`crate::fillet_max`]
 /// finds the largest that works).
 pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet(h, edges, radius, FilletTurn::Mitre)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Fillet, &[body], |k, f| match f {
         [fb] => k.fillet(fb, edges, radius, FilletTurn::Mitre).map(Some),
@@ -297,6 +364,9 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
 
 /// An equal chamfer of the edges nearest to the given points.
 pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer(h, edges, distance)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Chamfer, &[body], |k, f| match f {
         [fb] => k.chamfer(fb, edges, distance).map(Some),
@@ -319,6 +389,9 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
 
 /// The body hollowed to `thickness`, open at the faces nearest `open`.
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    if let Some(made) = held_one(b, OpKind::Shell, |k, h| k.shell(h, open, thickness)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Shell, &[b], |k, f| match f {
         [fb] => k.shell(fb, open, thickness).map(Some),
@@ -484,6 +557,9 @@ pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> 
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
 pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl) -> Result<Body> {
     let (path, options) = (crate::sweep_api::spans(path), crate::sweep_api::options(ctl));
+    if let Some(made) = held_make(OpKind::Sweep, |k| k.sweep(plane, region, &path, &options)) {
+        return made;
+    }
     match which(OpKind::Sweep) {
         Which::Solidcore => Solidcore.sweep(plane, region, &path, &options),
     }
@@ -537,6 +613,9 @@ pub fn loft(sections: &[(Plane, Loop2)]) -> Result<Body> {
 /// every section's curve), `fit` saying how they reshape the sections between. Without rails,
 /// the plain loft.
 pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+    if let Some(made) = held_make(OpKind::Loft, |k| k.loft(sections, rails, fit)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run_each(
         &crate::backend::Occt,

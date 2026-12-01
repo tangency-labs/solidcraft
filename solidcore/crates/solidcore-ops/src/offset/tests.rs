@@ -3375,6 +3375,33 @@ fn the_offset_refusals_are_typed() {
         }
     );
     assert_eq!(super::status(up(1001), &none), Error::Status(1001));
+    // a face's surface the offset cannot extend, by its refusal, with the longest extension
+    // the kernel names (#18802), no longer a bare status
+    let not_extended = |distance| SolidError::ExtendRefused {
+        operation: "test",
+        refusal: solidcore::surface::extend::ExtendRefusal::WeightVanishes,
+        distance,
+    };
+    for largest in [None, Some(0.25)] {
+        assert_eq!(
+            super::status(not_extended(largest), &none),
+            Error::OffsetRefused {
+                face: None,
+                why: crate::OffsetRefusal::NotExtended {
+                    refusal: solidcore::surface::extend::ExtendRefusal::WeightVanishes,
+                    largest,
+                },
+            }
+        );
+        // the refusal SolidCraft's fillets also read stays as it was
+        assert_eq!(super::refusal(&not_extended(largest)), None);
+    }
+    assert_eq!(
+        super::status(not_extended(Some(0.25)), &none).to_string(),
+        "the offset is refused: a face's surface cannot be extended past its edges as far as \
+         the faces beside it need to meet it: a weight of its B-spline would not stay \
+         positive; an extension of 0.2500 works"
+    );
 }
 
 /// Each of the kernel's other offset refusals as [`Error::OffsetRefused`] (#14783): its reason,
@@ -5967,6 +5994,117 @@ fn shell_of_g2_corner_names_largest_wall() {
             );
         }
         other => panic!("expected WallFolds naming the largest wall, got {other:?}"),
+    }
+}
+
+/// The closed periodic cubic through `q` in z = 0, uniform in its parameter: its control
+/// points P solve (P[i-1] + 4 P[i] + P[i+1]) / 6 = q[i] (Jacobi, the system diagonally
+/// dominant), written as one clamped cubic of its Bezier pieces (each piece's points the
+/// B-spline's 1-4-1 and 2-1 averages, every inner knot triple).
+fn closed_spline_through(q: &[[f64; 2]]) -> Vec<crate::sweep::Curve> {
+    let n = q.len();
+    let mut p = q.to_vec();
+    for _ in 0..200 {
+        p = (0..n)
+            .map(|i| {
+                let (a, b) = (p[(i + n - 1) % n], p[(i + 1) % n]);
+                let solve = |c: usize| (6.0 * q[i][c] - a[c] - b[c]) / 4.0;
+                [solve(0), solve(1)]
+            })
+            .collect();
+    }
+    let at = |i: usize| p[i % n];
+    let mut points = Vec::new();
+    let mut knots = vec![0.0; 4];
+    for i in 0..n {
+        let (a, b, c, d) = (at(i + n - 1), at(i), at(i + 1), at(i + 2));
+        let mix = |w: [f64; 4]| {
+            let x = (w[0] * a[0] + w[1] * b[0] + w[2] * c[0] + w[3] * d[0]) / 6.0;
+            let y = (w[0] * a[1] + w[1] * b[1] + w[2] * c[1] + w[3] * d[1]) / 6.0;
+            [x, y, 0.0, 1.0]
+        };
+        if i == 0 {
+            points.push(mix([1.0, 4.0, 1.0, 0.0]));
+        }
+        points.push(mix([0.0, 4.0, 2.0, 0.0]));
+        points.push(mix([0.0, 2.0, 4.0, 0.0]));
+        points.push(mix([0.0, 1.0, 4.0, 1.0]));
+        let end = if i + 1 == n { 4 } else { 3 };
+        knots.extend(std::iter::repeat_n((i + 1) as f64, end));
+    }
+    vec![crate::sweep::Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }]
+}
+
+/// solidcraft#18802, stress-corpus S7550: a 25 mm extrusion of the closed spline through
+/// (30, 0), (22.7, 15.1), (0, 18), (-22.7, 15.1), (-30, 0), (-19.7, -13.1), (0, -22),
+/// (19.7, -13.1), a 3.8 x 3.8 mm notch 12.5 mm deep centred on the top rim at (0, 18), the
+/// top face's outer loop rounded 2.2 mm, then a closed shell with 1.9 mm walls. The shell
+/// builds a closed solid, or its refusal names the cause; it never ends in a bare status.
+#[test]
+fn a_closed_shell_of_a_rounded_notched_spline_prism_names_its_refusal() {
+    all_fixes();
+    let outline = closed_spline_through(&[
+        [30.0, 0.0],
+        [22.7, 15.1],
+        [0.0, 18.0],
+        [-22.7, 15.1],
+        [-30.0, 0.0],
+        [-19.7, -13.1],
+        [0.0, -22.0],
+        [19.7, -13.1],
+    ]);
+    let prism = crate::sweep::extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        25.0,
+        0.0,
+        crate::sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let notch = make_box([-1.9, 16.1, 12.5], [3.8, 3.8, 12.5]).unwrap();
+    let b = crate::boolean::boolean(prism, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    // the top face's outer loop: the spline's rim and the notch's three top edges
+    let rim = [
+        edge_at(&b, [-30.0, 0.0, 25.0]),
+        edge_at(&b, [1.9, 17.0, 25.0]),
+        edge_at(&b, [-1.9, 17.0, 25.0]),
+        edge_at(&b, [0.0, 16.1, 25.0]),
+    ];
+    blend(&b, Blend::Round, &rim, &[2.2; 4], &[], Corners::Filled).unwrap();
+    let solid = volume(&b);
+    let o = order(&b);
+    match shell(&b, &o, &[], -1.9) {
+        Ok(()) => {
+            assert!(b.is_manifold_solid().unwrap());
+            assert!(
+                volume(&b) > 0.0 && volume(&b) < solid,
+                "{} {solid}",
+                volume(&b)
+            );
+        }
+        // a refusal by name, not a bare status, a defect or a failed check
+        Err(e) => assert!(
+            matches!(
+                e,
+                Error::OffsetRefused { ref why, .. }
+                    if !matches!(
+                        why,
+                        crate::OffsetRefusal::Phrase { defect: true, .. }
+                            | crate::OffsetRefusal::Unsound { .. }
+                    )
+            ) || matches!(
+                e,
+                Error::WallFolds { .. } | Error::WallsTouch | Error::NoRoom
+            ),
+            "the refusal names no cause: {e:?}"
+        ),
     }
 }
 

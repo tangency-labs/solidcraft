@@ -3160,6 +3160,70 @@ mod tests {
         }
     }
 
+    /// A flat patch whose outline has a half circle: the 10 x 10 square with a half disc of radius 5
+    /// on its top side (the arc from (10, 10) over (5, 15) to (0, 10)). Thickened 2 (and half each
+    /// way), the solid is the prism of that outline, not of the chord polygon the arc spans.
+    /// Area A = 100 + 12.5 pi; volume = 2 A = 278.5398; centre of mass y = (100 * 5 + 12.5 pi *
+    /// (10 + 4 * 5 / (3 pi))) / A = 7.0082; surface = 2 A + 2 * (30 + 5 pi) = 369.9557 (two caps and
+    /// the walls, perimeter 30 + 5 pi); six faces (two caps, three line walls, one arc wall).
+    #[test]
+    fn thicken_a_patch_with_a_half_circle_edge_keeps_the_arc() {
+        use std::f64::consts::PI;
+        let (a, b, c) = (Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0));
+        let origin = Vec2::new(0.0, 0.0);
+        let segs = vec![
+            Seg2::Line { a: origin, b: a },
+            Seg2::Line { a, b },
+            Seg2::Arc { center: Vec2::new(5.0, 10.0), radius: 5.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: c, b: origin },
+        ];
+        let patch = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: Vec::new() }).unwrap();
+        let area = 100.0 + 12.5 * PI;
+        let cy = (100.0 * 5.0 + 12.5 * PI * (10.0 + 20.0 / (3.0 * PI))) / area;
+        for (symmetric, z0, z1) in [(true, -1.0, 1.0), (false, 0.0, 2.0)] {
+            let what = format!("symmetric {symmetric}");
+            let t = thicken(&patch, 2.0, symmetric).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(t.face_count(), 6, "{what}");
+            assert!(t.validity().is_empty(), "{what}: {:?}", t.validity());
+            let m = measure(&t).unwrap();
+            assert!(rel(m.volume, 2.0 * area) < 1e-9, "{what}: volume {} vs {}", m.volume, 2.0 * area);
+            assert!(rel(m.area, 2.0 * area + 2.0 * (30.0 + 5.0 * PI)) < 1e-9, "{what}: area {}", m.area);
+            assert!((m.centroid.y - cy).abs() < 1e-6 && (m.centroid.z - 0.5 * (z0 + z1)).abs() < 1e-9, "{what}: {:?}", m.centroid);
+            assert!(
+                (m.bbox.max.y - 15.0).abs() < 1e-6 && (m.bbox.min.z - z0).abs() < 1e-9 && (m.bbox.max.z - z1).abs() < 1e-9,
+                "{what}: {:?}",
+                m.bbox
+            );
+        }
+    }
+
+    /// A half-disc sector: radius 5, the arc of sweep pi from (5, 0) over (0, 5) to (-5, 0), closed by
+    /// the diameter through the centre. Area A = 12.5 pi = 39.2699. Thickened by t (one side, either
+    /// way, or half each way) the solid is the prism of the sector, volume t * A: 2 A = 78.5398 for 2
+    /// and 1e-3 A = 0.0392699 for 1e-3. Each variant is that volume or refused in words, never a
+    /// different volume reported valid.
+    #[test]
+    fn thicken_a_half_disc_sector_is_its_prism_or_refused() {
+        use std::f64::consts::PI;
+        let segs = vec![
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(-5.0, 0.0), b: Vec2::new(5.0, 0.0) },
+        ];
+        let patch = patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: Vec::new() }).unwrap();
+        let area = 12.5 * PI;
+        for (t, symmetric) in [(2.0, true), (2.0, false), (-2.0, false), (1e-3, true)] {
+            let what = format!("thickness {t} symmetric {symmetric}");
+            match thicken(&patch, t, symmetric) {
+                Err(e) => assert!(!e.to_string().is_empty(), "{what}: refused without words"),
+                Ok(body) => {
+                    assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+                    let m = measure(&body).unwrap();
+                    assert!(rel(m.volume, t.abs() * area) < 1e-9, "{what}: volume {} vs {}", m.volume, t.abs() * area);
+                }
+            }
+        }
+    }
+
     /// A saddle B-spline patch thickened by 1.5 holds the volume its offsets sweep: by Steiner,
     /// the offset's area is quadratic in the distance, so Simpson's rule over sampled offsets
     /// (Offset Surface at 0, ¾ and 1.5) is exact.
