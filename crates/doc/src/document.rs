@@ -6296,6 +6296,12 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
+        for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
+            if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {
+                c.plane.clone_from(&now.plane);
+            }
+        }
         (expected == *self).then_some((old, new))
     }
 
