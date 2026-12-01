@@ -10065,8 +10065,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
         .add_feature(
             FeatureKind::Loft {
                 sections: vec![
-                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None },
-                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None },
+                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default() },
+                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default() },
                 ],
                 operation: Operation::NewBody,
                 targets: Vec::new(),

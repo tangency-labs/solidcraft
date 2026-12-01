@@ -26,6 +26,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 mod build;
+pub mod cam;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -445,6 +446,7 @@ pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::half_space;
+pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
 pub use ops::place_matrix;
@@ -534,6 +536,7 @@ pub use route::hole_stacks;
 pub use route::loft;
 pub use route::loft_regions;
 pub use route::loft_to_point;
+pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::member_along;
@@ -601,6 +604,8 @@ pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
+pub use solidcore_ops::section_reach as section;
+pub use solidcore_ops::section_reach::{box_reach, hatch_origin};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
@@ -1063,7 +1068,9 @@ mod trimmed_face_mesh_tests;
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
 
-/// The selected geometry backend for this process, including the opt-in measurement backend.
+/// The selected geometry backend for this process, including the opt-in measurement backend and
+/// the loopback (`SOLIDCRAFT_KERNEL=loopback`): its bodies are stored in its own form, so the
+/// caches it writes are its own, never solidcore's.
 pub fn active_backend() -> &'static str {
     #[cfg(feature = "backend-occt")]
     {
@@ -1071,6 +1078,10 @@ pub fn active_backend() -> &'static str {
     }
     #[cfg(not(feature = "backend-occt"))]
     {
+        #[cfg(feature = "backend-loopback")]
+        if loopback::on() {
+            return loopback::NAME;
+        }
         "solidcore"
     }
 }
@@ -1084,7 +1095,7 @@ pub fn persistent_cache_backend() -> Option<&'static str> {
     }
     #[cfg(not(feature = "backend-occt"))]
     {
-        Some("solidcore")
+        Some(active_backend())
     }
 }
 

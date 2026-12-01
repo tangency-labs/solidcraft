@@ -819,19 +819,38 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     true
 }
 
+/// How long after a middle release a plain Paste still counts as the browser's PRIMARY paste.
+const MIDDLE_PASTE_WINDOW: f64 = 0.3;
+
 /// The frame's Copy, Cut and Paste events (and Ctrl+C / Ctrl+X / Ctrl+V sent as key presses), plus any
 /// clipboard text a menu's Copy left. Called by the global shortcuts when no text field has the
 /// keyboard.
 pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
-    let (copies, cuts, pastes, shift, pointer) = ctx.input(|i| {
+    let release_id = egui::Id::unique("edit_clipboard_middle_release");
+    let last_release = ctx.data(|d| d.get_temp::<f64>(release_id));
+    let (copies, cuts, pastes, shift, pointer, release) = ctx.input(|i| {
         let mut copies = 0;
         let mut cuts = 0;
         let mut pastes = 0;
         // Firefox on Linux sends primary-selection Paste events during middle-click navigation.
         // Include release frames and clicks completed within one frame; explicit Ctrl/Cmd+V still works.
+        // The web runner paints a frame on pointerup, so the browser's paste that follows mouseup
+        // arrives in a later frame: a plain Paste just after a middle release is navigation too.
+        let after_release = !i.modifiers.command && last_release.is_some_and(|t| (0.0..MIDDLE_PASTE_WINDOW).contains(&(i.time - t)));
         let middle_navigation = i.pointer.button_down(egui::PointerButton::Middle)
             || i.pointer.button_pressed(egui::PointerButton::Middle)
-            || i.pointer.button_released(egui::PointerButton::Middle);
+            || i.pointer.button_released(egui::PointerButton::Middle)
+            || after_release;
+        let released = i.pointer.button_released(egui::PointerButton::Middle);
+        let pasted = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+        // One click sends one PRIMARY paste: forget the release once it is used or too old.
+        let release = if released && !pasted {
+            Some(i.time)
+        } else if pasted || !after_release {
+            None
+        } else {
+            last_release
+        };
         for e in &i.events {
             match e {
                 egui::Event::Copy => copies += 1,
@@ -848,7 +867,14 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         // The window system's paste event carries no keys: Shift held makes it Ctrl+Shift+V.
-        (copies, cuts, pastes, i.modifiers.shift, i.pointer.latest_pos())
+        (copies, cuts, pastes, i.modifiers.shift, i.pointer.latest_pos(), release)
+    });
+    ctx.data_mut(|d| {
+        if let Some(t) = release {
+            d.insert_temp(release_id, t);
+        } else {
+            d.remove::<f64>(release_id);
+        }
     });
     if copies > 0 {
         copy(app);

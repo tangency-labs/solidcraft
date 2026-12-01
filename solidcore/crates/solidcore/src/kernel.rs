@@ -289,6 +289,7 @@ pub struct WorkCounters {
     fitted_trim_bisections: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
+    band_pairs_sampled: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
     apart_unions: Cell<u64>,
@@ -722,6 +723,15 @@ impl WorkCounters {
         self.band_edge_solves.get()
     }
 
+    /// Pairs of rails of two blends on one face whose points the band check samples to learn
+    /// whether one rail lies in the other's band
+    /// (`blend::fillet_executive::session::SessionObjects::geometry_bands_clear_other_rails`):
+    /// those its boxes do not prove apart. Not the fork's (#13611).
+    #[must_use]
+    pub fn band_pairs_sampled(&self) -> u64 {
+        self.band_pairs_sampled.get()
+    }
+
     /// Shells made of a whole body (`offset::offset_executive::p2::shell_brep_simple`), built
     /// or refused: an inward shell refused for a thin feature makes one more for each step
     /// that takes features off (`offset::thin_features`), each as costly as the first. Not
@@ -832,6 +842,7 @@ impl WorkCounters {
         self.fitted_trim_bisections.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
+        self.band_pairs_sampled.set(0);
         self.shells.set(0);
         self.booleans.set(0);
         self.apart_unions.set(0);
@@ -869,6 +880,12 @@ impl WorkCounters {
     pub(crate) fn add_band_edge_solve(&self) {
         self.band_edge_solves
             .set(self.band_edge_solves.get().saturating_add(1));
+    }
+
+    /// Counts one pair of rails the band check samples.
+    pub(crate) fn add_band_pair_sampled(&self) {
+        self.band_pairs_sampled
+            .set(self.band_pairs_sampled.get().saturating_add(1));
     }
 
     /// Counts one shell of a whole body.

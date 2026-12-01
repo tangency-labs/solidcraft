@@ -918,8 +918,9 @@ fn is_tube_refusal(e: &SolidError) -> bool {
 /// side the offset moves it to, for [`OffsetFailure::Collapses`]: the one
 /// [`crate::offset::construction::sheets::proved_singular`] finds over the face's parameter
 /// box, on the face's own surface displaced by `displacement` along its NURB normal (the
-/// signed distance its collapse test offset it by, recorded with the collapsed face). That
-/// radius is attained but sampled (a grid and a pattern search), not a certified minimum,
+/// signed distance its collapse test offset it by, recorded with the collapsed face); a
+/// sphere's is its radius, read from its definition. The radius found on a NURB
+/// is attained but sampled (a grid and a pattern search), not a certified minimum,
 /// and it is only reported: the refusal itself rests on the collapse test. A face without a
 /// recorded displacement, or that the proof finds nothing on or fails on (no surface, no
 /// NURB, a radius it does not reach, an error), reports `|distance|`: its collapse test
@@ -942,6 +943,11 @@ fn collapsed_face_radius(
         let Some(surface) = original.face(face)?.surface.as_ref() else {
             return Ok(None);
         };
+        // a sphere's radius of curvature is its radius everywhere, by its definition: the
+        // search below samples its net, whose normal vanishes at the poles
+        if let crate::surface::surface::SurfaceKind::Sphere(sphere) = surface.kind() {
+            return Ok(Some(sphere.radius));
+        }
         let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, surface)? else {
             return Ok(None);
         };
@@ -956,6 +962,39 @@ fn collapsed_face_radius(
         )
     };
     proved().ok().flatten().unwrap_or_else(|| distance.abs())
+}
+
+/// Not upstream (WR-346): the extended offset's refusal of collapsed face `face`, whose
+/// offset by `distance` is no surface and which the offset cannot close across:
+/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports.
+fn collapses(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    distance: f64,
+    displacement: Option<f64>,
+) -> SolidError {
+    let radius = collapsed_face_radius(kernel, original, face, distance, displacement);
+    Failure::new(
+        OP_EXTENDED,
+        OffsetFailure::Collapses {
+            face,
+            distance,
+            radius,
+        },
+    )
+    .into_error()
+}
+
+/// Not upstream (solidcraft#13704): whether `face` has an open edge, one no other face
+/// shares (a lamina edge, [`eu::edge_is_lamina`]): only a sheet's face has one.
+fn face_has_lamina_edge(original: &Brep, face: FaceId) -> Result<bool> {
+    for edge in crate::topology::face::p4::edges(original, face, None, false, None)? {
+        if eu::edge_is_lamina(original, edge)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#20961): a face's place in its surface's parameters, for the fold test of
@@ -1954,17 +1993,7 @@ impl OffsetExecutive {
                         .iter()
                         .find(|&&(f, _)| f == face)
                         .map(|&(_, d)| d);
-                    let radius =
-                        collapsed_face_radius(kernel, original, face, distance, displacement);
-                    return Err(Failure::new(
-                        OP_EXTENDED,
-                        OffsetFailure::Collapses {
-                            face,
-                            distance,
-                            radius,
-                        },
-                    )
-                    .into_error());
+                    return Err(collapses(kernel, original, face, distance, displacement));
                 }
             }
 
@@ -2590,8 +2619,24 @@ impl OffsetExecutive {
             } else {
                 1.0
             };
-            self.collapsed_displacements
-                .push((id, sense * self.offset_distance()));
+            let displacement = sense * self.offset_distance();
+            // Not upstream (solidcraft#13704): a sheet's collapsed face with an open edge (a
+            // bend thickened to its axis or past it, a half sphere to its centre) has no
+            // offset edge to rule that edge's side wall to, and no neighbour to mate across
+            // it there: the thickened sheet would be left open along it. Refused for its
+            // cause, as an unbridged collapsed face is in `do_extended_offset`. The distance
+            // it names is the one asked for: negative, as this is an inset, where the
+            // executive holds its size.
+            if self.create_offset_solid() && face_has_lamina_edge(original, id)? {
+                return Err(collapses(
+                    kernel,
+                    original,
+                    id,
+                    -self.offset_distance(),
+                    Some(displacement),
+                ));
+            }
+            self.collapsed_displacements.push((id, displacement));
             return Ok(());
         }
         if self.skip_offset_face_geometry(id, extended, surface.is_some(), ssi.curves_3d.len())? {
