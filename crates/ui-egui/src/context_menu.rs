@@ -2261,7 +2261,8 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(cmd(app, "sketch.construction", "Normal / Construction").with(params));
     }
-    // Infinite lines (#1359): the selected lines switch together.
+    // Centerlines and infinite lines (#1359, #24827): the selected lines switch together, so the
+    // menu offers the same line types as the sketch panel's Line Type buttons.
     let lines: Vec<String> = curves
         .iter()
         .filter(|id| {
@@ -2273,6 +2274,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         .cloned()
         .collect();
     if !lines.is_empty() {
+        v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
         v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
     }
     // #20317: lines joined end to end on one straight line become one. The whole selection goes,
