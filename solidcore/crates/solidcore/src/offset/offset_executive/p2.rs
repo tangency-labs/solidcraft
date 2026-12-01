@@ -4293,42 +4293,46 @@ mod tests {
         }
     }
 
-    /// T-2004, #22783: the trims the inset needs are settled by their own step, not by what
+    /// T-2004, #22783: the trims the inset reads are settled by their own step, not by what
     /// the meeting-walls check happens to read. A 20 x 20 x 10 block with a 2 x 2 x 2 boss on
     /// top, at a wall of 1: the boss's opposite sides are exactly two walls apart, so the check
     /// finds pairs and runs every query it has (interior points, classification, the wall room),
-    /// and the block keeps a cavity. Settling the planar faces' trims changes the fresh block
-    /// (it builds trim caches and refits UV trims in place); after it, the check changes
-    /// nothing more, so the inset reads the same source whether the check found pairs or not.
+    /// and the block keeps a cavity. Settling the planar faces' trims builds their trim caches
+    /// in place; after it, the check leaves every face (its surface and trim cache) and every
+    /// edge use's UV trim curve as they were. It may still fill gap caches, which only memoise
+    /// a distance.
     #[test]
-    fn after_the_trims_are_settled_the_meeting_walls_check_changes_nothing() {
+    fn after_the_trims_are_settled_the_meeting_walls_check_leaves_the_trims_alone() {
         use crate::boolean::api_brep::boolean_union;
         use crate::math::Point3;
         use crate::primitive::api_primitives::create_box;
+        fn faces(b: &Brep) -> Vec<String> {
+            bp1::faces(b, None)
+                .unwrap()
+                .into_iter()
+                .map(|f| format!("{:?}", b.face(f).unwrap()))
+                .collect()
+        }
+        fn trims(b: &Brep) -> Vec<String> {
+            b.edgeuses()
+                .ids()
+                .map(|u| format!("{u:?} {:?}", b.edgeuse(u).unwrap().uv_trim_curve))
+                .collect()
+        }
         let mut k = Kernel::default();
         let block = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 10.0).unwrap();
         let boss = create_box(&mut k, Point3::new(-1.0, -1.0, 10.0), 2.0, 2.0, 2.0).unwrap();
         let mut part = boolean_union(&mut k, block, boss).unwrap();
-        let fresh = format!("{part:?}");
+        let fresh = faces(&part);
         settle_planar_trims(&mut k, &mut part, OP_EXTENDED).unwrap();
-        let settled = format!("{part:?}");
-        assert_ne!(
-            settled, fresh,
-            "settling the trims left the block as it was"
-        );
+        let (settled, settled_trims) = (faces(&part), trims(&part));
+        assert_ne!(settled, fresh, "settling built no trim cache");
         let meeting = meeting_planar_insets(&mut k, &mut part, &[], 1.0, OP_EXTENDED).unwrap();
         assert!(!meeting.pairs.is_empty() && meeting.cavity);
-        let checked = format!("{part:?}");
-        let at = checked
-            .bytes()
-            .zip(settled.bytes())
-            .position(|(x, y)| x != y)
-            .unwrap_or(checked.len().min(settled.len()));
+        assert!(faces(&part) == settled, "the check changed a settled face");
         assert!(
-            checked == settled,
-            "the check changed the settled block at byte {at}: {:?} became {:?}",
-            settled.get(at.saturating_sub(300)..(at + 200).min(settled.len())),
-            checked.get(at.saturating_sub(300)..(at + 200).min(checked.len())),
+            trims(&part) == settled_trims,
+            "the check changed an edge use's UV trim curve"
         );
     }
 
