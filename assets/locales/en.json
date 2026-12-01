@@ -2333,6 +2333,7 @@
   "constrain.fixed": "{part}: fully constrained",
   "constrain.flip": "Flip",
   "constrain.lock_rotation": "Lock rotation",
+  "constrain.rigid_subassemblies": "Move subassemblies as a unit",
   "constrain.none_fit": "No rule fits these references",
   "constrain.offset": "Offset",
   "constrain.pick_hint": "Pick a face, a round edge or a point on each part",
