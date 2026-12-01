@@ -2957,3 +2957,385 @@ fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
         s.execute("motion.study", &json!({"name": "PlainUnsorted", "steps": 20, "keys": [{"joint": "Rail", "points": [[20, 10], [0, 0]]}]}),).is_ok()
     );
 }
+
+#[test]
+fn motion_study_config_and_param_keys_drive_models_export_and_preserve_doc() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "10 mm"}));
+    run(&mut s, "component.create", json!({"name": "Tag"}));
+    run(&mut s, "solid.box", json!({"length": "len", "width": 10, "height": 10, "corner": [0, 60, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "config.configure", json!({"params": ["stroke", "len"]}));
+    run(&mut s, "config.row", json!({"name": "Compact", "values": {"param:stroke": "12 mm", "param:len": "10 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Extended", "values": {"param:stroke": "40 mm", "param:len": "20 mm"}}));
+
+    // Reject bad step, unknown configuration, unknown parameter, and bad expression atomically.
+    for bad_req in [
+        json!({"name": "BadStep", "steps": 10, "configs": [{"step": 11, "config": "Compact"}]}),
+        json!({"name": "BadCfg", "steps": 10, "configs": [{"step": 0, "config": "Missing"}]}),
+        json!({"name": "BadParamStep", "steps": 10, "params": [{"step": 11, "name": "len", "value": "15 mm"}]}),
+        json!({"name": "BadParamName", "steps": 10, "params": [{"step": 0, "name": "nope", "value": "15 mm"}]}),
+        json!({"name": "BadParamExpr", "steps": 10, "params": [{"step": 0, "name": "len", "value": "1 +"}]}),
+    ] {
+        assert!(s.execute("motion.study", &bad_req).is_err(), "{bad_req}");
+    }
+    assert!(s.doc.assembly.studies.is_empty());
+
+    // Combined joint + config + param study (entered out of step order to test sorting).
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Modes",
+            "steps": 10,
+            "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}],
+            "configs": [{"step": 6, "config": "Extended"}, {"step": 0, "config": "Compact"}],
+            "params": [{"step": 8, "name": "stroke", "value": "55 mm"}, {"step": 3, "name": "len", "value": "30 mm"}]
+        }),
+    );
+
+    // Renaming a configuration row updates study.configs automatically.
+    run(&mut s, "config.row", json!({"name": "Compact", "rename": "Narrow"}));
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert_eq!(listed["studies"][0]["configs"], json!([{"step": 0, "config": "Narrow"}, {"step": 6, "config": "Extended"}]), "{listed}");
+    assert_eq!(
+        listed["studies"][0]["params"],
+        json!([{"step": 3, "name": "len", "value": "30 mm"}, {"step": 8, "name": "stroke", "value": "55 mm"}]),
+        "{listed}"
+    );
+
+    // Step 5: Narrow (stroke = 12, Rail = 6) + len override = 30.
+    run(&mut s, "motion.play", json!({"study": "Modes", "step": 5}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Narrow"));
+    assert_eq!(s.doc.param("len").map(|p| p.expr.as_str()), Some("30 mm"));
+    assert!((b_x(&s) - 16.0).abs() < 1e-6, "got {}", b_x(&s));
+
+    // Step 10: Extended + stroke override = 55 => Rail = 55 -> b_x = 65.
+    run(&mut s, "motion.play", json!({"study": "Modes", "step": 10}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Extended"));
+    assert_eq!(s.doc.param("stroke").map(|p| p.expr.as_str()), Some("55 mm"));
+    assert!((b_x(&s) - 65.0).abs() < 1e-6, "got {}", b_x(&s));
+
+    // Export and animation run on a scratch copy without mutating the live document.
+    let before = s.doc.clone();
+    let exported = run(&mut s, "motion.export", json!({"study": "Modes", "samples": 3}));
+    assert_eq!(*s.doc, *before, "motion.export must not mutate live document");
+    let rows = exported["samples"].as_array().unwrap();
+    let x_at = |idx: usize| {
+        rows[idx]["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == "B:1").unwrap()["pose"]["origin"][0].as_f64().unwrap()
+    };
+    assert!((x_at(1) - x_at(0) - 6.0).abs() < 1e-6, "step 5 uses Narrow stroke=12 => dx=6: {} vs {}", x_at(0), x_at(1));
+    assert!((x_at(2) - x_at(0) - 55.0).abs() < 1e-6, "step 10 uses override stroke=55 => dx=55: {} vs {}", x_at(0), x_at(2));
+
+    let dir = out_dir("cfg_anim");
+    let frames = dir.join("frames");
+    super::animation::export_with(
+        &s,
+        &json!({"study": "Modes", "path": frames.to_string_lossy(), "samples": 2, "width": 64, "height": 48}),
+        Some(&cpu),
+    )
+    .unwrap();
+    assert_eq!(*s.doc, *before, "motion.export_animation must not mutate live document");
+    assert_ne!(std::fs::read(frames.join("frame-0001.png")).unwrap(), std::fs::read(frames.join("frame-0002.png")).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Config/param-only study (no joint keys): creates, plays, and exports cleanly.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "ParamOnly",
+            "steps": 10,
+            "keys": [],
+            "configs": [{"step": 0, "config": "Narrow"}, {"step": 10, "config": "Extended"}],
+            "params": [{"step": 5, "name": "len", "value": "45 mm"}]
+        }),
+    );
+    run(&mut s, "motion.play", json!({"study": "ParamOnly", "step": 6}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Narrow"));
+    assert_eq!(s.doc.param("len").map(|p| p.expr.as_str()), Some("45 mm"));
+    run(&mut s, "motion.play", json!({"study": "ParamOnly", "step": 10}));
+    assert_eq!(s.doc.configs.active.as_deref(), Some("Extended"));
+    let exported_only = run(&mut s, "motion.export", json!({"study": "ParamOnly", "samples": 3}));
+    assert_eq!(exported_only["samples"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn motion_play_backward_restores_pre_key_model_baseline() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "width", "width": 10, "height": 10}));
+    run(&mut s, "motion.study", json!({"name": "WidthStep", "steps": 20, "params": [{"step": 10, "name": "width", "value": "20 mm"}]}));
+    run(&mut s, "motion.play", json!({"study": "WidthStep", "step": 20}));
+    assert_eq!(s.doc.param("width").map(|p| p.expr.as_str()), Some("20 mm"));
+    run(&mut s, "motion.play", json!({"study": "WidthStep", "step": 0}));
+    assert_eq!(s.doc.param("width").map(|p| p.expr.as_str()), Some("10 mm"));
+}
+
+#[test]
+fn motion_study_config_rebuild_errors_fail_unless_param_key_repairs_them() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "pad", "expression": "2 mm"}));
+    run(&mut s, "component.create", json!({"name": "Pad"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 80, 0]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 80, 20]], "radius": "pad"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "config.configure", json!({"params": ["pad"]}));
+    run(&mut s, "config.row", json!({"name": "Good", "values": {"param:pad": "2 mm"}}));
+    // Non-positive fillet radius is a valid parameter value (`-1 mm`), but causes fillet rebuild to fail.
+    run(&mut s, "config.row", json!({"name": "Broken", "values": {"param:pad": "-1 mm"}}));
+
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "BrokenCfgStudy", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, 10]]}], "configs": [{"step": 0, "config": "Good"}, {"step": 6, "config": "Broken"}]}),
+    );
+    assert!(s.execute("motion.export", &json!({"study": "BrokenCfgStudy", "samples": 3})).is_err());
+    assert!(s.execute("motion.play", &json!({"study": "BrokenCfgStudy", "step": 8})).is_err());
+
+    // A parameter override on the same step that repairs `pad` lets export succeed cleanly.
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "RepairedCfgStudy",
+            "steps": 10,
+            "keys": [{"joint": "Rail", "points": [[0, 0], [10, 10]]}],
+            "configs": [{"step": 0, "config": "Good"}, {"step": 6, "config": "Broken"}],
+            "params": [{"step": 6, "name": "pad", "value": "3 mm"}]
+        }),
+    );
+    let r = run(&mut s, "motion.export", json!({"study": "RepairedCfgStudy", "samples": 3}));
+    assert_eq!(r["samples"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn motion_export_keeps_sampled_pose_across_model_key_transition_with_rear_contact() {
+    let mut s = rail();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "bump_y", "expression": "80 mm"}));
+    // Initially `bump_y = 80` keeps Bump clear while B travels `0 -> 25` (`world X = [35, 45]`); at step 6
+    // (after step 5 passes `31..=34`), `bump_y = 0` places Bump at `X = [31, 34]` behind B (`[35, 45]`) and in
+    // front of baseline `Rail = 10` (`[20, 30]`). Resetting B to baseline before sweeping to `30` would hit Bump.
+    run(&mut s, "component.create", json!({"name": "Bump"}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 10, "height": 10, "corner": [31, "bump_y", 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Bump", "grounded": true}));
+    run(&mut s, "contact.create", json!({"occurrences": ["B", "Bump"]}));
+    run(&mut s, "contact.enable_sets", json!({}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "PassBehind",
+            "steps": 10,
+            "keys": [{"joint": "Rail", "points": [[0, 0], [5, 25], [10, 30]]}],
+            "params": [{"step": 6, "name": "bump_y", "value": "0 mm"}]
+        }),
+    );
+    let exported = run(&mut s, "motion.export", json!({"study": "PassBehind", "samples": 3}));
+    let rows = exported["samples"].as_array().unwrap();
+    assert!(rows[2]["stopped_by_contact"].is_null(), "resetting to 0 would falsely hit rear bumper: {exported}");
+    let bx_final = rows[2]["positions"].as_array().unwrap().iter().find(|p| p["occurrence"] == "B:1").unwrap()["pose"]["origin"][0].as_f64().unwrap();
+    assert!((bx_final - 20.0).abs() < 1e-6, "got {bx_final}");
+}
+
+#[test]
+fn motion_study_keyed_curve_validation_and_dependent_param_list() {
+    let mut s = rail();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "-1 mm"}));
+    // Curve invalid at baseline (`gap = -1 mm`) is valid under step-0 param key (`gap = 4 mm`).
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "KeyedSqrt",
+            "steps": 10,
+            "params": [{"step": 0, "name": "gap", "value": "4 mm"}],
+            "keys": [{"joint": "Rail", "points": [[0, 0], [10, 10]], "curves": ["sqrt(gap / (1 mm)) * 1 mm"]}]
+        }),
+    );
+    let listed = run(&mut s, "motion.list", json!({}));
+    assert!(listed["studies"][0].get("errors").is_none(), "{listed}");
+    run(&mut s, "motion.play", json!({"study": "KeyedSqrt", "step": 5}));
+    assert!((b_x(&s) - 12.0).abs() < 1e-6);
+    let exported = run(&mut s, "motion.export", json!({"study": "KeyedSqrt", "samples": 3}));
+    assert_eq!(exported["samples"].as_array().unwrap().len(), 3);
+    let plotted = run(&mut s, "motion.plot", json!({"study": "KeyedSqrt", "samples": 3}));
+    assert!((plotted["joints"][0]["value"][1].as_f64().unwrap() - 2.0).abs() < 1e-6);
+
+    // Curve valid at baseline (`gap2 = 4 mm`) but invalid under step-0 param key (`gap2 = -1 mm`) is rejected on save.
+    run(&mut s, "parameters.add", json!({"name": "gap2", "expression": "4 mm"}));
+    assert!(
+        s.execute(
+            "motion.study",
+            &json!({
+                "name": "KeyedSqrtBad",
+                "steps": 10,
+                "params": [{"step": 0, "name": "gap2", "value": "-1 mm"}],
+                "keys": [{"joint": "Rail", "points": [[0, 0], [10, 10]], "curves": ["sqrt(gap2 / (1 mm)) * 1 mm"]}]
+            })
+        )
+        .is_err()
+    );
+
+    // Mutually-dependent simultaneous param overrides (`a = b`, `b = 2 mm`) validate cleanly in motion.list.
+    run(&mut s, "parameters.add", json!({"name": "pa", "expression": "1 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "pb", "expression": "pa"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "MutuallyValid",
+            "steps": 10,
+            "params": [{"step": 0, "name": "pa", "value": "pb"}, {"step": 0, "name": "pb", "value": "2 mm"}]
+        }),
+    );
+    let listed2 = run(&mut s, "motion.list", json!({}));
+    assert!(listed2["studies"][1].get("errors").is_none(), "{listed2}");
+}
+
+#[test]
+fn motion_interference_and_plot_apply_model_keys() {
+    let mut s = rail();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "block_len", "expression": "10 mm"}));
+    run(&mut s, "component.create", json!({"name": "Grower"}));
+    run(&mut s, "solid.box", json!({"length": "block_len", "width": 10, "height": 10, "corner": [0, 80, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Target"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [12, 80, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "config.configure", json!({"params": ["block_len"]}));
+    run(&mut s, "config.row", json!({"name": "Clear", "values": {"param:block_len": "10 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Overlap", "values": {"param:block_len": "20 mm"}}));
+
+    // Config-only study (`keys: []`) enlarges Grower into Target (`[0,20]` overlaps `[12,22]` => 8*10*10 = 800 mm^3).
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "CfgInterfere", "steps": 10, "keys": [], "configs": [{"step": 0, "config": "Clear"}, {"step": 5, "config": "Overlap"}]}),
+    );
+    let interf = run(&mut s, "motion.interference", json!({"study": "CfgInterfere", "occurrences": ["Grower", "Target"], "samples": 3}));
+    assert_eq!(interf["clear"], false, "{interf}");
+    let vol = interf["collisions"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((vol - 800.0).abs() < 1e-2, "expected 800 mm^3 overlap, got {vol} in {interf}");
+
+    // `motion.plot` reflects parameter/config overrides via joint expressions.
+    run(&mut s, "parameters.add", json!({"name": "stroke", "expression": "10 mm"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "PlotKeyed",
+            "steps": 10,
+            "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}],
+            "params": [{"step": 6, "name": "stroke", "value": "30 mm"}]
+        }),
+    );
+    let plotted = run(&mut s, "motion.plot", json!({"study": "PlotKeyed", "samples": 3}));
+    assert!((plotted["joints"][0]["value"][2].as_f64().unwrap() - 30.0).abs() < 1e-6, "{plotted}");
+}
+
+#[test]
+fn motion_trace_refreshes_when_intermediate_config_row_changes() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "config.configure", json!({"params": ["stroke"]}));
+    run(&mut s, "config.row", json!({"name": "Start", "values": {"param:stroke": "10 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Mid", "values": {"param:stroke": "20 mm"}}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "CfgTrace",
+            "steps": 10,
+            "keys": [{"joint": "Rail", "points": [[0, 0], [5, "stroke"], [10, 40]]}],
+            "configs": [{"step": 0, "config": "Start"}, {"step": 4, "config": "Mid"}, {"step": 10, "config": "Start"}]
+        }),
+    );
+    let kept = run(&mut s, "motion.trace.keep", json!({"occurrence": "B", "point": [10, 0, 0], "study": "CfgTrace", "samples": 3}));
+    let sketch_id = kept["sketch"].as_u64().unwrap();
+    let mid_pt = |s: &Session| s.doc.sketch(sketch_id).unwrap().wires[0].fit[1];
+    let before = mid_pt(&s);
+
+    // Edit only the intermediate `Mid` row cell value (endpoints step 0 and 10 keep `Start`).
+    run(&mut s, "config.row", json!({"name": "Mid", "values": {"param:stroke": "35 mm"}}));
+    let after = mid_pt(&s);
+    assert!(before.dist(after) > 10.0, "trace midpoint should reflect updated Mid row: {before:?} -> {after:?}");
+}
+
+#[test]
+fn export_animation_recreates_gpu_sequence_on_model_key_change_and_two_pass_gif() {
+    use std::sync::{Arc, Mutex};
+    let mut s = slider_and_hinge_with_params();
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "ParamGif",
+            "steps": 10,
+            "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}],
+            "params": [{"step": 5, "name": "stroke", "value": "30 mm"}]
+        }),
+    );
+    let dir = out_dir("gif_model_key_seq");
+    let gif = dir.join("param.gif");
+
+    #[derive(Default)]
+    struct Log {
+        begins: usize,
+        frames: Vec<Vec<crate::capture::SlotMotion>>,
+    }
+    struct MockSeq {
+        log: Arc<Mutex<Log>>,
+        w: u32,
+        h: u32,
+    }
+    impl crate::capture::Sequence for MockSeq {
+        fn render(
+            &mut self,
+            _cam: &solidcraft_viewport::Camera,
+            motions: &[crate::capture::SlotMotion],
+        ) -> std::result::Result<crate::capture::Picture, String> {
+            let mut g = self.log.lock().unwrap();
+            let shade = (180 + (g.frames.len() * 11) % 60) as u8;
+            g.frames.push(motions.to_vec());
+            Ok(crate::capture::Picture { rgba: vec![shade; (self.w * self.h * 4) as usize], renderer: "gpu" })
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let sr: Box<crate::capture::SequenceRenderer> = Box::new({
+        let log = Arc::clone(&log);
+        move |_scene, w, h| {
+            log.lock().unwrap().begins += 1;
+            Ok(Some(Box::new(MockSeq { log: Arc::clone(&log), w, h })))
+        }
+    });
+
+    // 5 frames of 16x16 > 16*16*3 budget forces 2-pass GIF: Pass 1 samples k={0,2,4}, Pass 2 encodes k=0..5.
+    // `stroke` switches 20 mm -> 30 mm at step 5 (k=2), forcing sequence recreation twice in Pass 1
+    // and again in Pass 2 after `applier.reset()` restores `20 mm` for k=0.
+    let reply = super::animation::export_with_budget(
+        &s,
+        &json!({"study": "ParamGif", "path": gif.to_string_lossy(), "samples": 5, "width": 16, "height": 16}),
+        Some(&cpu),
+        Some(&*sr),
+        16 * 16 * 3,
+    )
+    .unwrap();
+    assert_eq!(reply["frames"], 5, "{reply}");
+    assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (16, 16, 5));
+    let g = log.lock().unwrap();
+    assert_eq!(g.begins, 4, "expected 2 sequence creations in Pass 1 and 2 in Pass 2");
+    assert_eq!(g.frames.len(), 3 + 5, "3 sampled frames in Pass 1 + 5 frames in Pass 2");
+    assert!(g.frames[0].is_empty() && g.frames[1].is_empty() && g.frames[3].is_empty() && g.frames[5].is_empty());
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
