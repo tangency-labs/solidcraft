@@ -5175,20 +5175,105 @@ fn a_rational_surface_is_closed_only_while_its_weights_move_it_within_the_tolera
 }
 
 /// An edge a few µm long across a closed spline's seam, both its vertices within the tolerance of
-/// the seam, is refused: taking both its ends to the seam would make it the whole curve.
+/// the seam, is those few µm, on the curve started anew at its start: taking both its ends to
+/// the seam would make it the whole curve.
 #[test]
-fn a_short_edge_across_a_closed_splines_seam_is_refused_not_made_the_whole_curve() {
+fn a_short_edge_across_a_closed_splines_seam_is_that_edge_not_the_whole_curve() {
     // A closed square of side 10, its last side split 1 µm before the seam (a short last knot
     // span, so a point there projects onto it rather than onto the seam's start).
     let square = || BCurve::Spline {
         knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.9999, 4.0, 4.0],
         points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 1e-3, 0.0], [0.0, 0.0, 0.0]],
     };
-    // From 0.5 µm before the seam to 0.5 µm after it, the curve's way: across the seam.
-    match open_or_closed(square(), [0.0, 5e-4, 0.0], [5e-4, 0.0, 0.0], true, false, 1e-3) {
-        Ok(m) => panic!("{:?}", m.interval),
-        Err(e) => assert!(e.contains("short edge across a closed spline's seam"), "{e}"),
+    // From 0.5 µm before the seam to 0.5 µm after it, the curve's way: across the seam. The last
+    // span is the last 1 µm of the side down x = 0 and the first span the 10 mm along y = 0, so
+    // the vertices are at parameters 3.99995 and 5e-5.
+    let (before, after) = ([0.0, 5e-4, 0.0], [5e-4, 0.0, 0.0]);
+    let m = open_or_closed(square(), before, after, true, false, 1e-3).unwrap();
+    let [t0, t1] = m.interval;
+    assert!((t0 - 3.99995).abs() < 1e-9 && (t1 - 4.00005).abs() < 1e-9, "{:?}", m.interval);
+    assert!(m.with_step && !m.sense_mismatch);
+    // The curve started anew at the edge's start: the edge's ends are its vertices, and it turns
+    // the square's corner at the old seam between them.
+    let c = CurveEval::new(&m.curve).unwrap();
+    for (t, p) in [(t0, before), (4.0, [0.0; 3]), (t1, after)] {
+        assert!(c.point(t).unwrap().dist(v3(p)) < 1e-9, "at {t}: {:?}", c.point(t));
     }
+}
+
+/// The same short edge where the knots are far from even: the last 1 µm of the square is the knot
+/// span from 4 to 100, 96 % of the parameter range. The edge from 0.75 µm before the seam to
+/// 0.5 µm after it is at parameters 4 + 96 × 0.25 = 28 and 5e-4 / 10 = 5e-5, so it takes 72 % of
+/// the range and is still the 1.25 µm across the seam, not the rest of the square.
+#[test]
+fn a_short_edge_across_a_seam_is_short_however_its_knots_are_spaced() {
+    let square = BCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 100.0, 100.0],
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 1e-3, 0.0], [0.0, 0.0, 0.0]],
+    };
+    let (before, after) = ([0.0, 7.5e-4, 0.0], [5e-4, 0.0, 0.0]);
+    let m = open_or_closed(square, before, after, true, false, 1e-3).unwrap();
+    let [t0, t1] = m.interval;
+    assert!((t0 - 28.0).abs() < 1e-6 && (t1 - 100.00005).abs() < 1e-6, "{:?}", m.interval);
+    let c = CurveEval::new(&m.curve).unwrap();
+    for (t, p) in [(t0, before), (100.0, [0.0; 3]), (t1, after)] {
+        assert!(c.point(t).unwrap().dist(v3(p)) < 1e-9, "at {t}: {:?}", c.point(t));
+    }
+}
+
+/// A closed square of side 10, a knot span a side: its seam at the origin, its last side coming
+/// down x = 0 to it. A point `y` up that side is at parameter 4 - y / 10.
+fn closed_square() -> BCurve {
+    BCurve::Spline {
+        knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 0.0]],
+    }
+}
+
+/// A point of a closed curve a hair before its seam projects there. The seam is the nearest
+/// sample twice, the first and the last; the search went on beside the first alone, and the
+/// point came out at the curve's start, as far from it as the seam is.
+#[test]
+fn a_point_a_hair_before_a_closed_curves_seam_projects_before_the_seam() {
+    let square = closed_square();
+    let eval = CurveEval::new(&square).unwrap();
+    let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+    let at = |p: P3| project(&eval, 0.0, 4.0, &knots, v3(p), true).unwrap();
+    // 0.5 mm and 0.2 µm up the last side, and as far along the first.
+    for y in [0.5, 2e-4] {
+        assert!((at([0.0, y, 0.0]) - (4.0 - y / 10.0)).abs() < 1e-9, "{y} before the seam: {}", at([0.0, y, 0.0]));
+        assert!((at([y, 0.0, 0.0]) - y / 10.0).abs() < 1e-9, "{y} after the seam: {}", at([y, 0.0, 0.0]));
+    }
+    // On the seam: the curve's start.
+    assert_eq!(at([0.0; 3]), 0.0);
+    // Off the curve beside the seam, nearer the last side than the first.
+    assert!((at([-3e-4, 4e-4, 0.0]) - 3.99996).abs() < 1e-9, "{}", at([-3e-4, 4e-4, 0.0]));
+}
+
+/// An edge that runs all but a few µm of the way round a closed spline, between two vertices
+/// both within the tolerance of its seam (a rim written from a vertex a hair before the seam
+/// round to another a hair before that one, the few µm between them a second edge), is the
+/// whole curve, its two vertices at the seam. It was taken for a few µm across the seam and
+/// refused, so its faces were left out of the part.
+#[test]
+fn an_edge_round_a_closed_spline_between_two_vertices_at_its_seam_is_the_whole_curve() {
+    // 0.2 µm and 0.8 µm before the seam, at parameters 3.99998 and 3.99992.
+    let (near, far) = ([0.0, 2e-4, 0.0], [0.0, 8e-4, 0.0]);
+    // From the nearer to the farther, the curve's way: through the seam and round the square,
+    // 40 mm less the 0.6 µm between them.
+    let m = open_or_closed(closed_square(), near, far, true, false, 1e-3).unwrap();
+    assert_eq!(m.interval, [0.0, 4.0]);
+    assert!(m.with_step && !m.sense_mismatch);
+    assert_eq!(m.curve, closed_square(), "the curve as it is, not started anew");
+    // The same edge written against the curve.
+    let m = open_or_closed(closed_square(), far, near, false, false, 1e-3).unwrap();
+    assert_eq!(m.interval, [0.0, 4.0]);
+    assert!(!m.with_step);
+    // The other way between them is the 0.6 µm of the last side, not the whole curve.
+    let m = open_or_closed(closed_square(), far, near, true, false, 1e-3).unwrap();
+    assert!((m.interval[0] - 3.99992).abs() < 1e-9 && (m.interval[1] - 3.99998).abs() < 1e-9, "{:?}", m.interval);
+    assert!(m.with_step && !m.sense_mismatch);
+    assert_eq!(m.curve, closed_square());
 }
 
 /// Arcs whose last one reaches past a turn from the first start cover the start of the sweep:

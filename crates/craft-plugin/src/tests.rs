@@ -165,6 +165,26 @@ fn swatch_files_stay_inside_the_resolved_package() {
 }
 
 #[test]
+fn missing_controller_takes_its_default_when_deciding_visibility() {
+    let schema = json!({"type":"object","properties":{
+        "edge":{"type":"string","enum":["border","notched"],"default":"border"},
+        "clip_slots":{"type":"boolean","default":true,"x-solidcraft-visible-when":{"field":"edge","eq":"border"}},
+        "depth":{"type":"number","x-solidcraft-visible-when":{"field":"clip_slots","eq":true}},
+        "gap":{"type":"number","x-solidcraft-visible-when":{"field":"mode","eq":"wide"}},
+        "mode":{"type":"string","x-solidcraft-defaults":[{"when":{"field":"edge","eq":"border"},"value":"wide"}]}
+    }});
+    // The dialog would show `edge` as "border", so `clip_slots` is visible and keeps the caller's value.
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false})), Ok(json!({"clip_slots":false})));
+    // A defaulted controller drives the next one: clip_slots defaults to true, so depth is shown.
+    assert_eq!(prepare_input(&schema, &json!({"depth":2})), Ok(json!({"depth":2})));
+    // A conditional default counts too.
+    assert_eq!(prepare_input(&schema, &json!({"gap":1})), Ok(json!({"gap":1})));
+    // A controller the caller sets still wins over its default.
+    assert_eq!(prepare_input(&schema, &json!({"edge":"notched","clip_slots":false,"depth":2})), Ok(json!({"edge":"notched"})));
+    assert_eq!(prepare_input(&schema, &json!({"clip_slots":false,"depth":2})), Ok(json!({"clip_slots":false})));
+}
+
+#[test]
 fn conditional_selection_items_keep_shared_pick_objects() {
     let schema = json!({"type":"object","properties":{
         "has_pick":{"type":"boolean"},

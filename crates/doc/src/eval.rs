@@ -13465,8 +13465,16 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
         }
         // The same in the hole's frame, where the box is tight about its axis: a convex face (a
         // radial hole into a round bar) has all its body below the face's plane. Much cheaper
-        // than the intersect below; unknown goes on to it.
-        if kernel::transform_matrix(&b.body, frame).and_then(|t| t.exact_bounds()).is_ok_and(|t| t.max.z <= 2.0 * slack) {
+        // than the intersect below; unknown goes on to it. Along a world axis the exact box's
+        // corners above already gave that top, so the body is not moved into the frame for it:
+        // a moved copy is a new record, read into the kernel again with every blend face of it
+        // proved again (a filleted part paid that on every hole drilled into it).
+        let below_in_frame = || {
+            #[cfg(test)]
+            cost_tests::count(|c| c.run_on_frames += 1);
+            kernel::transform_matrix(&b.body, frame).and_then(|t| t.exact_bounds()).is_ok_and(|t| t.max.z <= 2.0 * slack)
+        };
+        if !(bb.is_some() && along_an_axis(n)) && below_in_frame() {
             continue;
         }
         // The piece of the body in the column and how high its lowest point is, or nothing.
@@ -13494,6 +13502,12 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Ve
         }
     }
     (if lowest.is_finite() { top.min(lowest / 2.0) } else { top }, near)
+}
+
+/// Whether `n` is a world axis, either way (one component non-zero): a box's extent along it is
+/// then the box's own, exactly.
+fn along_an_axis(n: Vec3) -> bool {
+    [n.x, n.y, n.z].iter().filter(|c| **c != 0.0).count() == 1
 }
 
 /// The cutting tools of one hole at `position`, drilling along `dir` (`kept_inside`: see
@@ -14125,16 +14139,16 @@ const SEAM_TURN: f64 = 0.5;
 fn has_seam_in_plane(body: &Body, plane: &Plane, origin: Vec3, axis: Vec3) -> bool {
     // The kernel's seam flags are read from the record; the mesh it takes with them is unused.
     let seams = kernel::seam_flags(body, &Mesh::default());
-    let record = body.record();
+    let topology = body.topology();
     let tolerance = body.size().max(1e-9) * 1e-6;
     seams.iter().enumerate().any(|(index, seam)| {
         *seam
-            && record.edges.get(index).is_some_and(|edge| {
-                edge.vertices
-                    .iter()
-                    .all(|vertex| record.vertices.get(*vertex as usize).is_some_and(|v| plane.height(Vec3::from(v.point)).abs() <= tolerance))
-                    && edge.uses.iter().any(|u| {
-                        record.faces.get(u.face as usize).is_some_and(|f| kernel::turns_about(&f.surface, origin, axis, tolerance, body.size()))
+            && topology.edge_vertices(index).is_some_and(|ends| {
+                ends.iter().all(|vertex| body.vertex_point(*vertex as usize).is_some_and(|p| plane.height(p).abs() <= tolerance))
+                    && topology.edge_uses(index).is_some_and(|mut uses| {
+                        uses.any(|u| {
+                            body.face_exact(u.face as usize).is_some_and(|f| kernel::turns_about(&f.surface, origin, axis, tolerance, body.size()))
+                        })
                     })
             })
     })
@@ -19180,6 +19194,12 @@ fn copy_plan<'a>(
         let mut features = features.to_vec();
         features.sort_by_cached_key(|id| doc.features.iter().position(|x| x.id == id.0).unwrap_or(usize::MAX));
         features.dedup();
+        // A sketch picked with the features built from it is carried along by them, not copied
+        // itself (#24969): it is left out. A pick of sketches alone still fails, naming one.
+        let sketch = |id: &FeatureId| doc.feature(id.0).is_some_and(|x| matches!(x.kind, FeatureKind::Sketch { .. }));
+        if features.iter().any(|id| !sketch(id)) {
+            features.retain(|id| !sketch(id));
+        }
         for id in &features {
             if doc.feature(id.0).is_some_and(|x| x.suppressed) {
                 continue;
@@ -19227,7 +19247,7 @@ fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
 fn mirror_copy(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, plane: &PlaneRef) -> Result<Mat> {
     let plane = match plane {
-        PlaneRef::Face { anchor: Some(anchor), .. } => doc.resolve_face_anchor(anchor, f.component, st)?,
+        PlaneRef::Face { anchor: Some(anchor), plane: saved, .. } => doc.resolve_face_anchor_saved(anchor, f.component, st, Some(saved))?.0,
         _ => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
     };
     Ok(mirror_matrix(&plane))
@@ -21110,15 +21130,10 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
         return false;
     }
     let tol = (b.body.size() * 1e-3).max(1e-3);
-    let record = b.body.record();
-    let vertex_at_p = |v: u32| {
-        record.vertices.get(v as usize).is_some_and(|v| {
-            let [x, y, z] = v.point;
-            Vec3::new(x, y, z).dist(p) <= tol
-        })
-    };
+    let topology = b.body.topology();
+    let vertex_at_p = |v: u32| b.body.vertex_point(v as usize).is_some_and(|q| q.dist(p) <= tol);
     let mut edges: Vec<usize> =
-        (0..record.edges.len()).filter(|e| record.edges.get(*e).is_some_and(|e| e.vertices.iter().any(|v| vertex_at_p(*v)))).collect();
+        (0..topology.edge_count()).filter(|e| topology.edge_vertices(*e).is_some_and(|vs| vs.iter().any(|v| vertex_at_p(*v)))).collect();
     if edges.is_empty() {
         match kernel::comb_edge_near(&b.body, p) {
             Ok(Some((d, e))) if d <= tol => edges.push(e),
@@ -21126,7 +21141,7 @@ fn on_edge_without_cap(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) 
         }
     }
     let near: std::collections::BTreeSet<usize> =
-        edges.iter().filter_map(|e| record.edges.get(*e)).flat_map(|e| e.uses.iter().map(|u| u.face as usize)).collect();
+        edges.iter().filter_map(|e| topology.edge_uses(*e)).flat_map(|uses| uses.map(|u| u.face as usize)).collect();
     // Only where a plane the extrusion runs along meets another face: the seam of a curved wall,
     // or the corner of two slanted facets, is a place on a surface to run to.
     let normals: Vec<Vec3> = near
