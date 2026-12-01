@@ -22784,20 +22784,17 @@ fn eval_feature_kind(
         }
         FeatureKind::CellGrid { targets, mode, .. } => {
             let tools = cell_grid::tools(doc, vals, f, st, warning)?;
-            // A grid beside the body, or cut the wrong way, changes nothing: say so, as a cut does.
-            // Raised cells are joined, as a join extrude's tool is: with no body to join they are
-            // a new body, and one that stands inside the body changes nothing, with no warning.
-            let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            // A grid beside the body, or cut the wrong way, changes nothing: say so, as a cut does
+            // (#18825, #25112). Raised cells are joined, as a join extrude's tool is: with no body
+            // to join they are a new body, and one that stands inside the body changes nothing,
+            // with no warning.
             let op = match mode {
                 crate::CellGridMode::Cut => Operation::Cut,
                 crate::CellGridMode::Raised => Operation::Join,
             };
+            let before: Option<Vec<Body>> = (op == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
             apply_traced(doc, st, f, tools, op, &crate::plain(targets))?;
-            if op == Operation::Cut
-                && !before.is_empty()
-                && st.bodies.len() == before.len()
-                && st.bodies.iter().zip(&before).all(|(b, old)| old.same(&b.body))
-            {
+            if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
                 append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the depth".into());
             }
             Ok(())
