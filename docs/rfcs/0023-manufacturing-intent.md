@@ -226,7 +226,12 @@ The programmatic export commands (`file.save_mesh`, the 3MF, STL and STEP export
 
 ## 7. UI
 
-- A **Manufacturing** tab in Document Settings holds the saved values: the list of setups (add, rename, delete, choose the active one), each with its process, its target and its profile, and per-process defaults. Under FDM the profile holds the layer height, print direction, line width and minimum wall.
+Intent lives in two places, and neither requires the other. You don't design a part for 3D printing, you just design the part. Sometimes, though, you do design it specifically for printing and want everything under one roof.
+
+- **While modelling (the Design workspace).** The intent tools (Print bridges, and later Hole process and Hole fit) sit in a ribbon group of the normal modelling workspace, together with the **Show manufacturing intent** toggle and the Browser's **Manufacturing intent** group. Marking intent there is part of designing the part.
+- **In a Manufacture workspace.** Setup editing and job preparation get their own workspace: the setups list, each setup's process and profile, export for the slicer or CAM, and Send to App. It offers the same intent tools. Job preparation is a separate stage from modelling. RFC 0020 (#23738) proposes a Manufacture workspace for CAM and powder-bed builds; this is meant to be that same workspace, not a second one. RFC 0023 owns the intent and setup data it shows, and the process plans of RFC 0020 read them.
+
+- The Manufacture workspace's setup panel (also reachable as a **Manufacturing** tab in Document Settings; one editor, not two) holds the saved values: the list of setups (add, rename, delete, choose the active one), each with its process, its target and its profile, and per-process defaults. Under FDM the profile holds the layer height, print direction, line width and minimum wall.
 - A **Show manufacturing intent** toggle in the viewer toolbar. It is view-only and not saved. This is one place, not one per tool.
 - An intent panel with a list of items (name, kind, state, an eye for visibility, the value for the active process, suggested or not) and a pick in the viewport that sets an item's state.
 - An **Export** entry on each setup, which writes the prepared body and says what it adds (for example "3 bridges, 2 insert bores"). It shows the detached-item report with an **Export anyway** button. File > Export follows the screen as described in section 4.7, with its one-line statement and the **Export the plain design instead** checkbox.
