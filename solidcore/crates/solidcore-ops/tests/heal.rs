@@ -1397,8 +1397,9 @@ fn box_with_a_bowed_top_edge(bow: f64, tols: Tols) -> Record {
 /// the pointer check holds an edge to (1000 times the body's 1e-5, `SmBrep` test 59), but over
 /// 0.91 of it, was given a tolerance the check refuses, and its end vertices with it (test 82).
 /// Its tolerance is now the certified bound of the gap, which is the bow: covered, and under the
-/// limit. Where the formula stays under the limit nothing changes, and a gap past the limit is
-/// still refused.
+/// limit. Where the formula stays under the limit nothing changes, the body's tolerance with it.
+/// A gap past the limit is
+/// [`an_edge_whose_gap_is_past_the_check_limit_raises_the_body_tolerance_to_hold_it`].
 #[test]
 fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let limit = 1000.0 * 1e-5;
@@ -1417,6 +1418,7 @@ fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let bow = 0.95 * limit;
     let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
     assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     let zone = zone_of(&body, bow);
     assert!(bow <= zone && zone < limit, "zone {zone}");
     // the bound's own scale is a hundredth of the limit
@@ -1426,17 +1428,13 @@ fn an_edge_whose_gap_is_under_the_check_limit_heals_to_a_tolerance_under_it() {
     let bow = 0.5 * limit;
     let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
     assert_eq!(failed(&body), Vec::<u32>::new());
+    assert_eq!(body.tolerance().unwrap(), 1e-5);
     let zone = zone_of(&body, bow);
     let formula = 1.1 * bow - 1e-5;
     assert!(
         (zone - formula).abs() <= 1e-3 * formula,
         "zone {zone}, formula {formula}"
     );
-
-    // 1.05 of the limit: the gap itself is past it, and the check still refuses the edge
-    let bow = 1.05 * limit;
-    let (body, _) = Body::from_record(&box_with_a_bowed_top_edge(bow, TOLS), false).unwrap();
-    assert!(failed(&body).contains(&59), "{:?}", failed(&body));
 }
 
 /// #21097: a 1 m box read with every tolerance 2e-5 (a zone of 1e-5, as a file stating 2e-5
