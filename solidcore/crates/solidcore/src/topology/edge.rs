@@ -2326,10 +2326,15 @@ fn is_topological_with(
         let mut approx_tol = gain.approx(half_min);
 
         // Do this only for Analytic surfaces, because they are extendable.
-        if !(surf1.is_analytic()? || surf1.is_planar(k, approx_tol)?.is_planar) {
-            return Ok(out);
-        }
-        if !(surf2.is_analytic()? || surf2.is_planar(k, approx_tol)?.is_planar) {
+        let extendable = [
+            surf1.is_analytic()? || surf1.is_planar(k, approx_tol)?.is_planar,
+            surf2.is_analytic()? || surf2.is_planar(k, approx_tol)?.is_planar,
+        ];
+        // Not upstream (tangency-labs/solidcraft#23831): under `cover_spline_by_analytic` one
+        // extendable face may cover the other (the cover then takes only it as the covering
+        // surface)
+        let one_extends = k.caches.cover_spline_by_analytic.get() && extendable.contains(&true);
+        if !(extendable == [true, true] || one_extends) {
             return Ok(out);
         }
 

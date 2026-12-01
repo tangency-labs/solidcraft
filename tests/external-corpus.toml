@@ -17,6 +17,10 @@
 # automated download.
 #
 # Expected values are recorded by --bless; until a file has them the run only records.
+#
+# `roundtrip = true` also exports the imported file with our STEP writer and imports that again:
+# the result must have the same bodies, closed, the same faces and edges, and the same volume
+# and area to 1e-6 (#13792). Nothing else is recorded for it: the reference is our own import.
 
 [[source]]
 name = "nist-pmi"
@@ -41,6 +45,7 @@ bodies = 1
 volume_mm3 = 14643075.947
 area_mm2 = 807956.848
 blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+roundtrip = true
 
 [[file]]
 name = "nist_ctc_02_ap203"
@@ -155,6 +160,7 @@ bodies = 1
 volume_mm3 = 14644830.531
 area_mm2 = 807074.879
 blessed = "2026-10-25: initial recording: NIST PMI corpus, first run on upstream/main 7e24f0e3"
+roundtrip = true
 
 [[file]]
 name = "nist_ctc_02_ap242_e2"

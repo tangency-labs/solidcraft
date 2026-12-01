@@ -212,6 +212,13 @@ fn sweeps_lofts_and_screws() {
     let b = Brep::loft_to_point(&[circle([0.0; 3], 5.0)], [0.0, 0.0, 5.0]).unwrap();
     assert_close(solid_volume(&b, "cone"), 125.0 * PI / 3.0, 1e-6, "cone");
     assert_eq!(Brep::loft_to_point(&[circle([0.0; 3], 5.0)], [1.0, 2.0, 0.0]).err(), Some(Error::Argument), "circle, apex in its plane");
+    // With a tangent tip the same circle and point make the hemisphere, 2/3 pi r^3, and the
+    // square a dome of 2/3 A h (#12195); in the base's plane the point is refused.
+    let b = Brep::loft_to_point_tangent(&[circle([0.0; 3], 5.0)], [0.0, 0.0, 5.0]).unwrap();
+    assert_close(solid_volume(&b, "hemisphere"), 250.0 * PI / 3.0, 1e-6, "hemisphere");
+    let b = Brep::loft_to_point_tangent(&base, [0.0, 0.0, 15.0]).unwrap();
+    assert_close(solid_volume(&b, "dome"), 4000.0, 1e-6, "dome");
+    assert_eq!(Brep::loft_to_point_tangent(&base, [3.0, 4.0, 0.0]).err(), Some(Error::Argument), "tangent tip, apex in the base's plane");
     let tooth = polygon(&[[4.0, 0.0, 0.0], [4.4, 0.0, 0.0], [4.4, 0.0, 0.4], [4.0, 0.0, 0.4]]);
     let b = Brep::screw_sweep(&tooth, [0.0; 3], [0.0, 0.0, 1.0], 1.0, 3.0, 1e-4).unwrap();
     assert_close(solid_volume(&b, "screw"), 0.16 * TAU * 4.2 * 3.0, 1e-4, "screw sweep");
