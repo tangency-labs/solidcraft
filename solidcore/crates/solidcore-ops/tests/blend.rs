@@ -39,10 +39,10 @@ use solidcore_record::brep::Brep as Record;
 
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFrame};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, chamfer_sides_ordered,
-    edge_faces_along, edge_faces_along_ordered, edges_share_wedge, fillet_variable,
-    fillet_variable_from, make_box, make_cone, make_cylinder, tangent_chain, Blend, BlendOptions,
-    Body, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order, SetBack, Turn, Unblendable,
+    blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
+    edges_share_wedge, fillet_variable, fillet_variable_from, make_box, make_cone, make_cylinder,
+    tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, Error, FitKind,
+    Order, SetBack, Turn, Unblendable,
 };
 
 /// The block's top front edge, 30 long, between the top (z = 10) and the front (y = 0).
@@ -2754,7 +2754,8 @@ fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
     let (named, edges) = slot_and_post();
     let order = named.own_order();
     let along = edges.map(|e| {
-        let [(f0, l0), (f1, l1)] = edge_faces_along_ordered(&named, &order, e, up).unwrap();
+        let [(f0, l0), (f1, l1)] =
+            solidcore_ops::edge_faces_along_ordered(&named, &order, e, up).unwrap();
         if l1 > l0 {
             f1
         } else {
@@ -2762,7 +2763,7 @@ fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
         }
     });
     let half = ChamferSecond::Distance(0.5);
-    chamfer_sides_ordered(&named, &order, &edges, &along, 1.0, half).unwrap();
+    solidcore_ops::chamfer_sides_ordered(&named, &order, &edges, &along, 1.0, half).unwrap();
     let (angled, edges) = slot_and_post();
     chamfer_sides_facing(
         &angled,
