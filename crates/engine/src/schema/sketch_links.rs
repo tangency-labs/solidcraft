@@ -104,6 +104,11 @@ pub struct UpdateReferencesParams {
     /// read keeps its bodies and is reported unavailable. Default: false.
     #[serde(default)]
     pub files: Option<bool>,
+    /// Also read the frozen projections where their sources are now, once: a stale or partly
+    /// orphaned one gets its missing and moved edges back, its healthy curves keep their ids and
+    /// the constraints on them. They stay frozen afterwards. Default: false.
+    #[serde(default)]
+    pub reproject: Option<bool>,
 }
 
 /// The links a link command works on, in the sketch being edited or the one named. Give
@@ -223,6 +228,20 @@ pub struct ReferenceEntry {
     /// Why it is lost or stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What it stores is not what its source gives now: the model is ahead of the saved
+    /// sketch (`status` `stale`), or a frozen projection's source has moved on or lost an edge.
+    /// `status` says `frozen` first for a frozen one; this tells whether it needs reprojecting.
+    pub stale: bool,
+    /// The reference was not found on the last recompute (it keeps its last geometry).
+    pub lost: bool,
+    /// The source edges (persistent names) the link's curves were projected from that the source
+    /// no longer has. Only a projected face's recorded edges, a lost edge's name, or, for a frozen
+    /// projection whose source is gone, the name of that face, edge or vertex.
+    pub missing_edges: Vec<String>,
+    /// The ids of the link's curves whose source edge is missing, or that differ from what the
+    /// source gives now (or that it no longer gives). `sketch.update_references` with
+    /// `reproject` brings them up to date.
+    pub stale_curves: Vec<String>,
 }
 
 /// What `sketch.references` returns.

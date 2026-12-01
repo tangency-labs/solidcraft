@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use super::*;
 use crate::assembly::{OPEN_DOMAIN_SPAN, face_domain, onto_form, onto_knots, onto_seam, seams};
 use crate::p21;
+use crate::write::{GeomWriter, Writer};
 use solidcore::math::det;
 use solidcore_ops::pcurve::TrimFace;
 use solidcore_record::brep::{Curve2, EdgeUseRef, Face, Loop, Region, Shell};
@@ -1338,20 +1339,14 @@ fn an_arc_of_points_not_finite_is_none() {
     assert!(frame.span(&[Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)], 0.0).is_some());
 }
 
-/// A half torus between its rims (a fillet round a bore, `torus_ring` of the step-conformance
-/// set): its face winds around the axis between two circles about it, and gets a seam round the
-/// tube on the face's side, closing the solid with the annulus.
-#[test]
-fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
-    let mut w = W::default();
+/// A half torus between two circular rims, closed by a planar annulus.
+fn capped_torus_band(mut w: W, torus: u64) -> p21::Exchange {
     let ring = |w: &mut W, r: f64| {
         let v = w.vertex([r, 0.0, 0.0]);
         let k = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
         w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
     };
     let (inner, outer) = (ring(&mut w, 15.0), ring(&mut w, 25.0));
-    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},20.,5.)"));
     let (x, y) = (w.oe(outer, true), w.oe(inner, false));
     let (bx, by) = (w.bound(&[x], true, true), w.bound(&[y], false, true));
     let tube = w.face(&[bx, by], torus, true);
@@ -1361,7 +1356,15 @@ fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
     let annulus = w.face(&[bx, by], plane, false);
     let shell = closed_shell(&mut w, &[tube, annulus]);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('ring',#{shell})"));
-    let s = one_solid(&w.file(&[solid]));
+    w.file(&[solid])
+}
+
+#[test]
+fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
+    let mut w = W::default();
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},20.,5.)"));
+    let s = one_solid(&capped_torus_band(w, torus));
     // The two rims and one seam, a tube half circle from the outer rim's vertex to the inner's.
     assert_eq!(counts(&s.brep), [2, 1, 2, 3, 2]);
     assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
@@ -1374,6 +1377,29 @@ fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
         let r = det::hypot(p[0], p[1]).max(1e-9);
         [20.0 * p[0] / r, 20.0 * p[1] / r, 1.0]
     });
+}
+
+#[test]
+fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
+    let torus = BSurface::Torus {
+        frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        major_radius: 20.0,
+        minor_radius: 5.0,
+        tube_start: 0.0,
+    };
+    let (form, _) = crate::kernel::form::surface_within(&torus, [[0.0, TAU]; 2], 0.0).unwrap();
+    let (surface, _) = crate::write::topology::surface(&form).unwrap();
+    let mut writer = Writer::new();
+    let id = GeomWriter::new(&mut writer).surface(&surface);
+    let w = W { s: writer.data(), n: writer.len() as u64 };
+    let solid = one_solid(&capped_torus_band(w, id));
+    assert!(!solid.sheet);
+    assert_eq!(counts(&solid.brep), [2, 1, 2, 3, 2]);
+    // Both halves of the torus have these rims. The seam belongs to the upper half.
+    let seam = solid.brep.edges.iter().find(|e| e.vertices[0] != e.vertices[1]).unwrap();
+    let [a, b] = seam.interval;
+    let midpoint = CurveEval::new(&seam.curve).unwrap().point(0.5 * (a + b)).unwrap();
+    assert!((midpoint.z - 5.0).abs() < 1e-8, "{midpoint:?}");
 }
 
 /// A band round a spindle torus (`major` under `minor`: its tube crossing its axis, as the round
@@ -1469,6 +1495,24 @@ fn torus_spike(c: V, major: f64, minor: f64) -> (Solid, V) {
     let floor = c[2] - minor;
     faces_away(&s.brep, 0, |p| if p[2] > floor + 1e-8 * minor { [p[0], p[1], floor] } else { [p[0], p[1], floor + 1e-8 * minor] });
     (s, pole)
+}
+
+#[test]
+fn writing_a_cone_as_its_form_keeps_the_nurbs_surface() {
+    let body = solidcore_ops::make_cone([137.3, 23.7, 17.9], 1.3, 0.0, 1.3).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    assert!(record.faces.iter().any(|face| matches!(face.surface, BSurface::Cone { .. }) && face.nurbs.is_some()));
+
+    let mut analytic = Writer::new();
+    crate::write::topology::brep(&mut GeomWriter::new(&mut analytic), &record, "cone").unwrap();
+    assert!(analytic.data().contains("CONICAL_SURFACE("));
+
+    let mut form = Writer::new();
+    crate::write::topology::brep_with_forms(&mut GeomWriter::new(&mut form), &record, "cone", |surface| matches!(surface, BSurface::Cone { .. }))
+        .unwrap();
+    let data = form.data();
+    assert!(!data.contains("CONICAL_SURFACE("));
+    assert!(data.contains("B_SPLINE_SURFACE_WITH_KNOTS("));
 }
 
 /// The end of the form of [`torus_spike`]'s face that lies nearer `pole`: its parameter along
@@ -5406,6 +5450,102 @@ fn a_measured_gap_smaller_than_source_uncertainty_keeps_its_pcurve_allowance() {
     }
 }
 
+/// solidcore#3388: an edge's tolerance raised to cover the gap between its kernel-made pcurve
+/// and its curve was 1.5 times the gap, so the record check, which takes half the tolerance,
+/// reported a Bad Gap on every such edge. The patch is bilinear, (10 u, 10 v, u v) mm; its four
+/// sides are straight quadratic splines whose middle point is a quarter along, so they run at an
+/// uneven pace, which no closed form at a steady pace lifts onto and the kernel makes every
+/// pcurve. Each side is affine along its iso-line, so its exact pcurve is the same spline over
+/// (x / 10, y / 10); the kernel's are those moved 1e-4 along u, about 1e-3 mm off, far past the
+/// 1e-5 mm the file states, so the reader alone raises the tolerance. The first side is split at
+/// its middle, so the loop has five uses and the proof of a whole patch (three or four sides,
+/// `measure_boundary_edges`) is not asked: every gap is the kernel's.
+fn shifted_trims_patch(shift: f64) -> (Result<crate::assembly::Solid, String>, usize) {
+    use crate::assembly::{Assembly, Bound, Kind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Shifted(AtomicUsize, f64);
+    impl Trims for Shifted {
+        fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            let mut out = Vec::new();
+            for l in &face.loops {
+                let mut pcs = Vec::new();
+                for u in l {
+                    if let Some(pc) = &u.pcurve {
+                        pcs.push(pc.clone());
+                        continue;
+                    }
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    let e = face.edges.get(u.edge as usize).ok_or("edge")?;
+                    let BCurve::Spline { knots, points } = e.curve else { return Err(format!("{:?}", e.curve)) };
+                    let points = points.iter().map(|p| [p[0] / 10.0 + self.1, p[1] / 10.0]).collect();
+                    pcs.push(Curve2::Spline { knots: knots.clone(), points });
+                }
+                out.push(pcs);
+            }
+            Ok(out)
+        }
+    }
+    let trims = Shifted(AtomicUsize::new(0), shift);
+    let mut a = Assembly::new(1e-5, Some(&trims));
+    let points = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 1.0], [0.0, 10.0, 0.0]];
+    let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(p).unwrap()).collect();
+    let mut edges = Vec::new();
+    for k in 0..5 {
+        let next = (k + 1) % 5;
+        let [p, q] = [points[k], points[next]];
+        let quarter = std::array::from_fn(|i| p[i] + 0.25 * (q[i] - p[i]));
+        let side = BCurve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![p, quarter, q] };
+        edges.push(a.add_edge(k as u64, side, [0.0, 1.0], [vs[k], vs[next]]).unwrap());
+    }
+    let patch = BSurface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![vec![points[0], points[4]], vec![points[2], points[3]]],
+    };
+    let f = a.add_face(1, patch, vec![Bound::Edges(edges)], Some(0), true).unwrap();
+    let s = a.finish(1, "shifted trims".into(), vec![vec![(f, true)]], Kind::Model);
+    (s, trims.0.load(Ordering::Relaxed))
+}
+
+#[test]
+fn an_edge_tolerance_raised_over_its_pcurve_gap_passes_the_record_check() {
+    let (s, made) = shifted_trims_patch(1e-4);
+    let s = s.unwrap();
+    assert_eq!(made, 5, "the kernel makes every pcurve");
+    let f = &s.brep.faces[0];
+    let surface = SurfaceEval::new(f.parameters()).unwrap();
+    let Loop::Edges { edges } = &f.loops[0] else { panic!("edge loop") };
+    for u in edges {
+        let e = &s.brep.edges[u.edge as usize];
+        let curve = CurveEval::new(e.parameters()).unwrap();
+        let gap = (0..=1000)
+            .map(|k| {
+                let t = f64::from(k) / 1000.0;
+                let q = solidcore_ops::pcurve::eval(&u.pcurve, t).unwrap();
+                surface.point(q).unwrap().dist(curve.point(t).unwrap())
+            })
+            .fold(0.0, f64::max);
+        assert!(gap > 1e-3 - 1e-9, "the pcurve is as the kernel made it: {gap}");
+        assert!(0.5 * e.tolerance > gap, "the zone tolerance {} covers the gap {gap}", 0.5 * e.tolerance);
+    }
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+}
+
+/// solidcore#3388: a gap past a third of [`MAX_TOLERANCE`](crate::assembly::MAX_TOLERANCE), which
+/// the full margin would take past it, still reads, with the margin it had: the same patch with
+/// its kernel-made pcurves 0.04 along u, about 0.4 mm off.
+#[test]
+fn an_edge_gap_the_full_margin_would_refuse_still_reads() {
+    let (s, made) = shifted_trims_patch(0.04);
+    let s = s.unwrap();
+    assert_eq!(made, 5, "the kernel makes every pcurve");
+    for e in &s.brep.edges {
+        assert!(e.tolerance > 0.39 * 1.5 && e.tolerance <= 1.0, "1.5 times the gap: {}", e.tolerance);
+    }
+}
+
 /// A cubic rational spline with 101 control points 10 mm apart along a 1000 mm line, weights
 /// alternating 1 and 0.9, on uniform knots over [0, 1]: its speed is about 1000, so a 5e-8 mm edge
 /// spans 5e-11 of its parameter, which the kernel resolves, and its knots stay the file's bit for
@@ -5730,7 +5870,8 @@ fn patch_sides() -> Vec<Run> {
 
 /// A sheet read with the stand-in kernel: its brep, and the number of pcurves the kernel made. How
 /// many edges the proof of a boundary raised to three times their gap (to `off`'s 3 times, to a
-/// hair): the raise the importer makes for the proof, where the kernel's own measure is 1.5 times.
+/// hair): the raise the importer makes for the proof, and for the kernel's own measure of a gap
+/// past half the file's tolerance (solidcore#3388).
 fn read_sheet(ex: &p21::Exchange, off: f64) -> (Brep, usize, usize) {
     let kernel = OnPatch(Default::default());
     let r = read_solids_with(ex, &kernel);
@@ -5743,9 +5884,10 @@ fn read_sheet(ex: &p21::Exchange, off: f64) -> (Brep, usize, usize) {
 /// A face is raised for the proof only as a whole patch: exactly one loop of four uses on the
 /// patch's four sides. The whole patch is (no kernel, its four edges covered); three sides of it
 /// with a fourth that bulges 2 mm into the patch is not, and neither is a face of its four sides
-/// with a hole, or a face of two sides and a curve across: the kernel is asked and no edge is
-/// raised to the proved three times its gap (what the sides alone would be, one by one, as the
-/// proof of an edge was taken before it was asked of the face).
+/// with a hole, or a face of two sides and a curve across: the kernel is asked for every use's
+/// pcurve, none taken in closed form at a proof's raise. (The tolerance does not tell the two
+/// apart: since solidcore#3388 the kernel's measured gap, 2e-5 mm here, past half the file's
+/// 1e-5, is covered at three times too, so that the record check, which takes half, passes.)
 #[test]
 fn a_boundary_gap_is_covered_only_where_the_face_is_the_whole_patch() {
     let off = 2e-5;
@@ -5755,16 +5897,14 @@ fn a_boundary_gap_is_covered_only_where_the_face_is_the_whole_patch() {
     // Three sides and a fourth 2 mm inside the patch at its middle.
     let mut trimmed: Vec<Run> = patch_sides().into_iter().take(3).collect();
     trimmed.push(Run::Bulge);
-    let (b, calls, raised) = read_sheet(&patch_sheet(off, &[trimmed]), off);
-    assert!(calls > 0, "the kernel makes the pcurves of a trimmed face");
-    assert_eq!(raised, 0, "no edge of a trimmed face is raised for a proof: {:?}", b.edges.iter().map(|e| e.tolerance).collect::<Vec<_>>());
+    let (_, calls, _) = read_sheet(&patch_sheet(off, &[trimmed]), off);
+    assert_eq!(calls, 4, "the kernel makes every pcurve of a trimmed face");
 
     // The four sides and a hole of straight lines on the patch, clockwise about its middle.
     let hole = [[4.0, 4.0, 5.16], [4.0, 6.0, 5.24], [6.0, 6.0, 5.36], [6.0, 4.0, 5.24]];
     let inner = (0..4).map(|k| Run::Line(hole[k], hole[(k + 1) % 4])).collect();
-    let (_, calls, raised) = read_sheet(&patch_sheet(off, &[patch_sides(), inner]), off);
-    assert!(calls > 0);
-    assert_eq!(raised, 0, "a face with a hole is not the whole patch");
+    let (_, calls, _) = read_sheet(&patch_sheet(off, &[patch_sides(), inner]), off);
+    assert_eq!(calls, 8, "a face with a hole is not the whole patch");
 
     // Two sides whole and a diagonal across: three uses.
     let triangle = vec![
@@ -5772,17 +5912,17 @@ fn a_boundary_gap_is_covered_only_where_the_face_is_the_whole_patch() {
         Run::Line(PATCH_CORNERS[1], PATCH_CORNERS[2]),
         Run::Line(PATCH_CORNERS[2], PATCH_CORNERS[0]),
     ];
-    let (_, calls, raised) = read_sheet(&patch_sheet(off, &[triangle]), off);
-    assert!(calls > 0);
-    assert_eq!(raised, 0, "three uses are no whole patch");
+    let (_, calls, _) = read_sheet(&patch_sheet(off, &[triangle]), off);
+    assert_eq!(calls, 3, "three uses are no whole patch");
 }
 
 /// A face that does not qualify is read as it was: a patch whose edges stand 0.5 mm off its
 /// boundary (past what a tolerance may be raised to) takes its pcurves from the kernel, exactly as
 /// the kernel makes them, and its edges' tolerance is the one the measured gap of those pcurves
-/// gives (1.5 times it), with no raise for a proof that did not hold. A rational patch (weights
-/// 2, the same surface) is no polynomial net: its pcurves are the kernel's too, with the tolerance
-/// their measured gap gives; and with no kernel neither is read.
+/// gives (1.5 times it: three times would pass [`MAX_TOLERANCE`](crate::assembly::MAX_TOLERANCE)),
+/// with no raise for a proof that did not hold. A rational patch (weights 2, the same surface) is
+/// no polynomial net: its pcurves are the kernel's too, with the tolerance their measured gap
+/// gives; and with no kernel neither is read.
 #[test]
 fn a_patch_that_does_not_qualify_is_read_as_before() {
     let far = block_with_a_twisted_patch(0.5);
@@ -5809,7 +5949,9 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     assert_eq!(patch_lines(&s.brep).0.len(), 4);
     let top: Vec<f64> = s.brep.edges.iter().filter(|e| e.tolerance > 2e-5).map(|e| e.tolerance).collect();
     assert_eq!(top.len(), 4);
-    assert!(top.iter().all(|t| (t - 3e-5).abs() < 1e-8), "{top:?}: 1.5 times the 20 micrometres, not the 3 times a proof covers");
+    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered
+    // three times over, as a proof's is, and the record check, which takes half, passes.
+    assert!(top.iter().all(|t| (t - 6e-5).abs() < 1e-8), "{top:?}: 3 times the 20 micrometres the pcurves are measured off");
     assert!(!read_solids(&rational).failures.is_empty(), "no kernel, no pcurves");
     // The same gap on a polynomial patch is proved: no kernel, and 3 times the gap.
     let proved = block_under_a_patch([2e-5; 4], [false; 4], false);

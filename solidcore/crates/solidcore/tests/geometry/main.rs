@@ -199,6 +199,8 @@ mod ub_285_nurb_fillet_shell;
 mod unstitch_faces;
 #[path = "../uv_trim_owner_default_naming.rs"]
 mod uv_trim_owner_default_naming;
+#[path = "../vertex_chamfer_plan.rs"]
+mod vertex_chamfer_plan;
 #[path = "../wr211_ellipse_step_interval_full_turn.rs"]
 mod wr211_ellipse_step_interval_full_turn;
 #[path = "../wr263_public_uv_domain_failed_trim_evaluation.rs"]

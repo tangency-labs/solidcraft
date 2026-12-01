@@ -43,6 +43,7 @@
 //! converting a command removes its line, and nothing is added to it. How to write a contract,
 //! with the shared types and a checklist: docs/book/src/dev/schemas.md.
 
+pub mod assembly_stability;
 mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
@@ -59,6 +60,7 @@ pub mod appearance;
 pub mod board_import;
 pub mod bom;
 pub mod browser;
+pub mod cam;
 pub mod canvas;
 pub mod cell_grid;
 pub mod clearance;
@@ -94,10 +96,12 @@ pub mod drawing_view;
 pub mod edit;
 pub mod end_cap;
 pub mod face_edits;
+pub mod fastener_rationalize;
 pub mod features;
 pub mod features_more;
 pub mod file;
 pub mod file_library;
+pub mod file_locks;
 pub mod forms_prototype;
 pub mod frame;
 pub mod frame_plate;
@@ -119,6 +123,8 @@ pub mod metadata;
 pub mod motion;
 pub mod motion_analysis;
 pub mod motion_animation;
+pub mod motion_end_stops;
+pub mod motion_load_case;
 pub mod motion_play;
 pub mod motion_simulate;
 pub mod motion_trace;
@@ -176,6 +182,7 @@ pub mod sketch_inspect;
 pub mod sketch_links;
 pub mod sketch_merge_lines;
 pub mod sketch_modify;
+pub mod sketch_pierce;
 pub mod sketch_project;
 pub mod sketch_session;
 pub mod sketch_shapes;
@@ -199,10 +206,13 @@ pub mod tab_slot;
 pub mod tab_views;
 pub mod tab_windows;
 pub mod timeline_clipboard;
+pub mod tolerance_stack;
 pub mod ui_prefs;
+pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
+pub mod where_used;
 
 pub use check::Contract;
 pub use check::Issue;

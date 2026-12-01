@@ -48,12 +48,14 @@ pub mod topology;
 
 pub mod blend;
 pub mod boolean;
+pub mod cam;
 pub mod cell_grid;
 pub mod curve;
 pub mod deform;
 pub mod develop;
 pub mod dogbone;
 pub mod eval;
+pub mod faceted_exchange;
 pub mod finger_joint;
 pub mod gap_wedge;
 pub mod geom;
@@ -75,6 +77,7 @@ pub mod surface;
 pub mod sweep;
 pub mod tab_slot;
 pub mod teeth;
+pub mod vertex_chamfer;
 pub mod weld_symbol;
 
 pub use error::EntityRef;
