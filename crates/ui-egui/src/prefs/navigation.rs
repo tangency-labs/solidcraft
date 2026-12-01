@@ -147,6 +147,10 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         crate::scenario::publish_target("prefs:mark_orbit_point", mark.rect);
         setting::radial_context_menu(app, ui).backing_on_hover_text(tr!("prefs.navigation.radial_help"));
         setting::quick_menu_after_selection(app, ui);
+        setting::selection_breadcrumbs(app, ui);
+        if app.preferences.selection_breadcrumbs {
+            setting::selection_breadcrumbs_at_pointer(app, ui);
+        }
         let label = tr!(app, "Middle double-click");
         let width = ui_kit::ContentWidth::label(ui, label);
         ui_kit::settings_form(ui, width, |ui| {
