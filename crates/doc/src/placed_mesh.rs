@@ -19,6 +19,15 @@ impl ModelBody {
             _ => self.mesh(),
         }
     }
+
+    /// The already-computed source mesh and its placement, without creating a cold mesh.
+    /// Used by lightweight viewport previews while a component is being dragged.
+    pub fn cached_mesh_in_place(&self) -> Option<(Arc<Mesh>, crate::Mat)> {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.cached_source_mesh(),
+            None => self.cached_mesh().map(|mesh| (mesh, crate::IDENTITY)),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -124,6 +133,11 @@ impl PlacedMesh {
     /// The definition's reference mesh (shared by every placement of it) and this placement.
     pub(super) fn source_mesh(&self) -> (Arc<Mesh>, crate::Mat) {
         (reference_mesh(&self.body, &self.mesh, self.tolerance), self.transform)
+    }
+
+    /// The reference mesh and placement, only when the definition mesh is already warm.
+    pub(super) fn cached_source_mesh(&self) -> Option<(Arc<Mesh>, crate::Mat)> {
+        self.mesh.get().cloned().map(|mesh| (mesh, self.transform))
     }
 
     /// The definition's display plan mesh at quality `q` (shared by every placement of it) and
