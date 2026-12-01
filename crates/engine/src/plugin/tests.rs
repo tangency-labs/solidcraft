@@ -5240,15 +5240,8 @@ mod importers {
             error.to_string(),
             "Sample Importer could not open big.smp: it asks for 2048 MiB of memory, and plugins may use 128 MiB. Install the plugin again and allow its memory request, or raise Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file)."
         );
-        // The time limit, in seconds.
-        s.plugin_state.set_time_limit_clock_stopped(false);
-        m["runtime"]["limits"] = json!({"fuel":100_000_000_000_u64,"memory_mib":2,"deadline_ms":50,"stack_kib":16384});
-        std::fs::write(&path, m.to_string()).unwrap();
-        let error = s.execute("doc.open", &json!({"path": put(&root, "slow.smp", b"L")})).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Sample Importer could not open slow.smp: This plugin used all 50 ms of guest time allowed. It asks for 50. Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request."
-        );
+        // Opening a file has no time limit (Cancel stops it), so there is no time-limit message to
+        // check here: see an_importer_opening_a_file_runs_past_its_manifests_fuel_and_time_limits.
         std::fs::remove_dir_all(root).unwrap();
     }
 
