@@ -3468,19 +3468,19 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     let st = crate::open_meshing::session_world(&app.session);
     let mut out = Vec::new();
     for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
-        let picks: Vec<(String, usize, Vec3)> = match item {
-            Sel::Face { body, index, point } => vec![(body.clone(), *index, *point)],
+        let picks: Vec<(String, usize, [Vec3; 2])> = match item {
+            Sel::Face { body, index, point } => vec![(body.clone(), *index, [*point; 2])],
             Sel::Body { name } => {
                 st.body(name).map(|b| face_spots(&b.mesh()).into_iter().map(|(f, p)| (name.clone(), f, p)).collect()).unwrap_or_default()
             }
             _ => Vec::new(),
         };
-        for (body, face, at) in picks {
+        for (body, face, spots) in picks {
             let Some(b) = st.body(&body) else { continue };
             if b.body.is_mesh() {
                 continue;
             }
-            if let Ok(Some(n)) = b.body.face_normal_at(face, at) {
+            if let Some((at, n)) = spots.into_iter().find_map(|at| b.body.face_normal_at(face, at).ok().flatten().map(|n| (at, n))) {
                 out.extend(sides.iter().map(|s| (at, n * *s)));
             }
         }
@@ -3488,9 +3488,10 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     out
 }
 
-/// A point on each face of a display mesh, to draw on: the corner nearest the face's middle, so it
-/// lies on the face's surface even where the face is curved.
-fn face_spots(m: &Mesh) -> Vec<(usize, Vec3)> {
+/// Where to draw on each face of a display mesh: its middle (the area-weighted centre of its
+/// triangles), which lies on a flat face, then the corner nearest that middle, which lies on the
+/// face's surface where the face is curved or the middle falls outside it.
+fn face_spots(m: &Mesh) -> Vec<(usize, [Vec3; 2])> {
     let mut mid: Vec<(Vec3, f64)> = Vec::new();
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         let Some([a, b, c]) = m.tri(t) else { continue };
@@ -3498,23 +3499,24 @@ fn face_spots(m: &Mesh) -> Vec<(usize, Vec3)> {
         if mid.len() <= f {
             mid.resize(f + 1, (Vec3::ZERO, 0.0));
         }
+        let area = (b - a).cross(c - a).len() * 0.5;
         if let Some(slot) = mid.get_mut(f) {
-            slot.0 = slot.0 + a + b + c;
-            slot.1 += 3.0;
+            slot.0 = slot.0 + (a + b + c) * (area / 3.0);
+            slot.1 += area;
         }
     }
+    let centre = |(sum, area): (Vec3, f64)| (area > 0.0).then(|| sum * (1.0 / area));
     let mut best: Vec<Option<(f64, Vec3)>> = vec![None; mid.len()];
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let (Some(slot), Some((sum, count))) = (best.get_mut(*f as usize), mid.get(*f as usize)) else { continue };
-        let centre = *sum * (1.0 / count.max(1.0));
+        let (Some(slot), Some(c)) = (best.get_mut(*f as usize), mid.get(*f as usize).copied().and_then(centre)) else { continue };
         for p in t.iter().filter_map(|i| m.positions.get(*i as usize)) {
-            let d = (*p - centre).len();
+            let d = (*p - c).len();
             if slot.is_none_or(|(e, _)| d < e) {
                 *slot = Some((d, *p));
             }
         }
     }
-    best.into_iter().enumerate().filter_map(|(f, s)| s.map(|(_, p)| (f, p))).collect()
+    best.into_iter().zip(mid).enumerate().filter_map(|(f, (corner, m))| Some((f, [centre(m)?, corner?.1]))).collect()
 }
 
 fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
