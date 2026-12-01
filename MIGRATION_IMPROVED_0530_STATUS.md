@@ -91,6 +91,28 @@ Changed files:
 
 An engine regression test checks that the non-mated child keeps its local position in the carrier while moving in world space with the carrier.
 
+### 5. Move Face — Offset / Translate / Rotate
+
+Ports the legacy Move Face behavior into the 0.53.0 Offset Face dialog without creating a replacement `Kind` or feature type.
+
+- The existing `solid.offset_face` History feature remains the source for Offset and Translate modes.
+- Translate uses a selected world axis and projects the typed distance onto the selected planar face's normal. It is refused if the chosen axis is parallel to the face plane.
+- Rotate uses the existing `solid.draft` feature with a neutral plane through the picked point and a hinge axis along the selected world X/Y/Z direction. It is refused if the axis is not parallel to the face.
+- The dialog shows the matching Distance or Angle field, mode and world-axis selectors, and an Exact Preview toggle.
+- With Exact Preview off, the canvas draws the already-meshed face boundary at the projected translation/rotation. Rotate also uses the shared on-canvas angular dial.
+- Existing Offset Face feature editing keeps its original behavior; the additional mode controls are hidden while editing an existing feature.
+
+Changed files:
+- `crates/ui-egui/src/dialogs.rs`
+- `crates/ui-egui/src/dialogs_dense.rs`
+- `crates/ui-egui/src/canvas.rs`
+- `crates/ui-egui/src/context_menu.rs`
+- `crates/ui-egui/src/dialogs_all_tests.rs`
+- `assets/locales/en.json`
+- `assets/locales/vi.json`
+
+Added a geometry-level regression test: a 10 mm block translated 2 mm becomes 12 mm high; a further 5° draft rotates the selected face and yields the expected height change.
+
 ## Existing 0.53.0 features — preserve upstream
 
 The upstream 0.53.0 source already contains multi-document tabs, linked-component Edit in Place, asynchronous file-operation queue/progress/cancellation, occurrence drag, quick menu and navigation systems, as well as single-occurrence Ground/Unground. Do not overwrite these modules with the older 0.49.1 versions. Port any remaining behavior surgically after comparing exact APIs.
