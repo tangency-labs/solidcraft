@@ -1083,3 +1083,52 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
         assert!(!after[label].is_empty() && !before.values().any(|n| *n == after[label]), "{label}: {after:?}");
     }
 }
+
+/// Cuts square cells through the outside wall of a tube (radius 30, bore 27) of about 100, 500
+/// and 1000 cells (#23010), and prints the cell count, the time the plan on the unrolled wall
+/// takes (the kernel's `plan_wall_cell_grid`, as the feature calls it) and the whole command's.
+/// `n` cells round the wall, `rows` whole rows: the tube is `rows` pitches tall and 2 mm more,
+/// and the default anchor puts a row at mid-height, so an odd `rows` gives `n x rows` cells.
+/// Run by hand, on a quiet machine: `cargo test --release -p solidcraft-engine --lib
+/// cell_grid_wall_speed -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing: run by hand"]
+fn cell_grid_wall_speed() {
+    use solidcore_record::cell_grid::{CellShape, Clip};
+    use solidcraft_kernel::cell_grid_wall::{CellGridSpec, WallDepth};
+    for (n, rows) in [(20usize, 5usize), (20, 25), (40, 25)] {
+        let pitch = 2.0 * std::f64::consts::PI * 30.0 / n as f64;
+        let h = pitch * rows as f64 + 2.0;
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 30, "height": h, "base": [0, 0, 0], "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 27, "height": h + 10.0, "base": [0, 0, -5], "operation": "cut", "targets": ["Tube"]}));
+        let v0 = volume(&s);
+        let (cells, plan_secs) = {
+            let st = s.model.state();
+            let [b] = st.bodies.as_slice() else { panic!("one tube") };
+            let wall = (0..b.body.face_count())
+                .filter_map(|f| solidcraft_kernel::cylinder_wall(&b.body, f).ok())
+                .find(|w| (w.radius - 30.0).abs() < 1e-6)
+                .expect("the outside wall");
+            let mut spec =
+                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_kernel::default_cell_grid() };
+            let t = std::time::Instant::now();
+            spec.anchor = solidcraft_kernel::default_wall_anchor(&wall, &spec).unwrap();
+            let plan = solidcraft_kernel::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap();
+            (plan.sectors.len(), t.elapsed().as_secs_f64())
+        };
+        let size = format!("2 * pi * 30 mm / {n} - 2 mm");
+        let t = std::time::Instant::now();
+        let r = s
+            .execute("solid.cell_grid", &json!({"face": [30, 0, h / 2.0], "shape": "square", "size": size, "web": 2, "clip": "whole"}))
+            .unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        let removed = v0 - volume(&s);
+        eprintln!(
+            "{n} round x {rows} rows, tube {h:.1} high: {cells} cells; plan {:.1} ms; command {secs:.2} s (feature ms {:?}); volume removed {removed:.0}; warning {:?}",
+            plan_secs * 1000.0,
+            r["ms"],
+            r["warning"]
+        );
+    }
+}
