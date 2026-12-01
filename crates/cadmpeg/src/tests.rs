@@ -16,8 +16,13 @@ fn cube_written(codec: cadmpeg_registry::Format, target: &str) -> Vec<u8> {
     out
 }
 
-fn cube_iges() -> Vec<u8> {
-    cube_written(cadmpeg_registry::Format::Iges, "5.3")
+/// A 10 × 20 × 30 mm box called "Block" as SolidCraft's own IGES export writes it: its global
+/// section names the file `box.igs` (field 4) and the program `SolidCraft` (field 5).
+fn box_iges() -> Vec<u8> {
+    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let body = solidcraft_kernel::ExportBody { name: "Block".into(), body: &block, color: None };
+    let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
+    solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap().into_bytes()
 }
 
 fn cube_usda() -> Vec<u8> {
@@ -82,7 +87,7 @@ fn formats_name_their_extensions() {
 fn detects_each_format_from_its_contents() {
     assert_eq!(detect(BLOCK_FCSTD), Some(Format::FreeCad));
     assert_eq!(detect(BLOCK_3DM), Some(Format::Rhino));
-    assert_eq!(detect(&cube_iges()), Some(Format::Iges));
+    assert_eq!(detect(&box_iges()), Some(Format::Iges));
     assert_eq!(detect(&cube_usda()), Some(Format::Usd));
     let step = cube_written(cadmpeg_registry::Format::Step, "ap242e1");
     assert_eq!(detect(&step), None, "STEP is read by our own reader");
@@ -112,17 +117,29 @@ fn a_rhino_box_reads_as_one_named_solid() {
     assert_one_box(&imported, 6000.0, "block.3dm");
 }
 
-/// An IGES file's cube: one solid of 1000 mm³, the writer named from the file's global section.
+/// An IGES file's box: one solid of 6000 mm³, the program that wrote it named from the file's
+/// global section.
 #[test]
-fn an_iges_cube_reads_as_one_solid() {
-    let bytes = cube_iges();
-    let imported = import(&bytes, Format::Iges, &ImportOptions::new("cube.igs")).unwrap();
-    assert_one_box(&imported, 1000.0, "cube.igs");
-    let global: String = String::from_utf8_lossy(&bytes).lines().filter(|l| l.as_bytes().get(72) == Some(&b'G')).collect::<Vec<_>>().join("\n");
-    assert_eq!(imported.records.system, solidcraft_kernel::iges_native_system(&global));
+fn an_iges_box_reads_as_one_solid() {
+    let bytes = box_iges();
+    let imported = import(&bytes, Format::Iges, &ImportOptions::new("box.igs")).unwrap();
+    assert_one_box(&imported, 6000.0, "box.igs");
+    assert_eq!(imported.records.system, "SolidCraft");
     // A caller's own reading of the global section names the writer.
-    let options = ImportOptions { iges_system: |_| "named by the caller".into(), ..ImportOptions::new("cube.iges") };
+    let options = ImportOptions { iges_system: |_| "named by the caller".into(), ..ImportOptions::new("box.iges") };
     assert_eq!(import(&bytes, Format::Iges, &options).unwrap().records.system, "named by the caller");
+}
+
+/// A global section with bytes that are not UTF-8 in the file name (field 4, its byte count kept)
+/// still names the program in field 5: the fields are split before their text is read.
+#[test]
+fn an_iges_file_name_that_is_not_utf8_keeps_the_program() {
+    let mut bytes = box_iges();
+    let start = bytes.windows(9).position(|w| w == b"7Hbox.igs").unwrap() + 2;
+    bytes[start..start + 7].copy_from_slice(&[0xa5, 0x44, 0xb6, 0x62, b'.', b'i', b'g']);
+    let imported = import(&bytes, Format::Iges, &ImportOptions::new("box.igs")).unwrap();
+    assert_one_box(&imported, 6000.0, "box.igs");
+    assert_eq!(imported.records.system, "SolidCraft");
 }
 
 /// An OpenUSD layer's cube: one solid of 1000 mm³, up the way the layer says.
@@ -141,7 +158,7 @@ fn an_openusd_cube_reads_as_one_solid() {
 #[test]
 fn other_contents_and_large_files_are_refused() {
     let e = import(BLOCK_3DM, Format::FreeCad, &ImportOptions::new("block.FCStd")).unwrap_err();
-    assert!(matches!(&e, ExchangeError::WrongFormat(m) if m == "block.FCStd: rhino files are not supported here"), "{e:?}");
+    assert!(matches!(&e, ExchangeError::WrongFormat(m) if m == "block.FCStd: the contents are a Rhino file, not FreeCAD"), "{e:?}");
     for format in [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges] {
         let e = import(b"not a CAD file", format, &ImportOptions::new("x")).unwrap_err();
         assert!(matches!(e, ExchangeError::WrongFormat(_) | ExchangeError::Unreadable(_)), "{format:?}: {e:?}");
@@ -154,7 +171,7 @@ fn other_contents_and_large_files_are_refused() {
 #[test]
 fn hostile_files_never_panic() {
     let files =
-        [(Format::FreeCad, BLOCK_FCSTD.to_vec()), (Format::Rhino, BLOCK_3DM.to_vec()), (Format::Iges, cube_iges()), (Format::Usd, cube_usda())];
+        [(Format::FreeCad, BLOCK_FCSTD.to_vec()), (Format::Rhino, BLOCK_3DM.to_vec()), (Format::Iges, box_iges()), (Format::Usd, cube_usda())];
     for (format, bytes) in files {
         let mut cases = vec![Vec::new(), bytes.iter().map(|b| !b).collect::<Vec<u8>>()];
         for cut in [1, 2, 3, 5, 8] {
@@ -167,8 +184,9 @@ fn hostile_files_never_panic() {
         }
         cases.push(middle);
         for case in cases {
-            // A panic inside cadmpeg or the kernel comes back as an error.
-            let _ = import(&case, format, &ImportOptions::new("hostile"));
+            // The guard turns a panic inside cadmpeg or the kernel into `Internal`.
+            let r = import(&case, format, &ImportOptions::new("hostile"));
+            assert!(!matches!(r, Err(ExchangeError::Internal(_))), "{format:?}: {r:?}");
             let _ = detect(&case);
         }
     }

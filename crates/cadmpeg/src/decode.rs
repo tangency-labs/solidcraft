@@ -79,7 +79,8 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], format: Format, limit:
         .ok_or_else(|| ExchangeError::WrongFormat(format!("{name}: unrecognised file contents")))?;
     let id = codec.id().as_str().to_string();
     if id != format.codec() {
-        return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
+        let theirs = Format::of_codec(&id).map_or(id.as_str(), |f| f.info().name);
+        return Err(ExchangeError::WrongFormat(format!("{name}: the contents are a {theirs} file, not {}", format.info().name)));
     }
 
     // Decode in memory under the caps, the whole model: the records read the bodies.

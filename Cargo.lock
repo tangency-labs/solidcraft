@@ -6206,6 +6206,7 @@ dependencies = [
  "cadmpeg-ir",
  "cadmpeg-registry",
  "serde_json",
+ "solidcore-record",
  "solidcraft-color",
  "solidcraft-doc",
  "solidcraft-kernel",

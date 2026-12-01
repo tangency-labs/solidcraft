@@ -96,9 +96,9 @@ pub struct ImportOptions {
     pub name: String,
     /// The largest file read, in bytes. cadmpeg's decoding caps grow with it.
     pub max_bytes: u64,
-    /// Names the program that wrote an IGES file, from the lines of the file's global section.
-    /// [`ImportOptions::new`] reads them as UTF-8; a caller that detects the file's text encoding
-    /// passes its own reading.
+    /// Names the program that wrote an IGES file, from the bytes of the file's global section.
+    /// [`ImportOptions::new`] reads each field as UTF-8 after the byte-counted fields are split; a
+    /// caller that detects the file's text encoding passes its own reading.
     pub iges_system: fn(&[u8]) -> String,
 }
 
@@ -109,8 +109,10 @@ impl ImportOptions {
     }
 }
 
+/// The native system ID of an IGES global section, each field read as UTF-8 only after the
+/// byte-counted fields are split: decoding the lines first would change their lengths.
 fn utf8_iges_system(global: &[u8]) -> String {
-    solidcraft_kernel::iges_native_system(&String::from_utf8_lossy(global))
+    solidcraft_kernel::iges_native_system_bytes(global, &|field| String::from_utf8_lossy(field).into_owned())
 }
 
 /// A file read by [`import`].
@@ -125,7 +127,9 @@ pub struct Imported {
     pub records: solidcraft_kernel::ImportRecords,
     /// What cadmpeg could not bring over from the file, and what its check of the model found.
     pub warnings: Vec<String>,
-    /// The bodies whose B-rep was not read, each with the reason.
+    /// The bodies whose B-rep could not be read from the file, each with the reason, and the
+    /// OpenUSD bodies the kernel refused that came in as their mesh. A body read here that the
+    /// kernel refuses when it builds the records is reported by that build, not here.
     pub refused: Vec<Refused>,
     /// Whether the file says Y is up (an OpenUSD layer, when it does not say Z).
     pub y_up: bool,
@@ -163,7 +167,8 @@ pub enum ExchangeError {
 }
 
 /// Read `bytes`, a file of `format`, into records ([`Imported`]). The contents decide the codec
-/// where they say which format they are; they must be `format`.
+/// where they say which format they are, and they must be `format`: a caller that has only a file
+/// name asks [`detect`] first. The file name's extension decides only when the contents do not say.
 pub fn import(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Imported, ExchangeError> {
     solidcraft_kernel::guard("cadmpeg import", || Ok(read(bytes, format, options))).unwrap_or_else(|e| Err(ExchangeError::Internal(e.to_string())))
 }

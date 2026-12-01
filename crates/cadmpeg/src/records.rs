@@ -198,7 +198,8 @@ pub(crate) fn meshes_for_refused(
         r.sheet = false;
         r.paint = r.paint.take().map(|p| solidcraft_kernel::Paint { faces: Vec::new(), ..p });
         records.warnings.push(format!("{why}; it came in as the mesh the file shows it with"));
-        refused_bodies.push(Refused { body: r.name.clone(), reason: why, as_mesh: true });
+        let body = ir.model.bodies.iter().find(|b| b.id.as_str() == origin).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty());
+        refused_bodies.push(Refused { body: body.unwrap_or_else(|| origin.clone()), reason: why, as_mesh: true });
         changed = true;
     }
     if changed {
