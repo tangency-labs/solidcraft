@@ -12873,7 +12873,7 @@ pub(crate) fn scene_palette(dark: bool, mode: solidcraft_theme::ColorVision) -> 
 pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(rect) = app.viewport.rect {
         if app.universal_panel_frame().is_some() {
-            let Ok(usable) = control_region(app, rect) else {
+            let Ok(usable) = control_region(app, rect).and_then(|steady| Ok((steady, window_region(app, rect)?))) else {
                 // Refuse new control placement without inventing an occupied
                 // viewport. An early pair already painted remains authoritative.
                 app.viewport.layout = Some(crate::viewport_layout::Layout {
@@ -12891,7 +12891,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
             let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
-            app.viewport.layout = Some(if app.viewport.card {
+            let (usable, full) = usable;
+            let layout = if app.viewport.card {
                 crate::viewport_layout::Layout::host_with_axis(rect, &usable, crate::view_gizmo::style(app), egui::Vec2::ZERO, navigation, orbit)
             } else if let Some(confirm) = app.viewport.host_confirm {
                 crate::viewport_layout::Layout::host_with_retained_confirm(rect, &usable, crate::view_gizmo::style(app), confirm, navigation, orbit)
@@ -12906,7 +12907,8 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                     navigation,
                     false,
                 )
-            });
+            };
+            app.viewport.layout = Some(layout.beneath(&full));
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
@@ -12922,8 +12924,14 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The free space for the controls of one view, bounded by its frame when tiled.
+/// The free space for the controls of one view, bounded by its frame when tiled. Floating
+/// dialogs are left out: they cover the controls instead of moving them (#24928).
 pub(crate) fn control_region(app: &SolveApp, rect: Rect) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
+    crate::shell::host_usable_under_windows(app, crate::view_tiles::shown(app).then_some(rect))
+}
+
+/// The free space of one view with the floating dialogs counted, for fitting and room.
+fn window_region(app: &SolveApp, rect: Rect) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {
     crate::shell::host_usable_in(app, crate::view_tiles::shown(app).then_some(rect))
 }
 
