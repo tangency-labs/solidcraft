@@ -195,7 +195,7 @@ pub fn measure_mass_many(bodies: &[&Body]) -> Vec<Result<MassMeasure>> {
 pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
     let _span = solidcraft_profile::span("kernel", "levels_along");
     // Along an axis the body's own exact box gives the span: no copy turned into the plane's frame.
-    let n = plane.x.cross(plane.y);
+    let n = plane.normal();
     let len = n.len();
     if len.is_finite() && len > 0.0 && !b.is_mesh() {
         let n = n / len;
@@ -221,6 +221,23 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
         .map_err(|e| crate::KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e}")))
 }
 
+/// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
+/// reach ([`levels_along`]), and only the box's corners to read.
+pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    let bb = b.exact_bounds()?;
+    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+    for k in 0..8 {
+        let c = Vec3::new(
+            if k & 1 == 0 { bb.min.x } else { bb.max.x },
+            if k & 2 == 0 { bb.min.y } else { bb.max.y },
+            if k & 4 == 0 { bb.min.z } else { bb.max.z },
+        );
+        let level = plane.height(c);
+        span = [span[0].min(level), span[1].max(level)];
+    }
+    Ok(span)
+}
+
 /// Whether some of `b` lies more than `tol` past `plane` (along its normal), when its box or its vertices tell:
 /// `Some(false)` when its box lies within `tol` of the plane or behind it, `Some(true)` when a vertex lies past it,
 /// `None` when neither does (a curve or a face may still bulge past). A mesh body is `None`.
@@ -228,21 +245,10 @@ pub fn past_plane_by_box_or_vertex(b: &Body, plane: &solidcore_record::Plane, to
     if b.is_mesh() {
         return Ok(None);
     }
-    let n = plane.normal();
-    let bb = b.exact_bounds()?;
-    let mut hi = f64::NEG_INFINITY;
-    for k in 0..8 {
-        let c = Vec3::new(
-            if k & 1 == 0 { bb.min.x } else { bb.max.x },
-            if k & 2 == 0 { bb.min.y } else { bb.max.y },
-            if k & 4 == 0 { bb.min.z } else { bb.max.z },
-        );
-        hi = hi.max((c - plane.origin).dot(n));
-    }
-    if hi <= tol {
+    if box_levels(b, plane)?[1] <= tol {
         return Ok(Some(false));
     }
-    let past = b.record().vertices.iter().any(|v| (Vec3::new(v.point[0], v.point[1], v.point[2]) - plane.origin).dot(n) > tol);
+    let past = b.record().vertices.iter().any(|v| plane.height(Vec3::new(v.point[0], v.point[1], v.point[2])) > tol);
     Ok(past.then_some(true))
 }
 

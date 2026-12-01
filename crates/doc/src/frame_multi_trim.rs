@@ -236,7 +236,7 @@ fn fitted(
     let out = w + if EXACT_REACH.with(std::cell::Cell::get) {
         kernel::reach_past(&member.body, end_point, toward)?
     } else {
-        box_levels(&member.body, &end)?[1].max(0.0)
+        kernel::box_levels(&member.body, &end)?[1].max(0.0)
     };
     let half = end_point.dist(middle);
     // The tools that reach the end zone, each with how deep its crossing may run: the section plus the tool's
@@ -384,9 +384,10 @@ fn chosen(fitted: Traced, (end_point, toward, middle): (Vec3, Vec3, Vec3), far: 
     let far_piece = if pieces.len() == 1 {
         pieces.pop()
     } else {
+        let end = Plane::from_normal(end_point, toward).ok_or_else(|| DocError::Invalid("a member's end has no direction".into()))?;
         let mut best: Option<(f64, Traced)> = None;
         for piece in pieces {
-            let along = (end_point - kernel::measure_mass(&piece.body)?.centroid).dot(toward);
+            let along = -end.height(kernel::measure_mass(&piece.body)?.centroid);
             if best.as_ref().is_none_or(|(most, _)| along > *most) {
                 best = Some((along, piece));
             }
@@ -430,24 +431,6 @@ pub(crate) fn with_exact_reach<R>(f: impl FnOnce() -> R) -> R {
 /// The most threads one end's tools are clipped to its zone on at once.
 const PART_THREADS: usize = 4;
 
-/// How far `body`'s box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own reach
-/// ([`kernel::levels_along`]), and only its box's corners to read, where that copies and turns the whole body.
-fn box_levels(body: &kernel::Body, plane: &Plane) -> Result<[f64; 2]> {
-    let b = body.exact_bounds()?;
-    let n = plane.normal();
-    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
-    for k in 0..8 {
-        let c = Vec3::new(
-            if k & 1 == 0 { b.min.x } else { b.max.x },
-            if k & 2 == 0 { b.min.y } else { b.max.y },
-            if k & 4 == 0 { b.min.z } else { b.max.z },
-        );
-        let level = (c - plane.origin).dot(n);
-        span = [span[0].min(level), span[1].max(level)];
-    }
-    Ok(span)
-}
-
 /// The outer faces of `tool` (grown by `gap`) that a member running into it along unit `toward` must not pass: its
 /// flat faces facing within 60° of `toward` that its part at the member's end (`part`) lies wholly behind, and none of
 /// `others` (the other tools' parts the member ends at) reaches past, each `gap` back to the tube's own face, its
@@ -456,7 +439,7 @@ fn far_faces(tool: &kernel::Body, part: &kernel::Body, others: &[&kernel::Body],
     let mut faces = Vec::new();
     for k in 0..tool.face_count() {
         let Some(face) = tool.planar_face(k) else { continue };
-        if face.normal().dot(toward) < 0.5 || kernel::reaches_past_plane(part, &face, 1e-6)? {
+        if !kernel::directions_aligned(face.normal().into(), toward.into(), 0.5, false) || kernel::reaches_past_plane(part, &face, 1e-6)? {
             continue;
         }
         let mut past = false;

@@ -441,17 +441,7 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
 /// the plane counts as on it: a body touching the plane is wholly on one side, as the boolean finds.
 fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Option<bool>> {
     let b = body.exact_bounds()?;
-    let n = plane.normal();
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for k in 0..8 {
-        let c = solidcore_record::Vec3::new(
-            if k & 1 == 0 { b.min.x } else { b.max.x },
-            if k & 2 == 0 { b.min.y } else { b.max.y },
-            if k & 4 == 0 { b.min.z } else { b.max.z },
-        );
-        let level = (c - plane.origin).dot(n);
-        (lo, hi) = (lo.min(level), hi.max(level));
-    }
+    let [lo, hi] = crate::measure::box_levels(body, plane)?;
     let tol = 1e-9 * (1.0 + b.diagonal());
     if !(lo.is_finite() && hi.is_finite()) {
         return Ok(None);
