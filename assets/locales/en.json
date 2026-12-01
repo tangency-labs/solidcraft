@@ -2126,7 +2126,6 @@
   "cmd.solid_rib": "Rib",
   "cmd.solid_split_face": "Split Face",
   "cmd.solid_tab_slot": "Tab and Slot",
-  "cmd.solid_move_face": "Move Face",
   "cmd.solid_transform_face": "Transform Face",
   "cmd.solid_web": "Web",
   "cmd.storage_delete_blob": "Delete Plugin File",
