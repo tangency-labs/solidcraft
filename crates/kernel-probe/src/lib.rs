@@ -24,8 +24,8 @@ use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigi
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
-    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, UnitNormal,
-    Validity,
+    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody,
+    UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -290,6 +290,27 @@ impl HeldBody for ProbeBox {
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         self.history.clone().map(Ok)
+    }
+
+    fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        // Two triangles a face, faces and edges named by the probe's own ids, its edges listed
+        // in its own order (last first).
+        let mut m = HeldMesh::default();
+        for f in 0..6 {
+            let (k, s) = axis_side(f);
+            let c = face_corners(f).map(|v| self.corner(v));
+            let base = u32::try_from(m.positions.len()).ok()?;
+            m.positions.extend(c);
+            m.normals.extend([axis(k, if s == 1 { 1.0 } else { -1.0 }); 4]);
+            m.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            m.tri_face.extend([face_id(f); 2]);
+        }
+        for (e, &[p, q]) in edges().iter().enumerate().rev() {
+            m.edges.push(vec![self.corner(p), self.corner(q)]);
+            m.edge_faces.push(edge_faces(e).into_iter().map(face_id).collect());
+            m.edge_ids.push(edge_id(e));
+        }
+        Some(Ok(m))
     }
 
     fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {

@@ -280,13 +280,17 @@ fn held_mesh(m: solidcraft_geom::Mesh) -> HeldMesh {
     // Copied as solidcore gave it: no geometry is worked out here.
     let solidcraft_geom::Mesh { positions, normals, triangles, tri_face, edges, edge_faces, seams, smooth_edges, sharp_edges, .. } = m;
     let p = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    // Its ids are its record's indices (its topology is its record's), so its edges are listed
+    // by them.
+    let edge_ids = (0u64..).take(edges.len()).collect();
     HeldMesh {
         positions: positions.into_iter().map(p).collect(),
         normals: normals.into_iter().map(p).collect(),
         triangles,
-        tri_face,
+        tri_face: tri_face.into_iter().map(u64::from).collect(),
         edges: edges.into_iter().map(|e| e.into_iter().map(p).collect()).collect(),
-        edge_faces,
+        edge_faces: edge_faces.into_iter().map(|fs| fs.into_iter().map(u64::from).collect()).collect(),
+        edge_ids,
         seams,
         smooth: smooth_edges,
         sharp: sharp_edges,
