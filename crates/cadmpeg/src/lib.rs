@@ -172,7 +172,11 @@ fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Importe
     let path = std::path::Path::new(&options.name);
     let name = path.file_name().map_or_else(|| options.name.clone(), |s| s.to_string_lossy().to_string());
     if bytes.len() as u64 > options.max_bytes {
-        return Err(ExchangeError::TooLarge(format!("{name}: the file is {} bytes, more than the limit of {} bytes", bytes.len(), options.max_bytes)));
+        return Err(ExchangeError::TooLarge(format!(
+            "{name}: the file is {} bytes, more than the limit of {} bytes",
+            bytes.len(),
+            options.max_bytes
+        )));
     }
     let extensions = format.info().extensions;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| extensions.contains(&e.as_str()));

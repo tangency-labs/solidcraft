@@ -70,12 +70,7 @@ fn formats_name_their_extensions() {
     let names: Vec<(&str, &[&str])> = formats().iter().map(|f| (f.name, f.extensions)).collect();
     assert_eq!(
         names,
-        [
-            ("FreeCAD", &["fcstd"][..]),
-            ("Rhino", &["3dm"][..]),
-            ("OpenUSD", &["usd", "usda", "usdc", "usdz"][..]),
-            ("IGES", &["igs", "iges"][..])
-        ]
+        [("FreeCAD", &["fcstd"][..]), ("Rhino", &["3dm"][..]), ("OpenUSD", &["usd", "usda", "usdc", "usdz"][..]), ("IGES", &["igs", "iges"][..])]
     );
     for f in formats() {
         assert_eq!(f.format.info(), f);
@@ -158,7 +153,8 @@ fn other_contents_and_large_files_are_refused() {
 /// Cut, flipped and empty files of each format are refused or read, never a panic.
 #[test]
 fn hostile_files_never_panic() {
-    let files = [(Format::FreeCad, BLOCK_FCSTD.to_vec()), (Format::Rhino, BLOCK_3DM.to_vec()), (Format::Iges, cube_iges()), (Format::Usd, cube_usda())];
+    let files =
+        [(Format::FreeCad, BLOCK_FCSTD.to_vec()), (Format::Rhino, BLOCK_3DM.to_vec()), (Format::Iges, cube_iges()), (Format::Usd, cube_usda())];
     for (format, bytes) in files {
         let mut cases = vec![Vec::new(), bytes.iter().map(|b| !b).collect::<Vec<u8>>()];
         for cut in [1, 2, 3, 5, 8] {
@@ -175,5 +171,23 @@ fn hostile_files_never_panic() {
             let _ = import(&case, format, &ImportOptions::new("hostile"));
             let _ = detect(&case);
         }
+    }
+}
+
+/// A body whose B-rep is not read is named in `refused` with the reason, as its warning says: here
+/// the cube placed by a mirror, which no record takes.
+#[test]
+fn a_body_not_read_is_refused_with_why() {
+    let mut ir = cadmpeg_ir::examples::unit_cube().unwrap();
+    let mirror = cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap();
+    for b in &mut ir.model.bodies {
+        b.transform = Some(mirror);
+    }
+    let (records, _, refused) = records::traced_records(&ir, "cube", "test", false, false);
+    assert!(records.bodies.is_empty(), "{:?}", records.warnings);
+    assert_eq!(refused.len(), ir.model.bodies.len(), "{refused:?}");
+    for r in &refused {
+        assert!(!r.as_mesh && r.reason.contains("placement"), "{r:?}");
+        assert!(records.warnings.iter().any(|w| w == &format!("{}: not imported: {}", r.body, r.reason)), "{:?}", records.warnings);
     }
 }

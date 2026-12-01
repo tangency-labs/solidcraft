@@ -130,7 +130,6 @@ pub(crate) fn hide_body_members(ir: &mut CadIr) {
     }
 }
 
-
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
 /// own conversion does, adding its findings to `warnings`. A model that fails only for the
 /// loose edges and points a body with faces also lists (a FreeCAD compound that holds a solid

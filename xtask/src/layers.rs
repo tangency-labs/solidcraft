@@ -71,6 +71,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("io", Class::Layer(3)),
     // the stable snapshot analysis tools read designs through (reads designs with io)
     ("exchange", Class::Layer(3)),
+    // the one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into records
+    ("cadmpeg", Class::Layer(3)),
     ("engine", Class::Layer(4)),
     ("ui-egui", Class::Layer(5)),
     ("gpu", Class::Layer(5)),

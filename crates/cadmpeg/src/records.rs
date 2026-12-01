@@ -82,9 +82,11 @@ pub(crate) fn traced_records(
             format!("{}: not imported: {}", label(&f.body), f.message)
         }
     }));
-    refused.extend(
-        read.failures.iter().map(|f| Refused { body: label(&f.body), reason: f.message.clone(), as_mesh: fallen.contains(f.body.as_str()) }),
-    );
+    refused.extend(read.failures.iter().map(|f| Refused {
+        body: label(&f.body),
+        reason: f.message.clone(),
+        as_mesh: fallen.contains(f.body.as_str()),
+    }));
     // Parts the file gives as triangles alone (AP242 tessellated parts): a mesh body each, placed
     // as any other part. A tessellation of a body that has a B-rep is how the file shows that
     // body, not a part of its own: it is read only in place of a B-rep that could not be.
