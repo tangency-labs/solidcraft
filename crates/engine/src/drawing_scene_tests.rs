@@ -1496,7 +1496,7 @@ fn holed_block_with_hidden_lines() -> (Session, u64, [u64; 2], usize) {
     run(&mut s, "solid.cylinder", hole);
     let state = s.model.state();
     let mesh = state.body("Block").unwrap().mesh();
-    let centre = solidcore_record::Vec3::new(40.0, 0.0, 10.0);
+    let centre = solidcraft_kernel::api::Vec3::new(40.0, 0.0, 10.0);
     let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
     let (mut s, sheet, [front, top]) = front_and_top_of(s);
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"visual_style": "visible_hidden"}}));
