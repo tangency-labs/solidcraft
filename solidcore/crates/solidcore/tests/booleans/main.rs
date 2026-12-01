@@ -59,6 +59,8 @@ mod issue_1526_boolean_2d_faces_apart;
 mod issue_1631_caller_keyed_ops_check;
 #[path = "../issue_1730_application_attribute_handlers.rs"]
 mod issue_1730_application_attribute_handlers;
+#[path = "../issue_17716_lamina_pairs_are_no_pinch.rs"]
+mod issue_17716_lamina_pairs_are_no_pinch;
 #[path = "../issue_18166_g2_round_cut_by_carried_body.rs"]
 mod issue_18166_g2_round_cut_by_carried_body;
 #[path = "../issue_18211_faceted_sphere_split_work.rs"]
