@@ -28,13 +28,17 @@ use super::{CommandSpec, in_sketch, not_in_sketch};
 use crate::params::{bad, bool_, expr, num, str_, string_list, vec2};
 use crate::schema::features::FeatureResult;
 use crate::schema::frame::{
-    CORNER_ENTRY, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams, ProfileInsertParams, ProfileInsertResult, ProfileKindInfo,
-    ProfileListParams, ProfileListResult, ProfileOut, ProfilePropertiesParams, ProfilePropertiesResult, ProfileSection, RemoveMemberParams,
-    RemoveMemberResult, SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry, removed_members, trim_kind, trim_members,
+    CORNER_ENTRY, CopeDxfParams, CopeDxfResult, CopeParams, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams,
+    ProfileInsertParams, ProfileInsertResult, ProfileKindInfo, ProfileListParams, ProfileListResult, ProfileOut, ProfilePropertiesParams,
+    ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult, SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry,
+    removed_members, trim_kind, trim_members,
 };
 use crate::schema::frame_plate::{BoltPattern, PlateOutline, PlateParams};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
+
+#[path = "frame_cope.rs"]
+mod cope;
 
 const TRIM_CONTRACT: TypedContract<TrimParams> = TypedContract::new();
 
@@ -44,6 +48,8 @@ const PLATE_CONTRACT: TypedContract<PlateParams> = TypedContract::new();
 #[path = "frame_tests.rs"]
 mod tests;
 
+const COPE_CONTRACT: TypedContract<CopeParams> = TypedContract::new();
+const COPE_DXF_CONTRACT: TypedContract<CopeDxfParams> = TypedContract::new();
 const MEMBER_CONTRACT: TypedContract<FrameMemberParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<ProfileListParams> = TypedContract::new();
 const PROPERTIES_CONTRACT: TypedContract<ProfilePropertiesParams> = TypedContract::new();
@@ -59,6 +65,19 @@ macro_rules! profile_doc {
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("frame.cope", "Cope Round Tube", crate::checked!("frame.cope", cope::run))
+        .icon("frame_cope")
+        .enabled(not_in_sketch)
+        .contract(&COPE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params("member: round-tube frame member; tools: 1..16 distinct straight round-tube members in the same component (a mate already coped at its ends is allowed when this joint is clear of those copes); end: start|end (original path). Retained cut to mating outside cylinders, filling their bores for the cut. Axes must meet the endpoint, mate OD >= member OD; joint sine >= 0.001. Refuses cap/bend interference or other body edits. name?: feature name. Edit with timeline.redefine; undoable; follows upstream edits and body renames."),
+    CommandSpec::new("frame.export_cope_dxf", "Export Cope Template as DXF", crate::checked!("frame.export_cope_dxf", cope::export))
+        .icon("dxf")
+        .noundo()
+        .enabled(not_in_sketch)
+        .contract(&COPE_DXF_CONTRACT)
+        .output(output_schema_for::<CopeDxfResult>)
+        .params("member: retained round-tube member; end: start|end; seam?: angle expression (default 0, relative to terminal x); tolerance?: 0.001..1 mm (default 0.01, bounded flat/wrapped interpolation error); path?: DXF destination (scoped write, otherwise dxf text). 1:1 mm, outer circumference; positive station into surviving stock from original endpoint; right-hand wrap about that inward axis. Open profile with both seam copies; datum, member/end labels and 100 mm scale check. At most 65536 segments; increase tolerance if refused. Returns physical datum, profile and drawing metadata. Does not alter the design."),
     CommandSpec::new("frame.member", "Frame Member", crate::checked!("frame.member", member)).begins_edit()
         .at("WELDMENTS", "CREATE")
         .icon("frame_member")
@@ -72,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     )),
     CommandSpec::new("frame.trim", "Trim/Extend", crate::checked!("frame.trim", trim)).contract(&TRIM_CONTRACT).output(output_schema_for::<FeatureResult>).at("WELDMENTS", "MODIFY").icon("frame_trim").enabled(not_in_sketch).params(concat!(
         "members: [member…] (the members to trim or extend: each a member's body name, or {feature: the frame member feature (name or id), line: its line's id}); ",
-        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it); ",
+        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it; or {point: a point reference as `construct` reads it: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name}, the origin…}: the end cut square to the member through the point; or {line: a line reference: {edge: [x,y,z]}, {sketch, curve} a sketch line, {axis: name}…}: the end cut in the plane through the line nearest square to the member, a line along the member refused; or {surface: a face reference, {face: [x,y,z]}}: the end run on past the face and cut by its surface (extended), flat or curved; or {body: a body's name, not a member's}: the end run on past the body and coped to it (a solid cut out of the member, a surface body cutting it); a surface or body must cut across the member's whole section, the piece holding the member's middle is kept, takes no gap, and a member coped so reads as changed after; points and lines as saved ({type, …}) too, as Edit Feature keeps them); ",
         "end?: auto|start|end (which end of each member moves; default auto: for each target the end nearer it); gap?: length expr (the weld gap between each end and its target, default 0, at most 1 m). ",
         "Each member's end that meets a target is rebuilt flat against it (a slanted face cuts it at a slant); a member keeps its body and name. Members changed by later features are refused as members or member targets; use a planar face target for a modified body. Every member must meet a target, and two targets may not move the same end. Returns the feature and the bodies it changed"
     )),
@@ -378,6 +397,17 @@ fn is_point(g: &GeoRef) -> bool {
     match g {
         GeoRef::Origin | GeoRef::Vertex { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Snap { .. } => true,
         GeoRef::Datum { datum } => datum.item == DatumItem::O,
+        _ => false,
+    }
+}
+
+/// `to[i].line` is a line: a model edge, a sketch curve, a construction or world axis, or a
+/// component's X, Y or Z. Whether an edge or curve is straight is found when the trim is
+/// evaluated.
+fn is_line(g: &GeoRef) -> bool {
+    match g {
+        GeoRef::Edge { .. } | GeoRef::SketchCurve { .. } | GeoRef::Axis { .. } | GeoRef::World { .. } => true,
+        GeoRef::Datum { datum } => matches!(datum.item, DatumItem::X | DatumItem::Y | DatumItem::Z),
         _ => false,
     }
 }
@@ -1145,6 +1175,40 @@ fn trim_target(s: &Session, v: &Value, cmd: &str, faces: &mut Vec<solidcraft_doc
             };
             Ok(TrimTarget::Plane { plane })
         }
+        // A point or a line, saved as a construction reference so it is found again.
+        Value::Object(o) if o.contains_key("point") => {
+            let g = super::construct::geo(s, o.get("point"), cmd, "to.point")?;
+            if !is_point(&g) {
+                return Err(bad(cmd, "`to.point` must be a point: a vertex, a sketch point, a construction point, a snap point or the origin"));
+            }
+            Ok(TrimTarget::Point { point: solidcraft_doc::ObjectRef(g) })
+        }
+        Value::Object(o) if o.contains_key("line") => {
+            let g = super::construct::geo(s, o.get("line"), cmd, "to.line")?;
+            if !is_line(&g) {
+                return Err(bad(cmd, "`to.line` must be a straight line: a model edge, a sketch line or an axis"));
+            }
+            Ok(TrimTarget::Line { line: solidcraft_doc::ObjectRef(g) })
+        }
+        // A face, flat or curved, the end is coped to (cut by its surface, extended).
+        Value::Object(o) if o.contains_key("surface") => {
+            let g = super::construct::geo(s, o.get("surface"), cmd, "to.surface")?;
+            if !matches!(g, GeoRef::Face { .. }) {
+                return Err(bad(cmd, "`to.surface` must be a face: {face: [x,y,z]} on it, or a face as the design saves it"));
+            }
+            Ok(TrimTarget::Surface { surface: solidcraft_doc::ObjectRef(g) })
+        }
+        // A body, not a member, the end is coped to.
+        Value::Object(o) if o.contains_key("body") => {
+            let name = o.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`to.body` must be a body's name"))?;
+            if s.model.state().body(name).is_none() {
+                return Err(bad(cmd, format!("no body `{name}`")));
+            }
+            if s.model.state().frame_member(name).is_some() {
+                return Err(bad(cmd, format!("`{name}` is a member: give it as a member (`{name}`) to butt against it")));
+            }
+            Ok(TrimTarget::Body { body: solidcraft_doc::BodyName(name.to_string()) })
+        }
         Value::Object(o) if o.contains_key("member") => {
             let member = member_ref(s, o.get("member").unwrap_or(&Value::Null), cmd)?;
             let side: Option<Side> = match o.get("side") {
@@ -1176,7 +1240,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             a.iter().map(|v| trim_target(s, v, cmd, &mut faces)).collect::<Result<Vec<_>>>()?
         }
         Some(v @ (Value::String(_) | Value::Object(_))) => vec![trim_target(s, v, cmd, &mut faces)?],
-        _ => return Err(bad(cmd, format!("`to` must list 1…{} targets (members or {{plane}})", frame::MAX_TRIM_TARGETS))),
+        _ => {
+            return Err(bad(
+                cmd,
+                format!("`to` must list 1…{} targets (members, {{plane}}, {{point}}, {{line}}, {{surface}} or {{body}})", frame::MAX_TRIM_TARGETS),
+            ));
+        }
     };
     let end: TrimEnd = match p.get("end") {
         None | Some(Value::Null) => TrimEnd::Auto,

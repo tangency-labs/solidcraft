@@ -19,6 +19,8 @@ mod adv_surface_intersector_get_tree;
 mod arena_uv_trim_owner;
 #[path = "../assert_valid_level0_helpers.rs"]
 mod assert_valid_level0_helpers;
+#[path = "../axial_common_axis.rs"]
+mod axial_common_axis;
 #[path = "../brep_query_cache_lifetime.rs"]
 mod brep_query_cache_lifetime;
 #[path = "../check_memo_incremental.rs"]
@@ -185,6 +187,8 @@ mod sphere_drop_spans_certified;
 mod subdivide_face_v_knots;
 #[path = "../tangent_edge.rs"]
 mod tangent_edge;
+#[path = "../tight_box_planar_face_edges.rs"]
+mod tight_box_planar_face_edges;
 #[path = "../trim_boundary_seam_wrap.rs"]
 mod trim_boundary_seam_wrap;
 #[path = "../ub_285_nurb_fillet_shell.rs"]
@@ -193,6 +197,8 @@ mod ub_285_nurb_fillet_shell;
 mod unstitch_faces;
 #[path = "../uv_trim_owner_default_naming.rs"]
 mod uv_trim_owner_default_naming;
+#[path = "../vertex_chamfer_plan.rs"]
+mod vertex_chamfer_plan;
 #[path = "../wr211_ellipse_step_interval_full_turn.rs"]
 mod wr211_ellipse_step_interval_full_turn;
 #[path = "../wr263_public_uv_domain_failed_trim_evaluation.rs"]

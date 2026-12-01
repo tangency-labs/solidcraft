@@ -319,6 +319,38 @@ fn overlapping_views_after_a_scale_change_are_listed_without_moving_them() {
     assert_eq!(s.drawing("test").unwrap().as_ref(), drawing.as_ref());
 }
 
+#[test]
+fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
+    let (mut s, front, left) = plate_views();
+    run(&mut s, "drawing.view.edit", json!({"view": front, "set": {"scale": "2:1"}}));
+    let sheet = ids::encode(s.drawing(CHECK).unwrap().sheets[0].id);
+    let mut expected = vec![named("view", &front), named("view", &left)];
+    expected.sort();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
+    assert!(of_kind(&reply, "outside_sheet").is_empty(), "{reply}");
+
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    assert!(export["svg"].as_str().is_some_and(|svg| svg.contains("<svg")), "{export}");
+    assert!(export.get("outside_sheet").is_none(), "{export}");
+    let printed = crate::cmd::drawing_export::print_pdf(&mut s).unwrap();
+    assert!(printed.bytes.starts_with(b"%PDF-"));
+    assert!(printed.outside_sheet.is_empty(), "{:?}", printed.outside_sheet);
+
+    // A real paper-edge warning must survive; only the overlap diagnostic is Check-only.
+    let note = run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [1000, 20], "content": "Margin"}))["note"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "overlapping_views"), expected, "{reply}");
+    assert_eq!(of_kind(&reply, "outside_sheet"), [named("note", &note)], "{reply}");
+    let outside = Value::Array(reply["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "outside_sheet").cloned().collect());
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    assert!(export["svg"].as_str().is_some_and(|svg| svg.contains("<svg")), "{export}");
+    assert_eq!(export["outside_sheet"], outside, "{export}");
+    let printed = crate::cmd::drawing_export::print_pdf(&mut s).unwrap();
+    assert!(printed.bytes.starts_with(b"%PDF-"));
+    assert_eq!(serde_json::to_value(&printed.outside_sheet).unwrap(), outside);
+}
+
 /// Moving the views apart restores a 10 mm gap at 2:1. Growing L by 20 mm then grows the front
 /// view by 40 paper mm, closing that gap and overlapping the left view by 10 mm (#19881).
 #[test]

@@ -34,6 +34,23 @@ fn coderabbit_review_saved_x(s: &Session, side: &str) -> Option<solidcraft_doc::
 }
 
 #[test]
+fn joint_edit_refuses_nested_set_without_changing_the_joint() {
+    for mode in crate::schema::ParamCheck::ALL {
+        let (mut s, p) = coderabbit_review_plane_joint();
+        run(&mut s, "joint.create", p);
+        s.param_check = mode;
+        let before = s.doc.clone();
+        let undo = s.undo.len();
+        let error = s.execute("joint.edit", &json!({"joint":"ReviewJoint", "set":{"offset":25}})).unwrap_err();
+        assert!(error.to_string().contains("`set`"), "{error}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo.len(), undo);
+        run(&mut s, "joint.edit", json!({"joint":"ReviewJoint", "offset":25}));
+        assert_ne!(s.doc, before);
+    }
+}
+
+#[test]
 fn coderabbit_review_primary_replacement_retains_alignment_and_validates_it() {
     use solidcraft_doc::joints::XRef;
     for (side, occurrence) in [("a", "ReviewA"), ("b", "ReviewB")] {
@@ -1216,6 +1233,31 @@ fn moving_a_side_places_the_part_as_create_would() {
     assert!(differ.is_empty(), "moved sides place B differently from create: {differ:?}");
 }
 
+/// A joint given a new side keeps the angle it was given (#22215): a literal 90 degrees, like
+/// the offset, stays 90 when side b moves to another part's plane, and the new part is turned by
+/// it. A joint created with no angle still takes the least turn on a new side (above).
+#[test]
+fn moving_a_side_keeps_a_given_angle() {
+    for angle in [json!(90), json!("90 deg")] {
+        let mut s = Session::default();
+        for name in ["A", "B", "C"] {
+            run(&mut s, "component.create", json!({"name": name, "parent": 0}));
+        }
+        let (a, b, c) = (occ(&s, "A"), occ(&s, "B"), occ(&s, "C"));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "name": "J1", "a": {"occurrence": a, "plane": "XY"}, "b": {"occurrence": b, "plane": "XY"}, "offset": 5, "angle": angle}),
+        );
+        run(&mut s, "joint.edit", json!({"joint": "J1", "b": {"occurrence": c, "plane": "XY"}}));
+        let j = run(&mut s, "joint.inspect", json!({"joint": "J1"}));
+        let j = &j["joints"][0];
+        assert_eq!((j["angle"].as_f64(), j["offset"].as_f64()), (Some(90.0), Some(5.0)), "{angle}: {j}");
+        // C's x lies along the world's y: it was turned the given quarter turn.
+        assert!(near(place(&s, "C", Vec3::X), Vec3::new(0.0, 1.0, 5.0)), "{angle}: {:?}", place(&s, "C", Vec3::X));
+    }
+}
+
 /// A side that makes no joint is refused, and the joint is left as it was: a side on the other
 /// side's component, a side that is not a joint origin, an unknown occurrence.
 #[test]
@@ -1447,6 +1489,19 @@ fn interference_box_sweep_matches_every_pair_check() {
     assert_eq!((pairs.len(), skipped), (10, every.len() - 10));
 }
 
+/// A pair `keep` rejects counts neither against the limit nor in what was left out.
+#[test]
+fn overlapping_pairs_where_applies_the_limit_after_keep() {
+    use solidcraft_geom::Aabb3;
+    let cube = |x: f64| Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 1.0, 1.0, 1.0) };
+    // Two pairs of overlapping boxes: (0, 1) and (2, 3).
+    let boxes = [cube(0.0), cube(0.5), cube(10.0), cube(10.5)];
+    assert_eq!(super::overlapping_pairs(&boxes, 1), (vec![(0, 1)], 1));
+    let (pairs, skipped) = super::overlapping_pairs_where(&boxes, 1, |i, _| i != 0);
+    assert_eq!((pairs, skipped), (vec![(2, 3)], 0));
+    assert_eq!(super::overlapping_pairs_where(&boxes, 1, |_, _| true), super::overlapping_pairs(&boxes, 1));
+}
+
 /// A small block in a new component: a part of a linkage, where only its joints matter.
 pub(super) fn part(s: &mut Session, name: &str, corner: [f64; 3]) {
     run(s, "component.activate", json!({"component": "root"}));
@@ -1665,7 +1720,7 @@ fn a_second_planar_joint_turns_its_part_a_half_turn_to_meet() {
             assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{label}: {r}");
             assert!(place(&s, "Red", Vec3::ZERO).dist(expected) < 1e-6, "{label}: {:?}", place(&s, "Red", Vec3::ZERO));
             assert_eq!(dof_of(&mut s, "Red"), 1, "{label}");
-            let axes = solidcraft_doc::joints::motion_axes(&s.doc, &s.model.state(), occ(&s, "Red"));
+            let axes = solidcraft_doc::joints::motion_axes(&s.doc, &s.model.state(), occ(&s, "Red"), &[]);
             assert!(axes.len() == 1 && !axes.iter().any(|a| a.angular), "{label}: {axes:?}");
         }
     }
@@ -3822,6 +3877,16 @@ fn joint_drive_and_refresh_do_not_repeat_dof_analysis() {
     }
 }
 
+#[test]
+fn quiet_joint_drive_without_contact_solves_once_and_settles_refresh() {
+    let (mut s, _, _) = four_bar();
+    for angle in [17, 58, 105] {
+        super::solve_counts::take();
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": angle, "quiet": true}));
+        assert_eq!(super::solve_counts::take(), (1, 0), "quiet drive without contact or conflicts solves once (and refresh keeps it)");
+    }
+}
+
 /// A parameter change solves the joints once: the refresh that follows the command finds the
 /// design and the model as the command's own solve left them (the sketch the parameter drives
 /// has its new solution stored after that solve). A move the joints undo is still solved.
@@ -3975,6 +4040,23 @@ fn board_twice(s: &mut Session) -> (u64, u64, u64) {
     run(s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "ProbeBox"}));
     run(s, "component.activate", json!({"component": "root"}));
     (occ(s, "Board"), second, occ(s, "Header"))
+}
+
+#[test]
+fn center_rule_names_both_faces_on_the_second_placement() {
+    let mut s = Session::default();
+    let (_, second, header) = board_twice(&mut s);
+    s.param_check = crate::schema::ParamCheck::Strict;
+    // Header's local x = 0 and 10 faces run along world Y, on the +100 X copy.
+    let r = run(&mut s, "joint.origin", json!({"name": "Mid", "path": [second, header], "faces": [[95, 20, 5], [95, 30, 5]]}));
+    assert_eq!(r["origin"], "Mid", "{r}");
+    let mid = &s.doc.assembly.origins.iter().find(|o| o.name == "Mid").unwrap().origin;
+    assert_eq!((mid.occurrence, mid.inside.as_slice()), (second, &[header][..]));
+    let frame = s.doc.origin_world(&s.model.state(), mid).unwrap();
+    assert!(near(solidcraft_doc::apply_point(&frame, Vec3::ZERO), Vec3::new(95.0, 25.0, 5.0)));
+    let r = run(&mut s, "assembly.constraint.create", json!({"type": "center", "a": "Mid", "b": {"occurrence": "Probe", "plane": "XZ"}}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert!(near(place(&s, "Probe", Vec3::ZERO), Vec3::new(0.0, 25.0, 0.0)));
 }
 
 /// The Probe's centre in the world.
@@ -4632,6 +4714,79 @@ fn driving_a_joint_moves_the_ungrounded_side() {
     assert_eq!(r["reason"], "both sides are held by grounded parts: Base:1, Post:1", "{r}");
 }
 
+/// A joint between two grounded parts that don't meet where it puts them moves neither, and the
+/// reply says that is why, in `conflicts` and `warnings`, not "off by … from the placement the
+/// other joints give" when there are no other joints (#12867). Ungrounding one lets the joint
+/// place it; grounding it again where it now meets lists nothing. A constraint (Mate) shares
+/// this, and a part grounded against the root's own bodies is held in place the same way.
+#[test]
+fn a_joint_between_two_grounded_parts_says_it_moves_neither() {
+    let ground_b = |s: &mut Session, grounded: bool| {
+        let b = occ(s, "B");
+        run(s, "occurrence.ground", json!({"occurrence": b, "grounded": grounded}))
+    };
+    let mut s = two_cubes();
+    ground_b(&mut s, true);
+    let corner = |s: &Session| place(s, "B", Vec3::new(20.0, 0.0, 0.0));
+    let before = corner(&s);
+    let why = "both its parts are grounded (A:1, B:1), so it can move neither";
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Seat", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 10]}}),
+    );
+    let c = r["conflicts"].as_array().cloned().unwrap_or_default();
+    assert_eq!(c.len(), 1, "{r}");
+    assert_eq!((&c[0]["joint"], &c[0]["name"], &c[0]["why"]), (&r["joint"], &json!("Seat"), &json!(why)), "{r}");
+    // The conflict says which parts are held and where the joint's origins are.
+    assert_eq!(c[0]["kind"], "both_parts_held", "{r}");
+    let held: Vec<&str> = c[0]["occurrences"].as_array().into_iter().flatten().filter_map(|o| o["name"].as_str()).collect();
+    assert_eq!(held, ["A:1", "B:1"], "{r}");
+    assert_eq!(c[0]["message"], format!("joint Seat joins held parts A:1 and B:1: {why}"), "{r}");
+    let refs: Vec<&str> = c[0]["origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|o| o["references"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!refs.is_empty() && refs.iter().all(|n| n.contains(" (F") && n.ends_with(')')), "{r}");
+    assert_eq!(r["warnings"], json!([format!("Seat: {why}; unground one to let the joint place it")]), "{r}");
+    assert!(near(corner(&s), before), "neither part moves");
+    let solved = run(&mut s, "joint.solve", json!({}));
+    assert_eq!(solved["conflicts"][0]["why"], why, "{solved}");
+
+    // Ungrounded, B goes where the joint puts it; grounded there again, nothing conflicts.
+    let r = ground_b(&mut s, false);
+    assert!(r["conflicts"].as_array().is_none_or(Vec::is_empty), "{r}");
+    assert!(!near(corner(&s), before), "the joint places B");
+    ground_b(&mut s, true);
+    let r = run(&mut s, "joint.solve", json!({}));
+    assert!(r["conflicts"].as_array().is_some_and(Vec::is_empty), "parts that meet list nothing: {r}");
+
+    // A Mate between two grounded parts, by its own name.
+    let mut s = two_cubes();
+    ground_b(&mut s, true);
+    let r = run(
+        &mut s,
+        "assembly.constraint.create",
+        json!({"type": "mate", "name": "Flat", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 0]}, "offset": 5}),
+    );
+    assert_eq!(r["conflicts"][0]["why"], why, "{r}");
+    assert!(r["warnings"][0].as_str().is_some_and(|w| w.starts_with("Flat: both its parts are grounded")), "{r}");
+
+    // The root's own bodies are held in place too.
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0]}));
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Base", "a": {"occurrence": "root", "face": [5, 45, 10]}, "b": {"occurrence": "A", "face": [5, 5, 10]}}),
+    );
+    assert_eq!(r["conflicts"][0]["why"], "both its parts are held in place (the root, A:1), so it can move neither", "{r}");
+}
+
 /// A rigid joint whose origin face is gone (its sketch circle replaced) still holds its part at
 /// the pose it had, the error stays on the rigid joint, and a revolute from that part to a leaf
 /// turns only the leaf: the part is not cut from the grounded base (#16139).
@@ -4868,6 +5023,145 @@ fn joint_dynamics_refuses_hostile_values() {
         assert!(s.execute("joint.dynamics", &p).is_err(), "{p}");
     }
     assert!(s.doc.assembly.joints[0].dynamics.iter().all(Option::is_none));
+}
+
+/// A joint origin snapped to a sketch circle's centre (`sketch` + `point` or `curve`) stores a
+/// persistent `Snap::SketchPoint` reference, reports it in `joint.inspect`, survives save/open,
+/// and follows parameter changes (#21815).
+#[test]
+fn joint_origin_on_sketch_circle_follows_parameter_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "100", "unit": "mm"}));
+    run(&mut s, "component.create", json!({"name": "Post", "parent": "root", "activate": true, "grounded": true}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 20, "width": 20, "height": "h", "corner": [0, 0, 0], "operation": "new", "body_name": "PostBody", "name": "PostBox"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 20, "name": "HoleSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 90], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "6"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "horizontal", "value": "10"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "vertical", "value": "h - 10"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "Beam", "parent": "root", "activate": true, "grounded": false}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 50, "width": 20, "height": 20, "corner": [20, 0, 80], "operation": "new", "body_name": "BeamBody", "name": "BeamBox"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    // Named origin via `curve` shorthand also works.
+    let named = run(&mut s, "joint.origin", json!({"name": "HoleCenter", "sketch": "HoleSketch", "curve": "c1"}));
+    assert_eq!(named["origin"], "HoleCenter");
+
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "rigid",
+            "name": "PostToBeam",
+            "flip": false,
+            "a": {"occurrence": "Post:1", "sketch": "HoleSketch", "point": "c1.center"},
+            "b": {"occurrence": "Beam:1", "face": [20, 10, 90]}
+        }),
+    );
+
+    // Inspect reports the persistent sketch_point snap and reference.
+    let insp = run(&mut s, "joint.inspect", json!({"joint": "PostToBeam"}));
+    let a = &insp["joints"][0]["a"];
+    assert_eq!(a["snap"]["type"], "sketch_point", "{insp}");
+    assert_eq!(a["snap"]["point"], "c1.center", "{insp}");
+    assert_eq!(a["references"][0]["role"], "sketch_point", "{insp}");
+    assert_eq!(a["references"][0]["sketch_name"], "HoleSketch", "{insp}");
+    assert_eq!(a["references"][0]["point"], "c1.center", "{insp}");
+
+    // Change h from 100 mm to 60 mm: c1.center moves to [20, 10, 50] and Beam:1 follows it.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "60"}));
+    let com = place(&s, "Beam", Vec3::new(45.0, 10.0, 90.0));
+    assert!(near(com, Vec3::new(45.0, 10.0, 50.0)), "Beam:1 COM should move to [45, 10, 50]: {com:?}");
+    let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for x in [20.0, 70.0] {
+        for y in [0.0, 20.0] {
+            for z in [80.0, 100.0] {
+                let p = place(&s, "Beam", Vec3::new(x, y, z));
+                bmin = Vec3::new(bmin.x.min(p.x), bmin.y.min(p.y), bmin.z.min(p.z));
+                bmax = Vec3::new(bmax.x.max(p.x), bmax.y.max(p.y), bmax.z.max(p.z));
+            }
+        }
+    }
+    assert!(near(bmin, Vec3::new(20.0, 0.0, 40.0)) && near(bmax, Vec3::new(70.0, 20.0, 60.0)), "bbox {bmin:?} -> {bmax:?}");
+
+    // Save and reopen preserves the persistent sketch-point snap and continues following edits.
+    let (dir, path) = temp_design("joint-sketch-point", "solidcraft");
+    run(&mut s, "file.save", json!({"path": path}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "80"}));
+    let com2 = place(&s, "Beam", Vec3::new(45.0, 10.0, 90.0));
+    assert!(near(com2, Vec3::new(45.0, 10.0, 70.0)), "after reopen Beam:1 COM should move to [45, 10, 70]: {com2:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Invalid sketch origins are refused cleanly.
+    for bad in [
+        json!({"occurrence": "Beam:1", "sketch": "HoleSketch", "point": "c1.center"}),
+        json!({"occurrence": "Post:1", "sketch": "HoleSketch", "point": "nonexistent"}),
+        json!({"occurrence": "Post:1", "sketch": "HoleSketch", "point": "c1.center", "curve": "c1"}),
+        json!({"occurrence": "Post:1", "sketch": "HoleSketch"}),
+        json!({"occurrence": "Post:1", "sketch": "PostBox", "point": "origin"}),
+    ] {
+        assert!(s.execute("joint.origin", &bad).is_err(), "{bad}");
+    }
+
+    // Strict schema check accepts sketch-point origins on joint.create and joint.as_built,
+    // and clearing a_alignment with null clears a stored x reference without adding one when absent.
+    s.param_check = crate::schema::ParamCheck::Strict;
+    run(&mut s, "joint.delete", json!({"joint": "PostToBeam"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "rigid",
+            "name": "PostToBeamStrict",
+            "flip": false,
+            "a": {"occurrence": "Post:1", "sketch": "HoleSketch", "curve": "c1"},
+            "b": {"occurrence": "Beam:1", "face": [20, 10, 70]}
+        }),
+    );
+    // Unaligned sketch-point origin stays x: None when cleared with a_alignment: null.
+    run(&mut s, "joint.edit", json!({"joint": "PostToBeamStrict", "a_alignment": null}));
+    assert!(
+        matches!(&s.doc.assembly.joints[0].a.snap, solidcraft_doc::joints::Snap::SketchPoint { x: None, .. }),
+        "{:?}",
+        s.doc.assembly.joints[0].a.snap
+    );
+    // A sketch-point origin with a stored x reference clears that reference when a_alignment is null.
+    if let solidcraft_doc::joints::Snap::SketchPoint { x, .. } = &mut s.doc_mut().assembly.joints[0].a.snap {
+        *x = Some(solidcraft_doc::joints::XRef::Reference {
+            reference: solidcraft_doc::joints::AlignmentRef::OriginAxis { axis: "Y".into() },
+            reverse: false,
+        });
+    }
+    run(&mut s, "joint.edit", json!({"joint": "PostToBeamStrict", "a_alignment": null}));
+    assert!(
+        matches!(&s.doc.assembly.joints[0].a.snap, solidcraft_doc::joints::Snap::SketchPoint { x: Some(solidcraft_doc::joints::XRef::Dir(_)), .. }),
+        "{:?}",
+        s.doc.assembly.joints[0].a.snap
+    );
+    // joint.as_built also accepts a sketch-point `at` under Strict parameter checking.
+    run(&mut s, "joint.delete", json!({"joint": "PostToBeamStrict"}));
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "revolute", "a": "Post:1", "b": "Beam:1", "at": {"occurrence": "Post:1", "sketch": "HoleSketch", "point": "c1.center"}}),
+    );
+    assert!(
+        matches!(&s.doc.assembly.joints[0].a.snap, solidcraft_doc::joints::Snap::SketchPoint { point, .. } if point == "c1.center"),
+        "{:?}",
+        s.doc.assembly.joints[0].a.snap
+    );
 }
 
 #[test]
@@ -6181,4 +6475,63 @@ fn joint_values_given_as_expressions_are_bounded_like_numbers() {
     assert!(s.execute("joint.drive", &json!({"joint": joint, "value": "1e12 mm"})).is_err());
     assert!(s.execute("joint.edit", &json!({"joint": joint, "offset": "1e12 mm"})).is_err());
     solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+}
+
+/// A loop of three parts held by three rigid joints that don't agree: the conflict names the
+/// joints and the occurrences of the loop (joint.solve, joint.list, joint.inspect), and a loop
+/// that agrees reports none.
+#[test]
+fn an_over_constrained_loop_of_three_parts_names_its_joints_and_occurrences() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "A", "b": "B", "name": "AB"}));
+    let consistent = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "B", "b": "C", "name": "BC"}));
+    assert_eq!(consistent["conflicts"], json!([]), "{consistent}");
+    assert_eq!(run(&mut s, "joint.solve", json!({}))["conflicts"], json!([]));
+    // C closes the loop A-B-C again where it is not.
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": "A", "point": [0, 0, 0]}, "b": {"occurrence": "C", "point": [40, 0, 0]}, "name": "CA"}),
+    );
+    let names = |c: &Value, key: &str| -> Vec<String> {
+        let mut v: Vec<String> = c[key].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
+        v.sort();
+        v
+    };
+    let check = |r: &Value| {
+        let c = r["conflicts"].as_array().cloned().unwrap_or_default();
+        assert_eq!(c.len(), 1, "{r}");
+        // The reply keeps its keys and its text; the loop comes with it.
+        // Whichever joint of the loop the solver closes it with.
+        assert!(["AB", "BC", "CA"].iter().any(|n| c[0]["name"] == *n) && c[0]["why"].as_str().is_some_and(|w| w.contains("off by")), "{r}");
+        assert_eq!(c[0]["joints"].as_array().and_then(|j| j.last()).map(|j| &j["name"]), Some(&c[0]["name"]), "the closing joint comes last: {r}");
+        assert_eq!(c[0]["kind"], "over_constrained_loop", "{r}");
+        assert_eq!(names(&c[0], "occurrences"), ["A:1", "B:1", "C:1"], "{r}");
+        assert_eq!(names(&c[0], "joints"), ["AB", "BC", "CA"], "{r}");
+        assert!(c[0]["joints"].as_array().is_some_and(|j| j.iter().all(|j| j["id"].is_u64())), "{r}");
+        // The loop is named in the message, in whatever order the solver walked it.
+        let message = c[0]["message"].as_str().unwrap_or_default();
+        assert!(["AB", "BC", "CA", "A:1", "B:1", "C:1"].iter().all(|n| message.contains(n)) && message.contains("off by"), "{r}");
+    };
+    check(&r);
+    check(&run(&mut s, "joint.solve", json!({})));
+    check(&run(&mut s, "joint.list", json!({})));
+    let closing = r["conflicts"][0]["joint"].clone();
+    let inspected = run(&mut s, "joint.inspect", json!({"joint": closing}));
+    let joint = &inspected["joints"][0];
+    assert!(joint["conflicts"].as_array().is_some_and(|c| c.len() == 1), "{inspected}");
+    assert_eq!(joint["conflict_details"][0]["kind"], "over_constrained_loop", "{inspected}");
+    assert_eq!(names(&joint["conflict_details"][0], "occurrences"), ["A:1", "B:1", "C:1"], "{inspected}");
+    // Only the joint that closes the loop carries the detail.
+    let all = run(&mut s, "joint.inspect", json!({}));
+    let with: Vec<&Value> = all["joints"].as_array().into_iter().flatten().filter(|j| j.get("conflict_details").is_some()).collect();
+    assert!(with.len() == 1 && with[0]["id"] == closing, "{all}");
+    // Suppressing a joint of the loop clears the conflict, and the detail with it.
+    let r = run(&mut s, "joint.edit", json!({"joint": "CA", "suppressed": true}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    assert!(run(&mut s, "joint.inspect", json!({}))["joints"].as_array().is_some_and(|j| j.iter().all(|j| j.get("conflict_details").is_none())));
 }

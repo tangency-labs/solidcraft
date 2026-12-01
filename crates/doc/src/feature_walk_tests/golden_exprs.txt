@@ -11,6 +11,16 @@ frame_member_turn
   inputs:
     Angle = turn.angle (Angle)
   expressions: turn.angle
+form
+  inputs:
+    Fit tolerance = form.tolerance (Length)
+  expressions: form.tolerance
+dogbone
+  inputs:
+    Bit Diameter = dogbone.diameter (Length)
+    Gap = dogbone.gap (Length)
+    Largest Angle = dogbone.max_angle (Angle)
+  expressions: dogbone.diameter, dogbone.gap, dogbone.max_angle
 frame_gusset
   inputs:
     Angle = gusset1.angle (Angle)
@@ -40,18 +50,20 @@ extrude
     Distance 2 = extrude.distance2 (Length)
     Start offset = extrude.start_offset (Length)
     Taper angle = extrude.taper (Angle)
+    Taper angle 2 = extrude.taper2 (Angle)
     To offset = extrude.to_offset (Length)
-  expressions: extrude.distance, extrude.distance2, extrude.start_offset, extrude.taper, extrude.to_offset
+  expressions: extrude.distance, extrude.distance2, extrude.start_offset, extrude.taper, extrude.taper2, extrude.to_offset
 extrude_thin
   inputs:
     Distance = thin.distance (Length)
     Distance 2 = thin.distance2 (Length)
     Start offset = thin.start_offset (Length)
     Taper angle = thin.taper (Angle)
+    Taper angle 2 = thin.taper2 (Angle)
     To offset = thin.to_offset (Length)
     Thickness = thin.thickness (Length)
     Thickness 2 = thin.thickness2 (Length)
-  expressions: thin.distance, thin.distance2, thin.start_offset, thin.taper, thin.to_offset, thin.thickness, thin.thickness2
+  expressions: thin.distance, thin.distance2, thin.start_offset, thin.taper, thin.taper2, thin.to_offset, thin.thickness, thin.thickness2
 revolve
   inputs:
     Angle = revolve.angle (Angle)
@@ -88,6 +100,12 @@ chamfer
     Distance 2 = chamfer.distance2 (Length)
     Angle = chamfer.angle (Angle)
   expressions: chamfer.distance, chamfer.distance2, chamfer.angle
+vertex_chamfer
+  inputs:
+    Distance = vchamfer.distance (Length)
+    Distance 2 = vchamfer.distance2 (Length)
+    Distance 3 = vchamfer.distance3 (Length)
+  expressions: vchamfer.distance, vchamfer.distance2, vchamfer.distance3
 box
   inputs:
     Length = box.length (Length)
@@ -122,6 +140,11 @@ cone
     Height = cone.height (Length)
   expressions: cone.radius, cone.top_radius, cone.height, cone.x, cone.y, cone.z, 0, 0, 1
 combine
+finger_joint
+  inputs:
+    Clearance = joint.clearance (Length)
+    Edge offset = joint.edge_offset (Length)
+  expressions: joint.clearance, joint.edge_offset
 pattern_rectangular
   inputs:
     Quantity = rect.count1 (Unitless)
@@ -176,10 +199,51 @@ hole_references
     Reference distance = hole.reference1 (Length)
     Reference distance = hole.reference2 (Length)
   expressions: hole.diameter, hole.depth, hole.reference1, hole.reference2, 0, 0, 1
+hole_hardware
+  inputs:
+    Diameter = hole.diameter (Length)
+    Depth = hole.depth (Length)
+    Hardware length = hole.hardware_length (Length)
+  expressions: hole.diameter, hole.depth, hole.hardware_length, 0, 0, 1
 thread
   inputs:
     Length = thread.length (Length)
   expressions: thread.length
+shaft_spline
+  inputs:
+    Teeth = shaft_spline.teeth (Unitless)
+    Length = shaft_spline.length (Length)
+    Module = shaft_spline.module (Length)
+    Pressure angle = shaft_spline.pressure_angle (Angle)
+    Addendum = shaft_spline.addendum (Unitless)
+    Dedendum = shaft_spline.dedendum (Unitless)
+    Root fillet = shaft_spline.root_fillet (Unitless)
+    Profile shift = shaft_spline.profile_shift (Unitless)
+    Thinning = shaft_spline.thinning (Length)
+    Hub addendum = shaft_spline.hub_addendum (Unitless)
+    Tip clearance = shaft_spline.tip_clearance (Length)
+    Form clearance = shaft_spline.form_clearance (Length)
+    Major diameter = shaft_spline.major_diameter (Length)
+    Minor diameter = shaft_spline.minor_diameter (Length)
+    Tooth width = shaft_spline.tooth_width (Length)
+    Flank angle = shaft_spline.flank_angle (Angle)
+    Root round = shaft_spline.root_round (Length)
+    Tip size = shaft_spline.tip_size (Length)
+    Major clearance = shaft_spline.major_clearance (Length)
+    Minor clearance = shaft_spline.minor_clearance (Length)
+    Hub tip round = shaft_spline.hub_tip_round (Length)
+    Side clearance = shaft_spline.side_clearance (Length)
+    Hub root round = shaft_spline.hub_root_round (Length)
+    Hub diameter = shaft_spline.hub_diameter (Length)
+    Master angle = shaft_spline.master_angle (Angle)
+    Cutter diameter = shaft_spline.cutter_diameter (Length)
+    End chamfer = shaft_spline.end_chamfer (Length)
+    Entry chamfer = shaft_spline.entry_chamfer (Length)
+    End chamfer distance 2 = shaft_spline.end_chamfer_distance2 (Length)
+    End chamfer angle = shaft_spline.end_chamfer_angle (Angle)
+    Entry chamfer distance 2 = shaft_spline.entry_chamfer_distance2 (Length)
+    Entry chamfer angle = shaft_spline.entry_chamfer_angle (Angle)
+  expressions: shaft_spline.teeth, shaft_spline.length, shaft_spline.module, shaft_spline.pressure_angle, shaft_spline.addendum, shaft_spline.dedendum, shaft_spline.root_fillet, shaft_spline.profile_shift, shaft_spline.thinning, shaft_spline.hub_addendum, shaft_spline.tip_clearance, shaft_spline.form_clearance, shaft_spline.major_diameter, shaft_spline.minor_diameter, shaft_spline.tooth_width, shaft_spline.flank_angle, shaft_spline.root_round, shaft_spline.tip_size, shaft_spline.major_clearance, shaft_spline.minor_clearance, shaft_spline.hub_tip_round, shaft_spline.side_clearance, shaft_spline.hub_root_round, shaft_spline.hub_diameter, shaft_spline.master_angle, shaft_spline.cutter_diameter, shaft_spline.end_chamfer, shaft_spline.entry_chamfer, shaft_spline.end_chamfer_distance2, shaft_spline.end_chamfer_angle, shaft_spline.entry_chamfer_distance2, shaft_spline.entry_chamfer_angle
 loft
 sweep
 sweep_options
@@ -253,6 +317,13 @@ offset_face
   inputs:
     Distance = offset_face.distance (Length)
   expressions: offset_face.distance
+transform_face
+  inputs:
+    X distance = tx (Length)
+    Y distance = ty (Length)
+    Z distance = tz (Length)
+    Angle = turn (Angle)
+  expressions: tx, ty, tz, turn, ox, oy, oz
 delete_face
 bounding_solid
   inputs:
@@ -271,6 +342,7 @@ frame_member
     Rotation = frame_member.angle (Angle)
   expressions: 40, 3, 40, frame_member.angle
 frame_member_sketch
+frame_cope
 frame_trim
   inputs:
     Angle = frame_trim.angle (Angle)
@@ -329,6 +401,19 @@ cell_grid
     Margin = cell_grid.margin (Length)
     Depth = cell_grid.depth (Length)
   expressions: cell_grid.sides, cell_grid.size, cell_grid.web, cell_grid.angle, cell_grid.margin, cell_grid.depth, cell_grid.x, cell_grid.y, cell_grid.z
+tab_slot
+  inputs:
+    Tabs Per Stretch = tab_slot.count (Unitless)
+    Spacing = tab_slot.spacing (Length)
+    Tab Width = tab_slot.tab_width (Length)
+    End Distance = tab_slot.end_distance (Length)
+    Clearance = tab_slot.clearance (Length)
+    Thickness Clearance = tab_slot.thickness_clearance (Length)
+    Protrusion = tab_slot.protrusion (Length)
+    Seed = tab_slot.seed (Unitless)
+    Width Jitter = tab_slot.width_jitter (Length)
+    Tip Chamfer = tab_slot.tip_chamfer (Length)
+  expressions: tab_slot.count, tab_slot.spacing, tab_slot.tab_width, tab_slot.end_distance, tab_slot.clearance, tab_slot.thickness_clearance, tab_slot.protrusion, tab_slot.seed, tab_slot.width_jitter, tab_slot.tip_chamfer
 sheet_base
 sheet_contour
   inputs:
@@ -344,6 +429,24 @@ sheet_flange
     Edge height = flange.e2_height (Length)
     Corner relief = flange.relief (Length)
   expressions: flange.height, flange.angle, flange.radius, flange.e1_angle, flange.e1_height, flange.e2_height, flange.relief
+sheet_flange_with_corners
+  inputs:
+    Height = flange.height (Length)
+    Angle = flange.angle (Angle)
+    Bend radius = flange.radius (Length)
+    Edge angle = flange.e1_angle (Angle)
+    Edge height = flange.e1_height (Length)
+    Edge height = flange.e2_height (Length)
+    Corner relief = flange.relief (Length)
+    Overlap = flange.corner_overlap (Length)
+    Corner Gap = flange.corner_gap (Length)
+    Corner Gap = flange.second_corner_gap (Length)
+  expressions: flange.height, flange.angle, flange.radius, flange.e1_angle, flange.e1_height, flange.e2_height, flange.relief, flange.corner_overlap, flange.corner_gap, flange.second_corner_gap
+sheet_corner_join
+  inputs:
+    Overlap = corner.overlap (Length)
+    Corner Gap = corner.gap (Length)
+  expressions: corner.overlap, corner.gap
 sheet_hem
   inputs:
     Length = hem.length (Length)
@@ -432,8 +535,9 @@ surface_extrude
     Distance 2 = surface_extrude.distance2 (Length)
     Start offset = surface_extrude.start_offset (Length)
     Taper angle = surface_extrude.taper (Angle)
+    Taper angle 2 = surface_extrude.taper2 (Angle)
     To offset = surface_extrude.to_offset (Length)
-  expressions: surface_extrude.distance, surface_extrude.distance2, surface_extrude.start_offset, surface_extrude.taper, surface_extrude.to_offset
+  expressions: surface_extrude.distance, surface_extrude.distance2, surface_extrude.start_offset, surface_extrude.taper, surface_extrude.taper2, surface_extrude.to_offset
 surface_revolve
   inputs:
     Angle = srev.angle (Angle)
@@ -458,6 +562,16 @@ surface_midsurface
     Min thickness = smid.min_thickness (Length)
     Fill holes below = smid.suppress_holes_below (Length)
   expressions: smid.max_thickness, smid.min_thickness, smid.suppress_holes_below
+surface_fillet
+  inputs:
+    Radius = sfil.radius (Length)
+  expressions: sfil.radius
+surface_chamfer
+  inputs:
+    Distance = schm.distance (Length)
+    Distance 2 = schm.distance2 (Length)
+    Angle = schm.angle (Angle)
+  expressions: schm.distance, schm.distance2, schm.angle
 surface_blend
 surface_boundary
 surface_network
@@ -466,6 +580,11 @@ surface_fair
   inputs:
     Tolerance = sfair.tolerance (Length)
   expressions: sfair.tolerance
+surface_morph
+  inputs:
+    Scale factor = smorph.scale (Unitless)
+    Tolerance = smorph.tolerance (Length)
+  expressions: smorph.scale, smorph.tolerance
 unstitch
 reverse_normal
 surface_untrim
@@ -483,6 +602,11 @@ surface_extend_to_face
   inputs:
     Distance = extend.distance (Length)
   expressions: extend.distance
+surface_extend_law
+  inputs:
+    Distance = extend.distance (Length)
+    Angle = extend.law_angle (Angle)
+  expressions: extend.distance, extend.law_angle
 surface_ruled
   inputs:
     Distance = ruled.distance (Length)

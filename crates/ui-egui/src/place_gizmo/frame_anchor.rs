@@ -85,10 +85,10 @@ const FINE_TURN_STEP_DEG: f64 = 1.0;
 /// Sections kept laid out: the view's (with `locate`) and the dialog's (without), and a few more.
 const CACHED: usize = 4;
 /// The tooltips.
-const DOT_TIP: &str = "ui.frame_hot_point_tip";
-const MARKER_TIP: &str = "ui.frame_locate_tip";
+const DOT_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_hot_point_tip");
+const MARKER_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_locate_tip");
 const ARROW_TIPS: [&str; 2] = ["ui.frame_arrow_a_tip", "ui.frame_arrow_b_tip"];
-const ROTATE_TIP: &str = "ui.frame_rotate_tip";
+const ROTATE_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_rotate_tip");
 /// The arrows' letters, as in the dialog's Offset A and Offset B, and their handles' names.
 const ARROW_LETTERS: [&str; 2] = ["A", "B"];
 const ARROW_HANDLES: [&str; 2] = ["frame_anchor:arrow_a", "frame_anchor:arrow_b"];
@@ -237,14 +237,14 @@ fn finite3(p: Vec3) -> bool {
 /// How far apart two section points are (mm), as the kernel measures it; none for a coordinate
 /// that is not finite or a distance that overflows.
 fn apart(a: Vec2, b: Vec2) -> Option<f64> {
-    solidcraft_kernel::services::point_distance([a.x, a.y, 0.0], [b.x, b.y, 0.0]).ok().map(|d| d.value)
+    solidcraft_kernel::points::point_distance([a.x, a.y, 0.0], [b.x, b.y, 0.0]).ok().map(|d| d.value)
 }
 
 /// How far apart two screen points are (pixels), as the kernel measures it; infinite where it
 /// refuses them, so such a point is never the nearest nor within reach.
 fn px_apart(a: Pos2, b: Pos2) -> f64 {
     let lift = |p: Pos2| [f64::from(p.x), f64::from(p.y), 0.0];
-    solidcraft_kernel::services::point_distance(lift(a), lift(b)).map_or(f64::INFINITY, |d| d.value)
+    solidcraft_kernel::points::point_distance(lift(a), lift(b)).map_or(f64::INFINITY, |d| d.value)
 }
 
 /// The angle (radians, in (−π, π], counter-clockwise from the section's x axis) of section
@@ -252,7 +252,7 @@ fn px_apart(a: Pos2, b: Pos2) -> f64 {
 /// None where `p` is on `at` or not finite.
 fn angle_about(at: Vec2, p: Vec2) -> Option<f64> {
     let (dx, dy) = (p.x - at.x, p.y - at.y);
-    let turn = solidcraft_kernel::services::joint_turn::joint_turn([1.0, 0.0], [dx, dy]).ok()?;
+    let turn = solidcraft_kernel::planar::joint_turn([1.0, 0.0], [dx, dy]).ok()?;
     Some(if dy < 0.0 { -turn } else { turn })
 }
 
@@ -262,8 +262,7 @@ fn angle_about(at: Vec2, p: Vec2) -> Option<f64> {
 /// of its uses ([`on_plane`] and the edge-on test) take either sign alike. None for a line with no
 /// length.
 fn plane_normal(view: &SectionView) -> Option<Vec3> {
-    let len =
-        solidcraft_kernel::services::point_distance([view.start.x, view.start.y, view.start.z], [view.end.x, view.end.y, view.end.z]).ok()?.value;
+    let len = solidcraft_kernel::points::point_distance([view.start.x, view.start.y, view.start.z], [view.end.x, view.end.y, view.end.z]).ok()?.value;
     (len.is_finite() && len > 0.0).then(|| (view.end - view.start) * (1.0 / len)).filter(|n| finite3(*n))
 }
 
@@ -814,7 +813,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         crate::scenario::publish_handle(handle, a.grip);
         DRAWN.with(|h| h.borrow_mut().push(a.grip));
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr(tip));
+            r.clone().backing_on_hover_text(app.tr_by_id(tip));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move });

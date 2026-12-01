@@ -4,6 +4,10 @@
 //! values needs no in-between links; a `ball` joint; no limit where a joint has none; and
 //! `<equality>` constraints, so a joint that closes a loop is kept rather than left out.
 //!
+//! Each hinge and slide that moves on its own gets a `motor`, whose control is the force or
+//! torque, limited to the joint's saved effort. A control of 0 is no force, so the model moves as
+//! it does without the motors until something drives them.
+//!
 //! Every body is written where the design places it now, and each hinge and slide's `ref` is its
 //! current value, so MuJoCo's initial configuration (`qpos0`) is the design as it is and a loop's
 //! constraint holds there. A body with several joints keeps the URDF chain's motion: joint `k`'s
@@ -13,13 +17,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
-use solidcraft_doc::joints::{self, JointKind};
+use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 
 use crate::Result;
 use crate::urdf::{
-    CollisionGeom, Link, Names, Note, Step, UrdfJoint, UrdfModel, UrdfOptions, attr, num, resolve_mimics, rotation, sanitise, translation, triple,
-    walk,
+    CollisionGeom, Link, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfModel, UrdfOptions, attr, num, resolve_mimics, rotation,
+    sanitise, translation, triple, walk,
 };
 
 /// The distance between the two points a hinge that closes a loop is held at (mm): two
@@ -38,32 +42,42 @@ pub struct MjcfPackage {
     pub joints: usize,
     pub equalities: usize,
     pub warnings: Vec<String>,
+    /// The expanded joints, the joints left out and the welded components.
+    pub report: RobotReport,
+}
+
+/// Choices for [`mjcf_with`].
+#[derive(Clone, Debug, Default)]
+pub struct MjcfOptions {
+    /// The pose the model is written at, and whether linked designs are expanded.
+    pub robot: RobotOptions,
 }
 
 /// Build the MJCF of a design: `doc` with its occurrences placed (pending moves applied), `st`
 /// with the bodies in their components' own frames, painted. `stem` names the model and
 /// prefixes the mesh files.
 pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> {
+    mjcf_with(doc, st, stem, &MjcfOptions::default())
+}
+
+/// [`mjcf`] with `options`: the joints written at the reference pose rather than the current
+/// one, and the designs linked components name expanded into the model.
+pub fn mjcf_with(doc: &Document, st: &ModelState, stem: &str, options: &MjcfOptions) -> Result<MjcfPackage> {
     let active = doc.active_assembly();
     let doc = &*active;
-    let mut walked = walk(doc, st, stem, &UrdfOptions::default())?;
-    let values = joints::joint_values(&doc.assembly);
-    let all = doc.joints_with_rigid_groups();
-    let mut balls = BTreeSet::new();
-    let mut limited = BTreeSet::new();
-    for j in all.iter() {
-        if j.kind == JointKind::Ball {
-            balls.insert(j.id);
-        }
-        let finite = |l: &Option<(f64, f64)>| l.is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite());
-        limited.extend(j.limits.iter().enumerate().filter(|(_, l)| finite(l)).map(|(dof, _)| (j.id, dof)));
-    }
+    let mut walked = walk(doc, st, stem, &UrdfOptions { robot: options.robot.clone(), ..UrdfOptions::default() })?;
+    let values = walked.values(options.robot.pose).clone();
+    let balls = std::mem::take(&mut walked.balls);
+    let limited = std::mem::take(&mut walked.limited);
     // URDF's stand-in for an unlimited slide is not one of the design's limits.
     for j in &mut walked.model.joints {
         j.limit = j.limit.filter(|_| j.source.is_some_and(|s| limited.contains(&s)));
     }
     let mut warnings = Vec::new();
-    resolve_mimics(&mut walked.model, doc, "MJCF", &mut warnings);
+    resolve_mimics(&mut walked.model, &walked.scopes, "MJCF", &mut warnings);
+    // A loop MJCF holds as an equality constraint is not a joint left out.
+    let mut report = std::mem::take(&mut walked.report);
+    report.skipped.retain(|s| !matches!(s.loop_kind, Some(JointKind::Rigid | JointKind::Ball | JointKind::Revolute)));
     let mut children: BTreeMap<usize, Vec<&UrdfJoint>> = BTreeMap::new();
     for j in &walked.model.joints {
         children.entry(j.parent).or_default().push(j);
@@ -78,6 +92,7 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
         names: body_names(&walked.model),
         constraint_names: Names::default(),
         equality: String::new(),
+        actuators: String::new(),
         warnings,
         xml: String::new(),
         bodies: 0,
@@ -86,6 +101,14 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
     };
     for note in &walked.notes {
         w.note(note);
+    }
+    // MuJoCo's weld and connect constraints take the model's initial pose (qpos0) as the one that
+    // satisfies them: a loop closed in the design's own pose is not closed at another.
+    if options.robot.pose == crate::urdf::Pose::Reference && walked.notes.iter().any(|n| matches!(n, Note::Loop { .. })) {
+        w.warnings.push(
+            "pose reference: a loop constraint (weld or connect) holds the pose the design has now, and the joints are written at their zero: the loop is not closed at zero unless the design is there"
+                .to_string(),
+        );
     }
     w.xml += "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n";
     w.xml += &format!("<mujoco model=\"{}\">\n  <compiler angle=\"radian\" autolimits=\"true\"/>\n  <asset>\n", attr(&sanitise(stem, false)));
@@ -102,9 +125,12 @@ pub fn mjcf(doc: &Document, st: &ModelState, stem: &str) -> Result<MjcfPackage> 
     if !w.equality.is_empty() {
         w.xml += &format!("  <equality>\n{}  </equality>\n", w.equality);
     }
+    if !w.actuators.is_empty() {
+        w.xml += &format!("  <actuator>\n{}  </actuator>\n", w.actuators);
+    }
     w.xml += "</mujoco>\n";
     let Writer { xml, bodies, joints, equalities, warnings, .. } = w;
-    Ok(MjcfPackage { xml, meshes: walked.meshes, bodies, joints, equalities, warnings })
+    Ok(MjcfPackage { xml, meshes: walked.meshes, bodies, joints, equalities, warnings, report })
 }
 
 /// Each link's body name: the link's, unless it is MuJoCo's own `world`.
@@ -167,6 +193,7 @@ struct Writer<'a, V: Fn(&UrdfJoint) -> f64> {
     names: Vec<String>,
     constraint_names: Names,
     equality: String,
+    actuators: String,
     warnings: Vec<String>,
     xml: String,
     bodies: usize,
@@ -213,6 +240,12 @@ impl<V: Fn(&UrdfJoint) -> f64> Writer<'_, V> {
 
     fn is_ball(&self, j: &UrdfJoint) -> bool {
         j.source.is_some_and(|(id, _)| self.balls.contains(&id))
+    }
+
+    /// Whether `couplings` writes a constraint that moves `f` with the joint driving it: not when
+    /// either is a ball joint, which has no values to couple.
+    fn coupled(&self, f: &UrdfJoint) -> bool {
+        f.mimic.and_then(|m| self.model.joints.get(m.joint)).is_some_and(|d| !self.is_ball(f) && !self.is_ball(d))
     }
 
     /// Motion links, and joints whose limits leave them one value. A `joint` constraint holds
@@ -335,6 +368,13 @@ impl<V: Fn(&UrdfJoint) -> f64> Writer<'_, V> {
                 num((self.value)(j) * scale(j)),
                 passive(j)
             );
+            // A follower moves with its driver and a held joint not at all: a motor would fight
+            // the constraint that keeps them so.
+            let held = j.limit.is_some_and(|(lo, hi)| lo == hi);
+            if !self.coupled(j) && !held {
+                let range = j.dynamics.effort.map(|e| format!(" ctrlrange=\"{} {}\"", num(-e), num(e))).unwrap_or_default();
+                self.actuators += &format!("    <motor name=\"{0}\" joint=\"{0}\"{range}/>\n", attr(&j.name));
+            }
         }
     }
 

@@ -14,13 +14,13 @@
 //! |------------|--------------------------------------------------------------|
 //! | [`crease`] | the creases with the cliff faces: explicit graphs, certified |
 //! | [`geometry`] | the torus's frame, the cliff's profile, the creases as curves |
-//! | [`RollOver`], [`classify_roll_over`] | the event's corner: which vertex, which round goes first |
+//! | [`RollOver`], [`classify_roll_over`], [`classify_cusp`] | the event's corner: which vertex, which round goes first, ledge or cusp |
 //! | [`concave_chain`] | the second pass's edges: B2's remainder and B1's end arc on E |
 //! | [`is_concave_chain`] | whether edges asked of one round are such a chain (the event's second pass asked as a feature of its own) |
 //! | [`concave_chain_ends`] | the second pass's V: each end of an end arc where the cliff is |
 //! | [`has_end_arc`] | whether an edge lies between a cylinder and a plane square to its axis |
 //! | [`cliff_rim`] | the cliff's rim at V: the edges a second pass's concave overflow may leave across |
-//! | [`chain_off_seams`], [`seams_back`] | the second pass's chain taken off its cylinders' seams where the round has no whole section at a seam's vertex, and the seams put back (#19505) |
+//! | [`chain_off_seams`] | the second pass's chain taken off its cylinders' seams where the round has no whole section at a seam's vertex (#19505) |
 //!
 //! The event runs in two passes of one blend (the caller's, `solidcore-ops`): B1 and the
 //! session's other rounds first, then B2's remainder with B1's end arc on E as one concave
@@ -33,8 +33,10 @@
 //! chain (#2864), which needs a whole section of the round there. Where the round has none
 //! (its rail leaves the end face at the seam's section, where an End has its overflow), the
 //! caller takes the chain off the seam first ([`chain_off_seams`]: the cylinder's face given
-//! its surface turned about its axis, in the pass's copy) and puts the seam back after the
-//! pass ([`seams_back`]), so the result's seam is on the input's ruling (#19505).
+//! its surface turned about its axis, in the pass's copy, [`crate::blend::chain_seams`]) and
+//! puts the seam back after the pass
+//! ([`seams_back`](crate::blend::chain_seams::seams_back)), so the result's seam is on the
+//! input's ruling (#19505).
 //!
 //! Deviations: none (not a port). No recursion; [`concave_chain`] walks at most the body's
 //! edge count of steps.
@@ -43,20 +45,16 @@ pub mod crease;
 pub mod geometry;
 
 use crate::blend::blend_corner::mixed::{leaving, mixed_ring};
+use crate::blend::chain_seams::{analytic_seam_in_gap, TurnedSeam};
 use crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex;
 use crate::blend::fillet_solver::p5::is_concave_edge;
-use crate::curve::curve::Curve;
-use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
-use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::extent1d::Extent1d;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3};
 use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
-use crate::surface::step_seam::seam_into_widest_gap;
-use crate::surface::step_window::BoundaryEdge;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::turn_seam;
 use crate::topology::edgeuse::p1 as eu1;
@@ -74,6 +72,49 @@ pub struct RollOver {
     pub convex: EdgeId,
     /// B2's edge (concave).
     pub concave: EdgeId,
+    /// Which configuration: what the second pass needs.
+    pub kind: RollOverKind,
+}
+
+/// The two configurations of the Roll-over event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollOverKind {
+    /// The ledge (#10876, [`classify_roll_over`]): B1 ends square on its end face E, a plane, at
+    /// a cliff. The second pass rounds B2's remainder and B1's end arc on E, its overflow at the
+    /// cliff trimmed at the creases.
+    Ledge,
+    /// The cusp (#22151, [`classify_cusp`]): B1 runs tangentially into B2, so their common face
+    /// T narrows to zero width at V (the blend corner's Mixed ring). B1 ends on B2's other face
+    /// E; the second pass rounds B2's remainder and B1's end on E as one tangent chain, its ball
+    /// rolling off T onto B1's surface. Nothing overflows: no cliff.
+    Cusp,
+}
+
+/// The Roll-over of a vertex the session's Mixed corner of rounds takes (#22151): a convex
+/// round B1 running tangentially into a concave round B2 across a tangent seam, their common
+/// face narrowing to zero width at `vertex` ([`mixed_ring`], three or four edges). The Mixed
+/// corner's Coons fill is no rolling ball's surface; the Roll-over builds the round there in
+/// two passes, B1 first. `None` where the edges are not such a ring.
+///
+/// # Errors
+/// Those of the ring's convexity and face lookups.
+pub fn classify_cusp(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    all_eus: &[EdgeuseId],
+) -> Result<Option<RollOver>> {
+    let any = |_: EdgeuseId| Some(());
+    let Some((ring, _)) = mixed_ring(k, b, solver_eus, all_eus, &any)? else {
+        return Ok(None);
+    };
+    Ok(Some(RollOver {
+        vertex,
+        convex: ring.convex_edge,
+        concave: ring.concave_edge,
+        kind: RollOverKind::Cusp,
+    }))
 }
 
 /// Whether the filleted `vertex`, which no other corner kind takes (not the Mixed corner),
@@ -146,6 +187,7 @@ pub fn classify_roll_over(
         vertex,
         convex,
         concave,
+        kind: RollOverKind::Ledge,
     }))
 }
 
@@ -252,7 +294,7 @@ pub fn seam_end(
         return Ok(None);
     };
     // the seam at W: F against a plane parallel to A1, not E, tangential at W
-    let sin_tol = (tol_deg * (crate::math::PI / 180.0)).sin();
+    let sin_tol = det::sin(tol_deg * (crate::math::PI / 180.0));
     let mut wall = None;
     for x in crate::topology::vertex::edges(b, w, None)? {
         if x == side_edge || edge::is_closed(b, x)? {
@@ -614,16 +656,6 @@ pub fn is_concave_chain(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<bo
     Ok(!concave_chain_ends(k, b, edges)?.is_empty())
 }
 
-/// A cylinder of the chain whose seam [`chain_off_seams`] turned off the chain: the surface it
-/// had and the one it was given.
-#[derive(Debug, Clone)]
-pub struct TurnedSeam {
-    /// Its surface before.
-    pub was: Surface,
-    /// Its surface turned about its axis.
-    pub turned: Surface,
-}
-
 /// The second pass's chain with its cylinders' seams turned off it ([`chain_off_seams`]).
 #[derive(Debug, Clone)]
 pub struct OffSeams {
@@ -632,7 +664,7 @@ pub struct OffSeams {
     pub edges: Vec<EdgeId>,
     /// Their sizes, one an edge.
     pub sizes: Vec<f64>,
-    /// The seams turned, for [`seams_back`].
+    /// The seams turned, for [`seams_back`](crate::blend::chain_seams::seams_back).
     pub turned: Vec<TurnedSeam>,
 }
 
@@ -644,16 +676,17 @@ pub struct OffSeams {
 /// cylinder's outward normal, is on E's boundary or off E: the rail leaves E at the seam's
 /// section, where an End of the pass has its overflow), the cylinder's face is given its
 /// surface turned about its axis so that the seam lies in the middle of the widest gap the
-/// chain's arcs on it leave ([`seam_into_widest_gap`], the arcs as its boundary), by
+/// chain's arcs on it leave ([`analytic_seam_in_gap`], the arcs as its boundary), by
 /// [`turn_seam`]. The chain's pieces the seam split are then one edge and the pass meets no
-/// vertex there. [`seams_back`] puts the seams back after the pass.
+/// vertex there. [`seams_back`](crate::blend::chain_seams::seams_back) puts the seams back
+/// after the pass.
 ///
 /// `None`, and `b` untouched, where no seam is turned: no seam's vertex inside the chain, the
 /// round whole at each one (the Join builds as before), the pieces at a seam asked at
 /// different sizes, or a chain that leaves its cylinder no gap.
 ///
 /// # Errors
-/// Those of the topology walks, the classification, [`seam_into_widest_gap`] and
+/// Those of the topology walks, the classification, [`analytic_seam_in_gap`] and
 /// [`turn_seam`]. After an error `b` may have a seam turned: the caller gives the copy up.
 pub fn chain_off_seams(
     k: &mut Kernel,
@@ -701,35 +734,17 @@ pub fn chain_off_seams(
         let one_size = arcs
             .windows(2)
             .all(|w| matches!(w, [a, z] if a.1.to_bits() == z.1.to_bits()));
-        let Some(surface) = b.face(c)?.surface.clone().filter(|_| one_size) else {
+        let Some(was) = b.face(c)?.surface.clone().filter(|_| one_size) else {
             continue;
         };
-        let mut curves = Vec::new();
-        for &(arc, _) in &arcs {
-            curves.push(step_arc(k, b, arc, tol)?);
-        }
-        // each arc there and back: a closed boundary whose window is the arc's own
-        let loops: Vec<Vec<BoundaryEdge<'_>>> = curves
-            .iter()
-            .map(|(curve, interval)| {
-                [true, false]
-                    .into_iter()
-                    .map(|forward| BoundaryEdge {
-                        curve,
-                        interval: *interval,
-                        forward,
-                    })
-                    .collect()
-            })
-            .collect();
-        let placed = seam_into_widest_gap(k, &surface, &loops, &[], None, tol)?;
-        if placed.u.angle.is_none() {
+        let on: Vec<EdgeId> = arcs.iter().map(|&(arc, _)| arc).collect();
+        let Some((placed, _)) = analytic_seam_in_gap(k, b, c, &on, tol)? else {
             continue;
-        }
-        turn_seam(k, b, c, placed.surface.clone())?;
+        };
+        turn_seam(k, b, c, placed.clone())?;
         turned.push(TurnedSeam {
-            was: surface,
-            turned: placed.surface,
+            was,
+            turned: placed,
         });
     }
     if turned.is_empty() {
@@ -742,41 +757,6 @@ pub fn chain_off_seams(
         sizes,
         turned,
     }))
-}
-
-/// The seams [`chain_off_seams`] turned, put back once the pass has built: every face of `b`
-/// on a turned surface (the same cylinder, placed as the turn placed it) is given the surface
-/// it had ([`turn_seam`]), so the seam's ruling is the input's and the edges the turned seam
-/// split are whole again.
-///
-/// # Errors
-/// Those of [`turn_seam`].
-pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result<()> {
-    for t in turned {
-        let Some(placed) = cylinder_placed(&t.turned) else {
-            continue;
-        };
-        let mut on = Vec::new();
-        for &f in b.face_list() {
-            if b.face(f)?.surface.as_ref().and_then(cylinder_placed) == Some(placed) {
-                on.push(f);
-            }
-        }
-        for f in on {
-            turn_seam(k, b, f, t.was.clone())?;
-        }
-    }
-    Ok(())
-}
-
-/// A cylinder's position and its radius's bits; `None` for another surface.
-fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
-    match s.kind() {
-        SurfaceKind::Cone(c) if c.is_cylinder() => {
-            Some((*c.rev().position(), c.radius(0.0).to_bits()))
-        }
-        _ => None,
-    }
 }
 
 /// Whether `v`, an end of the chain's edge `arc` on the cylinder `c`, is a seam's vertex
@@ -844,21 +824,3 @@ fn section_is_whole(
     )?;
     Ok(pc.point_class() == PointClassType::Face)
 }
-
-/// `arc`'s curve and its STEP interval on it, as [`BoundaryEdge`] takes them: an edge runs
-/// along its curve's parameter from its start vertex to its end vertex.
-fn step_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Extent1d)> {
-    let nul = || SolidError::invalid_input(OP_OFF_SEAMS, "a chain edge without curve or ends");
-    let curve = edge::curve(b, arc)?.ok_or_else(nul)?.clone();
-    let (Some(s), Some(z)) = edge::start_end_vertices(b, arc)? else {
-        return Err(nul());
-    };
-    let vertices = EdgeVertices::Pair {
-        start: b.vertex(s)?.point,
-        end: b.vertex(z)?.point,
-    };
-    let at = edge_interval(k, &curve, vertices, true, tol)?;
-    Ok((curve, at.interval()))
-}
-
-const OP_OFF_SEAMS: &str = "blend::blend_corner::rollover::chain_off_seams";
