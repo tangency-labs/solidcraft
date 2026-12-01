@@ -329,7 +329,11 @@ before its faces are operands. A kernel remembers each re-certification it finis
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel.
+finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
+certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
+its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
+proved once for its writer and its reader.
 
 ### 4.6 Worked example: a patch on a sphere
 
@@ -375,15 +379,17 @@ Every face is in one of three classes:
 
 One kind is not in a class yet: a foot blend's section face (a weld bead's on curved faces,
 `blend::foot_blend`). Its feet are proved between its stations (Krawczyk on the foot
-equations over each piece, `generic-blend.md` §2.5), each on the branch of its support's
-section that leaves the root along the face: a chain of Krawczyk boxes over the leg, `t` over
-the piece and the distance `ρ` from the root over each step (the first to an eighth of the leg,
-each further one a quarter longer than its start's distance from the root), from the root (in
-`(S − e)/ρ` near it, from 64 times the bound on the root's own gap from the support) to the
-toe, two boxes joined by the branch's point where they meet (proved to rounding, strictly
-inside both boxes' regions, each of which holds one root only), the last joined to the foot's
-own box the same way (`FootBlend::prove_chain`); and the corner's rise `(n₁ × n₂)·e′` keeps one sign over every
-piece, so the corner read at the stations stays an inside corner between them. The chord's net (sagitta 0) is proved: on
+equations over each piece, `generic-blend.md` §2.5; at a tapered or rounded end only where the legs
+are at least a quarter of the full ones), each on the branch of its support's section that leaves
+the root along the face where the leg holds over the piece (not in a shaped end's zone): a chain
+of Krawczyk boxes over the leg, `t` over the piece and the distance `ρ` from the root over each
+step (the first to an eighth of the leg, each further one a quarter longer than its start's
+distance from the root), from the root (in `(S − e)/ρ` near it, from 64 times the bound on the
+root's own gap from the support) to the toe, two boxes joined by the branch's point where they
+meet (proved to rounding, strictly inside both boxes' regions, each of which holds one root
+only), the last joined to the foot's own box the same way (`FootBlend::prove_chain`); and the
+corner's rise `(n₁ × n₂)·e′` keeps one sign over every piece of the joint (its own pieces,
+`FootBlend::prove_rise`), so the corner read at the stations stays an inside corner between them. The chord's net (sagitta 0) is proved: on
 each span between two stations it is the cubic Hermite through the feet and their rates, and its
 distance from the section is bounded by the Hermite remainder `h⁴/16 · max |a_4|` from the feet's
 Taylor series enclosed over the span (`FootBlend::feet_series`, solved order by order from the
@@ -394,7 +400,8 @@ in their algebraic form (apex `m + h (e′ × c)/|e′ × c|`, corners the apex 
 weight `1/√(1 + 4h²/L²)`) as series from the feet's, its bound `(E_p + |S − c₀| E_w) / W`
 over the rows' point and weight bounds and their least weight (`FootBlend::arc_net`). Where a
 span's series are not enclosed (a support with no NURBS form, a foot's box across a knot line
-of a free-form support) the net is still checked at samples, 0.01 mm at the midpoints between
+of a free-form support), and in a tapered or rounded end's zone (its legs and sagitta change
+along it), the net is still checked at samples, 0.01 mm at the midpoints between
 its stations, and is not certified.
 
 There is no fourth class. A face that is none of these (a bare NURBS a blend made) is a defect, and
@@ -567,7 +574,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    `corner_rebuild` make the definition exactly and certify the net again before it is an operand
    (or take the proof the kernel already finished for the same record, §4.5).
    A weld bead's foot blend is a record of its own kind (`FootBlendRecord`: supports, sides,
-   leader and piece, legs, sagitta, spans, ends, tolerance, motions, net); `foot_blend_rebuild`
+   leader and piece, legs, sagitta, spans, ends, a shaped end's leg law, tolerance, motions,
+   net); `foot_blend_rebuild`
    makes it and compares the net with its rebuild, to rounding (invariant 9 does not hold for it
    yet: its feet are solved again, and its arcs' weights come from trigonometric functions).
 9. **A record rebuilds bit for bit.** Written, read back and rebuilt, a definition evaluates as the
