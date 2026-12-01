@@ -38,7 +38,7 @@ pub struct OpenSteps {
     /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
     linked_bodies: bool,
     /// The drawings' lines the file keeps, none for a signed file (as its model cache).
-    sheets: BTreeMap<u64, Arc<[u8]>>,
+    sheets: BTreeMap<u64, solidcraft_io::FiledSheet>,
     /// The design as a model cache another build computed has it, to show while it is
     /// evaluated here ([`Self::take_provisional`]).
     provisional: Option<Session>,

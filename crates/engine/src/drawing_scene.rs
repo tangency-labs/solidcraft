@@ -2384,9 +2384,9 @@ pub struct Cache {
     serial: u64,
     /// The views' lines of each drawing closed, for when it opens again. They outlive the rest.
     kept: KeptLines,
-    /// Each drawing's lines its design's file kept, unread: taken up when it opens
+    /// Each drawing's lines and pictures its design's file kept, unread: taken up when it opens
     /// ([`Self::take_kept`]), and saved again as they came until then. They outlive the rest too.
-    pub(crate) filed: BTreeMap<u64, Arc<[u8]>>,
+    pub(crate) filed: BTreeMap<u64, solidcraft_io::FiledSheet>,
     /// What a copy of the session made to save it saves ([`Session::scratch_for_save`]): the
     /// session's lines, as [`sheet_lines`] collected them. The copy has none of its own.
     pub(crate) saving: Option<Arc<Vec<(u64, SheetLines)>>>,
@@ -2740,7 +2740,7 @@ impl Cache {
     fn take_kept(&mut self, d: &Drawing) {
         let filed = self.filed.remove(&d.id);
         let kept = match filed {
-            Some(bytes) if self.kept.of(d.id).is_none() => kept::from_file(d, &bytes),
+            Some(filed) if self.kept.of(d.id).is_none() => kept::from_file(d, &filed),
             _ => self.kept.take(d.id),
         };
         let Kept { views, dimensions, sketches, fills } = kept;
@@ -4082,8 +4082,8 @@ pub(crate) fn sheet_lines(s: &Session) -> Arc<Vec<(u64, SheetLines)>> {
             cache.kept.of(d.id).map(|kept| &kept.views)
         };
         let Some(views) = views else {
-            if let Some(bytes) = cache.filed.get(&d.id) {
-                lines.push((d.id, SheetLines::Kept(bytes.clone())));
+            if let Some(filed) = cache.filed.get(&d.id) {
+                lines.push((d.id, SheetLines::Kept(filed.clone())));
             }
             continue;
         };

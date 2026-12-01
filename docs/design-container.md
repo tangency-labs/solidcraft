@@ -395,8 +395,9 @@ UI performs the full bounded PNG decode.
 
 A save with `cache` (the default) may add `cache/drawings/<drawing id>.json` for each
 drawing: its views' last lines, so the drawing opens showing them (#3890). One entry
-per drawing, deflated, at most 64 MiB expanded, written after the model cache and the
-preview only where the file has room; a drawing whose lines don't fit has no entry.
+per drawing, deflated, at most 64 MiB expanded, written after the model cache, the
+preview and the thumbnail only where the file has room; a drawing whose lines don't fit
+has no entry.
 The entry records `solidcraft-sheet-cache/1` and the build that wrote it. Each view
 keeps its id, a number for its settings as it drew (the build's own), what it showed
 (each body's occurrence path, body name, reference flag, geometry key and cosmetic
@@ -418,3 +419,16 @@ downloads and `cache: false` omit the cache; a signed save keeps none and a sign
 file's is never read. An entry of another build or format, one that doesn't read, or
 a view whose lines fail the paper scene's checks is a miss, never a failed open. An
 older build saving the design drops the entries.
+
+A shaded view's pictures (#5624) go beside its drawing's entry, one PNG part each,
+`cache/drawings/<drawing id>/<view id>-<picture id>.png`, stored as they are (a PNG is
+deflated already), 8-bit RGBA, at most 16 MiB each. They are written after every
+drawing's entry, the most optional parts of the file, each only while there is room;
+a picture that doesn't fit is left out. The view's entry says what each picture was
+drawn from: the picture, a number for the bodies' looks (the build's own), the sheet's
+dpi, the pixel tests it cost, and its size. A drawing opened from the file shows a
+picture current, with nothing drawn, while the bodies look as they did and the sheet's
+dpi is the same; otherwise it shows it out of date until it is drawn again. A part
+that is missing, doesn't decode, or isn't the size its entry says is a miss for that
+picture alone, and a part for a drawing with no entry is never read. A drawing not
+opened since the design was keeps its parts as they came.

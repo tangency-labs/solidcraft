@@ -94,7 +94,7 @@ impl KeptLines {
 /// view's that still draws as it did when it was saved. Whether they show what the model shows now
 /// is asked as of any kept lines ([`super::keep_what_shows_the_same`]). Their lines name no body
 /// (picking draws them again, [`super::line_at`]); their dimensions are read again.
-pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
+pub(super) fn from_file(d: &Drawing, filed: &solidcraft_io::FiledSheet) -> Kept {
     let gone: Arc<ModelState> = Arc::default();
     let kept = |saved: SheetView| -> Option<(u64, Entry)> {
         let view = d.resolve_view(saved.view).ok().filter(|view| view.flat.is_none() && digest(view) == saved.resolved)?;
@@ -117,7 +117,7 @@ pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
         let view = DrawnView::own(view);
         Some((saved.view, Entry { state: gone.clone(), shows, view, drawn, marks: Vec::new(), serial: 0, pixels: BTreeMap::new() }))
     };
-    Kept { views: solidcraft_io::sheet_views(bytes).into_iter().filter_map(kept).collect(), ..Kept::default() }
+    Kept { views: solidcraft_io::sheet_views(filed).into_iter().filter_map(kept).collect(), ..Kept::default() }
 }
 
 /// View `id` as its file keeps it, when its entry is current: drawn as it draws now (`view`,
@@ -142,6 +142,7 @@ pub(super) fn saved(id: u64, entry: &Entry, view: &DrawnView, now: &SourceKey) -
         boundary: drawn.boundary,
         frame_centre: drawn.centre,
         why: drawn.why.clone(),
+        pictures: Vec::new(),
     })
 }
 

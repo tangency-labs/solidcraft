@@ -1564,7 +1564,7 @@ fn a_hand_edited_sheet_cache_entry_is_refused_not_trusted() {
     let folder = crate::tests::Folder::new("sheet-lines-edited");
     let (before, opened, sheet, drawing) = saved_and_opened(&folder);
     let id = ids::decode(drawing["drawing"].as_str().unwrap()).unwrap();
-    let entry: Value = serde_json::from_slice(&opened.drawing_scenes.filed[&id]).unwrap();
+    let entry: Value = serde_json::from_slice(&opened.drawing_scenes.filed[&id].entry).unwrap();
     let each_view = |edit: &dyn Fn(&mut Value)| {
         let mut entry = entry.clone();
         entry["views"].as_array_mut().unwrap().iter_mut().for_each(edit);
@@ -1589,7 +1589,7 @@ fn a_hand_edited_sheet_cache_entry_is_refused_not_trusted() {
     for (case, edited) in cases {
         let mut s = Session::default();
         run(&mut s, "doc.open", json!({"path": folder.path("block.sc")}));
-        s.drawing_scenes.filed.insert(id, Arc::from(edited));
+        s.drawing_scenes.filed.insert(id, solidcraft_io::FiledSheet::from(&edited[..]));
         run(&mut s, "drawing.open", drawing.clone());
         let after = settled(&mut s, sheet);
         assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 2), "{case}");
