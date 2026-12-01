@@ -6060,8 +6060,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let enter_applies = enter_applies(&d);
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
+    // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
+    let moved_on = enter_free
+        && nothing_focused
+        && !(enter || canvas_enter || confirm || preset_prompt || report_active)
+        && app.applying.is_none()
+        && crate::sketch_modify_ui::enter_moves_on(app, &mut d);
     if !preset_prompt
         && !report_active
+        && !moved_on
         && enter_applies
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
@@ -10702,6 +10709,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // Not in the Hole window yet: an edit keeps it (`timeline.redefine`).
             thread_class: _,
             old_surface_start: _,
+            measure_from: _,
             auto_thread_diameter,
             // A hole with hardware is edited in the Hardware window (above).
             hardware: _,
@@ -10842,7 +10850,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Box { corner, length, width, height, operation, centred } => {
+        FeatureKind::Box { corner, length, width, height, operation, centred, .. } => {
             let mut d = start("solid.box")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.box",

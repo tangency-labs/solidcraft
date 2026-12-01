@@ -783,11 +783,14 @@ impl Document {
 /// the definition's X, Y and Z axes that is not steep to the plane (`|cos| < 0.6`; one always
 /// is), projected onto it. A face that moves along its normal keeps the frame where it was;
 /// one that moves within its plane (a Move feature) keeps it too, as a sketch on a face does
-/// in the definition's coordinates.
-pub fn lineage_frame(body: &ModelBody, plane: &solidcore_record::Plane) -> Option<solidcore_record::Plane> {
+/// in the definition's coordinates. `moved`: the definition frame also takes the body's in-place
+/// Moves ([`ModelBody::support_frame`]), as an anchor saved by 0.52 or 0.53 was measured in
+/// ([`crate::FaceAnchor::moved_frame`]).
+pub fn lineage_frame(body: &ModelBody, plane: &solidcore_record::Plane, moved: bool) -> Option<solidcore_record::Plane> {
     use solidcore_record::Vec3;
     let n = plane.normal();
-    let m = &body.source_transform;
+    let frame = if moved { body.support_frame() } else { body.source_transform };
+    let m = &frame;
     let origin = crate::apply_point(m, Vec3::ZERO);
     let axis = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| crate::apply_vector(m, a).normalized()).find(|a| a.dot(n).abs() < 0.6)?;
     let x = axis - n * axis.dot(n);
@@ -813,10 +816,16 @@ impl Document {
     /// certificate's plane, or for a [`FaceCertificate::Lineage`] face the frame what built the
     /// body gives it (a sheet's panel's: the flat pattern's, see [`ModelBody::sketch_frame`]),
     /// else its current exact plane in the [`lineage_frame`].
-    pub fn anchor_face_plane(&self, body: &ModelBody, index: usize, certificate: Option<&FaceCertificate>) -> Option<solidcore_record::Plane> {
+    pub fn anchor_face_plane(
+        &self,
+        body: &ModelBody,
+        index: usize,
+        certificate: Option<&FaceCertificate>,
+        moved: bool,
+    ) -> Option<solidcore_record::Plane> {
         match certificate {
             Some(FaceCertificate::Lineage) => {
-                body.sketch_frame(index).or_else(|| body.body.planar_face(index).and_then(|plane| lineage_frame(body, &plane)))
+                body.sketch_frame(index).or_else(|| body.body.planar_face(index).and_then(|plane| lineage_frame(body, &plane, moved)))
             }
             _ => body.body.face_plane(index),
         }

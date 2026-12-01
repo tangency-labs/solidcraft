@@ -1469,6 +1469,165 @@ fn a_cones_top_moved_up_past_a_holes_reach_opens_the_hole_through_the_side() {
     b.to_record().unwrap();
 }
 
+/// #18301 (stress corpus S0561): the same frustum with the hole's axis at x = 8.79999, so it
+/// reaches r 9.99999 and its wall at the rim is 1e-5 thin, the body's tolerance. The boolean
+/// joins the hole's rim to the outer rim at one vertex, (10, 0, 50), where the side and the
+/// hole's wall meet along a curve tangent to the top. The local operation splits that vertex
+/// into one per loop (`split_moved_face_pinches`), so the top's two loops, moved, cross where
+/// the moved plane cuts the walls' meeting, and the hole opens through the side as above
+/// (`cut_passing_walls`). Its rim crosses the outer rim at y = +-h, h = 4.5527e-3, at 0.25
+/// degrees, below the angle tolerance, and the lens between the two rims there is 1e-5 wide
+/// (7.6 against 7.59999), within the face's tolerance: each rim's stretch there is placed by
+/// the side it leaves the crossing to.
+///
+/// The body is the frustum to 7.6 at z = 58 less the hole: the full disc from z = 40 to
+/// z0 = (25 - 9.99999) / 0.3 = 50.0000333, then its overlap with the side's circle up to 58,
+/// 52946.19784613412 (the issue's analytic value, which this quadrature reproduces). The
+/// bound: the volume integration's 1e-9 relative, as above, plus the 1e-5 notch at the new
+/// top, the most the result's tolerance can take or leave there: its area is at most the
+/// chord 2h times the depth 1e-5, and a patch of area a at
+/// most 58.5 from the origin (the body's farthest point) moves the divergence-theorem volume
+/// by at most 58.5 a: 58.5 * 9.11e-3 * 1e-5 = 5.33e-6.
+///
+/// Moved down 8 instead, the top misses the walls' meeting: the two loops come apart, each
+/// on its own vertex, and the hole is a blind hole 2 deep in the frustum to z = 42.
+///
+/// The same with the hole turned 30 degrees about the axis, so that neither wall's seam runs
+/// through the touch: each crosses the walls' meeting inside the other wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_cones_top_moved_past_a_hole_touching_its_rim_splits_their_vertex() {
+    all_fixes();
+    let x = 8.79999;
+    // the hole about the cone's axis by `turn`: at 0 both seams run through the touch, turned
+    // they cross the walls' meeting inside the other wall
+    let make = |turn: f64| {
+        let cone = crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+        let hole =
+            make_cylinder([x * det::cos(turn), x * det::sin(turn), 40.0], 1.2, 10.0).unwrap();
+        crate::boolean::boolean(cone, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let turned = |turn: f64, [px, py, pz]: [f64; 3]| {
+        let (c, s) = (det::cos(turn), det::sin(turn));
+        [c * px - s * py, s * px + c * py, pz]
+    };
+    let side = |z: f64| 25.0 - 0.3 * z;
+    let frustum = |h: f64| PI * h / 3.0 * (25.0 * 25.0 + 25.0 * side(h) + side(h) * side(h));
+    let top_of = |b: &Body, o: &Order| {
+        face(b, o, |bx| {
+            (bx.min().z - 50.0).abs() < 1e-4 && (bx.max().z - 50.0).abs() < 1e-4
+        })
+    };
+    let z0 = (25.0 - (x + 1.2)) / 0.3;
+    let hole =
+        PI * 1.2 * 1.2 * (z0 - 40.0) + integral(z0, 58.0, |z| discs_overlap(side(z), 1.2, x));
+    let want = frustum(58.0) - hole;
+    assert!(rel(want, 52946.19784613412) < 1e-12, "{want}");
+    // the rims cross at x = (7.6^2 - 1.2^2 + x^2) / 2x, y = +-h, before the turn
+    let at = (7.6 * 7.6 - 1.2 * 1.2 + x * x) / (2.0 * x);
+    let h = (7.6_f64 * 7.6 - at * at).sqrt();
+    let notch = 58.5 * 2.0 * h * 1e-5;
+
+    for turn in [0.0, PI / 6.0] {
+        // up 8: the hole opens through the side
+        let b = make(turn);
+        if turn == 0.0 {
+            assert_eq!(b.counts().unwrap(), [5, 6, 3], "the rims share one vertex");
+        }
+        let o = order(&b);
+        offset_faces(&b, &o, &[top_of(&b, &o)], 8.0)
+            .unwrap_or_else(|e| panic!("turn {turn}: {e:?}"));
+        let got = volume(&b);
+        assert!(
+            (got - 52946.19784613412).abs() <= 1e-9 * 52946.19784613412 + notch,
+            "turn {turn}: {got}"
+        );
+        if turn == 0.0 {
+            // faces: bottom, side, top, hole wall, hole floor; edges: the bottom rim, the
+            // side's seam up to z0, the top's rim, the hole's rim on the top between the
+            // crossings, the walls' meeting either side of the seams, the hole's seam up to
+            // z0, its floor's rim; vertices: the two seams' ends at z = 0 and z = 40, the
+            // crossings, and z0 on both seams
+            assert_eq!(b.counts().unwrap(), [5, 8, 5]);
+        }
+        for (point, wanted) in [
+            ([7.62, 0.0, 57.9], crate::PointClass::Outside),
+            ([x, 0.0, 55.0], crate::PointClass::Outside),
+            ([x, 0.0, 39.0], crate::PointClass::Inside),
+            ([4.0, 0.0, 57.9], crate::PointClass::Inside),
+        ] {
+            let point = turned(turn, point);
+            assert_eq!(
+                b.classify_point(point).unwrap(),
+                wanted,
+                "turn {turn}: {point:?}"
+            );
+        }
+        assert!(b.is_manifold_solid().unwrap());
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "turn {turn}: {}", report.text);
+        // no edge the size of the tolerance: every two vertices lie farther apart than a
+        // hundred times the largest tolerance (the nearest two are the crossings, 2h = 9.1e-3
+        // apart), and the crossings are on the moved top's rim, where the walls' meeting ends
+        let record = b.to_record().unwrap().0;
+        let largest = record
+            .vertices
+            .iter()
+            .map(|v| v.tolerance)
+            .fold(0.0, f64::max);
+        for (i, v) in record.vertices.iter().enumerate() {
+            for w in record.vertices.iter().skip(i + 1) {
+                let d = (0..3)
+                    .map(|k| (v.point[k] - w.point[k]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(
+                    d > 100.0 * largest,
+                    "turn {turn}: {:?} {:?}",
+                    v.point,
+                    w.point
+                );
+            }
+        }
+        // (the top's vertices on the hole's rim: turned, the side's seam meets the top too)
+        let crossings: Vec<_> = record
+            .vertices
+            .iter()
+            .map(|v| turned(-turn, v.point))
+            .filter(|&[px, py, pz]| pz > 57.9 && ((px - x).hypot(py) - 1.2).abs() < 1e-4)
+            .collect();
+        assert_eq!(crossings.len(), 2, "turn {turn}");
+        for [px, py, pz] in crossings {
+            assert!(
+                (pz - 58.0).abs() < 1e-9 && (px.hypot(py) - 7.6).abs() < 1e-5,
+                "turn {turn}: {px} {py} {pz}"
+            );
+            // (along rims 0.25 degrees apart a point within 1e-8 of both lies up to 1e-8 /
+            // sin of that, 2.3e-6, along them)
+            assert!((py.abs() - h).abs() < 1e-5, "turn {turn}: {px} {py} {pz}");
+        }
+
+        // down 8: a blind hole 2 deep; faces as above, edges the two rims and seams, the
+        // bottom and the floor, vertices one on each of the two rims, the bottom's and the
+        // floor's
+        let b = make(turn);
+        let o = order(&b);
+        offset_faces(&b, &o, &[top_of(&b, &o)], -8.0)
+            .unwrap_or_else(|e| panic!("turn {turn}: {e:?}"));
+        let want = frustum(42.0) - PI * 1.2 * 1.2 * 2.0;
+        assert!(rel(volume(&b), want) < 1e-9, "turn {turn}: {}", volume(&b));
+        if turn == 0.0 {
+            assert_eq!(b.counts().unwrap(), [5, 6, 4]);
+        }
+        assert!(b.is_manifold_solid().unwrap());
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "turn {turn}: {}", report.text);
+    }
+}
+
 // Definitions and certificates §5: at tens of mm, coordinates within this floor agree.
 const PART_SCALE_FLOOR_MM: f64 = 1e-10;
 
@@ -2786,6 +2945,216 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
     let before = y.to_smb(false).unwrap();
     assert_eq!(thicken(&y, 1.0, false), Err(Error::NotSolid));
     assert_eq!(y.to_smb(false).unwrap(), before);
+}
+
+/// A bent sheet, as sheet metal is bent: the profile in the xz plane down the line from
+/// (2, 12) to (2, 2), round the quarter circle of radius 2 about (0, 2) to (0, 0) and along
+/// the line to (-10, 0), swept 8 along +y. Three faces meeting tangentially: a floor, a bend (a
+/// quarter of the cylinder of radius 2 about the line through (0, y, 2)) and a wall. The
+/// bend's two arcs are open edges of the sheet.
+fn bent_sheet() -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    extrude(
+        &[
+            Curve::Line {
+                start: [2.0, 0.0, 12.0],
+                end: [2.0, 0.0, 2.0],
+            },
+            // a quarter turn about +y from +x off the centre, down to the floor
+            Curve::Arc {
+                center: [0.0, 0.0, 2.0],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 2.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [-10.0, 0.0, 0.0],
+            },
+        ],
+        [0.0, 1.0, 0.0],
+        8.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap()
+}
+
+/// The sign of the thickness that thickens [`bent_sheet`] towards its bend's axis.
+const BENT_INSIDE: f64 = -1.0;
+
+/// #13704: [`bent_sheet`] thickened towards its bend's axis by the bend's radius or more. The
+/// bend's offset is then the cylinder's axis or the cylinder turned inside out, no face of
+/// the solid, and its two arcs have no offset to rule a side wall to, so the thickened sheet
+/// was left open there and refused only as `NotSolid`. It is refused for its cause: the
+/// bend, the distance and the bend's radius, 2, which is the size to stay under.
+///
+/// Thinner than the radius it builds, and away from the axis it builds at any thickness: the
+/// section is the two 10 long strips `t` wide and the quarter ring between the radii 2 and
+/// 2 -+ t, so the volume is 8 (20 t + pi (4 - (2 - t)^2) / 4) inside and
+/// 8 (20 t + pi ((2 + t)^2 - 4) / 4) outside.
+#[test]
+fn a_bent_sheet_thickened_past_its_bend_is_refused_naming_the_radius() {
+    all_fixes();
+    let sheet = bent_sheet();
+    let o = order(&sheet);
+    // the bend alone spans x from 0 to 2 and z from 0 to 2
+    let bend = face(&sheet, &o, |bx| {
+        bx.min().x.abs() < 1e-9
+            && (bx.max().x - 2.0).abs() < 1e-9
+            && (bx.max().z - 2.0).abs() < 1e-9
+    });
+    for t in [2.0, 2.5, 3.0] {
+        let sheet = bent_sheet();
+        let before = sheet.to_smb(false).unwrap();
+        match thicken(&sheet, BENT_INSIDE * t, false) {
+            Err(Error::OffsetRefused {
+                face: Some(f),
+                why: crate::OffsetRefusal::Collapses { distance, radius },
+            }) => {
+                assert_eq!(f, bend, "by {t}");
+                assert_eq!(
+                    distance,
+                    BENT_INSIDE * t,
+                    "by {t}: the distance as asked for"
+                );
+                assert!((radius - 2.0).abs() < 1e-9, "by {t}: {radius}");
+            }
+            other => panic!("by {t}: {other:?}"),
+        }
+        assert_eq!(sheet.to_smb(false).unwrap(), before, "by {t}");
+    }
+    for (t, v) in [
+        (BENT_INSIDE, 8.0 * (20.0 + 0.75 * PI)),
+        (BENT_INSIDE * 1.9, 8.0 * (38.0 + 0.25 * PI * (4.0 - 0.01))),
+        (-BENT_INSIDE, 8.0 * (20.0 + 1.25 * PI)),
+        (-3.0 * BENT_INSIDE, 8.0 * (60.0 + 0.25 * PI * 21.0)),
+    ] {
+        let sheet = bent_sheet();
+        thicken(&sheet, t, false).unwrap_or_else(|e| panic!("by {t}: {e:?}"));
+        assert!(
+            rel(volume(&sheet), v) < 1e-9,
+            "by {t}: {} against {v}",
+            volume(&sheet)
+        );
+    }
+}
+
+/// The quarter circle of radius 5 about the origin from (5, 0, 0) up to (0, 0, 5), turned
+/// once about z: the upper half of the sphere of radius 5, one face whose only edge, the
+/// equator, is open.
+fn half_sphere_sheet() -> Body {
+    use crate::sweep::{revolve, Curve};
+    revolve(
+        &[Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI / 2.0,
+        }],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        2.0 * PI,
+        false,
+    )
+    .unwrap()
+}
+
+/// The sign of the thickness that thickens [`half_sphere_sheet`] towards its centre.
+const HALF_SPHERE_INSIDE: f64 = -1.0;
+
+/// #13704: [`half_sphere_sheet`] thickened to its centre. The face's offset is the centre, a
+/// point, so the equator has no offset to rule a side wall to: refused as the collapse it
+/// is, naming the sphere's radius, 5, where it was `NotSolid`. Thickened 1 towards the
+/// centre it is the half shell between the radii 4 and 5, 2 pi (125 - 64) / 3.
+#[test]
+fn a_hemisphere_thickened_to_its_centre_is_refused_naming_the_radius() {
+    all_fixes();
+    let sheet = half_sphere_sheet();
+    let before = sheet.to_smb(false).unwrap();
+    match thicken(&sheet, HALF_SPHERE_INSIDE * 5.0, false) {
+        Err(Error::OffsetRefused {
+            face: Some(0),
+            why: crate::OffsetRefusal::Collapses { distance, radius },
+        }) => {
+            assert_eq!(
+                distance,
+                HALF_SPHERE_INSIDE * 5.0,
+                "the distance as asked for"
+            );
+            assert!((radius - 5.0).abs() < 1e-9, "{radius}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sheet.to_smb(false).unwrap(), before);
+    let sheet = half_sphere_sheet();
+    thicken(&sheet, HALF_SPHERE_INSIDE, false).unwrap();
+    let v = 2.0 * PI * (125.0 - 64.0) / 3.0;
+    assert!(
+        rel(volume(&sheet), v) < 1e-9,
+        "{} against {v}",
+        volume(&sheet)
+    );
+}
+
+/// A cup with a hole in its floor: the profile in the xz plane along the line from (1, 0) to
+/// (4, 0), round the quarter circle of radius 2 about (4, 2) to (6, 2) and up the line to
+/// (6, 10), turned once about z. Its bend is a quarter of a torus's tube that closes on
+/// itself round the axis, so it has no open edge: the sheet's open edges are the hole's rim,
+/// on the floor, and the cup's rim, on the wall.
+fn cup_sheet() -> Body {
+    use crate::sweep::{revolve, Curve};
+    revolve(
+        &[
+            Curve::Line {
+                start: [1.0, 0.0, 0.0],
+                end: [4.0, 0.0, 0.0],
+            },
+            Curve::Arc {
+                center: [4.0, 0.0, 2.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [0.0, 0.0, -1.0],
+                radius: 2.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [6.0, 0.0, 2.0],
+                end: [6.0, 0.0, 10.0],
+            },
+        ],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        2.0 * PI,
+        false,
+    )
+    .unwrap()
+}
+
+/// The sign of the thickness that thickens [`cup_sheet`] into the cup.
+const CUP_INSIDE: f64 = -1.0;
+
+/// The refusal of a collapsed face with an open edge leaves a collapsed face without one
+/// alone: [`cup_sheet`] thickened 3 into the cup, past its bend's radius 2, still builds, the
+/// floor's and the wall's offsets meeting in a sharp edge where the bend was.
+///
+/// Its section in the (rho, z) half plane is the floor's strip, 1 <= rho <= 3 under z = 3,
+/// and the block 3 <= rho <= 6 under z = 10 less the corner outside the bend: the square
+/// 4 <= rho <= 6, z <= 2 less the quarter disc of radius 2 about (4, 2). Turned about z
+/// (Pappus, the quarter disc's centroid 8 / (3 pi) from its centre): 24 pi + 270 pi -
+/// (40 pi - 2 pi^2 (4 + 8 / (3 pi))) = 778 pi / 3 + 8 pi^2.
+#[test]
+fn a_cup_thickened_past_its_bend_still_builds() {
+    all_fixes();
+    let cup = cup_sheet();
+    thicken(&cup, CUP_INSIDE * 3.0, false).unwrap();
+    let v = 778.0 * PI / 3.0 + 8.0 * PI * PI;
+    assert!(rel(volume(&cup), v) < 1e-9, "{} against {v}", volume(&cup));
 }
 
 /// #23139's sections, at y = 0, 66, 160 and 240: the 16 control points of a closed uniform
@@ -6360,5 +6729,64 @@ fn cube_with_fillet_punctured_by_chamfered_hole_shells_closed_and_open() {
             (diff - expected_bottom_slab).abs() < 1e-2,
             "y={y}: removed bottom slab volume {diff} vs expected {expected_bottom_slab}"
         );
+    }
+}
+
+/// solidcore#3495: a loft from a circle r 50 on z = 0 to a 100 x 25 rectangle centred on
+/// z = 100, as SolidCraft lofts it (the record of its body: six ruled walls, each a quadratic
+/// arc's span ruled to a straight piece, the long sides split at x = 0, the rulings from the
+/// rectangle's corners to the circle at atan(1/4) off the x axis), shelled 2 inward, open at
+/// both ends. The walls either side of a corner's ruling are tangent at the circle and cross
+/// along the rest of it, so at the floor their offsets meet the floor's plane at a shallow
+/// angle (each cut found to the tolerance lies 3.2e-4 along it from where the three surfaces
+/// meet): the floor's and the walls' loops gained four slivers there, and the full check
+/// refused their curves as cusps (the solidcore#3495 refusal).
+///
+/// The shell is a valid solid with the input's faces and their offsets: 6 + 6 walls and the
+/// rims at z = 0 and z = 100, 14 faces; 18 + 18 edges (6 top, 6 bottom, 6 rulings, outside
+/// and in) and 12 + 12 vertices. Its inner walls lie 2 inside the outer ones along their
+/// normals: on the plane x = 0, square to the ruling from (0, 50, 0) to (0, 12.5, 100), and
+/// on the short sides' middle rulings, vertical at x = +-50, along the x axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
+    use solidcore_record::brep::Brep as Record;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let record: Record = serde_json::from_str(include_str!(
+        "../../tests/data/issue_3495_circle_to_rectangle_loft.record.json"
+    ))
+    .unwrap();
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let ends = [
+        through(&b, &o, [0.0, 0.0, 0.0]),
+        through(&b, &o, [0.0, 0.0, 100.0]),
+    ];
+    shell(&b, &o, &ends, -2.0).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(b.counts().unwrap(), [14, 36, 24]);
+
+    // the ruling on x = 0 runs (0, -37.5, 100) per 100 up; its inward normal is
+    // (0, -100, -37.5) / |(0, 100, 37.5)|
+    let len = det::hypot(100.0, 37.5);
+    let o = order(&b);
+    let mut inside = Vec::new();
+    for z in [5.0, 50.0, 95.0] {
+        let y = 50.0 - 0.375 * z;
+        for sy in [1.0, -1.0] {
+            inside.push([0.0, sy * (y - 2.0 * 100.0 / len), z - 2.0 * 37.5 / len]);
+        }
+        for sx in [1.0, -1.0] {
+            inside.push([sx * 48.0, 0.0, z]);
+        }
+    }
+    let rows = b.face_distances_within(&o, &inside, 1e-3).unwrap();
+    for (j, p) in inside.iter().enumerate() {
+        let d = rows
+            .iter()
+            .filter_map(|row| row.get(j).copied().flatten())
+            .fold(f64::INFINITY, f64::min);
+        assert!(d < 1e-6, "{p:?} at {d} from the shell's faces");
     }
 }

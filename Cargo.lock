@@ -6331,6 +6331,7 @@ dependencies = [
  "solidcore-record",
  "solidcraft-color",
  "solidcraft-control",
+ "solidcraft-derive",
  "solidcraft-develop",
  "solidcraft-doc",
  "solidcraft-dynamics",
@@ -6493,6 +6494,7 @@ dependencies = [
  "solidcore-tess",
  "solidcraft-geom",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
  "solidcraft-profile",
  "solidcraft-smlib",
@@ -6506,11 +6508,17 @@ dependencies = [
 name = "solidcraft-kernel-api"
 version = "0.53.0"
 dependencies = [
- "cadmpeg-ir",
  "serde",
  "serde_json",
  "solidcore-record",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-kernel-probe"
+version = "0.53.0"
+dependencies = [
+ "solidcraft-kernel-api",
 ]
 
 [[package]]

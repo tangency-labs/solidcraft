@@ -106,6 +106,7 @@ pub mod joint_turn;
 pub mod keep_edge;
 pub mod label;
 pub mod line_split;
+pub mod machinability;
 pub mod measure;
 pub mod mesh;
 pub mod mesh_edit;
@@ -158,6 +159,7 @@ pub mod tangent;
 pub mod trim;
 pub mod tube_cope;
 pub mod untrim;
+pub mod vertex_chamfer;
 pub mod vertex_meet;
 
 pub use blend::band_room;
