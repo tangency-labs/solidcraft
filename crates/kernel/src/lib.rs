@@ -26,6 +26,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 mod build;
+pub mod revolve_plane;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;

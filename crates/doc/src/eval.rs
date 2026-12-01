@@ -20792,11 +20792,11 @@ fn plane_out_of_range(units: &str) -> String {
 
 /// If the target contains the axis, revolve directly to its first crossing. Otherwise sweep to
 /// the first extremum of signed plane distance, then retain the sketch side. The angle is
-/// [`solidcore_ops::revolve_plane::sweep_to_plane`]. Every point of a one-sided region shares a
+/// [`kernel::revolve_plane::sweep_to_plane`]. Every point of a one-sided region shares a
 /// starting radial ray, so at the extremum the region has had one chance to cross the target.
 fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec2, Vec2), target: &Plane) -> Result<Vec<Traced>> {
     use kernel::history::{Change, FaceOrigin};
-    use solidcore_ops::revolve_plane::{Fallback, SweepToPlane};
+    use kernel::revolve_plane::{Fallback, SweepToPlane};
 
     let pivot = ss.plane.to_world(origin);
     // The half-space tool needs a finite distance from the plane's origin to the revolved body.
@@ -20806,7 +20806,7 @@ fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec
     let normal = target.normal();
     // The axis is the same for every region, including when none is selected.
     if matches!(
-        solidcore_ops::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, &Region2::default(), target.origin, normal),
+        kernel::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, &Region2::default(), target.origin, normal),
         SweepToPlane::Invalid
     ) {
         return Err(DocError::Invalid("the revolve axis has no direction".into()));
@@ -20815,7 +20815,7 @@ fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec
     let too_close = || DocError::Invalid("the plane is too close to the profile to build the thin solid between them".into());
     let mut out = Vec::new();
     for region in regions {
-        let decision = solidcore_ops::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, region, target.origin, normal);
+        let decision = kernel::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, region, target.origin, normal);
         let build = |sweep| -> Result<Traced> {
             let body = kernel::revolve(&ss.plane, std::slice::from_ref(region), origin, axis, sweep)?.pop().ok_or_else(misses)?;
             Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(region)).tool(body, None))

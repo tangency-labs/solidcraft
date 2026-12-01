@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 solidcraft-viewport = { workspace = true }
 solidcore-record = { workspace = true }
-solidcore-ops = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-develop = { workspace = true }
