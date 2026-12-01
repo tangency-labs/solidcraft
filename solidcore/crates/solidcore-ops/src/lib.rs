@@ -124,6 +124,7 @@ pub mod pick;
 pub mod plate_contact;
 pub mod point_identity;
 pub mod prism;
+pub mod print_bridges;
 pub mod profile;
 pub mod provenance;
 pub mod query;

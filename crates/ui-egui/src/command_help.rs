@@ -110,6 +110,7 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.minimum_radius",
     "inspect.section",
     "inspect.zebra",
+    "intent.print_bridges.set",
     "joint.as_built",
     "joint.cam",
     "joint.create",

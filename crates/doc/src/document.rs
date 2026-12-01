@@ -5760,6 +5760,11 @@ pub struct Document {
     /// Named Section Analyses: sets of cutting planes that can be shown again (#20649).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_sections: Vec<crate::saved_sections::SavedSection>,
+    /// How the design is meant to be printed (#21070): the print direction, the layer height and
+    /// the holes whose one-layer floors the user switched on or off. Kept apart from the
+    /// features: no body changes, an export adds the floors to its own copy.
+    #[serde(default, skip_serializing_if = "crate::print_intent::PrintIntent::is_default")]
+    pub print_intent: crate::print_intent::PrintIntent,
     /// Construction planes dragged to a size of their own, by feature id: `[x0, y0, x1, y1]` in the
     /// plane's own coordinates, mm. Others are drawn at their automatic size. Display only.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -6146,6 +6151,7 @@ impl Document {
             named_views: Vec::new(),
             home_view: None,
             saved_sections: Vec::new(),
+            print_intent: Default::default(),
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             notes: Vec::new(),
@@ -6183,6 +6189,7 @@ impl Document {
             face.body = new.to_string();
             self.print_faces.insert(new.to_string(), face);
         }
+        self.rename_print_bridge_body(old, new);
         if let Some(rule) = self.plastic.assigned.remove(old) {
             self.plastic.assigned.insert(new.to_string(), rule);
         }

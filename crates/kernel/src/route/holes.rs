@@ -2,7 +2,7 @@
 
 use solidcore_record::brep::Brep;
 use solidcore_record::hole_stacks::{Options, Stacks};
-use solidcraft_kernel_api::hole_stacks::HoleStacksRefused;
+use solidcraft_kernel_api::hole_stacks::{Finding, HoleStacksRefused};
 use solidcraft_kernel_api::{HoleStacks, OpKind};
 
 use super::{Which, which};
@@ -16,6 +16,17 @@ use crate::backend::Solidcore;
 pub fn hole_stacks(records: &[&Brep], o: &Options) -> Result<Stacks, HoleStacksRefused> {
     match which(OpKind::HoleStacks) {
         Which::Solidcore => Solidcore.hole_stacks(records, o),
+    }
+}
+
+/// The print bridges of `record` for layers stacked along `direction`: the steps with a smaller
+/// hole continuing upward, and the roofs of horizontal holes, each with the floor to print there.
+///
+/// # Errors
+/// The kernel's refusal, in its words.
+pub fn print_bridges(record: &Brep, direction: [f64; 3]) -> Result<Vec<Finding>, HoleStacksRefused> {
+    match which(OpKind::HoleStacks) {
+        Which::Solidcore => Solidcore.print_bridges(record, direction),
     }
 }
 

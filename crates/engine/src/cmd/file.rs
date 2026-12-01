@@ -23,6 +23,7 @@ use solidcraft_doc::Document;
 use solidcraft_io::{DesignContainerReader, Format};
 
 use super::CommandSpec;
+use super::print_bridges;
 use super::print_face;
 use crate::params::{bad, bool_, num, str_, string_list};
 #[cfg(not(target_arch = "wasm32"))]
@@ -3750,6 +3751,23 @@ fn export_to(
     quality: solidcraft_io::MeshQuality,
     hierarchy: bool,
 ) -> Result<Value> {
+    export_to_with(s, cmd, path, format, bodies, parts, quality, hierarchy, None)
+}
+
+/// [`export_to`] with the export's `print_bridges` option (STL and 3MF, #21070): `Some(false)`
+/// adds no floors, anything else adds those of the design's active print bridges, if it has any.
+#[allow(clippy::too_many_arguments)]
+fn export_to_with(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    format: Format,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    quality: solidcraft_io::MeshQuality,
+    hierarchy: bool,
+    bridges: Option<bool>,
+) -> Result<Value> {
     if format == Format::Obj {
         // The colours of the bodies go in a material library beside the mesh file.
         return export_obj(s, path, bodies, quality);
@@ -3776,9 +3794,19 @@ fn export_to(
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
         // file the design's properties where the format has a place for them.
         let bytes;
+        let mut state = s.doc.painted(&*s.world_state()?);
+        // The floors of the design's print bridges go into this copy only (STL and 3MF).
+        let mut added = print_bridges::Added::default();
+        let mut listed = bodies.to_vec();
+        if is_printed_mesh(format) {
+            added = print_bridges::with_bridges(s, &mut state, bodies, bridges)?;
+            if !listed.is_empty() {
+                listed.extend(added.names.iter().cloned());
+            }
+        }
         (bytes, warnings) = solidcraft_io::export_with_parts_noted(
-            &s.doc.painted(&*s.world_state()?),
-            bodies,
+            &state,
+            &listed,
             parts,
             format,
             &name,
@@ -3786,6 +3814,7 @@ fn export_to(
             quality,
             export_thumbnail(s, format, bodies).as_deref(),
         )?;
+        warnings.extend(added.warnings);
         bytes
     };
     solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
@@ -3840,6 +3869,26 @@ fn lay_on_print_faces(p: &Value, cmd: &str, format: Format) -> Result<bool> {
     }
 }
 
+/// STL and 3MF: the formats a printer is fed from.
+fn is_printed_mesh(format: Format) -> bool {
+    matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged)
+}
+
+/// `print_bridges` as the mesh exports read it (#21070): false adds no print-bridge floors, true
+/// and absent add those of the design's active bridges. Only STL and 3MF take `true`; `false` is
+/// accepted for any format. With `lay_on_print_faces` the bodies no longer stack along the
+/// design's print direction, so `true` is refused with it, and absent adds none.
+fn print_bridges_option(p: &Value, cmd: &str, format: Format, lay: bool) -> Result<Option<bool>> {
+    match p.get("print_bridges") {
+        None | Some(Value::Null) => Ok(lay.then_some(false)),
+        Some(Value::Bool(false)) => Ok(Some(false)),
+        Some(Value::Bool(true)) if lay => Err(bad(cmd, "`print_bridges` can't be combined with `lay_on_print_faces`: a body laid on its print face no longer stacks along the design's print direction")),
+        Some(Value::Bool(true)) if is_printed_mesh(format) => Ok(Some(true)),
+        Some(Value::Bool(true)) => Err(bad(cmd, "`print_bridges` is for STL and 3MF: other formats are not printed")),
+        Some(_) => Err(bad(cmd, "`print_bridges` must be true or false")),
+    }
+}
+
 /// Write the bodies as a mesh file (STL or 3MF), each laid on its print face: the file's size, and
 /// which bodies were laid and which were written as they lie, with what meshing them reported
 /// among the warnings.
@@ -3856,6 +3905,9 @@ fn write_laid(
     let laid = print_face::lay_on_print_faces(s, &mut state, bodies, parts);
     let thumbnail = export_thumbnail(s, format, bodies);
     let mut laid = laid;
+    if s.doc.print_bridge_report(&state).is_ok_and(|found| found.iter().any(|f| f.active)) {
+        laid.warnings.push("print bridges were not added: bodies laid on their print face no longer stack along the design's print direction".into());
+    }
     let (bytes, notes) =
         solidcraft_io::export_with_parts_noted(&state, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())?;
     laid.warnings.extend(notes);
@@ -3995,6 +4047,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let quality = mesh_quality(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, format)?;
     let bodies = string_list(cmd, p, "bodies")?;
+    let bridges = print_bridges_option(p, cmd, format, lay)?;
     if face_solids {
         return export_face_solids(s, path, &bodies, quality, lay);
     }
@@ -4008,7 +4061,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if written_by_cadmpeg(format) {
         return export_cadmpeg(s, cmd, path, &bodies, quality, format, CadmpegChoices { physics, setup, images, meshes_only });
     }
-    export_to(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?)
+    export_to_with(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, bridges)
 }
 
 /// `hierarchy` (GLB only, not read for the other formats): true, the default, writes each
@@ -4061,7 +4114,7 @@ fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     if lay {
         return export_laid(s, path, format, &bodies, &[], quality);
     }
-    export_to(s, cmd, path, format, &bodies, &[], quality, true)
+    export_to_with(s, cmd, path, format, &bodies, &[], quality, true, print_bridges_option(p, cmd, format, lay)?)
 }
 
 /// `solids` as the STL exports read it: `body` (the default) writes one solid for the file, `face`
@@ -4108,10 +4161,12 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, Format::ThreeMf)?;
     let (bodies, quality) = (string_list(cmd, p, "bodies")?, mesh_quality(p, cmd)?);
-    if lay_on_print_faces(p, cmd, Format::ThreeMf)? {
+    let lay = lay_on_print_faces(p, cmd, Format::ThreeMf)?;
+    let bridges = print_bridges_option(p, cmd, Format::ThreeMf, lay)?;
+    if lay {
         return export_laid(s, path, Format::ThreeMf, &bodies, &parts, quality);
     }
-    export_to(s, cmd, path, Format::ThreeMf, &bodies, &parts, quality, true)
+    export_to_with(s, cmd, path, Format::ThreeMf, &bodies, &parts, quality, true, bridges)
 }
 
 fn export_obj_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4718,10 +4773,11 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     let bodies = string_list(cmd, p, "bodies")?;
+    let bridges = print_bridges_option(p, cmd, format, lay)?;
     if lay {
         return export_laid_to(s, path, format, &bodies, &parts, quality);
     }
-    export_to(s, cmd, path, format, &bodies, &parts, quality, true)
+    export_to_with(s, cmd, path, format, &bodies, &parts, quality, true, bridges)
 }
 
 /// The browser build can't start a program.

@@ -258,6 +258,7 @@ mod panels;
 mod parameter_sweep;
 mod parameters;
 mod plastic;
+mod print_bridges;
 mod print_face;
 mod remove_history;
 mod render;
@@ -761,6 +762,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());
     v.extend(board_import::COMMANDS.iter());
+    v.extend(print_bridges::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());

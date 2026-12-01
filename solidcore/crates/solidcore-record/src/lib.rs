@@ -5,7 +5,7 @@
 //! exchange structure as parsed from a file with the units of its representation contexts and
 //! its Part 42 curves and surfaces ([`step`]), a sheet metal part's surfaces and its flat
 //! pattern ([`develop`]), frame-stock paths, trimmed members and gussets ([`frame`]), hole stacks
-//! through touching bodies ([`hole_stacks`]), curve queries' answers ([`curve_query`]), planar
+//! through touching bodies ([`hole_stacks`]), print bridges ([`print_bridges`]), curve queries' answers ([`curve_query`]), planar
 //! projections and outlines ([`projection`]), round-tube copes ([`tube_cope`]), and how exactly
 //! a drawn curve stands for its source ([`CurveAccuracy`]).
 //!
@@ -34,6 +34,7 @@ pub mod frame;
 pub mod hole_stacks;
 pub mod native;
 pub mod plane;
+pub mod print_bridges;
 // Profiles are SolidCraft's sketch wire format, carried over as it is: each variant says what it
 // is and its fields are the names in its formula.
 #[allow(missing_docs)]

@@ -117,6 +117,8 @@ pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub mod plastic;
 mod print_face;
+pub mod print_intent;
+pub use print_intent::{BridgeFinding, BridgeState, PrintBridge, PrintIntent};
 pub use print_face::PrintFace;
 pub mod project;
 mod project3d;

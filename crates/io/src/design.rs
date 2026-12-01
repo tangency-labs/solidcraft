@@ -5907,6 +5907,29 @@ mod tests {
     }
 
     #[test]
+    fn print_intent_round_trips_and_an_old_design_has_none() {
+        use solidcraft_doc::BridgeState;
+        let mut doc = Document::new("Intent");
+        assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("print_intent"), "none set, nothing written");
+        doc.print_intent.direction = [0.0, 1.0, 0.0];
+        doc.print_intent.layer_height = 0.3;
+        doc.set_print_bridge("Body1", "F2:cylinder", "F2:base", BridgeState::Off).unwrap();
+        doc.set_print_bridge("Body1", "F3:cylinder", "", BridgeState::On).unwrap();
+        let back = crate::read_design(&crate::write_design(&doc).unwrap()).unwrap();
+        assert_eq!(back.print_intent, doc.print_intent);
+        assert_eq!(crate::read_design(&write_design_container(&doc).unwrap()).unwrap().print_intent, doc.print_intent);
+        // A design written before print intent existed opens with the defaults: +Z, 0.2 mm, no bridges.
+        let old = crate::read_design(&crate::write_design(&Document::new("Old")).unwrap()).unwrap();
+        assert!(old.print_intent.is_default());
+        assert_eq!(old.print_intent.direction, [0.0, 0.0, 1.0]);
+        assert!((old.print_intent.layer_height - 0.2).abs() < 1e-12);
+        // A choice goes back to auto by being forgotten, not by being saved as auto.
+        let mut again = back;
+        again.set_print_bridge("Body1", "F2:cylinder", "", BridgeState::Auto).unwrap();
+        assert_eq!(again.print_intent.bridges.len(), 1);
+    }
+
+    #[test]
     fn metadata_round_trip_preserves_new_and_existing_fields() {
         let mut doc = Document::new("Empty");
         doc.units = "in".into();

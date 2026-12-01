@@ -799,6 +799,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         named_views,
         home_view,
         saved_sections,
+        // Read by exports only: no feature's geometry depends on it.
+        print_intent: _,
         visibility,
         point_clouds,
         // Display only: a plane's drawn size shapes nothing.
