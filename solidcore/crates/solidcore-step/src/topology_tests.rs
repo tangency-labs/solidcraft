@@ -6174,17 +6174,53 @@ fn an_inside_out_outer_shell_is_read_facing_out() {
     assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
 }
 
+fn spline_top_box_with_v_knots(nv: usize) -> p21::Exchange {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let top = w.s.lines().rfind(|l| l.contains("=PLANE(")).unwrap().to_string();
+    let id = top.split_once('=').unwrap().0;
+    let v_knots: Vec<String> = (0..nv).map(|j| real(j as f64 / (nv - 1) as f64)).collect();
+    let mut v_mults = vec!["1"; nv];
+    v_mults[0] = "2";
+    v_mults[nv - 1] = "2";
+    let rows: Vec<String> = [0.0_f64, 0.5, 1.0]
+        .into_iter()
+        .map(|x| {
+            let bump = if x == 0.5 { 0.05 } else { 0.0 };
+            let pts: Vec<String> = (0..nv)
+                .map(|j| {
+                    let y = j as f64 / (nv - 1) as f64;
+                    let z = 1.0 + bump * (4.0 * y * (1.0 - y));
+                    format!("#{}", w.pt([x, y, z]))
+                })
+                .collect();
+            format!("({})", pts.join(","))
+        })
+        .collect();
+    let spline = format!(
+        "{id}=B_SPLINE_SURFACE_WITH_KNOTS('',2,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),({}),(0.,1.),({}),.UNSPECIFIED.);",
+        rows.join(","),
+        v_mults.join(","),
+        v_knots.join(","),
+    );
+    w.s = w.s.replace(&top, &spline);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('many_knots',#{shell})"));
+    w.file(&[solid])
+}
+
 #[test]
 fn fast_shell_volume_positive_decides_outward_and_inward_solids_and_curved_shapes() {
-    // 1. Outward box far from origin: fast path decides positive without fallback.
+    // 1. Outward box far from origin: fast path decides positive during import without fallback.
     let mut w = W::default();
     let lo = [100_000.0, -200_000.0, 300_000.0];
     let hi = [100_010.0, -199_980.0, 300_030.0];
     let faces = box_faces(&mut w, lo, hi, BoxStyle::default(), &mut |_, _| Vec::new());
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('far_cube',#{shell})"));
+    let _ = crate::kernel::take_volume_sign_counts();
     let s = one_solid(&w.file(&[solid]));
-    assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 0), Some(true));
+    assert_eq!(crate::kernel::take_volume_sign_counts(), (1, 0), "outward box should bypass certified enclosure");
     assert!(!s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
 
     // Flipping every face's side turns the volume negative and is detected directly by fast path.
@@ -6195,7 +6231,7 @@ fn fast_shell_volume_positive_decides_outward_and_inward_solids_and_curved_shape
     }
     assert_eq!(crate::assembly::fast_shell_volume_positive(&inward, 0), Some(false));
 
-    // 2. Curved cylinder: outward and inside-out (#21738) both hit the fast path accurately.
+    // 2. Curved cylinder: outward and inside-out (#21738) both hit the fast path without fallback.
     let cyl_step = |inward_shell: bool| {
         let mut w = W::default();
         let c = cylinder(&mut w, [1.0, 2.0], 5.0, [0.0, 10.0]);
@@ -6214,14 +6250,24 @@ fn fast_shell_volume_positive_decides_outward_and_inward_solids_and_curved_shape
         w.file(&[solid])
     };
 
+    let _ = crate::kernel::take_volume_sign_counts();
     let out_cyl = one_solid(&cyl_step(false));
-    assert_eq!(crate::assembly::fast_shell_volume_positive(&out_cyl.brep, 0), Some(true));
+    assert_eq!(crate::kernel::take_volume_sign_counts(), (1, 0), "outward cylinder should bypass certified enclosure");
     assert!(!out_cyl.notes.iter().any(|n| n.contains("turned outward")), "{:?}", out_cyl.notes);
 
+    let _ = crate::kernel::take_volume_sign_counts();
     let in_cyl = one_solid(&cyl_step(true));
-    assert_eq!(crate::assembly::fast_shell_volume_positive(&in_cyl.brep, 0), Some(true));
+    assert_eq!(crate::kernel::take_volume_sign_counts(), (1, 0), "inward cylinder should bypass certified enclosure");
     assert!(in_cyl.notes.iter().any(|n| n.contains("turned outward")), "{:?}", in_cyl.notes);
     faces_away(&in_cyl.brep, 0, |p| [1.0, 2.0, p[2].clamp(1.0, 9.0)]);
+
+    // 3. Inconclusive fast-path shell (> MAX_V_KNOTS interior surface v-knots on a curved face)
+    // reaches the certified `shell_volume_positive` fallback during `one_solid` import.
+    let _ = crate::kernel::take_volume_sign_counts();
+    let fallback = one_solid(&spline_top_box_with_v_knots(68));
+    assert_eq!(crate::kernel::take_volume_sign_counts(), (1, 1), "inconclusive spline box should reach certified enclosure");
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&fallback.brep, 0), None);
+    assert!(!fallback.notes.iter().any(|n| n.contains("turned outward")), "{:?}", fallback.notes);
 }
 
 #[test]
@@ -6235,7 +6281,9 @@ fn fast_shell_volume_positive_decides_voids_in_multi_shell_solid() {
     let inner = closed_shell(&mut w, &inner);
     let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.T.)"));
     let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let _ = crate::kernel::take_volume_sign_counts();
     let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::take_volume_sign_counts(), (2, 0), "both outer shell and void should decide on fast path");
     assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 0), Some(true));
     assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 1), Some(false));
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
@@ -6248,12 +6296,11 @@ fn fast_shell_volume_positive_returns_none_on_inconclusive_or_degenerate_shells(
     let s = one_solid(&cube(BoxStyle::default()));
     assert_eq!(crate::assembly::fast_shell_volume_positive(&s.brep, 0), Some(true));
 
-    // 1. Tolerance larger than the box's dimensions makes gap flux dominate volume: inconclusive.
-    let mut huge_tol = s.brep.clone();
-    huge_tol.tolerance = 100.0;
-    assert_eq!(crate::assembly::fast_shell_volume_positive(&huge_tol, 0), None);
-    // Fallback to certified enclosure still certifies the true volume sign.
-    assert!(crate::kernel::shell_volume_positive(&huge_tol, 0).unwrap());
+    // 1. Curved face exceeding MAX_V_KNOTS is rejected by the fast path (None), while the
+    // certified kernel enclosure still certifies the true volume sign.
+    let many_knots = one_solid(&spline_top_box_with_v_knots(68));
+    assert_eq!(crate::assembly::fast_shell_volume_positive(&many_knots.brep, 0), None);
+    assert!(crate::kernel::shell_volume_positive(&many_knots.brep, 0).unwrap());
 
     // 2. Open shell (missing one face): unbalanced edges -> None.
     let mut open = s.brep.clone();

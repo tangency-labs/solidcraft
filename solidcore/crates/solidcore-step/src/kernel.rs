@@ -168,11 +168,37 @@ impl SurfaceEval {
     }
 }
 
-pub(crate) use crate::fast_volume::fast_shell_volume_positive;
+#[cfg(test)]
+thread_local! {
+    static VOLUME_SIGN_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_volume_sign_counts() -> (usize, usize) {
+    VOLUME_SIGN_COUNTS.with(|c| {
+        let counts = c.get();
+        c.set((0, 0));
+        counts
+    })
+}
+
+pub(crate) fn fast_shell_volume_positive(record: &solidcore_record::brep::Brep, shell: usize) -> Option<bool> {
+    #[cfg(test)]
+    VOLUME_SIGN_COUNTS.with(|c| {
+        let (fast, certified) = c.get();
+        c.set((fast.saturating_add(1), certified));
+    });
+    crate::fast_volume::fast_shell_volume_positive(record, shell)
+}
 
 /// The sign of one closed shell, certified by the kernel's volume enclosure.
 /// No numerical estimate decides a repaired shell's absolute direction.
 pub(crate) fn shell_volume_positive(record: &solidcore_record::brep::Brep, shell: usize) -> Result<bool, Error> {
+    #[cfg(test)]
+    VOLUME_SIGN_COUNTS.with(|c| {
+        let (fast, certified) = c.get();
+        c.set((fast, certified.saturating_add(1)));
+    });
     use solidcore::mass::enclosure::{VolumeSign, volume_sign};
     use solidcore_record::brep::Region;
 

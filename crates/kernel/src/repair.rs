@@ -344,6 +344,22 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     Ok((current, report))
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHECK_SOLID_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_check_solid_calls() -> usize {
+    CHECK_SOLID_CALLS.with(|c| c.replace(0))
+}
+
+fn check_solid_recorded(body: &Body) -> Option<std::result::Result<(), solidcore_ops::Error>> {
+    #[cfg(test)]
+    CHECK_SOLID_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    Some(body.ops_body()?.0.check_solid())
+}
+
 /// `body` with its one shell's faces turned over, when it is a closed solid inside out; `None` for
 /// anything else (an open part, a mesh, several shells, a solid facing out, one failing another
 /// test) and for any failure to turn it: that never stops the repair. A record whose closed shell
@@ -358,13 +374,13 @@ fn turned_outward(body: &Body) -> Option<Body> {
     if body.is_mesh() || body.is_surface() || r.shells.len() != 1 || r.faces.is_empty() || !r.edges.iter().all(|e| e.uses.len() >= 2) {
         return None;
     }
-    // Fast path (#24948): if the single closed shell's volume is already proved positive beyond
-    // conservative quadrature, gap, and rounding bounds, flipping its faces would yield a
-    // negative volume that can never pass `check_solid()`, so no certified check is needed.
+    // Fast path (#24948): if the single closed shell's volume is already proved positive by a
+    // certified interval enclosure, flipping its faces would yield a negative volume that can
+    // never pass `check_solid()`, so no certified check is needed.
     if solidcore_step::assembly::fast_shell_volume_positive(r, 0) == Some(true) {
         return None;
     }
-    let failed = body.ops_body()?.0.check_solid().err()?.not_solid_test()?;
+    let failed = check_solid_recorded(body)?.err()?.not_solid_test()?;
     if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
         return None;
     }
@@ -379,7 +395,7 @@ fn turned_outward(body: &Body) -> Option<Body> {
     // The edges' uses follow the faces' sides: canonical order walks them again.
     let record = record.canonical().ok()?.brep;
     let turned = Body::from_record(record).ok()?.with_color(body.color());
-    turned.ops_body()?.0.check_solid().ok()?;
+    check_solid_recorded(&turned)?.ok()?;
     Some(turned)
 }
 
@@ -896,18 +912,24 @@ mod tests {
         let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
         let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
         assert_eq!(solidcore_step::assembly::fast_shell_volume_positive(cyl.record(), 0), Some(true));
+        let _ = take_check_solid_calls();
         assert_eq!(repair(&cyl, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
+        assert_eq!(take_check_solid_calls(), 0, "fast positive result should skip check_solid() in turned_outward");
 
         let r = cyl.record();
         let all_turned: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, true)).collect();
         let inside_out = crate::surfaces::taken(&cyl, r, &all_turned).unwrap();
         assert_eq!(solidcore_step::assembly::fast_shell_volume_positive(inside_out.record(), 0), Some(false));
 
+        let _ = take_check_solid_calls();
         let (fixed, report) = repair(&inside_out, &opts).unwrap();
+        assert!(take_check_solid_calls() > 0, "inside-out solid should invoke check_solid() during repair");
         assert!(report.reoriented && report.changed(), "{report:?}");
         assert!((measure(&fixed).unwrap().volume - 250.0 * std::f64::consts::PI).abs() < 1e-4);
         assert_eq!(fixed.classify_point(Vec3::new(0.0, 0.0, 5.0)).unwrap(), crate::PointClass::Inside);
         assert_eq!(fixed.classify_point(Vec3::new(20.0, 0.0, 5.0)).unwrap(), crate::PointClass::Outside);
+        let _ = take_check_solid_calls();
         assert_eq!(repair(&fixed, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
+        assert_eq!(take_check_solid_calls(), 0, "reoriented solid should skip check_solid() in turned_outward");
     }
 }
