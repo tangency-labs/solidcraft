@@ -198,6 +198,10 @@ impl HeldCurve for LoopbackCurve {
     fn tangent(&self, t: f64) -> Option<[f64; 3]> {
         self.0.tangent(t).map(|p| [p.x, p.y, p.z])
     }
+
+    fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+        self.0.kind().to_held()
+    }
 }
 
 /// solidcore's display mesh as a held body's: the same triangles, edges and edge kinds.

@@ -690,6 +690,9 @@ mod tests {
         fn tangent(&self, t: f64) -> Option<[f64; 3]> {
             self.0.tangent(t).map(|p| [p.x, p.y, p.z])
         }
+        fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+            self.0.kind().to_held()
+        }
     }
 
     /// A held body's faces lie on the surfaces and planes its kernel gives, found by their ids in
@@ -721,6 +724,7 @@ mod tests {
                 if let (Some(h), Some(b)) = (h, b) {
                     let [t0, t1] = b.interval();
                     assert_eq!(h.interval(), [t0, t1], "{what}: edge {e}");
+                    assert_eq!(h.kind(), b.kind(), "{what}: edge {e}");
                     for k in 0..=8 {
                         let t = t0 + (t1 - t0) * f64::from(k) / 8.0;
                         assert_eq!(h.point(t), b.point(t), "{what}: edge {e} at {t}");
@@ -738,6 +742,11 @@ mod tests {
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
             assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
             assert_eq!(held.held_record_reads(), Some((false, 0)), "{what}");
+            // The circle an edge lies on is the same too (a straight edge's test for one reads
+            // the body's size, which the record gives when its kernel gives no box).
+            for e in 0..=body.edge_count() {
+                assert_eq!(crate::edge_circle(&held, e), crate::edge_circle(&body, e), "{what}: edge {e}");
+            }
         }
     }
 
