@@ -196,8 +196,9 @@ pub(super) fn record(feature: u64, line: &str, body: &str, ends: [Option<Plane>;
 /// line (which may lie inside the line), square at the body's own tip.
 fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Plane>; 2] {
     let finished = st.member_ends(rec.feature).iter().find(|e| e.body == rec.body).map(|e| e.ends);
-    // How far the body reaches along its line, from the line's start.
-    let levels = st.body(&rec.body).and_then(|b| kernel::levels_along(&b.body, &laid.plane).ok());
+    // How far the body reaches along its line, from the line's start: measured only for an end that needs it.
+    let levels = std::cell::OnceCell::new();
+    let levels = || *levels.get_or_init(|| st.body(&rec.body).and_then(|b| kernel::levels_along(&b.body, &laid.plane).ok()));
     let dir = laid.member.dir;
     let mut ends = rec.ends;
     for (k, (end, finished)) in ends.iter_mut().zip(finished.into_iter().flatten()).enumerate() {
@@ -207,7 +208,7 @@ fn current_ends(st: &ModelState, rec: &MemberRecord, laid: &Laid) -> [Option<Pla
         *end = match finished {
             EndCut::Square if !rec.line.contains('>') => None,
             EndCut::Plane { origin, normal } => Plane::from_normal(origin, -normal),
-            EndCut::Square | EndCut::Coped | EndCut::Fitted => levels.and_then(|[lo, hi]| {
+            EndCut::Square | EndCut::Coped | EndCut::Fitted => levels().and_then(|[lo, hi]| {
                 let (level, out) = if k == 0 { (lo, -dir) } else { (hi, dir) };
                 Plane::from_normal(laid.plane.origin + dir * level, out)
             }),
@@ -227,7 +228,9 @@ fn recut(laid: &Laid, current: &[Option<Plane>; 2], end: Plane, k: usize, body: 
         }
         Ok(t)
     };
-    if kernel::half_space(&body.body, &end, true)?.0.is_some() {
+    // Whether it reaches past the end decides between cutting and extending: no boolean where its box or vertices
+    // tell.
+    if kernel::reaches_past_plane(&body.body, &end, 1e-6)? {
         let (part, tool) = kernel::half_space(&body.body, &end, false)?;
         let part = part.ok_or_else(|| DocError::Invalid(format!("trimming leaves nothing of `{name}`")))?;
         let tool = crate::lineage::numbered_tool(tool);
