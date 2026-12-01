@@ -1245,6 +1245,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     symbols: ById<Symbol>,
     #[serde(default)]
+    placed_symbols: ById<PlacedSymbol>,
+    #[serde(default)]
     revisions: Arc<RevisionRecord>,
     #[serde(default)]
     sketches: Vec<Arc<SheetSketch>>,
@@ -1287,6 +1289,7 @@ impl DrawingWire<'_> {
             centre_marks: self.centre_marks,
             centre_lines: self.centre_lines,
             symbols: self.symbols,
+            placed_symbols: self.placed_symbols,
             revisions: self.revisions,
             sketches: self.sketches,
             fills: self.fills,
