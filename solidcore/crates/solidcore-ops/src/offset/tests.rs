@@ -5064,7 +5064,10 @@ mod drafts {
             let (b, top) = if cylinder {
                 (make_cylinder([0.0; 3], 20.0, 60.0).unwrap(), 60.0)
             } else {
-                (make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap(), 25.0)
+                (
+                    make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap(),
+                    25.0,
+                )
             };
             let rims: Vec<usize> = if cylinder {
                 vec![super::edge_at(&b, [0.0, -20.0, 60.0])]

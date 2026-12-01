@@ -2031,13 +2031,7 @@ impl OffsetFacesExecutive {
         // back on after
         let features = self.standing_features(k, b, faces, tol, StandsOn::Moved)?;
         if !features.is_empty() {
-            return self.move_without_features(
-                k,
-                b,
-                &features,
-                Move::By { distance, tol },
-                tol,
-            );
+            return self.move_without_features(k, b, &features, Move::By { distance, tol }, tol);
         }
 
         // 1. The blends that follow.
@@ -2390,7 +2384,8 @@ impl OffsetFacesExecutive {
                 MARK_MOVED
             };
             for f in crate::topology::brep::p1::faces(b, None)? {
-                if caps.contains(&f) && !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), stands_on)
+                if caps.contains(&f)
+                    && !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), stands_on)
                 {
                     return Err(self.refuse(
                         OffsetFacesRefusal::Unsupported,
