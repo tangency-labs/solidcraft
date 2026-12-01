@@ -478,6 +478,7 @@ sheet.tab                         a sketch region joined to a panel: crates/engi
 sketch.arc.tangent                2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.auto_constrain             2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.auto_constrain_from_datum  2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.blend_curve3d              3D sketch curve: tested in crates/engine/src/cmd/sketch_3d_frame_tests.rs and crates/sketch/src/wire_blend_tests.rs
 sketch.break                      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.break_link                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.brush_3d                   freehand 3D sketch strokes: tested in crates/ui-egui/tests/scenarios/brush_3d.json
