@@ -344,7 +344,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (needs thread: the tapped thread cut into the wall, the groove between its teeth, as solid.thread's modelled one; default false: listed only); ",
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
-            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited)",
+            "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
+            "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
         )),
     CommandSpec::new("solid.pipe", "Pipe", crate::checked!("solid.pipe", pipe)).begins_edit()
         .at("SOLID", "CREATE")
@@ -5540,6 +5541,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         Some(_) => Some(req_expr(cmd, p, "thread_depth")?),
     };
     let old_surface_start = p.get("old_surface_start").and_then(Value::as_bool).unwrap_or(false);
+    let mirror_outward = p.get("mirror_outward").and_then(Value::as_bool).unwrap_or(false);
     let modeled = p.get("modeled").and_then(Value::as_bool).unwrap_or(false);
     if modeled && thread.is_none() {
         return Err(bad(cmd, "`modeled` needs `thread` (a tapped hole)"));
@@ -5804,6 +5806,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             to: to.map(FacePick),
             references,
             old_surface_start,
+            mirror_outward,
             auto_thread_diameter,
             hardware,
             far,

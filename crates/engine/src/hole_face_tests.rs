@@ -1421,7 +1421,7 @@ fn a_hole_on_a_face_another_part_touches_drills_the_part_it_names() {
 
 /// #12066: a design saved with that hole's direction pointing into the Block (as older builds
 /// saved it) drills the Plate when it is opened: the direction is mirrored into the Plate's face,
-/// as format 18 does for one taken from a thin plate's far side.
+/// as a design saved before format 18 does for one taken from a thin plate's far side.
 #[test]
 fn a_saved_hole_turned_towards_a_touching_part_drills_its_own_part_when_opened() {
     let mut s = Session::default();
@@ -1430,6 +1430,7 @@ fn a_saved_hole_turned_towards_a_touching_part_drills_its_own_part_when_opened()
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let hole = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "H").unwrap();
     hole["direction"] = json!([1.0, 0.0, 0.0]);
+    saved["format"] = json!("solidcraft/17");
     let mut opened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert!((hole_direction(&opened, "H").x - 1.0).abs() < 1e-9, "the design keeps the direction it was saved with");
     assert_eq!(said(&opened, "H"), "");
@@ -1462,6 +1463,7 @@ fn a_hole_placed_on_another_parts_face_drills_its_own_part_behind_it() {
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let hole = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "H").unwrap();
     hole["direction"] = json!([0.0, 0.0, 1.0]);
+    saved["format"] = json!("solidcraft/17");
     let mut opened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert!(hole_direction(&opened, "H").z > 0.999);
     drilled_base_only(&mut opened);
@@ -2175,6 +2177,8 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
                 "name": "Hole",
             }),
         );
+        // The outward direction is mirrored only in a design saved before format 18.
+        let mut s = saved_before_format_18(&s);
         let vol = volume(&mut s);
         let msg = said(&s, "Hole");
         if (vol - remaining).abs() >= 1e-3 || msg.contains("the hole removes no material") {
@@ -2182,13 +2186,6 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
         }
     }
     assert!(bad.is_empty(), "{bad}");
-}
-
-/// What a hole refused or cut: `Err` when the command refused, else each body's volume loss.
-fn hole_cut(s: &mut Session, bodies: &[&str], hole: Value) -> Result<Vec<f64>, String> {
-    let before: Vec<f64> = bodies.iter().map(|b| body_volume(s, b)).collect();
-    s.execute("solid.hole", &hole).map_err(|e| e.to_string())?;
-    Ok(bodies.iter().zip(before).map(|(b, v)| v - body_volume(s, b)).collect())
 }
 
 /// A hole at a cone's apex, where the cone has no normal, with a block whose side face holds the
@@ -2216,7 +2213,11 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
         if let Some(d) = dir {
             hole["direction"] = json!(d);
         }
-        let cut = hole_cut(&mut s, &["Cone", "Under"], hole).unwrap_or_else(|e| panic!("direction {dir:?} refused: {e}"));
+        let before = [body_volume(&mut s, "Cone"), body_volume(&mut s, "Under")];
+        run(&mut s, "solid.hole", hole);
+        // An outward direction is mirrored only in a design saved before format 18.
+        let mut s = saved_before_format_18(&s);
+        let cut = [before[0] - body_volume(&mut s, "Cone"), before[1] - body_volume(&mut s, "Under")];
         if dir == Some([0.0, 0.0, 1.0]) {
             assert!(cut[0].abs() < 1e-6, "+Z leaves the cone alone: {cut:?}");
             assert!((cut[1] - std::f64::consts::PI * 0.125).abs() < 1e-3, "+Z cut {cut:?}");
@@ -2226,4 +2227,95 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
             assert!((volume(&mut s) - 300.2).abs() < 0.01, "301.80 - 1.60, direction {dir:?}");
         }
     }
+}
+
+// An explicit direction that points away from the face is kept in a design made now: the hole
+// drills where it says, and one that removes nothing says so. A design saved before format 18
+// still mirrors such a direction into the face, so it keeps the result it had.
+//
+// The part is a 20 x 20 x 10 box (volume 4000 mm³, top at z = 10). The hole is diameter 4
+// (radius 2), depth 5, at (10, 10, 10.01).
+
+const BOX_VOLUME: f64 = 4000.0;
+
+fn box_with_hole_going(direction: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10.01], "direction": direction, "diameter": 4, "depth": 5, "name": "Hole"}));
+    s
+}
+
+/// The design as an older build saved it: the same file, tagged format 17.
+fn saved_before_format_18(s: &Session) -> Session {
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/17");
+    Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap())
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// The bore a pre-18 design drills when the away-pointing direction is mirrored into the face:
+/// the cylinder of radius 2 and depth 5 below the top, pi 2^2 5 = 62.83 mm³ (the cylinder starts
+/// 0.01 above the face, so the bore is 5 mm deep from there, 4.99 mm of it in the part; the
+/// kernel measures the 0.01 as lying in the face's plane, within its tolerance, so the hole
+/// starts on the face and cuts the full 5 mm).
+fn bore() -> f64 {
+    pi() * 2.0 * 2.0 * 5.0
+}
+
+#[test]
+fn an_explicit_direction_away_from_the_face_drills_nothing_and_says_so() {
+    let mut s = box_with_hole_going([0.0, 0.0, 1.0]);
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "the hole drilled into the part: {}", volume(&mut s));
+    assert!(said(&s, "Hole").contains("no material"), "{}", said(&s, "Hole"));
+    let mut back = reopened(&s);
+    assert!((volume(&mut back) - BOX_VOLUME).abs() < 1e-6, "reopened: {}", volume(&mut back));
+    assert!(said(&back, "Hole").contains("no material"), "reopened: {}", said(&back, "Hole"));
+}
+
+/// A tilted direction away from the face is kept too. The bore starts on the face as a disc square
+/// to its axis, tilted 16.7 deg (tan = 0.3) from the face, so it dips under the face in a wedge:
+/// 2/3 r^3 tan = 2/3 * 8 * 0.3 = 1.6 mm³ is all it removes, not the 62.83 of the mirrored bore.
+#[test]
+fn a_tilted_direction_away_from_the_face_removes_only_the_wedge_under_its_start() {
+    let mut s = box_with_hole_going([0.3, 0.0, 1.0]);
+    let wedge = 2.0 / 3.0 * 8.0 * 0.3;
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - wedge).abs() < 0.02, "removed {cut}, expected {wedge}");
+    let mut back = reopened(&s);
+    assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6);
+}
+
+#[test]
+fn a_design_saved_before_format_18_still_mirrors_an_away_pointing_direction_into_the_face() {
+    for dir in [[0.0, 0.0, 1.0], [0.3, 0.0, 1.0]] {
+        let made_now = box_with_hole_going(dir);
+        let mut old = saved_before_format_18(&made_now);
+        let cut = BOX_VOLUME - volume(&mut old);
+        if dir[0] == 0.0 {
+            assert!((cut - bore()).abs() < 0.05, "direction {dir:?}: removed {cut}, expected {}", bore());
+        } else {
+            assert!(cut > 0.0, "direction {dir:?}: removed {cut}");
+        }
+        assert_eq!(said(&old, "Hole"), "", "direction {dir:?}");
+        // Saved in this build and opened again, it keeps that result.
+        let mut back = reopened(&old);
+        assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6, "direction {dir:?} reopened: {}", BOX_VOLUME - volume(&mut back));
+        let mut twice = reopened(&back);
+        assert!((BOX_VOLUME - volume(&mut twice) - cut).abs() < 1e-6, "direction {dir:?} reopened twice");
+    }
+}
+
+#[test]
+fn a_direction_into_the_part_drills_the_same_in_every_design() {
+    let mut s = box_with_hole_going([0.0, 0.0, -1.0]);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - bore()).abs() < 0.05, "removed {cut}, expected {}", bore());
+    assert_eq!(said(&s, "Hole"), "");
+    let mut old = saved_before_format_18(&s);
+    assert!((BOX_VOLUME - volume(&mut old) - cut).abs() < 1e-6);
+    let mut back = reopened(&s);
+    assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6);
 }

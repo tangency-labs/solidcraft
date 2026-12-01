@@ -11426,7 +11426,15 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
     first.filter(|(d, _, _)| *d <= reach).map(|(_, n, _)| -n)
 }
 
-/// A hole placed on a face drills into the material: when its direction leaves every face it
+/// Whether a hole mirrors a direction that leaves its face: only a design saved before an
+/// explicit direction was kept marks its holes so (`mirror_outward`, see
+/// `format/pending/hole-keeps-explicit-direction.rs`). In any other design the direction stands,
+/// and a hole it sends away from the part removes nothing and says so.
+fn hole_mirrors_outward(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Hole { mirror_outward: true, .. })
+}
+
+/// A hole marked `mirror_outward` drills into the material: when its direction leaves every face it
 /// starts on (as designs saved before format 18 can say: their direction was taken from any face
 /// whose plane passed near the point, such as the other side of a thin plate or a face of another
 /// body at the same height), it is mirrored in the face it starts on, so it goes in at the same
@@ -11434,7 +11442,10 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// the hole's own bodies (`scope`, see [`hole_drill_scope`]) pass through the spot, only they
 /// count: a hole that names the plate it drills, saved with the direction into a body touching
 /// the plate there, drills the plate (#12066).
-fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
+fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mirror: bool) -> Result<Vec3> {
+    if !mirror {
+        return Ok(dir);
+    }
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let tol = size * 1e-5;
     // The face's own outward normal, not a display facet. A revolved face's mesh is a coarse
@@ -13053,7 +13064,7 @@ pub(crate) fn hole_spots<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st:
             let dir = self::direction(vals, direction, "direction")?;
             let at = hole_start(st, f, single_hole_position(vals, st, position, at, points)?, dir);
             let at = with_references(vals, st, f, at, dir, true)?;
-            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f))?;
+            let dir = hole_dir_into_face(st, at, dir, hole_drill_scope(f), hole_mirrors_outward(f))?;
             return Ok((vec![HoleSpot { at: hole_start(st, f, at, dir), point: None }], dir));
         }
     };
@@ -13147,7 +13158,10 @@ fn hole_spots_raw<'a>(
                 Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
                 None => with_references(vals, st, f, p, dir, false)?,
             };
-            Ok((vec![HoleSpot { at: p, point: None }], hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f))?))
+            Ok((
+                vec![HoleSpot { at: p, point: None }],
+                hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f), hole_mirrors_outward(f))?,
+            ))
         }
     }
 }

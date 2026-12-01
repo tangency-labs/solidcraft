@@ -10709,6 +10709,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             // Not in the Hole window yet: an edit keeps it (`timeline.redefine`).
             thread_class: _,
             old_surface_start: _,
+            mirror_outward: _,
             auto_thread_diameter,
             // A hole with hardware is edited in the Hardware window (above).
             hardware: _,

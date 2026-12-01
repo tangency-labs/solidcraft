@@ -3525,6 +3525,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
+    // A hole saved before an explicit direction was kept still mirrors one that leaves its face.
+    if let FeatureKind::Hole { mirror_outward: true, .. } = &old.kind
+        && cid == "solid.hole"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("mirror_outward").or_insert_with(|| json!(true));
+    }
     // The Hole window sends no tolerance class: an edit that gives none keeps the hole's while its
     // new thread takes it, and drops it with a size that doesn't (#16336).
     if let FeatureKind::Hole { thread_class: Some(class), .. } = &old.kind
