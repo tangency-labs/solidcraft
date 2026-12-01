@@ -296,7 +296,7 @@ fn a_pole_across_a_closed_spline_s_end_has_the_limit_normal_between_its_corners(
 /// normal from every direction, keep their layout.
 #[test]
 fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
-    use solidcore_ops::{make_cone, make_sphere};
+    use solidcore_ops::make_cone;
 
     let (r, h) = (10.0f64, 20.0f64);
     let size = 40.0;
@@ -308,6 +308,8 @@ fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
         Ok(p) => p,
         Err(e) => panic!("{e}"),
     };
+    // No pole rules: a GPU evaluator takes the plan as it is.
+    assert!(p.faces.iter().all(|f| f.poles.is_empty()), "pole nodes");
     let (m, refused) = p.evaluate();
     assert!(refused.is_empty(), "{refused:?}");
     let apex = |i: u32| {
@@ -339,19 +341,6 @@ fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
     assert!(
         worst < 0.5f64.to_radians(),
         "{worst:e} rad off the cone's normal"
-    );
-
-    let record = match make_sphere([0.0, 0.0, 0.0], 10.0).and_then(|b| b.to_record()) {
-        Ok((record, _)) => record,
-        Err(e) => panic!("{e:?}"),
-    };
-    let (p, _) = match plan(&record, &MeshTolerance::display_of(size), size) {
-        Ok(p) => p,
-        Err(e) => panic!("{e}"),
-    };
-    assert!(
-        p.faces.iter().all(|f| f.poles.is_empty()),
-        "a sphere's pole split"
     );
 }
 
