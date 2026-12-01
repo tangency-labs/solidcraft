@@ -10,5 +10,65 @@
     "ui.chamfer_start_offset": "Start Offset",
     "ui.chamfer_transition_length": "Transition Length",
     "ui.chamfer_variable_distance": "Variable Distance"
+  },
+  "ar": {
+    "ui.chamfer_add_profile_point": "إضافة نقطة مقطع",
+    "ui.chamfer_automatic_transition": "تلقائي",
+    "ui.chamfer_distances": "المسافات",
+    "ui.chamfer_duplicate_positions": "يجب أن تكون لنقاط المقطع مواضع مختلفة.",
+    "ui.chamfer_end_offset": "إزاحة النهاية",
+    "ui.chamfer_mid": "المنتصف",
+    "ui.chamfer_pick_one_edge": "اختر حافة مستقيمة واحدة للشطف المتغير.",
+    "ui.chamfer_start_offset": "إزاحة البداية",
+    "ui.chamfer_transition_length": "طول الانتقال",
+    "ui.chamfer_variable_distance": "مسافة متغيرة"
+  },
+  "he": {
+    "ui.chamfer_add_profile_point": "הוסף נקודת פרופיל",
+    "ui.chamfer_automatic_transition": "אוטומטי",
+    "ui.chamfer_distances": "מרחקים",
+    "ui.chamfer_duplicate_positions": "לנקודות הפרופיל חייבים להיות מיקומים שונים.",
+    "ui.chamfer_end_offset": "היסט סוף",
+    "ui.chamfer_mid": "אמצע",
+    "ui.chamfer_pick_one_edge": "בחר קצה ישר אחד לפאזה משתנה.",
+    "ui.chamfer_start_offset": "היסט התחלה",
+    "ui.chamfer_transition_length": "אורך מעבר",
+    "ui.chamfer_variable_distance": "מרחק משתנה"
+  },
+  "ja": {
+    "ui.chamfer_add_profile_point": "プロファイル点を追加",
+    "ui.chamfer_automatic_transition": "自動",
+    "ui.chamfer_distances": "距離",
+    "ui.chamfer_duplicate_positions": "プロファイル点はそれぞれ異なる位置にする必要があります。",
+    "ui.chamfer_end_offset": "終端オフセット",
+    "ui.chamfer_mid": "中間",
+    "ui.chamfer_pick_one_edge": "可変面取りには直線エッジを1本選択してください。",
+    "ui.chamfer_start_offset": "開始オフセット",
+    "ui.chamfer_transition_length": "遷移長さ",
+    "ui.chamfer_variable_distance": "可変距離"
+  },
+  "vi": {
+    "ui.chamfer_add_profile_point": "Thêm điểm biên dạng",
+    "ui.chamfer_automatic_transition": "Tự động",
+    "ui.chamfer_distances": "Khoảng cách",
+    "ui.chamfer_duplicate_positions": "Các điểm biên dạng phải có vị trí khác nhau.",
+    "ui.chamfer_end_offset": "Khoảng dời cuối",
+    "ui.chamfer_mid": "Giữa",
+    "ui.chamfer_pick_one_edge": "Chọn một cạnh thẳng để vát mép thay đổi.",
+    "ui.chamfer_start_offset": "Khoảng dời đầu",
+    "ui.chamfer_transition_length": "Chiều dài chuyển tiếp",
+    "ui.chamfer_variable_distance": "Khoảng cách thay đổi"
+  },
+  "zh": {
+    "ui.chamfer_add_profile_point": "添加轮廓点",
+    "ui.chamfer_automatic_transition": "自动",
+    "ui.chamfer_distances": "距离",
+    "ui.chamfer_duplicate_positions": "轮廓点的位置必须各不相同。",
+    "ui.chamfer_end_offset": "末端偏移",
+    "ui.chamfer_mid": "中间",
+    "ui.chamfer_pick_one_edge": "请为可变倒角选择一条直边。",
+    "ui.chamfer_start_offset": "起始偏移",
+    "ui.chamfer_transition_length": "过渡长度",
+    "ui.chamfer_variable_distance": "可变距离"
   }
 }
