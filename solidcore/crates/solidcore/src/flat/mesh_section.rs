@@ -99,14 +99,12 @@ impl Buckets {
     fn new(points: &[[f64; 3]], triangles: &[[usize; 3]], i: usize, lo: f64, hi: f64) -> Self {
         let n = triangles.len();
         let root = n.isqrt();
-        let ceil = if root.saturating_mul(root) < n { root + 1 } else { root };
-        let want = if ceil == 0 {
-            1
-        } else if ceil > MAX_SLABS {
-            MAX_SLABS
+        let want = if root.saturating_mul(root) < n {
+            root + 1
         } else {
-            ceil
-        };
+            root
+        }
+        .clamp(1, MAX_SLABS);
         let width = (hi - lo) / want as f64;
         // a mesh flat along the axis (or empty) gets one slab
         let (count, width) = if width > 0.0 && width.is_finite() {
