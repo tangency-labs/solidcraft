@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "type: mate|flush|distance|concentric|insert|parallel|perpendicular|angle|tangent|point_on_axis|center (a between-faces reference midway between two faces); a, b: references, as joint.create's \
          origins (a planar face or a datum plane for a plane, a round face, circle or axis for an axis, a point; b moves); offset?: the gap (mm or an expression; needed for distance); \
-         angle?: deg or an expression (needed for angle); flip?: turn b over; lock_rotation?: for concentric mates, keep the current twist and allow only axial sliding; name? (default: the rule and a number, Mate1); quiet?. \
+         angle?: deg or an expression (needed for angle); flip?: turn b over; lock_rotation?: for concentric mates, keep the current twist and allow only axial sliding; rigid_subassemblies?: anchor picked child geometry to its containing subassembly so it moves as one unit; name? (default: the rule and a number, Mate1); quiet?. \
          Kept as a joint of the kind the rule needs (mate, flush and center planar, distance planar or point on plane, concentric cylindrical, \
          insert revolute, tangent line on plane, point on axis point on line), made where the parts are, so b moves no further than the \
          rule needs → joint, name, dof, conflicts, fixed as joint.create",
@@ -309,6 +309,23 @@ fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, Stri
 }
 
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.
+/// Anchor a selected child reference to the enclosing placement so the whole subassembly moves as one.
+fn anchor_to_subassembly(s: &Session, value: Option<&Value>, origin: &mut JointOrigin) {
+    let Some(path) = value.and_then(|v| v.get("path")).and_then(Value::as_array) else { return };
+    let Some(path) = path.iter().map(Value::as_u64).collect::<Option<Vec<_>>>() else { return };
+    if path.last() != Some(&origin.part()) || s.occurrence_placement(&path).is_err() {
+        return;
+    }
+    let scope = s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(s.active_component));
+    let Some([target, child, rest @ ..]) = path.strip_prefix(scope.as_slice()) else { return };
+    // A shared copy of the active parent has no single unambiguous child placement to anchor to.
+    if !scope.is_empty() && scope != s.doc.first_path(s.active_component) {
+        return;
+    }
+    origin.occurrence = *target;
+    origin.inside = std::iter::once(*child).chain(rest.iter().copied()).collect();
+}
+
 fn default_name(s: &Session, c: Constraint) -> String {
     let word = c.name().replace('_', " ");
     let mut label = word.clone();
@@ -327,8 +344,12 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if lock_rotation && c != Constraint::Concentric {
         return Err(bad(cmd, "lock_rotation requires a concentric mate"));
     }
-    let a = origin_param(s, p.get("a"), cmd)?;
-    let b = origin_param(s, p.get("b"), cmd)?;
+    let mut a = origin_param(s, p.get("a"), cmd)?;
+    let mut b = origin_param(s, p.get("b"), cmd)?;
+    if bool_(p, "rigid_subassemblies") == Some(true) {
+        anchor_to_subassembly(s, p.get("a"), &mut a);
+        anchor_to_subassembly(s, p.get("b"), &mut b);
+    }
     // The numbers are read before the references are checked, in the order the contract reads them.
     for (key, angle) in [("offset", false), ("angle", true)] {
         if let Some(v) = p.get(key) {
