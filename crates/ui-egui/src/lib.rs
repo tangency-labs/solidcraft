@@ -5152,6 +5152,7 @@ impl SolveApp {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         panel_runtime::tick_app(self, ctx);
         render_ui::focus_shortcut(self, ctx);
+        sketch_modify_ui::tab_between_picks(self, ctx);
         // Sleep/wake often skips frames without a device-lost signal; refresh egui GPU textures
         // when the frame clock jumps so the chrome is not stuck blank (#8749).
         let frame_time = ctx.input(|i| i.time);
