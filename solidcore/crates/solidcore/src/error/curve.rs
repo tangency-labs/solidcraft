@@ -1290,9 +1290,15 @@ mod tests {
     fn curve_causes_have_their_class_whatever_their_status() {
         crate::error::tests::assert_kind_of_cause(&[
             (CurveFailure::Failed("x"), ErrorKind::Failed),
+            (CurveFailure::InfiniteTangent { t: 0.25 }, ErrorKind::Failed),
             (CurveFailure::Missing("x"), ErrorKind::Missing),
+            (
+                CurveFailure::PointOnCurveWhenMaximising { t: 0.25 },
+                ErrorKind::Failed,
+            ),
             (CurveFailure::SingleLinearCurve, ErrorKind::Failed),
             (CurveFailure::ZeroDirection("x"), ErrorKind::InvalidInput),
+            (CurveFailure::ZeroTangent { t: 0.25 }, ErrorKind::Failed),
         ]);
     }
 

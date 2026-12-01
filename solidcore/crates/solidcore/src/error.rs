@@ -2347,6 +2347,18 @@ mod tests {
         }
     }
 
+    /// A stage failure described by a phrase ([`Reason::Failed`]) is of kind `Failed`
+    /// whatever status it is recorded with, as every other cause: a failure's kind is a
+    /// function of its cause alone. Its one library constructor,
+    /// [`SolidError::failed_after`], records `SM_ERR`, whose kind is `Failed`.
+    #[test]
+    fn a_stage_failure_has_its_kind_whatever_its_status() {
+        assert_kind_of_cause(&[(Reason::Failed("a stage failed"), ErrorKind::Failed)]);
+        let after = SolidError::failed_after("op", "a stage failed", SolidError::sm_err("in"));
+        assert_eq!(after.kind(), ErrorKind::Failed);
+        assert_eq!(after.sm_status(), Some(SM_ERR));
+    }
+
     #[test]
     fn native_failures_keep_upstream_statuses_and_propagate_port_errors() {
         assert_eq!(native_failure(Ok(3)), Ok(Some(3)));

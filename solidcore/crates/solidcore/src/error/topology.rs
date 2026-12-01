@@ -2024,6 +2024,13 @@ mod tests {
             (TopologyFailure::Inconsistent("x"), ErrorKind::Failed),
             (TopologyFailure::InvalidValue("x"), ErrorKind::InvalidInput),
             (TopologyFailure::IsoLineNotMade, ErrorKind::Failed),
+            (
+                TopologyFailure::JoinedVertexReaches {
+                    needed: 1e-3,
+                    fits_below: Some(1e-4),
+                },
+                ErrorKind::Failed,
+            ),
             (TopologyFailure::LoopSplitFaceEarly, ErrorKind::Failed),
             (TopologyFailure::LoopSplitNoFace, ErrorKind::Failed),
             (TopologyFailure::MergedGroupNotOneFace, ErrorKind::Failed),
@@ -2058,6 +2065,7 @@ mod tests {
             (TopologyFailure::SteppedOffFace, ErrorKind::Failed),
             (TopologyFailure::SteppedOutsideUvDomain, ErrorKind::Failed),
             (TopologyFailure::TestVectorZero, ErrorKind::Failed),
+            (TopologyFailure::TouchPointNotClassified, ErrorKind::Failed),
             (TopologyFailure::TrimBoundaryNotBuilt, ErrorKind::Failed),
             (TopologyFailure::UvTrimCurveNotMade, ErrorKind::Missing),
             (TopologyFailure::UvTrimCurvesNotMade, ErrorKind::Failed),
