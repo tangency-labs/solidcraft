@@ -1,0 +1,685 @@
+//! End-to-end integration tests for `solidcraft-cli serve`.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-test-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.0.as_mut() {
+            Some(c) => c.try_wait(),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| panic!("not JSON ({e}): {:?}", self.text()))
+    }
+}
+
+fn send_raw(addr: SocketAddr, request: &[u8]) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    stream.write_all(request).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    let status = status_line.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+    let mut headers = Vec::new();
+    let mut content_length = None::<usize>;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        let (k, v) = trimmed.split_once(':').unwrap();
+        let v = v.trim().to_string();
+        if k.eq_ignore_ascii_case("content-length") {
+            content_length = Some(v.parse().unwrap());
+        }
+        headers.push((k.to_ascii_lowercase(), v));
+    }
+    let body = match content_length {
+        Some(len) => {
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                reader.read_exact(&mut buf).unwrap();
+            }
+            buf
+        }
+        None => Vec::new(),
+    };
+    HttpResponse { status, headers, body }
+}
+
+fn http_get(addr: SocketAddr, path: &str, token: Option<&str>, extra_headers: &[(&str, &str)]) -> HttpResponse {
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    send_raw(addr, req.as_bytes())
+}
+
+fn http_post_json(addr: SocketAddr, path: &str, token: Option<&str>, body: &Value, extra_headers: &[(&str, &str)]) -> HttpResponse {
+    let payload = body.to_string();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&payload);
+    send_raw(addr, req.as_bytes())
+}
+
+fn wait_for_listening_addr(stderr_path: &Path, child: &mut ChildGuard) -> SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(stderr_path)
+            && let Some(rest) = text.split("listening on http://").nth(1)
+            && let Some(host_port) = rest.split_whitespace().next()
+            && let Ok(addr) = host_port.parse::<SocketAddr>()
+        {
+            return addr;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = std::fs::read_to_string(stderr_path).unwrap_or_default();
+            panic!("solidcraft-cli serve exited early with {status}: {stderr}");
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for listening URL in {}", stderr_path.display());
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn spawn_serve(dir: &TempDir, args: &[&str], env: &[(&str, Option<&str>)]) -> (ChildGuard, SocketAddr, PathBuf) {
+    let stderr_path = dir.path().join("serve.stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
+    cmd.arg("serve")
+        .args(args)
+        .env("SOLIDCRAFT_GPU", "cpu")
+        .env_remove("SOLIDCRAFT_SERVE_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file));
+    for (k, v) in env {
+        match v {
+            Some(val) => {
+                cmd.env(k, val);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
+    }
+    let child = cmd.spawn().unwrap();
+    let mut guard = ChildGuard::new(child);
+    let addr = wait_for_listening_addr(&stderr_path, &mut guard);
+    (guard, addr, stderr_path)
+}
+
+fn open_sse(addr: SocketAddr, token: Option<&str>) -> BufReader<TcpStream> {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut req = format!("GET /api/v1/events HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n");
+    if let Some(t) = token {
+        req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    assert!(status_line.contains("200"), "SSE status: {status_line}");
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line.trim_end_matches(['\r', '\n']).is_empty() {
+            break;
+        }
+    }
+    reader
+}
+
+fn read_next_sse_event(reader: &mut BufReader<TcpStream>) -> (String, Value) {
+    let mut event_name = None::<String>;
+    let mut data_lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "SSE stream closed before event");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if let Some(ev) = event_name.take() {
+                let joined = data_lines.join("\n");
+                let val = serde_json::from_str(&joined).unwrap_or_else(|e| panic!("bad SSE JSON ({e}): {joined}"));
+                return (ev, val);
+            }
+            data_lines.clear();
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            event_name = Some(ev.trim().to_string());
+        } else if let Some(d) = trimmed.strip_prefix("data:") {
+            data_lines.push(d.trim_start().to_string());
+        }
+    }
+}
+
+fn wait_for_event(reader: &mut BufReader<TcpStream>, target_event: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for SSE `{target_event}`");
+        let (ev, data) = read_next_sse_event(reader);
+        if ev == target_event {
+            return data;
+        }
+    }
+}
+
+#[test]
+fn cli_error_cases_refuse_invalid_flags_and_insecure_tokens() {
+    let dir = TempDir::new("cli-errors");
+
+    // --token flag is strictly refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["serve", "--token", "0123456789abcdef0123456789abcdef"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--token is not allowed"));
+
+    // --no-token on non-loopback address is refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["serve", "--listen", "0.0.0.0:8787", "--no-token"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
+
+    // Missing token without --no-token is refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env_remove("SOLIDCRAFT_SERVE_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SOLIDCRAFT_SERVE_TOKEN"));
+
+    // Short token (< 32 chars) in --token-file is refused.
+    let short_file = dir.path().join("short.token");
+    std::fs::write(&short_file, "too-short-token\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--token-file"])
+        .arg(&short_file)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("32"));
+
+    // Short token in SOLIDCRAFT_SERVE_TOKEN is refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env("SOLIDCRAFT_SERVE_TOKEN", "short-env-token")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("32"));
+
+    // --token-file and --no-token together refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["serve", "--no-token", "--token-file"]).arg(&short_file).output().unwrap();
+    assert!(!out.status.success());
+
+    // --api-url without --api-model refused.
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["serve", "--no-token", "--api-url", "http://127.0.0.1:11434/v1"]).output().unwrap();
+    assert!(!out.status.success());
+
+    // --agent-cmd combined with --api-url refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .args(["serve", "--no-token", "--agent-cmd", "echo", "--api-url", "http://127.0.0.1:11434/v1", "--api-model", "test"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
+fn serve_auth_health_viewer_and_cors_origin_checks() {
+    let dir = TempDir::new("auth");
+    let token_path = dir.path().join("serve.token");
+    let token = "serve-bearer-token-0123456789abcdef012345";
+    std::fs::write(&token_path, format!("{token}\n")).unwrap();
+
+    let (_guard, addr, stderr_path) = spawn_serve(
+        &dir,
+        &["--listen", "127.0.0.1:0", "--token-file", token_path.to_str().unwrap(), "--allow-origin", "https://viewer.example"],
+        &[],
+    );
+
+    // GET / and GET /api/v1/health require no token.
+    let root = http_get(addr, "/", None, &[]);
+    assert_eq!(root.status, 200);
+    assert!(root.header("content-type").unwrap().contains("text/html"));
+    assert!(root.text().contains("SolidCraft"));
+
+    let health = http_get(addr, "/api/v1/health", None, &[]);
+    assert_eq!(health.status, 200);
+    assert_eq!(health.json(), json!({"ok": true}));
+
+    // Protected endpoints require Bearer token.
+    for path in ["/api/v1/state", "/api/v1/scene", "/api/v1/snapshot", "/api/v1/chat/history", "/api/v1/events"] {
+        assert_eq!(http_get(addr, path, None, &[]).status, 401, "{path} without token");
+        assert_eq!(http_get(addr, path, Some("wrong-token-0123456789abcdef0123456789"), &[]).status, 401, "{path} with wrong token");
+    }
+    assert_eq!(http_post_json(addr, "/api/v1/execute", None, &json!({"command": "file.new"}), &[]).status, 401);
+    assert_eq!(http_post_json(addr, "/mcp", None, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}), &[]).status, 401);
+
+    // Valid token works.
+    let state = http_get(addr, "/api/v1/state", Some(token), &[]);
+    assert_eq!(state.status, 200);
+    let state_json = state.json();
+    assert_eq!(state_json["auth_required"], true);
+    assert_eq!(state_json["agent"]["mode"], "direct");
+
+    // Non-allowed Origin rejected with 403; allowed Origin passes with CORS headers.
+    assert_eq!(http_get(addr, "/api/v1/state", Some(token), &[("Origin", "https://evil.example")]).status, 403);
+    let allowed = http_get(addr, "/api/v1/state", Some(token), &[("Origin", "https://viewer.example")]);
+    assert_eq!(allowed.status, 200);
+    assert_eq!(allowed.header("access-control-allow-origin"), Some("https://viewer.example"));
+
+    // Token must never appear in stderr.
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(!stderr.contains(token), "token leaked to stderr: {stderr}");
+}
+
+#[test]
+fn serve_no_token_loopback_state_scene_etag_snapshot_and_execute() {
+    let dir = TempDir::new("scene-snap");
+    let (_guard, addr, _) = spawn_serve(&dir, &["--listen", "127.0.0.1:0", "--no-token"], &[]);
+
+    let mut sse = open_sse(addr, None);
+
+    let initial_state = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(initial_state["auth_required"], false);
+    assert_eq!(initial_state["revision"], 1);
+    assert_eq!(initial_state["bodies"].as_array().unwrap().len(), 0);
+
+    // Execute solid.box via POST /api/v1/execute.
+    let exec_resp =
+        http_post_json(addr, "/api/v1/execute", None, &json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}}), &[]);
+    assert_eq!(exec_resp.status, 200, "{}", exec_resp.text());
+    let exec_json = exec_resp.json();
+    assert_eq!(exec_json["revision"], 2);
+
+    // SSE emits revision event.
+    let rev_ev = wait_for_event(&mut sse, "revision");
+    assert_eq!(rev_ev["revision"], 2);
+
+    // State reflects the box, feature, and bounds.
+    let state = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state["revision"], 2);
+    assert_eq!(state["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(state["bodies"][0]["bounds"]["max"], json!([30.0, 20.0, 10.0]));
+    assert_eq!(state["features"].as_array().unwrap().len(), 1);
+    assert_eq!(state["features"][0]["kind"], "BoxFeature");
+
+    // Scene returns mesh buffers and ETag "rev-2".
+    let scene_resp = http_get(addr, "/api/v1/scene", None, &[]);
+    assert_eq!(scene_resp.status, 200);
+    assert_eq!(scene_resp.header("etag"), Some("\"rev-2\""));
+    let scene = scene_resp.json();
+    assert_eq!(scene["revision"], 2);
+    assert_eq!(scene["bodies"].as_array().unwrap().len(), 1);
+    assert!(!scene["bodies"][0]["positions"].as_array().unwrap().is_empty());
+    assert!(!scene["bodies"][0]["normals"].as_array().unwrap().is_empty());
+    assert!(!scene["bodies"][0]["indices"].as_array().unwrap().is_empty());
+    assert!(!scene["bodies"][0]["edges"].as_array().unwrap().is_empty());
+
+    // If-None-Match returns 304 Not Modified.
+    let not_mod = http_get(addr, "/api/v1/scene", None, &[("If-None-Match", "\"rev-2\"")]);
+    assert_eq!(not_mod.status, 304);
+    assert_eq!(not_mod.header("etag"), Some("\"rev-2\""));
+    assert!(not_mod.body.is_empty());
+
+    // Snapshot returns valid PNG bytes.
+    let snap = http_get(addr, "/api/v1/snapshot?width=320&height=240&view=iso", None, &[]);
+    assert_eq!(snap.status, 200, "{}", snap.text());
+    assert_eq!(snap.header("content-type"), Some("image/png"));
+    assert!(snap.body.starts_with(b"\x89PNG\r\n\x1a\n"), "missing PNG magic header");
+
+    // Snapshot with yaw/pitch/distance/target also succeeds.
+    let snap_cam = http_get(addr, "/api/v1/snapshot?width=200&height=150&yaw=0.5&pitch=0.3&distance=120&tx=15&ty=10&tz=5", None, &[]);
+    assert_eq!(snap_cam.status, 200);
+    assert!(snap_cam.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Invalid snapshot dimensions return 400; unknown route returns 404; wrong method returns 405.
+    assert_eq!(http_get(addr, "/api/v1/snapshot?width=4", None, &[]).status, 400);
+    assert_eq!(http_get(addr, "/api/v1/does-not-exist", None, &[]).status, 404);
+    assert_eq!(http_post_json(addr, "/api/v1/state", None, &json!({}), &[]).status, 405);
+
+    // Adding a parameter populates `parameters` in `/api/v1/state`.
+    let add_param = http_post_json(
+        addr,
+        "/api/v1/execute",
+        None,
+        &json!({"command": "parameters.add", "params": {"name": "wall_t", "expression": "4.5 mm"}}),
+        &[],
+    );
+    assert_eq!(add_param.status, 200);
+    let state_param = http_get(addr, "/api/v1/state", None, &[]).json();
+    let params = state_param["parameters"].as_array().unwrap();
+    assert!(params.iter().any(|p| p["name"] == "wall_t" && p["expr"] == "4.5 mm" && p["value"] == 4.5), "{params:?}");
+}
+
+#[test]
+fn serve_direct_chat_history_approval_stop_and_mcp_sync() {
+    let dir = TempDir::new("chat-mcp");
+    let token = "direct-mode-env-token-0123456789abcdef01";
+    let (_guard, addr, _) = spawn_serve(&dir, &["--listen", "127.0.0.1:0"], &[("SOLIDCRAFT_SERVE_TOKEN", Some(token))]);
+
+    let mut sse = open_sse(addr, Some(token));
+
+    // 1. Direct mode natural command: `box 30 20 10`.
+    let chat1 = http_post_json(addr, "/api/v1/chat", Some(token), &json!({"message": "box 30 20 10"}), &[]);
+    assert_eq!(chat1.status, 202);
+    assert!(chat1.json()["turn_id"].is_string());
+
+    let rev_ev = wait_for_event(&mut sse, "revision");
+    assert_eq!(rev_ev["revision"], 2);
+    let done1 = wait_for_event(&mut sse, "agent_done");
+    assert_eq!(done1["turn_id"], chat1.json()["turn_id"]);
+
+    // 2. Direct mode `/help` and `/inspect`.
+    let help_chat = http_post_json(addr, "/api/v1/chat", Some(token), &json!({"message": "/help"}), &[]);
+    assert_eq!(help_chat.status, 202);
+    let done_help = wait_for_event(&mut sse, "agent_done");
+    assert!(done_help["text"].as_str().unwrap().contains("/cmd"));
+
+    // 3. Approval flow (`approval: "ask"`): requires approve before executing.
+    let ask_chat = http_post_json(
+        addr,
+        "/api/v1/chat",
+        Some(token),
+        &json!({"message": "/cmd solid.cylinder {\"diameter\": 10, \"height\": 25}", "approval": "ask"}),
+        &[],
+    );
+    assert_eq!(ask_chat.status, 202);
+    let appr_ev = wait_for_event(&mut sse, "agent_approval");
+    let appr_id = appr_ev["id"].as_str().unwrap().to_string();
+
+    let hist_pending = http_get(addr, "/api/v1/chat/history", Some(token), &[]).json();
+    assert_eq!(hist_pending["pending_approvals"].as_array().unwrap().len(), 1);
+
+    let approve_resp = http_post_json(addr, "/api/v1/chat/approve", Some(token), &json!({"id": appr_id, "allow": true}), &[]);
+    assert_eq!(approve_resp.status, 200);
+    assert_eq!(approve_resp.json(), json!({"ok": true}));
+
+    let rev_after_appr = wait_for_event(&mut sse, "revision");
+    assert_eq!(rev_after_appr["revision"], 3);
+    let _ = wait_for_event(&mut sse, "agent_done");
+
+    // 4. Denial flow (`allow: false`) leaves revision unchanged.
+    let deny_chat = http_post_json(addr, "/api/v1/chat", Some(token), &json!({"message": "cube 10", "approval": "ask"}), &[]);
+    assert_eq!(deny_chat.status, 202);
+    let appr_deny = wait_for_event(&mut sse, "agent_approval");
+    let deny_id = appr_deny["id"].as_str().unwrap().to_string();
+    assert_eq!(http_post_json(addr, "/api/v1/chat/approve", Some(token), &json!({"id": deny_id, "allow": false}), &[]).status, 200);
+    let _ = wait_for_event(&mut sse, "agent_done");
+    assert_eq!(http_get(addr, "/api/v1/state", Some(token), &[]).json()["revision"], 3);
+
+    // 5. Stop flow cancels pending approval turn.
+    let stop_chat = http_post_json(addr, "/api/v1/chat", Some(token), &json!({"message": "cube 5", "approval": "ask"}), &[]);
+    assert_eq!(stop_chat.status, 202);
+    let _ = wait_for_event(&mut sse, "agent_approval");
+    let stop_resp = http_post_json(addr, "/api/v1/chat/stop", Some(token), &json!({}), &[]);
+    assert_eq!(stop_resp.status, 200);
+    assert_eq!(stop_resp.json(), json!({"stopped": true}));
+    let _ = wait_for_event(&mut sse, "agent_error");
+
+    // 6. External /mcp client on the SAME live Session bumps revision and updates /api/v1/state!
+    let init = http_post_json(
+        addr,
+        "/mcp",
+        Some(token),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        &[],
+    );
+    assert_eq!(init.status, 200);
+    let sid = init.header("mcp-session-id").unwrap().to_string();
+
+    let mcp_call = http_post_json(
+        addr,
+        "/mcp",
+        Some(token),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "execute", "arguments": {"command": "solid.sphere", "params": {"diameter": 12}}}
+        }),
+        &[("Mcp-Session-Id", &sid)],
+    );
+    assert_eq!(mcp_call.status, 200);
+    assert_ne!(mcp_call.json()["result"]["isError"], true);
+
+    let rev_mcp = wait_for_event(&mut sse, "revision");
+    assert_eq!(rev_mcp["revision"], 4);
+
+    let final_state = http_get(addr, "/api/v1/state", Some(token), &[]).json();
+    assert_eq!(final_state["revision"], 4);
+    assert_eq!(final_state["bodies"].as_array().unwrap().len(), 3);
+
+    // DELETE /mcp closes the MCP session cleanly while REST endpoints keep working.
+    let del_req =
+        format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n");
+    assert_eq!(send_raw(addr, del_req.as_bytes()).status, 204);
+    assert_eq!(
+        http_post_json(
+            addr,
+            "/mcp",
+            Some(token),
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "measure", "arguments": {}}}),
+            &[("Mcp-Session-Id", &sid)],
+        )
+        .status,
+        404
+    );
+
+    // Chat history captured messages.
+    let history = http_get(addr, "/api/v1/chat/history", Some(token), &[]).json();
+    assert!(history["messages"].as_array().unwrap().len() >= 6);
+}
+
+#[test]
+fn serve_api_mode_tool_calling_and_cmd_mode_env_vars() {
+    // 1. Mock OpenAI-compatible server for `--api-url` / `--api-model`.
+    let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_thread = std::thread::spawn(move || {
+        for step in 0..2 {
+            let (mut stream, _) = mock_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            let mut auth_seen = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let t = line.trim_end_matches(['\r', '\n']);
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap();
+                    } else if k.eq_ignore_ascii_case("authorization") {
+                        auth_seen = v.trim().to_string();
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(auth_seen, "Bearer test-api-key-123");
+
+            let resp_json = if step == 0 {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "call_command",
+                                    "arguments": "{\"id\":\"solid.box\",\"params\":{\"length\":15,\"width\":15,\"height\":15}}"
+                                }
+                            }]
+                        }
+                    }]
+                })
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Created a 15 mm cube."
+                        }
+                    }]
+                })
+            };
+            let payload = resp_json.to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream.write_all(http_resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let dir = TempDir::new("api-mode");
+    let api_url = format!("http://{mock_addr}/v1");
+    let (_guard, addr, _) = spawn_serve(
+        &dir,
+        &["--listen", "127.0.0.1:0", "--no-token", "--api-url", &api_url, "--api-model", "mock-cad-model", "--api-key-env", "TEST_OPENAI_KEY"],
+        &[("TEST_OPENAI_KEY", Some("test-api-key-123"))],
+    );
+
+    let mut sse = open_sse(addr, None);
+    let state0 = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state0["agent"]["mode"], "api");
+    assert_eq!(state0["agent"]["model"], "mock-cad-model");
+
+    let chat = http_post_json(addr, "/api/v1/chat", None, &json!({"message": "Make a 15 mm cube"}), &[]);
+    assert_eq!(chat.status, 202);
+
+    let rev = wait_for_event(&mut sse, "revision");
+    assert_eq!(rev["revision"], 2);
+    let done = wait_for_event(&mut sse, "agent_done");
+    assert_eq!(done["text"], "Created a 15 mm cube.");
+    mock_thread.join().unwrap();
+
+    let state1 = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state1["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(state1["bodies"][0]["bounds"]["max"], json!([15.0, 15.0, 15.0]));
+
+    // 1b. `--in` loads a script/design into the live session at startup.
+    let dir_in = TempDir::new("in-script");
+    let script_path = dir_in.path().join("init.json");
+    std::fs::write(&script_path, json!({"commands": [{"command": "solid.box", "params": {"length": 40, "width": 10, "height": 5}}]}).to_string())
+        .unwrap();
+    let (_guard_in, addr_in, _) = spawn_serve(&dir_in, &["--listen", "127.0.0.1:0", "--no-token", "--in", script_path.to_str().unwrap()], &[]);
+    let in_state = http_get(addr_in, "/api/v1/state", None, &[]).json();
+    assert_eq!(in_state["bodies"].as_array().unwrap().len(), 1);
+    assert_eq!(in_state["bodies"][0]["bounds"]["max"], json!([40.0, 10.0, 5.0]));
+
+    // 2. Test `--agent-cmd` mode passes SOLIDCRAFT_MCP_URL and SOLIDCRAFT_MCP_TOKEN.
+    let dir_cmd = TempDir::new("cmd-mode");
+    let cmd_token = "cmd-mode-serve-token-0123456789abcdef012";
+    let (_guard_cmd, addr_cmd, _) = spawn_serve(
+        &dir_cmd,
+        &["--listen", "127.0.0.1:0", "--agent-cmd", "sh", "--agent-arg", "-c", "--agent-arg", "echo \"$SOLIDCRAFT_MCP_URL|$SOLIDCRAFT_MCP_TOKEN\""],
+        &[("SOLIDCRAFT_SERVE_TOKEN", Some(cmd_token))],
+    );
+    let mut sse_cmd = open_sse(addr_cmd, Some(cmd_token));
+    let cmd_state = http_get(addr_cmd, "/api/v1/state", Some(cmd_token), &[]).json();
+    assert_eq!(cmd_state["agent"]["mode"], "cmd");
+    let cmd_chat = http_post_json(addr_cmd, "/api/v1/chat", Some(cmd_token), &json!({"message": "hello"}), &[]);
+    assert_eq!(cmd_chat.status, 202);
+    let cmd_done = wait_for_event(&mut sse_cmd, "agent_done");
+    let text = cmd_done["text"].as_str().unwrap();
+    assert!(text.contains(&format!("http://{addr_cmd}/mcp")), "{text}");
+    assert!(text.contains(cmd_token), "{text}");
+}

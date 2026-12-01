@@ -27,6 +27,10 @@
 //!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]
 //!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
+//! solidcraft-cli serve [--in design|script] [--dir FOLDER] [--listen ADDR] [--token-file FILE | --no-token]
+//!                      [--agent-cmd CMD [--agent-arg ARG]...] [--api-url URL --api-model MODEL [--api-key-env VAR]]
+//!                      [--approval auto|ask] [--render-gpu] [--allow-origin ORIGIN]... [--param-check off|warn|strict] [--compact]
+//!                                                             host CAD server with browser viewer, API/SSE, /mcp and agent runner
 //! solidcraft-cli plugin check <folder|plugin.zip> [--json]    what Install and a call would refuse, with fixes
 //! solidcraft-cli plugin test <folder|plugin.zip> [--json] [--out DIR] [--require-cases]  run the plugin's tests/*.json on the real host
 //! solidcraft-cli licences                                     SolidCraft's licence and the third-party licences
@@ -55,6 +59,7 @@ mod preview;
 mod profiling;
 mod recipe;
 mod render;
+mod serve;
 mod spatial;
 mod textconv;
 
@@ -111,6 +116,8 @@ const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
 const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, skill_reference and pending; every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+/// `serve`'s lines in the usage.
+const USAGE_SERVE: &str = "  solidcraft-cli serve [--in DESIGN.sc|SCRIPT.json] [--dir FOLDER] [--listen 127.0.0.1:8787]\n                     [--token-file FILE | --no-token] [--agent-cmd CMD [--agent-arg ARG]...]\n                     [--api-url URL --api-model MODEL [--api-key-env VAR]] [--approval auto|ask]\n                     [--render-gpu] [--allow-origin ORIGIN]... [--param-check off|warn|strict] [--compact]\n      (host CAD server with browser viewer at /, REST/SSE API at /api/v1/*, /mcp Streamable HTTP on the same live session,\n       and host-side AI agent in direct, api, or cmd mode; bearer token from SOLIDCRAFT_SERVE_TOKEN or --token-file\n       (>= 32 chars), or --no-token on loopback addresses only)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
@@ -175,6 +182,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "fuzz", usage: USAGE_FUZZ, listed: true },
     Command { name: "fuzz-one", usage: USAGE_FUZZ_ONE, listed: false },
     Command { name: "mcp", usage: USAGE_MCP, listed: true },
+    Command { name: "serve", usage: USAGE_SERVE, listed: true },
     Command { name: "plugin", usage: USAGE_PLUGIN, listed: true },
     Command { name: "crashes", usage: USAGE_CRASHES, listed: true },
     Command { name: "licences", usage: USAGE_LICENCES, listed: true },
@@ -345,6 +353,11 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("fuzz-one") => fuzz::one(&args[1..]),
         Some("mcp") => {
             let result = cmd_mcp(&args[1..]);
+            solidcraft_mcp::cleanup_scratch_dir();
+            result
+        }
+        Some("serve") => {
+            let result = serve::run(&args[1..]);
             solidcraft_mcp::cleanup_scratch_dir();
             result
         }
@@ -599,7 +612,7 @@ pub fn load(path: &str) -> Result<Session, String> {
 
 /// `load`, with scripts and recipes run at the parameter-check level `check`, which the
 /// session keeps.
-fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
+pub(crate) fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
     load_with(path, check, solidcraft_engine::kernel::Validation::default())
 }
 
@@ -1554,7 +1567,7 @@ impl solidcraft_engine::capture::Sequence for CliSequence {
     }
 }
 
-fn install_renderer() {
+pub(crate) fn install_renderer() {
     solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
         let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
         Ok(solidcraft_engine::capture::Picture { rgba, renderer })

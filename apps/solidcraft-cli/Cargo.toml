@@ -46,6 +46,7 @@ solidcraft-mcp = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 
 # The Windows launcher (src/bundle_stub.rs) leaves Ctrl+C to the app through a safe API (already in
 # the tree through the app).

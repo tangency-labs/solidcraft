@@ -1,0 +1,3361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SolidCraft Host Viewer</title>
+<style>
+:root {
+  --bg-app: #1c1f26;
+  --bg-panel: #272b34;
+  --bg-panel-header: #2f343e;
+  --bg-viewport: #1b1f27;
+  --bg-input: #1f232b;
+  --bg-hover: #353b48;
+  --bg-card: #22262f;
+  --border: #3f4552;
+  --border-subtle: #323743;
+  --text: #dee2e8;
+  --text-dim: #949ba8;
+  --text-muted: #6e7685;
+  --accent: #3a88ee;
+  --accent-hover: #4c96f5;
+  --accent-soft: #243b59;
+  --ok: #46be78;
+  --ok-soft: #1f3b2b;
+  --warn: #f5cc89;
+  --warn-soft: #43331c;
+  --err: #e5534b;
+  --err-soft: #462324;
+  --radius: 6px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+button, input, textarea, select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--bg-panel-header);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 4px 9px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  white-space: nowrap;
+}
+
+button:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: #535b6c;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 500;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+button.danger {
+  background: var(--err-soft);
+  border-color: #7c3532;
+  color: #ffb4ae;
+}
+
+button.danger:hover:not(:disabled) {
+  background: #5b2a2b;
+}
+
+button.success {
+  background: var(--ok-soft);
+  border-color: #2f6948;
+  color: #9ae6b4;
+}
+
+button.success:hover:not(:disabled) {
+  background: #274c37;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+/* Top bar */
+.topbar {
+  height: 44px;
+  flex-shrink: 0;
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  gap: 8px;
+  overflow-x: auto;
+}
+
+.topbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: 0.01em;
+  padding-right: 4px;
+}
+
+.brand-sub {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+.divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.design-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 3px 8px;
+  font-size: 12px;
+  max-width: 240px;
+}
+
+.design-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: var(--bg-panel-header);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.badge.accent {
+  background: var(--accent-soft);
+  border-color: #325e96;
+  color: #9cc7f5;
+}
+
+.badge.ok {
+  background: var(--ok-soft);
+  border-color: #2f6948;
+  color: #8ce0ad;
+}
+
+.badge.warn {
+  background: var(--warn-soft);
+  border-color: #73582b;
+  color: var(--warn);
+}
+
+.badge.err {
+  background: var(--err-soft);
+  border-color: #7c3532;
+  color: #f6a09a;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.status-dot.connected { background: var(--ok); }
+.status-dot.connecting { background: var(--warn); }
+.status-dot.error { background: var(--err); }
+
+.segmented {
+  display: inline-flex;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 2px;
+  gap: 2px;
+}
+
+.segmented button {
+  border: none;
+  background: transparent;
+  padding: 3px 8px;
+  border-radius: 4px;
+  color: var(--text-dim);
+}
+
+.segmented button.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.segmented button:hover:not(.active):not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* Main workspace layout */
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+
+.inspector {
+  width: 272px;
+  flex-shrink: 0;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  transition: width 0.15s ease;
+}
+
+.inspector.collapsed {
+  width: 0;
+  overflow: hidden;
+  border-right: none;
+}
+
+.panel-header {
+  height: 36px;
+  flex-shrink: 0;
+  background: var(--bg-panel-header);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+
+.inspector-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.section {
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+}
+
+.section:last-child {
+  border-bottom: none;
+}
+
+.section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+}
+
+.empty-note {
+  padding: 6px 12px 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-style: italic;
+}
+
+.item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 6px;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+  min-height: 28px;
+}
+
+.tree-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.tree-row.dimmed {
+  opacity: 0.55;
+}
+
+.vis-btn {
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.vis-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  flex-shrink: 0;
+}
+
+.row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
+.feature-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.feature-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.feature-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.feature-dot.suppressed {
+  background: var(--text-muted);
+}
+
+.feature-dot.error {
+  background: var(--err);
+}
+
+.feature-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.feature-name.suppressed {
+  text-decoration: line-through;
+  color: var(--text-dim);
+}
+
+.feature-err {
+  font-size: 11px;
+  color: #f6a09a;
+  background: var(--err-soft);
+  border: 1px solid #7c3532;
+  border-radius: 4px;
+  padding: 3px 6px;
+  word-break: break-word;
+}
+
+.param-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 6px;
+  background: rgba(0, 0, 0, 0.14);
+  border: 1px solid transparent;
+}
+
+.param-row:hover {
+  border-color: var(--border-subtle);
+}
+
+.param-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.param-name {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: #b7d3f7;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.param-value {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.param-expr-btn {
+  width: 100%;
+  justify-content: space-between;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  padding: 3px 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.param-edit-form {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.param-edit-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-input);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  outline: none;
+}
+
+.param-error {
+  font-size: 11px;
+  color: #f6a09a;
+}
+
+/* Center viewport */
+.viewport {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  background: radial-gradient(circle at 50% 40%, #262c38 0%, #191d24 100%);
+  overflow: hidden;
+  user-select: none;
+}
+
+#gl-canvas, #snapshot-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+#snapshot-img {
+  object-fit: contain;
+  display: none;
+  pointer-events: none;
+}
+
+#triad-canvas {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 84px;
+  height: 84px;
+  pointer-events: none;
+}
+
+.viewport-hud {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  background: rgba(24, 27, 34, 0.82);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 5px 9px;
+  font-size: 11px;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+
+.viewport-banner {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(28, 31, 38, 0.92);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 5px 12px;
+  font-size: 12px;
+  color: var(--text);
+  display: none;
+  align-items: center;
+  gap: 8px;
+  z-index: 5;
+}
+
+.viewport-banner.visible {
+  display: inline-flex;
+}
+
+.empty-viewport-hint {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  background: rgba(28, 31, 38, 0.78);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 8px 11px;
+  font-size: 12px;
+  color: var(--text-dim);
+  max-width: 320px;
+  pointer-events: none;
+}
+
+/* Right Agent Chat sidebar */
+.chat-sidebar {
+  width: 360px;
+  flex-shrink: 0;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  transition: width 0.15s ease;
+}
+
+.chat-sidebar.collapsed {
+  width: 0;
+  overflow: hidden;
+  border-left: none;
+}
+
+.chat-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chat-welcome {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.chat-welcome code {
+  display: block;
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.msg {
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.msg-user {
+  align-self: flex-end;
+  max-width: 90%;
+  background: var(--accent-soft);
+  border: 1px solid #355c8c;
+  color: #edf4fd;
+}
+
+.msg-assistant {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--text);
+}
+
+.msg-assistant p {
+  margin: 0 0 6px;
+}
+
+.msg-assistant p:last-child {
+  margin-bottom: 0;
+}
+
+.msg-assistant pre {
+  margin: 6px 0;
+  padding: 7px 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.msg-assistant code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.07);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.msg-assistant pre code {
+  background: transparent;
+  padding: 0;
+}
+
+.msg-thought {
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 6px 9px;
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+
+.msg-thought summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  user-select: none;
+}
+
+.msg-thought-body {
+  margin-top: 5px;
+  white-space: pre-wrap;
+  font-style: italic;
+}
+
+.tool-card {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+
+.tool-card summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  list-style: none;
+  user-select: none;
+}
+
+.tool-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: #c9d4e4;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tool-body {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-io-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.tool-io {
+  margin: 0;
+  padding: 6px;
+  background: #171a20;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approval-card {
+  background: var(--warn-soft);
+  border: 1px solid #8a6933;
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.approval-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.msg-error {
+  background: var(--err-soft);
+  border: 1px solid #7c3532;
+  color: #f6a09a;
+  font-size: 12px;
+}
+
+.direct-hint-bar {
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(0, 0, 0, 0.18);
+  font-size: 11px;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.direct-hint-bar code {
+  font-family: var(--font-mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer {
+  border-top: 1px solid var(--border);
+  padding: 8px 10px 10px;
+  background: var(--bg-panel-header);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.composer textarea {
+  width: 100%;
+  min-height: 54px;
+  max-height: 160px;
+  resize: vertical;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 7px 9px;
+  outline: none;
+  line-height: 1.4;
+}
+
+.composer textarea:focus {
+  border-color: var(--accent);
+}
+
+.composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.composer-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.composer-btns {
+  display: flex;
+  gap: 6px;
+}
+
+/* Toast notifications */
+.toast-stack {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 50;
+  pointer-events: none;
+}
+
+.toast {
+  background: rgba(28, 31, 38, 0.96);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 7px 12px;
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+}
+
+.toast.ok { border-color: #2f6948; color: #9ae6b4; }
+.toast.err { border-color: #7c3532; color: #f6a09a; }
+
+/* Modals */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(12, 14, 18, 0.72);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  padding: 16px;
+}
+
+.modal-backdrop.open {
+  display: flex;
+}
+
+.modal {
+  width: 100%;
+  max-width: 420px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+.modal-header {
+  padding: 12px 14px;
+  background: var(--bg-panel-header);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+}
+
+.modal-body {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.modal-body label {
+  font-size: 12px;
+  color: var(--text-dim);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.modal-body input[type="password"],
+.modal-body input[type="text"] {
+  width: 100%;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 7px 9px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+}
+
+.modal-body input:focus {
+  border-color: var(--accent);
+}
+
+.modal-note {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  margin: 0;
+}
+
+.modal-err {
+  font-size: 12px;
+  color: #f6a09a;
+  display: none;
+}
+
+.modal-footer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 980px) {
+  .inspector {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 20;
+  }
+  .chat-sidebar {
+    width: 310px;
+  }
+}
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="topbar-group">
+      <button id="btn-toggle-inspector" title="Toggle Inspector panel">Inspector</button>
+      <div class="brand">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <polygon points="12,2 21,7 12,12 3,7" fill="#5aa2f8"/>
+          <polygon points="3,7 12,12 12,22 3,17" fill="#2c63aa"/>
+          <polygon points="21,7 21,17 12,22 12,12" fill="#3a88ee"/>
+        </svg>
+        <span>SolidCraft <span class="brand-sub">Host Viewer</span></span>
+      </div>
+      <div class="design-pill" title="Active design and state revision">
+        <span class="status-dot connecting" id="conn-dot"></span>
+        <span class="design-name" id="design-name">Untitled</span>
+        <span class="badge accent" id="rev-badge">rev 0</span>
+      </div>
+    </div>
+
+    <div class="topbar-group">
+      <div class="segmented" role="group" aria-label="Camera view presets">
+        <button data-view="iso" title="Isometric view">Iso</button>
+        <button data-view="front" title="Front view">Front</button>
+        <button data-view="top" title="Top view">Top</button>
+        <button data-view="right" title="Right view">Right</button>
+        <button id="btn-fit" title="Fit model in view">Fit</button>
+      </div>
+      <div class="divider"></div>
+      <div class="segmented" role="group" aria-label="Viewport render mode">
+        <button id="btn-mode-webgl" class="active" title="Interactive WebGL2 mesh renderer">WebGL2 Mesh</button>
+        <button id="btn-mode-snapshot" title="Server-rendered PNG snapshots">Server Snapshot</button>
+      </div>
+    </div>
+
+    <div class="topbar-group">
+      <button id="btn-undo" title="Undo (edit.undo)">Undo</button>
+      <button id="btn-redo" title="Redo (edit.redo)">Redo</button>
+      <button id="btn-save" title="Save design (file.save)">Save</button>
+      <div class="divider"></div>
+      <button id="btn-auth" title="Configure Bearer authentication token">Token</button>
+      <button id="btn-toggle-chat" title="Toggle Agent Chat sidebar">Chat</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="inspector" id="inspector-panel">
+      <div class="panel-header">
+        <span>Model Inspector</span>
+        <button id="btn-refresh-state" title="Refresh model state">Refresh</button>
+      </div>
+      <div class="inspector-scroll">
+        <section class="section">
+          <div class="section-title">
+            <span>Bodies</span>
+            <span class="badge" id="bodies-count">0</span>
+          </div>
+          <div class="item-list" id="bodies-list"></div>
+        </section>
+
+        <section class="section">
+          <div class="section-title">
+            <span>Feature Timeline</span>
+            <span class="badge" id="features-count">0</span>
+          </div>
+          <div class="item-list" id="features-list"></div>
+        </section>
+
+        <section class="section">
+          <div class="section-title">
+            <span>Parameters</span>
+            <span class="badge" id="params-count">0</span>
+          </div>
+          <div class="item-list" id="params-list"></div>
+        </section>
+      </div>
+    </aside>
+
+    <section class="viewport" id="viewport-stage">
+      <canvas id="gl-canvas"></canvas>
+      <img id="snapshot-img" alt="Server-rendered CAD snapshot">
+      <canvas id="triad-canvas" width="84" height="84"></canvas>
+      <div class="viewport-banner" id="viewport-banner"></div>
+      <div class="empty-viewport-hint" id="empty-viewport-hint">
+        No solid bodies yet. Use the Agent Chat on the right to model a part or run a command.
+      </div>
+      <div class="viewport-hud" id="viewport-hud">
+        <span id="hud-mode">WebGL2</span>
+        <span>·</span>
+        <span id="hud-stats">0 bodies</span>
+        <span>·</span>
+        <span>Drag: Orbit · Right/Shift+Drag: Pan · Wheel: Zoom</span>
+      </div>
+    </section>
+
+    <aside class="chat-sidebar" id="chat-sidebar">
+      <div class="panel-header">
+        <div class="chat-header-controls">
+          <span>Host Agent</span>
+          <span class="badge" id="agent-badge">direct</span>
+          <span class="badge warn" id="agent-busy-badge" style="display:none;">running</span>
+        </div>
+        <div class="segmented" role="group" aria-label="Tool approval mode">
+          <button id="btn-approval-auto" class="active" title="Automatically approve agent tool calls">Auto</button>
+          <button id="btn-approval-ask" title="Prompt before running agent tool calls">Ask</button>
+        </div>
+      </div>
+
+      <div class="chat-messages" id="chat-messages"></div>
+
+      <div class="direct-hint-bar" id="direct-hint-bar" style="display:none;">
+        <code>/cmd solid.box {"length":30,"width":20,"height":10}</code>
+        <button id="btn-try-direct" title="Insert example command">Insert</button>
+      </div>
+
+      <div class="composer">
+        <textarea id="chat-input" placeholder="Ask the host agent to build or inspect a part..."></textarea>
+        <div class="composer-footer">
+          <span class="composer-hint">Enter to send · Shift+Enter newline</span>
+          <div class="composer-btns">
+            <button id="btn-stop" class="danger" disabled>Stop</button>
+            <button id="btn-send" class="primary">Send</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<div class="toast-stack" id="toast-stack"></div>
+
+<!-- Bearer Token Modal -->
+<div class="modal-backdrop" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+  <div class="modal">
+    <div class="modal-header">
+      <span id="auth-modal-title">Host Server Authentication</span>
+      <button id="btn-auth-close" aria-label="Close">Close</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-note">
+        Enter the Bearer token from the host server. It is kept only in this tab's
+        <code>sessionStorage</code> and sent in the <code>Authorization</code> header.
+      </p>
+      <label>
+        Bearer Token
+        <input id="auth-token-input" type="password" autocomplete="off" placeholder="Paste host token...">
+      </label>
+      <div class="modal-err" id="auth-modal-err"></div>
+    </div>
+    <div class="modal-footer">
+      <button id="btn-auth-clear">Clear Token</button>
+      <button id="btn-auth-submit" class="primary">Save &amp; Connect</button>
+    </div>
+  </div>
+</div>
+
+<!-- Save As Path Modal (used when file.save needs an explicit path) -->
+<div class="modal-backdrop" id="save-modal" role="dialog" aria-modal="true" aria-labelledby="save-modal-title">
+  <div class="modal">
+    <div class="modal-header">
+      <span id="save-modal-title">Save Design on Host</span>
+      <button id="btn-save-close" aria-label="Close">Close</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-note">
+        This design has no file path yet. Enter a destination path inside the host server's allowed directory.
+      </p>
+      <label>
+        Host file path
+        <input id="save-path-input" type="text" placeholder="design.sc">
+      </label>
+      <div class="modal-err" id="save-modal-err"></div>
+    </div>
+    <div class="modal-footer">
+      <button id="btn-save-cancel">Cancel</button>
+      <button id="btn-save-confirm" class="primary">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const TOKEN_KEY = "solidcraft_host_token";
+
+  const STANDARD_VIEWS = {
+    front: { yaw: 0.0, pitch: 0.0 },
+    back: { yaw: Math.PI, pitch: 0.0 },
+    right: { yaw: -Math.PI / 2, pitch: 0.0 },
+    left: { yaw: Math.PI / 2, pitch: 0.0 },
+    top: { yaw: 0.0, pitch: Math.PI / 2 },
+    bottom: { yaw: 0.0, pitch: -Math.PI / 2 },
+    iso: { yaw: -Math.PI / 4, pitch: 0.6154797086703874 }
+  };
+
+  const appState = {
+    token: sessionStorage.getItem(TOKEN_KEY) || "",
+    revision: -1,
+    designName: "Untitled",
+    authRequired: false,
+    agent: { mode: "direct", model: "", busy: false, approval: "auto" },
+    bodies: [],
+    features: [],
+    parameters: [],
+    scene: null,
+    sceneEtag: null,
+    sceneRevision: -1,
+    renderMode: "webgl", // "webgl" | "snapshot"
+    webglSupported: false,
+    hasAutoFitted: false,
+    editingParam: null,
+    chatMessages: [],
+    pendingApprovals: new Map(),
+    streamingTurnId: null,
+    streamingAssistantIdx: -1,
+    streamingThoughtIdx: -1,
+    toolCardsById: new Map(),
+    sseAbort: null,
+    sseReconnectTimer: null,
+    sseRetryMs: 1000,
+    snapshotTimer: null,
+    snapshotAbort: null,
+    snapshotObjectUrl: null
+  };
+
+  const camera = {
+    target: [0, 0, 0],
+    yaw: STANDARD_VIEWS.iso.yaw,
+    pitch: STANDARD_VIEWS.iso.pitch,
+    distance: 140,
+    fov: 0.62
+  };
+
+  // DOM refs
+  const el = {
+    connDot: document.getElementById("conn-dot"),
+    designName: document.getElementById("design-name"),
+    revBadge: document.getElementById("rev-badge"),
+    inspector: document.getElementById("inspector-panel"),
+    chatSidebar: document.getElementById("chat-sidebar"),
+    btnToggleInspector: document.getElementById("btn-toggle-inspector"),
+    btnToggleChat: document.getElementById("btn-toggle-chat"),
+    btnRefreshState: document.getElementById("btn-refresh-state"),
+    btnModeWebgl: document.getElementById("btn-mode-webgl"),
+    btnModeSnapshot: document.getElementById("btn-mode-snapshot"),
+    btnFit: document.getElementById("btn-fit"),
+    btnUndo: document.getElementById("btn-undo"),
+    btnRedo: document.getElementById("btn-redo"),
+    btnSave: document.getElementById("btn-save"),
+    btnAuth: document.getElementById("btn-auth"),
+    bodiesCount: document.getElementById("bodies-count"),
+    bodiesList: document.getElementById("bodies-list"),
+    featuresCount: document.getElementById("features-count"),
+    featuresList: document.getElementById("features-list"),
+    paramsCount: document.getElementById("params-count"),
+    paramsList: document.getElementById("params-list"),
+    viewportStage: document.getElementById("viewport-stage"),
+    glCanvas: document.getElementById("gl-canvas"),
+    snapshotImg: document.getElementById("snapshot-img"),
+    triadCanvas: document.getElementById("triad-canvas"),
+    viewportBanner: document.getElementById("viewport-banner"),
+    emptyViewportHint: document.getElementById("empty-viewport-hint"),
+    hudMode: document.getElementById("hud-mode"),
+    hudStats: document.getElementById("hud-stats"),
+    agentBadge: document.getElementById("agent-badge"),
+    agentBusyBadge: document.getElementById("agent-busy-badge"),
+    btnApprovalAuto: document.getElementById("btn-approval-auto"),
+    btnApprovalAsk: document.getElementById("btn-approval-ask"),
+    chatMessages: document.getElementById("chat-messages"),
+    directHintBar: document.getElementById("direct-hint-bar"),
+    btnTryDirect: document.getElementById("btn-try-direct"),
+    chatInput: document.getElementById("chat-input"),
+    btnSend: document.getElementById("btn-send"),
+    btnStop: document.getElementById("btn-stop"),
+    toastStack: document.getElementById("toast-stack"),
+    authModal: document.getElementById("auth-modal"),
+    authTokenInput: document.getElementById("auth-token-input"),
+    authModalErr: document.getElementById("auth-modal-err"),
+    btnAuthClose: document.getElementById("btn-auth-close"),
+    btnAuthClear: document.getElementById("btn-auth-clear"),
+    btnAuthSubmit: document.getElementById("btn-auth-submit"),
+    saveModal: document.getElementById("save-modal"),
+    savePathInput: document.getElementById("save-path-input"),
+    saveModalErr: document.getElementById("save-modal-err"),
+    btnSaveClose: document.getElementById("btn-save-close"),
+    btnSaveCancel: document.getElementById("btn-save-cancel"),
+    btnSaveConfirm: document.getElementById("btn-save-confirm")
+  };
+
+  // --- Utilities ---
+
+  function authHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    if (appState.token) {
+      h["Authorization"] = "Bearer " + appState.token;
+    }
+    return h;
+  }
+
+  function showToast(text, kind) {
+    const node = document.createElement("div");
+    node.className = "toast" + (kind ? " " + kind : "");
+    node.textContent = text;
+    el.toastStack.appendChild(node);
+    setTimeout(function () {
+      node.remove();
+    }, 3600);
+  }
+
+  function setConnStatus(status, title) {
+    el.connDot.className = "status-dot " + status;
+    el.connDot.title = title || status;
+  }
+
+  function setViewportBanner(text) {
+    if (!text) {
+      el.viewportBanner.classList.remove("visible");
+      el.viewportBanner.textContent = "";
+    } else {
+      el.viewportBanner.textContent = text;
+      el.viewportBanner.classList.add("visible");
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderMarkdownSafe(text) {
+    const src = String(text || "");
+    const parts = src.split(/(```[\s\S]*?```)/g);
+    let html = "";
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part.startsWith("```") && part.endsWith("```") && part.length >= 6) {
+        const inner = part.slice(3, -3).replace(/^[a-zA-Z0-9_-]+\n/, "");
+        html += "<pre><code>" + escapeHtml(inner) + "</code></pre>";
+      } else {
+        let seg = escapeHtml(part);
+        seg = seg.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+        seg = seg.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+        const paras = seg.split(/\n{2,}/);
+        for (let p = 0; p < paras.length; p++) {
+          if (!paras[p]) continue;
+          html += "<p>" + paras[p].replace(/\n/g, "<br>") + "</p>";
+        }
+      }
+    }
+    return html || "<p></p>";
+  }
+
+  function formatJson(val) {
+    if (val === undefined || val === null) return "";
+    if (typeof val === "string") return val;
+    try {
+      return JSON.stringify(val, null, 2);
+    } catch (_e) {
+      return String(val);
+    }
+  }
+
+  function normalizeColorRgb(color) {
+    if (!Array.isArray(color) || color.length < 3) return [0.68, 0.74, 0.82];
+    let r = Number(color[0]);
+    let g = Number(color[1]);
+    let b = Number(color[2]);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+      return [0.68, 0.74, 0.82];
+    }
+    if (r > 1 || g > 1 || b > 1) {
+      r /= 255;
+      g /= 255;
+      b /= 255;
+    }
+    return [
+      Math.max(0, Math.min(1, r)),
+      Math.max(0, Math.min(1, g)),
+      Math.max(0, Math.min(1, b))
+    ];
+  }
+
+  function rgbCss(color) {
+    const c = normalizeColorRgb(color);
+    return "rgb(" + Math.round(c[0] * 255) + "," + Math.round(c[1] * 255) + "," + Math.round(c[2] * 255) + ")";
+  }
+
+  function formatNumber(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return String(n);
+    if (Math.abs(v) < 1e-9) return "0";
+    return Number(v.toFixed(4)).toString();
+  }
+
+  // --- API Helpers ---
+
+  async function apiFetch(path, options) {
+    const opts = Object.assign({}, options || {});
+    opts.headers = authHeaders(opts.headers);
+    const res = await fetch(path, opts);
+    if (res.status === 401) {
+      setConnStatus("error", "Authentication required");
+      openAuthModal("Authentication required (401). Enter the host Bearer token.");
+      throw new Error("Unauthorized (401)");
+    }
+    return res;
+  }
+
+  async function apiJson(path, options) {
+    const res = await apiFetch(path, options);
+    const text = await res.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (_e) {
+        data = { error: text };
+      }
+    }
+    if (!res.ok) {
+      const msg = (data && (data.error || data.message)) || ("HTTP " + res.status);
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  async function executeCommand(command, params) {
+    const data = await apiJson("/api/v1/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: command, params: params || {} })
+    });
+    if (data && typeof data.revision === "number") {
+      appState.revision = data.revision;
+      el.revBadge.textContent = "rev " + data.revision;
+    }
+    await Promise.all([fetchState(), refreshViewportData()]);
+    return data;
+  }
+
+  // --- Auth & Save Modals ---
+
+  function openAuthModal(errMsg) {
+    el.authTokenInput.value = appState.token;
+    if (errMsg) {
+      el.authModalErr.textContent = errMsg;
+      el.authModalErr.style.display = "block";
+    } else {
+      el.authModalErr.style.display = "none";
+    }
+    el.authModal.classList.add("open");
+    setTimeout(function () { el.authTokenInput.focus(); }, 20);
+  }
+
+  function closeAuthModal() {
+    el.authModal.classList.remove("open");
+  }
+
+  function openSaveModal(defaultPath) {
+    el.savePathInput.value = defaultPath || ((appState.designName || "design").replace(/[^a-zA-Z0-9._-]+/g, "_") + ".sc");
+    el.saveModalErr.style.display = "none";
+    el.saveModal.classList.add("open");
+    setTimeout(function () { el.savePathInput.focus(); }, 20);
+  }
+
+  function closeSaveModal() {
+    el.saveModal.classList.remove("open");
+  }
+
+  // --- State & Inspector ---
+
+  async function fetchState(refreshOnRevChange) {
+    const data = await apiJson("/api/v1/state");
+    const prevRev = appState.revision;
+    appState.revision = typeof data.revision === "number" ? data.revision : 0;
+    appState.designName = data.design_name || "Untitled";
+    appState.authRequired = Boolean(data.auth_required);
+    appState.agent = Object.assign({ mode: "direct", model: "", busy: false, approval: "auto" }, data.agent || {});
+    appState.bodies = Array.isArray(data.bodies) ? data.bodies : [];
+    appState.features = Array.isArray(data.features) ? data.features : [];
+    appState.parameters = Array.isArray(data.parameters) ? data.parameters : [];
+
+    renderTopbar();
+    renderInspector();
+    renderAgentHeader();
+    updateEmptyHint();
+    glState.needsRedraw = true;
+
+    if (refreshOnRevChange !== false && prevRev !== appState.revision) {
+      refreshViewportData();
+    }
+    return data;
+  }
+
+  function renderTopbar() {
+    el.designName.textContent = appState.designName;
+    el.revBadge.textContent = "rev " + appState.revision;
+    el.btnAuth.textContent = appState.token ? "Token (set)" : (appState.authRequired ? "Token required" : "Token");
+  }
+
+  function renderInspector() {
+    renderBodies();
+    renderFeatures();
+    renderParameters();
+  }
+
+  function renderBodies() {
+    const bodies = appState.bodies;
+    el.bodiesCount.textContent = String(bodies.length);
+    el.bodiesList.innerHTML = "";
+    if (!bodies.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = "No bodies yet";
+      el.bodiesList.appendChild(empty);
+      return;
+    }
+
+    for (let i = 0; i < bodies.length; i++) {
+      const body = bodies[i];
+      const row = document.createElement("div");
+      row.className = "tree-row" + (body.visible === false ? " dimmed" : "");
+
+      const visBtn = document.createElement("button");
+      visBtn.className = "vis-btn";
+      visBtn.title = body.visible === false ? "Show body" : "Hide body";
+      visBtn.textContent = body.visible === false ? "Hidden" : "Shown";
+      visBtn.addEventListener("click", function () {
+        executeCommand("browser.visibility", {
+          items: [body.name],
+          visible: body.visible === false
+        }).catch(function (err) {
+          showToast("Visibility failed: " + err.message, "err");
+        });
+      });
+
+      const swatch = document.createElement("span");
+      swatch.className = "swatch";
+      swatch.style.background = rgbCss(body.color);
+
+      const label = document.createElement("span");
+      label.className = "row-label";
+      label.textContent = body.name || ("Body " + (i + 1));
+      label.title = label.textContent;
+
+      row.appendChild(visBtn);
+      row.appendChild(swatch);
+      row.appendChild(label);
+
+      if (typeof body.opacity === "number" && body.opacity < 0.999) {
+        const op = document.createElement("span");
+        op.className = "row-sub";
+        op.textContent = Math.round(body.opacity * 100) + "%";
+        row.appendChild(op);
+      }
+
+      el.bodiesList.appendChild(row);
+    }
+  }
+
+  function renderFeatures() {
+    const features = appState.features;
+    el.featuresCount.textContent = String(features.length);
+    el.featuresList.innerHTML = "";
+    if (!features.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = "No features yet";
+      el.featuresList.appendChild(empty);
+      return;
+    }
+
+    for (let i = 0; i < features.length; i++) {
+      const feat = features[i];
+      const row = document.createElement("div");
+      row.className = "tree-row feature-row" + (feat.suppressed ? " dimmed" : "");
+
+      const head = document.createElement("div");
+      head.className = "feature-head";
+
+      const dot = document.createElement("span");
+      dot.className = "feature-dot" + (feat.error ? " error" : (feat.suppressed ? " suppressed" : ""));
+
+      const name = document.createElement("span");
+      name.className = "feature-name" + (feat.suppressed ? " suppressed" : "");
+      name.textContent = feat.name || feat.kind || feat.id || ("Feature " + (i + 1));
+      name.title = name.textContent;
+
+      head.appendChild(dot);
+      head.appendChild(name);
+
+      if (feat.kind) {
+        const kind = document.createElement("span");
+        kind.className = "badge";
+        kind.textContent = feat.kind;
+        head.appendChild(kind);
+      }
+
+      if (feat.error) {
+        const errTag = document.createElement("span");
+        errTag.className = "badge err";
+        errTag.textContent = "err";
+        head.appendChild(errTag);
+      }
+
+      row.appendChild(head);
+
+      if (feat.error) {
+        const errBox = document.createElement("div");
+        errBox.className = "feature-err";
+        errBox.textContent = feat.error;
+        row.appendChild(errBox);
+      }
+
+      el.featuresList.appendChild(row);
+    }
+  }
+
+  function renderParameters() {
+    const params = appState.parameters;
+    el.paramsCount.textContent = String(params.length);
+    el.paramsList.innerHTML = "";
+    if (!params.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = "No parameters";
+      el.paramsList.appendChild(empty);
+      return;
+    }
+
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i];
+      const row = document.createElement("div");
+      row.className = "tree-row param-row";
+
+      const head = document.createElement("div");
+      head.className = "param-head";
+
+      const name = document.createElement("span");
+      name.className = "param-name";
+      name.textContent = p.name;
+
+      const val = document.createElement("span");
+      val.className = "param-value";
+      val.textContent = formatNumber(p.value);
+
+      head.appendChild(name);
+      head.appendChild(val);
+      row.appendChild(head);
+
+      if (appState.editingParam === p.name) {
+        const form = document.createElement("form");
+        form.className = "param-edit-form";
+
+        const input = document.createElement("input");
+        input.className = "param-edit-input";
+        input.type = "text";
+        input.value = p.expr || String(p.value);
+
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "submit";
+        saveBtn.className = "primary";
+        saveBtn.textContent = "Set";
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.textContent = "Cancel";
+
+        const errLine = document.createElement("div");
+        errLine.className = "param-error";
+        errLine.style.display = "none";
+
+        cancelBtn.addEventListener("click", function () {
+          appState.editingParam = null;
+          renderParameters();
+        });
+
+        input.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape") {
+            appState.editingParam = null;
+            renderParameters();
+          }
+        });
+
+        form.addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          const expr = input.value.trim();
+          if (!expr) return;
+          saveBtn.disabled = true;
+          executeCommand("parameters.change", { name: p.name, expression: expr })
+            .then(function () {
+              appState.editingParam = null;
+              renderParameters();
+              showToast("Updated " + p.name, "ok");
+            })
+            .catch(function (err) {
+              saveBtn.disabled = false;
+              errLine.textContent = err.message;
+              errLine.style.display = "block";
+            });
+        });
+
+        form.appendChild(input);
+        form.appendChild(saveBtn);
+        form.appendChild(cancelBtn);
+        row.appendChild(form);
+        row.appendChild(errLine);
+        setTimeout(function () { input.focus(); input.select(); }, 10);
+      } else {
+        const exprBtn = document.createElement("button");
+        exprBtn.type = "button";
+        exprBtn.className = "param-expr-btn";
+        exprBtn.title = "Click to edit expression";
+
+        const exprText = document.createElement("span");
+        exprText.textContent = p.expr || String(p.value);
+        const editHint = document.createElement("span");
+        editHint.style.color = "var(--text-muted)";
+        editHint.textContent = "Edit";
+
+        exprBtn.appendChild(exprText);
+        exprBtn.appendChild(editHint);
+        exprBtn.addEventListener("click", function () {
+          appState.editingParam = p.name;
+          renderParameters();
+        });
+        row.appendChild(exprBtn);
+      }
+
+      el.paramsList.appendChild(row);
+    }
+  }
+
+  function updateEmptyHint() {
+    const hasBodies = appState.bodies.length > 0 || (appState.scene && appState.scene.bodies && appState.scene.bodies.length > 0);
+    el.emptyViewportHint.style.display = hasBodies ? "none" : "block";
+  }
+
+  // --- Camera & Math (Z-up, matching SolidCraft crates/viewport/src/camera.rs) ---
+
+  function cameraBasis() {
+    const cp = Math.cos(camera.pitch);
+    const sp = Math.sin(camera.pitch);
+    const sy = Math.sin(camera.yaw);
+    const cy = Math.cos(camera.yaw);
+
+    let bx = -sy * cp;
+    let by = -cy * cp;
+    let bz = sp;
+    const bl = Math.hypot(bx, by, bz) || 1;
+    bx /= bl; by /= bl; bz /= bl;
+
+    let rx = cy;
+    let ry = -sy;
+    let rz = 0;
+
+    // up = cross(back, right)
+    let ux = by * rz - bz * ry;
+    let uy = bz * rx - bx * rz;
+    let uz = bx * ry - by * rx;
+    const ul = Math.hypot(ux, uy, uz) || 1;
+    ux /= ul; uy /= ul; uz /= ul;
+
+    const eye = [
+      camera.target[0] + bx * camera.distance,
+      camera.target[1] + by * camera.distance,
+      camera.target[2] + bz * camera.distance
+    ];
+
+    return {
+      right: [rx, ry, rz],
+      up: [ux, uy, uz],
+      back: [bx, by, bz],
+      eye: eye
+    };
+  }
+
+  function buildViewMatrix(b) {
+    const r = b.right, u = b.up, k = b.back, e = b.eye;
+    const tx = -(r[0] * e[0] + r[1] * e[1] + r[2] * e[2]);
+    const ty = -(u[0] * e[0] + u[1] * e[1] + u[2] * e[2]);
+    const tz = -(k[0] * e[0] + k[1] * e[1] + k[2] * e[2]);
+    return new Float32Array([
+      r[0], u[0], k[0], 0,
+      r[1], u[1], k[1], 0,
+      r[2], u[2], k[2], 0,
+      tx,   ty,   tz,   1
+    ]);
+  }
+
+  function buildProjMatrix(fov, aspect, near, far) {
+    const f = 1.0 / Math.tan(fov * 0.5);
+    const nf = 1.0 / (near - far);
+    return new Float32Array([
+      f / Math.max(aspect, 0.01), 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (far + near) * nf, -1,
+      0, 0, 2 * far * near * nf, 0
+    ]);
+  }
+
+  function computeSceneBounds() {
+    if (appState.scene && appState.scene.bounds && Array.isArray(appState.scene.bounds.min) && Array.isArray(appState.scene.bounds.max)) {
+      const b = appState.scene.bounds;
+      if (b.min[0] <= b.max[0] && b.min[1] <= b.max[1] && b.min[2] <= b.max[2]) {
+        return b;
+      }
+    }
+    let min = [Infinity, Infinity, Infinity];
+    let max = [-Infinity, -Infinity, -Infinity];
+    let found = false;
+    for (let i = 0; i < appState.bodies.length; i++) {
+      const body = appState.bodies[i];
+      if (body.visible === false || !body.bounds) continue;
+      const bmin = body.bounds.min;
+      const bmax = body.bounds.max;
+      if (!bmin || !bmax) continue;
+      found = true;
+      for (let a = 0; a < 3; a++) {
+        min[a] = Math.min(min[a], bmin[a]);
+        max[a] = Math.max(max[a], bmax[a]);
+      }
+    }
+    if (found) return { min: min, max: max };
+    return { min: [-25, -25, -10], max: [25, 25, 25] };
+  }
+
+  function fitCameraToScene(resetPreset) {
+    const bounds = computeSceneBounds();
+    const cx = 0.5 * (bounds.min[0] + bounds.max[0]);
+    const cy = 0.5 * (bounds.min[1] + bounds.max[1]);
+    const cz = 0.5 * (bounds.min[2] + bounds.max[2]);
+    const dx = bounds.max[0] - bounds.min[0];
+    const dy = bounds.max[1] - bounds.min[1];
+    const dz = bounds.max[2] - bounds.min[2];
+    const radius = Math.max(0.5 * Math.hypot(dx, dy, dz), 1.0);
+
+    camera.target = [cx, cy, cz];
+    camera.distance = Math.max((radius / Math.sin(camera.fov * 0.5)) * 1.28, 5.0);
+    if (resetPreset) {
+      camera.yaw = STANDARD_VIEWS.iso.yaw;
+      camera.pitch = STANDARD_VIEWS.iso.pitch;
+    }
+    onCameraChanged();
+  }
+
+  function setStandardView(name) {
+    const v = STANDARD_VIEWS[name] || STANDARD_VIEWS.iso;
+    camera.yaw = v.yaw;
+    camera.pitch = v.pitch;
+    onCameraChanged();
+  }
+
+  function orbitCamera(dx, dy) {
+    const lim = Math.PI / 2 - 1e-4;
+    camera.yaw = (camera.yaw + dx * 0.008) % (Math.PI * 2);
+    camera.pitch = Math.max(-lim, Math.min(lim, camera.pitch + dy * 0.008));
+    onCameraChanged();
+  }
+
+  function panCamera(dx, dy) {
+    const b = cameraBasis();
+    const h = Math.max(el.viewportStage.clientHeight, 1);
+    const halfH = camera.distance * Math.tan(camera.fov * 0.5);
+    const k = (2.0 * halfH) / h;
+    camera.target[0] += (-b.right[0] * dx + b.up[0] * dy) * k;
+    camera.target[1] += (-b.right[1] * dx + b.up[1] * dy) * k;
+    camera.target[2] += (-b.right[2] * dx + b.up[2] * dy) * k;
+    onCameraChanged();
+  }
+
+  function zoomCamera(deltaY) {
+    const factor = Math.exp(deltaY * 0.0012);
+    camera.distance = Math.max(0.5, Math.min(1e6, camera.distance * factor));
+    onCameraChanged();
+  }
+
+  function drawTriad() {
+    const ctx = el.triadCanvas.getContext("2d");
+    if (!ctx) return;
+    const w = el.triadCanvas.width;
+    const h = el.triadCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const b = cameraBasis();
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const len = 26;
+
+    const axes = [
+      { label: "X", vec: [1, 0, 0], color: "#e86363" },
+      { label: "Y", vec: [0, 1, 0], color: "#58c982" },
+      { label: "Z", vec: [0, 0, 1], color: "#52a0f7" }
+    ].map(function (a) {
+      const sx = a.vec[0] * b.right[0] + a.vec[1] * b.right[1] + a.vec[2] * b.right[2];
+      const sy = a.vec[0] * b.up[0] + a.vec[1] * b.up[1] + a.vec[2] * b.up[2];
+      const sz = a.vec[0] * b.back[0] + a.vec[1] * b.back[1] + a.vec[2] * b.back[2];
+      return { label: a.label, color: a.color, sx: sx, sy: sy, sz: sz };
+    }).sort(function (a, c) {
+      return a.sz - c.sz;
+    });
+
+    ctx.font = "600 10px " + getComputedStyle(document.body).fontFamily;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i < axes.length; i++) {
+      const a = axes[i];
+      const px = cx + a.sx * len;
+      const py = cy - a.sy * len;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(px, py);
+      ctx.strokeStyle = a.color;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      const lx = cx + a.sx * (len + 9);
+      const ly = cy - a.sy * (len + 9);
+      ctx.fillStyle = a.color;
+      ctx.fillText(a.label, lx, ly);
+    }
+  }
+
+  // --- WebGL2 Renderer ---
+
+  const glState = {
+    gl: null,
+    meshProg: null,
+    lineProg: null,
+    meshLocs: null,
+    lineLocs: null,
+    bodyDraws: [],
+    gridDraw: null,
+    gridScaleKey: null,
+    needsRedraw: true
+  };
+
+  function compileShader(gl, type, src) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, src);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(shader);
+      gl.deleteShader(shader);
+      throw new Error("Shader compile failed: " + log);
+    }
+    return shader;
+  }
+
+  function linkProgram(gl, vsSrc, fsSrc) {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog);
+      gl.deleteProgram(prog);
+      throw new Error("Program link failed: " + log);
+    }
+    return prog;
+  }
+
+  function initWebGL2() {
+    const gl = el.glCanvas.getContext("webgl2", { antialias: true, alpha: false });
+    if (!gl) {
+      return false;
+    }
+
+    const meshVs = `#version 300 es
+      precision highp float;
+      layout(location = 0) in vec3 aPos;
+      layout(location = 1) in vec3 aNormal;
+      uniform mat4 uView;
+      uniform mat4 uProj;
+      out vec3 vPosView;
+      out vec3 vNormalView;
+      out vec3 vNormalWorld;
+      void main() {
+        vec4 pv = uView * vec4(aPos, 1.0);
+        vPosView = pv.xyz;
+        vNormalView = mat3(uView) * aNormal;
+        vNormalWorld = aNormal;
+        gl_Position = uProj * pv;
+      }
+    `;
+
+    const meshFs = `#version 300 es
+      precision highp float;
+      in vec3 vPosView;
+      in vec3 vNormalView;
+      in vec3 vNormalWorld;
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform int uHasNormals;
+      out vec4 fragColor;
+      void main() {
+        vec3 n = vNormalView;
+        if (uHasNormals == 0 || dot(n, n) < 1e-8) {
+          n = cross(dFdx(vPosView), dFdy(vPosView));
+        }
+        float len = length(n);
+        n = len > 1e-6 ? (n / len) : vec3(0.0, 0.0, 1.0);
+        if (!gl_FrontFacing) {
+          n = -n;
+        }
+
+        vec3 viewDir = normalize(-vPosView);
+        vec3 keyDir = normalize(vec3(0.45, 0.65, 0.85));
+        vec3 fillDir = normalize(vec3(-0.7, -0.25, 0.35));
+
+        float hemi = 0.5 + 0.5 * clamp(vNormalWorld.z, -1.0, 1.0);
+        vec3 ambient = uColor * mix(0.24, 0.36, hemi);
+
+        float diffKey = max(dot(n, keyDir), 0.0);
+        float diffFill = max(dot(n, fillDir), 0.0) * 0.32;
+
+        vec3 halfKey = normalize(keyDir + viewDir);
+        float spec = pow(max(dot(n, halfKey), 0.0), 42.0) * 0.26;
+        float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0) * 0.10;
+
+        vec3 col = ambient + uColor * (diffKey * 0.68 + diffFill) + vec3(spec + fresnel);
+        fragColor = vec4(col, uOpacity);
+      }
+    `;
+
+    const lineVs = `#version 300 es
+      precision highp float;
+      layout(location = 0) in vec3 aPos;
+      layout(location = 1) in vec3 aColor;
+      uniform mat4 uView;
+      uniform mat4 uProj;
+      uniform int uUseAttrColor;
+      uniform vec4 uFlatColor;
+      out vec4 vColor;
+      void main() {
+        vColor = uUseAttrColor != 0 ? vec4(aColor, 1.0) : uFlatColor;
+        gl_Position = uProj * uView * vec4(aPos, 1.0);
+      }
+    `;
+
+    const lineFs = `#version 300 es
+      precision highp float;
+      in vec4 vColor;
+      out vec4 fragColor;
+      void main() {
+        fragColor = vColor;
+      }
+    `;
+
+    try {
+      glState.meshProg = linkProgram(gl, meshVs, meshFs);
+      glState.lineProg = linkProgram(gl, lineVs, lineFs);
+    } catch (err) {
+      console.warn("WebGL2 shader initialization failed:", err);
+      return false;
+    }
+
+    glState.gl = gl;
+    glState.meshLocs = {
+      uView: gl.getUniformLocation(glState.meshProg, "uView"),
+      uProj: gl.getUniformLocation(glState.meshProg, "uProj"),
+      uColor: gl.getUniformLocation(glState.meshProg, "uColor"),
+      uOpacity: gl.getUniformLocation(glState.meshProg, "uOpacity"),
+      uHasNormals: gl.getUniformLocation(glState.meshProg, "uHasNormals")
+    };
+    glState.lineLocs = {
+      uView: gl.getUniformLocation(glState.lineProg, "uView"),
+      uProj: gl.getUniformLocation(glState.lineProg, "uProj"),
+      uUseAttrColor: gl.getUniformLocation(glState.lineProg, "uUseAttrColor"),
+      uFlatColor: gl.getUniformLocation(glState.lineProg, "uFlatColor")
+    };
+
+    return true;
+  }
+
+  function disposeBodyDraws() {
+    const gl = glState.gl;
+    if (!gl) return;
+    for (let i = 0; i < glState.bodyDraws.length; i++) {
+      const b = glState.bodyDraws[i];
+      if (b.triVao) gl.deleteVertexArray(b.triVao);
+      if (b.posBuf) gl.deleteBuffer(b.posBuf);
+      if (b.normBuf) gl.deleteBuffer(b.normBuf);
+      if (b.idxBuf) gl.deleteBuffer(b.idxBuf);
+      if (b.edgeVao) gl.deleteVertexArray(b.edgeVao);
+      if (b.edgeBuf) gl.deleteBuffer(b.edgeBuf);
+    }
+    glState.bodyDraws = [];
+  }
+
+  function uploadSceneToWebGL(scene) {
+    const gl = glState.gl;
+    if (!gl) return;
+    disposeBodyDraws();
+
+    const bodies = Array.isArray(scene && scene.bodies) ? scene.bodies : [];
+    let totalTris = 0;
+
+    for (let i = 0; i < bodies.length; i++) {
+      const body = bodies[i];
+      const positions = body.positions && body.positions.length ? new Float32Array(body.positions) : null;
+      const indices = body.indices && body.indices.length ? new Uint32Array(body.indices) : null;
+      const normals = body.normals && positions && body.normals.length === positions.length
+        ? new Float32Array(body.normals)
+        : null;
+      const edges = body.edges && body.edges.length ? new Float32Array(body.edges) : null;
+
+      let triVao = null, posBuf = null, normBuf = null, idxBuf = null, idxCount = 0;
+      if (positions && indices) {
+        triVao = gl.createVertexArray();
+        gl.bindVertexArray(triVao);
+
+        posBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+        if (normals) {
+          normBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, normals, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(1);
+          gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+        } else {
+          gl.disableVertexAttribArray(1);
+          gl.vertexAttrib3f(1, 0, 0, 1);
+        }
+
+        idxBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+        idxCount = indices.length;
+        totalTris += Math.floor(idxCount / 3);
+      }
+
+      let edgeVao = null, edgeBuf = null, edgeCount = 0;
+      if (edges && edges.length >= 6) {
+        edgeVao = gl.createVertexArray();
+        gl.bindVertexArray(edgeVao);
+        edgeBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, edges, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        gl.disableVertexAttribArray(1);
+        edgeCount = Math.floor(edges.length / 3);
+      }
+
+      gl.bindVertexArray(null);
+
+      glState.bodyDraws.push({
+        name: body.name || ("Body " + (i + 1)),
+        color: normalizeColorRgb(body.color),
+        opacity: typeof body.opacity === "number" ? Math.max(0, Math.min(1, body.opacity)) : 1.0,
+        triVao: triVao,
+        posBuf: posBuf,
+        normBuf: normBuf,
+        idxBuf: idxBuf,
+        idxCount: idxCount,
+        hasNormals: Boolean(normals),
+        edgeVao: edgeVao,
+        edgeBuf: edgeBuf,
+        edgeCount: edgeCount
+      });
+    }
+
+    el.hudStats.textContent = bodies.length + (bodies.length === 1 ? " body · " : " bodies · ") + totalTris.toLocaleString() + " tris";
+    glState.needsRedraw = true;
+  }
+
+  function ensureGridForDistance() {
+    const gl = glState.gl;
+    if (!gl) return;
+
+    const rawStep = Math.max(camera.distance * 0.08, 0.5);
+    const pow10 = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const norm = rawStep / pow10;
+    let step = pow10;
+    if (norm >= 5) step = 5 * pow10;
+    else if (norm >= 2) step = 2 * pow10;
+
+    if (glState.gridScaleKey === step && glState.gridDraw) return;
+
+    if (glState.gridDraw) {
+      gl.deleteVertexArray(glState.gridDraw.vao);
+      gl.deleteBuffer(glState.gridDraw.posBuf);
+      gl.deleteBuffer(glState.gridDraw.colBuf);
+    }
+
+    const halfLines = 15;
+    const extent = halfLines * step;
+    const pos = [];
+    const col = [];
+
+    function pushLine(x1, y1, z1, x2, y2, z2, r, g, b) {
+      pos.push(x1, y1, z1, x2, y2, z2);
+      col.push(r, g, b, r, g, b);
+    }
+
+    for (let i = -halfLines; i <= halfLines; i++) {
+      const c = i * step;
+      if (i === 0) continue;
+      const major = i % 5 === 0;
+      const cr = major ? 0.25 : 0.18;
+      const cg = major ? 0.28 : 0.21;
+      const cb = major ? 0.34 : 0.26;
+      pushLine(-extent, c, 0, extent, c, 0, cr, cg, cb);
+      pushLine(c, -extent, 0, c, extent, 0, cr, cg, cb);
+    }
+
+    // Negative X and Y grid center lines in major grid color
+    pushLine(-extent, 0, 0, 0, 0, 0, 0.25, 0.28, 0.34);
+    pushLine(0, -extent, 0, 0, 0, 0, 0.25, 0.28, 0.34);
+
+    // Origin +X (red), +Y (green), +Z (blue) axes
+    const axisLen = extent * 0.55;
+    pushLine(0, 0, 0, axisLen, 0, 0, 0.88, 0.36, 0.36);
+    pushLine(0, 0, 0, 0, axisLen, 0, 0.34, 0.78, 0.48);
+    pushLine(0, 0, 0, 0, 0, axisLen * 0.65, 0.32, 0.62, 0.96);
+
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const colBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(col), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+    gl.bindVertexArray(null);
+
+    glState.gridScaleKey = step;
+    glState.gridDraw = {
+      vao: vao,
+      posBuf: posBuf,
+      colBuf: colBuf,
+      vertCount: pos.length / 3
+    };
+  }
+
+  function isBodyVisible(name) {
+    for (let i = 0; i < appState.bodies.length; i++) {
+      if (appState.bodies[i].name === name) {
+        return appState.bodies[i].visible !== false;
+      }
+    }
+    return true;
+  }
+
+  function renderWebGL() {
+    if (appState.renderMode !== "webgl" || !glState.gl) return;
+    if (!glState.needsRedraw) return;
+    glState.needsRedraw = false;
+
+    const gl = glState.gl;
+    const w = el.glCanvas.width;
+    const h = el.glCanvas.height;
+    if (w <= 0 || h <= 0) return;
+
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.114, 0.133, 0.169, 1.0);
+    gl.clearDepth(1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+
+    const b = cameraBasis();
+    const view = buildViewMatrix(b);
+    const bounds = computeSceneBounds();
+    const sceneRadius = Math.max(
+      0.5 * Math.hypot(
+        bounds.max[0] - bounds.min[0],
+        bounds.max[1] - bounds.min[1],
+        bounds.max[2] - bounds.min[2]
+      ),
+      1.0
+    );
+    const near = Math.max(camera.distance * 0.002, sceneRadius * 0.001, 0.02);
+    const far = Math.max(camera.distance * 24.0, camera.distance + sceneRadius * 12.0, 2000.0);
+    const proj = buildProjMatrix(camera.fov, w / h, near, far);
+
+    // 1. Ground grid & XYZ axes
+    ensureGridForDistance();
+    if (glState.gridDraw) {
+      gl.useProgram(glState.lineProg);
+      gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
+      gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+      gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
+      gl.bindVertexArray(glState.gridDraw.vao);
+      gl.drawArrays(gl.LINES, 0, glState.gridDraw.vertCount);
+      gl.bindVertexArray(null);
+    }
+
+    // 2. Opaque bodies
+    gl.useProgram(glState.meshProg);
+    gl.uniformMatrix4fv(glState.meshLocs.uView, false, view);
+    gl.uniformMatrix4fv(glState.meshLocs.uProj, false, proj);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(1.0, 1.0);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+
+    for (let i = 0; i < glState.bodyDraws.length; i++) {
+      const body = glState.bodyDraws[i];
+      if (!body.triVao || !isBodyVisible(body.name) || body.opacity < 0.999) continue;
+      gl.uniform3fv(glState.meshLocs.uColor, body.color);
+      gl.uniform1f(glState.meshLocs.uOpacity, 1.0);
+      gl.uniform1i(glState.meshLocs.uHasNormals, body.hasNormals ? 1 : 0);
+      gl.bindVertexArray(body.triVao);
+      gl.drawElements(gl.TRIANGLES, body.idxCount, gl.UNSIGNED_INT, 0);
+    }
+
+    // 3. Sharp edge wireframes
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.useProgram(glState.lineProg);
+    gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
+    gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+    gl.uniform1i(glState.lineLocs.uUseAttrColor, 0);
+    gl.uniform4f(glState.lineLocs.uFlatColor, 0.08, 0.10, 0.14, 1.0);
+    for (let i = 0; i < glState.bodyDraws.length; i++) {
+      const body = glState.bodyDraws[i];
+      if (!body.edgeVao || !isBodyVisible(body.name)) continue;
+      gl.bindVertexArray(body.edgeVao);
+      gl.drawArrays(gl.LINES, 0, body.edgeCount);
+    }
+
+    // 4. Translucent bodies
+    gl.useProgram(glState.meshProg);
+    gl.uniformMatrix4fv(glState.meshLocs.uView, false, view);
+    gl.uniformMatrix4fv(glState.meshLocs.uProj, false, proj);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    for (let i = 0; i < glState.bodyDraws.length; i++) {
+      const body = glState.bodyDraws[i];
+      if (!body.triVao || !isBodyVisible(body.name) || body.opacity >= 0.999) continue;
+      gl.uniform3fv(glState.meshLocs.uColor, body.color);
+      gl.uniform1f(glState.meshLocs.uOpacity, body.opacity);
+      gl.uniform1i(glState.meshLocs.uHasNormals, body.hasNormals ? 1 : 0);
+      gl.bindVertexArray(body.triVao);
+      gl.drawElements(gl.TRIANGLES, body.idxCount, gl.UNSIGNED_INT, 0);
+    }
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
+  }
+
+  function scheduleRenderLoop() {
+    function tick() {
+      renderWebGL();
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // --- Scene & Snapshot Fetching ---
+
+  async function fetchScene() {
+    if (!glState.gl) return;
+    const headers = {};
+    if (appState.sceneEtag) {
+      headers["If-None-Match"] = appState.sceneEtag;
+    }
+    const res = await apiFetch("/api/v1/scene", { headers: headers });
+    if (res.status === 304) {
+      return;
+    }
+    if (!res.ok) {
+      throw new Error("Scene fetch failed (HTTP " + res.status + ")");
+    }
+    const etag = res.headers.get("ETag");
+    if (etag) appState.sceneEtag = etag;
+    const scene = await res.json();
+    appState.scene = scene;
+    appState.sceneRevision = typeof scene.revision === "number" ? scene.revision : appState.revision;
+    uploadSceneToWebGL(scene);
+    updateEmptyHint();
+
+    if (!appState.hasAutoFitted && Array.isArray(scene.bodies) && scene.bodies.length > 0) {
+      appState.hasAutoFitted = true;
+      fitCameraToScene(true);
+    }
+  }
+
+  function scheduleSnapshotFetch(delayMs) {
+    if (appState.renderMode !== "snapshot") return;
+    if (appState.snapshotTimer) {
+      clearTimeout(appState.snapshotTimer);
+    }
+    appState.snapshotTimer = setTimeout(fetchSnapshotFrame, delayMs);
+  }
+
+  async function fetchSnapshotFrame() {
+    if (appState.renderMode !== "snapshot") return;
+    if (appState.snapshotAbort) {
+      appState.snapshotAbort.abort();
+    }
+    const ac = new AbortController();
+    appState.snapshotAbort = ac;
+
+    const w = Math.max(160, Math.min(2048, Math.round(el.viewportStage.clientWidth || 800)));
+    const h = Math.max(120, Math.min(2048, Math.round(el.viewportStage.clientHeight || 600)));
+    const qs = new URLSearchParams({
+      width: String(w),
+      height: String(h),
+      yaw: camera.yaw.toFixed(6),
+      pitch: camera.pitch.toFixed(6),
+      distance: camera.distance.toFixed(4),
+      tx: camera.target[0].toFixed(4),
+      ty: camera.target[1].toFixed(4),
+      tz: camera.target[2].toFixed(4)
+    });
+
+    setViewportBanner("Rendering snapshot on host...");
+    try {
+      const res = await apiFetch("/api/v1/snapshot?" + qs.toString(), { signal: ac.signal });
+      if (!res.ok) {
+        throw new Error("Snapshot HTTP " + res.status);
+      }
+      const blob = await res.blob();
+      if (ac.signal.aborted) return;
+      const nextUrl = URL.createObjectURL(blob);
+      const prevUrl = appState.snapshotObjectUrl;
+      appState.snapshotObjectUrl = nextUrl;
+      el.snapshotImg.src = nextUrl;
+      if (prevUrl) URL.revokeObjectURL(prevUrl);
+      setViewportBanner("");
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      setViewportBanner("Snapshot error: " + err.message);
+    }
+  }
+
+  function refreshViewportData() {
+    if (appState.renderMode === "webgl") {
+      return fetchScene().catch(function (err) {
+        showToast("Scene error: " + err.message, "err");
+      });
+    }
+    scheduleSnapshotFetch(20);
+    return Promise.resolve();
+  }
+
+  function setRenderMode(mode, skipFetch) {
+    if (mode === "webgl" && !appState.webglSupported) {
+      mode = "snapshot";
+    }
+    appState.renderMode = mode;
+    el.btnModeWebgl.classList.toggle("active", mode === "webgl");
+    el.btnModeSnapshot.classList.toggle("active", mode === "snapshot");
+    el.glCanvas.style.display = mode === "webgl" ? "block" : "none";
+    el.snapshotImg.style.display = mode === "snapshot" ? "block" : "none";
+    el.hudMode.textContent = mode === "webgl" ? "WebGL2" : "Server Snapshot";
+    setViewportBanner("");
+
+    if (mode === "webgl") {
+      glState.needsRedraw = true;
+      if (!skipFetch) {
+        fetchScene().catch(function (err) {
+          showToast("Scene load failed: " + err.message, "err");
+        });
+      }
+    } else {
+      el.hudStats.textContent = appState.bodies.length + (appState.bodies.length === 1 ? " body" : " bodies");
+      if (!skipFetch) {
+        fetchSnapshotFrame();
+      }
+    }
+  }
+
+  function onCameraChanged() {
+    drawTriad();
+    if (appState.renderMode === "webgl") {
+      glState.needsRedraw = true;
+    } else {
+      scheduleSnapshotFetch(90);
+    }
+  }
+
+  function resizeViewport() {
+    const rect = el.viewportStage.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.max(1, Math.round(rect.width * dpr));
+    const ph = Math.max(1, Math.round(rect.height * dpr));
+    if (el.glCanvas.width !== pw || el.glCanvas.height !== ph) {
+      el.glCanvas.width = pw;
+      el.glCanvas.height = ph;
+      glState.needsRedraw = true;
+    }
+    if (appState.renderMode === "snapshot") {
+      scheduleSnapshotFetch(150);
+    }
+  }
+
+  // --- Viewport Pointer Controls ---
+
+  function bindViewportControls() {
+    let dragMode = null; // "orbit" | "pan"
+    let lastX = 0;
+    let lastY = 0;
+    let pinchDist = 0;
+
+    el.viewportStage.addEventListener("contextmenu", function (ev) {
+      ev.preventDefault();
+    });
+
+    el.viewportStage.addEventListener("pointerdown", function (ev) {
+      if (ev.button === 0 && !ev.shiftKey) {
+        dragMode = "orbit";
+      } else if (ev.button === 1 || ev.button === 2 || (ev.button === 0 && ev.shiftKey)) {
+        dragMode = "pan";
+      } else {
+        return;
+      }
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      el.viewportStage.setPointerCapture(ev.pointerId);
+    });
+
+    el.viewportStage.addEventListener("pointermove", function (ev) {
+      if (!dragMode) return;
+      const dx = ev.clientX - lastX;
+      const dy = ev.clientY - lastY;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (dragMode === "orbit") {
+        orbitCamera(dx, dy);
+      } else if (dragMode === "pan") {
+        panCamera(dx, dy);
+      }
+    });
+
+    function endDrag(ev) {
+      if (!dragMode) return;
+      dragMode = null;
+      if (el.viewportStage.hasPointerCapture(ev.pointerId)) {
+        el.viewportStage.releasePointerCapture(ev.pointerId);
+      }
+      if (appState.renderMode === "snapshot") {
+        scheduleSnapshotFetch(20);
+      }
+    }
+
+    el.viewportStage.addEventListener("pointerup", endDrag);
+    el.viewportStage.addEventListener("pointercancel", endDrag);
+
+    el.viewportStage.addEventListener("wheel", function (ev) {
+      ev.preventDefault();
+      zoomCamera(ev.deltaY);
+    }, { passive: false });
+
+    el.viewportStage.addEventListener("touchstart", function (ev) {
+      if (ev.touches.length === 2) {
+        pinchDist = Math.hypot(
+          ev.touches[0].clientX - ev.touches[1].clientX,
+          ev.touches[0].clientY - ev.touches[1].clientY
+        );
+      }
+    }, { passive: true });
+
+    el.viewportStage.addEventListener("touchmove", function (ev) {
+      if (ev.touches.length === 2 && pinchDist > 0) {
+        const nextDist = Math.hypot(
+          ev.touches[0].clientX - ev.touches[1].clientX,
+          ev.touches[0].clientY - ev.touches[1].clientY
+        );
+        const delta = pinchDist - nextDist;
+        pinchDist = nextDist;
+        zoomCamera(delta * 3.0);
+      }
+    }, { passive: true });
+  }
+
+  // --- Agent Chat & SSE ---
+
+  function renderAgentHeader() {
+    const mode = appState.agent.mode || "direct";
+    const model = appState.agent.model;
+    el.agentBadge.textContent = model ? (mode + " · " + model) : mode;
+    el.agentBusyBadge.style.display = appState.agent.busy ? "inline-flex" : "none";
+    el.btnStop.disabled = !appState.agent.busy;
+
+    const approval = appState.agent.approval === "ask" ? "ask" : "auto";
+    el.btnApprovalAuto.classList.toggle("active", approval === "auto");
+    el.btnApprovalAsk.classList.toggle("active", approval === "ask");
+
+    el.directHintBar.style.display = mode === "direct" ? "flex" : "none";
+  }
+
+  function scrollChatToBottom() {
+    el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+  }
+
+  function renderAllChat() {
+    el.chatMessages.innerHTML = "";
+    appState.toolCardsById.clear();
+
+    if (!appState.chatMessages.length && appState.pendingApprovals.size === 0) {
+      const welcome = document.createElement("div");
+      welcome.className = "chat-welcome";
+      welcome.innerHTML =
+        "<strong>Host Agent Ready</strong><br>" +
+        "Describe a part to model, ask to inspect measurements, or in direct command mode run engine commands directly:" +
+        "<code>/cmd solid.box {\"length\":30,\"width\":20,\"height\":10}</code>";
+      el.chatMessages.appendChild(welcome);
+      return;
+    }
+
+    for (let i = 0; i < appState.chatMessages.length; i++) {
+      appendChatItemElement(appState.chatMessages[i]);
+    }
+
+    appState.pendingApprovals.forEach(function (approval) {
+      appendApprovalCard(approval);
+    });
+
+    scrollChatToBottom();
+  }
+
+  function appendChatItemElement(item) {
+    if (item.kind === "user") {
+      const div = document.createElement("div");
+      div.className = "msg msg-user";
+      div.textContent = item.text || "";
+      el.chatMessages.appendChild(div);
+      item._el = div;
+      return;
+    }
+
+    if (item.kind === "assistant") {
+      const div = document.createElement("div");
+      div.className = "msg msg-assistant";
+      div.innerHTML = renderMarkdownSafe(item.text || "");
+      el.chatMessages.appendChild(div);
+      item._el = div;
+      return;
+    }
+
+    if (item.kind === "thought") {
+      const det = document.createElement("details");
+      det.className = "msg-thought";
+      const sum = document.createElement("summary");
+      sum.textContent = "Thought";
+      const body = document.createElement("div");
+      body.className = "msg-thought-body";
+      body.textContent = item.text || "";
+      det.appendChild(sum);
+      det.appendChild(body);
+      el.chatMessages.appendChild(det);
+      item._el = det;
+      item._bodyEl = body;
+      return;
+    }
+
+    if (item.kind === "tool") {
+      const det = document.createElement("details");
+      det.className = "tool-card";
+      if (item.status === "error") det.open = true;
+
+      const sum = document.createElement("summary");
+      const title = document.createElement("span");
+      title.className = "tool-title";
+      title.textContent = item.name || "tool";
+
+      const statusBadge = document.createElement("span");
+      updateToolStatusBadge(statusBadge, item.status);
+
+      sum.appendChild(title);
+      sum.appendChild(statusBadge);
+      det.appendChild(sum);
+
+      const body = document.createElement("div");
+      body.className = "tool-body";
+      det.appendChild(body);
+
+      renderToolBody(body, item);
+      el.chatMessages.appendChild(det);
+
+      item._el = det;
+      item._statusEl = statusBadge;
+      item._bodyEl = body;
+      if (item.id) {
+        appState.toolCardsById.set(item.id, item);
+      }
+      return;
+    }
+
+    if (item.kind === "error") {
+      const div = document.createElement("div");
+      div.className = "msg msg-error";
+      div.textContent = item.text || "Agent error";
+      el.chatMessages.appendChild(div);
+      item._el = div;
+    }
+  }
+
+  function updateToolStatusBadge(badge, status) {
+    const s = status || "running";
+    badge.textContent = s;
+    if (s === "done" || s === "ok" || s === "completed") {
+      badge.className = "badge ok";
+    } else if (s === "error" || s === "failed" || s === "denied") {
+      badge.className = "badge err";
+    } else {
+      badge.className = "badge warn";
+    }
+  }
+
+  function renderToolBody(container, item) {
+    container.innerHTML = "";
+    if (item.input !== undefined && item.input !== null) {
+      const lbl = document.createElement("div");
+      lbl.className = "tool-io-label";
+      lbl.textContent = "Input";
+      const pre = document.createElement("pre");
+      pre.className = "tool-io";
+      pre.textContent = formatJson(item.input);
+      container.appendChild(lbl);
+      container.appendChild(pre);
+    }
+    if (item.output !== undefined && item.output !== null) {
+      const lbl = document.createElement("div");
+      lbl.className = "tool-io-label";
+      lbl.textContent = item.status === "error" ? "Error" : "Output";
+      const pre = document.createElement("pre");
+      pre.className = "tool-io";
+      pre.textContent = formatJson(item.output);
+      container.appendChild(lbl);
+      container.appendChild(pre);
+    }
+  }
+
+  function appendApprovalCard(approval) {
+    const id = approval.id;
+    const existing = document.getElementById("approval-" + id);
+    if (existing) existing.remove();
+
+    const card = document.createElement("div");
+    card.className = "approval-card";
+    card.id = "approval-" + id;
+
+    const head = document.createElement("div");
+    head.className = "approval-head";
+    const name = approval.name || approval.tool || "Tool approval required";
+    head.innerHTML = "<span>Approval Required: <code>" + escapeHtml(name) + "</code></span>";
+
+    const badge = document.createElement("span");
+    badge.className = "badge warn";
+    badge.textContent = "pending";
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    if (approval.description) {
+      const desc = document.createElement("div");
+      desc.style.fontSize = "12px";
+      desc.textContent = approval.description;
+      card.appendChild(desc);
+    }
+
+    const args = approval.input !== undefined ? approval.input : approval.arguments;
+    if (args !== undefined && args !== null) {
+      const pre = document.createElement("pre");
+      pre.className = "tool-io";
+      pre.textContent = formatJson(args);
+      card.appendChild(pre);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+
+    const denyBtn = document.createElement("button");
+    denyBtn.className = "danger";
+    denyBtn.textContent = "Deny";
+
+    const allowBtn = document.createElement("button");
+    allowBtn.className = "success";
+    allowBtn.textContent = "Approve";
+
+    function respond(allow) {
+      allowBtn.disabled = true;
+      denyBtn.disabled = true;
+      apiJson("/api/v1/chat/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: id, allow: allow })
+      })
+        .then(function () {
+          appState.pendingApprovals.delete(id);
+          badge.className = allow ? "badge ok" : "badge err";
+          badge.textContent = allow ? "approved" : "denied";
+          actions.remove();
+        })
+        .catch(function (err) {
+          allowBtn.disabled = false;
+          denyBtn.disabled = false;
+          showToast("Approval failed: " + err.message, "err");
+        });
+    }
+
+    allowBtn.addEventListener("click", function () { respond(true); });
+    denyBtn.addEventListener("click", function () { respond(false); });
+
+    actions.appendChild(denyBtn);
+    actions.appendChild(allowBtn);
+    card.appendChild(actions);
+
+    el.chatMessages.appendChild(card);
+    scrollChatToBottom();
+  }
+
+  function pushChatItem(item) {
+    if (appState.chatMessages.length === 0) {
+      el.chatMessages.innerHTML = "";
+    }
+    const idx = appState.chatMessages.length;
+    appState.chatMessages.push(item);
+    appendChatItemElement(item);
+    scrollChatToBottom();
+    return idx;
+  }
+
+  async function fetchChatHistory() {
+    const data = await apiJson("/api/v1/chat/history");
+    appState.chatMessages = [];
+    appState.pendingApprovals.clear();
+    appState.streamingAssistantIdx = -1;
+    appState.streamingThoughtIdx = -1;
+
+    const msgs = Array.isArray(data && data.messages) ? data.messages : [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      const role = m.role || m.kind || "assistant";
+      if (role === "user") {
+        appState.chatMessages.push({ kind: "user", text: m.text || m.content || "" });
+      } else if (role === "thought") {
+        appState.chatMessages.push({ kind: "thought", text: m.text || m.content || "" });
+      } else if (role === "tool") {
+        appState.chatMessages.push({
+          kind: "tool",
+          id: m.id || m.call_id,
+          name: m.name || m.tool,
+          status: m.status || "done",
+          input: m.input !== undefined ? m.input : m.arguments,
+          output: m.output !== undefined ? m.output : (m.result !== undefined ? m.result : m.error)
+        });
+      } else if (role === "error") {
+        appState.chatMessages.push({ kind: "error", text: m.text || m.error || m.message || "" });
+      } else {
+        if (m.thought) {
+          appState.chatMessages.push({ kind: "thought", text: m.thought });
+        }
+        const tools = Array.isArray(m.tools) ? m.tools : (Array.isArray(m.tool_calls) ? m.tool_calls : []);
+        for (let t = 0; t < tools.length; t++) {
+          const tc = tools[t];
+          appState.chatMessages.push({
+            kind: "tool",
+            id: tc.id || tc.call_id,
+            name: tc.name || tc.tool,
+            status: tc.status || "done",
+            input: tc.input !== undefined ? tc.input : tc.arguments,
+            output: tc.output !== undefined ? tc.output : (tc.result !== undefined ? tc.result : tc.error)
+          });
+        }
+        const txt = m.text || m.content || "";
+        if (txt) {
+          appState.chatMessages.push({ kind: "assistant", text: txt });
+        }
+      }
+    }
+
+    const approvals = Array.isArray(data && data.pending_approvals) ? data.pendingApprovals : [];
+    for (let i = 0; i < approvals.length; i++) {
+      const a = approvals[i];
+      if (a && a.id) {
+        appState.pendingApprovals.set(a.id, a);
+      }
+    }
+
+    renderAllChat();
+  }
+
+  function handleSseEvent(eventName, rawData) {
+    let data = rawData;
+    if (typeof rawData === "string" && rawData.length > 0) {
+      try {
+        data = JSON.parse(rawData);
+      } catch (_e) {
+        data = rawData;
+      }
+    }
+
+    if (eventName === "revision") {
+      const nextRev = typeof data === "number" ? data : Number(data && data.revision);
+      if (Number.isFinite(nextRev) && nextRev !== appState.revision) {
+        appState.revision = nextRev;
+        el.revBadge.textContent = "rev " + nextRev;
+      }
+      fetchState().catch(function () {});
+      refreshViewportData();
+      return;
+    }
+
+    if (eventName === "agent_text") {
+      appState.agent.busy = true;
+      renderAgentHeader();
+
+      const text = typeof data === "string" ? data : (data.delta ?? data.text ?? data.content ?? "");
+      const isThought = Boolean(data && (data.thought || data.is_thought || data.kind === "thought" || data.role === "thought"));
+
+      if (isThought) {
+        if (appState.streamingThoughtIdx < 0 || !appState.chatMessages[appState.streamingThoughtIdx]) {
+          appState.streamingThoughtIdx = pushChatItem({ kind: "thought", text: text });
+        } else {
+          const item = appState.chatMessages[appState.streamingThoughtIdx];
+          item.text += text;
+          if (item._bodyEl) item._bodyEl.textContent = item.text;
+          scrollChatToBottom();
+        }
+      } else {
+        if (appState.streamingAssistantIdx < 0 || !appState.chatMessages[appState.streamingAssistantIdx]) {
+          appState.streamingAssistantIdx = pushChatItem({ kind: "assistant", text: text });
+        } else {
+          const item = appState.chatMessages[appState.streamingAssistantIdx];
+          item.text += text;
+          if (item._el) item._el.innerHTML = renderMarkdownSafe(item.text);
+          scrollChatToBottom();
+        }
+      }
+      return;
+    }
+
+    if (eventName === "agent_tool") {
+      appState.agent.busy = true;
+      renderAgentHeader();
+      // Break current streaming text block so subsequent text appears after the tool card
+      appState.streamingAssistantIdx = -1;
+      appState.streamingThoughtIdx = -1;
+
+      const id = data && (data.id || data.call_id);
+      const existing = id ? appState.toolCardsById.get(id) : null;
+      const input = data && (data.input !== undefined ? data.input : (data.arguments !== undefined ? data.arguments : data.params));
+      const output = data && (data.output !== undefined ? data.output : (data.result !== undefined ? data.result : data.error));
+      const status = (data && data.status) || (output !== undefined ? "done" : "running");
+
+      if (existing) {
+        if (data.name || data.tool) existing.name = data.name || data.tool;
+        existing.status = status;
+        if (input !== undefined) existing.input = input;
+        if (output !== undefined) existing.output = output;
+        if (existing._statusEl) updateToolStatusBadge(existing._statusEl, existing.status);
+        if (existing._bodyEl) renderToolBody(existing._bodyEl, existing);
+        if (existing._el && existing.status === "error") existing._el.open = true;
+        scrollChatToBottom();
+      } else {
+        pushChatItem({
+          kind: "tool",
+          id: id,
+          name: (data && (data.name || data.tool)) || "tool",
+          status: status,
+          input: input,
+          output: output
+        });
+      }
+      return;
+    }
+
+    if (eventName === "agent_approval") {
+      if (data && data.id) {
+        if (appState.chatMessages.length === 0 && appState.pendingApprovals.size === 0) {
+          el.chatMessages.innerHTML = "";
+        }
+        appState.pendingApprovals.set(data.id, data);
+        appendApprovalCard(data);
+      }
+      return;
+    }
+
+    if (eventName === "agent_done") {
+      appState.agent.busy = false;
+      appState.streamingAssistantIdx = -1;
+      appState.streamingThoughtIdx = -1;
+      renderAgentHeader();
+      fetchState().catch(function () {});
+      refreshViewportData();
+      return;
+    }
+
+    if (eventName === "agent_error") {
+      appState.agent.busy = false;
+      appState.streamingAssistantIdx = -1;
+      appState.streamingThoughtIdx = -1;
+      renderAgentHeader();
+      const msg = typeof data === "string" ? data : ((data && (data.error || data.message)) || "Agent error");
+      pushChatItem({ kind: "error", text: msg });
+    }
+  }
+
+  function disconnectEvents() {
+    if (appState.sseReconnectTimer) {
+      clearTimeout(appState.sseReconnectTimer);
+      appState.sseReconnectTimer = null;
+    }
+    if (appState.sseAbort) {
+      appState.sseAbort.abort();
+      appState.sseAbort = null;
+    }
+  }
+
+  async function connectEvents() {
+    disconnectEvents();
+    const ac = new AbortController();
+    appState.sseAbort = ac;
+    setConnStatus("connecting", "Connecting event stream...");
+
+    try {
+      const res = await fetch("/api/v1/events", {
+        method: "GET",
+        headers: authHeaders({ "Accept": "text/event-stream" }),
+        signal: ac.signal
+      });
+      if (res.status === 401) {
+        setConnStatus("error", "Authentication required");
+        openAuthModal("Authentication required (401). Enter the host Bearer token.");
+        return;
+      }
+      if (!res.ok || !res.body) {
+        throw new Error("SSE HTTP " + res.status);
+      }
+
+      setConnStatus("connected", "Connected to host event stream");
+      appState.sseRetryMs = 1000;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let eventName = "message";
+      let dataLines = [];
+
+      function dispatchFrame() {
+        if (dataLines.length > 0) {
+          handleSseEvent(eventName, dataLines.join("\n"));
+        }
+        eventName = "message";
+        dataLines = [];
+      }
+
+      while (!ac.signal.aborted) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          let line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (line.endsWith("\r")) line = line.slice(0, -1);
+
+          if (line === "") {
+            dispatchFrame();
+          } else if (line.startsWith(":")) {
+            // SSE comment/heartbeat
+          } else if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim() || "message";
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).replace(/^ /, ""));
+          }
+        }
+      }
+      if (!ac.signal.aborted) {
+        scheduleSseReconnect();
+      }
+    } catch (err) {
+      if (ac.signal.aborted) return;
+      setConnStatus("error", "Disconnected: " + err.message);
+      scheduleSseReconnect();
+    }
+  }
+
+  function scheduleSseReconnect() {
+    if (appState.sseReconnectTimer) return;
+    setConnStatus("connecting", "Reconnecting...");
+    const wait = appState.sseRetryMs;
+    appState.sseRetryMs = Math.min(appState.sseRetryMs * 2, 10000);
+    appState.sseReconnectTimer = setTimeout(function () {
+      appState.sseReconnectTimer = null;
+      connectEvents();
+    }, wait);
+  }
+
+  async function sendChatMessage() {
+    const text = el.chatInput.value.trim();
+    if (!text) return;
+    el.chatInput.value = "";
+    appState.streamingAssistantIdx = -1;
+    appState.streamingThoughtIdx = -1;
+    pushChatItem({ kind: "user", text: text });
+
+    appState.agent.busy = true;
+    renderAgentHeader();
+
+    try {
+      await apiJson("/api/v1/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: text,
+          approval: appState.agent.approval === "ask" ? "ask" : "auto"
+        })
+      });
+    } catch (err) {
+      appState.agent.busy = false;
+      renderAgentHeader();
+      pushChatItem({ kind: "error", text: "Failed to send message: " + err.message });
+    }
+  }
+
+  async function stopChatTurn() {
+    try {
+      await apiJson("/api/v1/chat/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      showToast("Stop requested", "");
+    } catch (err) {
+      showToast("Stop failed: " + err.message, "err");
+    }
+  }
+
+  // --- Wire UI Actions ---
+
+  function bindUiActions() {
+    el.btnToggleInspector.addEventListener("click", function () {
+      el.inspector.classList.toggle("collapsed");
+      setTimeout(resizeViewport, 170);
+    });
+
+    el.btnToggleChat.addEventListener("click", function () {
+      el.chatSidebar.classList.toggle("collapsed");
+      setTimeout(resizeViewport, 170);
+    });
+
+    el.btnRefreshState.addEventListener("click", function () {
+      fetchState().catch(function (err) {
+        showToast("Refresh failed: " + err.message, "err");
+      });
+    });
+
+    document.querySelectorAll("[data-view]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        setStandardView(btn.getAttribute("data-view"));
+      });
+    });
+
+    el.btnFit.addEventListener("click", function () {
+      fitCameraToScene(false);
+    });
+
+    el.btnModeWebgl.addEventListener("click", function () {
+      setRenderMode("webgl");
+    });
+
+    el.btnModeSnapshot.addEventListener("click", function () {
+      setRenderMode("snapshot");
+    });
+
+    el.btnUndo.addEventListener("click", function () {
+      executeCommand("edit.undo", {})
+        .then(function () { showToast("Undid last change", "ok"); })
+        .catch(function (err) { showToast("Undo failed: " + err.message, "err"); });
+    });
+
+    el.btnRedo.addEventListener("click", function () {
+      executeCommand("edit.redo", {})
+        .then(function () { showToast("Redid change", "ok"); })
+        .catch(function (err) { showToast("Redo failed: " + err.message, "err"); });
+    });
+
+    el.btnSave.addEventListener("click", function () {
+      executeCommand("file.save", {})
+        .then(function () { showToast("Design saved on host", "ok"); })
+        .catch(function (err) {
+          const msg = err.message || "";
+          if (/path|file|no path|save as|unnamed/i.test(msg)) {
+            openSaveModal();
+          } else {
+            showToast("Save failed: " + msg, "err");
+          }
+        });
+    });
+
+    el.btnAuth.addEventListener("click", function () {
+      openAuthModal("");
+    });
+
+    el.btnAuthClose.addEventListener("click", closeAuthModal);
+
+    el.btnAuthClear.addEventListener("click", function () {
+      appState.token = "";
+      sessionStorage.removeItem(TOKEN_KEY);
+      el.authTokenInput.value = "";
+      closeAuthModal();
+      initializeSession();
+    });
+
+    el.btnAuthSubmit.addEventListener("click", function () {
+      const tok = el.authTokenInput.value.trim();
+      appState.token = tok;
+      if (tok) {
+        sessionStorage.setItem(TOKEN_KEY, tok);
+      } else {
+        sessionStorage.removeItem(TOKEN_KEY);
+      }
+      closeAuthModal();
+      initializeSession();
+    });
+
+    el.authTokenInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        el.btnAuthSubmit.click();
+      }
+    });
+
+    el.btnSaveClose.addEventListener("click", closeSaveModal);
+    el.btnSaveCancel.addEventListener("click", closeSaveModal);
+
+    el.btnSaveConfirm.addEventListener("click", function () {
+      const path = el.savePathInput.value.trim();
+      if (!path) return;
+      el.btnSaveConfirm.disabled = true;
+      executeCommand("file.save", { path: path })
+        .then(function () {
+          el.btnSaveConfirm.disabled = false;
+          closeSaveModal();
+          showToast("Saved to " + path, "ok");
+        })
+        .catch(function (err) {
+          el.btnSaveConfirm.disabled = false;
+          el.saveModalErr.textContent = err.message;
+          el.saveModalErr.style.display = "block";
+        });
+    });
+
+    el.btnApprovalAuto.addEventListener("click", function () {
+      appState.agent.approval = "auto";
+      renderAgentHeader();
+    });
+
+    el.btnApprovalAsk.addEventListener("click", function () {
+      appState.agent.approval = "ask";
+      renderAgentHeader();
+    });
+
+    el.btnTryDirect.addEventListener("click", function () {
+      el.chatInput.value = '/cmd solid.box {"length":30,"width":20,"height":10}';
+      el.chatInput.focus();
+    });
+
+    el.btnSend.addEventListener("click", sendChatMessage);
+    el.btnStop.addEventListener("click", stopChatTurn);
+
+    el.chatInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        sendChatMessage();
+      }
+    });
+  }
+
+  // --- Bootstrap ---
+
+  async function initializeSession() {
+    disconnectEvents();
+    appState.sceneEtag = null;
+    try {
+      await fetchState(false);
+      await Promise.all([
+        fetchChatHistory().catch(function () {}),
+        refreshViewportData()
+      ]);
+      connectEvents();
+    } catch (err) {
+      if (!/Unauthorized/.test(err.message)) {
+        setConnStatus("error", err.message);
+        showToast("Connection error: " + err.message, "err");
+      }
+    }
+  }
+
+  function boot() {
+    appState.webglSupported = initWebGL2();
+    if (!appState.webglSupported) {
+      el.btnModeWebgl.disabled = true;
+      el.btnModeWebgl.title = "WebGL2 is unavailable in this browser";
+      setRenderMode("snapshot", true);
+      showToast("WebGL2 unavailable — switched to Server Snapshot mode", "");
+    } else {
+      setRenderMode("webgl", true);
+      scheduleRenderLoop();
+    }
+
+    bindViewportControls();
+    bindUiActions();
+    drawTriad();
+    resizeViewport();
+
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(resizeViewport).observe(el.viewportStage);
+    } else {
+      window.addEventListener("resize", resizeViewport);
+    }
+
+    initializeSession();
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
