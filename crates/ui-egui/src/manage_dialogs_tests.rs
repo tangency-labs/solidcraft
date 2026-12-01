@@ -804,28 +804,40 @@ fn configuration_and_appearance_open_at_top_and_retain_user_scroll() {
 }
 
 /// Parameters opens as a floating panel: its title bar moves it and the place holds; a drag far
-/// past the window's edges leaves it inside the window, still open.
+/// past the window's edges leaves it inside the window, still open. In a 1280 x 720 window the
+/// panel opens with room around it, so it still moves and its corner still resizes it.
 #[test]
 fn parameters_panel_moves_by_its_title_and_stays_in_the_window() {
-    let mut h = fixture();
-    h.call("ui.resize", json!({"width":1800,"height":1000}));
-    h.app.start("parameters.change");
-    h.frames(6);
-    let rest = scenario::handle_at("parameters:title").unwrap();
-    h.call("ui.drag", json!({"x0":rest.x,"y0":rest.y,"x1":rest.x,"y1":rest.y+100.0,"steps":8}));
-    h.frames(6);
-    let moved = scenario::handle_at("parameters:title").unwrap();
-    assert!((moved - rest - egui::vec2(0.0, 100.0)).length() < 2.0, "{rest:?} -> {moved:?}");
-    h.frames(6);
-    assert_eq!(Some(moved), scenario::handle_at("parameters:title"), "the place survives idle frames");
-    for delta in [egui::vec2(3000.0, 3000.0), egui::vec2(-3000.0, -3000.0)] {
-        let title = scenario::handle_at("parameters:title").unwrap();
-        h.call("ui.drag", json!({"x0":title.x,"y0":title.y,"x1":title.x+delta.x,"y1":title.y+delta.y,"steps":8}));
+    for (width, height, step) in [(1800.0, 1000.0, 100.0), (1280.0, 720.0, 20.0)] {
+        let mut h = fixture();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.start("parameters.change");
         h.frames(6);
-        let title = scenario::handle_at("parameters:title").unwrap();
-        assert!(h.ctx.content_rect().contains(title), "{title:?} outside the window");
-        assert!(scenario::handle_at("dialog:ok").is_some_and(|ok| h.ctx.content_rect().contains(ok)), "the footer stays in the window");
-        assert!(h.app.params.is_some());
+        let rest = scenario::handle_at("parameters:title").unwrap();
+        h.call("ui.drag", json!({"x0":rest.x,"y0":rest.y,"x1":rest.x,"y1":rest.y+step,"steps":8}));
+        h.frames(6);
+        let moved = scenario::handle_at("parameters:title").unwrap();
+        assert!((moved - rest - egui::vec2(0.0, step)).length() < 2.0, "{width}: {rest:?} -> {moved:?}");
+        h.frames(6);
+        assert_eq!(Some(moved), scenario::handle_at("parameters:title"), "the place survives idle frames");
+        // The bottom-right corner shrinks the panel: OK, at the footer's right, follows it.
+        let card = scenario::rect_of("parameters:title").unwrap().union(scenario::rect_of("dialog:footer").unwrap());
+        let ok = scenario::handle_at("dialog:ok").unwrap();
+        let corner = card.right_bottom() - egui::vec2(2.0, 2.0);
+        h.call("ui.move", json!({"x":corner.x,"y":corner.y}));
+        h.call("ui.drag", json!({"x0":corner.x,"y0":corner.y,"x1":corner.x-60.0,"y1":corner.y-40.0,"steps":8}));
+        h.frames(6);
+        let shrunk = scenario::handle_at("dialog:ok").unwrap();
+        assert!((shrunk - ok - egui::vec2(-60.0, -40.0)).length() < 3.0, "{width}: the corner resizes: {ok:?} -> {shrunk:?}");
+        for delta in [egui::vec2(3000.0, 3000.0), egui::vec2(-3000.0, -3000.0)] {
+            let title = scenario::handle_at("parameters:title").unwrap();
+            h.call("ui.drag", json!({"x0":title.x,"y0":title.y,"x1":title.x+delta.x,"y1":title.y+delta.y,"steps":8}));
+            h.frames(6);
+            let title = scenario::handle_at("parameters:title").unwrap();
+            assert!(h.ctx.content_rect().contains(title), "{title:?} outside the window");
+            assert!(scenario::handle_at("dialog:ok").is_some_and(|ok| h.ctx.content_rect().contains(ok)), "the footer stays in the window");
+            assert!(h.app.params.is_some());
+        }
     }
 }
 

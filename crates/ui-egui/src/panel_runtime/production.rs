@@ -984,12 +984,10 @@ pub(crate) fn sync_production_visibility(app: &mut crate::SolveApp) -> PanelResu
                 })
                 .flatten();
             let destination = if zone == Zone::Floating {
-                Destination::NewSection {
-                    section,
-                    index: layout.sections.len(),
-                    location: SectionLocation::Floating { origin: floating_origin(addition.map(|(_, capacity)| capacity), size) },
-                    size,
-                }
+                let area = addition.map(|(_, capacity)| capacity);
+                let origin = floating_origin(area, size);
+                let (origin, size) = area.and_then(|area| fitted_floating(area, origin, size)).unwrap_or((origin, size));
+                Destination::NewSection { section, index: layout.sections.len(), location: SectionLocation::Floating { origin }, size }
             } else if let Some(anchor) = outer {
                 Destination::Relative {
                     section: anchor.id.clone(),
@@ -1034,11 +1032,23 @@ pub(crate) fn sync_production_visibility(app: &mut crate::SolveApp) -> PanelResu
                 && instance.requested_open != visible
                 && (!visible || product.available(app))
             {
+                let fit = match (&instance.memory.location, addition) {
+                    (SectionLocation::Floating { origin }, Some((_, area))) if visible => {
+                        fitted_floating(area, *origin, instance.memory.size).map(|(origin, size)| (instance.memory.section.clone(), origin, size))
+                    }
+                    _ => None,
+                };
                 mutations.push(if visible {
                     Mutation::Open { kind: instance.kind.clone(), instance: id, destination: None }
                 } else {
                     Mutation::Close { instance: id }
                 });
+                // A floating panel larger than the panel area, or partly outside it, opens fitted
+                // inside it: with no room around it, it could not be moved and its edges sat on
+                // other controls, so it could not be resized either.
+                if let Some((section, origin, size)) = fit {
+                    mutations.push(Mutation::SetFloatingRect { section, origin, size });
+                }
             }
         }
     }
@@ -1318,6 +1328,22 @@ fn floating_origin(capacity: Option<LogicalRect>, size: Size) -> Point {
         Some(area) => Point { x: area.origin.x + ((area.size.width - size.width) / 2.0).max(step), y: area.origin.y + step * 2.0 },
         None => Point { x: step * 4.0, y: step * 4.0 },
     }
+}
+
+/// The place and size that keep a floating panel inside `area` with a margin of free space on
+/// every side, so its title can move it and each edge can be grabbed. None when it already fits.
+fn fitted_floating(area: LogicalRect, origin: Point, size: Size) -> Option<(Point, Size)> {
+    let margin = solidcraft_theme::Tokens::get().space_24;
+    let width = size.width.min((area.size.width - 2.0 * margin).max(1.0));
+    let height = size.height.min((area.size.height - 2.0 * margin).max(1.0));
+    let x = origin.x.min(area.origin.x + area.size.width - margin - width).max(area.origin.x + margin);
+    let y = origin.y.min(area.origin.y + area.size.height - margin - height).max(area.origin.y + margin);
+    let fitted = (Point { x, y }, Size { width, height });
+    let unchanged = (fitted.0.x - origin.x).abs() < 0.5
+        && (fitted.0.y - origin.y).abs() < 0.5
+        && (width - size.width).abs() < 0.5
+        && (height - size.height).abs() < 0.5;
+    (!unchanged && [x, y, width, height].iter().all(|value| value.is_finite())).then_some(fitted)
 }
 
 fn registry() -> PanelResult<PanelRegistry> {
