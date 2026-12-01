@@ -3217,6 +3217,18 @@ fn edge_of_key(key: &str) -> Option<&str> {
 
 fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcraft_doc::expr::Kind)> {
     let mut keys: Vec<_> = kind.inputs().into_iter().map(|(label, _, unit)| (label.to_string(), unit)).collect();
+    if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } = kind {
+        // The walk emits each distance, then the two offsets for a circular reference.
+        let reference_keys = references.iter().enumerate().flat_map(|(i, reference)| {
+            let edge = edge_token(edge_names, i, reference.edge.0);
+            let fields: &[&str] = if reference.circle.is_some() { &["circle.distance", "circle.x", "circle.y"] } else { &["distance"] };
+            fields.iter().map(move |field| format!("reference.edge{edge}.{field}"))
+        });
+        let reference_inputs = keys.iter_mut().filter(|(label, _)| matches!(label.as_str(), "Reference distance" | "Offset X" | "Offset Y"));
+        for ((key, _), reference_key) in reference_inputs.zip(reference_keys) {
+            *key = reference_key;
+        }
+    }
     // Rotation labels repeat across groups. Key each to its path and unordered line set, also
     // in the canonical flat form, so deleting an earlier group cannot take the survivor's name.
     if let FeatureKind::FrameMember { path_sketch, .. } = kind {
@@ -3315,17 +3327,31 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
 
 /// Carry names to the same inputs through a timeline edit or redefine. Empty slots need fresh names.
 fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String> {
-    // Each flange edge by the persistent name its pick stored; a feature saved before its edges
-    // were named reads its picks' names now, as the edit that makes a flange does, so old and new
-    // keys name edges alike.
+    // Older designs can have reference picks without stored edge names. Resolve the missing
+    // names against the same model as the edit so both sides identify the edge the same way.
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
-        match &f.kind {
+        let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+        let mut resolved = match &f.kind {
             FeatureKind::SheetFlange { edges, .. } if f.edge_names.is_empty() => {
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
-                solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(old.id), &points)
+                return solidcraft_doc::sheet::sheet_edge_names(&s.model.state_before(old.id), &points);
             }
-            _ => f.edge_names.clone(),
+            FeatureKind::Hole { references, position, .. } if missing(references) => {
+                let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
+                solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(old.id), position.0, &points)
+            }
+            FeatureKind::Cylinder { references, base, .. } if missing(references) => {
+                solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(old.id), base, references)
+            }
+            _ => return f.edge_names.clone(),
+        };
+        resolved.resize_with(resolved.len().max(f.edge_names.len()), String::new);
+        for (slot, stored) in resolved.iter_mut().zip(&f.edge_names) {
+            if !stored.is_empty() {
+                slot.clone_from(stored);
+            }
         }
+        resolved
     };
     let old_keys = input_keys(&old.kind, &edge_names(old));
     let keys = input_keys(&new.kind, &edge_names(new));
@@ -3355,6 +3381,7 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
             param_names[i] = old_inputs.remove(k).3.clone();
         }
     }
+    let requires_exact_key = |key: &str| edge_of_key(key).is_some() || key.starts_with("capture_position.") || key.starts_with("reference.edge");
     // A name follows the material it was given to, not the order of the list. When a segment input's
     // key misses (a stretch deleted or merged, so the survivor's fractions are new), it is matched to
     // the old input of the same label and kind that carries the same expression first: the survivor
@@ -3400,7 +3427,7 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
         // An edge's own angle or height whose key missed is on an edge the old feature did not
         // have: it keeps the constructor's name, and a deleted edge's name never lands on it
         // (#5927, #5928).
-        if edge_of_key(key).is_some() || key.starts_with("capture_position.") {
+        if requires_exact_key(key) {
             continue;
         }
         if key.starts_with("frame.member.rotation.") && !flat_rotation {
@@ -3412,9 +3439,8 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
             *old_label == new_inputs[i].0
                 && old_kind == kind
                 && segment_span(old_key).is_none()
-                && edge_of_key(old_key).is_none()
+                && !requires_exact_key(old_key)
                 && (flat_rotation || !old_key.starts_with("frame.member.rotation."))
-                && !old_key.starts_with("capture_position.")
         }) {
             param_names[i] = old_inputs.remove(k).3.clone();
         }
