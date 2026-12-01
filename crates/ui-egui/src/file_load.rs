@@ -1378,14 +1378,20 @@ fn step_staged(running: &mut Running) {
         }
         return;
     }
+    // The body the command selects (`body_index`), read and held as the command will read it. A
+    // call the command refuses reads the whole file; the command then says why.
+    let body_index = match staged.command {
+        "doc.open" | "file.insert_step" => solidcraft_engine::cmd::staged_step_body_index(&staged.params, staged.command).ok().flatten(),
+        _ => None,
+    };
     let Some(reading) = staged.reading.as_mut() else {
         // Parse and walk the file. The reading keeps the watch: its steps report progress and
         // stop on Cancel.
         let read = solidcraft_engine::io::vfs::scoped(scope, || {
             let bytes = solidcraft_engine::io::limits::read(&path, solidcraft_engine::io::limits::Kind::Step).map_err(|e| format!("{path}: {e}"))?;
             // The same text the import command makes of the bytes, so it finds this reading.
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            solidcraft_engine::doc::progress::watch(progress.clone(), || solidcraft_engine::kernel::StepReading::new(&text))
+            let text = solidcraft_engine::io::step_text(&bytes);
+            solidcraft_engine::doc::progress::watch(progress.clone(), || solidcraft_engine::kernel::StepReading::new_selection(&text, body_index))
                 .map_err(|e| format!("{path}: {e}"))
         });
         match read {
@@ -1476,10 +1482,10 @@ fn step_opening(
         }
         let next = opening.progress().0;
         if staged.read_for != Some(next)
-            && let Some(text) = opening.next_import()
+            && let Some((text, body_index)) = opening.next_import_selection()
         {
             staged.read_for = Some(next);
-            staged.reading = watch(progress.clone(), || solidcraft_engine::kernel::StepReading::new(&text)).ok();
+            staged.reading = watch(progress.clone(), || solidcraft_engine::kernel::StepReading::new_selection(&text, body_index)).ok();
             continue;
         }
         let more = scoped(scope.clone(), || watch(progress.clone(), || opening.step()));
@@ -1991,6 +1997,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             }
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
+            app.say_link_open_warning(&made.result);
             request.answer(Ok(made.result));
         }
         Err(e) => {
@@ -2148,6 +2155,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // A tab of its own at the place asked for, or the blank design's place.
                     // Opened by a program, not the user: nothing is asked about its links.
                     app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                    app.docs.keep_saved_links_on_open = made.result["link_warning"].is_string();
                     // The design keeps the folders its caller may use: what it reads by itself stays within them.
                     app.docs.opening_scope = request.link_scope();
                     let shown = if provisional.is_some() {
@@ -2160,6 +2168,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         })
                     };
                     app.docs.quiet_open = false;
+                    app.docs.keep_saved_links_on_open = false;
                     app.docs.opening_scope = None;
                     // No tab left for it: the status said why, and nothing else of the open happens.
                     if !shown {
@@ -2244,6 +2253,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 }
                 if request.kind == Kind::Open {
                     crate::documents::design_opened(app, &request.path);
+                }
+                if !request.insert() {
+                    app.say_link_open_warning(&made.result);
                 }
                 request.answer(Ok(made.result));
             }
@@ -3699,6 +3711,33 @@ M30
             tick(&mut app, &crate::fonts::test_context());
             assert!(Arc::ptr_eq(&newer, &app.session.doc));
         }
+    }
+
+    #[test]
+    fn a_staged_step_body_selection_plans_only_the_selected_body() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-staged-step-selection-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("boxes.step").to_string_lossy().into_owned();
+        let mut source = Session::default();
+        for x in [0, 20] {
+            source.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        source.execute("file.export", &json!({"path": path})).unwrap();
+
+        let ctx = crate::fonts::test_context();
+        for kind in [Kind::Open, Kind::Insert] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            let mut request = Request::new(&path, kind.clone());
+            request.options.insert("body_index".into(), json!(1));
+            app.file_load.queued.push_back(request);
+            start_staged(&mut app);
+            tick(&mut app, &ctx); // Show the overlay.
+            tick(&mut app, &ctx); // Parse the file without converting geometry.
+            let staged = app.file_load.running.as_ref().unwrap().staged.as_ref().unwrap();
+            let reading = staged.reading.as_ref().expect("the file was parsed into a staged reading");
+            assert_eq!(reading.progress(), (0, 1), "{kind:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// #1376: the web app reads a STEP file a piece per frame. The first frame only shows the

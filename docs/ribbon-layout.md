@@ -10,7 +10,7 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 
 | Tab | Section | Command ids, in menu order |
 |---|---|---|
-| MODEL | SKETCH | **`sketch.create`**, `sketch.create3d`, `sketch.edit`, `sketch.line3d`, `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.point3d` |
+| MODEL | SKETCH | **`sketch.create`**, `sketch.create3d`, `sketch.edit`, `sketch.line3d`, `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.blend_curve3d`, `sketch.point3d` |
 | MODEL | CREATE | **`solid.extrude`**, **`solid.revolve`**, **`solid.hole`**, `solid.sweep`, `solid.loft`, `solid.box`, `solid.cylinder`, `solid.sphere`, `solid.torus`, `solid.cone`, `solid.pipe`, `solid.bounding_solid`, `solid.thread`, `solid.boundary_fill`, `solid.coil`, `solid.rib`, `solid.web`, `solid.emboss`, `plastic.boss`, `plastic.lip`, `plastic.snap_fit`, `plastic.rest` |
 | MODEL | MODIFY | **`solid.fillet`**, **`solid.chamfer`**, **`solid.shell`**, **`solid.press_pull`**, `sheet.convert`, `solid.combine`, `solid.scale`, `solid.offset_face`, `solid.draft`, `solid.split_face`, `solid.split_body`, `solid.replace_face`, `solid.remove`, `timeline.delete`, `face.delete` |
 | MODEL | ARRANGE | **`solid.move`**, **`solid.mirror`**, **`solid.pattern.rectangular`**, `solid.align`, `solid.pattern.circular`, `solid.pattern.path` |

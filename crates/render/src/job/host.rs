@@ -2499,9 +2499,13 @@ impl ImageHost {
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
         }
-        // Background preparation/worker owns cancelled capture retirement.
-        // A racing cancellation may keep this bounded queue full until drain;
-        // completion must not destroy large request/source backing on the UI.
+        // Cooperative hosts have no background worker to reap cancelled work.
+        // Replacement may cancel queued jobs after preparing the new submission.
+        // Keep native retirement on the preparation caller/worker: completion
+        // must not destroy large request/source backing on the UI.
+        if self.0.kind == HostKind::Cooperative {
+            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
+        }
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
         }

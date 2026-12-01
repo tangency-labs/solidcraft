@@ -152,6 +152,11 @@ pub struct Caches {
     /// (a hit returns the exact same gap, so sharing changes no result). Off when
     /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
     pub(crate) fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    /// Not upstream: content-keyed memo of the UV trims `CreateUVTrimCurve` drops in one
+    /// piece (`topology::edgeuse::p3::UvDropMemo`), so a trim the import dropped is not
+    /// fitted again for every feature. Shared as [`Self::fit_gap_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
+    pub(crate) uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -197,6 +202,7 @@ impl Default for Caches {
             curve_analysis: Arc::default(),
             trim_move_bounds: Arc::default(),
             fit_gap_memo: Arc::default(),
+            uv_drop_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -1734,6 +1740,7 @@ pub struct SharedMemos {
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     trim_move_bounds: Arc<Mutex<crate::query::curve_surface_gap::TrimBoundMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
+    uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
 }
 
 impl Clone for SharedMemos {
@@ -1746,6 +1753,7 @@ impl Clone for SharedMemos {
             curve_analysis: Arc::clone(&self.curve_analysis),
             trim_move_bounds: Arc::clone(&self.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.uv_drop_memo),
         }
     }
 }
@@ -1762,6 +1770,7 @@ impl Kernel {
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
             trim_move_bounds: Arc::clone(&self.caches.trim_move_bounds),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
+            uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
         }
     }
 
@@ -1774,6 +1783,7 @@ impl Kernel {
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
         self.caches.trim_move_bounds = Arc::clone(&memos.trim_move_bounds);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
+        self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
     }
 }
 
@@ -1787,6 +1797,7 @@ impl Kernel {
             seed: k.seed,
             caches: Caches {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
+                uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 trim_move_bounds: Arc::clone(&k.caches.trim_move_bounds),
