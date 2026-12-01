@@ -482,10 +482,26 @@ fn replace_closed(
 /// [`Error::Argument`] for a thickness not finite, zero or past 1e6, an index past the faces,
 /// repeated or naming a face the body does not have, or a closed manifold body that is not a
 /// valid solid facing out (facing in, or invalid); [`Error::NoRoom`] for an inward wall of a solid the kernel's room test shows no
-/// cavity for; the kernel's refusals; those of [`finish_closed`]. The result is checked by its topology
-/// alone, as every plain call's is ([`Contract::Closed`]): a caller that wants it proved asks
-/// ([`Body::check_solid`]).
+/// cavity for; the kernel's refusals; those of [`finish`].
 pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Result<()> {
+    shell_with(body, order, open, thickness, Contract::Proved)
+}
+
+/// [`shell`] under `contract`. [`Contract::Proved`] is [`shell`]'s own: the input proved a
+/// valid solid facing out before the room test, and the result proved so too. Under
+/// [`Contract::Closed`] the input counts as a solid by its topology and the result is given by
+/// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
+/// (SolidCraft checks every wall it tries once): the proof is not made a second time.
+///
+/// # Errors
+/// Those of [`shell`], the result's under `contract`.
+pub fn shell_with(
+    body: &Body,
+    order: &Order,
+    open: &[usize],
+    thickness: f64,
+    contract: Contract,
+) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
@@ -494,7 +510,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let expect = Expect::of(k, b)?;
+        let expect = match contract {
+            Contract::Proved => Expect::of(k, b)?,
+            Contract::Closed => Expect::under(k, b, Proof::default(), Contract::Closed)?,
+        };
         // a closed manifold body that is no solid (facing in, or invalid) has no inside the
         // room test can read off its faces
         if is_manifold_solid(b)? && !expect.solid() {
@@ -511,7 +530,10 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
             }
         }
         match shell_brep_full(k, b, thickness, &open) {
-            Ok(made) => replace_closed(k, b, made, expect),
+            Ok(made) => match contract {
+                Contract::Proved => replace(k, b, made, expect),
+                Contract::Closed => replace_closed(k, b, made, expect),
+            },
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
     })?
