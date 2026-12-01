@@ -113,7 +113,7 @@ pub(crate) fn fitting(app: &SolveApp) -> Vec<Item> {
     if !app.session.has_selection() {
         return Vec::new();
     }
-    solidcraft_engine::command_specs()
+    let mut items: Vec<_> = solidcraft_engine::command_specs()
         .into_iter()
         .filter(|spec| !spec.tab.is_empty() && spec.planned.is_none())
         .filter_map(|spec| {
@@ -121,7 +121,14 @@ pub(crate) fn fitting(app: &SolveApp) -> Vec<Item> {
             let item = crate::context_menu::cmd(app, spec.id, spec.label);
             Some(if spec.panel == "CONSTRAINTS" { item.with(params) } else { item })
         })
-        .collect()
+        .collect();
+    if app.session.active_sketch.is_none()
+        && crate::dialogs_constrain::selection_fits(app)
+        && !items.iter().any(|item| item.id == "assembly.constraint.create")
+    {
+        items.push(crate::context_menu::cmd(app, "assembly.constraint.create", "Constrain"));
+    }
+    items
 }
 
 /// The menu's rows: the commands that take the selection, else the studio's tools.
