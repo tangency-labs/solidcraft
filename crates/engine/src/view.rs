@@ -114,6 +114,20 @@ impl Palette {
         isocurve: colors::ISOCURVE,
         analysis: AnalysisColors::DEFAULT,
     };
+
+    /// Built-in dark theme viewport palette (matching `solidcraft_theme`'s dark viewport tokens).
+    pub const DARK: Palette = Palette {
+        background: (Rgb(46, 52, 64), Rgb(46, 52, 64)),
+        background_middle: None,
+        grid: Rgb(59, 65, 76),
+        grid_major: Rgb(73, 79, 90),
+        edge: Rgb(16, 16, 18),
+        body: Rgb(152, 156, 162),
+        sketch: Rgb(92, 150, 255),
+        sketch_fixed: Rgb(232, 234, 238),
+        sketch_locked: Rgb(96, 204, 116),
+        ..Palette::DEFAULT
+    };
 }
 
 impl Default for Palette {

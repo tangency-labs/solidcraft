@@ -13,13 +13,18 @@ use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, s
 use crate::capture::{self, Renderer, Sequence, SequenceRenderer, SlotMotion};
 use crate::params::{bad, str_};
 use crate::schema::motion_analysis::StudyStop;
-use crate::schema::motion_animation::{AnimationExported, CAMERA_FIELDS, DEFAULT_GIF_PIXELS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS, MAX_SIDE};
+use crate::schema::motion_animation::{
+    AnimationBackground, AnimationExported, CAMERA_FIELDS, CameraEasing, DEFAULT_GIF_PIXELS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS, MAX_SIDE,
+    OutputFormat, parse_background, parse_camera_keys, parse_output_path,
+};
 use crate::view::TrackedOccurrence;
 use crate::{Result, Session};
 use solidcraft_viewport::Camera;
 
 /// What the frames show.
 enum Motion {
+    /// Camera-only orbit/path driven by `camera_keys`.
+    None,
     /// A study played or a joint driven: the values driven, and what they are at each frame.
     Drive(BTreeSet<(u64, usize)>, Plan),
     /// An exploded view's moves coming apart, and back together when true.
@@ -55,17 +60,8 @@ pub(super) fn export_with_budget(
     let cmd = "motion.export_animation";
     let path = str_(p, "path")
         .filter(|x| !x.trim().is_empty() && x.len() <= 4096 && !x.chars().any(char::is_control))
-        .ok_or_else(|| bad(cmd, "`path` must name a .gif file, or a folder for PNG frames"))?;
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png") {
-        return Err(bad(cmd, "`path` is a .gif file or a folder for the PNG frames (frame-0001.png, …), not one .png"));
-    }
-    let gif = lower.ends_with(".gif");
-    // In the browser written files stay in memory until the host takes them, and the host is not
-    // told of removed ones: a folder of frames would pile up there.
-    if !gif && cfg!(target_arch = "wasm32") {
-        return Err(bad(cmd, "a folder of PNG frames is not available in the browser: give a .gif path"));
-    }
+        .ok_or_else(|| bad(cmd, "`path` must name a .gif or .apng file, or a folder for PNG frames"))?;
+    let format = parse_output_path(path).map_err(|e| bad(cmd, e))?;
     let side = |key: &str, default: u32| match p.get(key) {
         None => Ok(default),
         Some(v) => v
@@ -85,6 +81,11 @@ pub(super) fn export_with_budget(
         Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     };
     let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)? };
+    let background = p.get("background").map(parse_background).transpose().map_err(|e| bad(cmd, e))?;
+    if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
+        return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
+    }
+    let (palette, transparent) = animation_palette(background.as_ref());
     let (default, motion) = match (p.get("view"), p.get("study").or(p.get("joint"))) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give an exploded `view`, a `study` or a `joint`: one of them")),
         (Some(_), None) => {
@@ -94,13 +95,20 @@ pub(super) fn export_with_budget(
         }
         (None, driven) => {
             if driven.is_none() {
-                return Err(bad(cmd, "give a `study`, a `joint` with `from` and `to`, or an exploded `view`"));
+                if p.get("camera_keys").is_none() {
+                    return Err(bad(cmd, "give a `study`, a `joint` with `from` and `to`, or an exploded `view`"));
+                }
+                if p.get("back").is_some() {
+                    return Err(bad(cmd, "`back` goes with an exploded `view`"));
+                }
+                (61, Motion::None)
+            } else {
+                if p.get("back").is_some() {
+                    return Err(bad(cmd, "`back` goes with an exploded `view`"));
+                }
+                let (default, given, plan) = motion_plan(s, p, cmd)?;
+                (default, Motion::Drive(given, plan))
             }
-            if p.get("back").is_some() {
-                return Err(bad(cmd, "`back` goes with an exploded `view`"));
-            }
-            let (default, given, plan) = motion_plan(s, p, cmd)?;
-            (default, Motion::Drive(given, plan))
         }
     };
     let home = || match &motion {
@@ -114,97 +122,158 @@ pub(super) fn export_with_budget(
             c.fit(&solidcraft_render::view_bounds(&assembled.union(&crate::view::bounds(&t)?)));
             Ok(c)
         }
-        Motion::Drive(..) => crate::view::home_camera(s),
+        Motion::None | Motion::Drive(..) => crate::view::home_camera(s),
     };
     let cam = camera(s, home, p.get("camera"), cmd)?;
+    let camera_keys = p
+        .get("camera_keys")
+        .map(|v| -> Result<Vec<ResolvedCameraKey>> {
+            parse_camera_keys(v)
+                .map_err(|e| bad(cmd, e))?
+                .into_iter()
+                .map(|k| {
+                    let resolved = apply_camera_fields(cam, &k.fields, cmd)?;
+                    Ok(ResolvedCameraKey { at: k.at, easing: k.easing, cam: resolved })
+                })
+                .collect()
+        })
+        .transpose()?;
     // At least 4 frames fit even at the largest size.
     let frame_px = width as usize * height as usize;
-    let max = MAX_FRAMES.min(if gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
-    let default_max = MAX_FRAMES.min(if gif { DEFAULT_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
+    let max = MAX_FRAMES.min(if format == OutputFormat::Gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
+    let default_max = MAX_FRAMES.min(if format == OutputFormat::Gif { DEFAULT_GIF_PIXELS } else { MAX_PNG_PIXELS } / frame_px);
     let n = sample_count(p, default.min(default_max), max, cmd)
         .map_err(|_| bad(cmd, format!("`samples` must be 2…{max} for {width} × {height} frames")))?;
-    if renderer.is_none() && (seq_renderer.is_none() || !s.section.is_empty()) {
+    let camera_moving = camera_keys.is_some();
+    let camera_zooming = camera_keys.as_deref().is_some_and(|keys| {
+        let Some(first) = keys.first() else { return false };
+        keys.iter().skip(1).any(|k| {
+            (k.cam.half_height() - first.cam.half_height()).abs() > 1e-9
+                || (k.cam.distance - first.cam.distance).abs() > 1e-9
+                || (k.cam.fov - first.cam.fov).abs() > 1e-9
+        })
+    });
+    let can_reuse_seq = !(guides.grid && camera_moving) && !(guides.axes && camera_zooming);
+    if renderer.is_none() && (seq_renderer.is_none() || !can_reuse_seq || !s.section.is_empty()) {
         return Err(bad(cmd, "no renderer is installed to draw pictures in this process"));
     }
     // A destination outside an agent's folders is refused before anything is drawn.
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
-    let mut ctx =
-        RenderCtx { cam: &cam, section: &s.section, guides, renderer, seq_renderer, width, height, cmd, active_seq: None, seq_attempted: false };
+    let mut ctx = RenderCtx {
+        section: &s.section,
+        guides,
+        palette: &palette,
+        transparent,
+        renderer,
+        seq_renderer,
+        can_reuse_seq,
+        width,
+        height,
+        cmd,
+        active_seq: None,
+        seq_attempted: false,
+    };
     let (mut bytes, mut drawn_by) = (0, "");
     // The frame where the motion stopped short, and what stopped it: a loop, or a contact set.
     let mut stop: Option<(usize, Option<Map<String, Value>>, Option<Map<String, Value>>)> = None;
     let frame_pixels = u64::from(width) * u64::from(height);
     let total_pixels = frame_pixels.saturating_mul(n as u64);
-    let fps = if gif {
-        // GIF counts in hundredths of a second: frame lengths that add up to the rate asked for.
-        let delays = crate::render::gif_delays(n, fps);
-        let gif_bytes = if total_pixels > palette_budget_pixels {
-            let (mask, pixel_stride) = palette_sample_plan(n, frame_pixels, palette_budget_pixels);
-            let mut builder = crate::render::GifPaletteBuilder::new();
-            if let Some(last_sampled) = mask.iter().rposition(|&s| s) {
-                let mut t1 = s.scratch();
-                t1.clear_pending_moves();
-                let mut ignored_stop = None;
-                for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
-                    advance_frame(&mut t1, &motion, k, n, &mut ignored_stop)?;
-                    if sample {
-                        let pic = ctx.render_frame(&t1)?;
-                        drawn_by = pic.renderer;
-                        builder.add_rgba_strided(&pic.rgba, pixel_stride);
+    let fps = match format {
+        OutputFormat::Gif => {
+            // GIF counts in hundredths of a second: frame lengths that add up to the rate asked for.
+            let delays = crate::render::gif_delays(n, fps);
+            let gif_bytes = if total_pixels > palette_budget_pixels {
+                let (mask, pixel_stride) = palette_sample_plan(n, frame_pixels, palette_budget_pixels);
+                let mut builder = crate::render::GifPaletteBuilder::new();
+                if let Some(last_sampled) = mask.iter().rposition(|&s| s) {
+                    let mut t1 = s.scratch();
+                    t1.clear_pending_moves();
+                    let mut ignored_stop = None;
+                    for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
+                        advance_frame(&mut t1, &motion, k, n, &mut ignored_stop)?;
+                        if sample {
+                            let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                            let pic = ctx.render_frame(&t1, &frame_cam)?;
+                            drawn_by = pic.renderer;
+                            builder.add_rgba_strided(&pic.rgba, pixel_stride);
+                        }
                     }
                 }
-            }
-            let palette = builder.build();
-            let mut encoder =
-                crate::render::GifEncoder::new(width as usize, height as usize, palette).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
-            let mut t2 = s.scratch();
-            t2.clear_pending_moves();
+                let pal = builder.build();
+                let mut encoder =
+                    crate::render::GifEncoder::new(width as usize, height as usize, pal).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
+                let mut t2 = s.scratch();
+                t2.clear_pending_moves();
+                for (k, &delay) in delays.iter().enumerate().take(n) {
+                    advance_frame(&mut t2, &motion, k, n, &mut stop)?;
+                    let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                    let pic = ctx.render_frame(&t2, &frame_cam)?;
+                    drawn_by = pic.renderer;
+                    encoder.push_frame(&pic.rgba, delay).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
+                }
+                encoder.finish().ok_or_else(|| bad(cmd, "GIF encoding failed"))?
+            } else {
+                let mut frames = Vec::with_capacity(n);
+                let mut t = s.scratch();
+                t.clear_pending_moves();
+                for k in 0..n {
+                    advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                    let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                    let pic = ctx.render_frame(&t, &frame_cam)?;
+                    drawn_by = pic.renderer;
+                    frames.push(pic.rgba);
+                }
+                crate::render::gif(width as usize, height as usize, &frames, &delays).ok_or_else(|| bad(cmd, "GIF encoding failed"))?
+            };
+            solidcraft_io::write_atomic(std::path::Path::new(path), &gif_bytes, false).map_err(io)?;
+            bytes = gif_bytes.len();
+            // The rate it plays at: its frames over the time they last.
+            let total: u32 = delays.iter().map(|&d| u32::from(d)).sum();
+            Some(if total == 0 { fps } else { n as f64 * 100.0 / f64::from(total) })
+        }
+        OutputFormat::Apng => {
+            let delays = crate::render::gif_delays(n, fps);
+            let frame_count = u32::try_from(n).map_err(|_| bad(cmd, "too many frames for APNG"))?;
+            let mut encoder = crate::render::ApngEncoder::new(width, height, frame_count).ok_or_else(|| bad(cmd, "APNG encoding failed"))?;
+            let mut t = s.scratch();
+            t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
-                advance_frame(&mut t2, &motion, k, n, &mut stop)?;
-                let pic = ctx.render_frame(&t2)?;
+                advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
-                encoder.push_frame(&pic.rgba, delay).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
+                encoder.push_frame(&pic.rgba, delay, 100).ok_or_else(|| bad(cmd, "APNG encoding failed"))?;
             }
-            encoder.finish().ok_or_else(|| bad(cmd, "GIF encoding failed"))?
-        } else {
-            let mut frames = Vec::with_capacity(n);
+            let apng_bytes = encoder.finish().ok_or_else(|| bad(cmd, "APNG encoding failed"))?;
+            solidcraft_io::write_atomic(std::path::Path::new(path), &apng_bytes, false).map_err(io)?;
+            bytes = apng_bytes.len();
+            let total: u32 = delays.iter().map(|&d| u32::from(d)).sum();
+            Some(if total == 0 { fps } else { n as f64 * 100.0 / f64::from(total) })
+        }
+        OutputFormat::PngDir => {
             let mut t = s.scratch();
             t.clear_pending_moves();
             for k in 0..n {
                 advance_frame(&mut t, &motion, k, n, &mut stop)?;
-                let pic = ctx.render_frame(&t)?;
+                let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
+                let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
-                frames.push(pic.rgba);
-            }
-            crate::render::gif(width as usize, height as usize, &frames, &delays).ok_or_else(|| bad(cmd, "GIF encoding failed"))?
-        };
-        solidcraft_io::write_atomic(std::path::Path::new(path), &gif_bytes, false).map_err(io)?;
-        bytes = gif_bytes.len();
-        // The rate it plays at: its frames over the time they last.
-        let total: u32 = delays.iter().map(|&d| u32::from(d)).sum();
-        Some(if total == 0 { fps } else { n as f64 * 100.0 / f64::from(total) })
-    } else {
-        let mut t = s.scratch();
-        t.clear_pending_moves();
-        for k in 0..n {
-            advance_frame(&mut t, &motion, k, n, &mut stop)?;
-            let pic = ctx.render_frame(&t)?;
-            drawn_by = pic.renderer;
-            if k == 0 {
-                solidcraft_io::vfs::create_dir_all(path).map_err(io)?;
-                // Remove prior frames only once frame 0 renders so a failed start leaves existing PNGs intact.
-                for stale in (1..=MAX_FRAMES).map(frame_path).filter(|f| solidcraft_io::vfs::exists(f)) {
-                    solidcraft_io::vfs::remove(&stale).map_err(|e| bad(cmd, format!("{stale}: {e}")))?;
+                if k == 0 {
+                    solidcraft_io::vfs::create_dir_all(path).map_err(io)?;
+                    // Remove prior frames only once frame 0 renders so a failed start leaves existing PNGs intact.
+                    for stale in (1..=MAX_FRAMES).map(frame_path).filter(|f| solidcraft_io::vfs::exists(f)) {
+                        solidcraft_io::vfs::remove(&stale).map_err(|e| bad(cmd, format!("{stale}: {e}")))?;
+                    }
                 }
+                let png = solidcraft_viewport::png(width as usize, height as usize, pic.rgba).ok_or_else(|| bad(cmd, "PNG encoding failed"))?;
+                let file = frame_path(k + 1);
+                solidcraft_io::vfs::write(&file, &png).map_err(|e| bad(cmd, format!("{file}: {e}")))?;
+                bytes += png.len();
             }
-            let png = solidcraft_viewport::png(width as usize, height as usize, pic.rgba).ok_or_else(|| bad(cmd, "PNG encoding failed"))?;
-            let file = frame_path(k + 1);
-            solidcraft_io::vfs::write(&file, &png).map_err(|e| bad(cmd, format!("{file}: {e}")))?;
-            bytes += png.len();
+            None
         }
-        None
     };
     drop(ctx);
     let (stopped_at, stopped_by_loop, stopped_by_contact) = match stop {
@@ -215,7 +284,11 @@ pub(super) fn export_with_budget(
         cmd,
         AnimationExported {
             path: path.to_string(),
-            format: if gif { "gif" } else { "png" },
+            format: match format {
+                OutputFormat::Gif => "gif",
+                OutputFormat::Apng => "apng",
+                OutputFormat::PngDir => "png",
+            },
             frames: n,
             width,
             height,
@@ -230,15 +303,13 @@ pub(super) fn export_with_budget(
     )
 }
 
-/// The camera the frames are drawn from: the session's (`view.apply`), or `home` framing the
-/// model, with the fields `given` sets (`ui.camera`'s reply sets them all).
-fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Value>, cmd: &str) -> Result<Camera> {
-    let base = match s.camera {
-        Some(c) => c,
-        None => home()?,
-    };
-    let Some(given) = given else { return Ok(base) };
-    let fields = given.as_object().ok_or_else(|| bad(cmd, "`camera` must be an object, such as ui.camera's reply"))?;
+struct ResolvedCameraKey {
+    at: f64,
+    easing: CameraEasing,
+    cam: Camera,
+}
+
+fn apply_camera_fields(base: Camera, fields: &Map<String, Value>, cmd: &str) -> Result<Camera> {
     let mut v = serde_json::to_value(base).map_err(|e| bad(cmd, e.to_string()))?;
     for (k, x) in fields {
         if !CAMERA_FIELDS.contains(&k.as_str()) {
@@ -259,6 +330,52 @@ fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Val
     let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
     cam.pitch = cam.pitch.clamp(-lim, lim);
     Ok(cam)
+}
+
+fn camera_at(base: &Camera, keys: Option<&[ResolvedCameraKey]>, k: usize, n: usize) -> Camera {
+    let Some(keys) = keys else { return *base };
+    let u = k as f64 / (n - 1).max(1) as f64;
+    let Some(first) = keys.first() else { return *base };
+    let Some(last) = keys.last() else { return *base };
+    if u <= first.at {
+        return first.cam;
+    }
+    if u >= last.at {
+        return last.cam;
+    }
+    if let Some(exact) = keys.iter().find(|key| key.at == u) {
+        return exact.cam;
+    }
+    let Some([k0, k1]) = keys.windows(2).find(|w| w[0].at < u && u < w[1].at) else {
+        return last.cam;
+    };
+    let span = k1.at - k0.at;
+    let e = k0.easing.apply((u - k0.at) / span);
+    let lerp = |a: f64, b: f64| a + (b - a) * e;
+    let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
+    Camera {
+        target: k0.cam.target + (k1.cam.target - k0.cam.target) * e,
+        // Never wrap yaw mod 2π so 360°+ turntable orbits interpolate continuously.
+        yaw: lerp(k0.cam.yaw, k1.cam.yaw),
+        pitch: lerp(k0.cam.pitch, k1.cam.pitch).clamp(-lim, lim),
+        roll: lerp(k0.cam.roll, k1.cam.roll),
+        distance: lerp(k0.cam.distance, k1.cam.distance),
+        fov: lerp(k0.cam.fov, k1.cam.fov),
+        up: k0.cam.up,
+        frame: k0.cam.frame,
+    }
+}
+
+/// The camera the frames are drawn from: the session's (`view.apply`), or `home` framing the
+/// model, with the fields `given` sets (`ui.camera`'s reply sets them all).
+fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Value>, cmd: &str) -> Result<Camera> {
+    let base = match s.camera {
+        Some(c) => c,
+        None => home()?,
+    };
+    let Some(given) = given else { return Ok(base) };
+    let fields = given.as_object().ok_or_else(|| bad(cmd, "`camera` must be an object, such as ui.camera's reply"))?;
+    apply_camera_fields(base, fields, cmd)
 }
 
 fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotMotion> {
@@ -288,11 +405,13 @@ fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotM
 }
 
 struct RenderCtx<'a> {
-    cam: &'a Camera,
     section: &'a [crate::SectionPlane],
     guides: crate::view::Guides,
+    palette: &'a crate::view::Palette,
+    transparent: bool,
     renderer: Option<&'a Renderer>,
     seq_renderer: Option<&'a SequenceRenderer>,
+    can_reuse_seq: bool,
     width: u32,
     height: u32,
     cmd: &'a str,
@@ -301,16 +420,29 @@ struct RenderCtx<'a> {
 }
 
 impl RenderCtx<'_> {
-    fn render_frame(&mut self, t: &Session) -> Result<capture::Picture> {
-        if !self.seq_attempted
+    fn capture_scene(&self, scene: &mut solidcraft_viewport::Scene, cam: &Camera) -> Result<capture::Picture> {
+        if self.transparent {
+            capture::rgba_transparent_with(self.renderer, scene, cam, self.width, self.height).map_err(|e| bad(self.cmd, e))
+        } else {
+            capture::rgba_with(self.renderer, scene, cam, self.width, self.height).map_err(|e| bad(self.cmd, e))
+        }
+    }
+
+    fn render_frame(&mut self, t: &Session, cam: &Camera) -> Result<capture::Picture> {
+        if self.can_reuse_seq
+            && !self.seq_attempted
             && let Some(sr) = self.seq_renderer
         {
             self.seq_attempted = true;
-            let (base_scene, tracked) = crate::view::scene_with_motion_slots(t, self.cam, self.section, &crate::view::Palette::DEFAULT, self.guides)?;
+            let (mut base_scene, tracked) = crate::view::scene_with_motion_slots(t, cam, self.section, self.palette, self.guides)?;
+            base_scene.transparent = self.transparent;
             if let Some(tracked) = tracked {
                 match sr(&base_scene, self.width, self.height) {
-                    Ok(Some(mut seq)) => match capture::render_sequence_frame(&mut *seq, self.cam, &[], self.width, self.height) {
-                        Ok(pic) => {
+                    Ok(Some(mut seq)) => match capture::render_sequence_frame(&mut *seq, cam, &[], self.width, self.height) {
+                        Ok(mut pic) => {
+                            if self.transparent {
+                                unpremultiply_rgba(&mut pic.rgba);
+                            }
                             self.active_seq = Some((seq, tracked));
                             return Ok(pic);
                         }
@@ -322,20 +454,68 @@ impl RenderCtx<'_> {
                     Err(e) => return Err(bad(self.cmd, e)),
                 }
             }
-            return capture::rgba_with(self.renderer, &base_scene, self.cam, self.width, self.height).map_err(|e| bad(self.cmd, e));
+            return self.capture_scene(&mut base_scene, cam);
         }
         if let Some((seq, tracked)) = self.active_seq.as_mut() {
             let motions = compute_slot_motions(t, tracked);
-            match capture::render_sequence_frame(&mut **seq, self.cam, &motions, self.width, self.height) {
-                Ok(pic) => return Ok(pic),
+            match capture::render_sequence_frame(&mut **seq, cam, &motions, self.width, self.height) {
+                Ok(mut pic) => {
+                    if self.transparent {
+                        unpremultiply_rgba(&mut pic.rgba);
+                    }
+                    return Ok(pic);
+                }
                 Err(_) if self.renderer.is_some() => {
                     self.active_seq = None;
                 }
                 Err(e) => return Err(bad(self.cmd, e)),
             }
         }
-        let scene = crate::view::scene_with_guides(t, self.cam, self.section, self.guides)?;
-        capture::rgba_with(self.renderer, &scene, self.cam, self.width, self.height).map_err(|e| bad(self.cmd, e))
+        let mut scene = crate::view::scene_with_palette_and_guides(t, cam, self.section, crate::view::world_curve_parts, self.palette, self.guides)?;
+        self.capture_scene(&mut scene, cam)
+    }
+}
+
+fn is_dark_rgb(rgb: [u8; 3]) -> bool {
+    0.2126 * f64::from(rgb[0]) + 0.7152 * f64::from(rgb[1]) + 0.0722 * f64::from(rgb[2]) < 128.0
+}
+
+fn animation_palette(bg: Option<&AnimationBackground>) -> (crate::view::Palette, bool) {
+    use crate::view::Palette;
+    use solidcraft_viewport::Rgb;
+    let to_rgb = |[r, g, b]: [u8; 3]| Rgb(r, g, b);
+    match bg {
+        None | Some(AnimationBackground::Light) => (Palette::DEFAULT, false),
+        Some(AnimationBackground::Dark) => (Palette::DARK, false),
+        Some(AnimationBackground::Transparent) => (Palette::DEFAULT, true),
+        Some(AnimationBackground::Solid(c)) => {
+            let mut p = if is_dark_rgb(*c) { Palette::DARK } else { Palette::DEFAULT };
+            p.background = (to_rgb(*c), to_rgb(*c));
+            p.background_middle = None;
+            (p, false)
+        }
+        Some(AnimationBackground::Gradient { top, bottom, middle }) => {
+            let avg = std::array::from_fn(|i| ((u16::from(top[i]) + u16::from(bottom[i])) / 2) as u8);
+            let mut p = if is_dark_rgb(avg) { Palette::DARK } else { Palette::DEFAULT };
+            p.background = (to_rgb(*top), to_rgb(*bottom));
+            p.background_middle = middle.map(to_rgb);
+            (p, false)
+        }
+    }
+}
+
+fn unpremultiply_rgba(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
     }
 }
 
@@ -349,6 +529,7 @@ fn advance_frame(
     // Moves only shown (an exploded view, the pose an open Motion Study dialog shows) start cleared
     // before k = 0 so joints solve from assembled placements.
     match motion {
+        Motion::None => {}
         Motion::Drive(given, plan) => {
             let want = plan(t, k, n);
             let (r, _) = drive_with_contact(t, &want, given)?;

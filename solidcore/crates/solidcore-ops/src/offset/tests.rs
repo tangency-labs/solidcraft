@@ -5987,3 +5987,74 @@ fn the_napkin_rings_rim_tubes_are_regular_short_of_its_radius_only() {
         }
     }
 }
+
+/// SolidCraft's cylinder from `base` up `height` along +Z: its circle from 0.6131 rad round
+/// from +X (`SEAM_ANGLE`) swept and capped, as `solid.cylinder` extrudes it.
+fn seamed_cylinder(base: [f64; 3], radius: f64, height: f64) -> Body {
+    crate::sweep::extrude(
+        &[crate::sweep::Curve::Arc {
+            center: base,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        }],
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        crate::sweep::DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// #18277's script as SolidCraft runs it: a cylinder r 1, 3 high, its top rim rounded r 0.1,
+/// a hole r 0.12 at x 0.85 from z 2 up to the top (its side from rho 0.73 to 0.97, into the
+/// round, whose contact circle is rho 0.9), the top moved up 0.8. Both cylinders start their
+/// circles at 0.6131 rad, so the round's seam stays in it, away from the hole, and splits
+/// each of its contact lines into two edges; the face move refused that as a contact line
+/// "in pieces". The result is the part modelled 0.8 taller: the rounded cylinder 3.8 high
+/// (Pappus: the r x r square at the rim, its centroid at R - r/2, less the quarter disc, its
+/// centroid at R - r + 4r/(3 pi)) less the hole, 1.8 deep, but where the round dips under
+/// the top: the integral over rho in [0.9, 0.97] of (r - sqrt(r^2 - (rho - 0.9)^2)) times the
+/// hole's angular width 2 acos((rho^2 + c^2 - h^2) / (2 c rho)) times rho.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
+    all_fixes();
+    let (big, r, c, h) = (1.0_f64, 0.1_f64, 0.85_f64, 0.12_f64);
+    let gap = integral(big - r, c + h, |rho| {
+        let dip = r - (r * r - det::powi(rho - (big - r), 2)).max(0.0).sqrt();
+        let width =
+            2.0 * det::acos(((rho * rho + c * c - h * h) / (2.0 * c * rho)).clamp(-1.0, 1.0));
+        dip * width * rho
+    });
+    let rounded = PI * big * big * 3.8
+        - 2.0
+            * PI
+            * (r * r * (big - r / 2.0) - (PI * r * r / 4.0) * (big - r + 4.0 * r / (3.0 * PI)));
+    let want = rounded - (PI * h * h * 1.8 - gap);
+    assert!(
+        rel(want, 11.843_512_207_825_7) < 1e-12,
+        "the closed form {want}"
+    );
+
+    let part = seamed_cylinder([0.0; 3], big, 3.0);
+    let rim = edge_at(&part, [0.0, big, 3.0]);
+    blend(&part, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+    let hole = seamed_cylinder([c, 0.0, 2.0], h, 1.0);
+    let body = crate::boolean::boolean(part, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let top = face(&body, &o, |bx| {
+        (bx.min().z - 3.0).abs() < 1e-9 && (bx.max().z - 3.0).abs() < 1e-9
+    });
+    offset_faces(&body, &o, &[top], 0.8).unwrap_or_else(|e| panic!("the top moves up: {e}"));
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    let got = volume(&body);
+    assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
+}

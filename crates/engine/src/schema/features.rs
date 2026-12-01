@@ -386,7 +386,9 @@ pub struct CylinderParams {
     pub axis: Option<AxisDirExpr>,
     /// Up to two straight edges of the face it stands on, each `{edge: [x, y, z], distance: expr}`
     /// (as `solid.hole`'s): the base centre goes that far from each edge's line, in the face's
-    /// plane, and follows the edges. With a numeric `base` only.
+    /// plane, and follows the edges. Or one circle or arc edge square to the axis,
+    /// `{circle: [x, y, z], offset?: [x, y]}`: the base centre goes on its centre, moved by the
+    /// offset. With a numeric `base` only.
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub references: Option<serde_json::Value>,
