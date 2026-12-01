@@ -344,25 +344,33 @@ fn refuse_singular_or_folding_offset(
 /// the cap of the protrusion the two bound, both its edges with them convex (a floor between
 /// a recess and a cut below it has no such cap, and its shell builds). The
 /// cavity is [`crate::offset::wall_room::shell_wall_room`]'s certified witness. Each test
-/// is a witness: a pair or a cavity none shows leaves the inset to the offset. A pair whose
-/// faces are both in `extinct`, the faces of branches whose offsets the exact empty-cell
-/// certificate removed (`extinct_branches`), is not refused: their offsets meeting on one
-/// plane bound no volume, and the branch stays solid.
-fn refuse_meeting_planar_insets(
+/// is a witness: a pair or a cavity none shows leaves the inset to the offset.
+///
+/// This finds every such pair and the cavity before any offset face is built;
+/// [`MeetingInsets::refuse`] decides once the extinct branches are known (#22783). Its
+/// queries (interior points, classification, the wall room) build trim caches and refit UV
+/// trim curves in place, so they read a copy standing for `original`: the inset never
+/// depends on whether, or when, this check ran ([`settle_planar_trims`] does that work on
+/// `original` itself, explicitly).
+fn meeting_planar_insets(
     kernel: &mut Kernel,
-    original: &mut Brep,
+    original: &Brep,
     open: &[FaceId],
-    extinct: &BTreeSet<FaceId>,
     wall: f64,
     operation: &'static str,
-) -> Result<()> {
+) -> Result<MeetingInsets> {
     use crate::intersect::point_class::PointClassType;
     use crate::math::Point3;
     use crate::offset::wall_room::{shell_wall_room, WallRoom};
     use crate::query::api_queries::face_classify_uv;
+    let none = MeetingInsets {
+        pairs: Vec::new(),
+        cavity: false,
+    };
     if !(wall.is_finite() && wall > 0.0 && brep_is_manifold_solid(original)?) {
-        return Ok(());
+        return Ok(none);
     }
+    let original = &mut original.clone_standing_for_self_keeping_definitions()?;
     let tolerance = original.tolerance();
     let planar: Vec<_> = planar_walls(kernel, original, open, operation)?
         .into_iter()
@@ -383,15 +391,15 @@ fn refuse_meeting_planar_insets(
                 && ec.iter().any(|e| eb.contains(e))
         })
     };
-    // the narrowest gap between two faces whose offsets meet, and the first face of it
-    let mut narrowest: Option<(FaceId, f64)> = None;
+    // every pair of faces whose offsets meet, with its gap, in face order
+    let mut pairs = Vec::new();
     for (i, &(a, pa, ma, ea, _, offset_a)) in planar.iter().enumerate() {
         kernel.check_cancelled(operation)?;
         if !offset_a {
             continue;
         }
         for (j, &(b, pb, mb, eb, _, offset_b)) in planar.iter().enumerate().skip(i + 1) {
-            if !offset_b || (extinct.contains(&a) && extinct.contains(&b)) {
+            if !offset_b {
                 continue;
             }
             // opposite to within the tolerance over both faces' extent
@@ -404,7 +412,7 @@ fn refuse_meeting_planar_insets(
             if !(gap > tolerance && (gap - 2.0 * wall).abs() <= tolerance) {
                 continue;
             }
-            if narrowest.is_some_and(|(_, g)| g <= gap) || !capped(i, j, pa, ma, gap) {
+            if !capped(i, j, pa, ma, gap) {
                 continue;
             }
             let mut overlap = false;
@@ -423,28 +431,90 @@ fn refuse_meeting_planar_insets(
                 }
             }
             if overlap {
-                narrowest = Some((a, gap));
+                pairs.push((a, b, gap));
             }
         }
     }
-    let Some((face, gap)) = narrowest else {
-        return Ok(());
-    };
-    if !crate::topology::brep::is_outward_solid(kernel, original)? {
-        return Ok(());
+    if pairs.is_empty() || !crate::topology::brep::is_outward_solid(kernel, original)? {
+        return Ok(none);
     }
-    match shell_wall_room(kernel, original, open, wall)? {
-        WallRoom::Room { .. } => Err(Failure::new(
-            operation,
-            OffsetFailure::WallsMeetAcross {
-                face,
-                distance: wall,
-                largest: gap / 2.0,
-            },
-        )
-        .into_error()),
-        _ => Ok(()),
+    let cavity = matches!(
+        shell_wall_room(kernel, original, open, wall)?,
+        WallRoom::Room { .. }
+    );
+    Ok(MeetingInsets { pairs, cavity })
+}
+
+/// The planar faces whose insets meet on one plane, found by [`meeting_planar_insets`].
+struct MeetingInsets {
+    /// Each pair `(a, b, gap)`, in face order.
+    pairs: Vec<(FaceId, FaceId, f64)>,
+    /// Whether the body keeps a cavity elsewhere (the wall room's witness).
+    cavity: bool,
+}
+
+impl MeetingInsets {
+    /// Refuses as [`OffsetFailure::WallsMeetAcross`], naming the first face of the narrowest
+    /// pair and half its gap, the largest wall that fits, when the body keeps a cavity. A pair
+    /// whose faces are both in `extinct`, the faces of branches whose offsets the exact
+    /// empty-cell certificate removed (`extinct_branches`), is not refused: their offsets
+    /// meeting on one plane bound no volume, and the branch stays solid (#22783).
+    fn refuse(&self, extinct: &BTreeSet<FaceId>, wall: f64, operation: &'static str) -> Result<()> {
+        if !self.cavity {
+            return Ok(());
+        }
+        let narrowest = self
+            .pairs
+            .iter()
+            .filter(|(a, b, _)| !(extinct.contains(a) && extinct.contains(b)))
+            .min_by(|x, y| x.2.total_cmp(&y.2));
+        match narrowest {
+            Some(&(face, _, gap)) => Err(Failure::new(
+                operation,
+                OffsetFailure::WallsMeetAcross {
+                    face,
+                    distance: wall,
+                    largest: gap / 2.0,
+                },
+            )
+            .into_error()),
+            None => Ok(()),
+        }
     }
+}
+
+/// Not upstream (T-2004): settles the trims of `original`'s planar faces before an inset is
+/// built from them. Finding a face's interior point classifies lines across it, which builds
+/// the face's trim cache and refits its edges' UV trim curves, on `original` in place; the
+/// inset then copies and mates those faces. A closed fuselage tail (twelve planes and a bore)
+/// whose stored UV trim curves differ from the refitted ones insets to a non-manifold body
+/// without this, and to a valid one with it. Until #23005 the meeting-walls check did this
+/// work before the offset as a side effect, and #23005 moved the check after the offset faces
+/// were built, so the tail's shell was refused. It is now one explicit step, and that check
+/// reads a copy ([`meeting_planar_insets`]). A face whose interior point the query does not
+/// give (an `SM_ERR` status) is left as it is.
+fn settle_planar_trims(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    operation: &'static str,
+) -> Result<()> {
+    use crate::query::api_queries::face_internal_point;
+    use crate::surface::surface::{Surface, SurfaceKind};
+    for f in bp1::faces(original, None)? {
+        kernel.check_cancelled(operation)?;
+        if !matches!(
+            original.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            continue;
+        }
+        match face_internal_point(kernel, original, f) {
+            Ok(_) => {}
+            Err(e) if e.sm_status().is_some() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The projection of `p` onto planar face `f`'s plane, in the face's parameters; `None`
@@ -804,7 +874,7 @@ fn crossing_witness(
 ///   classification), which counts as no witness;
 /// - one on an offset face the build removed (an extinct branch, not in `offsets`).
 ///
-/// A pair whose insets meet exactly (`|h|` the wall) is [`refuse_meeting_planar_insets`]' to
+/// A pair whose insets meet exactly (`|h|` the wall) is [`meeting_planar_insets`]' to
 /// decide. The pairs scanned are each two planar faces (a few operations each); the queries
 /// are bounded by `steps` ([`CROSSING_WITNESS_STEPS`] outside tests). When they run out the
 /// scan stops there:
@@ -1696,6 +1766,28 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         let original = given(original, OP_EXTENDED, SM_ERR_NULL_POINTER)?;
         self.check_resolvable(OP_EXTENDED, original)?;
+        // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
+        // inset by half its width) is refused, as a round's collapse is below, unless the
+        // walls are a branch certified empty below, whose offsets meet only on one plane and
+        // hold no cavity (#22783). The planar faces' trims are settled first (T-2004), the
+        // walls are read before any offset face is built from the source, and the decision
+        // waits for the extinct branches.
+        let meeting = if self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() != OffsetOperation::LocalOperation
+            && brep_is_manifold_solid(original)?
+        {
+            settle_planar_trims(kernel, original, OP_EXTENDED)?;
+            let wall = self.offset_distance();
+            let open = self.shell_faces().to_vec();
+            Some((
+                meeting_planar_insets(kernel, original, &open, wall, OP_EXTENDED)?,
+                wall,
+            ))
+        } else {
+            None
+        };
         self.allocate_offset_brep(kernel, notifications)?;
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -1709,18 +1801,8 @@ impl OffsetExecutive {
         }
 
         let extinct = self.remove_extinct_branches(kernel, original, notifications)?;
-        // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
-        // inset by half its width) is refused, as a round's collapse is below, unless the
-        // walls are a branch just certified empty, whose offsets meet only on one plane and
-        // hold no cavity (#22783).
-        if self.inset()
-            && self.extend_convex_edges()
-            && self.local_faces.is_empty()
-            && self.operation() != OffsetOperation::LocalOperation
-        {
-            let wall = self.offset_distance();
-            let open = self.shell_faces().to_vec();
-            refuse_meeting_planar_insets(kernel, original, &open, &extinct, wall, OP_EXTENDED)?;
+        if let Some((meeting, wall)) = &meeting {
+            meeting.refuse(&extinct, *wall, OP_EXTENDED)?;
         }
         let mapped = order_edgeuses_by_brep(original, &self.mapped_original_edgeuses())?;
         // (not upstream) a local operation's edges whose surfaces all stay are kept
@@ -4209,6 +4291,35 @@ mod tests {
         for q in [a, b, c] {
             assert!(((q - on_source).dot(normal).abs() - 0.25).abs() < 1e-12);
         }
+    }
+
+    /// T-2004, #22783: the meeting-walls check reads a copy of the source, so a shell's result
+    /// never depends on whether, or when, the check ran. A 20 x 20 x 10 block with a 2 x 2 x 2
+    /// boss on top, at a wall of 1: the boss's opposite sides are exactly two walls apart, so
+    /// the check finds pairs and runs every query it has (interior points, classification, the
+    /// wall room), and the block keeps a cavity. The source reads the same after the check. The
+    /// same interior-point queries run on the source itself do change it (they build trim
+    /// caches and refit UV trims), which is why the check must not run them there, and why
+    /// [`settle_planar_trims`] does that work explicitly before the inset.
+    #[test]
+    fn the_meeting_walls_check_leaves_the_source_as_it_was() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let boss = create_box(&mut k, Point3::new(-1.0, -1.0, 10.0), 2.0, 2.0, 2.0).unwrap();
+        let mut part = boolean_union(&mut k, block, boss).unwrap();
+        let before = format!("{part:?}");
+        let meeting = meeting_planar_insets(&mut k, &part, &[], 1.0, OP_EXTENDED).unwrap();
+        assert!(!meeting.pairs.is_empty() && meeting.cavity);
+        assert_eq!(format!("{part:?}"), before, "the check changed the source");
+        settle_planar_trims(&mut k, &mut part, OP_EXTENDED).unwrap();
+        assert_ne!(
+            format!("{part:?}"),
+            before,
+            "settling the trims left the source as it was"
+        );
     }
 
     /// `sm_OrderEdgeusesByBrep`: the B-rep's edge uses come from the end of its
