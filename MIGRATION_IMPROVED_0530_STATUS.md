@@ -52,6 +52,24 @@ Changed files:
 
 Tests added for preserved twist, one remaining axial DOF, edit unlock/relock, and dialog state/command generation.
 
+### 3. Mate — Point / Face / Coincident Point
+
+Extends `Constraint::Mate` beyond planar face pairs:
+- planar face ↔ planar face: existing Planar joint behavior
+- point ↔ planar face: PointOnPlane joint (the picked point lies on the face plane)
+- point ↔ point: Ball joint (the two points coincide while rotation remains free)
+
+The UI maps a vertex/corner pick to a point, so it is not mistakenly treated as the middle of an edge. Point-to-point Mate does not expose Flip or Offset, and the engine rejects an explicit offset for this joint.
+
+Changed files:
+- `crates/doc/src/joints.rs`
+- `crates/engine/src/cmd/assembly_constraint.rs`
+- `crates/ui-egui/src/dialogs_constrain.rs`
+- `crates/ui-egui/src/dialogs_constrain_tests.rs`
+- `crates/engine/src/cmd/joints_relations_tests.rs`
+
+Added tests for point-on-plane placement, point-to-point coincidence, remaining DOF, corner mapping and rejection of an offset on point-to-point Mate.
+
 ### 3. Mate — Rigid Subassemblies
 
 Adds `rigid_subassemblies?: bool` to `assembly.constraint.create`.
