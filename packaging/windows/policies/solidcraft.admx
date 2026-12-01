@@ -15,6 +15,7 @@
       <definition name="SUPPORTED_SolidCraft_0_44" displayName="$(string.SUPPORTED_SolidCraft_0_44)" />
       <definition name="SUPPORTED_SolidCraft_0_46" displayName="$(string.SUPPORTED_SolidCraft_0_46)" />
       <definition name="SUPPORTED_SolidCraft_0_51" displayName="$(string.SUPPORTED_SolidCraft_0_51)" />
+      <definition name="SUPPORTED_SolidCraft_0_54" displayName="$(string.SUPPORTED_SolidCraft_0_54)" />
     </definitions>
   </supportedOn>
   <categories>
@@ -197,7 +198,7 @@
     </policy>
     <policy name="AllowCrashReports" class="Both" displayName="$(string.AllowCrashReports)" explainText="$(string.AllowCrashReports_Explain)" presentation="$(presentation.AllowCrashReports)" key="Software\Policies\SolidCraft" valueName="AllowCrashReports">
       <parentCategory ref="SolidCraft" />
-      <supportedOn ref="SUPPORTED_SolidCraft_0_51" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
       <enabledValue>
         <decimal value="1" />
       </enabledValue>
