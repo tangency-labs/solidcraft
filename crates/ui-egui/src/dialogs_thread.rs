@@ -548,6 +548,10 @@ pub(crate) fn rows(
     if f == ThreadForm::Custom {
         o.tip = ThreadTip::None;
     }
+    // Cosmetic threads cannot cut a runout, even when the Ends section is closed.
+    if !*modeled {
+        o.ease_out = Ease::default();
+    }
     crate::ui_kit::section(ui, "thread_ends", "Ends", true, |ui| {
         // The start, a free end: plain or chamfered; and with it chamfered, every other free end
         // the thread reaches too (a stud's two ends, ISO 4753), the command's `tip: both`.
@@ -576,7 +580,9 @@ pub(crate) fn rows(
             let depth = if f == ThreadForm::Metric { "ui.iso_4753" } else { "thread.chamfer_depth_needed" };
             enter |= hint_row(ui, "Chamfer Depth", &mut o.chamfer_depth, tr_by_id(depth));
         }
-        enter |= end_rows(ui, &mut o.ease_out);
+        if *modeled {
+            enter |= end_rows(ui, &mut o.ease_out);
+        }
         // A square end of a modelled thread can run down to a blind hole's bottom (#22616).
         if *modeled && !o.ease_out.fade {
             crate::ui_kit::checkbox_grid(ui, &mut [("Run to the hole's bottom", &mut o.to_bottom)], 2);
@@ -738,7 +744,9 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     if let Some(from) = object_point(inputs, START_END) {
         p["from"] = from;
     }
-    if let Some(e) = o.ease_out.param() {
+    if p.get("modeled").and_then(Value::as_bool).unwrap_or(false)
+        && let Some(e) = o.ease_out.param()
+    {
         p["ease_out"] = e;
     }
     if o.to_bottom && !o.ease_out.fade && p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
