@@ -5222,6 +5222,7 @@ impl SolveApp {
         // A plugin screen with the keys takes them before any shortcut sees them.
         plugin_screens::tick(self, ctx);
         render_ui::focus_shortcut(self, ctx);
+        sketch_modify_ui::tab_between_picks(self, ctx);
         // Sleep/wake often skips frames without a device-lost signal; refresh egui GPU textures
         // when the frame clock jumps so the chrome is not stuck blank (#8749).
         let frame_time = ctx.input(|i| i.time);
