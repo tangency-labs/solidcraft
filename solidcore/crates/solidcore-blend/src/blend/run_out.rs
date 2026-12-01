@@ -29,13 +29,18 @@
 
 use crate::blend::carried_face::plane_normal;
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
+use crate::develop::segment_in_region;
+use crate::error::SolidError;
+use crate::eval::Frame;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
 use crate::math::det;
+use crate::math::Vec2;
 use crate::math::EFF_ZERO;
+use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
-use crate::topology::{edge, vertex, EdgeId, VertexId};
+use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 /// The blend a run-out carries on.
@@ -269,7 +274,7 @@ pub fn plan(
     let tolerance = (size * 1e-9).max(1e-9);
     let mut wedges = Vec::new();
     for &e in edges {
-        match straight_wedge(k, b, e)? {
+        match straight_wedge(k, b, e, tolerance)? {
             Some(w) => wedges.push(w),
             None => return Ok(None),
         }
@@ -412,7 +417,8 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
 /// of the edge's two faces holds the blend's contact line, `reach` in from the edge, along the
 /// edge from `reach` past its start to `reach` before its end (from its middle on an edge
 /// shorter than twice that): the blend's band lies on the edge's own faces, and only what its
-/// ends meet is too narrow for it. A face narrower than the band is the blend executives'
+/// ends meet is too narrow for it. The contact line is tested whole ([`holds_contact_line`]):
+/// no point of it is sampled. A face narrower than the band is the blend executives'
 /// refusal to give, with the largest size that fits; an edge ending on flat faces only is
 /// theirs to settle.
 fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64) -> Result<bool> {
@@ -445,19 +451,65 @@ fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64)
     let length = (w.end - w.start).length();
     let inset = reach.min(length * 0.5);
     for (&face, &into) in w.faces.iter().zip(&w.into) {
-        for i in 0..=SAMPLES {
-            let at = inset + (length - 2.0 * inset) * (f64::from(i) / f64::from(SAMPLES));
-            let p = w.start + w.along * at + into * reach;
-            if point_on_face(k, b, face, p, tolerance)?.is_none() {
-                return Ok(false);
-            }
+        if !holds_contact_line(
+            k,
+            b,
+            w,
+            face,
+            into,
+            [inset, length - inset],
+            reach,
+            tolerance,
+        )? {
+            return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// How many steps along the edge [`fits`] tries the contact lines at.
-const SAMPLES: u32 = 16;
+/// Whether the planar `face` of `w` holds the whole contact line `reach` in from the edge along
+/// `into` (the unit direction into the face, square to the edge), from `along[0]` to `along[1]`
+/// along the edge: read in the face's own plane, in the frame of the edge's start, the edge's
+/// direction and `into`, the face's region (its loops read exactly,
+/// [`crate::prism::sheet::planar_face_regions`]) holds both ends of the line and no loop of it
+/// crosses the line ([`crate::develop::segment_in_region`]); on an edge no longer than twice
+/// `reach` the line is one point, found on the face ([`point_on_face`]). A face that holds no region of
+/// the frame's plane, a hold that is not decided, or a region the read refuses (an edge not
+/// read exactly in the plane) holds no contact line.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+#[allow(clippy::too_many_arguments)]
+fn holds_contact_line(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    along: [f64; 2],
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    // an edge no longer than twice the reach: the line is the one point at its middle
+    if along[1] - along[0] <= tolerance {
+        let p = w.start + w.along * along[0] + into * reach;
+        return Ok(point_on_face(k, b, face, p, tolerance)?.is_some());
+    }
+    let frame = Frame {
+        origin: [w.start.x, w.start.y, w.start.z],
+        x_axis: [w.along.x, w.along.y, w.along.z],
+        y_axis: [into.x, into.y, into.z],
+    };
+    let regions = match planar_face_regions(k, b, &frame, tolerance, |f, _| Ok(f == face)) {
+        Ok(read) => read.regions,
+        Err(SolidError::Unsupported { .. }) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let (a, z) = (Vec2::new(along[0], reach), Vec2::new(along[1], reach));
+    Ok(regions
+        .iter()
+        .any(|r| segment_in_region(r, a, z) == Some(true)))
+}
 
 /// The least cosine between an edge's line and another edge leaving its end for [`fits`] to
 /// take the other edge as going on from it tangentially: within about half a degree.
@@ -506,6 +558,75 @@ fn line_distance(p: Point3, u: Vec3, q: Point3, v: Vec3) -> f64 {
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::create_box;
+
+    /// The wedge of `b`'s edge from (0, 0, 10) to (18, 0, 10), and its top face (z = 10) with
+    /// the direction into it.
+    fn top_front(k: &Kernel, b: &mut Brep) -> Result<(StraightWedge, FaceId, Vec3)> {
+        let near = |p: Point3, q: Point3| (p - q).length() < 1e-9;
+        let (a, z) = (Point3::new(0.0, 0.0, 10.0), Point3::new(18.0, 0.0, 10.0));
+        let mut found = None;
+        for e in b.edges().ids().collect::<Vec<_>>() {
+            let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+                continue;
+            };
+            let (p, q) = (vertex::point(b, s)?, vertex::point(b, t)?);
+            if (near(p, a) && near(q, z)) || (near(p, z) && near(q, a)) {
+                found = Some(e);
+            }
+        }
+        let e = found.ok_or_else(|| SolidError::invalid_input("test", "no top front edge"))?;
+        let w = straight_wedge(k, b, e, 1e-9)?
+            .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
+        let i = usize::from(w.normals[0].z < 0.5);
+        Ok((w, w.faces[i], w.into[i]))
+    }
+
+    /// The contact line 1 mm in from an 18 mm box's top front edge, from x = 1 to x = 17, is
+    /// held by the top face whole; with a 0.2 mm pocket across it at x 8.4 to 8.6, between the
+    /// whole millimetres the line was once tried at, it is not.
+    #[test]
+    fn an_opening_across_the_contact_line_between_whole_millimetres_is_found() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 18.0, 10.0, 10.0)?;
+        let (w, face, into) = top_front(&k, &mut b)?;
+        assert!(holds_contact_line(
+            &k,
+            &mut b,
+            &w,
+            face,
+            into,
+            [1.0, 17.0],
+            1.0,
+            1e-9
+        )?);
+
+        let pocket = create_box(&mut k, Point3::new(8.4, 0.5, 9.0), 0.2, 1.0, 2.0)?;
+        let mut cut = crate::boolean::api_brep::boolean(
+            &mut k,
+            b,
+            pocket,
+            crate::geom::a_object::BooleanOperation::Difference,
+        )?
+        .result;
+        let (w, face, into) = top_front(&k, &mut cut)?;
+        // the top face still holds the line at every whole millimetre: only the whole line
+        // meets the pocket
+        for x in 1..=17 {
+            let p = Point3::new(f64::from(x), 1.0, 10.0);
+            assert!(point_on_face(&k, &mut cut, face, p, 1e-9)?.is_some(), "{x}");
+        }
+        assert!(!holds_contact_line(
+            &k,
+            &mut cut,
+            &w,
+            face,
+            into,
+            [1.0, 17.0],
+            1.0,
+            1e-9
+        )?);
+        Ok(())
+    }
 
     /// A slab through `origin` along the normal `x × y`, between levels -10 and 0.
     fn slab(origin: Point3, x: Vec3, y: Vec3) -> BackingSlab {

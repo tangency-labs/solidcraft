@@ -2766,6 +2766,49 @@ fn slot_and_post() -> (Body, [usize; 4]) {
     (b, edges)
 }
 
+/// The block of the kernel case `report-chamfer-wider-than-a-round-the-edge-ends-on` (its body
+/// `b2`): its top edge at x = 14 ends on a 5 mm cove and a 5 mm round narrower than a 1.9 mm
+/// chamfer, which the blend executives refuse and the run-out builds. Under either contract it
+/// is built, to the case's analytic volume (its `method`: 14448 less 25.8 * 1.9^2 / 2), with
+/// the run-out's faces among those it reports made: under [`Contract::Proved`] its result is
+/// proved as the blend's own passes prove theirs.
+#[test]
+fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contract() {
+    use solidcore_ops::Contract;
+    const V: f64 = 14_448.0 - 25.8 * 1.9 * 1.9 / 2.0;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "report-chamfer-wider-than-a-round-the-edge-ends-on.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b2"].clone()).unwrap();
+    for contract in [Contract::Closed, Contract::Proved] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = nearest_edge(&b, [14.0, 7.906_404_014_109_142_5, 29.0]);
+        let made = blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[1.9],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                contract,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!made.made.is_empty(), "{contract:?}");
+        assert!(rel(volume(&b), V) < 1e-9, "{contract:?}: {}", volume(&b));
+    }
+}
+
 /// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
 /// (as the application builds them, the first distance along the face facing up) are built in
 /// two turns as the chamfer of one distance is. Every wedge is a right angle, so Two Distances
