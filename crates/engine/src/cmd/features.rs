@@ -327,7 +327,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "position: [x,y,z] on a face of a body (numbers, or length expressions the hole follows; a position on no face is refused: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
-            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is mirrored into it; ignored with sketch points unless single); ",
+            "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
             "diameter | thread (a tapped hole, drilled with the tap maker's tabulated drill: ISO metric (a custom metric size: major minus pitch), UNC/UNF, G, Rp, Rc 1/16 to 4, NPT 1/16 to 3; a `diameter` given with it chooses another drill, from the thread's minor diameter to 5% over the tap maker's) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
@@ -2395,6 +2395,18 @@ fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft
     let d = if v.is_string() { None } else { axis_expr_form(v).ok() };
     let d = d.ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z] of numbers or unitless expressions such as \"-sin(t)\""))?;
     dir_expr_now(s, d, "direction", cmd)
+}
+
+/// Whether a hole redefined with `given` as its `direction` points another way than the
+/// `stored` one, both as they evaluate now. Two directions are the same when their unit vectors
+/// point one way to within the kernel's `same_direction` (about 0.008 degrees): a direction sent
+/// back as stored is the same, one the user typed differently is not. No direction, or one that
+/// cannot be read (the command refuses it itself), is not a change.
+pub(super) fn hole_direction_changed(s: &Session, stored: &solidcraft_doc::DirExpr, given: Option<&Value>) -> bool {
+    let Some(given) = given.filter(|v| !v.is_null()) else { return false };
+    let Ok((_, new)) = hole_direction_param(s, given, "solid.hole") else { return false };
+    let Ok((_, old)) = dir_expr_now(s, stored.clone(), "direction", "solid.hole") else { return false };
+    !solidcraft_kernel::points::same_direction([new.x, new.y, new.z], [old.x, old.y, old.z])
 }
 
 /// The direction `d` gives with the parameters now, each component a number without a unit;

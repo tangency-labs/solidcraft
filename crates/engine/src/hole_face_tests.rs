@@ -2352,3 +2352,153 @@ fn a_direction_into_the_part_drills_the_same_in_every_design() {
     let mut back = reopened(&s);
     assert!((BOX_VOLUME - volume(&mut back) - cut).abs() < 1e-6);
 }
+
+/// A tapped hole of the box's top face: M6 with its 5 mm drill, 5 mm deep, from 0.01 above the face.
+fn tapped_hole_going(direction: [f64; 3], modeled: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10.01], "direction": direction, "diameter": 5, "depth": 5, "thread": "M6", "modeled": modeled, "name": "Hole"}),
+    );
+    s
+}
+
+/// A tapped hole sent away from the part removes nothing and says so, as the same hole without a
+/// thread does: no wall exists to thread, and that is not an error. Its control pointing into the
+/// part drills the 5 mm drill, pi * 2.5^2 * 5 = 98.175 mm³, and threads it, cosmetically or modelled.
+#[test]
+fn a_tapped_hole_pointing_away_from_the_face_removes_nothing_like_an_untapped_one() {
+    for modeled in [false, true] {
+        let mut s = tapped_hole_going([0.0, 0.0, 1.0], modeled);
+        let said = said(&s, "Hole");
+        assert!(said.contains("the hole removes no material") && !said.contains("cylindrical"), "modelled {modeled}: {said}");
+        assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "modelled {modeled}: {}", volume(&mut s));
+        let mut back = reopened(&s);
+        assert!((volume(&mut back) - BOX_VOLUME).abs() < 1e-6, "modelled {modeled} reopened");
+        assert!(!self::said(&back, "Hole").contains("cylindrical"), "modelled {modeled} reopened: {}", self::said(&back, "Hole"));
+        let mut into = tapped_hole_going([0.0, 0.0, -1.0], modeled);
+        let cut = BOX_VOLUME - volume(&mut into);
+        let expected = pi() * 2.5 * 2.5 * 5.0;
+        assert!(self::said(&into, "Hole").is_empty() && cut > 0.0, "modelled {modeled}: {}", self::said(&into, "Hole"));
+        if !modeled {
+            assert!((cut - expected).abs() < 0.05, "removed {cut}, expected {expected}");
+        }
+    }
+}
+
+/// Where material is removed, a thread that cannot be placed still fails the hole: 50 mm of thread
+/// in a 5 mm hole is refused, never skipped.
+#[test]
+fn a_tapped_hole_that_removes_material_still_fails_when_its_thread_does_not_fit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    let refused = s
+        .execute(
+            "solid.hole",
+            &json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(refused.contains("thread depth"), "{refused}");
+}
+
+/// The copies of a tapped hole pointing away remove nothing either, and the row says no error; a
+/// redefine of it into the part drills 98.175 mm³, and back away removes nothing again.
+#[test]
+fn a_pattern_and_a_redefine_of_a_tapped_away_hole_behave_as_the_hole_does() {
+    let mut s = tapped_hole_going([0.0, 0.0, 1.0], false);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 6, "name": "Row"}));
+    assert!(!said(&s, "Row").contains("cylindrical") && !said(&s, "Hole").contains("cylindrical"), "{} {}", said(&s, "Row"), said(&s, "Hole"));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "{}", volume(&mut s));
+    let mut s = tapped_hole_going([0.0, 0.0, 1.0], false);
+    let hole = |direction: [f64; 3]| {
+        json!({"feature": "Hole", "command": "solid.hole", "params": {
+            "position": [10, 10, 10.01], "direction": direction, "diameter": 5, "depth": 5, "thread": "M6", "name": "Hole"}})
+    };
+    run(&mut s, "timeline.redefine", hole([0.0, 0.0, -1.0]));
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - pi() * 2.5 * 2.5 * 5.0).abs() < 0.05, "into: removed {cut}");
+    assert!(!said(&s, "Hole").contains("cylindrical"), "{}", said(&s, "Hole"));
+    run(&mut s, "timeline.redefine", hole([0.0, 0.0, 1.0]));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "away again: {}", volume(&mut s));
+    assert!(said(&s, "Hole").contains("no material") && !said(&s, "Hole").contains("cylindrical"), "{}", said(&s, "Hole"));
+}
+
+fn saved_away_hole() -> Session {
+    let made_now: Value = serde_json::from_str(&box_with_hole_going([0.0, 0.0, 1.0]).doc.to_json()).unwrap();
+    saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE)
+}
+
+fn redefined_with(s: &mut Session, direction: [f64; 3], diameter: f64) {
+    let params = json!({"position": [10, 10, 10.01], "direction": direction, "diameter": diameter, "depth": 5, "name": "Hole"});
+    run(s, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params}));
+}
+
+/// A hole saved before this change, redefined with the direction it stores, stays as drilled: the
+/// +Z bore mirrored into the part, now r = 3: pi * 3^2 * 5 = 141.372 mm³, flag kept.
+#[test]
+fn redefining_a_saved_hole_with_its_own_direction_keeps_it_as_drilled() {
+    let mut s = saved_away_hole();
+    redefined_with(&mut s, [0.0, 0.0, 1.0], 6.0);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - pi() * 9.0 * 5.0).abs() < 0.05, "removed {cut}");
+    assert!(s.doc.to_json().contains("mirror_outward"));
+    // The Hole window sends no direction of its own change: an edit that names none keeps it too.
+    let params = json!({"position": [10, 10, 10.01], "diameter": 6, "depth": 5, "name": "Hole"});
+    run(&mut s, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params}));
+    assert!(s.doc.to_json().contains("mirror_outward"));
+}
+
+/// The same hole redefined with a different direction takes the user's direction as given: tilted
+/// 0.3 away from the face it removes only the wedge under its start, 2/3 r^3 tan = 2/3 * 8 * 0.3
+/// = 1.6 mm³ (r = 2), not the mirrored bore, and no flag is saved.
+#[test]
+fn redefining_a_saved_hole_with_another_direction_uses_that_direction() {
+    let mut s = saved_away_hole();
+    redefined_with(&mut s, [0.3, 0.0, 1.0], 4.0);
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - 1.6).abs() < 0.02, "removed {cut}, expected 1.6");
+    assert!(!s.doc.to_json().contains("mirror_outward"));
+}
+
+/// `timeline.edit` follows the same rule: a saved hole given another direction takes it (the 1.6 mm³
+/// wedge of the tilted bore, 2/3 r^3 tan = 2/3 * 8 * 0.3, no flag); given its own direction it stays
+/// as drilled (pi * 2^2 * 5 = 62.83 mm³, flag kept).
+#[test]
+fn editing_a_saved_hole_with_another_direction_uses_it_and_with_its_own_keeps_it() {
+    let mut s = saved_away_hole();
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0, 0, 1]}}));
+    assert!((BOX_VOLUME - volume(&mut s) - bore()).abs() < 0.05);
+    assert!(s.doc.to_json().contains("mirror_outward"));
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": [0.3, 0, 1]}}));
+    let cut = BOX_VOLUME - volume(&mut s);
+    assert!((cut - 1.6).abs() < 0.02, "removed {cut}, expected 1.6");
+    assert!(!s.doc.to_json().contains("mirror_outward"));
+}
+
+/// An away hole with no scope cuts a body found along its direction, as at the base: a second
+/// body 10x10x5 at z 12..17 above the plate is drilled by a +Z hole from z 10.01, r = 2: it takes
+/// pi * 4 * 3 = 37.70 mm³ (z 12..15); a hole naming the plate in `targets` cuts neither body.
+#[test]
+fn an_away_hole_cuts_another_body_only_when_it_is_not_scoped_to_the_plate() {
+    let build = |targets: Option<&str>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [10, 10, 14.5], "operation": "new", "body_name": "Cap"}));
+        let mut p = json!({"position": [10, 10, 10.01], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"});
+        if let Some(t) = targets {
+            p["targets"] = json!([t]);
+        }
+        run(&mut s, "solid.hole", p);
+        s
+    };
+    let mut free = build(None);
+    let mut scoped = build(Some("Part"));
+    let whole = 4000.0 + 500.0;
+    let taken = whole - volume(&mut free);
+    assert!((taken - pi() * 4.0 * 3.0).abs() < 0.05, "unscoped removed {taken}");
+    assert!((whole - volume(&mut scoped)).abs() < 1e-6, "scoped removed {}", whole - volume(&mut scoped));
+}

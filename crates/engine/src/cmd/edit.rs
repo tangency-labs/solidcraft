@@ -1838,6 +1838,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
+    // A saved hole that is given another direction takes it as given, as `timeline.redefine` does.
+    if let FeatureKind::Hole { mirror_outward: true, direction: stored, .. } = &f.kind
+        && set.get("mirror_outward").is_none()
+        && super::features::hole_direction_changed(s, stored, set.get("direction"))
+        && let Some(object) = v.as_object_mut()
+    {
+        object.remove("mirror_outward");
+    }
     resolve_feature_names(&mut v, &s.doc, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
@@ -3526,8 +3534,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("old_surface_start").or_insert_with(|| json!(true));
     }
     // A hole saved before an explicit direction was kept still mirrors one that leaves its face.
-    if let FeatureKind::Hole { mirror_outward: true, .. } = &old.kind
+    // A redefine that gives a different direction is the user's explicit direction: it is kept as
+    // given, so the flag is not carried over. The same direction (the Hole window sends the
+    // stored one back whatever else it changes), or none, keeps the hole as drilled.
+    if let FeatureKind::Hole { mirror_outward: true, direction: stored, .. } = &old.kind
         && cid == "solid.hole"
+        && !super::features::hole_direction_changed(s, stored, params.get("direction"))
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("mirror_outward").or_insert_with(|| json!(true));

@@ -11429,7 +11429,8 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
 /// Whether a hole mirrors a direction that leaves its face: only a design saved before an
 /// explicit direction was kept marks its holes so (`mirror_outward`, see
 /// `format/pending/hole-keeps-explicit-direction.rs`). In any other design the direction stands,
-/// and a hole it sends away from the part removes nothing and says so.
+/// and a hole it sends away from the part removes nothing and says so. The last release does not
+/// know the flag and mirrors every hole's direction, so it drills such a hole into the part.
 fn hole_mirrors_outward(f: &Feature) -> bool {
     matches!(&f.kind, FeatureKind::Hole { mirror_outward: true, .. })
 }
@@ -22698,6 +22699,8 @@ fn eval_feature_kind(
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
             let tools: Vec<Traced> = tools.into_iter().map(|tool| tool.traced).collect();
+            // Whether the cut left every body as it was (read from the exact bodies, below).
+            let mut removed_nothing = false;
             if handled.is_empty() {
                 // A hole moved off the material (a changed position, parameter or sketch point)
                 // cuts nothing: it says so, as a pattern does of its copies (#10701). Also catch
@@ -22707,8 +22710,9 @@ fn eval_feature_kind(
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
                 apply_traced(doc, st, f, tools, Operation::Cut, &[])?;
+                removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
-                    (0, _) if cut_left_bodies_unchanged(&before, st) => {
+                    (0, _) if removed_nothing => {
                         let msg = if spots.len() <= 1 {
                             "the hole removes no material".into()
                         } else {
@@ -22729,7 +22733,11 @@ fn eval_feature_kind(
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
             }
-            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, false, None)?;
+            // A tapped hole that removed nothing (a direction pointing away from the part, a spot
+            // off the material) has no wall to thread: it is told so by the warning above, as the
+            // untapped hole is, and threads only the bore that is already there, as a copy does.
+            // When material was removed, a thread that cannot be placed still fails the hole.
+            hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             Ok(())
         }
         FeatureKind::Thread { .. } => thread::eval(doc, vals, f, st, warning),

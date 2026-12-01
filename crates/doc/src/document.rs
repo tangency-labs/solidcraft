@@ -1629,7 +1629,8 @@ pub enum FeatureKind {
         /// A direction that leaves the face the hole starts on is mirrored into that face, as
         /// every hole did in designs saved before an explicit direction was kept. The format
         /// upgrade sets it on those holes so they drill as they did; new holes leave it off,
-        /// drill where their direction says, and Edit Hole keeps it.
+        /// drill where their direction says, and Edit Hole keeps it. The last release does not
+        /// know the field: it mirrors every such direction, as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mirror_outward: bool,
         /// Press-in hardware this hole is the mounting hole of (#17752): a self-clinching nut,
