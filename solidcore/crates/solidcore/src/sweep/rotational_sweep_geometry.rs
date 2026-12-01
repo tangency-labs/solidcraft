@@ -1108,12 +1108,26 @@ impl RotationalSweepGeometry {
         // Not upstream: a straight edge with one end within `eps` of the axis is revolved
         // from that end on the axis, so its cone or plane closes to a point there
         // ([`ends_on_axis`]); `eps`, not a closed path's band, is what the trims' ends are
-        // matched to below
+        // matched to below, so the line is kept as it was where a moved end would lie
+        // further than `eps` from the vertex its end was at
         if is_line && on_axis.start_on != on_axis.end_on {
             if let Some(moved) =
                 ends_on_axis(k, &copied_orig_edge_curve, self.base_pt, self.axis, eps)?
             {
-                copied_orig_edge_curve = moved;
+                let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);
+                let vertex_at = |p: Point3| {
+                    if (p - start_pt).length() <= (p - end_pt).length() {
+                        start_pt
+                    } else {
+                        end_pt
+                    }
+                };
+                if [(before.start, after.start), (before.end, after.end)]
+                    .into_iter()
+                    .all(|(was, now)| (now - vertex_at(was)).length() <= eps)
+                {
+                    copied_orig_edge_curve = moved;
+                }
             }
         }
 
