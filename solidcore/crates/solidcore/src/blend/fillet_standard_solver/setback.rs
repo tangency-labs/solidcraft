@@ -679,6 +679,7 @@ impl SetbackFs {
             Self::check_branch(&jet, &wedge, rail, found.point, s)?;
             *foot = Some(found);
         }
+        self.check_chord_leaves_supports(k, &feet)?;
         Self::checked_station(s, jet, feet)
     }
 
@@ -713,7 +714,44 @@ impl SetbackFs {
                 Self::check_branch(&jet, &wedge, rail, f.point, s)?;
             }
         }
+        self.check_chord_leaves_supports(k, &feet)?;
         Self::checked_station(s, jet, feet)
+    }
+
+    /// The gouge check (#13710): at every station the section's chord leaves each foot on
+    /// the wedge's side of that foot's support, `(F_j − F_i) · o_i n_i(F_i) > 0` with `n_i`
+    /// the support's normal at the foot and `o_i` its orientation (the side the wedge's
+    /// interior lies on). Where it does not, the chord from that foot runs into the support's
+    /// material at once: a setback chord across a convex support (a boss's circle) past the
+    /// point where the chord is tangent to it cuts back into the support before its foot, so
+    /// the chamfer would gouge it. Nothing where a foot is missing.
+    ///
+    /// # Errors
+    ///
+    /// `NoRoom(SetbacksChordIntoSupport)` where the chord runs into a support at its foot;
+    /// those of the evaluations.
+    fn check_chord_leaves_supports(
+        &self,
+        k: &Kernel,
+        feet: &[Option<SetbackFoot>; 2],
+    ) -> Result<()> {
+        let [Some(f0), Some(f1)] = feet else {
+            return Ok(());
+        };
+        for (rail, (foot, other)) in [(f0, f1), (f1, f0)].into_iter().enumerate() {
+            let normal = self
+                .support(rail)?
+                .evaluate_normal(k, foot.uv, Side::Left, Side::Left)?
+                * self.curve_based.solver.orientation(rail)?;
+            let leaves = (other.point - foot.point).dot(normal);
+            if leaves.is_nan() || leaves <= 0.0 {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::NoRoom(NoRoomReason::SetbacksChordIntoSupport),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The station of `feet` at `s`: `None` without both feet or with a motion that is not
@@ -1694,6 +1732,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The gouge check: at s = 0.5 the edge point is 8 out along (1, 1, 0) / sqrt 2. The plate's
+    /// foot 2 further out on the plate (its oriented normal +z, the wedge above it) and the
+    /// wall's foot 1 up the wall give a chord that leaves both supports on the wedge's side:
+    /// passed. The same plate foot with the other end 1 below the plate (as a chord across a
+    /// convex support cuts back into it past its tangent point) runs into the plate at its foot:
+    /// `NoRoom(SetbacksChordIntoSupport)`.
+    #[test]
+    fn a_chord_that_runs_into_a_support_at_its_foot_is_refused() {
+        let k = Kernel::default();
+        let fs = solver(&k, [2.0, 1.0]);
+        let out = Vec3::new(1.0, 1.0, 0.0) * (1.0 / 2.0_f64.sqrt());
+        let on_plate = out * (WALL + 2.0);
+        let foot = |uv: Point2, point: Vec3| SetbackFoot {
+            uv,
+            point: Point3::new(point.x, point.y, point.z),
+            along: Vec3::ZERO,
+            uv_per_s: Point2::new(0.0, 0.0),
+            per_s: Vec3::ZERO,
+        };
+        let plate = foot(
+            Point2::new((on_plate.x + 20.0) / 40.0, (on_plate.y + 20.0) / 40.0),
+            on_plate,
+        );
+        let wall_uv = Point2::new(0.5, 1.0 / HEIGHT);
+        let up = foot(wall_uv, out * WALL + Vec3::Z);
+        fs.check_chord_leaves_supports(&k, &[Some(plate), Some(up)])
+            .unwrap();
+        let down = foot(wall_uv, out * WALL - Vec3::Z);
+        let err = fs
+            .check_chord_leaves_supports(&k, &[Some(plate), Some(down)])
+            .expect_err("into the plate");
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::NoRoom(
+                NoRoomReason::SetbacksChordIntoSupport
+            ))
+        );
     }
 
     /// A foot whose branch nothing decides is refused, after the re-solve from the edge finds

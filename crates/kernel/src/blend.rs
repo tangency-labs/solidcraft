@@ -1957,6 +1957,26 @@ mod tests {
         (p, q, triangle - 0.5 * big * big * (turn - turn.sin()))
     }
 
+    /// [`boss_chamfer_sides_section`] for the chamfer of setbacks held at every station
+    /// (#13710), which a two-distance or equal chamfer of the boss's base edge is wherever it
+    /// builds as one: in each station plane (z = const) its foot on the plate is `plate` along
+    /// the plate's front face from the edge E, `(ex + plate, yp)`, and its foot on the boss is
+    /// a chord `boss` round the boss's circle from E, the angle `2 asin(boss / 2 big)` back
+    /// from E's. Its section is the triangle of E and the two feet less the circle's segment on
+    /// E and the boss's foot. On the body as it is, the plate's foot stays on the plate's face
+    /// only while `ex + plate <= 32.5` (the face's top edge turns into the r16 corner's arc
+    /// there); past that the setback path refuses it and the chamfer is today's.
+    fn boss_setback_sides_section(plate: f64, boss: f64) -> ((f64, f64), (f64, f64), f64) {
+        let (cx, cy, big, yp): (f64, f64, f64, f64) = (14.388009991673611, -14.038301415494109, 12.90348790056394, -10.5);
+        let ex = cx + (big * big - (yp - cy).powi(2)).sqrt();
+        let turn = 2.0 * (boss / (2.0 * big)).asin();
+        let from = (yp - cy).atan2(ex - cx) - turn;
+        let p = (ex + plate, yp);
+        let q = (cx + big * from.cos(), cy + big * from.sin());
+        let triangle = 0.5 * ((p.0 - ex) * (q.1 - yp) - (q.0 - ex) * (p.1 - yp)).abs();
+        (p, q, triangle - 0.5 * big * big * (turn - turn.sin()))
+    }
+
     /// z of the r16 corner's arc on the plate's front face at x (x >= 32.5): it lies on
     /// (x - 32.5)^2 + (z + 16)^2 = 256.
     fn on_corner_arc(x: f64) -> f64 {
@@ -1975,11 +1995,13 @@ mod tests {
         assert!(matches!(chamfer(&body, &[BOSS_EDGE], 8.0), Err(KernelError::TooLarge(_))));
         let out = chamfer_carrying_face(&body, &[BOSS_EDGE], 8.0).unwrap();
         let m = crate::measure(&out).unwrap();
-        let (p, q, area) = boss_chamfer_section(8.0);
-        let short = 24.0 * area - (m.volume - before);
-        assert!(m.shells == 1 && (0.0..0.01).contains(&short), "short of the full section by {short}");
-        let top = p.1 + (32.5 - p.0) * (q.1 - p.1) / (q.0 - p.0);
-        for v in [Vec3::new(p.0, -10.5, on_corner_arc(p.0)), Vec3::new(32.5, top, 0.0), Vec3::new(q.0, q.1, 0.0)] {
+        // (#13710) carried on it holds its setbacks: 8 along the plate (past x 32.5) and a chord
+        // 8 round the boss, its material that section less the part past the corner's arc
+        let (p, q, area) = boss_setback_sides_section(8.0, 8.0);
+        let short = 24.0 * area - past_corner_arc(p, q) - (m.volume - before);
+        assert!(m.shells == 1 && short.abs() < 1e-4, "short of the full section by {short}");
+        assert!(has_seam_vertex(&out, p, q), "no vertex where the chord crosses the seam");
+        for v in [Vec3::new(p.0, -10.5, on_corner_arc(p.0)), Vec3::new(q.0, q.1, 0.0)] {
             assert!(has_vertex(&out, v, 1e-6), "no vertex at {v:?}");
         }
     }
@@ -2028,8 +2050,18 @@ mod tests {
         for d in [7.0, 7.01, 7.02, 7.05, 7.1, 8.0] {
             let out = chamfer_carrying_face(&body, &[BOSS_EDGE], d).unwrap_or_else(|e| panic!("{d}: {e}"));
             let v = crate::measure(&out).unwrap().volume;
-            let (_, _, area) = boss_chamfer_section(d);
-            assert!(v > last && (24.0 * area - (v - before)).abs() < 0.01, "{d}: {v}");
+            // (#13710) 7 and 7.01 run the setbacks' plate foot past x 32.5 (26.797 + d), where
+            // the setback path refuses them, and today's chamfer fits: today's body. From 7.02,
+            // where today's fails, the carried-on chamfer holds its setbacks: that section less
+            // the part past the corner's arc.
+            let full = if d <= 7.01 {
+                24.0 * boss_chamfer_section(d).2
+            } else {
+                let (p, q, area) = boss_setback_sides_section(d, d);
+                24.0 * area - past_corner_arc(p, q)
+            };
+            let tolerance = if d <= 7.01 { 0.01 } else { 1e-4 };
+            assert!(v > last && (full - (v - before)).abs() < tolerance, "{d}: {v}");
             last = v;
         }
     }
@@ -2449,7 +2481,8 @@ mod tests {
                 let along = crate::blend_smlib::chamfer_sides_along(&body, &[BOSS_EDGE], d1, side, first).unwrap();
                 assert_eq!(bytes(&along), bytes(&plain), "{d1} {side:?} flip {flip}: along the first face's normal");
                 if let ChamferSide::Distance(d2) = side {
-                    let (p, q, area) = boss_chamfer_sides_section(d1, d2);
+                    // (#13710) its setbacks held: the plate's foot at 26.797 + d1 <= 32.5
+                    let (p, q, area) = boss_setback_sides_section(d1, d2);
                     let added = crate::measure(&plain).unwrap().volume - before;
                     assert!((24.0 * area - added).abs() < 1e-4, "{d1} and {d2}: {added}");
                     for v in [Vec3::new(p.0, -10.5, 0.0), Vec3::new(q.0, q.1, 0.0)] {
@@ -2480,16 +2513,17 @@ mod tests {
                 assert!(matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, side, flip), Err(KernelError::TooLarge(_))), "SMLib refuses {d1} and {d2}");
                 let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d1, side, flip).unwrap_or_else(|e| panic!("{d1} and {d2}: {e}"));
                 let m = crate::measure(&out).unwrap();
-                let (p, q, area) = boss_chamfer_sides_section(d1, d2);
+                // (#13710) carried on, its setbacks held
+                let (p, q, area) = boss_setback_sides_section(d1, d2);
                 assert!(p.0 > 32.5, "{d1} and {d2}: the contact on the plate is past its face");
                 let (added, full) = (m.volume - before.volume, 24.0 * area - past_corner_arc(p, q));
                 assert!(m.shells == 1 && (full - added).abs() < 1e-4, "{d1} and {d2} flip {flip}: added {added} of {full}");
                 assert!(m.bbox.min.dist(before.bbox.min) < 1e-9 && m.bbox.max.dist(before.bbox.max) < 1e-9, "{d1} and {d2}: {:?}", m.bbox);
-                let top = p.1 + (32.5 - p.0) * (q.1 - p.1) / (q.0 - p.0);
-                for v in [on_plate(p), Vec3::new(32.5, top, 0.0), Vec3::new(q.0, q.1, 0.0)] {
+                assert!(has_seam_vertex(&out, p, q), "{d1} and {d2} flip {flip}: no vertex where the chord crosses the seam");
+                for v in [on_plate(p), Vec3::new(q.0, q.1, 0.0)] {
                     assert!(has_vertex(&out, v, 1e-6), "{d1} and {d2} flip {flip}: no vertex at {v:?}");
                 }
-                let (p, q, _) = boss_chamfer_sides_section(d2, d1);
+                let (p, q, _) = boss_setback_sides_section(d2, d1);
                 for v in [on_plate(p), Vec3::new(q.0, q.1, 0.0)] {
                     assert!(!has_vertex(&out, v, 1e-3), "{d1} and {d2} flip {flip}: a vertex of the other order's chamfer at {v:?}");
                 }
@@ -2513,7 +2547,8 @@ mod tests {
             })
             .expect("carried on")
             .expect("it applies");
-            let (p, q, area) = boss_chamfer_sides_section(plate, along_boss);
+            // (#13710) carried on, its setbacks held
+            let (p, q, area) = boss_setback_sides_section(plate, along_boss);
             let (added, full) = (crate::measure(&out).unwrap().volume - before, 24.0 * area - past_corner_arc(p, q));
             assert!((full - added).abs() < 1e-4, "along {first:?}: added {added} of {full}");
         }
@@ -2558,7 +2593,10 @@ mod tests {
         for d in [6.38, 6.39, 6.4, 6.42, 6.45, 6.6, 8.0] {
             let out = chamfer_sides_carrying_face(&body, &[BOSS_EDGE], d, side, false).unwrap_or_else(|e| panic!("{d}: {e}"));
             let m = crate::measure(&out).unwrap();
-            let (p, q, area) = boss_chamfer_sides_section(d, 5.0);
+            // (#13710) 6.38 runs the setbacks' plate foot past x 32.5 (26.797 + d), where the
+            // setback path refuses it, and today's chamfer fits: today's body. From 6.39, where
+            // today's fails, the carried-on chamfer holds its setbacks.
+            let (p, q, area) = if d <= 6.38 { boss_chamfer_sides_section(d, 5.0) } else { boss_setback_sides_section(d, 5.0) };
             let full = 24.0 * area - past_corner_arc(p, q);
             assert!(m.shells == 1 && m.volume > last && (full - (m.volume - before)).abs() < 1e-4, "{d}: {}", m.volume);
             last = m.volume;
@@ -3165,6 +3203,19 @@ mod tests {
     }
 
     /// Whether a vertex of `b` lies within `tol` of `p`.
+    /// Whether `b` has a vertex where the chord line from `p` to `q` (in xy, z = 0) crosses the
+    /// plate's tangent seam at x = 32.5, where its top meets the r16 corner's arc. Along a tangent
+    /// seam the crossing is fixed only to where the arc's sag reaches the tolerance: a point
+    /// `delta` past x 32.5 stands `delta^2 / 32` off the top, so within 1e-6 of both faces for
+    /// `delta` up to sqrt(32e-6) = 5.7e-3; the vertex is on the chord line and z = 0 to 1e-6.
+    fn has_seam_vertex(b: &Body, p: (f64, f64), q: (f64, f64)) -> bool {
+        let slope = (q.1 - p.1) / (q.0 - p.0);
+        crate::native::brep_record(b).unwrap().vertices.iter().any(|v| {
+            let w = v3(v.point);
+            (w.x - 32.5).abs() <= (32e-6_f64).sqrt() && w.z.abs() < 1e-6 && (p.1 + (w.x - p.0) * slope - w.y).abs() < 1e-6
+        })
+    }
+
     fn has_vertex(b: &Body, p: Vec3, tol: f64) -> bool {
         crate::native::brep_record(b).unwrap().vertices.iter().any(|v| v3(v.point).dist(p) < tol)
     }

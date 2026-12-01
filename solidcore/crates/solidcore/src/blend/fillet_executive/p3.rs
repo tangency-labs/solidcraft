@@ -184,6 +184,10 @@ pub enum NoRoomReason {
     /// regressive station: a round's balls, or a constant ball, folding over themselves
     /// along the edge.
     BallsFold,
+    /// A chamfer of setbacks held at every station whose section's chord runs into a support
+    /// at its foot (#13710, `SetbackFs::check_chord_leaves_supports`): across a convex support
+    /// past where the chord is tangent to it, so the chamfer would gouge that support.
+    SetbacksChordIntoSupport,
     /// A chamfer of setbacks held at every station whose stations cross: a foot past the
     /// edge's polar line, `1/κ` from it along its principal normal (#13710,
     /// `blend::fillet_section::setback_station`), so neighbouring stations' planes meet

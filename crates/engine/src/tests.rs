@@ -8843,29 +8843,44 @@ fn slot_wall_chamfer(window: Option<(f64, f64)>, distance: f64) -> Value {
 fn a_chamfer_along_a_tangent_chain_into_a_round_is_not_refused_as_overlapping_itself() {
     // The chain alone at 0.4 mm builds: its chamfers meet at shared sections that lie well before
     // the edges' vertices on the slanted wall, and the band check no longer takes the third one's
-    // rail beside the end of the first edge for an overlap. Removed: 0.4438 (the case's interval
-    // in solidcore's corpus, worked out independently).
+    // rail beside the end of the first edge for an overlap. The chain holds its setbacks at every
+    // station (#13710): each foot 0.4 straight from the edge, square to it, the top's on the
+    // slope, the r1 round and the r3 groove across their seams, the chamfer cut by the front face
+    // y = -10 and the slot's back wall y = -7.2811. Removed: 0.273997 +/- 3e-6, by y-slices with
+    // Green's theorem, checked by station coordinates and point membership (worked out
+    // independently of the kernel; the offsets' 0.4438 was today's chamfer).
     let mut s = slot_wall_beside_a_rounded_groove(None);
     let before = volume(&mut s);
     run(&mut s, "solid.chamfer", slot_wall_chamfer(None, 0.4));
     let removed = before - volume(&mut s);
-    assert!((removed - 0.44378).abs() < 0.003, "{removed}");
+    assert!((removed - 0.273997).abs() < 1e-4, "{removed}");
     // A window whose chamfer stays clear of the chain's on the wall (0.07 apart) builds with it,
     // each removing what it does alone.
     let mut s = slot_wall_beside_a_rounded_groove(Some((1.65, 5.10)));
     let before = volume(&mut s);
     run(&mut s, "solid.chamfer", slot_wall_chamfer(Some((1.65, 5.10)), 0.4));
     let removed = before - volume(&mut s);
-    assert!((removed - 0.44378 - 0.016).abs() < 0.003, "{removed}");
+    assert!((removed - 0.273997 - 0.016).abs() < 0.003, "{removed}");
+    // (#13710) The windows at 1.75 along, top 5.10, and 1.80, top 5.05, keep clear of the
+    // chain's setbacks rail on the wall too (the rail is edge 29 moved 0.4 down the wall, square
+    // to it: 0.0024 and 0.0071 above the windows' far top corners), so they build with it, each
+    // removing what it does alone.
+    for window in [(1.75, 5.10), (1.80, 5.05)] {
+        let mut s = slot_wall_beside_a_rounded_groove(Some(window));
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", slot_wall_chamfer(Some(window), 0.4));
+        let removed = before - volume(&mut s);
+        assert!((removed - 0.273997 - 0.016).abs() < 0.003, "{window:?}: {removed}");
+    }
 }
 
 #[test]
 fn a_chamfer_whose_band_overlaps_a_chain_chamfer_is_refused_naming_a_size_that_builds() {
-    // Windows whose chamfer reaches past the chain's rail on the wall: by about 0.01, 3e-4 (as
-    // the band check samples it: less than the ten tolerances, 4e-4, it let through before, where
-    // the trim leaked), 0.016 and 0.029 mm. Each is refused as too large, not failed, naming a
-    // size that builds.
-    for window in [(1.75, 5.10), (1.80, 5.05), (1.90, 4.98), (1.95, 4.95)] {
+    // Windows whose chamfer reaches past the chain's setbacks rail on the wall (#13710: edge 29
+    // moved 0.4 down the wall, square to it), by 0.0136 and 0.0289 mm at their far top corners.
+    // Each is refused as too large, not failed, naming a size that builds. (The windows at 1.75
+    // and 1.80, which reached past today's offsets rail, keep clear of it: the test above.)
+    for window in [(1.90, 4.98), (1.95, 4.95)] {
         let mut s = slot_wall_beside_a_rounded_groove(Some(window));
         let e = s.execute("solid.chamfer", &slot_wall_chamfer(Some(window), 0.4)).unwrap_err().to_string();
         assert!(!e.contains("1001") && !e.contains("leak"), "{window:?}: {e}");

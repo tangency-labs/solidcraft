@@ -70,6 +70,7 @@ pub const fn no_room_class(reason: NoRoomReason) -> ErrorKind {
         R::RoundIntoMaterial => ErrorKind::RunsIntoMaterial,
         // a chamfer of setbacks too large where its foot's section touches the setback's circle
         R::SetbackFootTangent => ErrorKind::BallDoesNotFit,
+        R::SetbacksChordIntoSupport => ErrorKind::RunsIntoMaterial,
         R::SetbacksCross => ErrorKind::BallsFold,
         R::StripBelowResolution => ErrorKind::StripBelowResolution,
         R::TangentContinuationEndUnsupported => ErrorKind::TangentContinuationEnd,
