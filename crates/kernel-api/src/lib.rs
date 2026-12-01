@@ -58,7 +58,7 @@ pub use cell_grid::{CellGrid, CellGridLimits};
 pub use curves::{CurveRefused, CurveSample, Curves};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
-pub use exchange::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten, Exchange, StepRefused};
+pub use exchange::{Exchange, StepRefused};
 pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
 pub use held::{
     EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell,
@@ -136,7 +136,7 @@ pub enum OpKind {
     Loft,
     /// A cell grid planned over a profile ([`CellGrid`]).
     CellGrid,
-    /// The exchange helpers: a STEP string, CADIR read and written ([`Exchange`]).
+    /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
     /// Sheet development: a sheet metal part laid out flat and folded back
     /// ([`develop::Develop`]).
