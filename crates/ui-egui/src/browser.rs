@@ -2169,15 +2169,19 @@ fn component_rows_inner(
         return;
     }
     let d = depth + 1;
-    if id == 0 && !crate::render_workspace::active(app) && !searching {
-        doc_settings(app, rows, d);
-        named_view_rows(app, rows, d, acts);
-        origin_rows(app, rows, d, acts);
-        canvas_rows(app, rows, d, acts);
-        point_clouds::rows(app, rows, d, acts);
-        analysis_rows(app, rows, d, acts);
-    }
     let render = crate::render_workspace::active(app);
+    if id == 0 && !render {
+        if !searching {
+            doc_settings(app, rows, d);
+            named_view_rows(app, rows, d, acts);
+            origin_rows(app, rows, d, acts);
+        }
+        canvas_rows(app, rows, d, acts);
+        if !searching {
+            point_clouds::rows(app, rows, d, acts);
+            analysis_rows(app, rows, d, acts);
+        }
+    }
     for (slot, folder) in root.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
         if render && folder != "bodies" {
             continue;
@@ -2866,7 +2870,11 @@ pub const CANVASES: &str = "c0/canvases";
 
 /// The Canvases folder (reference images) with an eye per canvas.
 fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let mut canvases: Vec<(u64, String, bool, bool)> = app.session.doc.canvases.iter().map(|c| (c.id, c.name.clone(), c.visible, c.locked)).collect();
+    let searching = app.tree.search.on();
+    if let Some(hits) = app.tree.search.hits() {
+        canvases.retain(|c| hits.canvas(c.0));
+    }
     if canvases.is_empty() {
         return;
     }
@@ -2878,7 +2886,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
     let r = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(shown), icon: "folder", label: "Canvases", dim: !shown, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(shown), icon: "folder", label: "Canvases", dim: !shown || searching, ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, key, start_open);
@@ -2893,6 +2901,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let selected = app.tree.picked_canvases.contains(&id);
         let badges: &[&str] = if locked { &["lock"] } else { &[] };
         let canvas_key = format!("canvas:{id}");
+        let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
         let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
         let lost = canvas.and_then(|c| crate::browser_canvas::lost_frame(&app.session.doc, c));
         let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
@@ -2908,6 +2917,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
                 rename: true,
                 selected,
                 dim: !visible || !shown,
+                emphasis,
                 badges,
                 status: lost.as_ref().map(|_| Status::Warning),
                 status_tip: lost.as_ref(),
