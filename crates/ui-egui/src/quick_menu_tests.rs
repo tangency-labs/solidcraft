@@ -47,6 +47,32 @@ fn multiple_selection_has_no_single_object_breadcrumb() {
     assert!(breadcrumbs(&h.app).is_empty());
 }
 
+/// Two compatible references on different placed components expose the Mate/Constrain action.
+#[test]
+fn compatible_two_part_selection_offers_constrain_in_the_quick_menu() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, params| h.app.run(id, params).unwrap());
+
+    let occurrence_a = h.app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
+    let occurrence_b = h.app.session.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().id;
+    let bodies_a = h.app.session.occurrence_bodies(&[occurrence_a], true).unwrap();
+    let bodies_b = h.app.session.occurrence_bodies(&[occurrence_b], true).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let point_a = solidcore_record::Vec3::new(10.0, 10.0, 10.0);
+    let point_b = solidcore_record::Vec3::new(40.0, 10.0, 10.0);
+    let index_a = state.body(&bodies_a[0]).unwrap().body.face_at_point(point_a).unwrap().unwrap();
+    let index_b = state.body(&bodies_b[0]).unwrap().body.face_at_point(point_b).unwrap().unwrap();
+    h.app.session.selection = vec![
+        Sel::Face { body: bodies_a[0].clone(), index: index_a, point: point_a },
+        Sel::Face { body: bodies_b[0].clone(), index: index_b, point: point_b },
+    ];
+
+    assert!(crate::dialogs_constrain::selection_fits(&h.app));
+    let menu = fitting(&h.app);
+    assert!(menu.iter().any(|item| item.id == "assembly.constraint.create"), "{:?}", ids(&menu));
+}
+
 /// The commands the selection fits come from their own specs, with only the constraints whose
 /// kinds suit it: two lines, a line and a circle, two circles.
 #[test]
