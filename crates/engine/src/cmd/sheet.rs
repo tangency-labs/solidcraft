@@ -7,7 +7,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::hardware_catalog::{HOLE_TOLERANCE, HardwareKind, hardware_size, hardware_sizes_of};
 use solidcraft_doc::sheet::{self, SheetRule};
 use solidcraft_doc::sheet_library as library;
-use solidcraft_doc::{BodyName, CornerJoinKind, SheetEdgeName, SketchId};
+use solidcraft_doc::{BendPerforationStyle, BendSlotEnds, BodyName, CornerJoinKind, SheetBendName, SheetEdgeName, SketchId};
 use solidcraft_doc::{FacePick, Position};
 use solidcraft_doc::{FeatureKind, FlangeEdge, FlangeSegment};
 use solidcraft_geom::prelude::*;
@@ -21,8 +21,8 @@ use crate::schema::sheet::{
     BeadParams, BendTableFormat, BendTableParams, BendTableResult, ConvertParams, CornerJoinParams, DxfFile, ExportDxfParams, ExportDxfResult,
     FlangeParams, FlatCircle, FlatHardware, FlatPatternParams, FlatPatternResult, FlatSegment, FlatShape, FoldParams, HardwareInfo,
     HardwareKindParam, HardwareParams, HardwareResult, HemParams, LibraryRule, LibrarySource, ListedRule, ManageRulesParams, ManageRulesResult,
-    MeasureBodyParams, PathFlangeParams, PerforateParams, RecognizeParams, RuleFeatureError, RuleLibraryParams, RuleLibraryResult, RuleReply,
-    RulesParams, RulesResult, SheetBodyMeasure, TabParams, UnfoldParams,
+    MeasureBodyParams, PathFlangeParams, PerforateBendsParams, PerforateParams, RecognizeParams, RuleFeatureError, RuleLibraryParams,
+    RuleLibraryResult, RuleReply, RulesParams, RulesResult, SheetBodyMeasure, TabParams, UnfoldParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -30,6 +30,7 @@ use crate::{EngineError, Result, Session};
 const FLANGE_CONTRACT: TypedContract<FlangeParams> = TypedContract::new();
 const CORNER_JOIN_CONTRACT: TypedContract<CornerJoinParams> = TypedContract::new();
 const PERFORATE_CONTRACT: TypedContract<PerforateParams> = TypedContract::new();
+const PERFORATE_BENDS_CONTRACT: TypedContract<PerforateBendsParams> = TypedContract::new();
 const HARDWARE_CONTRACT: TypedContract<HardwareParams> = TypedContract::new();
 const HEM_CONTRACT: TypedContract<HemParams> = TypedContract::new();
 const FOLD_CONTRACT: TypedContract<FoldParams> = TypedContract::new();
@@ -111,6 +112,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default), partial_overlap or full_overlap; \
              overlap: length expression for partial_overlap only; gap?: length expression (default: sheet rule); body?: sheet body; name?",
+        ),
+    CommandSpec::new("sheet.perforate_bends", "Perforate Bends", crate::checked!("sheet.perforate_bends", perforate_bends))
+        .at("SHEET METAL", "CREATE")
+        .icon("perforate_bends")
+        .contract(&PERFORATE_BENDS_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(
+            "body?: sheet body (default newest); edges?: edge indices of the built body, each on a bend, or bends?: the names of the bends' inside faces, e.g. F3:bend.inner:F2:side:l1 \
+             (default: every bend not perforated yet; a later bend is not added to a saved selection); style?: slots (default, the only one built); \
+             slot_length?: expr (overall, default 7 mm), slot_width?: expr (also a relief's throat, default 1 mm), bridge?: expr (between slots, \
+             default 3 mm), end_margin?: expr (least left between the row and either end, default 2 mm), reliefs?: bool (open reliefs at both ends of each \
+             bend, default true), entry_radius?: expr (a relief's mouth, default 3 mm), relief_depth?: expr (default: the entry radius), ends?: rounded \
+             (default) | rectangular (slots and throats); name? - as many slots as fit each bend, centred on its line, cut from the folded part, its flat and its \
+             DXF alike and laid out again along the bend at every rebuild",
         ),
     CommandSpec::new("sheet.perforate", "Perforate", crate::checked!("sheet.perforate", perforate)).begins_edit()
         .at("SHEET METAL", "CREATE")
@@ -780,6 +795,88 @@ fn read_corner_join(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc:
         None
     };
     Ok(solidcraft_doc::CornerJoinParams { covering, covered, kind, overlap, gap })
+}
+
+/// The most edges one call picks bends by: a bend's edges are several.
+const MAX_PICKED_EDGES: usize = 1000;
+
+/// The edge indices of the built body that a call picks bends by.
+pub(crate) fn bend_edges(value: &Value) -> std::result::Result<Vec<usize>, String> {
+    let why = || format!("edges: expected 1 to {MAX_PICKED_EDGES} edge indices");
+    let items = value.as_array().filter(|items| (1..=MAX_PICKED_EDGES).contains(&items.len())).ok_or_else(why)?;
+    items.iter().map(|item| item.as_u64().and_then(|index| usize::try_from(index).ok()).ok_or_else(why)).collect()
+}
+
+/// The bends a call names, each once.
+pub(crate) fn bend_names(value: &Value) -> std::result::Result<Vec<SheetBendName>, String> {
+    let most = solidcraft_doc::MAX_PERFORATED_BENDS;
+    let why = || format!("bends: expected 1 to {most} bend names");
+    let items = value.as_array().filter(|items| (1..=most).contains(&items.len())).ok_or_else(why)?;
+    let mut names = Vec::new();
+    for item in items {
+        let name = SheetBendName::parse(item.as_str().ok_or_else(why)?).map_err(|error| format!("bends: {error}"))?;
+        if names.contains(&name) {
+            return Err("bends: a bend is named twice".into());
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+fn perforate_bends(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sheet.perforate_bends";
+    let given = |key: &str| p.get(key).filter(|value| !value.is_null());
+    match given("style").map(|style| style.as_str()) {
+        None | Some(Some("slots")) => {}
+        Some(_) => return Err(bad(cmd, "style: slots is the only style built")),
+    }
+    let length = |key: &str, default: &str| -> Result<solidcraft_doc::Expr> {
+        let value = expr(p, key).unwrap_or_else(|| default.into());
+        check_expr(s, &value, Kind::Length, cmd, key)?;
+        Ok(value)
+    };
+    let style = BendPerforationStyle::Slots {
+        slot_length: length("slot_length", "7 mm")?,
+        slot_width: length("slot_width", "1 mm")?,
+        bridge: length("bridge", "3 mm")?,
+        end_margin: length("end_margin", "2 mm")?,
+        entry_radius: length("entry_radius", "3 mm")?,
+        relief_depth: given("relief_depth").map(|_| length("relief_depth", "")).transpose()?,
+        ends: match given("ends") {
+            None => BendSlotEnds::default(),
+            Some(ends) => serde_json::from_value(ends.clone()).map_err(|_| bad(cmd, "ends: rounded or rectangular"))?,
+        },
+        reliefs: bool_(p, "reliefs").unwrap_or(true),
+    };
+    let sheet = surfaces_of(s, p, cmd)?;
+    let state = s.model.state();
+    let body = state.body(&sheet.body).ok_or_else(|| no_sheet_body(cmd))?;
+    let named = |joints: &[usize]| -> Result<Vec<SheetBendName>> {
+        joints.iter().map(|joint| sheet.bend_name(*joint, body).map_err(|error| bad(cmd, error.to_string()))).collect()
+    };
+    let bends = match (given("bends"), given("edges")) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "pick bends by bends or by edges, not both")),
+        (Some(names), None) => bend_names(names).map_err(|why| bad(cmd, why))?,
+        (None, Some(edges)) => {
+            let mut joints = Vec::new();
+            for edge in bend_edges(edges).map_err(|why| bad(cmd, why))? {
+                let joint = sheet.bend_joint_of_edge(body, edge).ok_or_else(|| bad(cmd, format!("edge {edge} is not an edge of one bend")))?;
+                if !joints.contains(&joint) {
+                    joints.push(joint);
+                }
+            }
+            named(&joints)?
+        }
+        (None, None) => {
+            let joints = sheet.unperforated_bends();
+            if joints.is_empty() {
+                return Err(bad(cmd, "the sheet has no bend left to perforate"));
+            }
+            named(&joints)?
+        }
+    };
+    let body = Some(BodyName::from(sheet.body.clone()));
+    add_feature(s, p, FeatureKind::SheetPerforateBends { body, bends, style })
 }
 
 /// The three kinds of flange.

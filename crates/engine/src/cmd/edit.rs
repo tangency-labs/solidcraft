@@ -3408,6 +3408,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "sheet.convert"
                 | "sheet.recognize"
                 | "sheet.corner_join"
+                | "sheet.perforate_bends"
                 | "plastic.boss"
                 | "plastic.lip"
                 | "plastic.snap_fit"

@@ -254,6 +254,7 @@ pattern_flip	false
 pattern_path	false
 pattern_rect	false
 perforate	false
+perforate_bends	false
 perspective	false
 pipe	false
 plane	false

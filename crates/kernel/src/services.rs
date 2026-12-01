@@ -19,6 +19,7 @@
 pub mod form_affine;
 
 pub use solidcore_ops::Error;
+pub use solidcore_ops::bend_perforation;
 pub use solidcore_ops::constraint;
 pub use solidcore_ops::face_pair;
 /// Source facets and swept profile descriptors, before the importer asks a backend to build bodies.

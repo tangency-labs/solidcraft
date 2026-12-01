@@ -797,6 +797,19 @@ The first instance is the original.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
 
+### perforated bend
+
+A bend of a sheet metal part with cuts along its line, so that the metal left between them is all
+that bends.
+
+- **In SolidCraft:** the Perforate Bends command (`sheet.perforate_bends`) and the timeline feature it
+  makes. Its slots style cuts a row of slots, with material *bridges* between them, and a relief at
+  either end of the bend.
+- **Don't use:** bend slots (the style, not the bend), dashed bend.
+- **Elsewhere:** stitched bend, lanced bend, perforated fold line.
+- **For translators:** the cuts remove material. It is not a *perforation field* (holes over an area),
+  nor a drawn bend line.
+
 ### personal sheet metal rule
 
 A sheet metal rule kept in the user's preferences instead of a design, ready to add to any design.

@@ -186,6 +186,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sheet.manage_rules",
     "sheet.path_flange",
     "sheet.perforate",
+    "sheet.perforate_bends",
     "sheet.recognize",
     "sheet.refold",
     "sheet.tab",

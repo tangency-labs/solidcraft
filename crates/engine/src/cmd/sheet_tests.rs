@@ -12609,3 +12609,586 @@ fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
         assert_eq!(s.doc.features.len(), features, "{p}");
     }
 }
+
+// ---- Perforate Bends: cuts laid out along bends, one editable feature ----------------------------------------
+
+/// A 60 x 100 base with a flange on either 60 edge. Neutral at mid-thickness (K 0.5), a bend's volume
+/// is its flat area times the thickness, so what is cut from the flat tells the folded part's loss.
+fn perforation_blank(s: &mut Session) {
+    run(s, "sheet.manage_rules", json!({"name": "Perforation test", "thickness": 2.5, "bend_radius": 2.5, "k_factor": 0.5, "active": true}));
+    base(s, 60.0, 100.0);
+    run(s, "sheet.flange", json!({"edges": [[30, 0, 2.5], [30, 100, 2.5]], "height": 20, "angle": 45, "position": "outside"}));
+}
+
+/// The names of every bend of the newest sheet, in the flat pattern's order.
+fn perforable_names(s: &Session) -> Vec<String> {
+    let state = s.model.state();
+    let sheet = state.surface_sheets.last().unwrap();
+    let body = state.body(&sheet.body).unwrap();
+    sheet.bends.iter().map(|b| sheet.bend_name(b.joint, body).unwrap().to_string()).collect()
+}
+
+fn cutouts(s: &mut Session) -> usize {
+    flat(s)["cutouts"].as_array().unwrap().len()
+}
+
+fn closed(s: &mut Session) -> bool {
+    run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().all(|b| b["closed"] == true)
+}
+
+fn feature_error(s: &mut Session, feature: &Value) -> String {
+    run(s, "timeline.inspect", json!({"feature": feature}))["error"].as_str().unwrap_or_default().to_string()
+}
+
+/// A round-ended slot's area, and a round-ended relief's.
+fn slot_area(length: f64, width: f64) -> f64 {
+    (length - width) * width + PI * width * width / 4.0
+}
+
+fn relief_area(depth: f64, width: f64, entry: f64) -> f64 {
+    depth * width + 2.0 * entry * entry * (1.0 - PI / 4.0) + PI * width * width / 8.0
+}
+
+/// 60 less two margins of 2 fits five slots of 7 with bridges of 3.
+#[test]
+fn perforate_bends_is_one_feature_with_an_exact_volume_that_undoes_and_reopens() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let before = volume(&mut s);
+    let count = s.doc.features.len();
+    let name = perforable_names(&s)[0].clone();
+    let made = run(&mut s, "sheet.perforate_bends", json!({"bends": [name], "reliefs": false}));
+    assert_eq!(s.doc.features.len(), count + 1);
+    let after = volume(&mut s);
+    let removed = 5.0 * slot_area(7.0, 1.0) * 2.5;
+    assert!((before - after - removed).abs() < 1e-3, "{before} - {after}, expected {removed}");
+    assert_eq!(cutouts(&mut s), 5);
+    assert!(closed(&mut s));
+    assert!(!s.model.state().surface_sheets[0].unfolded);
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - before).abs() < 1e-3);
+    assert_eq!(s.doc.features.len(), count);
+    run(&mut s, "edit.redo", json!({}));
+    assert!((volume(&mut s) - after).abs() < 1e-3);
+    run(&mut s, "timeline.suppress", json!({"feature": made["feature"], "suppressed": true}));
+    assert!((volume(&mut s) - before).abs() < 1e-3);
+    run(&mut s, "timeline.suppress", json!({"feature": made["feature"], "suppressed": false}));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&mut reopened) - after).abs() < 1e-3);
+    assert_eq!(cutouts(&mut reopened), 5);
+}
+
+/// Two reliefs reach 3.5 in, so 60 less two reaches and two margins of 2 still fits five slots.
+/// The reliefs' mouths are wider than the bend and open through the base's and the flange's sides.
+#[test]
+fn perforate_bends_relieves_both_ends_of_every_bend() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let before = volume(&mut s);
+    run(&mut s, "sheet.perforate_bends", json!({}));
+    let removed = 2.0 * (5.0 * slot_area(7.0, 1.0) + 2.0 * relief_area(3.0, 1.0, 3.0)) * 2.5;
+    let after = volume(&mut s);
+    assert!((before - after - removed).abs() < 1e-3, "{before} - {after}, expected {removed}");
+    // The reliefs are open: only the slots are holes.
+    assert_eq!(cutouts(&mut s), 10);
+    assert!(closed(&mut s));
+}
+
+#[test]
+fn perforate_bends_follows_the_sheets_width_and_its_own_parameters() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Perforation test", "thickness": 2.5, "bend_radius": 2.5, "k_factor": 0.5, "active": true}));
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "60 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "slot_height", "expression": "1 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": ["width", 100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[30, 0, 2.5], [30, 100, 2.5]], "height": 20, "angle": 45, "position": "outside"}));
+    let made = run(&mut s, "sheet.perforate_bends", json!({"slot_width": "slot_height", "reliefs": false}));
+    let count = s.doc.features.len();
+    assert_eq!(cutouts(&mut s), 10);
+    // 80 less two margins of 2 fits seven.
+    run(&mut s, "parameters.change", json!({"changes": {"width": "80 mm", "slot_height": "1.5 mm"}}));
+    assert_eq!(cutouts(&mut s), 14);
+    let rounded = volume(&mut s);
+    run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"ends": "rectangular"}}));
+    let square = volume(&mut s);
+    let corners = 1.5 * 1.5 * (1.0 - PI / 4.0);
+    assert!((rounded - square - 14.0 * corners * 2.5).abs() < 1e-3);
+    assert_eq!((s.doc.features.len(), cutouts(&mut s)), (count, 14));
+}
+
+/// Without a selection the bends not perforated yet are taken, once: a bend an earlier feature
+/// lets go of later is not added to the feature after it.
+#[test]
+fn perforate_bends_takes_the_bends_left_once() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let names = perforable_names(&s);
+    let first = run(&mut s, "sheet.perforate_bends", json!({"bends": [names[0], names[1]], "reliefs": false}));
+    let error = s.execute("sheet.perforate_bends", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("no bend left"), "{error}");
+    run(&mut s, "timeline.edit", json!({"feature": first["feature"], "set": {"bends": [names[0]]}}));
+    assert_eq!(cutouts(&mut s), 5);
+    let second = run(&mut s, "sheet.perforate_bends", json!({"reliefs": false}));
+    let saved = run(&mut s, "timeline.inspect", json!({"feature": second["feature"]}))["definition"]["bends"].clone();
+    assert_eq!(saved, json!([names[1]]));
+    assert_eq!(cutouts(&mut s), 10);
+    // A bend is perforated once.
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.perforate_bends", &json!({"bends": [names[0]]})).unwrap_err().to_string();
+    assert!(error.contains("already"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// Edges pick bends, several edges of one bend pick it once, and no edge index is saved.
+#[test]
+fn perforate_bends_picks_bends_by_their_edges() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let (of_bend, other) = {
+        let state = s.model.state();
+        let sheet = state.surface_sheets[0].clone();
+        let body = state.body(&sheet.body).unwrap();
+        let joint = sheet.bends[0].joint;
+        let edges = 0..body.body.record().edges.len();
+        let of: Vec<usize> = edges.clone().filter(|e| sheet.bend_joint_of_edge(body, *e) == Some(joint)).collect();
+        (of, edges.into_iter().find(|e| sheet.bend_joint_of_edge(body, *e).is_none()).unwrap())
+    };
+    assert!(of_bend.len() >= 4, "a bend's two curved faces have edges on both panels: {of_bend:?}");
+    let before = s.doc.to_json();
+    let name = perforable_names(&s)[0].clone();
+    for bad in [json!({"edges": [other]}), json!({"edges": of_bend, "bends": [name]}), json!({"edges": []}), json!({"edges": [1_000_000]})] {
+        assert!(s.execute("sheet.perforate_bends", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let made = run(&mut s, "sheet.perforate_bends", json!({"edges": of_bend, "reliefs": false}));
+    let saved = run(&mut s, "timeline.inspect", json!({"feature": made["feature"]}))["definition"].clone();
+    assert_eq!((saved["bends"].clone(), saved.get("edges")), (json!([name]), None));
+    assert_eq!(cutouts(&mut s), 5);
+}
+
+#[test]
+fn perforate_bends_refuses_what_does_not_fit_and_changes_nothing() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let name = perforable_names(&s)[0].clone();
+    for (bad, why) in [
+        (json!({"slot_length": -1}), "at least 0"),
+        (json!({"slot_width": 0}), "slot width"),
+        (json!({"slot_width": 8}), "slot length must be at least 8.001 mm"),
+        (json!({"bridge": 0}), "bridge"),
+        (json!({"end_margin": 40}), "one slot with its ends and margins takes 94 mm"),
+        (json!({"relief_depth": 1}), "relief depth must be at least 3 mm"),
+        (json!({"ends": "ellipse"}), "ends"),
+        (json!({"style": "stitch"}), "style"),
+        (json!({"style": 3}), "style"),
+        (json!({"bends": ["F999:bend.inner:F2:side:l1"]}), "reselect"),
+        (json!({"bends": ["0"]}), "bends"),
+        (json!({"bends": [name, name]}), "twice"),
+        (json!({"slot_length": "banana"}), "slot_length"),
+    ] {
+        let before = s.doc.to_json();
+        let error = s.execute("sheet.perforate_bends", &bad).unwrap_err().to_string();
+        assert!(error.contains(why), "{bad}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{bad}");
+    }
+}
+
+/// The bend is found again by name or not at all: another never takes its place.
+#[test]
+fn perforate_bends_loses_a_bend_that_is_gone_and_finds_it_when_it_is_back() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let flange = s.doc.features.last().unwrap().id;
+    let edges = run(&mut s, "timeline.inspect", json!({"feature": flange}))["definition"]["edges"].clone();
+    let name = perforable_names(&s)[0].clone();
+    let made = run(&mut s, "sheet.perforate_bends", json!({"bends": [name], "reliefs": false}));
+    let full = volume(&mut s);
+    run(&mut s, "timeline.suppress", json!({"feature": flange, "suppressed": true}));
+    assert!(!feature_error(&mut s, &made["feature"]).is_empty());
+    assert_eq!(cutouts(&mut s), 0);
+    run(&mut s, "timeline.suppress", json!({"feature": flange, "suppressed": false}));
+    assert_eq!(feature_error(&mut s, &made["feature"]), "");
+    assert!((volume(&mut s) - full).abs() < 1e-3);
+    // The two edges in the other order are the same two bends.
+    let swapped = json!([edges[1], edges[0]]);
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": swapped}}));
+    assert_eq!(feature_error(&mut s, &made["feature"]), "");
+    let state = s.model.state();
+    let sheet = &state.surface_sheets[0];
+    let joint = sheet.bend_perforations[0].joints[0];
+    let body = state.body(&sheet.body).unwrap();
+    assert_eq!(sheet.bend_name(joint, body).unwrap().to_string(), name);
+}
+
+/// Laid flat, the sheet has the faces it has folded, by the same names: perforated either way it is
+/// the same part, and it stays as it lay.
+#[test]
+fn perforate_bends_folded_or_laid_flat_is_the_same_part() {
+    let mut folded = Session::default();
+    perforation_blank(&mut folded);
+    run(&mut folded, "sheet.perforate_bends", json!({}));
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let names = perforable_names(&s);
+    run(&mut s, "sheet.unfold", json!({}));
+    assert_eq!(perforable_names(&s), names);
+    run(&mut s, "sheet.perforate_bends", json!({}));
+    assert!(s.model.state().surface_sheets[0].unfolded);
+    assert_eq!(cutouts(&mut s), 10);
+    assert!(closed(&mut s));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - volume(&mut folded)).abs() < 1e-3);
+    assert_eq!(flat(&mut s)["cutouts"], flat(&mut folded)["cutouts"]);
+    assert!(closed(&mut s));
+}
+
+/// A window 20 x 20 across the bend at y 0, cut from the sheet laid flat.
+fn window_across_a_bend(s: &mut Session) -> Value {
+    run(s, "sheet.unfold", json!({}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Window"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [20, -10], "p1": [40, 10]}));
+    run(s, "sketch.finish", json!({}));
+    let cut = run(s, "solid.extrude", json!({"sketch": "Window", "distance": 60, "operation": "cut", "direction": "symmetric"}));
+    run(s, "sheet.refold", json!({}));
+    cut
+}
+
+/// What is cut from the sheet afterwards may cross a perforated bend: only the perforation itself
+/// asks for a clear one. The five slots run from x 6.5, every 10: the window, from 20 to 40, takes
+/// the one at 26.5 whole and leaves of those at 16.5 and 36.5 the 3.5 that lie past it, and the
+/// two beyond them.
+#[test]
+fn perforate_bends_leaves_later_cuts_free() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let blank = volume(&mut s);
+    let name = perforable_names(&s)[0].clone();
+    let made = run(&mut s, "sheet.perforate_bends", json!({"bends": [name], "reliefs": false}));
+    let cut = window_across_a_bend(&mut s);
+    assert_eq!((feature_error(&mut s, &made["feature"]), feature_error(&mut s, &cut["feature"])), (String::new(), String::new()));
+    let cut_short = 3.0 + PI / 8.0;
+    let removed = (400.0 + 2.0 * slot_area(7.0, 1.0) + 2.0 * cut_short) * 2.5;
+    let after = volume(&mut s);
+    assert!((blank - after - removed).abs() < 1e-3, "{blank} - {after}, expected {removed}");
+    assert!(closed(&mut s));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&mut reopened) - after).abs() < 1e-3);
+    // The other way round the bend is not clear.
+    let mut t = Session::default();
+    perforation_blank(&mut t);
+    window_across_a_bend(&mut t);
+    let saved = t.doc.to_json();
+    let error = t.execute("sheet.perforate_bends", &json!({"bends": [name], "reliefs": false})).unwrap_err().to_string();
+    assert!(error.contains("bend 1"), "{error}");
+    assert_eq!(t.doc.to_json(), saved);
+}
+
+/// Folded, a sheet takes a cut across a perforated bend that keeps clear of the slots. One that meets
+/// a slot it refuses as it refuses one that meets any other hole in the bend: that is cut from the
+/// sheet laid flat (see `perforate_bends_leaves_later_cuts_free`).
+#[test]
+fn perforate_bends_takes_a_folded_cut_as_any_other_hole_in_the_bend_does() {
+    let window = |s: &mut Session, x0: f64, x1: f64| {
+        let name = format!("Window {x0}");
+        run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x0, -6], "p1": [x1, 6]}));
+        run(s, "sketch.finish", json!({}));
+        let cut = json!({"sketch": name, "distance": 60, "operation": "cut", "direction": "symmetric"});
+        s.execute("solid.extrude", &cut).map(|_| ()).map_err(|e| e.to_string())
+    };
+    let mut plain = Session::default();
+    perforation_blank(&mut plain);
+    assert_eq!(window(&mut plain, 20.0, 40.0), Ok(()));
+    // The bridge from 13.5 to 16.5.
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    run(&mut s, "sheet.perforate_bends", json!({"reliefs": false}));
+    let slots = cutouts(&mut s);
+    assert_eq!(window(&mut s, 14.0, 16.0), Ok(()));
+    assert_eq!(cutouts(&mut s), slots + 1);
+    assert!(closed(&mut s));
+    let perforated = window(&mut s, 20.0, 40.0).unwrap_err();
+    // A slot's own outline, cut in the flat as a plain hole.
+    let mut holed = Session::default();
+    perforation_blank(&mut holed);
+    run(&mut holed, "sheet.unfold", json!({}));
+    run(&mut holed, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    let y = -1.2;
+    run(&mut holed, "sketch.line", json!({"points": [[26.5, y - 0.5], [33.5, y - 0.5], [33.5, y + 0.5], [26.5, y + 0.5]], "closed": true}));
+    run(&mut holed, "sketch.line", json!({"points": [[18, y - 0.5], [22, y - 0.5], [22, y + 0.5], [18, y + 0.5]], "closed": true}));
+    run(&mut holed, "sketch.finish", json!({}));
+    run(&mut holed, "solid.extrude", json!({"sketch": "Hole", "distance": 60, "operation": "cut", "direction": "symmetric"}));
+    run(&mut holed, "sheet.refold", json!({}));
+    let plain_hole = window(&mut holed, 20.0, 40.0).unwrap_err();
+    assert!(perforated.contains("not supported yet") && plain_hole.contains("not supported yet"), "{perforated}\n{plain_hole}");
+}
+
+/// The sheet keeps the perforation by its bend: a flange made beside the bend later, which closes
+/// the corner and moves the bend's end, has the row laid out again along what the bend is then, as
+/// if the flange had been there first.
+#[test]
+fn perforate_bends_follows_its_bend_through_a_later_flange_beside_it() {
+    let beside = json!({"edges": [[60, 50, 2.5]], "height": 20, "angle": 45, "position": "outside"});
+    let slots = json!({"reliefs": false});
+    let mut after = Session::default();
+    perforation_blank(&mut after);
+    let names = perforable_names(&after);
+    run(&mut after, "sheet.flange", beside.clone());
+    let mut of_names = slots.clone();
+    of_names["bends"] = json!(names);
+    run(&mut after, "sheet.perforate_bends", of_names.clone());
+    let mut before = Session::default();
+    perforation_blank(&mut before);
+    run(&mut before, "sheet.perforate_bends", of_names);
+    let flange = run(&mut before, "sheet.flange", beside);
+    assert_eq!(feature_error(&mut before, &flange["feature"]), "");
+    assert!((volume(&mut before) - volume(&mut after)).abs() < 1e-3, "{} {}", volume(&mut before), volume(&mut after));
+    assert_eq!(cutouts(&mut before), cutouts(&mut after));
+    assert!(closed(&mut before));
+}
+
+/// Every kind of bend is perforated: a fold's, a converted body's, a contour flange's and each of a
+/// chain's.
+#[test]
+fn perforate_bends_takes_every_kind_of_bend() {
+    let rule = json!({"name": "Perforation test", "thickness": 2, "bend_radius": 2, "k_factor": 0.5, "active": true});
+    let mut fold = Session::default();
+    run(&mut fold, "sheet.manage_rules", rule.clone());
+    base(&mut fold, 60.0, 100.0);
+    run(&mut fold, "sheet.fold", json!({"points": [[0, 40, 2], [60, 40, 2]], "angle": "45 deg", "fixed": [30, 10, 2]}));
+    let mut chain = Session::default();
+    run(&mut chain, "sheet.manage_rules", rule.clone());
+    base(&mut chain, 60.0, 100.0);
+    run(
+        &mut chain,
+        "sheet.flange",
+        json!({"edges": [[30, 0, 2]], "height": 20, "angle": 45, "position": "outside", "then": [{"height": 20, "angle": 45}]}),
+    );
+    let mut contour = Session::default();
+    run(&mut contour, "sheet.manage_rules", rule.clone());
+    run(&mut contour, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut contour, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30]]}));
+    run(&mut contour, "sketch.finish", json!({}));
+    run(&mut contour, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2"], "distance": 60}));
+    let mut convert = Session::default();
+    run(&mut convert, "sheet.manage_rules", rule);
+    run(&mut convert, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
+    run(&mut convert, "sketch.line", json!({"points": [[0, 0], [75, 0], [75, 20], [73, 20], [73, 2], [2, 2], [2, 20], [0, 20]], "closed": true}));
+    run(&mut convert, "sketch.finish", json!({}));
+    run(&mut convert, "solid.extrude", json!({"distance": 60, "body_name": "Channel"}));
+    run(&mut convert, "sheet.convert", json!({"body": "Channel", "face": [30, 37.5, 0], "bends": [[30, 0, 0], [30, 75, 0]]}));
+    for (kind, mut s, bends) in [("fold", fold, 1), ("chain", chain, 2), ("contour", contour, 1), ("convert", convert, 2)] {
+        assert_eq!(flat(&mut s)["bends"].as_array().unwrap().len(), bends, "{kind}");
+        let before = volume(&mut s);
+        let made = s.execute("sheet.perforate_bends", &json!({"reliefs": false})).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        assert_eq!(feature_error(&mut s, &made["feature"]), "", "{kind}");
+        let removed = bends as f64 * 5.0 * slot_area(7.0, 1.0) * 2.0;
+        let after = volume(&mut s);
+        assert!((before - after - removed).abs() < 1e-3, "{kind}: {before} - {after}, expected {removed}");
+        assert!(closed(&mut s), "{kind}");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((volume(&mut reopened) - after).abs() < 1e-3, "{kind}");
+    }
+}
+
+/// A slot wider than its bend crosses both tangent lines: what is left of the bend between the slots
+/// bends, and the slots' rest is cut from the two panels.
+#[test]
+fn perforate_bends_takes_slots_wider_than_the_bend() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let before = volume(&mut s);
+    run(&mut s, "sheet.perforate_bends", json!({"slot_width": 5, "slot_length": 8, "reliefs": false}));
+    // 60 less two margins of 2 fits five slots of 8 with bridges of 3.
+    let removed = 2.0 * 5.0 * slot_area(8.0, 5.0) * 2.5;
+    let after = volume(&mut s);
+    assert!((before - after - removed).abs() < 1e-3, "{before} - {after}, expected {removed}");
+    assert!(closed(&mut s));
+}
+
+/// A flange shorter than its edge has the rule's bend reliefs at its ends; the end relief opens
+/// through the relief's wall.
+#[test]
+fn perforate_bends_relieves_a_bend_that_ends_in_bend_reliefs() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Perforation test", "thickness": 2.5, "bend_radius": 2.5, "k_factor": 0.5, "active": true}));
+    base(&mut s, 100.0, 60.0);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"edges": [[50, 0, 2.5]], "height": 20, "angle": 45, "position": "outside", "start_setback": 20, "end_setback": 20}),
+    );
+    let before = volume(&mut s);
+    let made = run(&mut s, "sheet.perforate_bends", json!({"entry_radius": 0, "relief_depth": 3}));
+    assert_eq!(feature_error(&mut s, &made["feature"]), "");
+    let removed = (5.0 * slot_area(7.0, 1.0) + 2.0 * relief_area(3.0, 1.0, 0.0)) * 2.5;
+    let after = volume(&mut s);
+    assert!((before - after - removed).abs() < 1e-3, "{before} - {after}, expected {removed}");
+    assert!(closed(&mut s));
+}
+
+/// A recess beside the bend that an end relief's mouth would cross is in the way; one clear of it is
+/// not. The bend's line is half its allowance (2.945) below the base's edge, so the mouth's flare,
+/// a quarter round of radius 3, is past y 0.5 only where x < 0.418.
+#[test]
+fn perforate_bends_keeps_clear_of_recesses() {
+    let with_recess = |x0: f64| {
+        let mut s = Session::default();
+        perforation_blank(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Pocket"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, 0.5], "p1": [5, 4.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "distance": -1, "operation": "cut"}));
+        assert_eq!(s.model.state().surface_sheets[0].recesses.len(), 1);
+        s.execute("sheet.perforate_bends", &json!({})).map(|_| closed(&mut s)).map_err(|e| e.to_string())
+    };
+    let error = with_recess(0.1).unwrap_err();
+    assert!(error.contains("recess") && error.contains("bend 1"), "{error}");
+    assert_eq!(with_recess(1.0), Ok(true));
+}
+
+/// Nothing a caller can send panics, and what is refused changes nothing.
+#[test]
+fn perforate_bends_takes_hostile_parameters() {
+    let keys = [
+        "bends",
+        "body",
+        "bridge",
+        "edges",
+        "end_margin",
+        "ends",
+        "entry_radius",
+        "relief_depth",
+        "reliefs",
+        "slot_length",
+        "slot_width",
+        "style",
+        "name",
+    ];
+    let long = "F1:".repeat(5000);
+    let values = [
+        json!(null),
+        json!(true),
+        json!(-1),
+        json!(0),
+        json!(1e308),
+        json!(1e-300),
+        json!(u64::MAX),
+        json!(""),
+        json!("nan"),
+        json!("1/0"),
+        json!("1e400 mm"),
+        json!(long),
+        json!([]),
+        json!([0]),
+        json!([u64::MAX]),
+        json!(vec![0; 2000]),
+        json!([[], {}]),
+        json!(["F1:"]),
+        json!(["F18446744073709551615:bend.inner"]),
+        json!({"a": 1}),
+    ];
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    let blank = s.doc.to_json();
+    for key in keys {
+        for value in &values {
+            match s.execute("sheet.perforate_bends", &json!({key: value})) {
+                Ok(_) => {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+                Err(e) => assert!(!matches!(e, crate::EngineError::Internal(..)), "{key} {value}: {e}"),
+            }
+            assert_eq!(s.doc.to_json(), blank, "{key} {value}");
+        }
+    }
+}
+
+/// A tray: every bend ends in a corner with another, so none is relieved, and the corners stay as
+/// they are. Perforated before the flanges that close its corners or after them, it is the same part.
+#[test]
+fn perforate_bends_leaves_the_corners_of_a_tray_alone() {
+    let edges = json!([[30, 0, 2.5], [30, 100, 2.5], [0, 50, 2.5], [60, 50, 2.5]]);
+    let blank = || {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Perforation test", "thickness": 2.5, "bend_radius": 2.5, "k_factor": 0.5, "active": true}));
+        base(&mut s, 60.0, 100.0);
+        s
+    };
+    let flange = |edges: &Value| json!({"edges": edges, "height": 20, "angle": 90, "position": "inside"});
+    let mut s = blank();
+    run(&mut s, "sheet.flange", flange(&edges));
+    let before = volume(&mut s);
+    run(&mut s, "sheet.perforate_bends", json!({}));
+    let slots = cutouts(&mut s);
+    assert!(slots > 0);
+    // Slots alone: every cut is a hole of the flat.
+    let removed = slots as f64 * slot_area(7.0, 1.0) * 2.5;
+    let after = volume(&mut s);
+    assert!((before - after - removed).abs() < 1e-3, "{before} - {after}, expected {removed}");
+    assert!(closed(&mut s));
+    let mut t = blank();
+    run(&mut t, "sheet.flange", flange(&json!([edges[0], edges[1]])));
+    let names = perforable_names(&t);
+    run(&mut t, "sheet.perforate_bends", json!({"bends": names}));
+    let closing = run(&mut t, "sheet.flange", flange(&json!([edges[2], edges[3]])));
+    assert_eq!(feature_error(&mut t, &closing["feature"]), "");
+    run(&mut t, "sheet.perforate_bends", json!({}));
+    assert!((volume(&mut t) - after).abs() < 1e-3, "{} {after}", volume(&mut t));
+    assert_eq!(cutouts(&mut t), slots);
+    assert!(closed(&mut t));
+}
+
+/// A free-form opening in the base is no matter to a bend away from it, nor is a hole in a pocket.
+#[test]
+fn perforate_bends_reads_only_what_is_near_the_bend() {
+    let mut s = Session::default();
+    perforation_blank(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wave"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[20, 45], [30, 60], [40, 45]]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 45], [20, 45]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wave", "distance": 60, "operation": "cut", "direction": "symmetric"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 20], "p1": [40, 35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "distance": -1, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 28, 1.5], "diameter": 4}));
+    let before = volume(&mut s);
+    run(&mut s, "sheet.perforate_bends", json!({"reliefs": false}));
+    let removed = 10.0 * slot_area(7.0, 1.0) * 2.5;
+    let after = volume(&mut s);
+    assert!((before - after - removed).abs() < 1e-3, "{before} - {after}, expected {removed}");
+    assert!(closed(&mut s));
+}
+
+/// A mirrored copy of a perforated sheet is perforated as the sheet is: its flat, folded part and
+/// later features agree.
+#[test]
+fn perforate_bends_is_carried_by_a_mirrored_copy() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Perforation test", "thickness": 2.5, "bend_radius": 2.5, "k_factor": 0.5, "active": true}));
+    base(&mut s, 60.0, 100.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[30, 0, 2.5]], "height": 20, "angle": 45, "position": "outside"}));
+    run(&mut s, "sheet.perforate_bends", json!({"slot_length": 9, "reliefs": false}));
+    let (one, slots) = (volume(&mut s), cutouts(&mut s));
+    let body = s.model.state().surface_sheets[0].body.clone();
+    run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ"}));
+    let state = s.model.state();
+    assert_eq!(state.surface_sheets.len(), 2);
+    let copy = state.surface_sheets[1].clone();
+    assert!((volume(&mut s) - 2.0 * one).abs() < 1e-3);
+    assert_eq!((copy.perforated.len(), cutouts(&mut s)), (slots, slots));
+    // What the copy's record lays out next is what its body has.
+    let mut again = copy.clone();
+    let rebuilt = again.build().unwrap();
+    let was = state.body(&copy.body).unwrap().body.volume_at(1e-8).unwrap();
+    assert!((rebuilt.volume_at(1e-8).unwrap() - was).abs() < 1e-3);
+    for (a, b) in copy.perforated.iter().zip(&again.perforated) {
+        let same = again.perforated.iter().any(|c| (c.region.interior_point() - a.region.interior_point()).len() < 1e-6);
+        assert!(same, "{:?} {:?}", a.region.interior_point(), b.region.interior_point());
+    }
+}

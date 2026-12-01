@@ -12,6 +12,12 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
   its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.
 - **Fold** (`sheet.fold`) bends the sheet along a sketch line.
+- **Perforate Bends** (`sheet.perforate_bends`) cuts a row of slots along each selected bend, with a
+  relief at either end if wanted, for parts folded by hand or on a light brake. It opens with every
+  bend not perforated yet selected; click edges or faces of bends to change that. As many slots as
+  fit are centred on each bend, and they are cut from the folded part, its flat pattern and its DXF
+  alike. When the sheet changes, the slots are laid out again along the bends as they are then. Cut
+  openings that cross the slots after it, with the sheet unfolded.
 - **Unfold / Refold** (`sheet.unfold`, `sheet.refold`) for working on the flat part.
 - **Convert** (`sheet.convert`) turns surfaces into sheet metal: the faces of a solid or of a
   surface body. Every face becomes a panel, however thin the body (a thin plate's six faces are

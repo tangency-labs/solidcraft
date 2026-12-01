@@ -2705,6 +2705,15 @@ pub enum FeatureKind {
         #[serde(flatten)]
         corner: crate::CornerJoinParams,
     },
+    /// Cuts along bends of a sheet, saved by the bends' names. The sheet lays them out again at
+    /// every build (see [`crate::PerforatedBends`]), folded or laid flat.
+    SheetPerforateBends {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BodyName>,
+        bends: Vec<crate::SheetBendName>,
+        #[serde(flatten)]
+        style: crate::BendPerforationStyle,
+    },
     /// Flat hems on sheet edges.
     SheetHem {
         edges: Vec<Position>,
@@ -4717,6 +4726,7 @@ impl FeatureKind {
                 | FeatureKind::SheetContour { .. }
                 | FeatureKind::SheetFlange { .. }
                 | FeatureKind::SheetCornerJoin { .. }
+                | FeatureKind::SheetPerforateBends { .. }
                 | FeatureKind::SheetHem { .. }
                 | FeatureKind::SheetPerforate { .. }
                 | FeatureKind::SheetFold { .. }
@@ -4804,6 +4814,7 @@ impl FeatureKind {
             FeatureKind::SheetContour { .. } => "ContourFlangeFeature",
             FeatureKind::SheetFlange { .. } => "EdgeFlangeFeature",
             FeatureKind::SheetCornerJoin { .. } => "CornerJoinFeature",
+            FeatureKind::SheetPerforateBends { .. } => "PerforateBendsFeature",
             FeatureKind::SheetHem { .. } => "HemFeature",
             FeatureKind::SheetPerforate { .. } => "PerforateFeature",
             FeatureKind::SheetFold { .. } => "FoldFeature",
@@ -4911,6 +4922,7 @@ impl FeatureKind {
             FeatureKind::SheetContour { .. } => "sheet_contour",
             FeatureKind::SheetFlange { .. } => "sheet_flange",
             FeatureKind::SheetCornerJoin { .. } => "sheet_corner_join",
+            FeatureKind::SheetPerforateBends { .. } => "sheet_perforate_bends",
             FeatureKind::SheetHem { .. } => "sheet_hem",
             FeatureKind::SheetPerforate { .. } => "sheet_perforate",
             FeatureKind::SheetFold { .. } => "sheet_fold",
@@ -5019,6 +5031,7 @@ impl FeatureKind {
             "ContourFlangeFeature" => "sheet_contour",
             "EdgeFlangeFeature" => "sheet_flange",
             "CornerJoinFeature" => "sheet_corner_join",
+            "PerforateBendsFeature" => "sheet_perforate_bends",
             "HemFeature" => "sheet_hem",
             "PerforateFeature" => "sheet_perforate",
             "FoldFeature" => "sheet_fold",
@@ -5127,6 +5140,7 @@ impl FeatureKind {
             FeatureKind::SheetContour { .. } => "ContourFlange",
             FeatureKind::SheetFlange { .. } => "EdgeFlange",
             FeatureKind::SheetCornerJoin { .. } => "CornerJoin",
+            FeatureKind::SheetPerforateBends { .. } => "PerforateBends",
             FeatureKind::SheetHem { .. } => "Hem",
             FeatureKind::SheetPerforate { .. } => "Perforate",
             FeatureKind::SheetFold { .. } => "Fold",

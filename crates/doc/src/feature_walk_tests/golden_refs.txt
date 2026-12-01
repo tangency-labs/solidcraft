@@ -178,6 +178,9 @@ sheet_flange_with_corners
 sheet_corner_join
   remap_refs: covered, covering
   remap_bodies: body
+sheet_perforate_bends
+  remap_refs: bends[0], bends[1]
+  remap_bodies: body
 sheet_hem
   remap_bodies: body
 sheet_perforate

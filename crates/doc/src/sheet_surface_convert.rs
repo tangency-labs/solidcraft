@@ -3794,6 +3794,12 @@ pub struct SurfaceSheet {
     /// The beads pressed into its planar panels (see `sheet_surface_bead`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beads: Vec<crate::SurfaceBead>,
+    /// The bends features perforated, and how (see `sheet_bend_perforation`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bend_perforations: Vec<crate::PerforatedBends>,
+    /// What those take from the sheet, as the last build laid it out along its bends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perforated: Vec<Cut>,
 }
 
 /// What a face of a sheet's body was made for, by its builder: the sheet's own structure, never a
@@ -4269,6 +4275,8 @@ impl SurfaceSheet {
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
+            bend_perforations: Vec::new(),
+            perforated: Vec::new(),
         };
         for (i, source) in c.origins.iter().enumerate() {
             sheet.remember_panel_origins(i, source.clone());
@@ -4500,6 +4508,8 @@ impl SurfaceSheet {
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
+            bend_perforations: Vec::new(),
+            perforated: Vec::new(),
         };
         let solid = sheet.build()?;
         Ok((sheet, solid))
@@ -4677,7 +4687,13 @@ impl SurfaceSheet {
     /// The sheet laid out flat, from its flat (see [`flat_anchors`]): what every feature reads its
     /// flat pattern and its pieces from.
     pub fn develop(&self) -> std::result::Result<Development, solidcraft_develop::DevelopError> {
-        develop(&self.sheet, &flat_anchors(&self.sheet, &self.places, &self.flat))
+        let anchors = flat_anchors(&self.sheet, &self.places, &self.flat);
+        if self.perforated.is_empty() {
+            return develop(&self.sheet, &anchors);
+        }
+        let mut sheet = self.sheet.clone();
+        sheet.cuts.extend(self.perforated.iter().cloned());
+        develop(&sheet, &anchors)
     }
 
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
@@ -4788,6 +4804,8 @@ impl SurfaceSheet {
     /// Lays the sheet out again after a change to it, and builds its body: the folded sheet, or
     /// its flat while it is unfolded.
     pub fn build(&mut self) -> Result<Body> {
+        // Laid out again below, along the bends as this build settles them.
+        self.perforated.clear();
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         if let Some(m) = dev.loops.first() {
             let panel = self.sheet.joints.get(m.joint).map_or(0, |j| j.a.panel);
@@ -4795,7 +4813,11 @@ impl SurfaceSheet {
             return err(format!("the sheet closes a ring of bends and seams at {name}: cut one of the ring's joints open"));
         }
         self.settle(&dev)?;
-        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        let mut dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        if !self.bend_perforations.is_empty() {
+            self.lay_out_perforations(&dev, &mut FlatWork::new())?;
+            dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        }
         let unrelieved = self.unrelieved(&dev)?;
         self.notes.extend(unrelieved);
         let mut work = FlatWork::new();

@@ -82,6 +82,122 @@ pub struct CornerJoinParams {
     pub common: FeatureCommon,
 }
 
+/// How Perforate Bends perforates.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BendStyle {
+    /// A row of slots along each bend, and a relief at either end.
+    Slots,
+}
+
+impl JsonSchema for BendStyle {
+    fn schema_name() -> Cow<'static, str> {
+        "BendStyle".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "enum": ["slots"], "description": "slots: a row of slots along each bend, and a relief at either end."})
+    }
+}
+
+/// How slots and the throats of their end reliefs end.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BendSlotEndsParam {
+    Rounded,
+    Rectangular,
+}
+
+/// The bends to perforate by the names of their inside faces, 1 to 64, each once (read by
+/// `sheet::bend_names`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BendNames(pub Vec<solidcraft_doc::SheetBendName>);
+
+impl<'de> Deserialize<'de> for BendNames {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cmd::bend_names(&Value::deserialize(d)?).map(BendNames).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for BendNames {
+    fn schema_name() -> Cow<'static, str> {
+        "BendNames".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "array",
+            "items": {"type": "string", "pattern": "(^|[^A-Za-z0-9_])F[0-9]+[:.]"},
+            "minItems": 1,
+            "maxItems": solidcraft_doc::MAX_PERFORATED_BENDS,
+            "uniqueItems": true
+        })
+    }
+}
+
+/// Edge indices of the built body that pick bends, 1 to 1000 (read by `sheet::bend_edges`).
+/// Several edges may pick one bend.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BendEdges(pub Vec<usize>);
+
+impl<'de> Deserialize<'de> for BendEdges {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::cmd::bend_edges(&Value::deserialize(d)?).map(BendEdges).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for BendEdges {
+    fn schema_name() -> Cow<'static, str> {
+        "BendEdges".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1, "maxItems": 1000})
+    }
+}
+
+/// Cut a row of slots along bends of a sheet, with a relief at either end of each, so that the
+/// metal left folds by hand.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PerforateBendsParams {
+    /// Sheet body. Default: the newest.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The bends, by name. Default: every bend that is not perforated yet, as the sheet is now.
+    #[serde(default)]
+    pub bends: Option<BendNames>,
+    /// The bends, by edges of the built body, instead of `bends`.
+    #[serde(default)]
+    pub edges: Option<BendEdges>,
+    /// How to perforate them. Default, and the only style built: slots.
+    #[serde(default)]
+    pub style: Option<BendStyle>,
+    /// A slot's whole length, its round ends included. Default: 7 mm.
+    #[serde(default)]
+    pub slot_length: Option<LengthExpr>,
+    /// A slot's width; an end relief's throat has it too. Default: 1 mm.
+    #[serde(default)]
+    pub slot_width: Option<LengthExpr>,
+    /// What is left between one slot and the next. Default: 3 mm.
+    #[serde(default)]
+    pub bridge: Option<LengthExpr>,
+    /// The least left between the row and either end of the bend, or its relief. Default: 2 mm.
+    #[serde(default)]
+    pub end_margin: Option<LengthExpr>,
+    /// Whether a relief is cut at either end of each bend. Default: true.
+    #[serde(default)]
+    pub reliefs: Option<bool>,
+    /// The radius that widens an end relief's mouth; 0 for none. Default: 3 mm.
+    #[serde(default)]
+    pub entry_radius: Option<LengthExpr>,
+    /// How far in an end relief's throat runs. Default: as far as its entry radius.
+    #[serde(default)]
+    pub relief_depth: Option<LengthExpr>,
+    /// How the slots and the reliefs' throats end. Default: rounded.
+    #[serde(default)]
+    pub ends: Option<BendSlotEndsParam>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// One corner choice made with an edge flange, without a separate feature or body target.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
