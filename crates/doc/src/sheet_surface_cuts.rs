@@ -389,7 +389,7 @@ fn lying(
         }
         if !(near && far) {
             return Err(format!(
-                "leaves walls that are not square to the sheet and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
+                "{NOT_SQUARE} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
             ));
         }
         if stray {
@@ -456,12 +456,14 @@ fn union(regions: Vec<Region2>, tol: f64) -> Result<Vec<Region2>> {
 }
 
 /// Whether no two of `regions` come within `tol` of each other by their boxes (see [`loop_box`]):
-/// each pair's outlines' boxes are apart, or one lies inside the box of a hole of the other made
-/// of lines and arcs. A hole with any other curve has a box that may reach past it, which says
-/// nothing of what lies inside the hole.
+/// each pair's outlines' boxes, grown by `tol`, are apart, or one's grown box lies inside the box
+/// of a hole of the other made of lines and arcs. The hole's box is not grown: a piece that fills
+/// a hole to within `tol` (a pocket's floor in the hole it leaves in the face it is sunk from, the
+/// same circle a rounding smaller) touches it all round. A hole with any other curve has a box
+/// that may reach past it, which says nothing of what lies inside the hole.
 fn apart(regions: &[Region2], tol: f64) -> bool {
     let bounds = |l: &Loop2| loop_box(l).inflated(tol);
-    let hole = |l: &Loop2| l.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })).then(|| bounds(l));
+    let hole = |l: &Loop2| l.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })).then(|| loop_box(l));
     let boxes: Vec<(solidcraft_geom::Aabb2, Vec<solidcraft_geom::Aabb2>)> =
         regions.iter().map(|r| (bounds(&r.outer), r.holes.iter().filter_map(hole).collect())).collect();
     let clear =
@@ -1385,6 +1387,26 @@ pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
 /// the sheet (see the module docs): the sheet's index, the sheet, and its body built again.
 /// Features that are sheet metal build their sheets themselves, and moves leave a sheet as it is.
 /// Checking each step (`weigh`), each body built again is weighed against the body cut.
+/// How a refusal of walls a cut leaves not square to the sheet begins: walls that lean into the
+/// fibers or don't run through the sheet from face to face. [`absorb`] words it for a fillet or a
+/// chamfer, which leaves such walls only on an edge of the sheet's outline across the thickness.
+pub(crate) const NOT_SQUARE: &str = "leaves walls that are not square to the sheet";
+
+/// Why fillet or chamfer `f` can't be kept on sheet `body`, when what it cut leaves walls not
+/// square to the sheet (#19688): it rounds or chamfers an edge of the sheet's outline across the
+/// thickness, which a sheet has no place for yet; a round through the thickness it does keep.
+fn outline_edge(body: &str, f: &Feature) -> Option<String> {
+    let did = match f.kind {
+        FeatureKind::Fillet { .. } => "rounds",
+        FeatureKind::Chamfer { .. } => "chamfers",
+        _ => return None,
+    };
+    Some(format!(
+        "`{body}`: {} {did} an edge of the sheet's outline across the thickness: a rounded or chamfered outline edge can't be kept in sheet metal yet, so round the corner through the thickness instead",
+        f.name
+    ))
+}
+
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
@@ -1429,7 +1451,10 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         }
         match cut(&sk, &was, &now, weigh, drawn) {
             Ok((cut, built)) => out.push((i, Absorbed::Read(Box::new(cut), built))),
-            Err(e) => out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {e}", sk.body, f.name)))),
+            Err(e) => {
+                let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();
+                out.push((i, Absorbed::Refused(why.unwrap_or_else(|| format!("`{}`: what {} cut {e}", sk.body, f.name)))));
+            }
         }
     }
     Ok(out)
@@ -1979,7 +2004,7 @@ fn onto_panels(
             return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
         } else {
             return Err(format!(
-                "leaves walls that are not square to the sheet on {}: not supported yet (a rounded or chamfered face edge, a drill point, a hole at a slant)",
+                "{NOT_SQUARE} on {}: not supported yet (a rounded or chamfered face edge, a drill point, a hole at a slant)",
                 panel.name
             ));
         };

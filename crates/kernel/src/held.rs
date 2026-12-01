@@ -22,6 +22,9 @@ pub(crate) struct HeldCell {
     /// The record once made, and why the body did not give one when it did not.
     made: OnceLock<(Arc<Brep>, Option<String>)>,
     reads: AtomicU64,
+    /// The topology the kernel gave, numbered into canonical order, once asked for; `None` when
+    /// it gives none or gives one that does not hold together (the record answers then).
+    topology: OnceLock<Option<(crate::topology::Topology, crate::topology::Numbering)>>,
 }
 
 impl std::fmt::Debug for HeldCell {
@@ -32,7 +35,33 @@ impl std::fmt::Debug for HeldCell {
 
 impl HeldCell {
     pub(crate) fn new(body: Arc<dyn HeldBody>) -> HeldCell {
-        HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0) }
+        HeldCell { body, made: OnceLock::new(), reads: AtomicU64::new(0), topology: OnceLock::new() }
+    }
+
+    /// The body's topology in canonical indices, walked once from what its kernel gives
+    /// ([`HeldBody::topology`]) and kept; `None` when the kernel gives none, or gives one that does
+    /// not hold together or panics giving it (logged): the caller reads the record then.
+    pub(crate) fn topology(&self) -> Option<&crate::topology::Topology> {
+        self.topology
+            .get_or_init(|| {
+                let given = crate::guard("held body topology", || match self.body.topology() {
+                    None => Ok(None),
+                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some),
+                });
+                given.unwrap_or_else(|e| {
+                    log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
+                    None
+                })
+            })
+            .as_ref()
+            .map(|(t, _)| t)
+    }
+
+    /// The canonical index of each of the kernel's ids, from the same walk as
+    /// [`HeldCell::topology`]; `None` when that gives none.
+    pub(crate) fn numbering(&self) -> Option<&crate::topology::Numbering> {
+        self.topology()?;
+        self.topology.get().and_then(Option::as_ref).map(|(_, n)| n)
     }
 
     /// The record, exported the first time it is read; every read counted at `at`. A body that
@@ -82,14 +111,14 @@ impl HeldCell {
 }
 
 /// A held body's triangles as the mesh a viewport draws: positions and edges as points, the
-/// seams it names (every other edge drawn), no edge a tangent join or a protected crease.
+/// seams, tangent joins and kept creases it names (none, where it names none).
 /// Checked as a mesh from outside is: every index in range, one face per triangle, one normal
 /// per position, the faces of every edge, finite points, and every face number below `faces`
 /// when the kernel gives its face count; an error naming what does not hold.
 pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) -> crate::Result<solidcraft_geom::Mesh> {
     let bad = |what: &str| Err(crate::KernelError::Invalid(format!("a held body's mesh: {what}")));
     // Checked and copied as the kernel gave it: no geometry is worked out here.
-    let solidcraft_kernel_api::HeldMesh { positions, normals, triangles: corners, tri_face, edges, edge_faces, seams } = m;
+    let solidcraft_kernel_api::HeldMesh { positions, normals, triangles: corners, tri_face, edges, edge_faces, seams, smooth, sharp } = m;
     let n = positions.len();
     if normals.len() != n {
         return bad("not one normal per position");
@@ -97,7 +126,8 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
     if tri_face.len() != corners.len() {
         return bad("not one face per triangle");
     }
-    if edge_faces.len() != edges.len() || (!seams.is_empty() && seams.len() != edges.len()) {
+    let per_edge = |flags: &[bool]| flags.is_empty() || flags.len() == edges.len();
+    if edge_faces.len() != edges.len() || !per_edge(&seams) || !per_edge(&smooth) || !per_edge(&sharp) {
         return bad("not one entry per edge");
     }
     if corners.iter().flatten().any(|&i| i as usize >= n) {
@@ -114,8 +144,10 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
     }
     let point = |p: [f64; 3]| solidcore_record::Vec3::new(p[0], p[1], p[2]);
     let count = edges.len();
-    let mut seams = seams;
-    seams.resize(count, false);
+    let flags = |mut f: Vec<bool>| {
+        f.resize(count, false);
+        f
+    };
     Ok(solidcraft_geom::Mesh {
         positions: positions.into_iter().map(point).collect(),
         normals: normals.into_iter().map(point).collect(),
@@ -123,9 +155,9 @@ pub(crate) fn mesh_of(m: solidcraft_kernel_api::HeldMesh, faces: Option<usize>) 
         tri_face,
         edges: edges.into_iter().map(|e| e.into_iter().map(point).collect()).collect(),
         display_only_edges: false,
-        seams,
-        smooth_edges: vec![false; count],
-        sharp_edges: vec![false; count],
+        seams: flags(seams),
+        smooth_edges: flags(smooth),
+        sharp_edges: flags(sharp),
         edge_faces,
     })
 }

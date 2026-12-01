@@ -2606,6 +2606,7 @@ mod tests {
                             height: "2".into(),
                             operation: crate::doc::Operation::NewBody,
                             centred: false,
+                            turn: None,
                         },
                         None,
                     )
@@ -5438,6 +5439,7 @@ mod tests {
                     components: vec![],
                     skip: vec![],
                     records: None,
+                    body_index: None,
                 },
                 Some("CurvedSupport"),
             )

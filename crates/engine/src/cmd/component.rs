@@ -171,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, from its tessellation) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, from its tessellation) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's mesh does not close, total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
     CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
-        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
+        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
     CommandSpec::new("component.rename", "Rename Component", crate::checked!("component.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -882,6 +882,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
         s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
+    // The timeline folders that hold something now: one the removal empties goes with it (#24529).
+    let held: std::collections::BTreeSet<u64> =
+        s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
     let removed = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
         solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
         e => e.into(),
@@ -935,11 +938,39 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
+    remove_emptied_folders(d, &held);
     let gone = removed.components;
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
     reply(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+}
+
+/// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
+/// features or joints before it) that now holds none and no folder, then each folder around one
+/// removed that is left empty by it. A folder that was empty before stays, as the user made it.
+fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collections::BTreeSet<u64>) {
+    let mut emptied: std::collections::BTreeSet<u64> = held.clone();
+    let mut gone: Vec<u64> = Vec::new();
+    loop {
+        let groups = &d.timeline_groups;
+        let empty: Vec<u64> = groups
+            .iter()
+            .filter(|g| emptied.contains(&g.id) && g.features.is_empty() && g.joints.is_empty())
+            .filter(|g| !groups.iter().any(|child| child.parent == Some(g.id)))
+            .map(|g| g.id)
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        // The folders these sat in may be left empty in turn.
+        emptied.extend(groups.iter().filter(|g| empty.contains(&g.id)).filter_map(|g| g.parent));
+        d.timeline_groups.retain(|g| !empty.contains(&g.id));
+        gone.extend(empty);
+    }
+    if !gone.is_empty() {
+        d.remove_configuration_folders(&gone);
+    }
 }
 
 /// The bodies of the component tree `root` that an Import feature outside it builds (#17578): an
@@ -2003,7 +2034,17 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
         return;
     }
     if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
+        // A new box is square to its component: only its corner goes into the frame. The turn a
+        // box gets is for one that moves or is pasted into a turned component, which keeps its
+        // place in the world (`transform_geometry` on that path).
+        let box_turn = match kind {
+            FeatureKind::Box { turn, .. } => Some(*turn),
+            _ => None,
+        };
         kind.transform_geometry(&inv);
+        if let (Some(kept), FeatureKind::Box { turn, .. }) = (box_turn, kind) {
+            *turn = kept;
+        }
     }
 }
 

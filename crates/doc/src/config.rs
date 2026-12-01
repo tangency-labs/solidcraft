@@ -755,6 +755,7 @@ mod tests {
                 height: "10".into(),
                 operation: crate::Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some(name),
         )
