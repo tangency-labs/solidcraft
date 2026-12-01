@@ -25,6 +25,9 @@ mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+mod cam;
+#[cfg(test)]
+mod cam_tests;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -212,6 +215,7 @@ pub(crate) mod inspect;
 mod interference;
 pub(crate) mod joints;
 mod libraries;
+mod limit_warnings;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -713,6 +717,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
+    v.extend(cam::COMMANDS.iter());
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
@@ -740,6 +745,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
+    v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());
     v.extend(config::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());

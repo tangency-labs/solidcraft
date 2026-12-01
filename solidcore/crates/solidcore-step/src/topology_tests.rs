@@ -1339,20 +1339,14 @@ fn an_arc_of_points_not_finite_is_none() {
     assert!(frame.span(&[Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)], 0.0).is_some());
 }
 
-/// A half torus between its rims (a fillet round a bore, `torus_ring` of the step-conformance
-/// set): its face winds around the axis between two circles about it, and gets a seam round the
-/// tube on the face's side, closing the solid with the annulus.
-#[test]
-fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
-    let mut w = W::default();
+/// A half torus between two circular rims, closed by a planar annulus.
+fn capped_torus_band(mut w: W, torus: u64) -> p21::Exchange {
     let ring = |w: &mut W, r: f64| {
         let v = w.vertex([r, 0.0, 0.0]);
         let k = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
         w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
     };
     let (inner, outer) = (ring(&mut w, 15.0), ring(&mut w, 25.0));
-    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},20.,5.)"));
     let (x, y) = (w.oe(outer, true), w.oe(inner, false));
     let (bx, by) = (w.bound(&[x], true, true), w.bound(&[y], false, true));
     let tube = w.face(&[bx, by], torus, true);
@@ -1362,7 +1356,15 @@ fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
     let annulus = w.face(&[bx, by], plane, false);
     let shell = closed_shell(&mut w, &[tube, annulus]);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('ring',#{shell})"));
-    let s = one_solid(&w.file(&[solid]));
+    w.file(&[solid])
+}
+
+#[test]
+fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
+    let mut w = W::default();
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},20.,5.)"));
+    let s = one_solid(&capped_torus_band(w, torus));
     // The two rims and one seam, a tube half circle from the outer rim's vertex to the inner's.
     assert_eq!(counts(&s.brep), [2, 1, 2, 3, 2]);
     assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
@@ -1375,6 +1377,29 @@ fn a_half_torus_between_its_rims_gets_a_seam_round_the_tube() {
         let r = det::hypot(p[0], p[1]).max(1e-9);
         [20.0 * p[0] / r, 20.0 * p[1] / r, 1.0]
     });
+}
+
+#[test]
+fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
+    let torus = BSurface::Torus {
+        frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        major_radius: 20.0,
+        minor_radius: 5.0,
+        tube_start: 0.0,
+    };
+    let (form, _) = crate::kernel::form::surface_within(&torus, [[0.0, TAU]; 2], 0.0).unwrap();
+    let (surface, _) = crate::write::topology::surface(&form).unwrap();
+    let mut writer = Writer::new();
+    let id = GeomWriter::new(&mut writer).surface(&surface);
+    let w = W { s: writer.data(), n: writer.len() as u64 };
+    let solid = one_solid(&capped_torus_band(w, id));
+    assert!(!solid.sheet);
+    assert_eq!(counts(&solid.brep), [2, 1, 2, 3, 2]);
+    // Both halves of the torus have these rims. The seam belongs to the upper half.
+    let seam = solid.brep.edges.iter().find(|e| e.vertices[0] != e.vertices[1]).unwrap();
+    let [a, b] = seam.interval;
+    let midpoint = CurveEval::new(&seam.curve).unwrap().point(0.5 * (a + b)).unwrap();
+    assert!((midpoint.z - 5.0).abs() < 1e-8, "{midpoint:?}");
 }
 
 /// A band round a spindle torus (`major` under `minor`: its tube crossing its axis, as the round

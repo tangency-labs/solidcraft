@@ -243,9 +243,20 @@ pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcr
 /// surfaces. For `Surface::Blend` and `Surface::Sweep` faces, falls back to comparing their certified
 /// `nurbs` nets.
 pub fn same_face_record_surface(a: &Face, b: &Face, tol: f64) -> bool {
-    same_record_surface(&a.surface, &b.surface, tol)
-        || (matches!((&a.surface, &b.surface), (Surface::Blend { .. }, Surface::Blend { .. }) | (Surface::Sweep { .. }, Surface::Sweep { .. }))
-            && matches!((&a.nurbs, &b.nurbs), (Some(na), Some(nb)) if same_record_surface(na, nb, tol)))
+    same_face_surface((&a.surface, a.nurbs.as_ref()), (&b.surface, b.nurbs.as_ref()), tol)
+}
+
+/// [`same_face_record_surface`] on two faces' exact surfaces ([`crate::Body::face_exact`]), of
+/// bodies any kernel holds.
+pub fn same_exact_surface(a: &solidcraft_kernel_api::FaceExact, b: &solidcraft_kernel_api::FaceExact, tol: f64) -> bool {
+    same_face_surface((&a.surface, a.form.as_ref()), (&b.surface, b.form.as_ref()), tol)
+}
+
+/// A face's surface and its NURBS form, compared as [`same_face_record_surface`] says.
+fn same_face_surface(a: (&Surface, Option<&Surface>), b: (&Surface, Option<&Surface>), tol: f64) -> bool {
+    same_record_surface(a.0, b.0, tol)
+        || (matches!((a.0, b.0), (Surface::Blend { .. }, Surface::Blend { .. }) | (Surface::Sweep { .. }, Surface::Sweep { .. }))
+            && matches!((a.1, b.1), (Some(na), Some(nb)) if same_record_surface(na, nb, tol)))
 }
 
 /// Whether two record surfaces `a` and `b` are bit-for-bit identical or represent the same

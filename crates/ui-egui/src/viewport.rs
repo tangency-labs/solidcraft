@@ -7736,6 +7736,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.viewport.hover_feature.hash(&mut h);
     app.viewport.hover_bodies.hash(&mut h);
     crate::select_other::hovered_body(app).hash(&mut h);
+    crate::select_other::hovered_occurrence(app).hash(&mut h);
     crate::select_other::hovered_face(app).hash(&mut h);
     crate::select_other::hovered_profile(app).hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
@@ -8943,6 +8944,9 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     let mut hovered = app.viewport.hover_feature.map(|id| feature_geometry(app, id)).unwrap_or_default();
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
+    if let Some(path) = crate::select_other::hovered_occurrence(app) {
+        hovered.extend(displayed_selection(app, &Sel::Occurrence { path: path.to_vec() }));
+    }
     hovered.extend(crate::selection_mode::hovered(app, hover));
     hovered.extend(component_hover.into_iter().flatten());
     let body_hover = hovered_body(app);
@@ -9579,8 +9583,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // With square rectangles off, a rectangle tool has no descriptor of its own: Shift keeps
         // preferring a line midpoint there.
         let descriptor = |cmd: &str| {
-            crate::tool_modifiers::descriptor(cmd)
-                .filter(|_| app.preferences.sketch_square_rectangles || !matches!(cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center"))
+            crate::tool_modifiers::descriptor(cmd).filter(|_| {
+                app.preferences.sketch_square_rectangles
+                    || !matches!(
+                        cmd,
+                        "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point"
+                    )
+            })
         };
         let mid = if let Some(cmd) = app.tool.as_ref().map(|t| t.cmd) {
             let live = crate::tool_modifiers::resolve(
@@ -10758,7 +10767,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(at) = drop_at {
         crate::parts_library::paint_drop(&painter, at);
     }
-    crate::insert_handles::show(app, ui, &proj);
+    crate::insert_handles::show(app, ui, &proj, (mode.is_some() || primary_nav.is_some()).then_some(resp.id));
     crate::sketch_transform_ui::refresh(app);
     crate::sketch_modify_ui::refresh_move(app);
     crate::sketch_transform_ui::show(app, ui, &proj);

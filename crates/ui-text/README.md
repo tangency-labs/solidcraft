@@ -65,10 +65,10 @@ tests read English on every PC.
 
 `locales/<language>.json` holds the messages the shared crates own: the Preferences window's
 words and the words of the kit's Preferences pages, mostly `prefs.*` ids (#17904) plus the few
-other ids a kit page reads, such as the Appearance page's `ui.theme`, `ui.colour_vision*` and
-`policy.set_by_organization`. One file per language that has any, with the same language ids as
-the app's `assets/locales`. The app's build merges each of these files into the app's catalog for
-that language, so an id lives in one of the two places only (`cargo xtask lists` checks it). A
-host that installs its own catalogues merges the same messages the same way, from `SHARED` or
-with `merge_shared`, without reading files at build time; a message it lacks reads as English,
-then as its id.
+other ids a kit page reads, such as the Appearance page's `ui.theme`, `ui.light`, `ui.dark`,
+`ui.colour_vision*`, `ui.axes`, `ui.draft` and `policy.set_by_organization`. One file per
+language that has any, with the same language ids as the app's `assets/locales`. The app's build
+merges each of these files into the app's catalog for that language, so an id lives in one of
+the two places only (`cargo xtask lists` checks it). A host that installs its own catalogues
+merges the same messages the same way, from `SHARED` or with `merge_shared`, without reading
+files at build time; a message it lacks reads as English, then as its id.
