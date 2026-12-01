@@ -67,6 +67,7 @@ pub(crate) fn shape(s: &SnapPt) -> RefShape {
     match s.kind {
         SnapKind::FaceCenter => RefShape::Plane,
         SnapKind::CircleCenter => RefShape::Round,
+        SnapKind::Vertex if s.param.get("corner").is_some() => RefShape::Point,
         SnapKind::EdgeMid | SnapKind::Vertex if s.param.get("axis").is_some() => RefShape::Axis,
         SnapKind::EdgeMid | SnapKind::Vertex if s.param.get("edge").is_some() => RefShape::Edge,
         SnapKind::EdgeMid | SnapKind::Vertex => RefShape::Point,
@@ -295,14 +296,19 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();
+    let mut selected_kind = None;
     if !fit.is_empty() {
         let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
         let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
         choice_row(ui, tr!("constrain.type"), "constrain_type", &mut pos, &labels);
         f.rule = fit.get(pos).copied();
+        selected_kind = f.rule.and_then(|rule| now.as_ref().and_then(|r| rule.fit(r.shapes[0], r.shapes[1]).map(|fit| fit.kind)));
         match f.rule {
             Some(Constraint::Angle) => enter |= expr_row(ui, tr!("constrain.angle"), &mut f.angle),
-            Some(Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
+            Some(Constraint::Mate) if selected_kind != Some(joints::JointKind::Ball) => {
+                enter |= expr_row(ui, tr!("constrain.offset"), &mut f.offset)
+            }
+            Some(Constraint::Flush | Constraint::Distance | Constraint::Tangent) => {
                 enter |= expr_row(ui, tr!("constrain.offset"), &mut f.offset)
             }
             _ => {}
@@ -315,7 +321,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut ConstrainForm, inputs
             let r = crate::ui_kit::checkbox(ui, tr!("constrain.center_pair"), &mut f.center_pair);
             crate::scenario::publish_handle("dialog:center_pair", r.rect.center());
         } else if !fit.is_empty() {
-            crate::ui_kit::checkbox(ui, tr!("constrain.flip"), &mut f.flip);
+            if selected_kind != Some(joints::JointKind::Ball) {
+                crate::ui_kit::checkbox(ui, tr!("constrain.flip"), &mut f.flip);
+            }
             if f.rule == Some(Constraint::Concentric) {
                 crate::ui_kit::checkbox(ui, tr!("constrain.lock_rotation"), &mut f.lock_rotation);
             }
@@ -447,7 +455,8 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
         (None, Some([a, b])) => json!({"type": rule.name(), "a": a, "b": b}),
         (None, None) => return Err(tr!("constrain.pick_hint").to_string()),
     };
-    if f.flip {
+    let kind = rule.fit(r.shapes[0], r.shapes[1]).map(|fit| fit.kind);
+    if f.flip && kind != Some(joints::JointKind::Ball) {
         p["flip"] = json!(true);
     }
     if rule == Constraint::Concentric && (f.lock_rotation || editing(f, inputs).is_some()) {
@@ -458,7 +467,8 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
     }
     match rule {
         Constraint::Angle => p["angle"] = json!(f.angle.trim()),
-        Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = json!(f.offset.trim()),
+        Constraint::Mate if kind != Some(joints::JointKind::Ball) => p["offset"] = json!(f.offset.trim()),
+        Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = json!(f.offset.trim()),
         _ => {}
     }
     let id = if editing(f, inputs).is_some() { "assembly.constraint.edit" } else { "assembly.constraint.create" };
