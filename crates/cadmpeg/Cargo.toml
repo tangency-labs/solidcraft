@@ -21,8 +21,7 @@ cadmpeg-core = { workspace = true }
 cadmpeg-ir = { workspace = true }
 cadmpeg-registry = { workspace = true }
 
-# cadmpeg's own example model (a 10 mm cube) as the input its OpenUSD writer writes, and the
-# record types SolidCraft's IGES export takes, for the tests that read those formats.
+# cadmpeg's own example model (a 10 mm cube) as the input its OpenUSD writer writes, for the
+# test that reads that format.
 [dev-dependencies]
 cadmpeg-ir = { workspace = true, features = ["examples"] }
-solidcore-record = { workspace = true }

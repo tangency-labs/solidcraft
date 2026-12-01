@@ -19,7 +19,8 @@ fn cube_written(codec: cadmpeg_registry::Format, target: &str) -> Vec<u8> {
 /// A 10 × 20 × 30 mm box called "Block" as SolidCraft's own IGES export writes it: its global
 /// section names the file `box.igs` (field 4) and the program `SolidCraft` (field 5).
 fn box_iges() -> Vec<u8> {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    use solidcraft_kernel::api::Vec3;
+    let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let body = solidcraft_kernel::ExportBody { name: "Block".into(), body: &block, color: None };
     let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
     solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap().into_bytes()
