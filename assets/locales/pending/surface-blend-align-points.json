@@ -3,8 +3,32 @@
     "Align points": "Align points",
     "ui.surface_blend_align_tip": "Optional: a point each end leaves towards, first for the From edges, then for the To edges. Give them when the faces at the edges do not say which way the blend leaves."
   },
+  "ar": {
+    "Align points": "نقاط المحاذاة",
+    "ui.surface_blend_align_tip": "اختياري: نقطة يتجه نحوها كل طرف، أولًا لحواف البداية ثم لحواف النهاية. حدّدها عندما لا تبيّن الأوجه عند الحواف الاتجاه الذي يخرج فيه المزج."
+  },
   "de": {
     "Align points": "Ausrichtungspunkte",
     "ui.surface_blend_align_tip": "Optional: ein Punkt, auf den jedes Ende zuläuft, zuerst für die Startkanten, dann für die Zielkanten. Angeben, wenn die Flächen an den Kanten nicht vorgeben, in welche Richtung der Übergang verläuft."
+  },
+  "he": {
+    "Align points": "נקודות יישור",
+    "ui.surface_blend_align_tip": "אופציונלי: נקודה שכל קצה יוצא לכיוונה, תחילה עבור קצוות ההתחלה ואחר כך עבור קצוות הסיום. יש לציין אותן כאשר הפאות בקצוות אינן קובעות לאיזה כיוון יוצא המעבר."
+  },
+  "ja": {
+    "Align points": "方向点",
+    "ui.surface_blend_align_tip": "任意: 各端が向かう点。最初に開始エッジ用、次に終了エッジ用を選択します。エッジの面からブレンドの出る方向が決まらないときに指定します。"
+  },
+  "ko": {
+    "Align points": "정렬 점",
+    "ui.surface_blend_align_tip": "선택 사항: 각 끝이 향하는 점으로, 먼저 시작 모서리용, 그다음 끝 모서리용을 선택합니다. 모서리의 면으로 블렌드가 나가는 방향을 알 수 없을 때 지정합니다."
+  },
+  "vi": {
+    "Align points": "Điểm căn hướng",
+    "ui.surface_blend_align_tip": "Tùy chọn: một điểm mà mỗi đầu hướng tới, trước tiên cho các cạnh bắt đầu, sau đó cho các cạnh kết thúc. Hãy chọn khi các mặt tại cạnh không cho biết mặt chuyển tiếp đi theo hướng nào."
+  },
+  "zh": {
+    "Align points": "对齐点",
+    "ui.surface_blend_align_tip": "可选：每端延伸所朝向的点，先为起始边，再为终止边。当边上的面无法确定过渡曲面的延伸方向时指定。"
   }
 }
