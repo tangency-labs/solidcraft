@@ -1046,7 +1046,11 @@ impl Body {
     fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
         let made = self.held_answer(|h| h.tessellate(t.chord, t.angle))?;
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
-        Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces)))
+        let numbering = match &self.record {
+            RecordCell::Held(cell) => cell.numbering(),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+        };
+        Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
     }
 
     /// Faces of a held body with no triangles at `t`, when its kernel gives its triangles and

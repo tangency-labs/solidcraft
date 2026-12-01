@@ -21,8 +21,11 @@ use solidcore_record::brep::{Curve, Surface};
 
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
-/// A held body's triangles ([`HeldBody::tessellate`]), faces and edges numbered as in the
-/// record it exports: what a viewport draws and picks.
+/// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
+/// kernel that gives its topology ([`HeldBody::topology`]) names faces by its own ids and gives
+/// each edge polyline's id ([`HeldMesh::edge_ids`]), and the router numbers them into the
+/// record's order; one that gives no topology numbers faces and lists edges as the record it
+/// exports does.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HeldMesh {
     /// Vertex positions.
@@ -32,11 +35,14 @@ pub struct HeldMesh {
     /// Triangles as vertex index triples, counter-clockwise seen from outside.
     pub triangles: Vec<[u32; 3]>,
     /// The face each triangle lies on.
-    pub tri_face: Vec<u32>,
+    pub tri_face: Vec<u64>,
     /// Each edge as a polyline.
     pub edges: Vec<Vec<[f64; 3]>>,
     /// Per edge, the faces it bounds (one or two).
-    pub edge_faces: Vec<Vec<u32>>,
+    pub edge_faces: Vec<Vec<u64>>,
+    /// Per edge, its id in the kernel's topology, for a kernel that gives one (every edge of
+    /// the body, each once, in any order). Empty: the edges are in the record's order.
+    pub edge_ids: Vec<u64>,
     /// Per edge: a seam between two pieces of one smooth surface, not drawn. Empty: none is.
     pub seams: Vec<bool>,
     /// Per edge: a tangent join between two faces, drawn as a smooth edge. Empty: none is.
