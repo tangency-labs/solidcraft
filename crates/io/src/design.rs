@@ -9,11 +9,6 @@ use std::sync::Arc;
 
 mod drawing;
 mod import_cache;
-// Known limitation: the model cache key (`native_cache::KERNEL`, a constant, and the evaluation
-// digest from `build.rs`, which hashes source only) doesn't record the active kernel backend.
-// That is fine for the builds we ship, but the opt-in `backend-occt` build can share cached bodies
-// with a normal build; see #23125 (https://github.com/tangency-labs/solidcraft/issues/23125).
-// The note lives here because comments in those two files change the digest itself.
 mod native_cache;
 mod provenance;
 mod text;
@@ -2571,7 +2566,14 @@ mod tests {
         let step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(64);
         let mut doc = Document::new("Reuse");
         doc.add_feature(
-            FeatureKind::Import { file: "reuse.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "reuse.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2590,6 +2592,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -2688,7 +2691,14 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "huge.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "huge.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2745,7 +2755,14 @@ mod tests {
         let mut doc = Document::new("Deferred source");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3279,7 +3296,14 @@ mod tests {
         let mut doc = Document::new("Native cache");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3382,6 +3406,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         };
         doc.add_feature(kind, None).unwrap();
         let volume = |doc: &Document| {
@@ -3422,7 +3447,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&[&named], "named").unwrap();
         let mut doc = Document::new("Named colours");
         doc.add_feature(
-            FeatureKind::Import { file: "named.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "named.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3535,6 +3567,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4322,7 +4355,7 @@ mod tests {
         assert!(read_design_geometry(&package(&entries)).is_none());
         // The kernel that computed it is recorded, and a model the C++ kernel computed (an earlier
         // build's) is evaluated again (a cache without one is a miss too).
-        assert_eq!(written(&original)["kernel"], json!(native_cache::KERNEL));
+        assert_eq!(written(&original)["kernel"], json!(solidcraft_kernel::active_backend()));
         let bytes = with(&[("kernel", "smlib")]);
         assert!(read_design_geometry(&bytes).is_none(), "the C++ kernel's cache");
         assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
@@ -4331,6 +4364,38 @@ mod tests {
         manifest.as_object_mut().unwrap().remove("kernel");
         entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
         assert!(read_design_geometry(&package(&entries)).is_none());
+    }
+
+    #[test]
+    fn model_and_import_caches_distinguish_geometry_kernels() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let mut entries = parts(&bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let active = solidcraft_kernel::active_backend();
+        assert_eq!(manifest["kernel"], json!(active));
+        assert!(read_design_geometry(&bytes).is_some());
+
+        let legacy_identity = json!([manifest["format"], manifest["producer"], manifest["app"], manifest["build"]]);
+        assert_eq!(native_cache::identity_for_kernel("solidcore"), legacy_identity);
+        let mut occt_identity = legacy_identity;
+        occt_identity.as_array_mut().unwrap().push(json!("occt"));
+        assert_eq!(native_cache::identity_for_kernel("occt"), occt_identity);
+        assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
+
+        let other = if active == "solidcore" { "occt" } else { "solidcore" };
+        manifest["kernel"] = json!(other);
+        for evaluation in [manifest["evaluation"].clone(), json!("other-evaluation")] {
+            manifest["evaluation"] = evaluation;
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let bytes = package(&entries);
+            assert!(read_design_geometry(&bytes).is_none());
+            assert!(
+                DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().is_none(),
+                "another backend must not even appear as stale geometry"
+            );
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+        }
     }
 
     #[test]
@@ -4464,6 +4529,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4638,6 +4704,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.into()),
+            body_index: None,
         };
         doc.add_feature(kind, Some("Imported block")).unwrap();
         let entries = parts(&write_design_container(&doc).unwrap());
@@ -4761,6 +4828,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         }
     }
 
@@ -5539,7 +5607,14 @@ mod tests {
         let mut doc = Document::new("Bomb");
         let step = format!("ISO-10303-21;{}", " ".repeat(64 << 20));
         doc.add_feature(
-            FeatureKind::Import { file: "bomb.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "bomb.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -5926,7 +6001,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&bodies.iter().collect::<Vec<_>>(), "SolidCraft storage benchmark").unwrap();
         let mut doc = Document::new("Generated STEP benchmark");
         doc.add_feature(
-            FeatureKind::Import { file: "generated.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "generated.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();

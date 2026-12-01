@@ -19,6 +19,16 @@ pub const MAX_FINGER_JOINT_BODIES: usize = 32;
 /// numbers, and far from overflowing the next id.
 pub const MAX_FEATURE_ID: u64 = 1 << 52;
 
+/// How far (rad) a Plane at Angle may turn from the angle typed before it warns: a point 1 m
+/// (1000 mm) from the axis then moves less than the same-point tolerance `LINEAR_TOL` (1e-6 mm).
+pub const AT_ANGLE_TURN_TOL: f64 = solidcraft_geom::LINEAR_TOL / 1000.0;
+
+/// The largest angle (rad) whose stored value stays within [`AT_ANGLE_TURN_TOL`] of the angle
+/// typed: three roundings of at most half of `f64::EPSILON` each give an error of at most
+/// `1.5 * f64::EPSILON * |angle|` ([`Document::at_angle_precision_note`]). About 3.0e6 rad
+/// (1.72e8 deg, some 478 000 turns).
+pub const AT_ANGLE_EXACT_LIMIT: f64 = AT_ANGLE_TURN_TOL / (1.5 * f64::EPSILON);
+
 /// A named parameter. User parameters are created by the user; model parameters (`d1`, `d2`…)
 /// are created by dimensions and features.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -608,6 +618,12 @@ pub struct Extent {
     /// keep the bodies they were built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_level: bool,
+    /// A To, From or To2 Object pick on a face named by the design moves clear of the face's edges (by a few
+    /// pick tolerances, a share of the body's size) when the face is found again, so it ends where the
+    /// pick was moved to, not where it was made. Designs saved before the pick was kept exactly open with
+    /// it set, so they keep the bodies they were built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pick_clamped: bool,
     /// Keep the level start used before From Object followed curved faces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_curved_level: bool,
@@ -731,6 +747,13 @@ impl PathEntry {
     }
 }
 
+impl From<&str> for PathEntry {
+    /// A curve of the path's (the rail's) own sketch.
+    fn from(id: &str) -> Self {
+        PathEntry::OfPathSketch(id.to_string())
+    }
+}
+
 /// How a swept profile turns as it follows its path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
@@ -751,12 +774,28 @@ impl SweepOrientation {
     }
 }
 
-/// A sweep's or a loft's guide rail: a chain of curves of a sketch, followed from the end nearest
-/// the path's start (the loft's first section).
+/// A sweep's or a loft's guide rail: a chain of curves, followed from the end nearest the path's
+/// start (the loft's first section). Each curve is one of `sketch`, saved as its id alone, or of
+/// another sketch, saved with that sketch as a path's is (#15267): the pieces of one rail may be
+/// drawn in several sketches, as long as they meet end to end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct SweepRail {
     pub sketch: SketchId,
-    pub curves: Vec<String>,
+    pub curves: Vec<PathEntry>,
+}
+
+impl SweepRail {
+    /// The sketches the rail's curves are in, each once, the rail's own first.
+    pub fn sketches(&self) -> Vec<SketchId> {
+        let mut sketches = vec![self.sketch];
+        for entry in &self.curves {
+            let sketch = entry.split(self.sketch).0;
+            if !sketches.contains(&sketch) {
+                sketches.push(sketch);
+            }
+        }
+        sketches
+    }
 }
 
 /// How a sweep's guide rails reshape its profile.
@@ -1452,6 +1491,9 @@ pub enum FeatureKind {
         /// differs from the feature's legacy list of pinned body names.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body_name_template: Option<String>,
+        /// First copy index for {i}; omitted means 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_start: Option<u64>,
         features: Vec<FeatureId>,
         pattern: PatternKind,
         /// Copy these bodies (as new bodies) instead of replaying features.
@@ -1568,6 +1610,11 @@ pub enum FeatureKind {
         /// size; it has no `thread` of its own, the hardware has the thread.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hardware: Option<Hardware>,
+        /// A seat on the far side (#17908): a countersink or counterbore where the hole leaves
+        /// the material for the last time along its axis. The hole must come out there: Through
+        /// All, or a depth or To Object that ends on the far face. None: no far seat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        far: Option<HoleSeat>,
     },
     /// A thread on a cylindrical face. Cosmetic by default (no geometry change; drawn and
     /// exported as an annotation); `modeled` cuts the real helical ISO profile into the face.
@@ -2690,6 +2737,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(profiles_of = sketch)]
         profiles: Option<ProfileSel>,
+        /// "model": the holes are cut into the solid too; "annotate" (None): they are in the flat
+        /// pattern, its DXF and the measured mass only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut: Option<String>,
     },
     /// Fold a sheet along a line on one of its flat faces: a sketch line (followed when the
     /// sketch changes), else the points `a`, `b`.
@@ -3569,6 +3620,10 @@ pub enum FeatureKind {
         /// from before `format/v60/import-records.rs` have none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         records: Option<SharedRecords>,
+        /// Which zero-based body occurrence of the STEP text to read, in the reader's order.
+        /// None reads them all, as every design from before `format/pending/step-body-index.rs`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_index: Option<usize>,
     },
     /// Rebuild a closed mesh as a solid with analytic faces where certified and planar facets otherwise.
     MeshConvert {
@@ -4345,6 +4400,26 @@ pub enum HoleKind {
     },
 }
 
+/// A seat on the far side of a hole (#17908), cut into the face the hole comes out of: the same
+/// shapes as a near-side counterbore or countersink, sized and measured from that face.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HoleSeat {
+    Counterbore {
+        #[walk(length = "Far counterbore diameter")]
+        cb_diameter: Expr,
+        /// From the face the hole comes out of, back into the material.
+        #[walk(length = "Far counterbore depth")]
+        cb_depth: Expr,
+    },
+    Countersink {
+        #[walk(length = "Far countersink diameter")]
+        cs_diameter: Expr,
+        #[walk(angle = "Far countersink angle")]
+        cs_angle: Expr,
+    },
+}
+
 /// The press-in hardware a sheet metal hole is for (#17752), kept so that a drawing's hole
 /// callout or table can name it: its kind, its thread as written (`M3`), its length when it has
 /// one (a stud's or a standoff's) and the id of the part (`nut.m3`, see
@@ -4360,12 +4435,27 @@ pub struct Hardware {
 }
 
 /// A Single hole's reference edge (#37): a point on a straight edge of the hole's face, and the
-/// distance of the hole's centre from that edge's line, in the face's plane.
+/// distance of the hole's centre from that edge's line, in the face's plane. With `circle`, the
+/// edge is a circle or an arc instead (#18047): the centre goes on the circle's centre, moved by
+/// the offset, and `distance` is not used.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct HoleReference {
     pub edge: Position,
     #[walk(length = "Reference distance")]
     pub distance: Expr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circle: Option<CircleOffset>,
+}
+
+/// How far a hole's centre (or a cylinder's base centre) sits from the centre of its reference
+/// circle (#18047), on the hole's face, square to the circle's axis, in the circle's frame
+/// ([`crate::hole_reference::circle_frame`]). Both 0 places it on the centre.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct CircleOffset {
+    #[walk(length = "Offset X")]
+    pub x: Expr,
+    #[walk(length = "Offset Y")]
+    pub y: Expr,
 }
 
 /// Pattern layouts.
@@ -4455,8 +4545,9 @@ pub enum PatternKind {
         axis_feature: Option<FeatureName>,
     },
     /// Copies along a chain of sketch curves, or along a chain of a body's edges: instance k
-    /// moves by path(s + k·spacing) − path(s), measured along the path from its start, where s is
-    /// the start point (0 by default).
+    /// moves by path(s + k·spacing) − path(s). `s` is the start point when one is set. With none,
+    /// a pattern made now (`from_seed`) uses where the patterned bodies sit on the path, and one
+    /// saved before uses the path's start.
     Path {
         path_sketch: SketchId,
         path: Vec<String>,
@@ -4497,6 +4588,13 @@ pub enum PatternKind {
         /// did then (the same on a flat path).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         follow_frame: bool,
+        /// With no start point, measure the copies from where the patterned bodies sit on the
+        /// path, so they follow it instead of keeping the offset from its start (#22097). Every
+        /// Pattern on Path made now sets it. One saved before measures from the path's start.
+        /// On a closed path the copies continue past the end onto the start, either way. On an
+        /// open path, copies measured from the bodies carry on straight past its ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_seed: bool,
     },
 }
 
@@ -5190,6 +5288,14 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// A Frame Member's tube faces are named by the section segment or cap each was built from
+    /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
+    /// kernel's face order. That order can change with a tube's length, and every tube had the
+    /// same names, so a reference found its tube only by its stored point: resizing the frame lost
+    /// it. Set on a Frame Member when it is made; one without it (saved before then, or given as a
+    /// feature with face names stored by an older build) keeps the names older builds gave.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub section_face_order: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -6973,6 +7079,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            section_face_order: false,
             pattern_names_in_order: false,
             inserted: false,
             link_faces: Vec::new(),
@@ -7344,6 +7451,47 @@ impl Document {
 
     pub fn eval_in(vals: &std::collections::BTreeMap<String, expr::Value>, e: &str, kind: Kind) -> Result<f64> {
         expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+    }
+
+    /// The warning for a plane turned by an angle (a Plane at Angle in `p` or in the chain of
+    /// planes it is built on) too large for its stored value to stand for the angle typed.
+    ///
+    /// The plane always turns by the stored angle: `sin` and `cos` reduce any finite value by
+    /// whole turns exactly, so a multi-turn angle builds the plane of its remainder, and only a
+    /// value that is not a finite number is refused (by the expression itself). What a large
+    /// angle loses is earlier: an expression holds angles in radians, so `D deg` is stored as
+    /// `D` times π/180, with up to three roundings (the decimal `D`, π/180 and the product), each
+    /// at most half of `f64::EPSILON` of the stored value. Once that error,
+    /// `1.5 * f64::EPSILON * |angle|`, can pass [`AT_ANGLE_TURN_TOL`], the plane may face away
+    /// from the typed angle by more than that, so it says so and names the angle; it still builds
+    /// as it always did, and older designs keep their planes.
+    pub fn at_angle_precision_note(vals: &std::collections::BTreeMap<String, expr::Value>, p: &PlaneRef) -> Option<String> {
+        let mut p = p;
+        for _ in 0..=32 {
+            p = match p {
+                PlaneRef::AtAngle { base, angle, .. } => {
+                    if let Ok(a) = Self::eval_in(vals, angle, Kind::Angle)
+                        && a.abs() > AT_ANGLE_EXACT_LIMIT
+                    {
+                        // An angle past about 3e306 rad has no finite value in degrees.
+                        let shown = match a.to_degrees() {
+                            d if d.is_finite() => format!("{d:.3e} deg"),
+                            _ => format!("{a:.3e} rad"),
+                        };
+                        return Some(format!(
+                            "the plane's angle, {shown}, is too large to be held exactly: past {:.3e} deg the stored angle can be \
+                             off the typed one by more than {AT_ANGLE_TURN_TOL:.0e} rad, so the plane may not face the way you meant; \
+                             take whole turns (360 deg) off the angle",
+                            AT_ANGLE_EXACT_LIMIT.to_degrees(),
+                        ));
+                    }
+                    base
+                }
+                PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => base,
+                _ => return None,
+            };
+        }
+        None
     }
 
     /// Resolve a plane reference (in the world: the root's frame).

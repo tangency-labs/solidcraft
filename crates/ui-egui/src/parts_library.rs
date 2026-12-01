@@ -1175,6 +1175,14 @@ mod tests {
     fn the_sort_button_orders_the_cards_and_the_choice_is_kept() {
         let mut h = crate::scenario::Harness::new();
         parts(&h.dir);
+        // The fixture writes bracket and adapter back to back, often within one clock tick, so
+        // the test sets their dates: adapter is 100 s newer than bracket.
+        let dated = |name: &str, secs: u64| {
+            let file = std::fs::File::options().write(true).open(h.dir.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        dated("bracket.solidcraft", 1_700_000_000);
+        dated("adapter.step", 1_700_000_100);
         control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
         h.frames(3);
         use crate::context_menu::{Target, items, run_item};
@@ -1215,9 +1223,9 @@ mod tests {
         pick(&mut h, "modified_descending");
         assert_eq!(h.app.preferences.library_sort, LibrarySort::ModifiedDescending);
         assert!(h.app.prefs().contains("library_sort"), "the order is kept with the preferences");
-        // The cards take the preference's order (the fixture's adapter was written after
-        // bracket, and equal dates fall back to name order, so newest first), while the raw
-        // listing stays in name order.
+        // The cards take the preference's order (adapter's date was set 100 s after bracket's
+        // above, so the order does not depend on the write clock), while the raw listing stays
+        // in name order.
         let files = |h: &crate::scenario::Harness| {
             h.app.parts_library.entries.iter().filter(|e| e.kind != Kind::Folder).map(|e| e.name.clone()).collect::<Vec<_>>()
         };
