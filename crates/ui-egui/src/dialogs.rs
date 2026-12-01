@@ -12149,6 +12149,7 @@ mod refused_ok_tests {
                     glass_new: false,
                     cut_tint: true,
                     replaced_ghost: true,
+                    wireframe: false,
                 },
             )
             .unwrap();
@@ -12409,6 +12410,7 @@ mod refused_ok_tests {
                 cut_tint: true,
                 replaced_ghost: true,
                 glass_new: false,
+                wireframe: false,
             },
         )
         .expect("the angled plane previews");
