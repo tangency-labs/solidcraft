@@ -166,7 +166,7 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
 #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn scope_plugin_data(scratch: &mut Session, manifest: &craft_plugin::Manifest, asks: bool) {
     let prefix = format!("{}/", manifest.id);
-    scratch.doc.plugin_data.retain(|key, _| asks && key.starts_with(&prefix));
+    std::sync::Arc::make_mut(&mut scratch.doc).plugin_data.retain(|key, _| asks && key.starts_with(&prefix));
     scratch.plugin_state.storage_caller = asks.then(|| storage::StorageCaller {
         id: manifest.id.clone(),
         name: manifest.name.clone(),
