@@ -1288,6 +1288,7 @@ mod tests {
     fn sending(slicer: &str) -> SaveMesh {
         SaveMesh {
             format: 1,
+            no_intent: false,
             quality: 0,
             open: true,
             slicer: slicer.into(),
@@ -1383,6 +1384,7 @@ mod tests {
         input.items = vec![Sel::Body { name: "Part".into() }];
         let k = SaveMesh {
             format: 0,
+            no_intent: false,
             quality: 2,
             open: true,
             slicer: "prusa".into(),
@@ -1417,6 +1419,7 @@ mod tests {
         bodies.items = vec![Sel::Body { name: "Base".into() }];
         let stl = SaveMesh {
             format: 0,
+            no_intent: false,
             quality: 0,
             open: false,
             slicer: String::new(),
@@ -1600,6 +1603,7 @@ mod tests {
         let (_, p) = commands(
             &SaveMesh {
                 format: 0,
+                no_intent: false,
                 quality: 0,
                 open: false,
                 slicer: String::new(),
