@@ -13222,7 +13222,7 @@ fn hole_tools_and_prisms(
     mesh_scope: &[String],
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     let reach = hole_reach(vals, st, position, dir, diameter, depth, hole, far, kept_inside, mesh_scope)?;
-    hole_tools_reaching(vals, st, position, dir, diameter, depth, hole, far.map(|f| f.seat), &reach)
+    hole_tools_reaching(vals, position, dir, diameter, depth, hole, far.map(|f| f.seat), &reach)
 }
 
 /// What a hole's tools at one spot take from the model there, not from the hole's numbers: the
@@ -13524,7 +13524,6 @@ fn entry_face_rise(st: &ModelState, position: &Vec3, plane: &Plane, reach: f64) 
 #[allow(clippy::too_many_arguments)]
 fn hole_tools_reaching(
     vals: &BTreeMap<String, Value>,
-    st: &ModelState,
     position: &Vec3,
     dir: Vec3,
     diameter: &str,
@@ -19258,7 +19257,7 @@ fn replay_planned(
                                 .collect::<Result<Vec<_>>>()?
                         }
                         None => {
-                            let tools: Vec<Traced> = hole_tools_reaching(vals, st, &at, d, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?
+                            let tools: Vec<Traced> = hole_tools_reaching(vals, &at, d, &diameter, &depth, hole, far.map(|f| f.seat), &reach)?
                                 .into_iter()
                                 .map(|(tool, _)| tool)
                                 .collect();
