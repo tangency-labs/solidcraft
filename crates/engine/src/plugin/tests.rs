@@ -55,7 +55,8 @@ fn only_test_code_can_stop_a_plugin_time_limit_clock() {
 }
 
 use super::*;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 #[test]
 fn edit_form_prefill_validates_fields_and_programmatic_open_is_refused() {

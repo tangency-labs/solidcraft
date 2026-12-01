@@ -4,7 +4,8 @@
 //! (`FaceCertificate::Lineage`), follow the face through parameter edits and survive a save.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::FaceAttachmentStatus;
 use solidcraft_doc::config::FaceCertificate;
 use solidcraft_geom::prelude::*;

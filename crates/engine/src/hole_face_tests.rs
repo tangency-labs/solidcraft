@@ -2,8 +2,9 @@
 //! moves the hole moves with it, and when the face no longer reaches the place the hole stays
 //! where it was put and says so instead of sliding to the face's nearest point.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
