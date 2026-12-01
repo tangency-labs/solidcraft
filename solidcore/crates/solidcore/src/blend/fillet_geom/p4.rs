@@ -592,6 +592,7 @@ pub(super) fn srf_srf_intersection_with_context(
             skip_two_pnts_intersection,
             ref_point,
             closed_by_start_direction: false,
+            heading_side_only: false,
         },
         context,
     )?;
@@ -2033,6 +2034,14 @@ impl FilletBrep {
             .fillet_surface(None)?
             .ok_or_else(|| broken_link(OP_EXT, GEOM_SURFACE_GONE))?;
 
+        // Use the corner's filleted vertex as a reference when the fillet surface meets the
+        // extended side face in multiple curves or in a curve whose two ends both lie on
+        // `on_face` (e.g. symmetric 3x2 mixed corners across a curved handle): each corner must
+        // take the curve and on-face end nearest its own vertex rather than the first end.
+        let ref_point = match corners.corner(corner)?.filleted_vertex() {
+            Some(cv) => Some(vertex::point(target, cv)?),
+            None => None,
+        };
         let result = srf_srf_intersection(
             k,
             self,
@@ -2045,7 +2054,7 @@ impl FilletBrep {
             approx_tol,
             ang_tol,
             false,
-            None,
+            ref_point,
         );
         let new_3d_curve = match result {
             Ok(SrfSrfCurves {
@@ -2077,6 +2086,7 @@ impl FilletBrep {
             .clone_for_evaluation()?;
         let tol = fil_solver()?.approx_tol_3d;
         let domain = surf1.natural_uv_domain_with_nurb(k)?;
+        let mut best: Option<(f64, Point3)> = None;
         for pnt in [pnt1, pnt2] {
             let solutions = crate::intersect::point_class::live_owned_surface_global_point_solve(
                 k,
@@ -2090,10 +2100,19 @@ impl FilletBrep {
                 SolutionRequested::All,
             )?;
             if !solutions.is_empty() {
-                set_vertex_point(self.brep_mut(), v, pnt)?;
-                self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
-                return Ok(());
+                let dist = ref_point.map_or(0.0, |rp| pnt.distance(rp));
+                if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                    best = Some((dist, pnt));
+                }
+                if ref_point.is_none() {
+                    break;
+                }
             }
+        }
+        if let Some((_, pnt)) = best {
+            set_vertex_point(self.brep_mut(), v, pnt)?;
+            self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
+            return Ok(());
         }
         Err(SolidError::blend(
             OP_EXT,

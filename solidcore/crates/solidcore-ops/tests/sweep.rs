@@ -18,6 +18,7 @@
     clippy::unwrap_used,
     dead_code
 )]
+use solidcore::math::det;
 
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
@@ -25,15 +26,17 @@ mod solidcraft_fixes;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_ops::sweep::{
-    arcs_on_one_circle, curves_meet, extrude, face_section, join_arcs, loft, loft_sheet,
-    loft_to_point, loft_to_point_through, planar_faces, project_curves, revolve, screw_sweep,
-    sweep_placed, sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck,
-    SweepFrame, SweepRoute, Verdict,
+    arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
+    join_profile_arcs, loft, loft_sheet, loft_to_point, loft_to_point_tangent,
+    loft_to_point_through, planar_faces, project_curves, revolve, screw_sweep, sweep_placed,
+    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
+    SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_with_ends, screw_sweep_with, LoftEnd, ScrewSweepOptions, ScrewWalls,
+    loft_with_ends, screw_sweep_faces_with, screw_sweep_with, LoftEnd, ScrewSweepOptions,
+    ScrewWalls,
 };
-use solidcore_ops::{make_box, Body, CheckLevel, Error};
+use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
 const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -222,7 +225,7 @@ fn case(name: &str) -> Case {
         // Leaning in by θ, the walls' offsets overlap at the corners and are trimmed where they
         // cross, under every rule: the frustum from side 20 to 20 - 2 h tanθ.
         "extrude_square_drafted_round" => {
-            let top = 20.0 - 2.0 * 10.0 * theta.tan();
+            let top = 20.0 - 2.0 * 10.0 * det::tan(theta);
             c(
                 Op::Extrude(
                     square(0.0, 0.0, 20.0, 0.0),
@@ -236,7 +239,7 @@ fn case(name: &str) -> Case {
             )
         }
         "extrude_square_drafted_curvature" => {
-            let top = 20.0 - 2.0 * 10.0 * theta.tan();
+            let top = 20.0 - 2.0 * 10.0 * det::tan(theta);
             c(
                 Op::Extrude(
                     square(0.0, 0.0, 20.0, 0.0),
@@ -251,7 +254,7 @@ fn case(name: &str) -> Case {
         }
         // No corner: the cone frustum from radius 5 to 5 - h tanθ.
         "extrude_circle_drafted" => {
-            let r2 = 5.0 - 10.0 * theta.tan();
+            let r2 = 5.0 - 10.0 * det::tan(theta);
             c(
                 Op::Extrude(disc(), Z, 10.0, theta, DraftCorner::default(), true),
                 Expect::Volume(frustum(PI * 25.0, PI * r2 * r2, 10.0)),
@@ -274,7 +277,7 @@ fn case(name: &str) -> Case {
                 DraftCorner::Curvature,
                 true,
             ),
-            Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * 10f64.to_radians().tan())),
+            Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * det::tan(10f64.to_radians()))),
         ),
         // The same strip leaning in so that its long walls meet just at the far end
         // (10 tan θ = 1): the far end would pinch to the ridge, so it is refused.
@@ -288,7 +291,7 @@ fn case(name: &str) -> Case {
                 ]),
                 Z,
                 10.0,
-                0.1f64.atan(),
+                det::atan(0.1f64),
                 DraftCorner::Curvature,
                 true,
             ),
@@ -590,6 +593,148 @@ fn screw_sweep_joined_walls_are_the_pieces_solid() {
     assert!(rel(vp, vj) < 1e-9, "pieces {vp}, joined {vj}");
 }
 
+/// A screw sweep's faces come with their profile curves: the trapezoid's four segments each
+/// have walls among the body's faces (the trimmed ones included, the turns overlap), and only
+/// the two caps have no index.
+#[test]
+fn screw_sweep_faces_list_each_face_with_its_profile_curve() {
+    let section = polygon(&[
+        [8.0, 0.0, -0.3],
+        [8.0, 0.0, 0.3],
+        [6.0, 0.0, 0.85],
+        [6.0, 0.0, -0.85],
+    ]);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Pieces,
+    };
+    let (body, curves) = screw_sweep_faces_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(
+        curves.len(),
+        body.counts().unwrap()[0],
+        "one entry per face"
+    );
+    assert_eq!(curves.iter().filter(|c| c.is_none()).count(), 2, "the caps");
+    assert!(curves.iter().flatten().all(|&k| k < 4), "{curves:?}");
+    for k in 0..4 {
+        assert!(
+            curves.contains(&Some(k)),
+            "curve {k} has no wall: {curves:?}"
+        );
+    }
+    let plain = screw_sweep_with(&section, [0.0; 3], Z, 1.6, 8.0, &options).unwrap();
+    assert_eq!(
+        plain.counts().unwrap(),
+        body.counts().unwrap(),
+        "the same body"
+    );
+}
+
+/// A screw sweep's walls go into the record as their definitions (`sweep` faces on their nets)
+/// and come back with them as their labels: a body built from the record writes the very same
+/// record again, and its volume is the sweep's own.
+#[test]
+fn screw_sweep_walls_cross_the_record_as_their_definitions() {
+    use solidcore_record::brep::Surface;
+    let thread = polygon(&[[7.2, 0.0, 0.5], [8.5, 0.0, 0.0], [8.5, 0.0, 1.0]]);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Joined,
+    };
+    let made = screw_sweep_with(&thread, [0.0; 3], Z, 1.25, 3.0, &options).unwrap();
+    let (record, _) = made.to_record().unwrap();
+    let sweeps = record
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, Surface::Sweep { .. }))
+        .count();
+    assert!(sweeps >= 2, "the flanks are sweep faces: {sweeps}");
+    assert!(
+        record
+            .faces
+            .iter()
+            .filter(|f| matches!(f.surface, Surface::Sweep { .. }))
+            .all(|f| f.nurbs.is_some()),
+        "each on its net"
+    );
+    record.validate().unwrap();
+    let (back, _) = Body::from_record(&record, true).unwrap();
+    let (again, _) = back.to_record().unwrap();
+    assert_eq!(again, record, "the record written again is the same");
+    let (v0, v1) = (made.volume(1e-8).unwrap(), back.volume(1e-8).unwrap());
+    assert!(rel(v0, v1) < 1e-12, "made {v0}, read back {v1}");
+}
+
+/// A square thread cut into a rod of its pitch circle's radius: each flank crosses the rod's
+/// cylinder at one profile parameter, so it meets the cylinder along exact helix edges, its trims
+/// on the flank straight lines (2 points) and its 3D curves the flank net's own rational iso
+/// curves. The volume is the rod's less the groove's part inside it, by Pappus's theorem for a
+/// screw motion: 0.2 x 0.4 of the tooth at centroid radius 4.1 over the turns.
+#[test]
+fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_record::brep::{Curve2, Surface};
+    let tooth = polygon(&[
+        [4.0, 0.0, 0.5],
+        [4.4, 0.0, 0.5],
+        [4.4, 0.0, 0.9],
+        [4.0, 0.0, 0.9],
+    ]);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Joined,
+    };
+    let (turns, pitch, height) = (3.0, 1.0, 6.0);
+    let groove = screw_sweep_with(&tooth, [0.0; 3], Z, pitch, turns, &options).unwrap();
+    let rod = solidcore_ops::make_cylinder([0.0; 3], 4.2, height).unwrap();
+    let cut = boolean(rod, groove, BooleanOp::Subtract).unwrap().unwrap();
+    let want = PI * 4.2 * 4.2 * height - 0.2 * 0.4 * TAU * 4.1 * turns;
+    let got = cut.volume(1e-9).unwrap();
+    assert!(rel(got, want) < 1e-7, "volume {got}, want {want}");
+    let (record, _) = cut.to_record().unwrap();
+    let mut straight = 0;
+    for f in record
+        .faces
+        .iter()
+        .filter(|f| matches!(f.surface, Surface::Sweep { .. }))
+    {
+        for l in &f.loops {
+            let solidcore_record::brep::Loop::Edges { edges } = l else {
+                continue;
+            };
+            for u in edges {
+                let points = match &u.pcurve {
+                    Curve2::Spline { points, .. } => points.len(),
+                    Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
+                };
+                let on_rod = record.edges[u.edge as usize].uses.iter().any(|w| {
+                    matches!(
+                        record.faces[w.face as usize].surface,
+                        Surface::Cylinder { .. }
+                    )
+                });
+                let helix = matches!(
+                    record.edges[u.edge as usize]
+                        .nurbs
+                        .as_ref()
+                        .unwrap_or(&record.edges[u.edge as usize].curve),
+                    solidcore_record::brep::Curve::RationalSpline { .. }
+                );
+                if on_rod && points == 2 && helix {
+                    straight += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        straight >= 2,
+        "the flanks meet the rod along straight trims: {straight}"
+    );
+}
+
 /// #22577: a thread's V along a whole rod, pitch 1.25 at SolidCraft's tolerance (a
 /// ten-thousandth of the pitch). 1000 turns are within the turns' bound but take more spans
 /// than the kernel allows (eight a half turn at this tolerance), and the refusal is the
@@ -608,6 +753,52 @@ fn screw_sweep_turns_are_bounded_by_its_spans() {
         ),
         "{refusal:?}"
     );
+}
+
+#[test]
+fn screw_sweep_of_turns_that_overlap_cuts_their_union() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    // The issue's trapezoid, its axis along x: eight turns of pitch 1.6 about the origin
+    // (-1, 0, 0), cut from a tube of radii 7 and 12 along the first ten units of the axis.
+    let section = polygon(&[
+        [-1.3, 0.0, 8.0],
+        [-0.7, 0.0, 8.0],
+        [-0.15, 0.0, 6.0],
+        [-1.85, 0.0, 6.0],
+    ]);
+    let coil = screw_sweep(
+        &section,
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1.6,
+        8.0,
+        None,
+        1.6e-4,
+    )
+    .unwrap();
+    let tube = revolve(
+        &polygon(&[
+            [0.0, 0.0, 7.0],
+            [10.0, 0.0, 7.0],
+            [10.0, 0.0, 12.0],
+            [0.0, 0.0, 12.0],
+        ]),
+        [0.0; 3],
+        [1.0, 0.0, 0.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    let cut = boolean(tube, coil, BooleanOp::Subtract).unwrap().unwrap();
+    // The coil's volume per unit of axis in r in [7, 8] is (2 pi / 1.6) times the integral of
+    // its width times r: no two of its turns overlap there.
+    let r_integral = |a: f64, b: f64| {
+        let f = |r: f64| 2.5 * r * r - (0.55 / 3.0) * r * r * r;
+        f(b) - f(a)
+    };
+    let want = PI * 95.0 * 10.0 - (TAU / 1.6) * 10.0 * r_integral(7.0, 8.0);
+    let got = cut.volume(1e-10).unwrap();
+    assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
 }
 
 macro_rules! cases {
@@ -659,6 +850,97 @@ fn faces(b: &Body) -> usize {
 
 /// The tolerance arcs are joined to here.
 const JOIN: f64 = 1e-6;
+
+#[test]
+fn joining_profile_arcs_preserves_a_single_circles_seam() {
+    let profile = vec![arc5([1.0, 0.0, 0.0], 0.7, 0.7 + TAU)];
+    assert_eq!(join_profile_arcs(&profile).unwrap(), profile);
+}
+
+#[test]
+fn joining_profile_arcs_preserves_nurbs_data() {
+    let profile = vec![
+        Curve::Nurbs {
+            degree: 2,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [2.0, 3.0, 0.0, 0.5],
+                [4.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        },
+        line([4.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ];
+    assert_eq!(join_profile_arcs(&profile).unwrap(), profile);
+}
+
+#[test]
+fn joining_profile_arcs_keeps_closed_loops_separate() {
+    // Both separated and coincident loops keep their own complete turn.
+    for x in [0.0, 20.0] {
+        let mut second = halves();
+        for c in &mut second {
+            if let Curve::Arc { center, .. } = c {
+                center[0] = x;
+            }
+        }
+        let profile = [halves(), second].concat();
+        let expected = vec![
+            circle([0.0; 3], Z, [1.0, 0.0, 0.0], 5.0),
+            circle([x, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 5.0),
+        ];
+        assert_eq!(join_profile_arcs(&profile).unwrap(), expected);
+    }
+}
+
+#[test]
+fn joining_profile_arcs_preserves_circles_that_drift_between_pieces() {
+    let tol = solidcore_ops::sweep::zone_tolerance().unwrap();
+    let profile: Vec<_> = (0..6)
+        .map(|i| Curve::Arc {
+            center: [0.9 * tol * f64::from(i), 0.0, 0.0],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.0,
+            start: 0.5 * f64::from(i),
+            end: 0.5 * f64::from(i + 1),
+        })
+        .collect();
+    assert_eq!(join_profile_arcs(&profile).unwrap(), profile);
+}
+
+#[test]
+fn an_uncertified_wraparound_join_keeps_the_original_profile_order() {
+    // Valid arcs with identical definitions can have an accumulated-angle error bound
+    // larger than the zone tolerance. An optional join must leave that profile alone.
+    let start: f64 = 999_999.0;
+    let radius = 100_000.0;
+    let arc = |a, b| Curve::Arc {
+        center: [0.0; 3],
+        axis: Z,
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: a,
+        end: b,
+    };
+    let arcs = vec![arc(start, start + 0.25), arc(start + 0.25, start + 0.5)];
+    let tol = solidcore_ops::sweep::zone_tolerance().unwrap();
+    assert!(join_arcs(&arcs, Join::Open, tol).is_err());
+    let point = |t: f64| [radius * det::cos(t), radius * det::sin(t), 0.0];
+    let profile = vec![
+        arcs[1].clone(),
+        line(point(start + 0.5), point(start)),
+        arcs[0].clone(),
+    ];
+    for i in 0..profile.len() {
+        assert!(
+            curves_meet(&profile[i], &profile[(i + 1) % profile.len()], tol)
+                .unwrap()
+                .is_yes()
+        );
+    }
+    assert_eq!(join_profile_arcs(&profile).unwrap(), profile);
+}
 
 #[test]
 fn a_circle_in_pieces_joins_into_one_circle_that_sweeps_one_wall() {
@@ -754,8 +1036,8 @@ fn area_bounded(profile: &[Curve]) -> f64 {
                 let v = [-u[1] * s, u[0] * s];
                 let at = |t: f64| {
                     [
-                        radius * (t.cos() * u[0] + t.sin() * v[0]),
-                        radius * (t.cos() * u[1] + t.sin() * v[1]),
+                        radius * (det::cos(t) * u[0] + det::sin(t) * v[0]),
+                        radius * (det::cos(t) * u[1] + det::sin(t) * v[1]),
                     ]
                 };
                 let (p, q) = (at(*start), at(*end));
@@ -932,6 +1214,102 @@ fn holes_touching_at_a_tangent_point_extrude_to_a_valid_solid() {
     assert!(rel(b.volume(1e-10).unwrap(), want) < 1e-9, "{want}");
 }
 
+/// #24569: the inside of a 58.3 x 67.3 frame less an L-shaped strip and a slot, with two r 5
+/// circles cut out that touch the frame's sides from inside, at x = 0 and x = 58.3. The outer
+/// loop runs up each side to the point a circle touches, round that circle, and on up the side;
+/// the strip ends 5e-12 short of the right side, as the sketch solver left it. Each profile
+/// (both circles, only the right one, only the left one), with the circles given clockwise or
+/// counterclockwise and the list starting at the frame or at a circle (so the loop also arrives
+/// at the touch point along a circle), extruded 20 is one closed solid of 20 times the area the
+/// profile bounds with the circles cut out, not added. Every case is run before any fails.
+#[test]
+fn a_loop_round_circles_touching_its_sides_from_inside_cuts_them_out() {
+    rig_fixes();
+    let (y, r) = (45.3, 5.0);
+    let slot = [
+        arc_about([29.15, 45.3], -1.0, 6.0, PI, TAU),
+        line([35.15, 45.3, 0.0], [35.15, 20.3, 0.0]),
+        arc_about([29.15, 20.3], -1.0, 6.0, 0.0, PI),
+        line([23.15, 20.3, 0.0], [23.15, 45.3, 0.0]),
+    ];
+    // The profile, its circles turning `turn` (-1 clockwise, +1 counterclockwise) from the
+    // point they touch, and the index of its first circle.
+    let profile = |left: bool, right: bool, turn: f64| {
+        let mut p = vec![
+            line([0.0, 0.0, 0.0], [24.0, 0.0, 0.0]),
+            line([24.0, 0.0, 0.0], [24.0, 8.0, 0.0]),
+            line([24.0, 8.0, 0.0], [53.3, 8.0, 0.0]),
+            line([53.3, 8.0, 0.0], [53.3, 37.3, 0.0]),
+            line([53.3, 37.3, 0.0], [58.29999999999493, 37.3, 0.0]),
+        ];
+        if right {
+            p.push(line([58.29999999999493, 37.3, 0.0], [58.3, y, 0.0]));
+            p.push(arc_about([58.3 - r, y], turn, r, 0.0, TAU));
+            p.push(line([58.3, y, 0.0], [58.3, 67.3, 0.0]));
+        } else {
+            p.push(line([58.29999999999493, 37.3, 0.0], [58.3, 67.3, 0.0]));
+        }
+        p.push(line([58.3, 67.3, 0.0], [0.0, 67.3, 0.0]));
+        if left {
+            p.push(line([0.0, 67.3, 0.0], [0.0, y, 0.0]));
+            p.push(arc_about([r, y], turn, r, PI, 3.0 * PI));
+            p.push(line([0.0, y, 0.0], [0.0, 0.0, 0.0]));
+        } else {
+            p.push(line([0.0, 67.3, 0.0], [0.0, 0.0, 0.0]));
+        }
+        p.extend(slot.iter().cloned());
+        let first = if right { 6 } else { 8 };
+        (p, first)
+    };
+    let mut failed = Vec::new();
+    for (left, right) in [(true, true), (false, true), (true, false)] {
+        // The area with the circles cut out: clockwise circles are holes in Green's theorem.
+        let want = 20.0 * area_bounded(&profile(left, right, -1.0).0);
+        for turn in [-1.0, 1.0] {
+            for from_circle in [false, true] {
+                let (mut p, first) = profile(left, right, turn);
+                if from_circle {
+                    p.rotate_left(first);
+                }
+                let case =
+                    format!("left {left}, right {right}, turn {turn}, from circle {from_circle}");
+                let b = match extrude(&p, Z, 20.0, 0.0, DraftCorner::default(), true) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failed.push(format!("{case}: {e:?}"));
+                        continue;
+                    }
+                };
+                let report = b.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failed.push(format!("{case}: {}", report.text));
+                    continue;
+                }
+                // A wall per curve and two caps; round each cap an edge per curve, and up the
+                // walls an edge at each of the profile's points (the outer loop's 8, a point per
+                // circle, the slot's 4) and one more where each circle closes on itself; each
+                // point on both caps.
+                let circles = usize::from(left) + usize::from(right);
+                let (curves, points) = (p.len(), 12 + circles);
+                let counts = b.counts().unwrap();
+                let shells = b.to_record().unwrap().0.shells.len();
+                let want_counts = [curves + 2, 2 * curves + points + circles, 2 * points];
+                if counts != want_counts || shells != 1 {
+                    failed.push(format!("{case}: counts {counts:?}, shells {shells}"));
+                    continue;
+                }
+                let got = b.volume(1e-10).unwrap();
+                // Written to accept, so a NaN volume fails.
+                let close = rel(got, want) < 1e-9;
+                if !close {
+                    failed.push(format!("{case}: volume {got}, want {want}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 #[test]
 fn arcs_on_one_circle_and_curves_meeting_are_answered_certified() {
     rig_fixes();
@@ -1100,6 +1478,226 @@ fn a_closed_path_whose_ends_are_almost_meeting_is_refused() {
         sweep_placed(&profile, &path, frame, cap).err(),
         Some(Error::PathGap { join: n - 1 })
     );
+}
+
+/// The closed foot profile in the plane y = 21 (x across the path at x = -0.25, z up): a
+/// pentagon, drawn as its five sides or, `split`, as ten lines with the bottom split three times
+/// and the two 45 degree chamfers split once and twice (the upper chamfer's points sit 0.25 along
+/// it either side of the path, as a sketch offset leaves them).
+fn foot_profile(split: bool) -> Vec<Curve> {
+    let s = 0.25 * std::f64::consts::FRAC_1_SQRT_2;
+    let c = 0.7 + 0.25 * (2f64.sqrt() - 1.0);
+    let pts: Vec<[f64; 2]> = if split {
+        vec![
+            [-1.25, 0.0],
+            [-0.25, 0.0],
+            [2.6, 0.0],
+            [2.15 + c, 0.0],
+            [2.15 + c - s, s],
+            [2.15, c],
+            [2.15, c + 1.8],
+            [-0.25 + s, c + 4.2 - s],
+            [-0.25, c + 4.2],
+            [-1.25, c + 5.2],
+        ]
+    } else {
+        vec![
+            [-1.25, 0.0],
+            [2.15 + c, 0.0],
+            [2.15, c],
+            [2.15, c + 1.8],
+            [-1.25, c + 5.2],
+        ]
+    };
+    let pts: Vec<[f64; 3]> = pts.iter().map(|p| [p[0], 21.0, p[1]]).collect();
+    polygon(&pts)
+}
+
+/// The 42 mm square with corners of radius 4 about (3.75, 3.75) and the other three corners
+/// of a 34 mm square from it, z = 0, starting half way along its side x = -0.25 and running
+/// counter-clockwise seen from below (down that side first).
+fn rounded_square_path() -> Vec<Curve> {
+    let arc = |center: [f64; 2], reference: [f64; 2]| Curve::Arc {
+        center: [center[0], center[1], 0.0],
+        axis: Z,
+        reference: [reference[0], reference[1], 0.0],
+        radius: 4.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    vec![
+        line([-0.25, 21.0, 0.0], [-0.25, 3.75, 0.0]),
+        arc([3.75, 3.75], [-1.0, 0.0]),
+        line([3.75, -0.25, 0.0], [37.75, -0.25, 0.0]),
+        arc([37.75, 3.75], [0.0, -1.0]),
+        line([41.75, 3.75, 0.0], [41.75, 37.75, 0.0]),
+        arc([37.75, 37.75], [1.0, 0.0]),
+        line([37.75, 41.75, 0.0], [3.75, 41.75, 0.0]),
+        arc([3.75, 37.75], [0.0, 1.0]),
+        line([-0.25, 37.75, 0.0], [-0.25, 21.0, 0.0]),
+    ]
+}
+
+/// A 41.5 x 41.5 x 35 box cut by the foot profile swept round its rounded square path.
+fn box_cut_by_the_foot(split: bool) -> Body {
+    let (tool, _, route) = sweep_placed(
+        &foot_profile(split),
+        &rounded_square_path(),
+        SweepFrame::Follow,
+        true,
+    )
+    .unwrap();
+    assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
+    let bin = make_box([0.0; 3], [41.5, 41.5, 35.0]).unwrap();
+    solidcore_ops::boolean::boolean(bin, tool, solidcore_ops::boolean::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// T-2272: a profile's run of collinear lines sweeps as one line. The curve sweep joins the
+/// profile with one knot span per line and makes a face only where it turns a corner, so the
+/// upper chamfer's three lines (3.14, 0.25 and 1.41 mm) were one face whose parameter speed
+/// jumped 12.6 and 5.7 times at its hidden knots. Round each corner the box's side crosses that
+/// face from where it grazes it (the chamfer's circle of radius 3.75 about the corner's centre,
+/// the distance to the side) to its top, across both creases, and the boolean fitted that trim
+/// with near-kinks: SMLib's check refused 8 of them (test 13, a radius of curvature of 9e-6
+/// against 1.2e-4). Split or not, the profile is the same pentagon, so the cut is the same
+/// solid: it passes the check and has the volume and the faces of the unsplit profile's cut.
+#[test]
+fn a_run_of_collinear_profile_lines_sweeps_as_one_line() {
+    rig_fixes();
+    let split = box_cut_by_the_foot(true);
+    let report = split.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let whole = box_cut_by_the_foot(false);
+    assert!(whole.check(CheckLevel::All).unwrap().is_valid());
+    let (v_split, v_whole) = (split.volume(1e-12).unwrap(), whole.volume(1e-12).unwrap());
+    assert!(rel(v_split, v_whole) < 1e-9, "{v_split} against {v_whole}");
+    assert_eq!(split.counts().unwrap(), whole.counts().unwrap());
+}
+
+/// The profile of #24492's sweep where it reaches the last corner, square to +x in the plane
+/// x = -233.719: a 27 x 12.3 rectangle (y from -117 to -90, z from 248.7 to 261) with its corner
+/// at y = -90, z = 248.7 cut by a 45 degree side 10 x 10, from (-100, 248.7) to (-90, 258.7).
+fn slanted_profile() -> Vec<Curve> {
+    let x = -233.719;
+    polygon(&[
+        [x, -97.0, 261.0],
+        [x, -117.0, 261.0],
+        [x, -117.0, 248.7],
+        [x, -100.0, 248.7],
+        [x, -90.0, 258.7],
+        [x, -90.0, 261.0],
+    ])
+}
+
+/// The slanted profile swept along the path of #24492's last run, 1 mm above the profile's top
+/// at y = -97, z = 262: along +x from x = -233.719 to x = -204, drawn as one line or (`split`)
+/// as the 7.719 mm lead SolidCraft's sweep along edges adds before a corner and the 22 mm edge
+/// after it, then a quarter circle of radius 10 about (-204, -87, 262) as a rational B-spline (so
+/// the path is no chain of lines and arcs and takes the curve sweep). Then what lies behind the
+/// corner's mitre is taken away: the plane through the corner (-226, -97, 262) and the ends of
+/// the slanted wall's measured trim, (-233, -90, 258.7) and (-223, -100, 248.7), which crosses
+/// that wall across the split's joint at x = -226.
+fn slanted_sweep_cut_back(split: bool) -> Body {
+    let (y, z) = (-97.0, 262.0);
+    let quarter = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [-204.0, y, z, 1.0],
+            [-194.0, y, z, std::f64::consts::FRAC_1_SQRT_2],
+            [-194.0, y + 10.0, z, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let mut path = if split {
+        vec![
+            line([-233.719, y, z], [-226.0, y, z]),
+            line([-226.0, y, z], [-204.0, y, z]),
+        ]
+    } else {
+        vec![line([-233.719, y, z], [-204.0, y, z])]
+    };
+    path.push(quarter);
+    let (tool, _, route) =
+        sweep_placed(&slanted_profile(), &path, SweepFrame::Follow, true).unwrap();
+    assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
+    // the mitre plane: through the corner c, spanned by e1 and e2 (unit, square to each other)
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let c = [-226.0, y, z];
+    let (p1, p2) = ([-233.0, -90.0, 258.7], [-223.0, -100.0, 248.7]);
+    let normal = unit(cross(sub(p2, p1), sub(c, p1)));
+    let e1 = unit(sub(p2, p1));
+    let e2 = cross(normal, e1);
+    let at = |s: f64, t: f64| {
+        [
+            c[0] + s * e1[0] + t * e2[0],
+            c[1] + s * e1[1] + t * e2[1],
+            c[2] + s * e1[2] + t * e2[2],
+        ]
+    };
+    // towards the side of the plane the path starts on
+    let to_start = sub([-233.719, y, z], c);
+    let side = normal[0] * to_start[0] + normal[1] * to_start[1] + normal[2] * to_start[2];
+    let behind = extrude(
+        &polygon(&[
+            at(-100.0, -100.0),
+            at(100.0, -100.0),
+            at(100.0, 100.0),
+            at(-100.0, 100.0),
+        ]),
+        normal.map(|n| n * side.signum()),
+        100.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(tool, behind, solidcore_ops::boolean::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// #24492: a path's run of collinear lines sweeps as one line. The curve sweep joins its path
+/// with one knot span per piece, so a 7.719 mm line and a 22 mm line in a row swept walls whose
+/// parameter speed jumped 2.85 times at the hidden knot: smooth in space, creased in their own
+/// UV. The mitre crosses the crease at x = -226; on the top face (z = 261) its trim ended on the
+/// crease with a near-kink there, and SMLib's check refused it (test 13, a radius of curvature of
+/// 1.8e-5 against 1e-4). In SolidCraft the same crease refused the slanted wall's trim.
+///
+/// Split or not, the path is the same line and arc, so both are the same solid, and that solid
+/// is known in closed form. The profile (area A = 27 x 12.3 - 50 = 282.1, its centroid at
+/// yc = (332.1 (-103.5) - 50 (-280 / 3)) / A) lies wholly at y < -89.281, so the mitre
+/// x + y = -323 cuts every point of it on the straight part, taking a length of -89.281 - y
+/// there. By Pappus: V = A (29.719 + (pi / 2)(-87 - yc) - (-89.281 - yc)). The faces are the
+/// profile's six sides along the line and along the arc, the mitre and the end cap (14); the
+/// edges are the mitre's, the joint section's and the end cap's six each and the six sides'
+/// two lengthwise edges each (30); the vertices are the three sections' six each (18).
+#[test]
+fn a_run_of_collinear_path_lines_sweeps_as_one_line() {
+    rig_fixes();
+    let area = 27.0 * 12.3 - 50.0;
+    let yc = (332.1 * -103.5 - 50.0 * (-280.0 / 3.0)) / area;
+    let volume = area * (29.719 + FRAC_PI_2 * (-87.0 - yc) - (-89.281 - yc));
+    for split in [true, false] {
+        let body = slanted_sweep_cut_back(split);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "split {split}: {report}");
+        let v = body.volume(1e-12).unwrap();
+        assert!(rel(v, volume) < 1e-9, "split {split}: {v} against {volume}");
+        assert_eq!(body.counts().unwrap(), [14, 30, 18], "split {split}");
+    }
 }
 
 /// The faces of a 10 mm box named by record index through its `Order`: the plane z = 5 (its
@@ -1528,7 +2126,7 @@ fn assert_slot_rims(sheet: &Body, rims: &[usize]) {
                 .unwrap()
                 .unwrap();
             let (da, db) = (a - c, b - c);
-            angles[j] += (turn * da.cross(db).z.atan2(da.dot(db))).rem_euclid(TAU);
+            angles[j] += (turn * det::atan2(da.cross(db).z, da.dot(db))).rem_euclid(TAU);
         }
     }
     assert_eq!(rims.len(), 8);
@@ -1694,6 +2292,42 @@ fn a_loft_s_hostile_ends_are_refused() {
     assert!(refused(&beside, [LoftEnd::Free, square_end(1.0)]));
 }
 
+/// The side of its section's plane an apex rises to, `true` along the plane's normal: either
+/// side of the plane z = 5, and of the same plane turned over. An apex in the plane, within
+/// `APEX_OFF_PLANE` of it, or not finite is refused, and so is any apex of a plane whose axes
+/// are parallel.
+#[test]
+fn an_apex_rises_to_the_side_of_its_sections_plane_it_is_proved_on() {
+    use solidcore_ops::sweep::{apex_above, APEX_OFF_PLANE};
+    use solidcore_record::{Plane, Vec3};
+    let plane = Plane {
+        origin: Vec3::new(1.0, 2.0, 5.0),
+        ..Plane::XY
+    };
+    let over = Plane {
+        y: Vec3::new(0.0, -1.0, 0.0),
+        ..plane
+    };
+    assert_eq!(apex_above(&plane, Vec3::new(4.0, -3.0, 15.0)), Ok(true));
+    assert_eq!(apex_above(&plane, Vec3::new(4.0, -3.0, -15.0)), Ok(false));
+    assert_eq!(apex_above(&over, Vec3::new(4.0, -3.0, 15.0)), Ok(false));
+    for apex in [
+        Vec3::new(4.0, -3.0, 5.0),
+        Vec3::new(4.0, -3.0, 5.0 + APEX_OFF_PLANE / 2.0),
+        Vec3::new(4.0, -3.0, f64::NAN),
+    ] {
+        assert_eq!(apex_above(&plane, apex), Err(Error::Argument), "{apex:?}");
+    }
+    let flat = Plane {
+        y: Vec3::new(1.0, 0.0, 0.0),
+        ..plane
+    };
+    assert_eq!(
+        apex_above(&flat, Vec3::new(4.0, -3.0, 15.0)),
+        Err(Error::Argument)
+    );
+}
+
 /// A loft to a point through a station that bulges out (the base square again, half way up):
 /// a closed solid fuller than the pyramid (200) and inside the prism over the base (600). Rows of
 /// different counts, an apex in the base's plane, a single row, and parameters that do not run
@@ -1779,7 +2413,7 @@ fn loft_to_point_through_corners_of_different_weights_stitch() {
 /// by 1e-15 to 1e-14 and `from_record` refused it).
 #[test]
 fn a_swept_circle_s_record_opens_again() {
-    let (s, c) = 15f64.to_radians().sin_cos();
+    let (s, c) = det::sin_cos(15f64.to_radians());
     let mut failed = Vec::new();
     for (r, start, dir) in [
         (1.0, [0.0, 0.0, 0.0], [c, s, 0.0]),
@@ -1907,6 +2541,33 @@ fn a_curved_section_lofts_to_a_point_as_a_cone() {
     assert!(rel(half.volume(1e-8).unwrap(), 125.0 * PI / 3.0) < 1e-7);
 }
 
+/// A loft to a point with a tangent tip is a dome: its sections are the base scaled about the
+/// apex's foot by sqrt(1 - (z / h)^2), so its volume is 2/3 of the base's area times the height.
+/// A circle of radius 5 to a point 5 above its centre is the hemisphere, 2/3 pi 5^3, a wall on
+/// each half; a half disc's line gets a curved wall too; a square of side 10 to a point 6 up is
+/// 2/3 x 100 x 6 = 400, over its centre, off it, and beside the square. An apex in the base's
+/// plane is refused, as the pointed loft refuses it.
+#[test]
+fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
+    rig_fixes();
+    let dome = loft_to_point_tangent(&halves(), [0.0, 0.0, 5.0]).unwrap();
+    assert_eq!(faces(&dome), 3, "the base and two walls");
+    assert!(rel(dome.volume(1e-8).unwrap(), 2.0 / 3.0 * PI * 125.0) < 1e-7);
+    let half = loft_to_point_tangent(&half_disc(), [0.0, 0.0, 5.0]).unwrap();
+    assert_eq!(faces(&half), 4, "the base and three walls");
+    assert!(rel(half.volume(1e-8).unwrap(), PI * 125.0 / 3.0) < 1e-7);
+    let base = square(0.0, 0.0, 10.0, 0.0);
+    for apex in [[5.0, 5.0, 6.0], [8.0, 3.0, 6.0], [14.0, 5.0, -6.0]] {
+        let b = loft_to_point_tangent(&base, apex).unwrap();
+        assert_eq!(faces(&b), 5, "the base and four walls, to {apex:?}");
+        assert!(rel(b.volume(1e-8).unwrap(), 400.0) < 1e-7, "to {apex:?}");
+    }
+    assert_eq!(
+        loft_to_point_tangent(&base, [5.0, 5.0, 0.0]).err(),
+        Some(Error::Argument)
+    );
+}
+
 /// A tapered duct of squares lofts with flat sides: six faces, every one a plane (the skin would
 /// make the sides bilinear B-spline surfaces), and the frustum's volume.
 #[test]
@@ -1929,6 +2590,132 @@ fn a_loft_of_two_squares_has_planar_sides() {
         "every face a plane"
     );
     assert!(rel(b.volume(1e-8).unwrap(), 7000.0 / 3.0) < 1e-9);
+}
+
+/// The flanged sections of #11759, on the planes x = `X`, half as wide as `W` and 4.8 high: a
+/// line along the bottom and up the right, a quadratic Bézier over the top through (0, 3.4),
+/// and a line down the left. The skin's chord-length parameters across them follow the jump
+/// from 32 to 50.8 wide, so the control points of every line straight along x (the top's
+/// middle, the lines' middles) go 0, ~9, ~5, 12.6: the net turns back on itself by 180°
+/// inside a face, though x grows all the way along the loft, and SMLib's check refused it
+/// (`Bad NonMonotonic CPts`). The net refined across the sections no longer turns back.
+#[test]
+fn a_loft_whose_net_turns_back_across_uneven_sections_is_valid() {
+    const X: [f64; 4] = [0.0, 6.182971801232, 9.715335, 12.617678882943];
+    const W: [f64; 4] = [12.354, 16.0, 25.4, 25.4];
+    rig_fixes();
+    let section = |x: f64, w: f64| {
+        let p = |y: f64, z: f64| [x, y, z];
+        vec![
+            line(p(-w, -2.4), p(w, -2.4)),
+            line(p(w, -2.4), p(w, 2.4)),
+            Curve::Nurbs {
+                degree: 2,
+                points: [p(w, 2.4), p(0.0, 3.4), p(-w, 2.4)]
+                    .map(|[x, y, z]| [x, y, z, 1.0])
+                    .to_vec(),
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            line(p(-w, 2.4), p(-w, -2.4)),
+        ]
+    };
+    let sections: Vec<Vec<Curve>> = X.iter().zip(W).map(|(&x, w)| section(x, w)).collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// The sections of tangency-labs/solidcore#3457 on the planes x = 0, 100, 200 and 300, each
+/// in the sketch frame (y, z): a circle of radius 40, an upright ellipse (half axes 25 across,
+/// 80 up), a flat slot (arc centres at y = -50 and 50, width 70) and a small upright ellipse
+/// (10 across, 30 up), each ellipse as four conic quarters. They are matched as SolidCraft
+/// matches them ([`match_loft_sections`]): every section in four segments, the slot's corners
+/// paired with the ellipses' quarter points, and lofted cubic across them. One interior row
+/// of the skin's control net, along the sections, turned back on itself, though no line
+/// across the sections did, so the net was not refined and SMLib's check refused it
+/// (`Bad NonMonotonic CPts`). The net refined across the sections no longer turns back.
+///
+/// The skin takes each section's four segments as one unit of its parameter each. A quarter
+/// circle or a quarter ellipse is one rational quadratic span, a line one span, and the
+/// slot's half circles two spans each (a half circle is no single rational quadratic span
+/// with positive weights), so the slot's arcs, its second and fourth segments, break at their
+/// middles, 1 1/2 and 3 1/2, besides the four joints. The
+/// union of the breaks is six spans round every section, joined G1 and not more, and the
+/// skin's faces are split there: six side faces and the two caps, 8 faces, 18 edges (six
+/// seams and six rim edges at each cap) and 12 vertices (six on each cap).
+#[test]
+fn a_loft_from_a_circle_through_upright_ellipses_and_a_flat_slot_is_valid() {
+    use solidcore_ops::sweep::{match_loft_sections, LoftSection};
+    use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
+
+    rig_fixes();
+    let v = Vec2::new;
+    let plane = |x: f64| Plane {
+        origin: Vec3::new(x, 0.0, 0.0),
+        x: Vec3::new(0.0, 1.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    // The ellipse of half axes `across` and `up` from its top, counter-clockwise, in four
+    // conic quarters (each with its corner as the apex, weight 1 / sqrt 2).
+    let ellipse = |up: f64, across: f64| {
+        let q = [v(0.0, up), v(-across, 0.0), v(0.0, -up), v(across, 0.0)];
+        (0..4)
+            .map(|i| {
+                let (a, b) = (q[i], q[(i + 1) % 4]);
+                Seg2::Conic {
+                    a,
+                    apex: v(a.x + b.x, a.y + b.y),
+                    b,
+                    w: std::f64::consts::FRAC_1_SQRT_2,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let slot = vec![
+        Seg2::Line {
+            a: v(-50.0, -35.0),
+            b: v(50.0, -35.0),
+        },
+        Seg2::Arc {
+            center: v(50.0, 0.0),
+            radius: 35.0,
+            start: -FRAC_PI_2,
+            sweep: PI,
+        },
+        Seg2::Line {
+            a: v(50.0, 35.0),
+            b: v(-50.0, 35.0),
+        },
+        Seg2::Arc {
+            center: v(-50.0, 0.0),
+            radius: 35.0,
+            start: FRAC_PI_2,
+            sweep: PI,
+        },
+    ];
+    let given = [
+        (plane(0.0), Loop2::circle(v(0.0, 0.0), 40.0).segs),
+        (plane(100.0), ellipse(80.0, 25.0)),
+        (plane(200.0), slot),
+        (plane(300.0), ellipse(30.0, 10.0)),
+    ]
+    .map(|(plane, segs)| LoftSection { plane, segs });
+    let matched = match_loft_sections(&given, 64).unwrap().unwrap();
+    let sections: Vec<Vec<Curve>> = matched
+        .iter()
+        .zip(&given)
+        .map(|(m, g)| {
+            m.segs
+                .iter()
+                .map(|s| Curve::from_seg2(s, &g.plane).unwrap())
+                .collect()
+        })
+        .collect();
+    assert!(sections.iter().all(|s| s.len() == 4));
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
 }
 
 /// The profile of #22184 placed by `p`: a cubic Bézier from (-30, -20) to (30, 15) through
@@ -1963,7 +2750,7 @@ fn bezier_profile(p: impl Fn(f64, f64) -> [f64; 3], leg: [f64; 2]) -> Vec<Curve>
 /// of curvature falls to 1.2e-4 mm there.
 fn sharp_leg() -> [f64; 2] {
     let ang = 225.0_f64.to_radians();
-    [30.0 + 0.05 * ang.cos(), 15.0 + 0.05 * ang.sin()]
+    [30.0 + 0.05 * det::cos(ang), 15.0 + 0.05 * det::sin(ang)]
 }
 
 /// A profile whose cubic Bézier turns sharply at its end (#22184), extruded 10 mm: a closed
@@ -2126,4 +2913,760 @@ fn a_profile_bezier_that_turns_sharply_at_its_end_cuts_through_its_plate() {
     assert!(cut.check(CheckLevel::All).unwrap().is_valid());
     let v = cut.volume(1e-10).unwrap();
     assert!((v - 12880.7424621202).abs() <= 1e-6, "{v}");
+}
+
+/// A closed `2a` x `2b` rounded rectangle (corner radius `r`) about the origin in z = 0, from
+/// the middle of its bottom line.
+fn rounded_rectangle(a: f64, b: f64, r: f64) -> Vec<Curve> {
+    let arc = |c: [f64; 3], reference: [f64; 3]| Curve::Arc {
+        center: c,
+        axis: Z,
+        reference,
+        radius: r,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let (x, y) = (a - r, b - r);
+    vec![
+        line([0.0, -b, 0.0], [x, -b, 0.0]),
+        arc([x, -y, 0.0], [0.0, -1.0, 0.0]),
+        line([a, -y, 0.0], [a, y, 0.0]),
+        arc([x, y, 0.0], [1.0, 0.0, 0.0]),
+        line([x, b, 0.0], [-x, b, 0.0]),
+        arc([-x, y, 0.0], [0.0, 1.0, 0.0]),
+        line([-a, y, 0.0], [-a, -y, 0.0]),
+        arc([-x, -y, 0.0], [-1.0, 0.0, 0.0]),
+        line([-x, -b, 0.0], [0.0, -b, 0.0]),
+    ]
+}
+
+/// A `2w` x `h` rectangle in the plane x = 0 standing on z = 0, centred on y = `y`.
+fn across(y: f64, w: f64, h: f64) -> Vec<Curve> {
+    polygon(&[
+        [0.0, y - w, 0.0],
+        [0.0, y + w, 0.0],
+        [0.0, y + w, h],
+        [0.0, y - w, h],
+    ])
+}
+
+/// A closed sweep's solid: exact (relative 1e-9) and valid, and the route it took.
+fn closed_sweep(name: &str, profile: &[Curve], path: &[Curve], want: f64) -> (Body, SweepRoute) {
+    let (b, _, route) = sweep_placed(profile, path, SweepFrame::Follow, true)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let got = b.volume(1e-8).unwrap();
+    assert!(rel(got, want) < 1e-9, "{name}: volume {got} vs {want}");
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "{name}: valid"
+    );
+    (b, route)
+}
+
+/// A 4 x 1 rectangle swept round a closed 40 x 20 rounded rectangle of corner radius 2,
+/// 2 each side of the path, so its inner edge lies on the corner arcs' centres: at each corner
+/// the inner wall closes to that edge (zero inner radius) and the walls either side end on
+/// it. A solid of the profile's area times the path's length (Pappus: the centroid on the
+/// path), `4 (2 (40 - 4) + 2 (20 - 4) + 4 pi)`, with the walls of the 4 profile edges along
+/// the 9 pieces less the 4 corners' inner walls: 32 faces. Its neighbours: inner radius 1e-6
+/// either way, the outside one still a solid; 0.1 past the centres the inner wall turns back
+/// through itself, and the sweep is refused with that reach and the corner radius.
+#[test]
+fn a_closed_sweep_whose_inner_edge_lies_on_the_corner_centres_is_a_solid() {
+    rig_fixes();
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    let length = 2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI;
+    let (b, route) = closed_sweep(
+        "on the centres",
+        &across(-10.0, 2.0, 1.0),
+        &path,
+        4.0 * length,
+    );
+    assert_eq!(route, SweepRoute::Segments);
+    assert!(rel(4.0 * length, 466.265_48) < 1e-8);
+    assert_eq!(faces(&b), 32);
+    for w in [1.9, 1.999_999] {
+        let want = 2.0 * w * length;
+        closed_sweep(
+            &format!("half width {w}"),
+            &across(-10.0, w, 1.0),
+            &path,
+            want,
+        );
+    }
+    let past = sweep_placed(&across(-10.0, 2.1, 1.0), &path, SweepFrame::Follow, true);
+    past_corner(&past, 1, 2.1, 2.0);
+}
+
+/// Corner radii 0.5 to 5 with the profile's inner edge on the corner centres (half width the
+/// corner radius, height 1): `2 r L` with `L = 2 (40 - 2 r) + 2 (20 - 2 r) + 2 pi r`.
+#[test]
+fn closed_sweeps_to_the_corner_centres_at_every_corner_radius_are_solids() {
+    rig_fixes();
+    for r in [0.5, 1.0, 3.0, 5.0] {
+        let length = 2.0 * (40.0 - 2.0 * r) + 2.0 * (20.0 - 2.0 * r) + TAU * r;
+        let path = rounded_rectangle(20.0, 10.0, r);
+        closed_sweep(
+            &format!("radius {r}"),
+            &across(-10.0, r, 1.0),
+            &path,
+            2.0 * r * length,
+        );
+    }
+}
+
+/// A 4 x 1 profile whose two outer corners are rounded (radius `p` = 0.25), its inner edge on
+/// the corner centres of the rounded rectangle above. Along the lines it sweeps its area
+/// `A = 4 - 2 (1 - pi/4) p^2`, round the 4 quarter corners (one turn in all) its first moment
+/// about the corner centres: the rectangle's `4 * 2 = 8` less each spandrel's, the spandrel's
+/// area times 4 (its outer side) less its moment about that side, `p^3 (5/6 - pi/4)` (the
+/// square's `p^3 / 2` less the quarter disc's `(pi p^2 / 4) (p - 4 p / (3 pi))`).
+#[test]
+fn closed_sweep_of_a_profile_with_rounded_corners_to_the_corner_centres_is_a_solid() {
+    rig_fixes();
+    let p = 0.25;
+    let (y0, y1, h) = (-8.0, -12.0, 1.0);
+    // inner edge at y = -8 (the centres), outer at y = -12 with its corners rounded
+    let fillet = |c: [f64; 3], reference: [f64; 3]| Curve::Arc {
+        center: c,
+        axis: [1.0, 0.0, 0.0],
+        reference,
+        radius: p,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let profile = vec![
+        line([0.0, y0, 0.0], [0.0, y0, h]),
+        line([0.0, y0, h], [0.0, y1 + p, h]),
+        fillet([0.0, y1 + p, h - p], [0.0, 0.0, 1.0]),
+        line([0.0, y1, h - p], [0.0, y1, p]),
+        fillet([0.0, y1 + p, p], [0.0, -1.0, 0.0]),
+        line([0.0, y1 + p, 0.0], [0.0, y0, 0.0]),
+    ];
+    let spandrel = (1.0 - PI / 4.0) * p * p;
+    let area = 4.0 * h - 2.0 * spandrel;
+    let moment = 4.0 * h * 2.0 - 2.0 * (spandrel * 4.0 - p * p * p * (5.0 / 6.0 - PI / 4.0));
+    let lines = 2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0);
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    closed_sweep(
+        "rounded profile",
+        &profile,
+        &path,
+        area * lines + TAU * moment,
+    );
+}
+
+/// Other closed paths with the profile's inner edge on the arcs' centres: a circle of radius 3
+/// (whole, and in two halves) and an equilateral triangle of side 10 rounded by radius 2 (its
+/// three arcs turning a third of a turn each). A `2 r` x 1 rectangle: along the lines its area
+/// `2 r`, round the arcs (one turn in all) its moment `2 r^2` about the centres.
+#[test]
+fn closed_sweeps_round_circles_and_rounded_polygons_to_the_centres_are_solids() {
+    rig_fixes();
+    let r = 3.0;
+    let profile = across(-r, r, 1.0);
+    let half = |reference: [f64; 3]| Curve::Arc {
+        center: [0.0; 3],
+        axis: Z,
+        reference,
+        radius: r,
+        start: 0.0,
+        end: PI,
+    };
+    let whole = [circle([0.0; 3], Z, [0.0, -1.0, 0.0], r)];
+    closed_sweep("circle", &profile, &whole, TAU * 2.0 * r * r);
+    let halves = [half([0.0, -1.0, 0.0]), half([0.0, 1.0, 0.0])];
+    closed_sweep("two halves", &profile, &halves, TAU * 2.0 * r * r);
+
+    // The triangle's corners (0, 0), (s, 0), (s/2, s sqrt 3 / 2), the path r outside it from
+    // the middle of its bottom side.
+    let (s, r) = (10.0, 2.0);
+    let corner = [[0.0, 0.0], [s, 0.0], [s / 2.0, s * 3f64.sqrt() / 2.0]];
+    let out = |i: usize, deg: f64| {
+        let (c, t) = (corner[i % 3], deg.to_radians());
+        [c[0] + r * det::cos(t), c[1] + r * det::sin(t), 0.0]
+    };
+    let turn = |i: usize, deg: f64| Curve::Arc {
+        center: [corner[i][0], corner[i][1], 0.0],
+        axis: Z,
+        reference: [det::cos(deg.to_radians()), det::sin(deg.to_radians()), 0.0],
+        radius: r,
+        start: 0.0,
+        end: TAU / 3.0,
+    };
+    let path = vec![
+        line([s / 2.0, -r, 0.0], out(1, -90.0)),
+        turn(1, -90.0),
+        line(out(1, 30.0), out(2, 30.0)),
+        turn(2, 30.0),
+        line(out(2, 150.0), out(0, 150.0)),
+        turn(0, 150.0),
+        line(out(0, 270.0), [s / 2.0, -r, 0.0]),
+    ];
+    let profile = polygon(&[
+        [s / 2.0, -2.0 * r, 0.0],
+        [s / 2.0, 0.0, 0.0],
+        [s / 2.0, 0.0, 1.0],
+        [s / 2.0, -2.0 * r, 1.0],
+    ]);
+    closed_sweep(
+        "rounded triangle",
+        &profile,
+        &path,
+        2.0 * r * 3.0 * s + TAU * 2.0 * r * r,
+    );
+}
+
+/// The profile with a 2 x 0.5 hole about the path, round the same rounded rectangle: each
+/// loop sweeps a tube closing on itself, and the hole's is taken from the outline's. Its area
+/// `4 - 1` times the path's length (both loops' centroids on the path).
+#[test]
+fn a_ring_swept_round_a_closed_path_to_the_corner_centres_is_a_solid() {
+    rig_fixes();
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    let length = 2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI;
+    let mut profile = across(-10.0, 2.0, 1.0);
+    profile.extend(polygon(&[
+        [0.0, -11.0, 0.25],
+        [0.0, -11.0, 0.75],
+        [0.0, -9.0, 0.75],
+        [0.0, -9.0, 0.25],
+    ]));
+    let (_, route) = closed_sweep("ring", &profile, &path, 3.0 * length);
+    assert_eq!(route, SweepRoute::Segments);
+}
+
+/// tangency-labs/solidcore#3382: a rectangle, 2 to 5 from an axis and 4 along it, turned about
+/// that axis by a partial angle `theta`. Each of its two flat ring faces has the area
+/// `theta / 2 * (5^2 - 2^2)`, and each of their pcurves is the exact drop of its edge: a line's
+/// is of degree 1, an arc's the rational quadratic of the arc. Main fitted the far arc of one
+/// ring face where a control point of its surface of revolution lay outside the face's plane
+/// (120, 135, 240 and 300 degrees, 2 and 4 radians); that fit is a cubic of 73 to 193 control
+/// points, and the face's area estimate was off by 1.7e-7 to 1.1e-6 relative. The other angles
+/// keep every control point inside (30, 45, 60, 90, 180 and 270 degrees). Both about the y axis
+/// through the origin and about an axis of length 3 along (1, 2, 2) through (1000, -200, 50).
+/// The body has one shell, six faces (two rings, two walls, two end caps), twelve edges and
+/// eight vertices, and checks valid.
+///
+/// The area is the integrator's estimate held to `accuracy`, not a proved bound
+/// (`MassPropertiesEstimate`); the exact drops read within 4e-14 and the fits beyond 1e-7, so
+/// 1e-10 tells them apart, and the pcurves' degree is the check that does not rest on it.
+#[test]
+fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
+    use solidcore_record::brep::{Curve2, Loop};
+    rig_fixes();
+    let s5 = 5.0_f64.sqrt();
+    // (base point, axis, unit direction from the axis to the profile)
+    let places: [([f64; 3], [f64; 3], [f64; 3]); 2] = [
+        ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        (
+            [1.0e3, -2.0e2, 5.0e1],
+            [1.0, 2.0, 2.0],
+            [2.0 / s5, -1.0 / s5, 0.0],
+        ),
+    ];
+    let accuracy = 1e-10;
+    let degrees = [
+        30.0_f64, 45.0, 60.0, 90.0, 120.0, 135.0, 180.0, 240.0, 270.0, 300.0,
+    ];
+    for (base, axis, out) in places {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let along = axis.map(|a| a / len);
+        let at = |r: f64, h: f64| [0, 1, 2].map(|i| base[i] + r * out[i] + h * along[i]);
+        let profile = polygon(&[at(2.0, 0.0), at(5.0, 0.0), at(5.0, 4.0), at(2.0, 4.0)]);
+        for theta in degrees.map(f64::to_radians).into_iter().chain([2.0, 4.0]) {
+            let case = format!("base {base:?}, theta {theta}");
+            let body = revolve(&profile, base, axis, theta, true)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(body.counts().unwrap(), [6, 12, 8], "{case}");
+            let (record, order) = body.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1, "{case}");
+            let exact = theta / 2.0 * (25.0 - 4.0);
+            let mut rings = 0;
+            for f in 0..record.faces.len() {
+                let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
+                    continue;
+                };
+                let across: f64 = (0..3).map(|i| n.value[i] * along[i]).sum();
+                if across.abs() < 0.5 {
+                    continue; // an end cap
+                }
+                rings += 1;
+                for ring in &record.faces[f].loops {
+                    let Loop::Edges { edges } = ring else {
+                        panic!("{case}, face {f}: a vertex loop");
+                    };
+                    for e in edges {
+                        let (exact_drop, what) = match &e.pcurve {
+                            Curve2::Spline { knots, points } => {
+                                (knots.len() == points.len() + 2, "spline")
+                            }
+                            Curve2::RationalSpline { knots, homogeneous } => {
+                                let degree = knots.len() - homogeneous.len() - 1;
+                                (degree == 1 || degree == 2, "rational spline")
+                            }
+                        };
+                        assert!(
+                            exact_drop,
+                            "{case}, face {f}, edge {}: its pcurve is a fitted {what}",
+                            e.edge
+                        );
+                    }
+                }
+                let area = body.face_centroid(&order, f, accuracy).unwrap().area;
+                assert!(
+                    (area - exact).abs() <= accuracy * exact,
+                    "{case}, face {f}: area {area}, exact {exact}, off by {:e}",
+                    (area - exact) / exact
+                );
+            }
+            assert_eq!(rings, 2, "{case}");
+        }
+    }
+}
+
+/// The closed outline of a centred 45 x 26.6 rectangle with R3 corners in z = 90, from
+/// (-19.5, -13.3) along its front edge in +x (tangency-labs/solidcore#3294).
+fn r3_perimeter() -> Vec<Curve> {
+    let z = 90.0;
+    let arc = |x: f64, y: f64, reference: [f64; 3]| Curve::Arc {
+        center: [x, y, z],
+        axis: Z,
+        reference,
+        radius: 3.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    vec![
+        line([-19.5, -13.3, z], [19.5, -13.3, z]),
+        arc(19.5, -10.3, [0.0, -1.0, 0.0]),
+        line([22.5, -10.3, z], [22.5, 10.3, z]),
+        arc(19.5, 10.3, [1.0, 0.0, 0.0]),
+        line([19.5, 13.3, z], [-19.5, 13.3, z]),
+        arc(-19.5, 10.3, [0.0, 1.0, 0.0]),
+        line([-22.5, 10.3, z], [-22.5, -10.3, z]),
+        arc(-19.5, -10.3, [-1.0, 0.0, 0.0]),
+    ]
+}
+
+/// The section of tangency-labs/solidcore#3294 in the plane x = -19.5, its (y, z) corners: it
+/// starts on the path at y = -13.3 and reaches in to y = -9.7, 3.6 from the path.
+fn r3_lip() -> Vec<Curve> {
+    let yz = [
+        [-13.3, 90.0],
+        [-9.7, 90.0],
+        [-11.3, 88.4],
+        [-11.3, 87.2],
+        [-9.7, 87.2],
+        [-9.7, 86.4],
+        [-13.3, 82.8],
+    ];
+    polygon(&yz.map(|[y, z]| [-19.5, y, z]))
+}
+
+/// The refusal of a section reaching `reach` in from the path round its arc `piece` of
+/// `radius` (to 1e-12, the reach and radius computed from the inputs' doubles).
+fn past_corner(
+    got: &Result<(Body, [Affine; 3], SweepRoute), Error>,
+    piece: usize,
+    reach: f64,
+    radius: f64,
+) {
+    match got {
+        Err(Error::SectionPastCorner {
+            piece: p,
+            reach: d,
+            radius: r,
+        }) => {
+            assert_eq!(*p, piece, "the arc");
+            assert!((d - reach).abs() < 1e-12, "reach {d} vs {reach}");
+            assert!((r - radius).abs() < 1e-12, "radius {r} vs {radius}");
+        }
+        _ => panic!("want refused past arc {piece}: {}", built(got)),
+    }
+}
+
+/// What a sweep gave, for a failing assertion.
+fn built(got: &Result<(Body, [Affine; 3], SweepRoute), Error>) -> String {
+    match got {
+        Ok((b, _, route)) => format!(
+            "built by {route:?}, volume {}, check valid {}",
+            b.volume(1e-8).unwrap(),
+            b.check(CheckLevel::All).unwrap().is_valid()
+        ),
+        Err(e) => format!("refused: {e:?}"),
+    }
+}
+
+/// A section reaching further in than a corner of its closed path is round
+/// (tangency-labs/solidcore#3294: 3.6 in, R3 corners; tangency-labs/solidcraft#23824: a
+/// rectangle 2.1 or 3 each side of a path with R2 corners). Round each corner the section's
+/// part past the corner's centre turns back through the walls beside it: no solid, so the
+/// sweep is refused, also by the curve sweep alone (SolidCraft's route round a closed path).
+#[test]
+fn a_section_reaching_past_a_closed_paths_corner_centres_is_refused() {
+    rig_fixes();
+    let got = sweep_placed(&r3_lip(), &r3_perimeter(), SweepFrame::Follow, true);
+    past_corner(&got, 1, 3.6, 3.0);
+    let got = curve_sweep(
+        &r3_lip(),
+        &r3_perimeter(),
+        SweepFrame::Follow,
+        true,
+        Contract::Closed,
+    )
+    .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    past_corner(&got, 1, 3.6, 3.0);
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    for w in [2.1, 3.0] {
+        let got = sweep_placed(&across(-10.0, w, 1.0), &path, SweepFrame::Follow, true);
+        past_corner(&got, 1, w, 2.0);
+    }
+}
+
+/// An open path of a line, an R2 quarter turn and a line, a `2w` x 1 rectangle centred on it:
+/// with `w` = 2.1 its inner side passes the corner's centre and the sweep is refused; with
+/// `w` = 1.9 it is the solid of the profile's area times the path's length (Pappus),
+/// `2 w (10 + pi + 18)`.
+#[test]
+fn an_open_sweep_whose_section_reaches_past_a_corner_centre_is_refused() {
+    rig_fixes();
+    let path = [
+        line([0.0, -10.0, 0.0], [10.0, -10.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, -8.0, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 2.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line([12.0, -8.0, 0.0], [12.0, 10.0, 0.0]),
+    ];
+    let got = sweep_placed(&across(-10.0, 2.1, 1.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.1, 2.0);
+    let (b, _, route) = sweep_placed(&across(-10.0, 1.9, 1.0), &path, SweepFrame::Follow, true)
+        .expect("half width 1.9 builds");
+    assert_eq!(route, SweepRoute::Segments);
+    let want = 2.0 * 1.9 * (28.0 + PI);
+    let got = b.volume(1e-8).unwrap();
+    assert!(rel(got, want) < 1e-9, "volume {got} vs {want}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the 4 profile edges' walls along the 3 pieces and the 2 caps; the profile's 4 edges at
+    // the 4 sections and 4 rails along each piece; its 4 corners at the 4 sections
+    assert_eq!(b.counts().unwrap(), [14, 28, 16]);
+    let got = curve_sweep(
+        &across(-10.0, 2.1, 1.0),
+        &path,
+        SweepFrame::Follow,
+        true,
+        Contract::Closed,
+    )
+    .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    past_corner(&got, 1, 2.1, 2.0);
+}
+
+/// Along an open path of a line, an R3 quarter turn, a line, an R1.5 quarter turn and a line,
+/// a 4 x 1 rectangle reaching 2 in passes the second turn's centre (by 0.5) and not the
+/// first's: refused at piece 3 after being carried round the first turn.
+#[test]
+fn a_section_carried_round_one_corner_is_refused_at_a_tighter_one() {
+    rig_fixes();
+    let quarter = |c: [f64; 3], reference: [f64; 3], radius: f64| Curve::Arc {
+        center: c,
+        axis: Z,
+        reference,
+        radius,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let path = [
+        line([0.0, -10.0, 0.0], [10.0, -10.0, 0.0]),
+        quarter([10.0, -7.0, 0.0], [0.0, -1.0, 0.0], 3.0),
+        line([13.0, -7.0, 0.0], [13.0, 5.0, 0.0]),
+        quarter([11.5, 5.0, 0.0], [1.0, 0.0, 0.0], 1.5),
+        line([11.5, 6.5, 0.0], [0.0, 6.5, 0.0]),
+    ];
+    let got = sweep_placed(&across(-10.0, 2.0, 1.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 3, 2.0, 1.5);
+}
+
+/// Round the R2 rounded rectangle: a disc of radius 2.5 centred on the path (a pipe, its
+/// furthest point inside the circle) is refused with reach 2.5; a section with two points past
+/// the centres, 2.5 and 2.2 in, is refused with the further, 2.5; a 2w x 1 rectangle with
+/// w = 2.000001, 1e-6 past the centres and so within the corner band (about 1.4e-5), is not
+/// refused for its reach. Round a circle in two halves (arcs about one axis, a revolve) a
+/// section wholly past the centre is not refused for its reach either.
+#[test]
+fn a_pipe_and_a_stepped_section_are_refused_with_their_furthest_reach() {
+    rig_fixes();
+    let path = rounded_rectangle(20.0, 10.0, 2.0);
+    let disc = [circle(
+        [0.0, -10.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        2.5,
+    )];
+    let got = sweep_placed(&disc, &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.5, 2.0);
+    let stepped = polygon(&[
+        [0.0, -10.0, 0.0],
+        [0.0, -7.5, 0.0],
+        [0.0, -7.8, 1.0],
+        [0.0, -10.0, 1.0],
+    ]);
+    let got = sweep_placed(&stepped, &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.5, 2.0);
+    let got = sweep_placed(
+        &across(-10.0, 2.000_001, 1.0),
+        &path,
+        SweepFrame::Follow,
+        true,
+    );
+    assert!(
+        !matches!(got, Err(Error::SectionPastCorner { .. })),
+        "{}",
+        built(&got)
+    );
+    let half = |reference: [f64; 3]| Curve::Arc {
+        center: [0.0; 3],
+        axis: Z,
+        reference,
+        radius: 3.0,
+        start: 0.0,
+        end: PI,
+    };
+    let halves = [half([0.0, -1.0, 0.0]), half([0.0, 1.0, 0.0])];
+    let beyond = polygon(&[
+        [0.0, 1.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 2.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ]);
+    let got = curve_sweep(&beyond, &halves, SweepFrame::Follow, true, Contract::Closed)
+        .map(|(b, placed)| (b, placed, SweepRoute::Curve(SweepFrame::Follow)));
+    assert!(
+        !matches!(got, Err(Error::SectionPastCorner { .. })),
+        "{}",
+        built(&got)
+    );
+}
+
+/// The lip of tangency-labs/solidcore#3294 round its perimeter, both moved by a million in x and
+/// y: still refused with reach 3.6 (to 1e-8, the coordinates' rounding) and radius 3.
+#[test]
+fn a_section_past_a_corner_far_from_the_origin_is_refused() {
+    rig_fixes();
+    let far = 1e6;
+    let moved = |c: &Curve| match c {
+        Curve::Line { start, end } => Curve::Line {
+            start: [start[0] + far, start[1] + far, start[2]],
+            end: [end[0] + far, end[1] + far, end[2]],
+        },
+        Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start,
+            end,
+        } => Curve::Arc {
+            center: [center[0] + far, center[1] + far, center[2]],
+            axis: *axis,
+            reference: *reference,
+            radius: *radius,
+            start: *start,
+            end: *end,
+        },
+        other @ Curve::Nurbs { .. } => panic!("not moved: {other:?}"),
+    };
+    let lip: Vec<Curve> = r3_lip().iter().map(moved).collect();
+    let path: Vec<Curve> = r3_perimeter().iter().map(moved).collect();
+    match sweep_placed(&lip, &path, SweepFrame::Follow, true) {
+        Err(Error::SectionPastCorner {
+            piece,
+            reach,
+            radius,
+        }) => {
+            assert_eq!(piece, 1);
+            assert!((reach - 3.6).abs() < 1e-8, "{reach}");
+            assert!((radius - 3.0).abs() < 1e-8, "{radius}");
+        }
+        got => panic!("{}", built(&got)),
+    }
+}
+
+/// The hexagon of tangency-labs/solidcraft#24712, circumradius 20 in the plane y = 0 (x, z),
+/// corners as the sketch solver left them (up to 1.4e-10 off the exact ones), or exact.
+fn hexagon_24712(exact: bool) -> [[f64; 3]; 6] {
+    let xz = if exact {
+        let s = 20.0 * (PI / 3.0).sin();
+        [
+            [s, -10.0],
+            [s, 10.0],
+            [0.0, 20.0],
+            [-s, 10.0],
+            [-s, -10.0],
+            [0.0, -20.0],
+        ]
+    } else {
+        [
+            [17.320508075768473, -10.00000000013016],
+            [17.320508075769897, 9.999999999991259],
+            [2.320731563091557e-11, 20.000000000133557],
+            [-17.320508075785835, 10.000000000098659],
+            [-17.320508075828922, -10.00000000002355],
+            [-6.130231604787143e-11, -20.00000000013283],
+        ]
+    };
+    xz.map(|[x, z]| [x, 0.0, z])
+}
+
+/// tangency-labs/solidcraft#24712: a hexagon of circumradius 20 with a hole of diameter 22,
+/// swept along a line of 15 in y, a quarter turn of radius 20 about x up to z = 20 and a line
+/// of 15 in z. The turn's axis, x through (0, 15, 20), touches the hexagon's top corner. With
+/// the corners the sketch solver left (that corner 1.3e-10 above the axis), as with exact
+/// ones, it is the solid of the profile's area times the way its centroid goes (Pappus):
+/// `A 30 + A (20 - zc) pi / 2`, the area and centroid from the corners (shoelace).
+/// The hexagon's 6 sides and the hole's circle sweep a wall along each of the 3 pieces, with
+/// the 2 caps 23 faces; the 7 profile edges at the 4 sections and a rail per profile vertex
+/// along each piece, but none round the turn for the corner on its axis, 28 + 20 = 48 edges;
+/// the 7 vertices at the 4 sections, the corner on the axis one vertex at both ends of the
+/// turn, 27.
+#[test]
+fn a_hexagon_touching_a_turns_axis_sweeps_along_line_turn_line() {
+    rig_fixes();
+    let path = line_turn_line_24712([0.0; 3]);
+    for exact in [true, false] {
+        let corners = hexagon_24712(exact);
+        let (mut twice_area, mut moment) = (0.0, 0.0);
+        for i in 0..6 {
+            let (a, b) = (corners[i], corners[(i + 1) % 6]);
+            let cross = a[0] * b[2] - b[0] * a[2];
+            twice_area += cross;
+            moment += cross * (a[2] + b[2]);
+        }
+        let hexagon = twice_area / 2.0;
+        let zc_hexagon = moment / (3.0 * twice_area);
+        let area = hexagon - PI * 121.0;
+        let zc = hexagon * zc_hexagon / area;
+        let want = area * 30.0 + area * (20.0 - zc) * FRAC_PI_2;
+        let mut profile = polygon(&corners);
+        profile.push(circle([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 11.0));
+        let got = sweep_placed(&profile, &path, SweepFrame::Follow, true);
+        let Ok((b, _, route)) = &got else {
+            panic!("exact corners {exact}: {}", built(&got));
+        };
+        assert_eq!(*route, SweepRoute::Segments, "exact corners {exact}");
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "exact corners {exact}: {check:?}");
+        assert_eq!(b.counts().unwrap(), [23, 48, 27], "exact corners {exact}");
+        let volume = b.volume(1e-10).unwrap();
+        assert!(
+            rel(volume, want) < 1e-9,
+            "exact corners {exact}: volume {volume} vs {want}"
+        );
+    }
+}
+
+/// The path of tangency-labs/solidcraft#24712 moved by `s`: a line of 15 in y, a quarter turn
+/// of radius 20 about x up to z = 20, a line of 15 in z.
+fn line_turn_line_24712(s: [f64; 3]) -> [Curve; 3] {
+    let at = |p: [f64; 3]| [p[0] + s[0], p[1] + s[1], p[2] + s[2]];
+    [
+        line(at([0.0, 0.0, 0.0]), at([0.0, 15.0, 0.0])),
+        Curve::Arc {
+            center: at([0.0, 15.0, 20.0]),
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 20.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line(at([0.0, 35.0, 20.0]), at([0.0, 35.0, 35.0])),
+    ]
+}
+
+/// tangency-labs/solidcraft#24712's case a million from the origin in x, y and z: the solver's
+/// corners (rounded there to 1.2e-10) still leave the top one off the turn's axis, and moving
+/// it onto the axis must close the cones there too: a valid solid with the counts the case has
+/// at the origin, 23 faces, 48 edges and 27 vertices.
+#[test]
+fn a_hexagon_touching_a_turns_axis_far_from_the_origin_sweeps() {
+    rig_fixes();
+    let s = [1e6; 3];
+    let corners = hexagon_24712(false).map(|c| [c[0] + s[0], c[1] + s[1], c[2] + s[2]]);
+    let mut profile = polygon(&corners);
+    profile.push(circle(s, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], 11.0));
+    let got = sweep_placed(&profile, &line_turn_line_24712(s), SweepFrame::Follow, true);
+    let Ok((b, _, route)) = &got else {
+        panic!("{}", built(&got));
+    };
+    assert_eq!(*route, SweepRoute::Segments);
+    let check = b.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check:?}");
+    assert_eq!(b.counts().unwrap(), [23, 48, 27]);
+}
+
+/// A 10 x (30 + d) rectangle in the plane y = 0, x from 0 to 10 and z from -10 to 20 + d,
+/// along tangency-labs/solidcraft#24712's path: its top side lies on the turn's axis and its
+/// sides x = 0 and x = 10 are square to the axis, so round the turn they sweep quarter discs
+/// (the plane the rotational sweep trims), each closing to its top corner on the axis. With
+/// d = 0 and d = 1.3e-10 (the top corners a hair past the axis, as a solver leaves them) a
+/// solid of the area times the way its centroid goes (Pappus), `A 30 + A (20 - zc) pi / 2`
+/// with `A = 10 (30 + d)` and `zc = 5 + d / 2`. The 4 sides' walls along the 3 pieces but
+/// none round the turn for the top side, with the 2 caps, 13 faces; the 4 sides at the 4
+/// sections, the top side one edge at both ends of the turn, and a rail per corner along each
+/// line and per bottom corner round the turn, 15 + 10 = 25 edges; the 4 corners at the 4
+/// sections, the top two one vertex at both ends of the turn, 14 vertices.
+#[test]
+fn a_side_square_to_a_turns_axis_ending_on_it_sweeps_a_quarter_disc() {
+    rig_fixes();
+    for d in [0.0, 1.3e-10] {
+        let top = 20.0 + d;
+        let profile = polygon(&[
+            [0.0, 0.0, -10.0],
+            [10.0, 0.0, -10.0],
+            [10.0, 0.0, top],
+            [0.0, 0.0, top],
+        ]);
+        let got = sweep_placed(
+            &profile,
+            &line_turn_line_24712([0.0; 3]),
+            SweepFrame::Follow,
+            true,
+        );
+        let Ok((b, _, route)) = &got else {
+            panic!("d {d}: {}", built(&got));
+        };
+        assert_eq!(*route, SweepRoute::Segments, "d {d}");
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "d {d}: {check:?}");
+        assert_eq!(b.counts().unwrap(), [13, 25, 14], "d {d}");
+        let area = 10.0 * (top + 10.0);
+        let zc = (top - 10.0) / 2.0;
+        let want = area * 30.0 + area * (20.0 - zc) * FRAC_PI_2;
+        let volume = b.volume(1e-10).unwrap();
+        assert!(rel(volume, want) < 1e-9, "d {d}: volume {volume} vs {want}");
+    }
+}
+
+/// Round the closed R2 rounded rectangle a 2w x 1 rectangle centred on the path, w = 2 -
+/// 1.2e-5: its inner edge passes 1.2e-5 short of each corner arc's axis, inside the corner's
+/// band (about 1.4e-5) and outside the sweep's tolerance (1e-5). Such an end is not moved
+/// onto the axis (only one within the tolerance is): the solid of the profile's area times
+/// the path's length (Pappus), `2 w (2 (40 - 4) + 2 (20 - 4) + 4 pi)`.
+#[test]
+fn a_closed_sweep_whose_inner_edge_is_in_the_corner_band_is_a_solid() {
+    rig_fixes();
+    let w = 2.0 - 1.2e-5;
+    let length = 2.0 * (40.0 - 4.0) + 2.0 * (20.0 - 4.0) + 4.0 * PI;
+    let (_, route) = closed_sweep(
+        "in the band",
+        &across(-10.0, w, 1.0),
+        &rounded_rectangle(20.0, 10.0, 2.0),
+        2.0 * w * length,
+    );
+    assert_eq!(route, SweepRoute::Segments);
 }

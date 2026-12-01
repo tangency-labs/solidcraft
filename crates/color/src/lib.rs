@@ -10,3 +10,8 @@ pub mod srgb;
 
 pub use analysis::AnalysisColors;
 pub use sheet_lines::SheetLines;
+
+/// Shared compile-time input: `crates/color/inputs/palette.toml`.
+pub const ICON_PALETTE: &str = include_str!("../inputs/palette.toml");
+/// Path for file-based readers of `crates/color/inputs/palette.toml`.
+pub const ICON_PALETTE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/inputs/palette.toml");

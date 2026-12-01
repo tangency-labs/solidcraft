@@ -130,6 +130,12 @@ struct Edge {
 /// chord fit, not a region of the drawing (see the loop tracing in `island_loops`).
 const SLIVER_AREA: f64 = 1e-3;
 const SLIVER_WIDTH: f64 = 1.5e-3;
+/// A lobe of a traced loop (a stretch back to the node it left) thinner on average than this
+/// (2 x area / perimeter, mm) has no width the solid can hold: its two sides lie within the
+/// kernel's intersection tolerance (2e-5 mm), so a face bounded by the loop has two coincident
+/// edges there and the kernel's check refuses it. An imported outline that folds back on itself
+/// for a few micrometres leaves such a lobe (#22630).
+const LOBE_WIDTH: f64 = 2e-5;
 
 /// Do two circles lie within `tol` of each other all the way round?
 fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
@@ -888,6 +894,37 @@ fn curvature(s: &Seg2) -> f64 {
     }
 }
 
+/// The piece a loop takes at a corner: of the pieces `leaving` it (each with its tag), the first
+/// clockwise turn from the way back, `back` (the angle of the arriving piece's end tangent run
+/// back), the arriving piece bending `kt` run back and `reach` long. Directions are compared a
+/// short way along each piece (curvature decides between equal tangents, e.g. a line tangent to
+/// an arc, or an arc leaving back along the arriving line). Tangents that [`leave_same_way`] are
+/// equal: a solved tangency leaves them that far apart either way, and the turn the round-off
+/// picked lost every region at a corner where two arcs leave along one line. Of equal turns the
+/// first in `leaving` is taken.
+fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
+    // (clockwise turn from the way back, curvature, chord, tag)
+    let mut turns: Vec<(f64, f64, f64, T)> = Vec::new();
+    for (os, o) in leaving {
+        let (k, length) = (curvature(&os), chord(&os));
+        let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
+        // Leaving along the way back: just clockwise of it when it bends away to the right of
+        // it, a whole turn round otherwise.
+        if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(length)) {
+            raw = if kt - k > 1e-12 { 0.0 } else { TAU };
+        }
+        turns.push((raw, k, length, o));
+    }
+    // Of the first turns, the one bending most to the left comes first; between equal bends (two
+    // lines) the tangents decide.
+    let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
+    turns
+        .into_iter()
+        .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
+        .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
+        .map(|t| t.3)
+}
+
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
 /// are left out; text outlines count as drawn.
 pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
@@ -910,24 +947,30 @@ pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
 /// which the letter's own profile already has as a hole. What "all profiles" means for text:
 /// the letters, not the letters with their counters filled in.
 pub fn without_text_counters(sk: &Sketch, profiles: Vec<Profile>) -> Vec<Profile> {
+    let counters = text_counters(sk, &profiles);
+    profiles.into_iter().zip(counters).filter(|(_, counter)| !*counter).map(|(p, _)| p).collect()
+}
+
+/// For each of `profiles`, whether it is the counter of a letter (see [`without_text_counters`]).
+pub fn text_counters(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
     let text_only: Vec<bool> = profiles
         .iter()
         .map(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|id| index.get(id.as_str()).is_some_and(|ci| sk.is_text_curve(*ci))))
         .collect();
     if !text_only.iter().any(|t| *t) {
-        return profiles;
+        return vec![false; profiles.len()];
     }
     // Outer polylines and their boxes, once.
     let polys: Vec<Ring<Vec2>> = profiles.iter().map(|p| p.region.outer.polyline(1e-3)).collect();
     let boxes: Vec<solidcraft_geom::Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
     let areas: Vec<f64> = profiles.iter().map(|p| p.region.outer.signed_area().abs()).collect();
-    let keep: Vec<bool> = (0..profiles.len())
+    (0..profiles.len())
         .map(|i| {
             if !text_only.get(i).copied().unwrap_or(false) {
-                return true;
+                return false;
             }
-            let Some(probe) = profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid) else { return true };
+            let Some(probe) = profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid) else { return false };
             let ai = areas.get(i).copied().unwrap_or(0.0);
             let depth = (0..profiles.len())
                 .filter(|&j| {
@@ -938,10 +981,9 @@ pub fn without_text_counters(sk: &Sketch, profiles: Vec<Profile>) -> Vec<Profile
                         && polys.get(j).is_some_and(|pl| pl.contains(probe))
                 })
                 .count();
-            depth % 2 == 0
+            depth % 2 == 1
         })
-        .collect();
-    profiles.into_iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| p).collect()
+        .collect()
 }
 
 /// Curves above which [`enclosed_gaps`] does not look for drawn loops (it then finds no gap).
@@ -2218,6 +2260,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     loop {
         loops.truncate(kept);
         let mut slivers: Vec<usize> = Vec::new();
+        // Half-edges whose twins lobes left out, and each loop kept with its half-edges and
+        // whether it is thinner than [`LOBE_WIDTH`].
+        let mut lobe_twins: HashSet<usize> = HashSet::new();
+        let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (ei, a) in alive.iter().enumerate() {
             if !*a {
@@ -2270,38 +2316,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 }
                 let back = (-course(h).unwrap_or(seg).end_tangent()).angle();
                 let twin = h ^ 1;
-                // First clockwise turn from the way back. Directions are compared a short way
-                // along each segment (curvature decides between equal tangents, e.g. a line tangent
-                // to an arc, or an arc leaving back along the incoming line).
-                // Tangents that [`leave_same_way`] are equal: a solved tangency leaves them that far
-                // apart either way, and the turn the round-off picked lost every region at a corner
-                // where two arcs leave along one line.
                 let kt = course(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
-                // (clockwise turn from the way back, curvature, chord, half-edge)
-                let mut turns: Vec<(f64, f64, f64, usize)> = Vec::new();
-                for &o in outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]) {
-                    if o == twin {
-                        continue;
-                    }
-                    let Some(os) = course(o) else { continue };
-                    let k = curvature(&os);
-                    let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
-                    // Leaving along the way back: just clockwise of it when it bends away to the
-                    // right of it, a whole turn round otherwise.
-                    if leave_same_way(raw.min(TAU - raw), kt - k, chord(&seg).min(chord(&os))) {
-                        raw = if kt - k > 1e-12 { 0.0 } else { TAU };
-                    }
-                    turns.push((raw, k, chord(&os), o));
-                }
-                // Of the first turns, the one bending most to the left comes first; between equal
-                // bends (two lines) the tangents decide.
-                let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
-                let best = turns
-                    .into_iter()
-                    .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
-                    .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
-                    .map(|(d, _, _, o)| (d, o));
-                let Some((_, next)) = best else {
+                let leaving =
+                    outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| course(o).map(|os| (os, o)));
+                let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
                     ok = false;
                     break;
                 };
@@ -2317,7 +2335,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             if !ok || h != start {
                 continue;
             }
-            let keep = without_lobes_of_no_area(&segs, &edge_nodes);
+            let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_ends.iter().any(|e| e.dist(q) <= tol));
+            // The lobe traced from its other side is a loop of its own: no region either (below).
+            lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
             if keep.iter().any(|k| !k) {
                 fn kept<T>(v: &mut Vec<T>, keep: &[bool]) {
                     let mut k = keep.iter();
@@ -2328,6 +2348,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut edge_nodes, &keep);
                 kept(&mut edge_analytic, &keep);
                 kept(&mut ids, &keep);
+                kept(&mut alts, &keep);
                 kept(&mut ptags, &keep);
                 kept(&mut coverage_tags, &keep);
             }
@@ -2364,8 +2385,20 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 let c = edges.get(start / 2).map(|e| find(&mut comp, e.u)).unwrap_or(0);
                 let curve = edges.get(start / 2).map(|e| e.curve).unwrap_or(usize::MAX);
                 let complete = whole_graph_complete.then(|| complete_loop(&coverage_tags, &expected, sk)).flatten();
+                traced.push((loops.len(), hs, 2.0 * area.abs() < LOBE_WIDTH * perimeter));
                 loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts));
             }
+        }
+        // A thin loop made only of the other sides of lobes another loop left out is that lobe
+        // seen from outside: no region of its own, so "all" doesn't build it alone (#22630).
+        let gone: HashSet<usize> =
+            traced.iter().filter(|(_, hs, thin)| *thin && !hs.is_empty() && hs.iter().all(|h| lobe_twins.contains(h))).map(|(i, _, _)| *i).collect();
+        if !gone.is_empty() {
+            let mut i = 0;
+            loops.retain(|_| {
+                i += 1;
+                !gone.contains(&(i - 1))
+            });
         }
         if pass == 0 && !slivers.is_empty() {
             for ei in slivers {
@@ -2382,8 +2415,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
 }
 
 /// Which half-edges of a traced loop stay: a lobe (a stretch back to the node it left) of no area
-/// is left out, as the lens two near-tangent crossings leave (#14182).
-fn without_lobes_of_no_area(segs: &[Seg2], edge_nodes: &[(usize, usize)]) -> Vec<bool> {
+/// is left out, as the lens two near-tangent crossings leave (#14182), and so is one thinner than
+/// [`LOBE_WIDTH`] in a loop that is not, as an outline folding back on itself leaves (#22630):
+/// where two curves cross, never at a curve's end (`at_end`), where a thin region drawn on its
+/// own touches another outline at a corner.
+fn without_lobes_of_no_area(segs: &[Seg2], edge_nodes: &[(usize, usize)], at_end: impl Fn(Vec2) -> bool) -> Vec<bool> {
     let n = segs.len();
     let mut keep = vec![true; n];
     // The edges leaving each node, in loop order: a lobe closes only at a node two edges leave.
@@ -2397,6 +2433,10 @@ fn without_lobes_of_no_area(segs: &[Seg2], edge_nodes: &[(usize, usize)]) -> Vec
     if starts.values().all(|s| s.len() < 2) {
         return keep;
     }
+    // Thin lobes go only from a loop that is not thin itself: a thin region (a flat curve over
+    // its chord, sampled into pieces that meet the chord) is made of such lobes and stays whole.
+    let loop_perimeter: f64 = segs.iter().map(Seg2::length).sum();
+    let wide_loop = 2.0 * area_about_start(segs).abs() >= LOBE_WIDTH * loop_perimeter;
     // The edges taken out so far: the search stops at the first of them, as the loop it walks does.
     let mut removed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut i = 0;
@@ -2425,7 +2465,10 @@ fn without_lobes_of_no_area(segs: &[Seg2], edge_nodes: &[(usize, usize)]) -> Vec
         let lobe = back.and_then(|j| {
             let idx: Vec<usize> = (0..n).map(|d| (i + d) % n).take_while(|&k| k != j).collect();
             let lobe: Vec<Seg2> = idx.iter().filter_map(|&k| segs.get(k).copied()).collect();
-            (idx.len() < n && area_about_start(&lobe).abs() <= 1e-9).then_some(idx)
+            let area = area_about_start(&lobe);
+            let perimeter: f64 = lobe.iter().map(Seg2::length).sum();
+            let thin = wide_loop && 2.0 * area.abs() < LOBE_WIDTH * perimeter && !segs.get(i).is_some_and(|s| at_end(s.start()));
+            (idx.len() < n && (area.abs() <= 1e-9 || thin)).then_some(idx)
         });
         match lobe {
             Some(idx) => idx.into_iter().for_each(|k| {
@@ -3228,21 +3271,15 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
                 break;
             }
             corner = Some(end);
-            let back = (-seg.end_tangent()).angle();
+            // The turn the profiles take ([`first_turn`]): where a piece leaves tangent to the
+            // way back (a side touching a circle, tangency-labs/solidcore#3448), its bend decides, not
+            // the round-off of the tangents, which went round two regions touching there as one.
             let next_tol = (best_next_dist + MERGE_TOL).min(tol);
-            let mut best_next: Option<(f64, usize)> = None;
-            for &(k, dist) in &nearby {
-                if dist <= next_tol
-                    && let Some(s) = rest.get(k)
-                {
-                    let angle = (back - s.start_tangent().angle()).rem_euclid(TAU);
-                    if best_next.is_none_or(|(ba, bk)| angle.total_cmp(&ba).then_with(|| k.cmp(&bk)).is_lt()) {
-                        best_next = Some((angle, k));
-                    }
-                }
-            }
-            match best_next {
-                Some((_, k)) => cur = k,
+            nearby.retain(|&(_, dist)| dist <= next_tol);
+            nearby.sort_by_key(|&(k, _)| k);
+            let leaving = nearby.iter().filter_map(|&(k, _)| rest.get(k).map(|s| (*s, k)));
+            match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), chord(&seg), leaving) {
+                Some(k) => cur = k,
                 None => break,
             }
         }
@@ -3402,7 +3439,7 @@ mod tests {
             line((1.0, 1.0), (0.0, 0.0)),
         ];
         let nodes = [(0, 1), (1, 2), (2, 1), (1, 3), (3, 0)];
-        assert_eq!(without_lobes_of_no_area(&segs, &nodes), [true, false, false, true, true]);
+        assert_eq!(without_lobes_of_no_area(&segs, &nodes, |_| false), [true, false, false, true, true]);
         // Each node is left once: nothing to take out, however long the loop.
         let mut unique = Vec::new();
         let n = 5000;
@@ -3414,7 +3451,7 @@ mod tests {
             unique.push(line(at(k), at(k + 1)));
         }
         let unique_nodes: Vec<(usize, usize)> = (0..n).map(|k| (k, (k + 1) % n)).collect();
-        assert!(without_lobes_of_no_area(&unique, &unique_nodes).iter().all(|k| *k));
+        assert!(without_lobes_of_no_area(&unique, &unique_nodes, |_| false).iter().all(|k| *k));
     }
 
     /// An outline imported as thousands of short segments is one closed profile, found as one:
@@ -4203,14 +4240,9 @@ mod tests {
                     break;
                 }
                 corner = Some(end);
-                let back = (-seg.end_tangent()).angle();
                 let next_tol = (best_next_dist + MERGE_TOL).min(tol);
-                let next = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).min_by(|&x, &y| {
-                    let dx = (back - rest[x].start_tangent().angle()).rem_euclid(TAU);
-                    let dy = (back - rest[y].start_tangent().angle()).rem_euclid(TAU);
-                    dx.total_cmp(&dy)
-                });
-                match next {
+                let leaving = (0..rest.len()).filter(|&k| !used[k] && rest[k].start().dist(end) <= next_tol).map(|k| (rest[k], k));
+                match first_turn((-seg.end_tangent()).angle(), curvature(&seg.reversed()), chord(&seg), leaving) {
                     Some(k) => cur = k,
                     None => break,
                 }
@@ -4392,5 +4424,50 @@ mod tests {
         // circular hole), and merged 10x5 rectangle.
         assert_eq!(got_mixed.len(), 4);
         assert_eq!(got_mixed.iter().filter(|r| r.holes.len() == 1).count(), 3);
+    }
+
+    /// The stand-in of tangency-labs/solidcore#3448 drawn directly: a ring (circles of radius 124
+    /// and 120) and 40 teeth, each a 6 x 30 rectangle from radius 90 to 120 turned by j/40 of a
+    /// turn, whose outer side touches the inner circle at its middle. Merged with the ring, every
+    /// tooth stays a region of its own beside it (the two touch only at points), the naive
+    /// reference turns the same way at the touching corner, and the areas are the closed forms: a
+    /// sliver between the side and the circle over a half side of 3 is
+    /// s = 3 * 120 - (1.5 * sqrt(120² - 9) + 120²/2 * asin(3/120)), the ring the annulus less 80
+    /// of them, a tooth its rectangle less two. Before, the round-off of the side's and the arc's
+    /// equal tangents chose the turn at that corner, and a tooth could merge with the ring into
+    /// one loop through the touching points.
+    #[test]
+    fn a_ring_and_each_tooth_touching_it_at_points_merge_into_two_regions() {
+        let mut sk = Sketch::new();
+        sk.add_circle(Vec2::ZERO, 124.0, None, None).unwrap();
+        sk.add_circle(Vec2::ZERO, 120.0, None, None).unwrap();
+        for j in 0..40_u32 {
+            let (sin, cos) = (TAU * f64::from(j) / 40.0).sin_cos();
+            let p = |x: f64, y: f64| Vec2::new(x * cos - y * sin, x * sin + y * cos);
+            let c = [p(-3.0, 90.0), p(3.0, 90.0), p(3.0, 120.0), p(-3.0, 120.0)];
+            for i in 0..4 {
+                sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap();
+            }
+        }
+        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+        let ring_area = std::f64::consts::PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
+        let tooth_area = 180.0 - 2.0 * sliver;
+        // The areas are sums of exact segment terms, a few hundred roundings of numbers below
+        // 50,000 mm²; one sliver more or less is 2e-4 of a tooth and 1.2e-5 of the ring.
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b;
+        let ps = find_profiles(&sk);
+        let with_area = |a: f64| ps.iter().filter(|p| near(p.area, a)).collect::<Vec<_>>();
+        let (ring, teeth) = (with_area(ring_area), with_area(tooth_area));
+        assert_eq!((ring.len(), teeth.len(), with_area(sliver).len()), (1, 40, 80), "{:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+        for (j, tooth) in teeth.iter().enumerate() {
+            let pair = [ring[0].region.clone(), tooth.region.clone()];
+            let merged = merge_regions(&pair);
+            assert_same_regions(&merged, &merge_regions_naive(&pair));
+            let mut got: Vec<(usize, f64)> = merged.iter().map(|r| (r.holes.len(), r.area())).collect();
+            got.sort_by(|a, b| a.1.total_cmp(&b.1));
+            assert_eq!(got.len(), 2, "tooth {j}: {got:?}");
+            assert_eq!((got[0].0, got[1].0), (0, 1), "tooth {j}: {got:?}");
+            assert!(near(got[0].1, tooth_area) && near(got[1].1, ring_area), "tooth {j}: {got:?}");
+        }
     }
 }
