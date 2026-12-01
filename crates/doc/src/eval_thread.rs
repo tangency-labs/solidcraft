@@ -993,7 +993,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         return Err(DocError::Invalid("a Thread feature takes at most 1024 cylindrical faces".into()));
     }
     if *tip != ThreadTip::None && !*modeled {
-        return Err(DocError::Invalid("a chamfered tip is cut only on a modelled thread".into()));
+        return Err(DocError::Invalid("To cut a chamfered tip, turn on Modeled (modeled: true).".into()));
     }
     if *tip != ThreadTip::None && *form == ThreadForm::Custom {
         return Err(DocError::Invalid(crate::thread_forms::CUSTOM_TIP.into()));

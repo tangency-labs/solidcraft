@@ -1565,6 +1565,16 @@ fn m10_stock(z0: f64, z1: f64, rmax: impl Fn(f64) -> f64) -> f64 {
     (0..n).map(|i| z0 + (z1 - z0) * (i as f64 + 0.5) / n as f64).map(|z| 2.0 * PI * ring(rmax(z)) * (z1 - z0) / n as f64).sum()
 }
 
+#[test]
+fn cosmetic_thread_with_a_chamfered_tip_names_the_modeled_setting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 42, "height": 30}));
+    for tip in ["start", "both"] {
+        let error = s.execute("solid.thread", &json!({"face": [21, 0, 15], "designation": "M42x1", "tip": tip})).unwrap_err().to_string();
+        assert!(error.contains("turn on Modeled") && error.contains("modeled: true"), "{error}");
+    }
+}
+
 /// ISO 4753's chamfered end on both free ends of an M10 stud: a 45° cone down to the external
 /// minor diameter d3 (ISO 724); the volume as the stock's chamfered section
 /// with the thread's material fraction (as ladder 06/006). d3 lies below the modelled root, so
