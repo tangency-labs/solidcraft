@@ -116,6 +116,25 @@ fn occ(app: &SolveApp, name: &str) -> u64 {
     app.session.doc.occurrences.iter().find(|o| o.name == name).map(|o| o.id).unwrap_or(0)
 }
 
+#[test]
+fn constrain_dialog_opens_in_standard_mate_workspace() {
+    let mut app = plate_and_block();
+    app.start("assembly.constraint.create");
+    let dialog = app.dialog.as_ref().expect("Constrain opens from the Mate workspace");
+    assert_eq!(dialog.mate_group, Some(crate::dialogs_assembly::MateGroup::Standard));
+    let Kind::Assembly(Asm::Constrain(form)) = &dialog.kind else {
+        panic!("the Standard workspace starts the geometric Mate dialog");
+    };
+    assert!(!form.analyze_saved, "saved assembly analysis is opt-in");
+    let (text, _) = shown(&mut app);
+    for key in ["ui.mate_standard", "ui.mate_advanced", "ui.mate_mechanical", "ui.mate_analysis"] {
+        let label = solidcraft_ui_text::tr_by_id(key);
+        assert!(text.iter().any(|line| line == label), "Mate workspace tab {key} is visible: {text:?}");
+    }
+    let list = solidcraft_ui_text::tr_by_id("ui.mate_list");
+    assert!(text.iter().any(|line| line == list), "the assembly Mate list is visible");
+}
+
 /// The rules offered are those the commands accept (the engine's one table), the likeliest first:
 /// every rule offered for a pair of shapes is one `fit` keeps, and every other one it refuses.
 #[test]
