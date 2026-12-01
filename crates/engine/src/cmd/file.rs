@@ -700,11 +700,13 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
             solidcraft_io::StepNames::Product => "product",
             solidcraft_io::StepNames::Instance => "instance",
         };
+        let source_names = s.doc.feature(feature).map(|f| f.body_names.clone()).unwrap_or_default();
         s.doc_mut().links.insert(
             component,
             solidcraft_doc::DesignLink {
                 path: super::design_link::absolute(std::path::Path::new(path)).to_string_lossy().into_owned(),
                 feature,
+                source_names,
                 step_names: Some(names.into()),
                 file_sha256: Some(solidcraft_doc::DesignLink::file_digest(&bytes)),
                 ..Default::default()
@@ -1651,11 +1653,13 @@ fn add_kicad_with(
         features.push(import::add_step_in_component(s, placed.component, "board.step", step, &feature_name)?);
     }
     if keep_link {
+        let source_names = s.doc.feature(id).map(|f| f.body_names.clone()).unwrap_or_default();
         s.doc_mut().links.insert(
             placed.component,
             solidcraft_doc::DesignLink {
                 path: super::design_link::absolute(std::path::Path::new(&board_path)).to_string_lossy().into_owned(),
                 feature: id,
+                source_names,
                 file_sha256: Some(solidcraft_doc::DesignLink::file_digest(&bytes)),
                 importer: Some(solidcraft_doc::LinkImporter {
                     format: solidcraft_doc::LinkImporter::KICAD.into(),
@@ -1721,8 +1725,10 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
         if let Some(step) = imported.board_step {
             import::add_step_in_component(s, comp, "board.step", step, &feature_name)?;
         }
+        let source_names = s.doc.feature(id).map(|f| f.body_names.clone()).unwrap_or_default();
         if let Some(link) = s.doc_mut().links.get_mut(&comp) {
             link.feature = id;
+            link.source_names = source_names;
         }
         Ok(id)
     })();
