@@ -23,8 +23,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, Side};
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, BoolOp, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel,
-    HeldLoop, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, Validity,
+    BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
+    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody,
+    UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -290,6 +291,75 @@ impl HeldBody for ProbeBox {
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
         self.history.clone().map(Ok)
     }
+
+    fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        // Two triangles a face, faces and edges named by the probe's own ids, its edges listed
+        // in its own order (last first).
+        let mut m = HeldMesh::default();
+        for f in 0..6 {
+            let (k, s) = axis_side(f);
+            let c = face_corners(f).map(|v| self.corner(v));
+            let base = u32::try_from(m.positions.len()).ok()?;
+            m.positions.extend(c);
+            m.normals.extend([axis(k, if s == 1 { 1.0 } else { -1.0 }); 4]);
+            m.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            m.tri_face.extend([face_id(f); 2]);
+        }
+        for (e, &[p, q]) in edges().iter().enumerate().rev() {
+            m.edges.push(vec![self.corner(p), self.corner(q)]);
+            m.edge_faces.push(edge_faces(e).into_iter().map(face_id).collect());
+            m.edge_ids.push(edge_id(e));
+        }
+        Some(Ok(m))
+    }
+
+    fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {
+        // Each face's plane met ahead of the origin, where the point lies on the face.
+        let mut hits = Vec::new();
+        for f in 0..6 {
+            let (k, s) = axis_side(f);
+            let at = if s == 1 { self.max[k] } else { self.min[k] };
+            let d = direction[k];
+            if d == 0.0 || !d.is_finite() {
+                continue;
+            }
+            let t = (at - origin[k]) / d;
+            if !(t >= 0.0 && t.is_finite()) {
+                continue;
+            }
+            let p = [0, 1, 2].map(|i| origin[i] + direction[i] * t);
+            let on = (0..3).filter(|&i| i != k).all(|i| p[i] >= self.min[i] - TOLERANCE && p[i] <= self.max[i] + TOLERANCE);
+            let len = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
+            if on {
+                hits.push(FaceHit { face: face_id(f) as usize, point: p, distance: t * len });
+            }
+        }
+        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        Some(Ok(hits))
+    }
+
+    fn classify(&self, point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
+        if (0..3).any(|k| !point[k].is_finite()) {
+            return Some(Err(BackendError::Invalid("a point that is not finite".into())));
+        }
+        let near = |a: f64, b: f64| (a - b).abs() <= TOLERANCE;
+        let inside = (0..3).all(|k| point[k] >= self.min[k] - TOLERANCE && point[k] <= self.max[k] + TOLERANCE);
+        if !inside {
+            return Some(Ok(ClassifiedPoint::Outside));
+        }
+        let on = (0..6).find(|&f| {
+            let (k, s) = axis_side(f);
+            near(point[k], if s == 1 { self.max[k] } else { self.min[k] })
+        });
+        Some(Ok(match on {
+            Some(f) => {
+                let (k, side) = axis_side(f);
+                let normal = UnitNormal { value: axis(k, if side == 1 { 1.0 } else { -1.0 }), bound: 0.0 };
+                ClassifiedPoint::On { face: face_id(f) as usize, normal }
+            }
+            None => ClassifiedPoint::Inside,
+        }))
+    }
 }
 
 /// The two faces edge `e` bounds.
@@ -355,6 +425,18 @@ impl HeldKernel for ProbeKernel {
                 .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>)
                 .ok_or_else(|| BackendError::Invalid("a box needs finite corners apart on every axis".into())),
         )
+    }
+
+    fn restore(&self, stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        if stored.version != VERSION {
+            return Some(Err(BackendError::Invalid(format!("a body of {}, not {VERSION}", stored.version))));
+        }
+        let values: Vec<f64> = stored.bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
+        let body = match values[..] {
+            [a, b, c, d, e, f] if stored.bytes.len() == 48 => ProbeBox::new([a, b, c], [d, e, f]),
+            _ => None,
+        };
+        Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))
     }
 
     fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: BoolOp) -> Option<Result<Option<std::sync::Arc<dyn HeldBody>>, BackendError>> {
