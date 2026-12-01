@@ -51,11 +51,23 @@ use solidcore::offset::draft::drafted_through;
 const MAX_DISTANCE: f64 = 1e6;
 
 /// An offset's kernel error as the operation's: its offset refusal where it is one
-/// ([`typed`]), else as [`crate::error::status`].
+/// ([`typed`]); a face's surface the offset could not extend for its neighbours' offsets to
+/// meet as [`OffsetRefusal::NotExtended`] (solidcraft#18802: the kernel's typed
+/// `ExtendRefused`, which [`crate::error::status`] gives no type and so read as a bare
+/// `SM_ERR`); else as [`crate::error::status`].
 fn status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>) -> Error {
     match typed(&e, index) {
         Some(r) => crate::session::noted(&e, r),
-        None => kernel_status(e),
+        None => match e {
+            SolidError::ExtendRefused { distance, .. } => {
+                let r = Error::OffsetRefused {
+                    face: None,
+                    why: OffsetRefusal::NotExtended { longest: distance },
+                };
+                crate::session::noted(&e, r)
+            }
+            e => kernel_status(e),
+        },
     }
 }
 

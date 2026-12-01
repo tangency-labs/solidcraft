@@ -806,6 +806,14 @@ pub enum OffsetRefusal {
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
+    /// A face's surface cannot be extended past its edges as far as the offsets of the faces
+    /// beside it need to meet it (a B-spline's weight would vanish within the distance, a
+    /// sphere would run past its pole, a cone past its apex). `longest` is the longest
+    /// extension the kernel found that works, where it names one.
+    NotExtended {
+        /// The longest extension that works, where the kernel names one.
+        longest: Option<f64>,
+    },
     /// The body built fails what the input did not: what.
     Unsound {
         /// What the built body fails.
@@ -920,6 +928,17 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
             ),
+            OffsetRefusal::NotExtended { longest } => {
+                write!(
+                    f,
+                    "a face's surface cannot be extended past its edges as far as the offsets \
+                     of the faces beside it need to meet it"
+                )?;
+                match longest {
+                    Some(l) => write!(f, "; it extends at most {}", down_to_4_places(*l)),
+                    None => Ok(()),
+                }
+            }
             OffsetRefusal::Unsound { what } => write!(f, "{what}"),
             OffsetRefusal::Phrase { phrase, .. } => f.write_str(phrase),
         }
