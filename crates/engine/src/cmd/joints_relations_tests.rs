@@ -534,6 +534,31 @@ fn concentric_and_insert_leave_a_slide_and_a_turn_or_a_turn() {
     assert_eq!(dof_of(&r, &s, "Collar"), Some(2), "{r}");
     let c = place(&s, "Collar", Vec3::new(50.0, 10.0, 30.0));
     assert!(c.x.abs() < 1e-6 && c.y.abs() < 1e-6, "on the shaft's axis: {c:?}");
+
+    // Lock Rotation keeps the collar's current twist while retaining axial travel.
+    let mut locked = shaft();
+    let collar = occ(&locked, "Collar");
+    run(&mut locked, "occurrence.move", json!({"occurrence": collar, "axis": [0, 0, 1], "angle": "27 deg", "origin": [50, 10, 30]}));
+    let rim = place(&locked, "Collar", Vec3::new(55.0, 10.0, 30.0));
+    let r = constrain(
+        &mut locked,
+        "concentric",
+        top.clone(),
+        json!({"occurrence":"Collar","circle": [rim.x,rim.y,rim.z]}),
+        json!({"lock_rotation": true}),
+    );
+    assert!(clean(&r), "{r}");
+    assert_eq!(dof_of(&r, &locked, "Collar"), Some(1), "{r}");
+    let centre = place(&locked, "Collar", Vec3::new(50.0, 10.0, 30.0));
+    assert!(near(centre, Vec3::new(0.0, 0.0, 30.0), 1e-6));
+    let radial = place(&locked, "Collar", Vec3::new(55.0, 10.0, 30.0)) - centre;
+    assert!(near(radial, rim - Vec3::new(50.0, 10.0, 30.0), 1e-6), "{radial:?}");
+    let r = run(&mut locked, "assembly.constraint.edit", json!({"constraint":r["joint"],"lock_rotation":false}));
+    assert_eq!(dof_of(&r, &locked, "Collar"), Some(2), "{r}");
+    let joint = locked.doc.assembly.joints[0].id;
+    let r = run(&mut locked, "assembly.constraint.edit", json!({"constraint":joint,"lock_rotation":true}));
+    assert_eq!(dof_of(&r, &locked, "Collar"), Some(1), "{r}");
+
     let mut s = shaft();
     let r = constrain(&mut s, "insert", top, bottom, json!({}));
     assert!(clean(&r), "{r}");
