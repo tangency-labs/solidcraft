@@ -252,9 +252,6 @@ struct Viewport {
     /// The window opens hidden and is shown after its first frame is painted, as eframe does, so
     /// it never shows blank, and AccessKit can attach to it before it shows.
     show_after_paint: bool,
-    /// What the last painted pass asked of the input method, kept for logic-only passes
-    /// ([`logic_pass_ime`]).
-    ime: Option<egui::output::IMEOutput>,
 }
 
 impl Viewport {
@@ -270,7 +267,6 @@ impl Viewport {
             window: None,
             state: None,
             pending_delta: Default::default(),
-            ime: None,
             repaint_at: Some(Instant::now()),
             show_after_paint: false,
         }
@@ -493,7 +489,6 @@ impl Shared {
         if let Some(viewport) = self.viewports.get_mut(&id) {
             viewport.info.events.clear();
             viewport.pending_delta.append(textures_delta);
-            viewport.ime = platform_output.ime;
             if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut()) {
                 match event_loop {
                     Some(event_loop) => state.handle_platform_output_with_event_loop(&window, event_loop, platform_output),
@@ -701,9 +696,7 @@ impl Runner<'_> {
         if let Some(viewport) = shared.viewports.get_mut(&ViewportId::ROOT)
             && let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut())
         {
-            let mut platform_output = output.platform_output;
-            platform_output.ime = logic_pass_ime(platform_output.ime, viewport.ime);
-            state.handle_platform_output_with_event_loop(&window, event_loop, platform_output);
+            state.handle_platform_output_with_event_loop(&window, event_loop, output.platform_output);
         }
         for (id, commands) in output.viewport_commands {
             let ctx = shared.ctx.clone();
@@ -1026,13 +1019,6 @@ fn new_surface(main: bool, ready: bool) -> NewSurface {
     }
 }
 
-/// What a logic-only pass asks of the input method. It shows no text field, so unless the logic
-/// asked for something itself it keeps the last painted pass's request: none would turn the input
-/// method off and drop a word still being composed, on every control request (#24656).
-fn logic_pass_ime(asked: Option<egui::output::IMEOutput>, painted: Option<egui::output::IMEOutput>) -> Option<egui::output::IMEOutput> {
-    asked.or(painted.map(|ime| egui::output::IMEOutput { should_interrupt_composition: false, ..ime }))
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1049,21 +1035,6 @@ mod tests {
         assert_eq!(new_surface(false, true), NewSurface::Drawn);
         assert_eq!(new_surface(true, false), NewSurface::NoDevice, "the main window still needs its surface");
         assert_eq!(new_surface(true, true), NewSurface::Drawn);
-    }
-
-    /// #24656: a control request runs the logic alone, with no text field shown; the input method
-    /// stays on while the last painted pass had a field focused, so a word being composed is kept.
-    #[test]
-    fn a_logic_only_pass_keeps_the_input_method_of_the_last_painted_pass() {
-        use egui::output::IMEOutput;
-        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 16.0));
-        let field = IMEOutput { purpose: Default::default(), rect, cursor_rect: rect, should_interrupt_composition: false };
-        assert_eq!(super::logic_pass_ime(None, Some(field)), Some(field), "a focused field keeps the input method on");
-        assert_eq!(super::logic_pass_ime(None, None), None, "no field focused: the input method stays off");
-        let interrupted = IMEOutput { should_interrupt_composition: true, ..field };
-        assert_eq!(super::logic_pass_ime(None, Some(interrupted)), Some(field), "the painted pass's interruption is not repeated");
-        let other = IMEOutput { cursor_rect: egui::Rect::ZERO, ..field };
-        assert_eq!(super::logic_pass_ime(Some(other), Some(field)), Some(other), "the logic's own request wins");
     }
 
     #[test]
