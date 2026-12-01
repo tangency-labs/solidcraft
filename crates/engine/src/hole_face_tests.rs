@@ -2,8 +2,9 @@
 //! moves the hole moves with it, and when the face no longer reaches the place the hole stays
 //! where it was put and says so instead of sliding to the face's nearest point.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
@@ -2108,6 +2109,138 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_with_flip_succeeds_across_toler
             assert!((after_vol - base_vol).abs() < 1e-3, "inward={inward} eps={eps:e}: flipped hole changed volume {base_vol} -> {after_vol}");
         }
     }
+}
+
+/// A 20 x 20 x 10 plate (top face at z = 10) with a Ø4 hole at (10, 10) drilled straight down,
+/// `extra` set over its parameters: the plate and the hole's feature (#21556).
+fn plate_with_hole(extra: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
+    let mut p = json!({"position": [10, 10, 10], "diameter": 4, "name": "Hole"});
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    run(&mut s, "solid.hole", p);
+    s
+}
+
+/// The volume the hole of [`plate_with_hole`] took out of the plate.
+fn removed_by(s: &mut Session) -> f64 {
+    4000.0 - volume(s)
+}
+
+/// A hole's depth is measured from the face it enters unless `measure_from` says `position`: the
+/// default and `entry_face` drill alike, and the hole saves nothing for the default (#21556).
+#[test]
+fn a_hole_measures_its_depth_from_the_entry_face_by_default() {
+    let area = std::f64::consts::PI * 4.0;
+    let mut plain = plate_with_hole(json!({"depth": 4}));
+    assert!((removed_by(&mut plain) - area * 4.0).abs() < 0.05, "{}", removed_by(&mut plain));
+    let mut named = plate_with_hole(json!({"depth": 4, "measure_from": "entry_face"}));
+    assert!((removed_by(&mut named) - area * 4.0).abs() < 0.05, "{}", removed_by(&mut named));
+    for s in [&plain, &named] {
+        let kind = serde_json::to_value(&s.doc.find_feature("Hole").unwrap().kind).unwrap();
+        assert!(kind.get("measure_from").is_none(), "the default is not saved: {kind}");
+    }
+    // A position on the face measures the same from the position: nothing to count off.
+    let mut on_face = plate_with_hole(json!({"depth": 4, "measure_from": "position"}));
+    assert!((removed_by(&mut on_face) - area * 4.0).abs() < 0.05, "{}", removed_by(&mut on_face));
+    let kind = serde_json::to_value(&on_face.doc.find_feature("Hole").unwrap().kind).unwrap();
+    assert_eq!(kind["measure_from"], json!("position"), "{kind}");
+}
+
+/// Measured from a position above the face, the hole reaches that much less far into the plate;
+/// from one inside the plate, that much further.
+#[test]
+fn a_hole_measured_from_its_position_counts_its_depth_from_there() {
+    let area = std::f64::consts::PI * 4.0;
+    // 3 mm above the face: 5 from there is 2 into the plate.
+    let mut above = plate_with_hole(json!({"position": [10, 10, 13], "direction": [0, 0, -1], "depth": 5, "measure_from": "position"}));
+    assert_eq!(said(&above, "Hole"), "");
+    assert!((removed_by(&mut above) - area * 2.0).abs() < 0.05, "{}", removed_by(&mut above));
+    assert!(solid_at(&above, 10.0, 10.0, 7.5) && !solid_at(&above, 10.0, 10.0, 8.5), "the hole ends 2 mm below the face");
+    // 2 mm inside the plate: 3 from there is 5 from the face.
+    let mut below = plate_with_hole(json!({"position": [10, 10, 8], "direction": [0, 0, -1], "depth": 3, "measure_from": "position"}));
+    assert_eq!(said(&below, "Hole"), "");
+    assert!((removed_by(&mut below) - area * 5.0).abs() < 0.05, "{}", removed_by(&mut below));
+    assert!(!solid_at(&below, 10.0, 10.0, 5.5) && solid_at(&below, 10.0, 10.0, 4.5), "the hole ends 5 mm below the face");
+}
+
+/// A counterbore's depth is measured from the same place as the hole's.
+#[test]
+fn a_counterbore_measured_from_its_position_counts_its_depth_from_there() {
+    let area = std::f64::consts::PI;
+    // 1 mm above the face: the 3 mm counterbore is 2 deep and the 6 mm hole 5 deep.
+    let mut s = plate_with_hole(json!({
+        "position": [10, 10, 11], "direction": [0, 0, -1], "depth": 6, "type": "counterbore", "cb_diameter": 8, "cb_depth": 3,
+        "measure_from": "position"
+    }));
+    assert_eq!(said(&s, "Hole"), "");
+    let expected = area * 16.0 * 2.0 + area * 4.0 * 3.0;
+    assert!((removed_by(&mut s) - expected).abs() < 0.05, "{} against {expected}", removed_by(&mut s));
+}
+
+/// A depth that ends at or above the face the hole enters drills nothing, and says why; a position
+/// off the face is refused unless the depth is measured from it; `measure_from` takes two values.
+#[test]
+fn a_hole_measured_from_its_position_is_refused_where_it_would_not_enter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
+    let high = json!({"position": [10, 10, 15], "direction": [0, 0, -1], "diameter": 4, "depth": 4, "measure_from": "position", "name": "Hole"});
+    let text = match s.execute("solid.hole", &high) {
+        Err(e) => e.to_string(),
+        Ok(_) => said(&s, "Hole"),
+    };
+    assert!(text.contains("ends at or above the face it enters"), "{text}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
+    let off_face = json!({"position": [10, 10, 13], "direction": [0, 0, -1], "diameter": 4, "depth": 5});
+    assert!(s.execute("solid.hole", &off_face).is_err(), "off the face, measured from the entry face");
+    let wrong = json!({"position": [10, 10, 10], "diameter": 4, "depth": 5, "measure_from": "face"});
+    let e = s.execute("solid.hole", &wrong).unwrap_err().to_string();
+    assert!(e.contains("measure_from"), "{e}");
+    // Reference edges put the centre on the face's plane: not with a position off it.
+    let referenced = json!({
+        "position": [10, 10, 10], "diameter": 4, "depth": 5, "measure_from": "position",
+        "references": [{"edge": [0, 10, 10], "distance": 5}, {"edge": [10, 0, 10], "distance": 5}]
+    });
+    let e = s.execute("solid.hole", &referenced).unwrap_err().to_string();
+    assert!(e.contains("references"), "{e}");
+}
+
+/// Editing a hole measured from its position, the Hole window sends back the entry it shows as
+/// the position: the hole keeps its position and so its depth (#21556).
+#[test]
+fn redefining_a_hole_measured_from_its_position_keeps_its_depth() {
+    let mut s = plate_with_hole(json!({"position": [10, 10, 13], "direction": [0, 0, -1], "depth": 5, "measure_from": "position"}));
+    let area = std::f64::consts::PI * 9.0;
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Hole", "command": "solid.hole", "params": {"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 5}}),
+    );
+    assert_eq!(said(&s, "Hole"), "");
+    assert!((removed_by(&mut s) - area * 2.0).abs() < 0.05, "{}", removed_by(&mut s));
+    let kind = serde_json::to_value(&s.doc.find_feature("Hole").unwrap().kind).unwrap();
+    assert_eq!(kind["measure_from"], json!("position"), "{kind}");
+}
+
+/// The copies of a hole measured from its position each count from where their own position is.
+#[test]
+fn a_pattern_of_a_hole_measured_from_its_position_copies_its_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [8, 10, 13], "direction": [0, 0, -1], "diameter": 4, "depth": 5, "measure_from": "position", "name": "Hole"
+        }),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    let removed = 8000.0 - volume(&mut s);
+    let expected = 3.0 * std::f64::consts::PI * 4.0 * 2.0;
+    assert!((removed - expected).abs() < 0.1, "{removed} against {expected}");
 }
 
 /// A drilled hole whose direction points out of a revolved tube's outer face is mirrored into

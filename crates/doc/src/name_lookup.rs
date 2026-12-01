@@ -1433,14 +1433,15 @@ impl FaceHit {
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         use solidcraft_kernel::{Members, point_closest};
         let b = st.bodies.get(self.body)?;
-        let record = b.body.record();
+        let topology = b.body.topology();
         let tolerance = on_tolerance(b);
         let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
         if nearest.distance <= tolerance {
             return Some(p);
         }
-        let edges: Vec<usize> =
-            record.edges.iter().enumerate().filter(|(_, e)| e.uses.iter().any(|u| u.face as usize == self.face)).map(|(i, _)| i).collect();
+        let edges: Vec<usize> = (0..topology.edge_count())
+            .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
+            .collect();
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
         Some(if clear { nearest.to } else { self.pick_point(st, p) })
     }
@@ -1451,7 +1452,7 @@ impl FaceHit {
 /// 1e-7. [`FaceHit::exact_pick`] keeps a pick this near its face and moves one this near an edge of it clear
 /// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
 pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
-    b.body.record().tolerance.max(1e-7)
+    b.body.tolerance().max(1e-7)
 }
 
 /// The incentre and inradius of triangle abc (`None`: degenerate).
@@ -1828,7 +1829,48 @@ pub(crate) fn face_resolved_on_body(st: &ModelState, body_index: usize, name: &s
 /// [`resuffixed_level_face`]. A feature that works on the face's material (a shell, an offset
 /// face, a draft) still uses [`locate_face_on_body`] and refuses split or un-split faces.
 pub fn locate_level_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
-    locate_face_on_body(st, body, name, p).or_else(|| split_face_piece(st, name, p)).or_else(|| resuffixed_level_face(st, body, name, p))
+    locate_face_on_body(st, body, name, p)
+        .or_else(|| split_face_piece(st, name, p))
+        .or_else(|| resuffixed_level_face(st, body, name, p))
+        .or_else(|| numbered_level_face(st, body, name, p))
+}
+
+/// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
+/// number told it from pieces nothing else told apart): the one face of that stem the saved point
+/// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks
+/// other pieces or none; every piece of a face lies on that face's surface, so the face of the
+/// stem that holds the point is at the level the pick stood for. Prefers the target `body` (when
+/// named) before scanning all solid bodies, as [`locate_face_on_body`] does. `None` without a
+/// point, for any other name, or when the point lies on no face of the stem or on several.
+fn numbered_level_face(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
+        return None;
+    }
+    let (core, _) = crate::history_names::instance_suffix(name);
+    let (_, number) = core.rsplit_once('#')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let search = |bodies: &[(usize, &ModelBody)]| -> Option<FaceHit> {
+        let mut on = bodies.iter().flat_map(|&(bi, b)| {
+            let names = naming::names(b);
+            (0..names.faces.len())
+                .filter(|&f| crate::history_names::matches(&names, f, name).is_some())
+                .filter_map(|f| on_face(b, f, p))
+                .map(|(face, point)| FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true })
+                .collect::<Vec<_>>()
+        });
+        let hit = on.next()?;
+        on.next().is_none().then_some(hit)
+    };
+    if let Some(i) = body.and_then(|n| st.bodies.iter().position(|b| b.name == n))
+        && let Some(b) = st.bodies.get(i).filter(|b| !b.body.is_mesh())
+        && let Some(hit) = search(&[(i, b)])
+    {
+        return Some(hit);
+    }
+    let solids: Vec<(usize, &ModelBody)> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()).collect();
+    search(&solids)
 }
 
 /// For a surface-level reference (`Hole`, `Extrude` From/To, …) saved under a non-numbered

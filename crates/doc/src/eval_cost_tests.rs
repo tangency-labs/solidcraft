@@ -60,6 +60,8 @@ pub(crate) struct Counts {
     pub grouped_thread_fallbacks: usize,
     pub hole_tools: usize,
     pub run_on_probes: usize,
+    /// Bodies a hole moved into its own frame to measure their box there ([`super::hole_run_on`]).
+    pub run_on_frames: usize,
     pub tight_boxes: usize,
     pub blends: usize,
     pub fit_searches: usize,
@@ -104,6 +106,7 @@ thread_local! {
             grouped_thread_fallbacks: 0,
             hole_tools: 0,
             run_on_probes: 0,
+            run_on_frames: 0,
             tight_boxes: 0,
             blends: 0,
             fit_searches: 0,
@@ -208,6 +211,7 @@ pub(crate) fn add(delta: Counts) {
         grouped_thread_fallbacks,
         hole_tools,
         run_on_probes,
+        run_on_frames,
         tight_boxes,
         blends,
         fit_searches,
@@ -245,6 +249,7 @@ pub(crate) fn add(delta: Counts) {
         c.grouped_thread_fallbacks += grouped_thread_fallbacks;
         c.hole_tools += hole_tools;
         c.run_on_probes += run_on_probes;
+        c.run_on_frames += run_on_frames;
         c.tight_boxes += tight_boxes;
         c.blends += blends;
         c.fit_searches += fit_searches;
@@ -1257,6 +1262,7 @@ fn plate_with_holes(doc: &mut Document, comp: u64, tools: u64, holes: usize) -> 
         height: "4".into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     let plate = doc.add_feature(kind, None).unwrap();
     doc.feature_mut(plate).unwrap().component = comp;
@@ -1265,7 +1271,15 @@ fn plate_with_holes(doc: &mut Document, comp: u64, tools: u64, holes: usize) -> 
     let body = model.state().bodies.iter().find(|b| b.feature == plate).unwrap().name.clone();
     for k in 0..holes {
         let corner = point_expr(Vec3::new(10.0 * k as f64 + 4.0, 4.0, -1.0));
-        let kind = FeatureKind::Box { corner, length: "2".into(), width: "2".into(), height: "6".into(), operation: Operation::Cut, centred: false };
+        let kind = FeatureKind::Box {
+            corner,
+            length: "2".into(),
+            width: "2".into(),
+            height: "6".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
         let id = doc.add_feature(kind, None).unwrap();
         let f = doc.feature_mut(id).unwrap();
         f.component = tools;
@@ -1431,6 +1445,7 @@ fn a_combine_with_a_placed_copys_tool_keeps_its_result_when_other_placements_are
         height: height.into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     let mut doc = Document::new("copy tool");
     let board = doc.add_feature(boxed(Vec3::ZERO, "100", "10"), None).unwrap();
@@ -1658,6 +1673,7 @@ fn shared_evaluation_requires_its_actual_model_and_unmodified_geometry_inputs() 
                 height: "4".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -1835,8 +1851,15 @@ fn saved_states_read_back_their_sketch_keys() {
         doc.add_feature(line_sketch(PlaneRef::Origin { name: "XY".into() }, Vec2::new(f64::from(i) + 1.0, 1.0)), None).unwrap();
         for j in 0..3 {
             let corner = point_expr(Vec3::new(f64::from(i) * 20.0, f64::from(j) * 20.0, 0.0));
-            let kind =
-                FeatureKind::Box { corner, length: "5".into(), width: "5".into(), height: "5".into(), operation: Operation::NewBody, centred: false };
+            let kind = FeatureKind::Box {
+                corner,
+                length: "5".into(),
+                width: "5".into(),
+                height: "5".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
             doc.add_feature(kind, None).unwrap();
         }
     }
@@ -2017,14 +2040,29 @@ fn blocks_with_cuts(doc: &mut Document, comp: u64, blocks: usize, cuts: usize) {
     let y = 100.0 * comp as f64;
     for k in 0..blocks {
         let corner = point_expr(Vec3::new(20.0 * k as f64, y, 0.0));
-        let kind =
-            FeatureKind::Box { corner, length: "10".into(), width: "10".into(), height: "4".into(), operation: Operation::NewBody, centred: false };
+        let kind = FeatureKind::Box {
+            corner,
+            length: "10".into(),
+            width: "10".into(),
+            height: "4".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
         let id = doc.add_feature(kind, None).unwrap();
         doc.feature_mut(id).unwrap().component = comp;
     }
     for k in 0..cuts {
         let corner = point_expr(Vec3::new(20.0 * k as f64 + 4.0, y + 4.0, -1.0));
-        let kind = FeatureKind::Box { corner, length: "2".into(), width: "2".into(), height: "6".into(), operation: Operation::Cut, centred: false };
+        let kind = FeatureKind::Box {
+            corner,
+            length: "2".into(),
+            width: "2".into(),
+            height: "6".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
         let id = doc.add_feature(kind, None).unwrap();
         doc.feature_mut(id).unwrap().component = comp;
     }
@@ -2291,6 +2329,7 @@ fn a_join_into_the_only_body_makes_no_contact_test() {
         height: "4".into(),
         operation: Operation::Join,
         centred: false,
+        turn: None,
     };
     let mut doc = Document::new("one block");
     block(&mut doc, "A", Vec3::new(-10.0, -5.0, 0.0), [20.0, 10.0, 10.0]);
@@ -2489,6 +2528,7 @@ fn block(doc: &mut Document, name: &str, corner: Vec3, size: [f64; 3]) {
                 height: size[2].to_string().into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -2553,6 +2593,7 @@ fn a_cut_still_runs_where_its_tool_touches_grazes_or_meets_a_curved_face() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     assert_eq!(cut_work(&mut doc, along).cut, 1);
     // A dome: a sphere's cap rising 10 mm above the circle it stands on. A thin tool drilled into
@@ -2567,6 +2608,7 @@ fn a_cut_still_runs_where_its_tool_touches_grazes_or_meets_a_curved_face() {
         height: "40".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     doc.add_feature(below, None).unwrap();
     let mut model = Model::new();
@@ -2830,6 +2872,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         references: Vec::new(),
         old_surface_start: false,
         mirror_outward: false,
+        measure_from: Default::default(),
         hardware: None,
         far: None,
     }
@@ -3382,6 +3425,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         references: Vec::new(),
         old_surface_start: false,
         mirror_outward: false,
+        measure_from: Default::default(),
         auto_thread_diameter: false,
         hardware: None,
         far: None,
@@ -3530,6 +3574,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         references: Vec::new(),
         old_surface_start: false,
         mirror_outward: false,
+        measure_from: Default::default(),
         auto_thread_diameter: false,
         hardware: None,
         far: None,
@@ -3789,6 +3834,7 @@ fn plate_cut_by_squares(n: usize, shells: usize) -> (f64, usize, Option<String>)
         height: "3".into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     doc.add_feature(kind, Some("Plate")).unwrap();
     let mut sk = Sketch::new();
@@ -4462,6 +4508,7 @@ fn an_ambiguous_target_is_refused_before_a_sheet_is_machined() {
                 height: "2".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -4477,6 +4524,7 @@ fn an_ambiguous_target_is_refused_before_a_sheet_is_machined() {
                 height: "20".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -4598,6 +4646,7 @@ fn boxes_joined(n: usize, pitch: f64) -> (Model, u64, Counts) {
             height: "2".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         };
         made.push(doc.add_feature(kind, None).unwrap());
     }
@@ -4670,6 +4719,7 @@ fn multi_target_join_and_separate_touching_preserve_exact_results() {
             height: "5".into(),
             operation: Operation::Join,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -4683,6 +4733,7 @@ fn multi_target_join_and_separate_touching_preserve_exact_results() {
             height: "4".into(),
             operation: Operation::Join,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -5247,6 +5298,7 @@ fn a_cut_measures_the_tight_box_of_its_tool_only() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     let cut = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -5271,6 +5323,7 @@ fn a_cut_measures_the_tight_box_of_its_tool_only() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     let cut = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -5295,6 +5348,7 @@ fn a_cut_measures_the_tight_box_of_its_tool_only() {
         height: "10".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     let cut = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -5484,6 +5538,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         height: "41".into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     doc.add_feature(hollow, None).unwrap();
     let mut model = Model::new();
@@ -5566,6 +5621,7 @@ fn a_copy_that_takes_a_whole_piece_of_a_body_is_not_a_miss() {
         height: size.to_string().into(),
         operation,
         centred: false,
+        turn: None,
     };
     let mut doc = Document::new("two pieces");
     doc.add_feature(block(Vec3::ZERO, 10.0, Operation::NewBody), Some("A")).unwrap();
@@ -5633,6 +5689,7 @@ fn a_parameter_rename_keeps_no_results_evaluated_for_another_design() {
                 height: "4".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -5746,6 +5803,7 @@ fn multi_target_join_batches_bridging_tool_with_threads_and_lineage() {
                 height: "6".into(),
                 operation: Operation::Join,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -5775,6 +5833,7 @@ fn multi_target_join_batches_bridging_tool_with_threads_and_lineage() {
                 height: "6".into(),
                 operation: Operation::Join,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -5898,6 +5957,7 @@ fn unrelated_earlier_edits_and_deletes_skip_downstream_modeled_threads() {
                 height: "A_h".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BlockA"),
         )
@@ -5920,6 +5980,7 @@ fn unrelated_earlier_edits_and_deletes_skip_downstream_modeled_threads() {
                 height: "2".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("PlateB"),
         )
@@ -6038,6 +6099,7 @@ fn unrelated_earlier_edits_and_deletes_skip_downstream_modeled_threads() {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BlockD"),
         )
@@ -6077,6 +6139,7 @@ fn unrelated_earlier_edits_and_deletes_skip_downstream_modeled_threads() {
                 height: "6".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("OverlapBlock"),
         )
@@ -6134,6 +6197,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 height: "2".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("PlateB"),
         )
@@ -6290,6 +6354,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 height: "A_h".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BlockA"),
         )
@@ -6311,6 +6376,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 height: "12".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BlockB"),
         )
@@ -6382,6 +6448,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 height: "8".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("PlateC"),
         )
@@ -6584,6 +6651,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 height: "A_h".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BlockA"),
         )
@@ -6740,6 +6808,7 @@ fn hollow_tube(doc: &mut Document, len: f64, w: f64, h: f64, wall: f64) {
         height: h.to_string().into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     doc.add_feature(outer, Some("Tube")).unwrap();
     let cavity = FeatureKind::Box {
@@ -6749,6 +6818,7 @@ fn hollow_tube(doc: &mut Document, len: f64, w: f64, h: f64, wall: f64) {
         height: (h - 2.0 * wall).to_string().into(),
         operation: Operation::Cut,
         centred: false,
+        turn: None,
     };
     doc.add_feature(cavity, Some("Cavity")).unwrap();
 }
@@ -6888,6 +6958,7 @@ fn mirroring_cuts_that_split_a_body_matches_sequential_pieces_and_names() {
             height: "12".into(),
             operation: Operation::Cut,
             centred: false,
+            turn: None,
         };
         let c1 = doc.add_feature(slice, Some("Slice")).unwrap();
         let c2 = doc.add_feature(hole(Vec3::new(40.0, 5.0, 10.0), Vec3::new(0.0, 0.0, -1.0), 4.0), Some("Hole")).unwrap();
@@ -6935,6 +7006,7 @@ fn mirroring_cuts_that_consume_the_target_matches_sequential_refusal() {
             height: "12".into(),
             operation: Operation::Cut,
             centred: false,
+            turn: None,
         };
         let c1 = doc.add_feature(cover, Some("Cover")).unwrap();
         let c2 = doc.add_feature(hole(Vec3::new(40.0, 5.0, 10.0), Vec3::new(0.0, 0.0, -1.0), 4.0), Some("Hole")).unwrap();
@@ -6975,6 +7047,7 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
                     height: "5".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some(&format!("HardwareBox{k}")),
             )
@@ -6991,6 +7064,7 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
                 height: "20".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("HousingBody"),
         )
@@ -7005,6 +7079,7 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("CapBody"),
         )
@@ -7068,6 +7143,7 @@ fn captured_face_anchor_and_sketch_link_digests_stay_invariant_across_rigid_moti
                 height: "10".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             Some("HousingCut"),
         )
@@ -7142,6 +7218,7 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
                 height: "20".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("HousingBody"),
         )
@@ -7195,6 +7272,7 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Base"),
         )
@@ -7211,6 +7289,7 @@ fn release_left_skips_historical_state_scans_while_appending_and_releases_depart
                 height: "8".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -7278,6 +7357,7 @@ fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -7366,6 +7446,7 @@ fn fast_path_model_renames_clear_last_recomputed() {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Plate"),
         )
@@ -7428,6 +7509,7 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
                     height: "20".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -7449,6 +7531,7 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
                 height: "22".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -7561,6 +7644,7 @@ fn join_with_distant_bodies_skips_contact_tests_and_meshing_for_distant_targets(
         height: "4".into(),
         operation: Operation::Join,
         centred: false,
+        turn: None,
     };
     let f1 = doc.add_feature(boss, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7745,6 +7829,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             height: "4".into(),
             operation: Operation::Cut,
             centred: false,
+            turn: None,
         },
         None,
     )
@@ -7945,6 +8030,7 @@ fn saved_model_states_share_origin_frames() {
                     height: "10 mm".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -8133,6 +8219,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
                     height: "10 mm".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -8371,6 +8458,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
                     height: "10 mm".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -8448,6 +8536,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
                     height: "10 mm".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -8515,6 +8604,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
                     height: "10 mm".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -8724,6 +8814,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                     height: "10 mm".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -8861,6 +8952,7 @@ fn adding_unrelated_component_keeps_eval_cache_warm() {
                 height: "6".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Plate"),
         )
@@ -8909,6 +9001,7 @@ fn component_display_metadata_changes_keep_eval_cache_warm() {
                 height: "6".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Plate"),
         )
@@ -8948,6 +9041,7 @@ fn component_display_metadata_changes_keep_eval_cache_warm() {
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Cube"),
         )
@@ -8982,6 +9076,7 @@ fn renaming_reached_component_invalidates_its_cache_key() {
                 height: "6".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("Plate"),
         )
@@ -8998,6 +9093,7 @@ fn renaming_reached_component_invalidates_its_cache_key() {
                 height: "6".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             Some("MissCut"),
         )
@@ -9253,6 +9349,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 height: "12".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("BaseCupBox"),
         )
@@ -9285,6 +9382,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 height: "10".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             Some("ArmBarBox"),
         )
@@ -9314,6 +9412,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 references: Vec::new(),
                 old_surface_start: false,
                 mirror_outward: false,
+                measure_from: Default::default(),
                 hardware: None,
                 far: None,
             },
@@ -9551,6 +9650,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     height: "4".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -9568,6 +9668,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     height: "6".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -9616,6 +9717,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     height: "10".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -9666,6 +9768,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     height: "5".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -9768,6 +9871,7 @@ fn bench_placement_reuse_parametric() {
                     height: "12".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 Some(&format!("Box{i}")),
             )
@@ -10649,6 +10753,29 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     state.threads.extend(variants);
     super::dedup_threads(&mut state);
     assert_eq!(state.threads.len(), 8);
+}
+
+/// A hole along a world axis beside a wall of the part it drills reads how high the part rises
+/// from the part's exact box, without moving the part into the hole's frame: the moved copy was
+/// a new record, which the kernel read in again with every blend face proved again, so on a
+/// filleted part that was most of every hole drilled into it. A slanted hole still measures the
+/// part in its own frame, where the box is tight about its axis.
+#[test]
+fn a_hole_along_an_axis_reads_the_part_beside_it_without_moving_it() {
+    let plate = kernel::box_solid(Vec3::new(-50.0, -50.0, -5.0), Vec3::new(50.0, 50.0, 0.0)).unwrap();
+    let wall = kernel::box_solid(Vec3::new(10.0, -50.0, 0.0), Vec3::new(20.0, 50.0, 10.0)).unwrap();
+    let part = kernel::boolean(&plate, &wall, kernel::BoolOp::Union).unwrap().unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Part".into(), part, 0));
+    // Into the plate's top at the origin, square to it: the wall beside it is not in the way.
+    let square = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
+    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5));
+    assert_eq!((run_on.0, run_on.1.len()), (0.5, 0), "the run-on is kept whole");
+    assert_eq!(work.run_on_frames, 0, "{work:?}");
+    // Slanted, the part's box says nothing tight about the axis: it is measured in the frame.
+    let slanted = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.3, 1.0)).unwrap();
+    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5));
+    assert_eq!(work.run_on_frames, 1, "{work:?}");
 }
 
 /// A hole's direction never skips a body silently. A body whose exact box the kernel can't

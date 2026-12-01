@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{SaveAsParams, SaveParams, SaveResult};
 use crate::Session;
