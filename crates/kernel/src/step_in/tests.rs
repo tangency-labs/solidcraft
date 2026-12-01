@@ -582,16 +582,18 @@ fn ball_cut_flat(normal: &str, flat: &str, rest: &str, axis: &str, reference: &s
 /// confirm the loop's way round (#25090), and the sphere face stays the patch its loop encloses:
 /// a dome, the sphere above z = 3 (axis along x, so the circle winds round neither its axis nor
 /// a pole), with the flat facing −z and the dome's loop run the same way as the flat's (the
-/// file's loop the wrong way round); and the flat facing +z with its loop run clockwise about its
-/// normal (the flat the wrong way round) and the sphere's loop round the dome. Neither is
-/// completed into the rest of the sphere; each reads as the dome, 52π/3, the cap of height 2 of
-/// a sphere of radius 5, π·2²·(3·5 − 2)/3.
+/// file's loop the wrong way round); and the flat facing −z with its loop run clockwise about its
+/// normal (the flat the wrong way round), the sphere's loop the other way from it, clockwise
+/// round the dome. Neither is completed into the rest of the sphere: the sphere face stays the
+/// patch above the plane its loop encloses, which with the disc bounds the dome whichever way
+/// the reader turns the two, 52π/3, the cap of height 2 of a sphere of radius 5,
+/// π·2²·(3·5 − 2)/3.
 #[test]
 fn a_plane_that_does_not_confirm_a_sphere_faces_loop_leaves_it_the_patch() {
     use std::f64::consts::PI;
     let volume = 52.0 * PI / 3.0;
     for (what, normal, flat, rest) in
-        [("the dome's loop run like the flat's", "0.,0.,-1.", ".F.", ".F."), ("the flat clockwise", "0.,0.,1.", ".F.", ".T.")]
+        [("the dome's loop run like the flat's", "0.,0.,-1.", ".F.", ".F."), ("the flat clockwise", "0.,0.,-1.", ".T.", ".F.")]
     {
         let t = ball_cut_flat(normal, flat, rest, "1.,0.,0.", "0.,0.,1.");
         let imp = step_import(&t).unwrap_or_else(|e| panic!("{what}: {e}"));
