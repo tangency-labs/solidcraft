@@ -3,8 +3,9 @@
 //! the writing system adds so that a reader can check what it built. [`read`] takes them from the
 //! parsed [`Exchange`] in millimetres, for an importer to compare with the bodies it built.
 //!
-//! A property is a `PROPERTY_DEFINITION` named `geometric validation property` whose
-//! `PROPERTY_DEFINITION_REPRESENTATION` gives a representation of its values:
+//! A property is a `PROPERTY_DEFINITION` named `geometric validation property` on a part's
+//! `PRODUCT_DEFINITION_SHAPE`, whose `PROPERTY_DEFINITION_REPRESENTATION` gives a representation
+//! of its values:
 //! - `MEASURE_REPRESENTATION_ITEM`s named `volume measure` (a `VOLUME_MEASURE`), and
 //!   `surface area measure`, `wetted area measure` (the outer shells' area) and
 //!   `independent surface area measure` (the surface models' area), each an `AREA_MEASURE`, in
@@ -12,14 +13,11 @@
 //! - `CARTESIAN_POINT`s named `centre point` (the solids' centre) and `surface centre point` (the
 //!   surface models'), in the length unit of the representation's context.
 //!
-//! It is about a part when it is defined on the part's `PRODUCT_DEFINITION_SHAPE`, and about some
-//! of a part's solids when it is defined on a `SHAPE_ASPECT` that identifies them (by a
-//! `GEOMETRIC_ITEM_SPECIFIC_USAGE` or `ITEM_IDENTIFIED_REPRESENTATION_USAGE`, or by a
-//! `SHAPE_DEFINITION_REPRESENTATION` of a property of the aspect). Anything else (a property of an
-//! occurrence, of faces or curves, a figure in a unit that cannot be read) is not read: nothing
-//! here fails.
+//! Anything else is not read: a property of a shape aspect (some of a part's solids) or of an
+//! occurrence, a figure of faces or curves, a figure in a unit that cannot be read. Nothing here
+//! fails.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use solidcore::math::det;
 
@@ -30,7 +28,7 @@ use crate::units::{self, UnitKind};
 /// The name every geometric validation property carries.
 const NAME: &str = "geometric validation property";
 
-/// What a property states, in millimetres.
+/// What a property states, in millimetres, in the part's coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quantity {
     /// The solids' volume (mm³).
@@ -41,38 +39,29 @@ pub enum Quantity {
     WettedArea(f64),
     /// The surface models' area (mm²).
     SheetArea(f64),
-    /// The solids' centre, in the part's coordinates (mm).
+    /// The solids' centre (mm).
     Centre([f64; 3]),
-    /// The surface models' centre, in the part's coordinates (mm).
+    /// The surface models' centre (mm).
     SheetCentre([f64; 3]),
 }
 
-/// What a property is about.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Target {
-    /// A part: the `PRODUCT_DEFINITION` (entity id) whose shape the property is defined on.
-    Part(u64),
-    /// The solids (entity ids, in id order) a shape aspect identifies.
-    Solids(Vec<u64>),
-}
-
-/// One figure a file states.
+/// One figure a file states for a part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stated {
     /// The `PROPERTY_DEFINITION` (entity id).
     pub property: u64,
-    /// What it is about.
-    pub target: Target,
+    /// The part: the `PRODUCT_DEFINITION` (entity id) whose shape the property is defined on.
+    pub definition: u64,
     /// The figure.
     pub quantity: Quantity,
 }
 
-/// Every figure the file's geometric validation properties state, in the order of their
-/// `PROPERTY_DEFINITION_REPRESENTATION`s and, within one, of the representation's items.
+/// Every figure the file's geometric validation properties state for its parts, in the order of
+/// their `PROPERTY_DEFINITION_REPRESENTATION`s and, within one, of the representation's items;
+/// an item a part's properties list again is read once.
 pub fn read(ex: &Exchange) -> Vec<Stated> {
     let mut stated = Vec::new();
-    // The solids each shape aspect identifies, found once the file has a property on an aspect.
-    let mut aspects: Option<BTreeMap<u64, Vec<u64>>> = None;
+    let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
     for e in ex.entities.values() {
         let Some(link) = e.record("PROPERTY_DEFINITION_REPRESENTATION") else { continue };
         let (Some(property), Some(rep)) = (link.first().and_then(Param::as_ref_id), link.get(1).and_then(Param::as_ref_id)) else { continue };
@@ -80,80 +69,27 @@ pub fn read(ex: &Exchange) -> Vec<Stated> {
         if !p.first().and_then(Param::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(NAME)) {
             continue;
         }
-        let Some(target) = p.get(2).and_then(Param::as_ref_id).and_then(|t| target(ex, t, &mut aspects)) else { continue };
+        let Some(definition) = p.get(2).and_then(Param::as_ref_id).and_then(|t| part(ex, t)) else { continue };
         let Some((items, context)) = ex.get(rep).and_then(topology::representation) else { continue };
         let length = context.map_or(1.0, |c| units::context(ex, c).units.len);
         for item in items {
+            if !seen.insert((definition, item)) {
+                continue;
+            }
             if let Some(quantity) = quantity(ex, item, length) {
-                stated.push(Stated { property, target: target.clone(), quantity });
+                stated.push(Stated { property, definition, quantity });
             }
         }
     }
     stated
 }
 
-/// What the property defined on `#id` is about: a part (on a `PRODUCT_DEFINITION_SHAPE` of a
-/// product definition), or the solids a `SHAPE_ASPECT` identifies when every item it identifies
-/// but placements is a solid or surface model. `None` for anything else.
-fn target(ex: &Exchange, id: u64, aspects: &mut Option<BTreeMap<u64, Vec<u64>>>) -> Option<Target> {
-    let e = ex.get(id)?;
-    if let Some(p) = e.record("PRODUCT_DEFINITION_SHAPE") {
-        let definition = p.get(2)?.as_ref_id()?;
-        let d = ex.get(definition)?;
-        return (d.has("PRODUCT_DEFINITION") || d.has("PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")).then_some(Target::Part(definition));
-    }
-    if !e.has("SHAPE_ASPECT") {
-        return None;
-    }
-    let identified = aspects.get_or_insert_with(|| aspect_items(ex)).get(&id)?;
-    let mut solids = Vec::new();
-    for &item in identified {
-        let name = ex.get(item)?.name();
-        if name == "AXIS2_PLACEMENT_3D" || name == "AXIS2_PLACEMENT_2D" {
-            continue;
-        }
-        if !topology::is_solid_item(name) {
-            return None;
-        }
-        solids.push(item);
-    }
-    solids.sort_unstable();
-    solids.dedup();
-    (!solids.is_empty()).then_some(Target::Solids(solids))
-}
-
-/// The items each shape aspect (by entity id) identifies: the identified items of every
-/// `ITEM_IDENTIFIED_REPRESENTATION_USAGE` (a `GEOMETRIC_ITEM_SPECIFIC_USAGE` too) whose definition
-/// is the aspect, and the items of every `SHAPE_DEFINITION_REPRESENTATION` whose definition is a
-/// property of the aspect.
-fn aspect_items(ex: &Exchange) -> BTreeMap<u64, Vec<u64>> {
-    let mut items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for e in ex.entities.values() {
-        if let Some(usage) = e.record("GEOMETRIC_ITEM_SPECIFIC_USAGE").or_else(|| e.record("ITEM_IDENTIFIED_REPRESENTATION_USAGE")) {
-            let Some(aspect) = usage.get(2).and_then(Param::as_ref_id) else { continue };
-            let identified: Vec<u64> = match usage.get(4) {
-                Some(Param::Ref(item)) => vec![*item],
-                Some(Param::List(list)) => list.iter().filter_map(Param::as_ref_id).collect(),
-                _ => continue,
-            };
-            items.entry(aspect).or_default().extend(identified);
-        } else if let Some(sdr) = e.record("SHAPE_DEFINITION_REPRESENTATION") {
-            let aspect = sdr
-                .first()
-                .and_then(Param::as_ref_id)
-                .and_then(|p| ex.get(p))
-                .and_then(|p| p.record("PROPERTY_DEFINITION").or_else(|| p.record("PRODUCT_DEFINITION_SHAPE")))
-                .and_then(|p| p.get(2))
-                .and_then(Param::as_ref_id)
-                .filter(|a| ex.get(*a).is_some_and(|a| a.has("SHAPE_ASPECT")));
-            let Some(aspect) = aspect else { continue };
-            let Some((listed, _)) = sdr.get(1).and_then(Param::as_ref_id).and_then(|r| ex.get(r)).and_then(topology::representation) else {
-                continue;
-            };
-            items.entry(aspect).or_default().extend(listed);
-        }
-    }
-    items
+/// The product definition whose shape `#id` is: a `PRODUCT_DEFINITION_SHAPE` of a
+/// `PRODUCT_DEFINITION` (not of an occurrence). `None` for anything else.
+fn part(ex: &Exchange, id: u64) -> Option<u64> {
+    let definition = ex.get(id)?.record("PRODUCT_DEFINITION_SHAPE")?.get(2)?.as_ref_id()?;
+    let d = ex.get(definition)?;
+    (d.has("PRODUCT_DEFINITION") || d.has("PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")).then_some(definition)
 }
 
 /// The figure validation item `#id` states, scaled to millimetres (`length`: the millimetres in
