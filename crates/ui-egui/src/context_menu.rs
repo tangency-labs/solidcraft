@@ -4093,6 +4093,17 @@ fn show_selection_toolbar(app: &mut SolveApp, ctx: &egui::Context, at: Pos2) {
     } else {
         Vec::new()
     };
+    let path = crumbs.iter().rev().find_map(|(_, selected)| match selected {
+        Sel::Occurrence { path } => Some(path.clone()),
+        _ => None,
+    });
+    let target = path.map_or(Target::Viewport, |path| Target::Occurrence { path });
+    let menu_items = items(app, &target);
+    let mut extras: Vec<_> = crate::quick_menu::EXTRA
+        .iter()
+        .filter(|(id, _)| app.preferences.selection_toolbar_extra.iter().any(|saved| saved == id))
+        .filter_map(|(id, _)| menu_items.iter().find(|item| item.id == *id && item.enabled).cloned())
+        .collect();
     let mut actions: Vec<_> = crate::quick_menu::fitting(app).into_iter().filter(|item| item.enabled).collect();
     let more = actions.len() > 6;
     actions.truncate(6);
@@ -4115,8 +4126,21 @@ fn show_selection_toolbar(app: &mut SolveApp, ctx: &egui::Context, at: Pos2) {
             if !crumbs.is_empty() {
                 selected = draw_selection_breadcrumbs(ui, &crumbs);
             }
-            if !actions.is_empty() {
+            if !extras.is_empty() {
                 if !crumbs.is_empty() {
+                    ui.separator();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for item in &extras {
+                        let label = solidcraft_ui_text::tr_command(&item.id, &item.label);
+                        if ui.small_button(label).on_hover_text(item.tip.as_deref().unwrap_or(&item.label)).clicked() {
+                            picked = Some(item.clone());
+                        }
+                    }
+                });
+            }
+            if !actions.is_empty() {
+                if !crumbs.is_empty() || !extras.is_empty() {
                     ui.separator();
                 }
                 ui.horizontal_wrapped(|ui| {
