@@ -214,6 +214,11 @@ impl HeldBody for Loopback {
         Some(exact.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
     }
 
+    fn face_sense(&self, face: u64) -> Option<Result<bool, BackendError>> {
+        let sense = usize::try_from(face).ok().and_then(|f| self.body.face_sense(f));
+        Some(sense.ok_or_else(|| BackendError::Invalid(format!("no side for face {face}"))))
+    }
+
     fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
         let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
@@ -281,13 +286,17 @@ fn held_mesh(m: solidcraft_geom::Mesh) -> HeldMesh {
     // Copied as solidcore gave it: no geometry is worked out here.
     let solidcraft_geom::Mesh { positions, normals, triangles, tri_face, edges, edge_faces, seams, smooth_edges, sharp_edges, .. } = m;
     let p = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    // Its ids are its record's indices (its topology is its record's), so its edges are listed
+    // by them.
+    let edge_ids = (0u64..).take(edges.len()).collect();
     HeldMesh {
         positions: positions.into_iter().map(p).collect(),
         normals: normals.into_iter().map(p).collect(),
         triangles,
-        tri_face,
+        tri_face: tri_face.into_iter().map(u64::from).collect(),
         edges: edges.into_iter().map(|e| e.into_iter().map(p).collect()).collect(),
-        edge_faces,
+        edge_faces: edge_faces.into_iter().map(|fs| fs.into_iter().map(u64::from).collect()).collect(),
+        edge_ids,
         seams,
         smooth: smooth_edges,
         sharp: sharp_edges,
@@ -466,6 +475,55 @@ mod tests {
             }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+    }
+
+    /// What naming and picking read of a body's edges: its seams, the pieces that are one edge to
+    /// the user, the vertices inside one edge, the counts merged over seams, its edges as lines
+    /// and its ray tolerance. A held body answers each from what its kernel gives (topology,
+    /// faces' exact surfaces and sides, edges' exact curves, vertex points) as solidcore answers
+    /// from the record, with no record made. A ball whose seam splits a slot's arc (#16122) and
+    /// a box drilled through.
+    #[test]
+    fn a_held_body_gives_its_seams_and_whole_edges_with_no_record() {
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 12.5), 12.5).unwrap();
+        let slot = crate::box_solid(Vec3::new(-5.0, -20.0, 15.0), Vec3::new(5.0, 20.0, 30.0)).unwrap();
+        let slotted = crate::boolean(&ball, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        for (what, solid) in [("slotted ball", slotted), ("drilled box", drilled)] {
+            let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+            let mesh = solidcraft_geom::Mesh::default();
+            assert_eq!(crate::seam_flags(&held, &mesh), crate::seam_flags(&solid, &mesh), "{what}");
+            for e in 0..solid.edge_count() {
+                assert_eq!(crate::whole_edge(&held, e), crate::whole_edge(&solid, e), "{what}: edge {e}");
+            }
+            assert_eq!(crate::running_on_vertices(&held), crate::running_on_vertices(&solid), "{what}");
+            assert_eq!(crate::merged_topology(&held).unwrap(), crate::merged_topology(&solid).unwrap(), "{what}");
+            assert_eq!(held.ray_tolerance().to_bits(), solid.ray_tolerance().to_bits(), "{what}");
+            let (lines, solid_lines) = (held.edge_lines(), solid.edge_lines());
+            for p in [Vec3::new(8.0, 5.0, 10.0), Vec3::new(5.0, 7.0, 21.5), Vec3::new(0.0, 0.0, 0.0)] {
+                assert_eq!(lines.nearest(p), solid_lines.nearest(p), "{what}: at {p:?}");
+            }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// Exact face and edge queries of a held body ([`crate::query::Query::of`]) read the loopback's
+    /// own form, as solidcore's: the same faces at a point and the same edge points, with no
+    /// record made.
+    #[test]
+    fn a_held_body_answers_exact_queries_on_its_own_form_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(Body::from_record_unheld(drilled.record().clone()).unwrap());
+        let (q, solid) = (crate::query::Query::of(&held), crate::query::Query::of(&drilled));
+        for p in [Vec3::new(8.0, 5.0, 10.0), Vec3::new(0.0, 10.0, 15.0), Vec3::new(10.0, 20.0, 30.0)] {
+            assert_eq!(q.faces_at(p, 1e-6), solid.faces_at(p, 1e-6), "at {p:?}");
+        }
+        for e in 0..drilled.edge_count() {
+            assert_eq!(q.edge_points(e, 1e-3), solid.edge_points(e, 1e-3), "edge {e}");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
     /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:

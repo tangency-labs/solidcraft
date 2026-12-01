@@ -41,6 +41,16 @@ impl<'a> Query<'a> {
         Query { record, form: kernel().query(record) }
     }
 
+    /// `body` made ready: the record of the form the kernel answering queries holds it in
+    /// (solidcore's own form, also behind a body the loopback holds). A body another kernel holds
+    /// has its record made, and that read counted where this is asked from
+    /// ([`crate::record_reads`]), until that kernel answers these queries itself.
+    #[must_use]
+    #[track_caller]
+    pub fn of(body: &'a crate::Body) -> Query<'a> {
+        Query::new(body.kernel_record())
+    }
+
     /// The record it reads.
     #[must_use]
     pub fn record(&self) -> &'a Brep {

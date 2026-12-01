@@ -3783,7 +3783,9 @@ fn export_to(
         }
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else if format == Format::Step && bodies.is_empty() && !s.doc.occurrences.is_empty() {
-        solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?
+        let bytes;
+        (bytes, warnings) = solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?;
+        bytes
     } else {
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
         // file the design's properties where the format has a place for them.
@@ -3832,7 +3834,7 @@ fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
 }
 
 fn skipped_from_warnings(warnings: &[String]) -> Vec<String> {
-    warnings.iter().filter_map(|w| w.split_once(": skipped: meshing failed").map(|(b, _)| b.to_string())).collect()
+    warnings.iter().filter_map(|w| w.split_once(": skipped: ").map(|(b, _)| b.to_string())).collect()
 }
 
 /// A picture of the part, drawn only for a format that has a place for it.
@@ -4254,12 +4256,13 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
     Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::Glb)}))
 }
 
-/// An image the design shows on the model: its corners in the world (following its sketch when
-/// anchored), its component and its image.
+/// An image the design shows on the model: its corners in its component's frame and in the world
+/// (at the first placement, following its sketch when anchored), its owner component and its image.
 struct ShownDecal {
     name: String,
     component: u64,
-    corners: [solidcore_record::Vec3; 4],
+    local: solidcraft_doc::canvas::CanvasCorners,
+    corners: solidcraft_doc::canvas::CanvasCorners,
     image: Vec<u8>,
 }
 
@@ -4275,8 +4278,8 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
             warnings.push(format!("decal `{}`: its image is damaged: left out", c.name));
             continue;
         }
-        let corners = match doc.canvas_corners(&vals, c, st) {
-            Ok(corners) => corners,
+        let (owner, local) = match doc.canvas_local_corners(&vals, c, st) {
+            Ok(placed) => placed,
             Err(e) => {
                 warnings.push(format!("decal `{}`: {e}: left out", c.name));
                 continue;
@@ -4290,7 +4293,9 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
         if c.opacity < 1.0 {
             warnings.push(format!("decal `{}` is partly transparent in SolidCraft: exported opaque", c.name));
         }
-        decals.push(ShownDecal { name: c.name.clone(), component: c.component, corners, image });
+        let m = doc.component_transform(owner);
+        let corners = if solidcraft_doc::is_identity(&m) { local } else { local.map(|p| solidcraft_doc::apply_point(&m, p)) };
+        decals.push(ShownDecal { name: c.name.clone(), component: owner, local, corners, image });
     }
     decals
 }
@@ -4380,10 +4385,17 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if !kinematic && !s.uncaptured_moves().is_empty() {
         warnings.push("components moved but not captured are exported where the design places them".to_string());
     }
-    let decals = shown_decals(&s.doc, &st, &mut warnings)
-        .into_iter()
-        .map(|d| solidcraft_io::SdfDecal { name: d.name, corners: d.corners, image: d.image })
-        .collect();
+    let placements = s.doc.placements();
+    let mut decals = Vec::new();
+    for d in shown_decals(&s.doc, &st, &mut warnings) {
+        for (comp, _, m) in &placements {
+            if *comp != d.component {
+                continue;
+            }
+            let corners = if solidcraft_doc::is_identity(m) { d.local } else { d.local.map(|p| solidcraft_doc::apply_point(m, p)) };
+            decals.push(solidcraft_io::SdfDecal { name: d.name.clone(), corners, image: d.image.clone() });
+        }
+    }
     let options = solidcraft_io::SdfOptions {
         name: name.clone(),
         is_static,
