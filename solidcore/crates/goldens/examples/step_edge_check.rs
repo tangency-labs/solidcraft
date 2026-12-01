@@ -3,16 +3,17 @@
 //! edge's own direction), and the edges whose ends miss their vertices.
 //!
 //! `cargo run --profile goldens -p goldens --example step_edge_check -- <file.stp>...`
+use solidcore::math::det;
 
 fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    (det::powi(a[0] - b[0], 2) + det::powi(a[1] - b[1], 2) + det::powi(a[2] - b[2], 2)).sqrt()
 }
 
 fn main() {
     for file in std::env::args().skip(1) {
         let Some(model) = std::fs::read(&file)
             .ok()
-            .and_then(|b| step_import::import(&b, &step_import::Limits::default()).ok())
+            .and_then(|b| step_export::import(&b, &step_export::Limits::default()).ok())
         else {
             println!("{file}: unreadable");
             continue;
@@ -22,8 +23,8 @@ fn main() {
             for (ei, e) in body.edges.iter().enumerate() {
                 n += 1;
                 let (Some(p0), Some(p1)) = (
-                    step_import::script::edge_point(e, 0.0),
-                    step_import::script::edge_point(e, 1.0),
+                    goldens::script::edge_point(e, 0.0),
+                    goldens::script::edge_point(e, 1.0),
                 ) else {
                     continue;
                 };

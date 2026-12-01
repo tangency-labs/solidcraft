@@ -79,15 +79,20 @@
 //!   ([`Surface::global_surface_intersect_with_partial`]). The general intersection
 //!   resets them first (`SmSurfaceIntersector::DoIntersection`): a special case that asks
 //!   for it keeps none of its own outputs.
-//! - **Touching loops** (not upstream, WR-405, tangency-labs/solidcore#892, opt-in
-//!   `Kernel::fixes.join_touching_loops`): `create_plane_with_3d_curves`
+//! - **A torus second** (not upstream): a sphere, cone, cylinder or surface of revolution
+//!   first runs the torus's special cases (`torus_special_cases_into`, which also take a
+//!   cylinder) with the torus first and swaps the UV curves, so both orders take the same
+//!   closed form; upstream's dispatch of the first surface has no torus case, and the
+//!   torus's own takes no cylinder.
+//! - **Touching loops** (not upstream, WR-405, tangency-labs/solidcore#892):
+//!   `create_plane_with_3d_curves`
 //!   joins a loop touching another loop of its face at a vertex into that loop
 //!   (`join_touching_loops`, the SolidCraft fork's `JoinTouchingLoops`).
-//! - **`IsParallelToVector`** (WR-39, #2145, opt-in
-//!   `Kernel::fixes.surface_parallel_to_vector_checks`): [`Surface::is_parallel_to_vector`]
-//!   forwards `k` to [`BSplineSurface::is_parallel_to_vector_with_kernel`] and
-//!   [`Plane::is_parallel_to_vector_with_kernel`] for every `SmBSplineSurface`-derived
-//!   kind (`BSpline`, `Plane`, `Cone`, `SurfOfRevolution`, `SurfOfExtrusion`, `Sphere`,
+//! - **`IsParallelToVector`** (WR-39, #2145): [`Surface::is_parallel_to_vector`] is
+//!   `false` for a vector that cannot be unitised and tests the control net against the
+//!   chord direction ([`BSplineSurface::is_parallel_to_vector`],
+//!   [`Plane::is_parallel_to_vector`]) for every `SmBSplineSurface`-derived kind
+//!   (`BSpline`, `Plane`, `Cone`, `SurfOfRevolution`, `SurfOfExtrusion`, `Sphere`,
 //!   `Torus`).
 //! - **Edit notifications.** `SwapUV`'s `Notify` calls (`SetCanonical`'s for the
 //!   kinds built on `SmBSplineSurface`, `SmSrfInVolume`'s own) need a context and an
@@ -204,14 +209,13 @@
 //!   ([`Surface::keep_standalone_trim_cache`]). The stored cache's own surface copy
 //!   gets a slot of its own (no self-reference); a cache taken out shares the slot
 //!   again until it is stored. Other surface caches are built afresh instead of being
-//!   kept on the surface (`m_pCacheObj`), but whether that cache's tree has been built
-//!   is observable: `GetDomainWithContinuity`, `LiftCurve`, `GetSurfaceContinuity` and
-//!   the drop-curve boundary search read the continuity arrays without `GetTree`.
-//!   [`Surface::cache_tree_state`] keeps that bit of history ([`CacheTreeState`]) in a
-//!   slot shared by the surface and its evaluation copies (which stand for upstream's
-//!   pointers to the one object); `Clone` starts an empty slot, as the copy
-//!   constructor leaves `m_pCacheObj` null. The cache builds of `surface.surface_p1`
-//!   and `surface.surface_cache_p3` keep it in step.
+//!   kept on the surface (`m_pCacheObj`). Whether upstream's cache had its tree built
+//!   is not modelled: the continuity arrays upstream reads from a cache without
+//!   `GetTree` are a function of the surface alone ([`Surface::continuities`]), so
+//!   every cache answers them the same, built or not. The slot is shared by the
+//!   surface and its evaluation copies (which stand for upstream's pointers to the one
+//!   object); `Clone` starts an empty slot, as the copy constructor leaves
+//!   `m_pCacheObj` null.
 //! - **Lazy NURB degree and knots.** Upstream `GetDegree` / `GetKnots` make a missing
 //!   NURB (`GetOrCreateGwNurbPointer`); [`Surface::degree`] and [`Surface::knots`] read
 //!   the stored base, so a lazy extrusion, cone, sphere or torus answers `0` / the
@@ -245,9 +249,10 @@ use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurvePropertyType};
 use crate::curve::line::Line;
+use crate::error::surface::SurfaceFailure;
 use crate::error::{
-    ignore_status, EntityRef, Result, SolidError, SM_ERR, SM_ERR_NOT_WITHIN_TOLERANCE,
-    SM_ERR_OUTSIDE_OF_DOMAIN,
+    ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR,
+    SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN,
 };
 use crate::geom::a_object::{self, AObject, CacheStore};
 use crate::geom::assert_array::labels::DERIV_SURF_DEFINITION_TYPE;
@@ -289,7 +294,9 @@ use crate::nurbs::knots::Side;
 use crate::surface::ball_patch::{BallPatch, BALL_PATCH_TYPE};
 use crate::surface::cone::Cone;
 use crate::surface::curve_bounded_surface::CurveBoundedSurface;
+use crate::surface::offset_definition::OffsetDefinition;
 use crate::surface::offset_surface::OffsetSurface;
+use crate::surface::plane::p2::PlaneIntersectWarning;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::corner::CornerDefinition;
 use crate::surface::procedural_blend::exact::ExactRound;
@@ -303,9 +310,11 @@ use crate::surface::surf_of_extrusion::SurfOfExtrusion;
 use crate::surface::surf_of_revolution::p3::intersect_revolved_into;
 use crate::surface::surf_of_revolution::{Revolved, SurfOfRevolution};
 use crate::surface::surface::p1::{StepSurface, SurfaceIntersectContext, SurfaceSolveContext};
+use crate::surface::surface::p3::SingularitiesMemo;
+use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::SurfaceCache;
+use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -366,11 +375,23 @@ const OP_BREAKS: &str = "surface::surface::p2::set_up_breaks";
 const OP_CURVE_ON_CLASSIFY: &str = "surface::surface::p2::Surface::curve_on_classify";
 
 /// `SM_ERR` of a base-class default.
-const fn base_err() -> SolidError {
-    SolidError::sm_err(OP_BASE)
+fn base_err() -> SolidError {
+    SolidError::surface(OP_BASE, SurfaceFailure::UnsupportedSurfaceKind)
 }
 
 // ---- the surface object ---------------------------------------------------------------
+
+/// Not upstream (#16982 review): runs a kind's reversal `edit` on `s`, putting `s` back as
+/// it was when the edit fails, so a reversal either completes (the NURB reversed and the
+/// analytic data rebuilt from it) or changes nothing.
+fn reverse_or_restore<T: Clone>(s: &mut T, edit: impl FnOnce(&mut T) -> Result<()>) -> Result<()> {
+    let before = s.clone();
+    let result = edit(s);
+    if result.is_err() {
+        *s = before;
+    }
+    result
+}
 
 /// The concrete kind of a [`Surface`] (the derived classes of `SmSurface`).
 #[derive(Debug, Clone)]
@@ -437,30 +458,25 @@ pub struct Surface {
     /// Not upstream: the memo of the natural boundary curves `CoincidenceCheck` makes
     /// (`BoundaryMemo`); a copy starts an empty one, an edit replaces it.
     boundary_memo: BoundaryMemo,
+    /// Not upstream: the memo of the singular sides `GetSingularities` finds
+    /// (`SingularitiesMemo`); a copy starts an empty one, an edit replaces it.
+    singularities_memo: SingularitiesMemo,
+    /// Not upstream: the memo of the continuity arrays ([`Surface::continuities`],
+    /// `ContinuityMemo`); an exact copy shares it, a [`Clone`] starts an empty one, an
+    /// edit replaces it.
+    continuity_memo: ContinuityMemo,
     /// Not upstream (#2485, #2488): a round of an exact class or a blend corner's face,
     /// this surface its net, keeps its definition here ([`Surface::procedural_blend`]). A
     /// copy, a piece, an extension and an edit of the parametrization carry it (the
     /// definition is a set the net is on, or within its bound of); a motion moves it; an
     /// evaluation copy, which only evaluates, has none.
     definition: Option<Box<KeptDefinition>>,
-}
-
-/// What a surface's cache slot (`SmAObject::m_pCacheObj`) holds, as far as a reader of
-/// the cache's continuity arrays (`GetUContinuitiesArray`, `GetVContinuitiesArray`)
-/// can tell without calling `GetTree`: the arrays are filled only by
-/// `SmSurfaceCache::BuildTreeBase`, which runs when a cache is made outside a Boolean
-/// operation or on the first `GetTree`, and the cache then lives on with the surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CacheTreeState {
-    /// No cache: the next `smsurf_GetSurfaceCache` makes one, building its tree
-    /// unless the context is doing a Boolean operation.
-    #[default]
-    NoCache,
-    /// A cache whose tree has not been built (made during a Boolean operation): its
-    /// continuity arrays stay empty until a `GetTree` builds the tree.
-    Unbuilt,
-    /// A cache whose tree has been built: its continuity arrays are filled.
-    Built,
+    /// Not upstream: whether the stored net is a fitted approximation of a definition (a
+    /// bound above 0: a swept wall, a Setback or Mixed corner's patch), kept by an
+    /// evaluation copy, which drops the definition itself, so that what proves a final
+    /// answer on the net alone ([`Surface::net_is_fitted`]) never takes such a net for its
+    /// surface. A copy carries it.
+    fitted_net: bool,
 }
 
 /// The trimmed surface cache a surface's cache slot holds: the `SM_OC_TRIMSRF` entry of
@@ -483,7 +499,6 @@ pub enum TrimCacheSlot {
 /// What a [`CacheSlot`] holds.
 #[derive(Debug, Default)]
 struct SlotState {
-    tree: CacheTreeState,
     trim: TrimCacheSlot,
     /// The face was modified while the trimmed cache was in use.
     face_modified_while_out: bool,
@@ -498,9 +513,8 @@ struct SlotState {
 /// passes evaluation copies ([`Surface::clone_for_evaluation`]) where upstream passes
 /// that pointer. The slot records what a later reader of the cache can observe, shared
 /// between a surface and its evaluation copies so that what is done through any of
-/// them is seen by all: whether the cache's tree was built ([`CacheTreeState`]) and,
-/// once one has been made, the surface's trimmed surface cache itself
-/// ([`TrimCacheSlot`]). `Clone` (the copy constructor, which leaves `m_pCacheObj` null)
+/// them is seen by all: once one has been made, the surface's trimmed surface cache
+/// itself ([`TrimCacheSlot`]). `Clone` (the copy constructor, which leaves `m_pCacheObj` null)
 /// starts an empty slot. Single-threaded use only orders the accesses, so the result
 /// is deterministic.
 #[derive(Debug, Default)]
@@ -523,14 +537,6 @@ impl CacheSlot {
         // leaves the state consistent, so it stays usable
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut guard)
-    }
-
-    fn get(&self) -> CacheTreeState {
-        self.with(|s| s.tree)
-    }
-
-    fn set(&self, state: CacheTreeState) {
-        self.with(|s| s.tree = state);
     }
 }
 
@@ -628,7 +634,10 @@ impl Clone for Surface {
             notify_identity: IdentitySlot::new(),
             made_kind: MadeKindSlot::default(),
             boundary_memo: BoundaryMemo::new(),
+            singularities_memo: SingularitiesMemo::new(),
+            continuity_memo: ContinuityMemo::new(),
             definition: self.definition.clone(),
+            fitted_net: self.fitted_net,
         };
         s.update_owned_bases();
         s
@@ -640,6 +649,24 @@ impl Surface {
     /// than invoking the upstream copy constructor's knot fix-up.
     pub fn clone_for_evaluation(&self) -> Result<Self> {
         self.clone_for_evaluation_depth(0)
+    }
+
+    /// A [`Surface::clone_for_evaluation`] that keeps this surface's definition
+    /// ([`Surface::procedural_blend`]): a copy an operation builds geometry from, as a shell's
+    /// working body does when it offsets each face, where an evaluation copy, which only
+    /// evaluates, has none. Only this surface's own definition is kept: a nested surface inside
+    /// its kind (an offset's or a STEP surface's base) is still an evaluation copy without one,
+    /// as it has no face of its own. Not upstream: a round of an exact class keeps its
+    /// definition beside its net (#2485), so a copy that drops it offsets the net instead of the
+    /// definition.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::clone_for_evaluation`].
+    pub(crate) fn clone_for_evaluation_keeping_definition(&self) -> Result<Self> {
+        let mut copy = self.clone_for_evaluation()?;
+        copy.definition.clone_from(&self.definition);
+        Ok(copy)
     }
 
     /// Check every owned geometry branch before invoking recursive `Clone` impls.
@@ -756,6 +783,21 @@ pub(crate) fn check_geometry_nesting(
     initial_depth: usize,
     op: &'static str,
 ) -> Result<()> {
+    any_nested_geometry(root, initial_depth, op, |_| false).map(|_| ())
+}
+
+/// The walk of [`check_geometry_nesting`], stopping at the first geometry (`root`
+/// included) for which `found` holds: whether there is one.
+///
+/// # Errors
+///
+/// As [`check_geometry_nesting`], for the geometry walked before the first found.
+pub(crate) fn any_nested_geometry(
+    root: NestedGeometry<'_>,
+    initial_depth: usize,
+    op: &'static str,
+    mut found: impl FnMut(NestedGeometry<'_>) -> bool,
+) -> Result<bool> {
     use crate::curve::curve::CurveKind;
     type Geometry<'a> = NestedGeometry<'a>;
     let mut pending = PendingGeometry::default();
@@ -766,6 +808,9 @@ pub(crate) fn check_geometry_nesting(
                 op,
                 "owned geometry nesting exceeds MAX_GEOMETRY_NESTING",
             ));
+        }
+        if found(geometry) {
+            return Ok(true);
         }
         let mut push = |geometry| pending.push((geometry, depth + 1));
         match geometry {
@@ -792,12 +837,28 @@ pub(crate) fn check_geometry_nesting(
                                 }
                                 push(Geometry::Surface(&mixed.common));
                             }
+                            CornerDefinition::TightCorner(tc) => {
+                                push(Geometry::Surface(&tc.base));
+                                push(Geometry::Surface(&tc.cylinder));
+                                for wall in &tc.walls {
+                                    push(Geometry::Surface(wall));
+                                }
+                            }
                             // Clone shares a Setback's fill instead of cloning its surfaces; a
                             // Ball holds a sphere and B-spline boundary curves, nothing nested.
                             CornerDefinition::Setback(_) | CornerDefinition::Ball(_) => {}
                         },
-                        KeptDefinition::Sweep(_) => {}
+                        // a section blend's definition holds frames, no geometry
+                        KeptDefinition::Sweep(_) | KeptDefinition::SectionBlend(_) => {}
+                        KeptDefinition::FootBlend(blend) => {
+                            for i in 0..2 {
+                                if let Some(support) = blend.support(i) {
+                                    push(Geometry::Surface(support));
+                                }
+                            }
+                        }
                         KeptDefinition::Draft(draft) => push(Geometry::Surface(&draft.source)),
+                        KeptDefinition::Offset(offset) => push(Geometry::Surface(&offset.base)),
                     }
                 }
                 match &surface.kind {
@@ -896,7 +957,7 @@ pub(crate) fn check_geometry_nesting(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 impl Surface {
@@ -927,9 +988,7 @@ impl Surface {
                 base: s.base().clone_for_evaluation(depth + 1)?,
                 major_radius: s.major_radius,
                 minor_radius: s.minor_radius,
-                // The copy constructor resets this flag; an evaluation copy must not.
                 inside_out: s.inside_out,
-                keeps_inside_out: s.keeps_inside_out,
             })),
             SurfaceKind::SurfOfRevolution(s) => {
                 SurfaceKind::SurfOfRevolution(Box::new(s.clone_for_evaluation(depth + 1)?))
@@ -957,7 +1016,17 @@ impl Surface {
             notify_identity: IdentitySlot::new(),
             made_kind: self.made_kind.shared(),
             boundary_memo: BoundaryMemo::new(),
-            definition: None,
+            singularities_memo: SingularitiesMemo::new(),
+            continuity_memo: self.continuity_memo.share(),
+            // The definition goes, what it says of the net stays; a screw sweep's goes with the
+            // copy as its label only, which no evaluation reads, so the exact intersections of
+            // a wall (`procedural_sweep::cylinder_section`) still know what it is.
+            definition: self.kept_sweep().map(|sweep| {
+                let mut label = sweep.clone();
+                label.make_label();
+                Box::new(KeptDefinition::Sweep(label))
+            }),
+            fitted_net: self.net_is_fitted(),
         })
     }
 
@@ -983,6 +1052,15 @@ impl Surface {
                 _ => {}
             }
         }
+    }
+
+    /// Gives this surface, an evaluation copy ([`Surface::clone_for_evaluation`]) about to
+    /// be edited, a cache slot and NURB cells of its own
+    /// ([`Surface::detach_nurb_cells`]), so that nothing it caches after its edits reaches
+    /// the surface it was copied from.
+    pub(crate) fn detach_for_edit(&mut self) {
+        self.cache_slot = CacheSlot::default();
+        self.detach_nurb_cells();
     }
 
     /// This surface as a B-rep's [`Snapshot`](crate::topology::Snapshot) keeps it: an
@@ -1053,7 +1131,10 @@ impl Surface {
             notify_identity: IdentitySlot::new(),
             made_kind: self.made_kind.shared(),
             boundary_memo: BoundaryMemo::new(),
+            singularities_memo: SingularitiesMemo::new(),
+            continuity_memo: self.continuity_memo.share(),
             definition: self.definition.clone(),
+            fitted_net: self.fitted_net,
         }
     }
 }
@@ -1218,7 +1299,10 @@ impl Surface {
             notify_identity: IdentitySlot::new(),
             made_kind: MadeKindSlot::default(),
             boundary_memo: BoundaryMemo::new(),
+            singularities_memo: SingularitiesMemo::new(),
+            continuity_memo: ContinuityMemo::new(),
             definition: None,
+            fitted_net: false,
         }
     }
 
@@ -1238,7 +1322,16 @@ impl Surface {
             Some(KeptDefinition::Draft(draft)) => {
                 return Some(BlendRef::Draft { draft, net: self })
             }
-            Some(KeptDefinition::Sweep(_)) | None => {}
+            Some(KeptDefinition::SectionBlend(blend)) => {
+                return Some(BlendRef::SectionBlend { blend, net: self })
+            }
+            Some(KeptDefinition::FootBlend(blend)) => {
+                return Some(BlendRef::FootBlend {
+                    blend: blend.as_ref(),
+                    net: self,
+                })
+            }
+            Some(KeptDefinition::Sweep(_) | KeptDefinition::Offset(_)) | None => {}
         }
         match self.kind() {
             SurfaceKind::ProceduralBlend(p) => Some(BlendRef::Procedural(p)),
@@ -1251,11 +1344,39 @@ impl Surface {
     #[must_use]
     pub fn procedural_sweep(&self) -> Option<SweepRef<'_>> {
         match (self.definition.as_deref(), self.kind()) {
-            (Some(KeptDefinition::Sweep(sweep)), SurfaceKind::BSpline(net)) => {
+            (Some(KeptDefinition::Sweep(sweep)), SurfaceKind::BSpline(net))
+                if !sweep.is_label() =>
+            {
                 Some(SweepRef { sweep, net })
             }
             _ => None,
         }
+    }
+
+    /// The screw-swept wall's definition this B-spline net keeps, live or as its label only
+    /// ([`ProceduralSweep::is_label`]): what a record names the wall by. `None` for any other
+    /// surface.
+    #[must_use]
+    pub fn kept_sweep(&self) -> Option<&ProceduralSweep> {
+        match (self.definition.as_deref(), self.kind()) {
+            (Some(KeptDefinition::Sweep(sweep)), SurfaceKind::BSpline(_)) => Some(sweep),
+            _ => None,
+        }
+    }
+
+    /// Whether the stored net is a fitted approximation of a definition rather than the
+    /// surface itself (not upstream): a definition kept with a bound other than 0 (a swept
+    /// wall, a Setback or Mixed corner's patch; a bound that is not a number counts), or an
+    /// evaluation copy of such a surface, which keeps this though it drops the definition.
+    /// A plain B-spline, an analytic surface and a net whose definition is exact (bound 0:
+    /// an exact round, a drafted face, a section blend, a Ball, Swept or End corner) are
+    /// their nets.
+    #[must_use]
+    pub fn net_is_fitted(&self) -> bool {
+        self.fitted_net
+            || self
+                .procedural_definition()
+                .is_some_and(|d| d.bound() != 0.0)
     }
 
     /// The definition this surface is the net of, whatever made it (#2572): a blend's
@@ -1265,7 +1386,31 @@ impl Surface {
         if let Some(blend) = self.procedural_blend() {
             return Some(DefinitionRef::Blend(blend));
         }
+        if let Some(offset) = self.offset_definition() {
+            return Some(DefinitionRef::Offset(offset));
+        }
         self.procedural_sweep().map(DefinitionRef::Sweep)
+    }
+
+    /// The offset sheet's definition this surface is the net of: a B-spline net keeping
+    /// `S + d n` ([`crate::surface::offset_definition`]); `None` for any other surface.
+    #[must_use]
+    pub fn offset_definition(&self) -> Option<&OffsetDefinition> {
+        match (self.definition.as_deref(), self.kind()) {
+            (Some(KeptDefinition::Offset(offset)), SurfaceKind::BSpline(_)) => Some(offset),
+            _ => None,
+        }
+    }
+
+    /// The certified bound of the net from the definition it keeps, 0 when it keeps none.
+    #[must_use]
+    pub fn certified_bound(&self) -> f64 {
+        self.procedural_definition().map_or(0.0, |d| d.bound())
+    }
+
+    /// Keeps `offset` as the definition of this surface, a certified offset sheet's net.
+    pub(crate) fn set_offset_definition(&mut self, offset: OffsetDefinition) {
+        self.definition = Some(Box::new(KeptDefinition::Offset(offset)));
     }
 
     /// Keeps `sweep` as the definition of this surface, its net (#2572).
@@ -1299,6 +1444,24 @@ impl Surface {
         self.definition = Some(Box::new(KeptDefinition::Draft(draft)));
     }
 
+    /// Keeps `blend` as the definition of this surface, a multi-section blend's net
+    /// ([`crate::sweep::section_blend`], #3140).
+    pub(crate) fn set_section_blend_definition(
+        &mut self,
+        blend: crate::sweep::section_blend::SectionBlendDefinition,
+    ) {
+        self.definition = Some(Box::new(KeptDefinition::SectionBlend(blend)));
+    }
+
+    /// Keeps `blend` as the definition of this surface, a foot blend's section face's net
+    /// ([`crate::blend::foot_blend`], a weld bead's, #15129).
+    pub(crate) fn set_foot_blend_definition(
+        &mut self,
+        blend: crate::blend::foot_blend::FootBlendDefinition,
+    ) {
+        self.definition = Some(Box::new(KeptDefinition::FootBlend(Box::new(blend))));
+    }
+
     /// Drops any definition this surface keeps.
     pub(crate) fn clear_definition(&mut self) {
         self.definition = None;
@@ -1306,29 +1469,24 @@ impl Surface {
 
     /// This surface's definition carried onto `piece`, a piece, extension or copy of it
     /// (#2485, #2488). A sweep's (#2572) is read point for point on its B-spline net: a
-    /// piece of another kind keeps none.
+    /// piece of another kind keeps none, but keeps that its net is fitted, as an evaluation
+    /// copy does: it is made from the fitted net, not from the sweep. What an evaluation copy
+    /// keeps of a definition it dropped, that its net is fitted ([`Surface::net_is_fitted`]),
+    /// is carried too: a copy or piece of such a copy is still a fitted net.
     fn carry_definition(&self, mut piece: Self) -> Self {
-        let sweep = matches!(self.definition.as_deref(), Some(KeptDefinition::Sweep(_)));
+        piece.fitted_net = self.fitted_net;
+        let sweep = matches!(
+            self.definition.as_deref(),
+            Some(KeptDefinition::Sweep(_) | KeptDefinition::Offset(_))
+        );
         if sweep && !matches!(piece.kind(), SurfaceKind::BSpline(_)) {
             piece.definition = None;
+            // (the definition goes, what it says of the net stays)
+            piece.fitted_net = self.net_is_fitted();
             return piece;
         }
         piece.definition.clone_from(&self.definition);
         piece
-    }
-
-    /// The state of this surface's cache slot (see [`CacheTreeState`]), shared with its
-    /// evaluation copies.
-    #[must_use]
-    pub fn cache_tree_state(&self) -> CacheTreeState {
-        self.cache_slot.get()
-    }
-
-    /// Records the state of this surface's cache slot, for this surface and every
-    /// evaluation copy of it: the cache builds keep it in step, and a caller that
-    /// rebuilds a surface which already had a cache upstream (an import) restores it.
-    pub fn set_cache_tree_state(&self, state: CacheTreeState) {
-        self.cache_slot.set(state);
     }
 
     /// Takes this surface's trimmed surface cache out of its cache slot (shared with its
@@ -1355,23 +1513,17 @@ impl Surface {
     /// Stores `cache` as the trimmed surface cache of the surface it caches (whose cache
     /// slot its own surface copy shares: upstream's
     /// `SmCacheMgr::AddToObjectCache(SM_OC_TRIMSRF, ..)`, or the return of a cache taken
-    /// with [`Surface::take_trim_cache`]), and records its tree state. A face
+    /// with [`Surface::take_trim_cache`]). A face
     /// modification noted while the cache was out ([`Surface::mark_trim_cache_face_modified`])
     /// is applied to it. The cache's own surface copy then gets a slot of its own, so
     /// that the slot does not own itself.
     pub fn store_trim_cache(mut cache: TrimSrfCache<EntityRef>) {
         let slot = cache.base().surface().cache_slot.share();
         cache.base_mut().surface_mut().cache_slot = CacheSlot::default();
-        let tree = if cache.base().tree().is_some() {
-            CacheTreeState::Built
-        } else {
-            CacheTreeState::Unbuilt
-        };
         slot.with(|s| {
             if core::mem::take(&mut s.face_modified_while_out) {
                 cache.base_mut().face_was_modified = true;
             }
-            s.tree = tree;
             s.trim = TrimCacheSlot::Stored(Box::new(cache));
         });
     }
@@ -1425,8 +1577,7 @@ impl Surface {
 
     /// Deletes this surface's trimmed surface cache (`SmCacheMgr::DeleteObjectsCache(
     /// SM_OC_TRIMSRF, ..)`), or ends a checkout without returning a cache (a build that
-    /// failed). The tree state is left as it is (the surface cache of `SM_OC_SURFACE`
-    /// keeps its own).
+    /// failed).
     pub fn delete_trim_cache(&self) {
         self.cache_slot.with(|s| {
             s.trim = TrimCacheSlot::Empty;
@@ -1498,8 +1649,8 @@ impl Surface {
     }
 
     /// Gives this surface (a copy of `src` standing for it in a B-rep copied into new
-    /// arenas, its owner already renamed) what `src`'s cache slot holds: its tree state
-    /// and its kept trimmed surface cache, the cache's topology handles renamed by
+    /// arenas, its owner already renamed) what `src`'s cache slot holds: its kept
+    /// trimmed surface cache, the cache's topology handles renamed by
     /// `map` and its face binding keyed to this surface's owner. `src` keeps its own.
     /// Upstream has one surface object, so nothing is copied there; this keeps a copy's
     /// later cache lookups seeing the cache the original's earlier ones made
@@ -1534,7 +1685,6 @@ impl Surface {
                 Self::store_trim_cache(copied?);
             }
         }
-        self.set_cache_tree_state(src.cache_tree_state());
         Ok(())
     }
 
@@ -1567,6 +1717,17 @@ impl Surface {
         &self.boundary_memo
     }
 
+    /// The memo of the singular sides `GetSingularities` finds (see `SingularitiesMemo`).
+    pub(crate) const fn singularities_memo(&self) -> &SingularitiesMemo {
+        &self.singularities_memo
+    }
+
+    /// The memo of the continuity arrays [`Surface::continuities`] computes (see
+    /// `ContinuityMemo`).
+    pub(crate) const fn continuity_memo(&self) -> &ContinuityMemo {
+        &self.continuity_memo
+    }
+
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
     /// surface of revolution's missing NURB ([`Surface::kind_with_nurb`]), the made kind
     /// kept on this surface (`MadeKindSlot`), as upstream keeps the made NURB on the
@@ -1576,6 +1737,19 @@ impl Surface {
         self.made_kind.get().unwrap_or(&self.kind)
     }
 
+    /// The surface whose geometry this one is: through every curve-bounded layer, its
+    /// basis surface (a curve-bounded surface is its basis over the same parameters:
+    /// [`crate::surface::curve_bounded_surface`]); any other surface itself.
+    #[must_use]
+    pub(crate) fn geometry(&self) -> &Self {
+        let mut s = self;
+        // (bounded: construction caps the nesting at MAX_GEOMETRY_NESTING)
+        while let SurfaceKind::CurveBounded(c) = s.kind() {
+            s = c.basis();
+        }
+        s
+    }
+
     /// Moves a kind made by [`Surface::kind_with_nurb`] into this surface before an
     /// edit (the edit applies to the made object, as upstream's), detaching it from the
     /// evaluation copies sharing the cell.
@@ -1583,6 +1757,14 @@ impl Surface {
         if let Some(made) = self.made_kind.take_for_edit() {
             self.kind = made;
         }
+    }
+
+    /// Not upstream: the content digest of this surface ([`crate::geom::content`]): equal
+    /// for two surfaces that evaluate alike bit for bit, whichever objects they are; `None`
+    /// for a kind that has no digest yet or a surface keeping a blend's definition.
+    #[must_use]
+    pub fn content_id(&self) -> Option<crate::geom::content::ContentId> {
+        crate::geom::content::content_id(self)
     }
 
     /// The concrete kind, mutable: a kind made by [`Surface::kind_with_nurb`] is moved
@@ -1598,6 +1780,8 @@ impl Surface {
         }
         // an edit makes another surface value: start an empty boundary memo
         self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
         &mut self.kind
     }
 
@@ -1657,7 +1841,13 @@ impl Surface {
     /// [`SurfOfExtrusion::base_with_nurb`].
     pub(crate) fn extrusion_base_with_nurb(&self, k: &Kernel) -> Result<Cow<'_, BSplineSurface>> {
         let SurfaceKind::SurfOfExtrusion(s) = &self.kind else {
-            return Err(SolidError::sm_err(OP_KIND_WITH_NURB));
+            return Err(SolidError::surface(
+                OP_KIND_WITH_NURB,
+                SurfaceFailure::Defect {
+                    why: "the surface is not a surface of extrusion, though every caller calls \
+                          this in its surface-of-extrusion arm",
+                },
+            ));
         };
         s.base_with_nurb(k)
     }
@@ -1949,20 +2139,53 @@ impl Surface {
 
     /// A copy with analytic information where possible (`CopyAndAddAnalytics`).
     ///
+    /// A foot blend's net (a weld bead's section face, #15129) keeps its definition on the
+    /// copy, so its copy is an analytic only where the definition is proved to be that
+    /// analytic. A plane, where the definition's net is proved to lie in it
+    /// ([`crate::blend::foot_blend::FootBlendDefinition::lies_in_plane`], the test its
+    /// re-check runs on a plane; the recogniser that offers the plane only samples). Any
+    /// other analytic, or a plane not proved, is not taken: the copy is the exact B-spline.
+    ///
     /// # Errors
     ///
-    /// Those of the kind's override (the base default is [`Surface::copy`]).
+    /// Those of the kind's override (the base default is [`Surface::copy`]); for a foot
+    /// blend's net offered as a plane, those of the definition's rebuild.
     pub fn copy_and_add_analytics(&self, k: &Kernel) -> Result<Self> {
-        self.copy_and_add_analytics_of_kind(k)
-            .map(|c| self.carry_definition(c))
+        self.copy_and_add_analytics_within(k, f64::INFINITY)
     }
 
-    /// [`Surface::copy_and_add_analytics`] of the kind alone.
-    fn copy_and_add_analytics_of_kind(&self, k: &Kernel) -> Result<Self> {
+    /// [`Surface::copy_and_add_analytics`], a B-spline made analytic only where the analytic
+    /// gives its points within `tol` too, a hard bound (`f64::INFINITY`: none)
+    /// ([`crate::nurbs::b_spline_surface::BSplineSurface::copy_and_add_analytics_within`],
+    /// not upstream, #22584). A foot blend's net is copied as its doc there says, at every
+    /// `tol`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::copy_and_add_analytics`].
+    pub fn copy_and_add_analytics_within(&self, k: &Kernel, tol: f64) -> Result<Self> {
+        let copy = self.copy_and_add_analytics_of_kind(k, tol)?;
+        if let (Some(KeptDefinition::FootBlend(blend)), SurfaceKind::BSpline(net)) =
+            (self.definition.as_deref(), self.kind())
+        {
+            let proved = match copy.kind() {
+                SurfaceKind::BSpline(_) => true,
+                SurfaceKind::Plane(plane) => blend.lies_in_plane(k, plane)?,
+                _ => false,
+            };
+            if !proved {
+                return Ok(self.carry_definition(Self::from(net.copy())));
+            }
+        }
+        Ok(self.carry_definition(copy))
+    }
+
+    /// [`Surface::copy_and_add_analytics_within`] of the kind alone.
+    fn copy_and_add_analytics_of_kind(&self, k: &Kernel, tol: f64) -> Result<Self> {
         self.check_evaluation_copy_depth(0)?;
         self.make_revolution_nurb_for_copy(k)?;
         match self.kind() {
-            SurfaceKind::BSpline(s) => s.copy_and_add_analytics(k),
+            SurfaceKind::BSpline(s) => s.copy_and_add_analytics_within(k, tol),
             // SmBSplineSurface::CopyAndAddAnalytics: not SmBSplineSurface_TYPE, so Copy
             SurfaceKind::ProceduralBlend(s) => Ok(Self::from(s.copy(k))),
             SurfaceKind::BallPatch(s) => Ok(Self::from(s.copy())),
@@ -2068,7 +2291,10 @@ impl Surface {
             }
             SurfaceKind::CurveBounded(_) | SurfaceKind::Step(_) => {
                 // SmSurface::CreateMirrorSurface: SE(SM_ERR)
-                return Err(SolidError::sm_err(OP_MIRROR));
+                return Err(SolidError::surface(
+                    OP_MIRROR,
+                    SurfaceFailure::UnsupportedSurfaceKind,
+                ));
             }
         };
         Ok(Self::from(base))
@@ -2579,18 +2805,18 @@ impl Surface {
             | SurfaceKind::Step(_)
             | SurfaceKind::OffsetSurface(_)
             | SurfaceKind::SrfInVolume(_) => return Ok(base_is_parallel_to_vector()),
-            SurfaceKind::Plane(s) => return Ok(s.is_parallel_to_vector_with_kernel(k, vector)),
+            SurfaceKind::Plane(s) => return Ok(s.is_parallel_to_vector(vector)),
             // (not a plane: the SmBSplineSurface net test)
             SurfaceKind::Cone(s) => s.rev().base(),
             SurfaceKind::SurfOfRevolution(s) => s.base(),
             SurfaceKind::SurfOfExtrusion(s) => {
                 let b = s.base_with_nurb_or_base(k)?;
-                return b.is_parallel_to_vector_with_kernel(k, vector);
+                return b.is_parallel_to_vector(vector);
             }
             SurfaceKind::Sphere(s) => s.base().base(),
             SurfaceKind::Torus(s) => s.base().base(),
         };
-        bspline.is_parallel_to_vector_with_kernel(k, vector)
+        bspline.is_parallel_to_vector(vector)
     }
 
     /// The unique knots in `param`'s direction and their multiplicities, optionally
@@ -2677,10 +2903,7 @@ impl Surface {
             SurfaceKind::SrfInVolume(s) => s.convert_uv_from_step_to_nurbs(k, step_uv),
             SurfaceKind::SurfOfRevolution(s) => s.convert_uv_from_step_to_nurbs(k, step_uv),
             // (GetNaturalUVDomain makes a missing NURB)
-            SurfaceKind::SurfOfExtrusion(_) => match self.kind_with_nurb(k)? {
-                SurfaceKind::SurfOfExtrusion(s) => s.convert_uv_from_step_to_nurbs(k, step_uv),
-                _ => Err(SolidError::sm_err(OP_KIND_WITH_NURB)),
-            },
+            SurfaceKind::SurfOfExtrusion(s) => s.convert_uv_from_step_to_nurbs(k, step_uv),
             _ => Ok(base_convert_uv(step_uv)),
         }
     }
@@ -2702,11 +2925,28 @@ impl Surface {
             SurfaceKind::SrfInVolume(s) => s.convert_uv_from_nurbs_to_step(k, nurbs_uv),
             SurfaceKind::SurfOfRevolution(s) => s.convert_uv_from_nurbs_to_step(k, nurbs_uv),
             // (GetNaturalUVDomain makes a missing NURB)
-            SurfaceKind::SurfOfExtrusion(_) => match self.kind_with_nurb(k)? {
-                SurfaceKind::SurfOfExtrusion(s) => s.convert_uv_from_nurbs_to_step(k, nurbs_uv),
-                _ => Err(SolidError::sm_err(OP_KIND_WITH_NURB)),
-            },
+            SurfaceKind::SurfOfExtrusion(s) => s.convert_uv_from_nurbs_to_step(k, nurbs_uv),
             _ => Ok(base_convert_uv(nurbs_uv)),
+        }
+    }
+
+    /// [`Self::convert_uv_from_nurbs_to_step`] with whether the analytic conversion is
+    /// exact: `false` where a polar converter could only solve numerically, so its angle
+    /// is not a closed form's. The other kinds are their exact base maps.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::convert_uv_from_nurbs_to_step`].
+    pub(crate) fn convert_uv_from_nurbs_to_step_exact(
+        &self,
+        k: &Kernel,
+        nurbs_uv: Point2,
+    ) -> Result<(Point2, bool)> {
+        match self.kind_with_nurb(k)? {
+            SurfaceKind::Cone(s) => s.convert_uv_from_nurbs_to_step_exact(k, nurbs_uv),
+            SurfaceKind::Sphere(s) => s.convert_uv_from_nurbs_to_step_exact(k, nurbs_uv),
+            SurfaceKind::Torus(s) => s.convert_uv_from_nurbs_to_step_exact(k, nurbs_uv),
+            _ => Ok((self.convert_uv_from_nurbs_to_step(k, nurbs_uv)?, true)),
         }
     }
 
@@ -2776,19 +3016,18 @@ impl Surface {
 
     /// Whether an analytic [`Self::step_inversion`] answered
     /// (`SmSurface::STEPInversionAnswered`, the SolidCraft fork's tangency-labs/smlib
-    /// dfc7cb6): it succeeded, or, with
-    /// [`UpstreamFixes::analytic_inversion_answers_apart`](crate::kernel::UpstreamFixes::analytic_inversion_answers_apart),
-    /// returned `SM_ERR_NOT_WITHIN_TOLERANCE` (the point is off the surface) or
+    /// dfc7cb6): it succeeded, or returned `SM_ERR_NOT_WITHIN_TOLERANCE` (the point is off the surface) or
     /// `SM_ERR_OUTSIDE_OF_DOMAIN` (outside a surface of revolution's sweep). Any other
     /// status is a failure.
     #[must_use]
     pub fn step_inversion_answered<T>(status: &Result<T>) -> bool {
         match status {
             Ok(_) => true,
-            Err(SolidError::Upstream { code, .. }) => {
-                *code == SM_ERR_NOT_WITHIN_TOLERANCE || *code == SM_ERR_OUTSIDE_OF_DOMAIN
-            }
-            Err(_) => false,
+            // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
+            Err(e) => matches!(
+                e.upstream_status(),
+                Some(SM_ERR_NOT_WITHIN_TOLERANCE | SM_ERR_OUTSIDE_OF_DOMAIN)
+            ),
         }
     }
 
@@ -2838,13 +3077,15 @@ impl Surface {
             SurfaceKind::Cone(s) => s
                 .step_inversion(k, point_on_surf, tol_3d, uv_guess)
                 .map_err(|e| {
-                    // the fork (dfc7cb6): off the generator is an answer
-                    if k.fixes.analytic_inversion_answers_apart
-                        && crate::surface::surf_of_revolution::p2::is_off_generator(&e)
-                    {
-                        crate::surface::surf_of_revolution::p2::not_within_tolerance(
+                    // the fork (dfc7cb6): off the generator is an answer, the miss its
+                    // cause (as the surface of revolution's own inversion)
+                    if crate::surface::surf_of_revolution::p2::is_off_generator(&e) {
+                        Failure::new(
                             "surface::surface::Surface::step_inversion",
+                            SurfaceFailure::PointOffSurface,
                         )
+                        .caused_by(e)
+                        .into_error()
                     } else {
                         e
                     }
@@ -2852,16 +3093,11 @@ impl Surface {
                 .and_then(|r| {
                     if r.inside {
                         Ok((r.uv, r.location))
-                    } else if k.fixes.analytic_inversion_answers_apart {
-                        // the fork (dfc7cb6): outside the sweep is an answer
-                        Err(SolidError::Upstream {
-                            operation: "surface::surface::Surface::step_inversion",
-                            code: SM_ERR_OUTSIDE_OF_DOMAIN,
-                            entity: None,
-                        })
                     } else {
-                        Err(SolidError::sm_err(
+                        // the fork (dfc7cb6): outside the sweep is an answer
+                        Err(SolidError::surface(
                             "surface::surface::Surface::step_inversion",
+                            SurfaceFailure::PointOutsideSweep,
                         ))
                     }
                 }),
@@ -2876,16 +3112,16 @@ impl Surface {
                 let r = s.step_inversion(anal_domain, point_on_surf, tol_3d, uv_guess);
                 if r.on_surface {
                     Ok((r.uv, r.location))
-                } else if k.fixes.analytic_inversion_answers_apart && r.answered {
+                } else if r.answered {
                     // the fork (dfc7cb6): a point off the sphere is an answer
-                    Err(SolidError::Upstream {
-                        operation: "surface::surface::Surface::step_inversion",
-                        code: SM_ERR_NOT_WITHIN_TOLERANCE,
-                        entity: None,
-                    })
-                } else {
-                    Err(SolidError::sm_err(
+                    Err(SolidError::surface(
                         "surface::surface::Surface::step_inversion",
+                        SurfaceFailure::PointOffSurface,
+                    ))
+                } else {
+                    Err(SolidError::surface(
+                        "surface::surface::Surface::step_inversion",
+                        SurfaceFailure::InversionNotAnswered,
                     ))
                 }
             }
@@ -3118,8 +3354,9 @@ impl Surface {
         }
     }
 
-    /// `IntersectWithPlane`: the special-case intersection with `plane` and whether
-    /// the general intersector is still needed. The `SmPlane` override
+    /// `IntersectWithPlane`: the special-case intersection with `plane`, whether
+    /// the general intersector is still needed, and the plane override's warning
+    /// ([`PlaneIntersectWarning`], never set by the other kinds). The `SmPlane` override
     /// ([`Plane::intersect_with_plane`]; `plane` is taken as without owner) and the
     /// surface of revolution's (whose special cases use only the plane, the other
     /// domain and the tolerance); the other ported kinds run the base default, which
@@ -3139,7 +3376,8 @@ impl Surface {
         _use_surface_edges: [bool; 2],
         approx_tol_3d: Option<f64>,
         _ang_tol_rad: Option<f64>,
-    ) -> Result<(bool, SurfaceIntersection)> {
+    ) -> Result<(bool, SurfaceIntersection, Option<PlaneIntersectWarning>)> {
+        let no_warning = |(more, x): (bool, SurfaceIntersection)| (more, x, None);
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(s) => s.intersect_with_plane_owned(
                 k,
@@ -3153,24 +3391,26 @@ impl Surface {
                 ],
             ),
             // the plane is taken as without owner; this cone's face tolerance is for WR-510
-            SurfaceKind::Cone(s) => s.intersect_with_plane_owned(
-                k,
-                uv_domain,
-                plane,
-                crate::surface::plane::p2::PlaneOwner::NoFace,
-                other_uv_domain,
-                approx_tol_3d,
-                [self.owner_zone_tol_3d(), None],
-            ),
-            SurfaceKind::Sphere(s) => {
-                s.intersect_with_plane(k, uv_domain, plane, other_uv_domain, approx_tol_3d)
-            }
-            SurfaceKind::Torus(s) => {
-                s.intersect_with_plane(k, plane, other_uv_domain, approx_tol_3d)
-            }
-            SurfaceKind::SurfOfRevolution(s) => {
-                s.intersect_with_plane(k, plane, other_uv_domain, approx_tol_3d)
-            }
+            SurfaceKind::Cone(s) => s
+                .intersect_with_plane_owned(
+                    k,
+                    uv_domain,
+                    plane,
+                    crate::surface::plane::p2::PlaneOwner::NoFace,
+                    other_uv_domain,
+                    approx_tol_3d,
+                    [self.owner_zone_tol_3d(), None],
+                )
+                .map(no_warning),
+            SurfaceKind::Sphere(s) => s
+                .intersect_with_plane(k, uv_domain, plane, other_uv_domain, approx_tol_3d)
+                .map(no_warning),
+            SurfaceKind::Torus(s) => s
+                .intersect_with_plane(k, plane, other_uv_domain, approx_tol_3d)
+                .map(no_warning),
+            SurfaceKind::SurfOfRevolution(s) => s
+                .intersect_with_plane(k, plane, other_uv_domain, approx_tol_3d)
+                .map(no_warning),
             // SmSurfOfExtrusion::IntersectWithPlane (same signature: an override); the
             // plane is taken as without owner, as for the plane above
             SurfaceKind::SurfOfExtrusion(s) => s
@@ -3183,14 +3423,20 @@ impl Surface {
                     other_uv_domain,
                     approx_tol_3d,
                 )
-                .map(|x| (x.needs_more_intersections, SurfaceIntersection::from(x))),
+                .map(|x| {
+                    (
+                        x.needs_more_intersections,
+                        SurfaceIntersection::from(x),
+                        None,
+                    )
+                }),
             SurfaceKind::BSpline(_)
             | SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::BallPatch(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::Step(_)
             | SurfaceKind::OffsetSurface(_)
-            | SurfaceKind::SrfInVolume(_) => base_intersect_with_plane(),
+            | SurfaceKind::SrfInVolume(_) => base_intersect_with_plane().map(no_warning),
         }
     }
 
@@ -3209,6 +3455,8 @@ impl Surface {
     ) -> Result<()> {
         self.take_made_kind_for_edit();
         self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.adjust_step_uv_domain(new_step_uv_domain),
             SurfaceKind::ProceduralBlend(pb) => {
@@ -3229,13 +3477,15 @@ impl Surface {
         }
     }
 
-    /// Reverses the parameterisation in `param`'s direction (`Reverse`; a surface of
-    /// revolution runs the B-spline reversal, whose virtual
-    /// `RebuildSTEPFromNURBParameters` rebuilds its analytic data, status ignored).
+    /// Reverses the parameterisation in `param`'s direction (`Reverse`). A cone,
+    /// sphere, torus or surface of revolution rebuilds its analytic data from the
+    /// reversed NURB. A refused reversal or rebuild keeps its original NURB and
+    /// analytic data together and returns the error.
     ///
     /// # Errors
     ///
-    /// Those of the kind's override (the base default is `SM_ERR`).
+    /// Those of the kind's override (the base default is `SM_ERR`); for a cone,
+    /// sphere, torus or surface of revolution, those of the reversal and rebuild.
     pub fn reverse(&mut self, k: &Kernel, param: SurfParamType) -> Result<()> {
         // (#2485, #2572) an exact round's leader map and a sweep's map follow the net's
         // reversal, w = lo + hi - w'
@@ -3268,6 +3518,8 @@ impl Surface {
     fn reverse_kind(&mut self, k: &Kernel, param: SurfParamType) -> Result<()> {
         self.take_made_kind_for_edit();
         self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.reverse(param),
             SurfaceKind::ProceduralBlend(s) => s.reverse(param),
@@ -3278,40 +3530,50 @@ impl Surface {
             SurfaceKind::Cone(s) => {
                 // SmBSplineSurface::Reverse: GetOrCreateGwNurbPointer (the cone's
                 // MakeNurb when missing, status ignored), the NURB reversal, then the
-                // cone's RebuildSTEPFromNURBParameters (status ignored)
-                if s.rev().base().gw_nurb().is_none() {
-                    ignore_status(s.make_nurb(k))?;
-                }
-                s.base_mut().reverse(param)?;
-                ignore_status(s.rebuild_step_from_nurb_parameters(k))
+                // cone's RebuildSTEPFromNURBParameters, whose status upstream ignores.
+                // Not upstream (#16982 review): a refused rebuild (a net that is not the
+                // analytic surface, e.g. the net certificate or the top-normal check)
+                // left the reversed NURB under the old analytic data and returned
+                // success; the reversal now restores the cone and returns the refusal
+                reverse_or_restore(s, |s| {
+                    if s.rev().base().gw_nurb().is_none() {
+                        ignore_status(s.make_nurb(k))?;
+                    }
+                    s.base_mut().reverse(param)?;
+                    s.rebuild_step_from_nurb_parameters(k)
+                })
             }
             SurfaceKind::Sphere(s) => {
-                // SmBSplineSurface::Reverse: GetOrCreateGwNurbPointer (the sphere's
-                // MakeNurb when missing, status ignored), the NURB reversal, then the
-                // sphere's RebuildSTEPFromNURBParameters (status ignored)
-                if s.base().base().gw_nurb().is_none() {
-                    ignore_status(s.make_nurb(k))?;
+                // Stage the exact base so a refused rebuild preserves its definition and NURB.
+                let mut reversed = s.clone();
+                reversed.base = s.base().clone_exact();
+                if reversed.base().base().gw_nurb().is_none() {
+                    ignore_status(reversed.make_nurb(k))?;
                 }
-                s.base.base_mut().reverse(param)?;
-                ignore_status(s.rebuild_step_from_nurb_parameters(k))
+                reversed.base.base_mut().reverse(param)?;
+                reversed.rebuild_step_from_nurb_parameters(k)?;
+                *s = reversed;
+                Ok(())
             }
             SurfaceKind::Torus(s) => {
-                // SmBSplineSurface::Reverse: GetOrCreateGwNurbPointer (the torus's
-                // MakeNurb when missing, status ignored), the NURB reversal, then the
-                // torus's RebuildSTEPFromNURBParameters (status ignored)
-                if s.base().base().gw_nurb().is_none() {
-                    ignore_status(s.make_nurb(k))?;
+                let mut reversed = s.clone();
+                reversed.base = s.base().clone_exact();
+                reversed.inside_out = s.inside_out;
+                if reversed.base().base().gw_nurb().is_none() {
+                    ignore_status(reversed.make_nurb(k))?;
                 }
-                s.base.base_mut().reverse(param)?;
-                ignore_status(s.rebuild_step_from_nurb_parameters(k))
+                reversed.base.base_mut().reverse(param)?;
+                reversed.rebuild_step_from_nurb_parameters(k)?;
+                *s = reversed;
+                Ok(())
             }
             SurfaceKind::SurfOfRevolution(s) => {
-                // Upstream reaches the NURB through the virtual GetOrCreateGwNurbPointer,
-                // which would call SmSurfOfRevolution::MakeNurb for a surface without
-                // one; every constructed surface of revolution has its NURB, so the
-                // stored base is used directly.
-                s.base_mut().reverse(param)?;
-                ignore_status(s.rebuild_step_from_nurb_parameters(k))
+                // The stored NURB supplies the surface's current parametrisation.
+                let mut reversed = Box::new(s.clone_exact());
+                reversed.base_mut().reverse(param)?;
+                reversed.rebuild_step_from_nurb_parameters(k)?;
+                *s = reversed;
+                Ok(())
             }
             SurfaceKind::SurfOfExtrusion(s) => {
                 // SmBSplineSurface::Reverse: GetOrCreateGwNurbPointer (the extrusion's
@@ -3351,6 +3613,8 @@ impl Surface {
     fn reparameterize_kind(&mut self, k: &Kernel, new_domain: &Extent2d) -> Result<()> {
         self.take_made_kind_for_edit();
         self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.reparameterize(new_domain),
             SurfaceKind::ProceduralBlend(s) => s.reparameterize(new_domain),
@@ -3359,7 +3623,7 @@ impl Surface {
             | SurfaceKind::Step(_)
             | SurfaceKind::OffsetSurface(_)
             | SurfaceKind::SrfInVolume(_) => base_edit(),
-            SurfaceKind::Plane(s) => s.reparameterize_with_kernel(k, new_domain),
+            SurfaceKind::Plane(s) => s.reparameterize(new_domain),
             // the inherited SmSurfOfRevolution::Reparameterize with the cone's iso curves
             SurfaceKind::Cone(s) => s.reparameterize(k, new_domain),
             SurfaceKind::Sphere(s) => s.reparameterize(k, new_domain),
@@ -3416,6 +3680,8 @@ impl Surface {
     ) -> Result<()> {
         self.take_made_kind_for_edit();
         self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
         let type_code = self.type_code();
         let Self {
             kind,
@@ -3468,8 +3734,7 @@ impl Surface {
             // net the converter refuses leaves the surface as it was, with nothing notified;
             // then the surface itself is swapped with its notifications and takes the copy.
             // The copy is exact, as `clone_kind_exact`'s: the B-spline objects as they are
-            // (`Clone` fixes their knots up) and a torus's inside-out mark (`Clone` drops it
-            // without `keeps_inside_out`).
+            // (`Clone` fixes their knots up).
             SurfaceKind::Cone(s) => {
                 let mut swapped = s.clone();
                 swapped.rev = s.rev().clone_exact();
@@ -3557,15 +3822,24 @@ impl Surface {
     ) -> Result<()> {
         self.take_made_kind_for_edit();
         self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
         // (#2485, #2488) a definition moves with its net; one that cannot move so (a scale
         // that is not uniform) refuses before the net moves. A sweep's (#2572) that cannot
         // follow the motion is left behind: the net moves as it did without it.
+        // A sweep kept as its label only is left behind by a motion it cannot follow: the net
+        // moves exactly as a plain one does.
+        let label =
+            matches!(self.definition.as_deref(), Some(KeptDefinition::Sweep(s)) if s.is_label());
         let moved = match self.definition.as_deref() {
             Some(kept) if !kept.follows(scale) => Some(None),
             Some(kept) => {
                 let mut moved = kept.clone();
-                moved.transform(k, rotate_n_move, scale, depth)?;
-                Some(Some(Box::new(moved)))
+                match moved.transform(k, rotate_n_move, scale, depth) {
+                    Ok(()) => Some(Some(Box::new(moved))),
+                    Err(_) if label => Some(None),
+                    Err(e) => return Err(e),
+                }
             }
             None => None,
         };
@@ -3574,10 +3848,24 @@ impl Surface {
             self.definition = moved;
         }
         // a sweep's bound takes in the rounding of moving its net, as a blend's does
+        let mut drop_label = false;
         if let (Some(KeptDefinition::Sweep(sweep)), SurfaceKind::BSpline(net)) =
             (self.definition.as_deref_mut(), &self.kind)
         {
-            sweep.add_motion_rounding(net)?;
+            match sweep.add_motion_rounding(net) {
+                Ok(()) => {}
+                Err(_) if label => drop_label = true,
+                Err(e) => return Err(e),
+            }
+        }
+        if drop_label {
+            self.definition = None;
+        }
+        // and an offset sheet's, as a sweep's
+        if let (Some(KeptDefinition::Offset(offset)), SurfaceKind::BSpline(net)) =
+            (self.definition.as_deref_mut(), &self.kind)
+        {
+            offset.add_motion_rounding(net)?;
         }
         Ok(())
     }
@@ -3653,6 +3941,8 @@ impl Surface {
     ) -> Result<()> {
         self.take_made_kind_for_edit();
         self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
         match &mut self.kind {
             SurfaceKind::BSpline(s) => s.trim_with_domain_with(trim_domain, options),
             SurfaceKind::ProceduralBlend(pb) => {
@@ -3842,16 +4132,14 @@ impl Surface {
             OFFSET_SURFACE_TYPE => Ok(Self::from(OffsetSurface::read_from_db(k, db, version)?)),
             SRF_IN_VOLUME_TYPE => Ok(Self::from(SrfInVolume::read_from_db(k, db, version)?)),
             STEP_SURFACE_TYPE => Ok(Self::from(StepSurface::read_from_db(k, db, version)?)),
-            // the fork's SmProceduralBlend (014f66f), read only with its flag: the pinned
-            // reader refuses the type
-            PROCEDURAL_BLEND_TYPE
-                if k.fixes.fillet_round_as_definition && k.fixes.fillet_gn_section_generator =>
-            {
-                Ok(Self::from(ProceduralBlend::read_from_db(k, db, version)?))
-            }
+            // the fork's SmProceduralBlend (014f66f), which the pinned reader refuses
+            PROCEDURAL_BLEND_TYPE => Ok(Self::from(ProceduralBlend::read_from_db(k, db, version)?)),
             // the fork's SmBallPatch (f8e6709), which the pinned reader refuses
             BALL_PATCH_TYPE => Ok(Self::from(BallPatch::read_from_db(db, version)?)),
-            _ => Err(SolidError::sm_err(OP_READ)),
+            code => Err(SolidError::surface(
+                OP_READ,
+                SurfaceFailure::UnknownSurfaceType { code },
+            )),
         }
     }
 
@@ -3889,7 +4177,10 @@ impl Surface {
         // classify the first Start and the last End from their Mids
         let num_ivls = classification.size();
         if num_ivls == 0 {
-            return Err(SolidError::sm_err(OP_CURVE_ON_CLASSIFY));
+            return Err(SolidError::surface(
+                OP_CURVE_ON_CLASSIFY,
+                SurfaceFailure::ClassificationWithoutIntervals,
+            ));
         }
         let start_ivl = classification.at_mut(0)?;
         if start_ivl.start.point_class() == PointClassType::Unknown {
@@ -4079,6 +4370,118 @@ impl Surface {
         context: Option<SurfaceIntersectContext<'_, O>>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
+        // A two-row spline loft can have a plane section at a single parameter.
+        // Test the control net in either order. If constructing the section fails,
+        // the general intersector still needs to classify the surface pair.
+        use crate::surface::plane::spline_section::intersect;
+        let tolerance = approx_tol_3d.map_or(k.tolerances.zone_tol_3d, |t| {
+            crate::geom::tol::approx_tol3d(k, t)
+        });
+        let section = match (self.kind(), other.kind()) {
+            (SurfaceKind::BSpline(s), SurfaceKind::Plane(p)) => {
+                intersect(k, s, uv_domain, p, other_uv_domain, tolerance)
+            }
+            (SurfaceKind::Plane(p), SurfaceKind::BSpline(s)) => {
+                intersect(k, s, other_uv_domain, p, uv_domain, tolerance).map(|opt| {
+                    opt.map(|mut section| {
+                        std::mem::swap(
+                            &mut section.surface1_uv_curves,
+                            &mut section.surface2_uv_curves,
+                        );
+                        section
+                    })
+                })
+            }
+            _ => Ok(None),
+        };
+        if let Some(section) = native_failure(section)?.flatten() {
+            *out = section;
+            return Ok(());
+        }
+        // (not upstream) A screw-swept wall cut by a cylinder on its axis: the net's iso curves at
+        // the profile's crossings of the radius, exactly (`procedural_sweep::cylinder_section`).
+        {
+            use crate::surface::procedural_sweep::cylinder_section::intersect as screw_section;
+            let swept = match (
+                screw_wall(self),
+                other.kind(),
+                screw_wall(other),
+                self.kind(),
+            ) {
+                (Some(wall), SurfaceKind::Cone(c), _, _) => screw_section(
+                    k,
+                    wall,
+                    uv_domain,
+                    (c, other),
+                    other_uv_domain,
+                    tolerance,
+                    true,
+                )
+                .map(|r| r.map(|r| (r, false))),
+                (_, _, Some(wall), SurfaceKind::Cone(c)) => screw_section(
+                    k,
+                    wall,
+                    other_uv_domain,
+                    (c, self),
+                    uv_domain,
+                    tolerance,
+                    false,
+                )
+                .map(|r| r.map(|r| (r, true))),
+                _ => Ok(None),
+            };
+            if let Some((mut section, reversed)) = native_failure(swept)?.flatten() {
+                if reversed {
+                    std::mem::swap(
+                        &mut section.surface1_uv_curves,
+                        &mut section.surface2_uv_curves,
+                    );
+                }
+                *out = section;
+                return Ok(());
+            }
+        }
+        // (not upstream) a torus second takes the torus's special cases against a sphere,
+        // a cone or cylinder and a surface of revolution, which go to the general
+        // intersection with the torus second there, so both orders take the same closed
+        // form; the torus is the first surface of its cases, so the UV curves are swapped,
+        // also in a partial output. (The kinds are those of the surfaces as given: making
+        // a NURB keeps the kind.)
+        if matches!(other.kind(), SurfaceKind::Torus(_))
+            && matches!(
+                self.kind(),
+                SurfaceKind::Sphere(_) | SurfaceKind::Cone(_) | SurfaceKind::SurfOfRevolution(_)
+            )
+        {
+            if let SurfaceKind::Torus(t) = other.kind_with_nurb(k)? {
+                let more = torus_special_cases_into(
+                    t,
+                    k,
+                    other,
+                    other_uv_domain,
+                    self,
+                    uv_domain,
+                    approx_tol_3d,
+                    out,
+                );
+                core::mem::swap(&mut out.surface1_uv_curves, &mut out.surface2_uv_curves);
+                if more? {
+                    base_global_surface_intersect_into(
+                        k,
+                        self,
+                        uv_domain,
+                        other,
+                        other_uv_domain,
+                        use_surface_edges,
+                        approx_tol_3d,
+                        ang_tol_rad,
+                        context,
+                        out,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         match self.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => crate::surface::plane::p2::global_surface_intersect_into(
                 k,
@@ -4123,6 +4526,7 @@ impl Surface {
             // SmSphere::GlobalSurfaceIntersect: its special cases, else the base
             // SmSurface::GlobalSurfaceIntersect of this surface
             SurfaceKind::Sphere(s) => s.global_surface_intersect_with_into(
+                Some(self),
                 k,
                 uv_domain,
                 other,
@@ -4146,58 +4550,21 @@ impl Surface {
                 },
                 out,
             ),
-            // the inherited SmSurfOfRevolution::GlobalSurfaceIntersect: the plane
-            // special case runs the inherited IntersectWithPlane with the torus's iso
-            // circles, the sphere, cone and surface of revolution cases the inherited
-            // intersections with the torus's domain conversion; each then takes the
-            // general intersection when it needs more (which resets the output arrays
-            // first: SmSurfaceIntersector::DoIntersection); any other surface takes the
-            // general intersection
+            // the inherited SmSurfOfRevolution::GlobalSurfaceIntersect
+            // (`torus_special_cases_into`); each case then takes the general intersection
+            // when it needs more (which resets the output arrays first:
+            // SmSurfaceIntersector::DoIntersection)
             SurfaceKind::Torus(t) => {
-                // (each special case resets the outputs on entry)
-                *out = SurfaceIntersection::default();
-                // IntersectWithSphere / IntersectWithCone: a planar generator, else
-                // the general intersection
-                let revolved = |other: &dyn Revolved, out: &mut SurfaceIntersection| {
-                    if !t.base().planar_generator {
-                        return Ok(true);
-                    }
-                    intersect_revolved_into(
-                        t.as_ref(),
-                        k,
-                        uv_domain,
-                        other,
-                        other_uv_domain,
-                        approx_tol_3d,
-                        out,
-                    )
-                };
-                let more = match other.kind_with_nurb(k)? {
-                    // the plane's boxes take its face's tolerance
-                    SurfaceKind::Plane(p) => t.intersect_with_plane_owned_into(
-                        k,
-                        p,
-                        crate::surface::plane::p2::PlaneOwner::of(other)?,
-                        other_uv_domain,
-                        approx_tol_3d,
-                        out,
-                    )?,
-                    SurfaceKind::Sphere(o) => revolved(o.as_ref(), out)?,
-                    SurfaceKind::Cone(o) if o.type_code() == CONE_TYPE => {
-                        revolved(o.as_ref(), out)?
-                    }
-                    // (IntersectWithSurfOfRevolution checks the generator itself)
-                    SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
-                        t.as_ref(),
-                        k,
-                        uv_domain,
-                        o.as_ref(),
-                        other_uv_domain,
-                        approx_tol_3d,
-                        out,
-                    )?,
-                    _ => true,
-                };
+                let more = torus_special_cases_into(
+                    t,
+                    k,
+                    self,
+                    uv_domain,
+                    other,
+                    other_uv_domain,
+                    approx_tol_3d,
+                    out,
+                )?;
                 if more {
                     base_global_surface_intersect_into(
                         k,
@@ -4376,19 +4743,17 @@ impl Surface {
             tol_3d,
         )?;
 
-        // not upstream (WR-405, #892, opt-in): an inner loop touching another loop of
-        // its face at a vertex is part of that loop
-        if k.fixes.join_touching_loops {
-            join_touching_loops(
-                k,
-                curves,
-                &mut ordered,
-                &mut loop_counts,
-                &mut orients,
-                &mut outer_loop_counts,
-                tol_3d,
-            )?;
-        }
+        // not upstream (WR-405, #892): an inner loop touching another loop of its face at
+        // a vertex is part of that loop
+        join_touching_loops(
+            k,
+            curves,
+            &mut ordered,
+            &mut loop_counts,
+            &mut orients,
+            &mut outer_loop_counts,
+            tol_3d,
+        )?;
 
         // make ortho-normal vector set from PlaneNormal vector
         let [_, plane_x_vect, mut plane_y_vect] = plane_normal.make_unit_ortho_vectors(None)?;
@@ -4433,6 +4798,112 @@ impl Surface {
     }
 }
 
+/// A proved common ellipse plane with a canvas enclosing certified curve hulls.
+/// The caller supplies loop order independently; no sampled nesting is used here.
+///
+/// # Errors
+///
+/// A missing common ellipse support, unavailable certified curve bounds, or a
+/// degenerate or nonfinite canvas; errors from the curve bounds.
+pub(crate) fn plane_on_ellipses(k: &Kernel, curves: &[Curve]) -> Result<Surface> {
+    const OP: &str = "surface::plane_on_ellipses";
+    let frame = common_ellipse_plane(curves)?
+        .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::NoCommonEllipsePlane))?;
+    let mut bounds = crate::geom::extent3d::Extent3d::new();
+    for curve in curves {
+        let extent = curve
+            .certified_bounding_box(k, &curve.natural_interval())?
+            .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::EllipseBoundsNotCertified))?;
+        bounds = bounds.union(&extent);
+    }
+    ellipse_plane_canvas(frame, bounds)
+}
+
+fn ellipse_plane_canvas(
+    frame: Axis2Placement,
+    extent: crate::geom::extent3d::Extent3d,
+) -> Result<Surface> {
+    use crate::blend::fillet_section::interval::Ivl;
+    let sphere = extent.sphere_bound();
+    let (face_center, face_radius) = (sphere.center, sphere.radius);
+    let box_expansion = 1.1;
+    // The canvas grows the curves' bounding sphere by 10%, as
+    // `Surface::create_plane_with_3d_curves` does; the support S is the
+    // analytic curve's stored origin and axes.
+    let components = |v: Vec3| [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)];
+    let norm = |v: [Ivl; 3]| {
+        v.into_iter()
+            .map(|v| v * v)
+            .fold(Ivl::from(0.0), |a, b| a + b)
+            .sqrt()
+    };
+    let [xx, xy, xz] = components(frame.x_axis());
+    let [yx, yy, yz] = components(frame.y_axis());
+    let normal_length = norm([xy * yz - xz * yy, xz * yx - xx * yz, xx * yy - xy * yx]);
+    let [cx, cy, cz] = components(face_center);
+    let [ox, oy, oz] = components(frame.origin());
+    let distance = norm([cx - ox, cy - oy, cz - oz]);
+    let radius = Ivl::from(box_expansion) * (Ivl::from(face_radius) + distance);
+    // Dual-basis bounds also cover stored frames whose axes are not
+    // exactly unit length or orthogonal. Rounded intervals enclose the
+    // division; they do not decide whether the curves share a plane.
+    let u = (radius * norm([yx, yy, yz]) / normal_length).hi;
+    let v = (radius * norm([xx, xy, xz]) / normal_length).hi;
+    if !(normal_length.lo > 0.0 && u.is_finite() && u > 0.0 && v.is_finite() && v > 0.0) {
+        return Err(SolidError::surface(
+            "surface::plane_on_ellipses",
+            SurfaceFailure::PlaneCanvasNotFinite,
+        ));
+    }
+    Ok(Surface::from(Plane::from_stored(
+        frame,
+        Vec2::new(1.0, 1.0),
+        Extent2d::from_bounds(-u, -v, u, v),
+        BSplineSurface::new(),
+    )))
+}
+
+/// The exact plane of an all-ellipse boundary (`None` when a curve is not an
+/// ellipse). Ellipses off the first one's stored plane are refused rather than
+/// fitted within a tolerance.
+fn common_ellipse_plane(curves: &[Curve]) -> Result<Option<Axis2Placement>> {
+    use crate::curve::curve::CurveKind;
+    use crate::geom::expansion as exact;
+    if !curves
+        .iter()
+        .all(|c| matches!(c.kind(), CurveKind::Ellipse(_)))
+    {
+        return Ok(None);
+    }
+    let Some(CurveKind::Ellipse(first)) = curves.first().map(Curve::kind) else {
+        return Ok(None);
+    };
+    let frame = *first.position();
+    let (x, y) = (frame.x_axis(), frame.y_axis());
+    let bad = || {
+        SolidError::surface(
+            "surface::plane_on_ellipses",
+            SurfaceFailure::EllipsesNotOnOneExactPlane,
+        )
+    };
+    let origin = exact::det3(x, y, frame.origin()).ok_or_else(bad)?;
+    for curve in curves {
+        let CurveKind::Ellipse(ellipse) = curve.kind() else {
+            return Err(bad());
+        };
+        let other = ellipse.position();
+        let in_plane = exact::det3(x, y, other.origin())
+            .is_some_and(|d| exact::is_zero(&exact::sub(&d, &origin)));
+        if !in_plane
+            || exact::det3(x, y, other.x_axis()).is_none_or(|d| !exact::is_zero(&d))
+            || exact::det3(x, y, other.y_axis()).is_none_or(|d| !exact::is_zero(&d))
+        {
+            return Err(bad());
+        }
+    }
+    Ok(Some(frame))
+}
+
 /// Not upstream (WR-405, tangency-labs/solidcore#892; the SolidCraft fork's
 /// `SmTrimmingTools::JoinTouchingLoops`): joins each loop that touches another loop
 /// of its outer loop's set at a vertex into that loop, so the face's boundary passes
@@ -4457,7 +4928,15 @@ fn join_touching_loops(
     tol_3d: f64,
 ) -> Result<()> {
     const OP: &str = "surface::surface::join_touching_loops";
-    let bad = || SolidError::sm_err(OP);
+    let bad = || {
+        SolidError::surface(
+            OP,
+            SurfaceFailure::Defect {
+                why: "the loop counts, orders and orientations do not agree, though the curve \
+                      ordering and the outer-loop search built them together",
+            },
+        )
+    };
     // each outer loop's set of loops, each loop its (curve, orientation)s
     let mut sets: Vec<Vec<Vec<(usize, OrientType)>>> = Vec::new();
     let (mut curve, mut lp) = (0usize, 0usize);
@@ -4622,6 +5101,17 @@ pub trait SurfaceEvaluate {
     /// Those of the evaluation.
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3>;
 
+    /// The position an evaluation at `uv` writes even when its status fails (a cone's
+    /// NURB position at the apex, where the STEP parameters cannot be found): `None`
+    /// when none is written. Unported and cancelled evaluations still propagate.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and [`SolidError::Cancelled`] of the evaluation.
+    fn evaluate_point_written(&self, k: &Kernel, uv: Point2) -> Result<Option<Point3>> {
+        crate::error::ignored(self.evaluate_point(k, uv))
+    }
+
     /// The virtual `operator==` (unit `surface.surface_p1`).
     ///
     /// # Errors
@@ -4746,6 +5236,19 @@ impl SurfaceEvaluate for Surface {
 
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
         Self::evaluate_point(self, k, uv)
+    }
+
+    fn evaluate_point_written(&self, k: &Kernel, uv: Point2) -> Result<Option<Point3>> {
+        if let Some(p) = crate::error::ignored(Surface::evaluate_point(self, k, uv))? {
+            return Ok(Some(p));
+        }
+        let flags = EvaluateFlags::default();
+        Ok(
+            crate::error::ignored(self.evaluate_ignoring_status(k, uv, 0, 0, flags))?
+                .flatten()
+                .and_then(|m| m.first().and_then(|row| row.first()).copied())
+                .filter(|p| !p.is_undef()),
+        )
     }
 
     fn knots(
@@ -4880,32 +5383,32 @@ impl SurfaceEvaluate for BSplineSurface {
 // ---- base-class defaults ----------------------------------------------------------------
 
 /// `SmSurface::Copy`: `SM_ERR`.
-pub const fn base_copy() -> Result<Surface> {
+pub fn base_copy() -> Result<Surface> {
     Err(base_err())
 }
 
 /// `SmSurface::CopyAndAddAnalytics`: `Copy`, which fails for the base class.
-pub const fn base_copy_and_add_analytics() -> Result<Surface> {
+pub fn base_copy_and_add_analytics() -> Result<Surface> {
     base_copy()
 }
 
 /// `SmSurface::AdjustSTEPUVDomain`: `SM_ERR`.
-pub const fn base_adjust_step_uv_domain() -> Result<()> {
+pub fn base_adjust_step_uv_domain() -> Result<()> {
     Err(base_err())
 }
 
 /// `SmSurface::DropPointFast`: `SM_ERR`.
-pub const fn base_drop_point_fast<O>() -> Result<SolutionArray<O>> {
+pub fn base_drop_point_fast<O>() -> Result<SolutionArray<O>> {
     Err(base_err())
 }
 
 /// `SmSurface::Evaluate`: `SM_ERR`.
-pub const fn base_evaluate() -> Result<Vec<Vec<Vec3>>> {
+pub fn base_evaluate() -> Result<Vec<Vec<Vec3>>> {
     Err(base_err())
 }
 
 /// `SmSurface::EvaluatePoint`: `SM_ERR`.
-pub const fn base_evaluate_point() -> Result<Point3> {
+pub fn base_evaluate_point() -> Result<Point3> {
     Err(base_err())
 }
 
@@ -4943,6 +5446,15 @@ pub const fn base_number_control_points() -> usize {
 ///
 /// # Errors
 ///
+/// A screw-swept wall's definition (live or its label) and its net, for the exact
+/// intersections a wall has in closed form.
+fn screw_wall(s: &Surface) -> Option<(&ProceduralSweep, &BSplineSurface)> {
+    match (s.kept_sweep(), s.kind()) {
+        (Some(sweep), SurfaceKind::BSpline(net)) => Some((sweep, net)),
+        _ => None,
+    }
+}
+
 /// Those of [`crate::intersect::surface_intersector::p5::do_intersection`].
 #[allow(clippy::too_many_arguments)] // upstream's argument list
 pub fn base_global_surface_intersect(
@@ -5007,6 +5519,78 @@ pub(crate) fn base_global_surface_intersect_in<O: SolutionObject + Copy + Partia
     }
 }
 
+/// The special cases of the torus `t` (held by `this`, over `uv_domain`) against `other`,
+/// into `out`, and whether the general intersection is still needed: the inherited
+/// `SmSurfOfRevolution::GlobalSurfaceIntersect`. The plane case runs the inherited
+/// `IntersectWithPlane` with the torus's iso circles; the sphere, cone, cylinder and
+/// surface of revolution cases the inherited intersections with the torus's domain
+/// conversion; any other surface needs the general intersection. Each case resets `out`
+/// on entry; on an error `out` keeps what it appended before it, as upstream leaves its
+/// output arrays.
+///
+/// Not upstream: a cylinder takes the cone's case (an `SmCylinder` is not `SmCone_TYPE`
+/// there and goes to the general intersection), so a torus and a cylinder about one axis
+/// meet in their exact circles.
+#[allow(clippy::too_many_arguments)]
+fn torus_special_cases_into(
+    t: &Torus,
+    k: &Kernel,
+    this: &Surface,
+    uv_domain: &Extent2d,
+    other: &Surface,
+    other_uv_domain: &Extent2d,
+    approx_tol_3d: Option<f64>,
+    out: &mut SurfaceIntersection,
+) -> Result<bool> {
+    // (each special case resets the outputs on entry)
+    *out = SurfaceIntersection::default();
+    // (not upstream, #15049) the generators' contact where both are faces'
+    let contact =
+        crate::surface::surf_of_revolution::p3::revolved_contact_tol(k, [Some(this), Some(other)]);
+    // IntersectWithSphere / IntersectWithCone: a planar generator, else the general
+    // intersection
+    let revolved = |other: &dyn Revolved, out: &mut SurfaceIntersection| {
+        if !t.base().planar_generator {
+            return Ok(true);
+        }
+        intersect_revolved_into(
+            t,
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            approx_tol_3d,
+            contact,
+            out,
+        )
+    };
+    Ok(match other.kind_with_nurb(k)? {
+        // the plane's boxes take its face's tolerance
+        SurfaceKind::Plane(p) => t.intersect_with_plane_owned_into(
+            k,
+            p,
+            crate::surface::plane::p2::PlaneOwner::of(other)?,
+            other_uv_domain,
+            approx_tol_3d,
+            out,
+        )?,
+        SurfaceKind::Sphere(o) => revolved(o.as_ref(), out)?,
+        SurfaceKind::Cone(o) => revolved(o.as_ref(), out)?,
+        // (IntersectWithSurfOfRevolution checks the generator itself)
+        SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
+            t,
+            k,
+            uv_domain,
+            o.as_ref(),
+            other_uv_domain,
+            approx_tol_3d,
+            contact,
+            out,
+        )?,
+        _ => true,
+    })
+}
+
 /// [`base_global_surface_intersect_in`] into `out`: `SmSurfaceIntersector::DoIntersection`
 /// resets the output arrays first, then sets them. Its only append before a later error
 /// (`GrazingBoxProcess`'s touching point, whose UV degenerate curves cannot fail for a
@@ -5059,28 +5643,28 @@ pub const fn base_is_parallel_to_vector() -> bool {
 }
 
 /// `SmSurface::IntersectWithPlane`: `SM_ERR` (no output is set).
-pub const fn base_intersect_with_plane() -> Result<(bool, SurfaceIntersection)> {
+pub fn base_intersect_with_plane() -> Result<(bool, SurfaceIntersection)> {
     Err(base_err())
 }
 
 /// `SmSurface::Reverse`, `Reparameterize`, `SwapUV`, `Transform` and
 /// `TrimWithDomain`: `SM_ERR`.
-pub const fn base_edit() -> Result<()> {
+pub fn base_edit() -> Result<()> {
     Err(base_err())
 }
 
 /// `SmSurface::SplitAt`: `SM_ERR`.
-pub const fn base_split_at() -> Result<(Surface, Surface)> {
+pub fn base_split_at() -> Result<(Surface, Surface)> {
     Err(base_err())
 }
 
 /// `SmSurface::STEPInversion`: `SM_ERR`.
-pub const fn base_step_inversion() -> Result<(Point2, LocationType)> {
+pub fn base_step_inversion() -> Result<(Point2, LocationType)> {
     Err(base_err())
 }
 
 /// `SmSurface::GetKnots`: clears the outputs and fails with `SM_ERR`.
-pub const fn base_knots() -> Result<(Vec<f64>, Vec<usize>)> {
+pub fn base_knots() -> Result<(Vec<f64>, Vec<usize>)> {
     Err(base_err())
 }
 
@@ -5194,10 +5778,13 @@ pub fn surface_cache<O: Copy + PartialEq>(
 pub fn original_surface<O: Copy + PartialEq>(tree: &Tree<O>, _node: &TreeNode<O>) -> Result<O> {
     const OP: &str = "surface::surface::p2::original_surface";
     match tree.owner() {
-        Some(TreeOwner::SurfaceCache | TreeOwner::TrimSrfCache | TreeOwner::TessSrfCache) => {
-            tree.owner_object()?.ok_or(SolidError::sm_err(OP))
-        }
-        _ => Err(SolidError::sm_err(OP)),
+        Some(TreeOwner::SurfaceCache | TreeOwner::TrimSrfCache | TreeOwner::TessSrfCache) => tree
+            .owner_object()?
+            .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::CacheWithoutSurfaceHandle)),
+        _ => Err(SolidError::surface(
+            OP,
+            SurfaceFailure::TreeNotOfSurfaceCache,
+        )),
     }
 }
 
@@ -5239,8 +5826,9 @@ pub struct SurfaceEval<'s> {
     normal_set: bool,
     /// `m_bSectDirSet`.
     sect_dir_set: bool,
-    /// `m_bFailsEval`.
-    fails_eval: bool,
+    /// `m_bFailsEval`, holding the failed evaluation's error (chained as the cause of
+    /// every later read at the point).
+    fails_eval: Option<SolidError>,
 }
 
 /// The members of a [`SurfaceEval`] its lazy normal evaluations write.
@@ -5275,7 +5863,7 @@ impl<'s> SurfaceEval<'s> {
             uv_set: false,
             normal_set: false,
             sect_dir_set: false,
-            fails_eval: false,
+            fails_eval: None,
         }
     }
 
@@ -5309,7 +5897,7 @@ impl<'s> SurfaceEval<'s> {
             self.uv_set = false;
             self.normal_set = false;
             self.sect_dir_set = false;
-            self.fails_eval = false;
+            self.fails_eval = None;
         }
     }
 
@@ -5321,7 +5909,7 @@ impl<'s> SurfaceEval<'s> {
             self.uv_set = false;
             self.normal_set = false;
             self.sect_dir_set = false;
-            self.fails_eval = false;
+            self.fails_eval = None;
         }
     }
 
@@ -5389,7 +5977,7 @@ impl<'s> SurfaceEval<'s> {
             self.uv_set,
             self.normal_set,
             self.sect_dir_set,
-            self.fails_eval,
+            self.fails_eval.is_some(),
         ]
     }
 
@@ -5406,11 +5994,17 @@ impl<'s> SurfaceEval<'s> {
         if self.uv_set {
             return Ok(());
         }
-        if self.fails_eval {
-            return Err(SolidError::sm_err(OP_EVAL));
+        if let Some(first) = &self.fails_eval {
+            return Err(
+                Failure::new(OP_EVAL, SurfaceFailure::EvaluationFailedBefore)
+                    .caused_by(first.clone())
+                    .into_error(),
+            );
         }
 
-        let surface = self.surface.ok_or(SolidError::null_pointer(OP_EVAL))?;
+        let surface = self
+            .surface
+            .ok_or_else(|| SolidError::surface(OP_EVAL, SurfaceFailure::NoSurfaceGiven))?;
         let flags = EvaluateFlags {
             u_side: if self.u_from_left {
                 Side::Left
@@ -5428,7 +6022,12 @@ impl<'s> SurfaceEval<'s> {
         let (status, derivs) = eval_second_derivatives_with_output(k, surface, self.uv, flags);
         // Upstream Evaluate writes this array even when zero-tangent correction
         // ultimately fails. Its accessors still read the partially written values.
-        if ignored_surface_result(status)?.is_none() {
+        let failed = status.err();
+        if let Some(e) = &failed {
+            // unported, cancelled and preparation errors pass as they are
+            ignored_surface_result::<()>(Err(e.clone()))?;
+        }
+        if let Some(e) = failed {
             for (i, row) in self.pvv.iter_mut().enumerate() {
                 for (j, slot) in row.iter_mut().enumerate() {
                     if i + j <= 2 {
@@ -5438,8 +6037,10 @@ impl<'s> SurfaceEval<'s> {
                     }
                 }
             }
-            self.fails_eval = true;
-            return Err(SolidError::sm_err(OP_EVAL));
+            self.fails_eval = Some(e.clone());
+            return Err(Failure::new(OP_EVAL, SurfaceFailure::EvaluationFailed)
+                .caused_by(e)
+                .into_error());
         }
         for (i, row) in self.pvv.iter_mut().enumerate() {
             for (j, slot) in row.iter_mut().enumerate() {
@@ -5497,9 +6098,7 @@ fn eval_second_derivatives_with_output(
                     Err(error) => {
                         // SmCone::Evaluate leaves the inherited NURB derivatives in
                         // the caller's buffer when zero-tangent correction fails.
-                        let values = if !step
-                            && matches!(&error, SolidError::Upstream { code, .. } if *code == SM_ERR)
-                        {
+                        let values = if !step && error.upstream_status() == Some(SM_ERR) {
                             cone.rev().base().evaluate_with_partial_output(uv, flags).1
                         } else {
                             Vec::new()
@@ -5520,7 +6119,13 @@ fn eval_second_derivatives_with_output(
             SurfaceKind::CurveBounded(s) => surface = s.basis(),
             SurfaceKind::Step(s) => {
                 let Some(base) = s.surface() else {
-                    return (Err(SolidError::sm_err(OP_EVAL)), Vec::new());
+                    return (
+                        Err(SolidError::surface(
+                            OP_EVAL,
+                            SurfaceFailure::StepWithoutBase,
+                        )),
+                        Vec::new(),
+                    );
                 };
                 surface = base;
                 step = true;
@@ -5941,7 +6546,7 @@ impl DerivSurfDefinition<'_> {
         &self,
         values: &CrossSectionValues<'_>,
     ) -> Result<Vec<BSplineCurve>> {
-        let err = || SolidError::sm_err(OP_DERIV);
+        let err = || SolidError::surface(OP_DERIV, SurfaceFailure::CrossSectionValuesDisagree);
         let n = values.start_pos.len();
         let size_ok = |a: Option<&[Vec3]>| a.is_none_or(|a| a.len() == n);
         let start2 = values.start_2nd_derivs;
@@ -5998,9 +6603,18 @@ impl DerivSurfDefinition<'_> {
         let mut tgt_higher = vec![Vec3::UNDEF; if num_derivatives == 3 { 4 } else { 2 }];
         let mut c = Vec3::new(0.0, 0.0, 0.0);
         let mut d = Vec3::new(0.0, 0.0, 0.0);
-        let at = |a: &[Vec3], i: usize| a.get(i).copied().ok_or_else(err);
+        let out_of_range = || {
+            SolidError::surface(
+                OP_DERIV,
+                SurfaceFailure::Defect {
+                    why: "a cross-section value index is out of range, though the size checks \
+                          above match every array to the sample count and size the buffers",
+                },
+            )
+        };
+        let at = |a: &[Vec3], i: usize| a.get(i).copied().ok_or_else(out_of_range);
         let set = |a: &mut [Vec3], i: usize, v: Vec3| -> Result<()> {
-            *a.get_mut(i).ok_or_else(err)? = v;
+            *a.get_mut(i).ok_or_else(out_of_range)? = v;
             Ok(())
         };
 
@@ -6116,6 +6730,7 @@ impl DerivSurfDefinition<'_> {
                 intersections_with_rails: Some(params),
                 deriv_surfs: Some([None, None]),
                 degree,
+                section_params: None,
             },
         )
     }
@@ -6677,7 +7292,7 @@ pub struct GeometricProperties {
 /// `SM_ERR` at a singular point (no normal) or where the fundamental forms
 /// degenerate.
 pub fn evaluate_geometric(eval: &mut [[Vec3; 3]; 3]) -> Result<GeometricProperties> {
-    let err = || SolidError::sm_err(OP_GEOM);
+    let err = || SolidError::surface(OP_GEOM, SurfaceFailure::SingularPoint);
 
     // local parametric surface properties
     let duv = eval[1][1];
@@ -6769,7 +7384,13 @@ pub fn evaluate_geometric(eval: &mut [[Vec3; 3]; 3]) -> Result<GeometricProperti
     let coeff = [e * m - f * l, e * n - g * l, f * n - g * m];
     let ans = solve_quadratic(&coeff, EFF_ZERO);
     let (mut v1, mut v2);
-    if ans.is_empty() {
+    if let Some(&a0) = ans.first() {
+        v1 = du + a0 * dv;
+        if v1.length_squared() < EFF_ZERO_SQ {
+            v1 = du;
+        }
+        v2 = norm.cross(v1);
+    } else {
         // Have some sort of bad matrix values. Just take any two perpendicular vectors
         // in the tangent plane. In case one was (near) zero, use the larger:
         if du.max_dimension() > dv.max_dimension() {
@@ -6779,13 +7400,6 @@ pub fn evaluate_geometric(eval: &mut [[Vec3; 3]; 3]) -> Result<GeometricProperti
             v1 = dv;
             v2 = v1.cross(norm);
         }
-    } else {
-        let a0 = ans.first().copied().ok_or_else(err)?;
-        v1 = du + a0 * dv;
-        if v1.length_squared() < EFF_ZERO_SQ {
-            v1 = du;
-        }
-        v2 = norm.cross(v1);
     }
 
     // Pair each direction with its curvature by measuring the normal curvature along
@@ -6945,7 +7559,7 @@ pub fn drop_vectors(du: Vec3, dv: Vec3, vectors: &[Vec3]) -> Result<Vec<Vec2>> {
 
     // normalize the normal vector to make stable calculations near singularity cases
     if norm.length_squared() < EFF_ZERO_SQ {
-        return Err(SolidError::sm_err(OP_DROP));
+        return Err(SolidError::surface(OP_DROP, SurfaceFailure::SingularPoint));
     }
     let norm = norm.unitize_or_z();
 
@@ -6988,9 +7602,11 @@ pub fn drop_vectors(du: Vec3, dv: Vec3, vectors: &[Vec3]) -> Result<Vec<Vec2>> {
         let vec_2d = plane_drop_point(&plane, vec);
         let eq1 = Vec3::new(du_2d.x, dv_2d.x, vec_2d.x);
         let eq2 = Vec3::new(du_2d.y, dv_2d.y, vec_2d.y);
-        let sol = eq1
-            .solve_two_linear_equations(eq2)
-            .map_err(|_| SolidError::sm_err(OP_DROP))?;
+        let sol = eq1.solve_two_linear_equations(eq2).map_err(|e| {
+            Failure::new(OP_DROP, SurfaceFailure::VectorNotDropped)
+                .caused_by(e)
+                .into_error()
+        })?;
         *slot = Vec2::new(sol.x, sol.y);
     }
 
@@ -7464,6 +8080,9 @@ pub struct LsiGlobalSolver<'t, 's, O> {
     /// The cache holding the patches of the surface tree's nodes, read by the leaf
     /// solve (part 10; upstream reaches it through the node's tree owner).
     pub surface_cache: Option<&'s SurfaceCache<O>>,
+    /// The modes the caller chose for this solve; `None` runs in the surface cache's
+    /// built modes ([`SolveModes::of`]).
+    pub modes: Option<SolveModes>,
     /// Prepared face classification shared with other caches in this operation.
     pub face_queries: Option<&'s dyn crate::surface::surface_cache::face_context::FaceQueries<O>>,
     /// The point test of the face's trimmed cache when the cache is one
@@ -7484,6 +8103,7 @@ impl<O: std::fmt::Debug> std::fmt::Debug for LsiGlobalSolver<'_, '_, O> {
             .field("ray_fire", &self.ray_fire)
             .field("distance_tolerance", &self.distance_tolerance)
             .field("surface_cache", &self.surface_cache)
+            .field("modes", &self.modes)
             .field("face_cache", &self.face_cache.is_some())
             .field("face_queries", &self.face_queries.is_some())
             .finish_non_exhaustive()
@@ -7556,16 +8176,11 @@ impl<O: SolutionObject> LsiGlobalSolver<'_, '_, O> {
             Ok(true)
         } else {
             // check lineVector for bounding box intersections
-            // (with the opt-in fix a box that cannot be intersected rules nothing out,
-            // WR-663, tangency-labs/smlib 21dcf69)
+            // (a box that cannot be intersected rules nothing out, as the fork, WR-663,
+            // tangency-labs/smlib 21dcf69)
             let hit = match surf_box.intersect_line(point_on_line, self.line_vector) {
                 Ok(h) => h,
-                Err(e)
-                    if self.kernel.fixes.query_statuses_pass_on
-                        && !e.is_unported_or_cancelled() =>
-                {
-                    return Ok(true);
-                }
+                Err(e) if !e.is_unported_or_cancelled() => return Ok(true),
                 Err(e) => return Err(e),
             };
             Ok(hit.count() > 0)
@@ -7624,12 +8239,475 @@ impl<'s> IsoCurveLengthIntegrand<'s> {
     }
 }
 
+impl Surface {
+    /// Not upstream (#20158): the content digest of how this surface evaluates and drops
+    /// points ([`Surface::evaluate_point`], [`Surface::drop_point`],
+    /// [`Surface::natural_uv_domain_with_nurb`]). Unlike [`crate::geom::content::Content`],
+    /// this ignores `definition` and `fitted_net` because direct evaluation and point drop
+    /// read only [`Surface::kind`] (and [`Surface::face_zone_tol_3d`] /
+    /// [`Kernel::blend_net_tolerance`], which the caller digests alongside this), and also
+    /// covers [`SurfaceKind::ProceduralBlend`] iteratively (bounded to 32 nested surfaces,
+    /// no recursion) so swept, lofted, and filleted faces all get a digest.
+    pub(crate) fn eval_content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        use crate::geom::content::Content;
+        const MAX_EVAL_SURFACES: usize = 32;
+        let mut stack = vec![self];
+        let mut visited = 0usize;
+        while let Some(surface) = stack.pop() {
+            visited += 1;
+            if visited > MAX_EVAL_SURFACES {
+                return None;
+            }
+            let Self {
+                kind: _,
+                owner: _,
+                owner_chain_face: _,
+                owner_zone_tol_3d: _,
+                cache_slot: _,
+                notify_identity: _,
+                made_kind: _,
+                boundary_memo: _,
+                singularities_memo: _,
+                continuity_memo: _,
+                definition: _,
+                fitted_net: _,
+            } = surface;
+            match surface.kind() {
+                SurfaceKind::BSpline(s) => {
+                    d.tag(1);
+                    s.content(d)?;
+                }
+                SurfaceKind::Plane(s) => {
+                    d.tag(2);
+                    s.content(d)?;
+                }
+                SurfaceKind::Cone(s) => {
+                    d.tag(3);
+                    s.content(d)?;
+                }
+                SurfaceKind::Sphere(s) => {
+                    d.tag(4);
+                    s.content(d)?;
+                }
+                SurfaceKind::Torus(s) => {
+                    d.tag(5);
+                    s.content(d)?;
+                }
+                SurfaceKind::SurfOfRevolution(s) => {
+                    d.tag(6);
+                    s.content(d)?;
+                }
+                SurfaceKind::SurfOfExtrusion(s) => {
+                    d.tag(7);
+                    s.content(d)?;
+                }
+                SurfaceKind::ProceduralBlend(pb) => {
+                    d.tag(8);
+                    pb.eval_content_head(d)?;
+                    stack.push(&pb.def.supports[1]);
+                    stack.push(&pb.def.supports[0]);
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+}
+
+/// Not upstream: the content digest ([`crate::geom::content`]): the kind as it evaluates
+/// (with the NURB a cone, sphere or torus made, [`Surface::kind`]). The owners, the
+/// tolerance recorded from the face reached (a copy has neither) and the notification
+/// identity say which object the surface is and who owns it, not what it is; a digest of a
+/// neighbourhood writes the face's tolerance itself. The cache slot and the memos are caches.
+/// A surface that keeps a blend's definition, and the kinds that hold curves, other surfaces
+/// or volumes with state of their own, have no digest yet.
+impl crate::geom::content::Content for Surface {
+    fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        let Self {
+            kind: _,
+            owner: _,
+            owner_chain_face: _,
+            owner_zone_tol_3d: _,
+            cache_slot: _,
+            notify_identity: _,
+            made_kind: _,
+            boundary_memo: _,
+            singularities_memo: _,
+            continuity_memo: _,
+            definition,
+            fitted_net: _,
+        } = self;
+        // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
+        // (a thread's or a coil's), written before its net with whether the net is fitted to
+        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
+        // their faces are never clean
+        if let Some(definition) = definition {
+            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
+                return None;
+            };
+            d.tag(0x5EE9);
+            sweep.content(d)?;
+            d.bool(self.net_is_fitted());
+        }
+        match self.kind() {
+            SurfaceKind::BSpline(s) => {
+                d.tag(1);
+                s.content(d)
+            }
+            SurfaceKind::Plane(s) => {
+                d.tag(2);
+                s.content(d)
+            }
+            SurfaceKind::Cone(s) => {
+                d.tag(3);
+                s.content(d)
+            }
+            SurfaceKind::Sphere(s) => {
+                d.tag(4);
+                s.content(d)
+            }
+            SurfaceKind::Torus(s) => {
+                d.tag(5);
+                s.content(d)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geom::extent3d::Extent3d;
     use crate::geom::tree::NodeId;
     use crate::geom::vector2d::Vec2;
+
+    /// A nonplanar cubic generator is accepted by the revolution constructor and its
+    /// exact NURB construction. Reversing its NURB must not silently leave the old
+    /// analytic definition behind when the planar-generator recognizer refuses it.
+    #[test]
+    fn reversing_a_nonplanar_revolution_is_consistent_or_fails_unchanged() {
+        use crate::curve::curve::CurveKind;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        fn assert_aligned(k: &Kernel, r: &SurfOfRevolution) {
+            // Quarter turns are exact segment boundaries of the rational circle,
+            // so these fractions agree in the angular and NURB parameterizations.
+            for u in [0.25, 0.5, 0.75] {
+                for v in [0.25, 0.5, 0.75] {
+                    let point = r
+                        .base()
+                        .evaluate_point(r.base().natural_uv_domain().evaluate(u, v))
+                        .unwrap();
+                    let analytic = r
+                        .evaluate_step_point(k, r.step_uv_domain().evaluate(u, v))
+                        .unwrap();
+                    let gap = (point - analytic).length();
+                    assert!(gap <= 1e-9, "{u} {v}: analytic/NURB gap {gap}");
+                }
+            }
+        }
+
+        let k = Kernel::default();
+        // The existing r3b_rev_bez3d_0_False_0 golden's noncoplanar Bezier polygon.
+        let profile = NurbCurve::new(
+            vec![
+                CPoint::new(2.0, 0.0, 0.0, 1.0),
+                CPoint::new(2.5, 0.4, 0.5, 1.0),
+                CPoint::new(3.2, -0.2, 1.7, 1.0),
+                CPoint::new(2.7, 0.3, 3.0, 1.0),
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let mut original = SurfOfRevolution::new(
+            &k,
+            Curve::from(BSplineCurve::from_nurb(profile, 3, false)),
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+            false,
+        )
+        .unwrap();
+        assert!(!original.planar_generator());
+        original.make_nurb(&k).unwrap();
+        assert!(original.base().gw_nurb().is_some());
+        assert_aligned(&k, &original);
+
+        for param in [SurfParamType::U, SurfParamType::V] {
+            let mut surface = Surface::from(original.clone_exact());
+            let domain = original.base().natural_uv_domain();
+            // Exercise the public wrapper before taking its exact concrete snapshot.
+            // clone_exact preserves the stored knot vectors for the refusal comparison.
+            let points: Vec<_> = [0.25, 0.5, 0.75]
+                .into_iter()
+                .flat_map(|u| {
+                    [0.25, 0.5, 0.75]
+                        .into_iter()
+                        .map(move |v| domain.evaluate(u, v))
+                })
+                .map(|uv| (uv, surface.evaluate_point(&k, uv).unwrap()))
+                .collect();
+            let SurfaceKind::SurfOfRevolution(actual) = surface.kind() else {
+                panic!("the constructed surface is a revolution");
+            };
+            let before = actual.clone_exact();
+            let owner = (
+                surface.owner,
+                surface.owner_chain_face,
+                surface.owner_zone_tol_3d,
+            );
+            let definition_kept = surface.definition.is_some();
+            let has_trim_cache = surface.has_trim_cache();
+            let result = surface.reverse(&k, param);
+            let SurfaceKind::SurfOfRevolution(after) = surface.kind() else {
+                panic!("reversal changed the surface kind");
+            };
+            if result.is_err() {
+                assert_eq!(
+                    (
+                        surface.owner,
+                        surface.owner_chain_face,
+                        surface.owner_zone_tol_3d
+                    ),
+                    owner
+                );
+                assert_eq!(surface.definition.is_some(), definition_kept);
+                assert_eq!(surface.has_trim_cache(), has_trim_cache);
+                for (uv, point) in &points {
+                    assert_eq!(
+                        surface.evaluate_point(&k, *uv).unwrap(),
+                        *point,
+                        "refusal changed the public surface at {uv:?}"
+                    );
+                }
+                assert_eq!(after.base().gw_nurb(), before.base().gw_nurb());
+                assert_eq!(after.position(), before.position());
+                assert_eq!(after.step_uv_domain(), before.step_uv_domain());
+                assert_eq!(after.swap_uv(), before.swap_uv());
+                assert_eq!(after.planar_generator(), before.planar_generator());
+                assert_eq!(after.make_nurb_gen_curve(), before.make_nurb_gen_curve());
+                assert_eq!(after.polar_converter(), before.polar_converter());
+                match (after.polar_curve(), before.polar_curve()) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!(a.base().gw_nurb(), b.base().gw_nurb());
+                        assert_eq!(a.canonical(), b.canonical());
+                        assert_eq!(a.polar_converter(), b.polar_converter());
+                    }
+                    (None, None) => {}
+                    _ => panic!("refusal changed the stored sweep circle"),
+                }
+                let CurveKind::BSpline(a) = after.gen_curve().unwrap().kind() else {
+                    panic!("reversal changed the generator kind");
+                };
+                let CurveKind::BSpline(b) = before.gen_curve().unwrap().kind() else {
+                    panic!("the original generator is a B-spline");
+                };
+                assert_eq!(a.gw_nurb(), b.gw_nurb());
+            } else {
+                // A future exact reversal is allowed: it must reflect the old net
+                // and keep the analytic definition aligned with that reflected net.
+                for u in [0.25, 0.5, 0.75] {
+                    for v in [0.25, 0.5, 0.75] {
+                        let (old_u, old_v) = if param == SurfParamType::U {
+                            (1.0 - u, v)
+                        } else {
+                            (u, 1.0 - v)
+                        };
+                        let old = before
+                            .base()
+                            .evaluate_point(
+                                before.base().natural_uv_domain().evaluate(old_u, old_v),
+                            )
+                            .unwrap();
+                        let new = after
+                            .base()
+                            .evaluate_point(after.base().natural_uv_domain().evaluate(u, v))
+                            .unwrap();
+                        assert!((new - old).length() <= 1e-9);
+                    }
+                }
+            }
+            assert_aligned(&k, after);
+        }
+    }
+
+    #[test]
+    fn canonical_spheres_and_tori_reverse_their_public_parameterization() {
+        use crate::surface::sphere::SphereOptions;
+        use crate::surface::torus::TorusOptions;
+
+        fn make(k: &Kernel, torus: bool, lazy: bool, inside: bool) -> Surface {
+            let frame = Axis2Placement::default();
+            if torus {
+                let options = TorusOptions {
+                    inside_out: inside,
+                    ..TorusOptions::default()
+                };
+                Surface::from(
+                    if lazy {
+                        Torus::new(
+                            k,
+                            Point3::ZERO,
+                            Vec3::X,
+                            Vec3::Y,
+                            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+                            4.0,
+                            1.5,
+                            options,
+                        )
+                    } else {
+                        Torus::create_canonical(k, &frame, 4.0, 1.5, options, None)
+                    }
+                    .unwrap(),
+                )
+            } else {
+                Surface::from(
+                    if lazy {
+                        Sphere::new(
+                            k,
+                            Point3::ZERO,
+                            Vec3::X,
+                            Vec3::Y,
+                            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+                            2.0,
+                            SphereOptions {
+                                inside_out: inside,
+                                ..SphereOptions::default()
+                            },
+                        )
+                    } else {
+                        Sphere::create_canonical(k, &frame, if inside { -2.0 } else { 2.0 })
+                    }
+                    .unwrap(),
+                )
+            }
+        }
+
+        let k = Kernel::default();
+        for torus in [false, true] {
+            for inside in [false, true] {
+                let original = make(&k, torus, false, inside);
+                let old_domain = original.natural_uv_domain_with_nurb(&k).unwrap();
+                for lazy in [false, true] {
+                    for param in [SurfParamType::U, SurfParamType::V] {
+                        let mut surface = make(&k, torus, lazy, inside);
+                        let built = match surface.kind() {
+                            SurfaceKind::Sphere(s) => s.base().base().gw_nurb().is_some(),
+                            SurfaceKind::Torus(t) => t.base().base().gw_nurb().is_some(),
+                            _ => panic!("the constructed canonical kind"),
+                        };
+                        assert_eq!(built, !lazy);
+                        // The lazy candidate reaches Reverse before evaluation, so the
+                        // public edit constructs its own net.
+                        surface.reverse(&k, param).unwrap();
+                        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                        for u in [0.25, 0.5, 0.75] {
+                            for v in [0.25, 0.5, 0.75] {
+                                let old_uv = if param == SurfParamType::U {
+                                    old_domain.evaluate(1.0 - u, v)
+                                } else {
+                                    old_domain.evaluate(u, 1.0 - v)
+                                };
+                                let uv = domain.evaluate(u, v);
+                                let old = original.evaluate_point(&k, old_uv).unwrap();
+                                let point = surface.evaluate_point(&k, uv).unwrap();
+                                let case = format!("torus={torus}, inside={inside}, lazy={lazy}, {param:?}, {u}, {v}");
+                                assert!((point - old).length() <= 1e-9, "reflected point: {case}");
+                                let old_normal = original
+                                    .evaluate_normal(&k, old_uv, Side::Left, Side::Left)
+                                    .unwrap();
+                                let normal = surface
+                                    .evaluate_normal(&k, uv, Side::Left, Side::Left)
+                                    .unwrap();
+                                assert!(
+                                    (normal + old_normal).length() <= 1e-9,
+                                    "reversed normal: {case}"
+                                );
+                                let base = match surface.kind() {
+                                    SurfaceKind::Sphere(s) => s.base().base(),
+                                    SurfaceKind::Torus(t) => t.base().base(),
+                                    _ => panic!("reversal changed the canonical kind"),
+                                };
+                                let nurb = base.evaluate_point(uv).unwrap();
+                                let step = surface.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                                let analytic = surface.evaluate_step_point(&k, step).unwrap();
+                                assert!(
+                                    (point - nurb).length() <= 1e-9,
+                                    "public/NURB point: {case}"
+                                );
+                                assert!(
+                                    (nurb - analytic).length() <= 1e-9,
+                                    "analytic/NURB quarter grid: {case}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn circular_boundaries_keep_their_exact_common_plane() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        let k = Kernel::default();
+        for radii in [vec![10.0], vec![10.0, 8.0]] {
+            let curves: Vec<_> = radii
+                .iter()
+                .map(|&radius| {
+                    Curve::from(
+                        Ellipse::new_circle(
+                            &k,
+                            Vec3::new(0.0, 0.0, 20.0),
+                            Vec3::X,
+                            Vec3::Y,
+                            Extent1d::from_min_max(0.0, 360.0),
+                            radius,
+                            &EllipseOptions::default(),
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect();
+            let plane = plane_on_ellipses(&k, &curves).unwrap();
+            let SurfaceKind::Plane(p) = plane.kind() else {
+                panic!("the boundary defines a plane");
+            };
+            assert_eq!(p.position().origin().z, 20.0);
+            assert_eq!(p.position().x_axis().z, 0.0);
+            assert_eq!(p.position().y_axis().z, 0.0);
+        }
+    }
+
+    #[test]
+    fn nearby_ellipse_planes_are_not_one_exact_plane() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        let k = Kernel::default();
+        let curves: Vec<_> = [20.0, f64::from_bits(20.0_f64.to_bits() + 1)]
+            .into_iter()
+            .zip([10.0, 8.0])
+            .map(|(height, radius)| {
+                Curve::from(
+                    Ellipse::new_circle(
+                        &k,
+                        Vec3::new(0.0, 0.0, height),
+                        Vec3::X,
+                        Vec3::Y,
+                        Extent1d::from_min_max(0.0, 360.0),
+                        radius,
+                        &EllipseOptions::default(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        assert!(plane_on_ellipses(&k, &curves).is_err());
+    }
 
     fn bilinear() -> Surface {
         Surface::from(
@@ -7991,11 +9069,29 @@ mod tests {
         );
         let mut eval = SurfaceEval::new(k, Some(&surface));
         eval.set_uv(Point2::new(0.5, 0.5));
-        assert!(eval.eval().is_err());
+        let e = eval.eval().unwrap_err();
+        assert_eq!(e.surface_failure(), Some(&SurfaceFailure::EvaluationFailed));
+        assert!(e.cause().is_some(), "the evaluation's error is the cause");
         assert_eq!(eval.values()[0][0], Vec3::new(0.0, 0.5, 0.0));
         assert_eq!(eval.values()[1][0], Vec3::ZERO);
         assert_eq!(eval.values()[0][1], Vec3::Y);
-        assert!(eval.fails_eval);
+        assert!(eval.fails_eval.is_some());
+        // at the same point the evaluator keeps the failed answer, and its cause
+        let again = eval.eval().unwrap_err();
+        assert_eq!(
+            again.surface_failure(),
+            Some(&SurfaceFailure::EvaluationFailedBefore)
+        );
+        assert_eq!(again.sm_status(), e.sm_status());
+        let (first, repeated) = (e.cause().unwrap(), again.cause().unwrap());
+        assert_eq!(repeated.to_string(), first.to_string());
+        assert_eq!(again.is_defect(), e.is_defect());
+        assert_eq!(again.is_refusal(), e.is_refusal());
+        assert_eq!(again.is_port_failure(), e.is_port_failure());
+        // a new point drops the failure and its cause
+        eval.set_uv(Point2::new(0.25, 0.5));
+        assert!(eval.fails_eval.is_none());
+        assert!(!eval.flags()[3]);
     }
 
     #[test]
@@ -8084,7 +9180,10 @@ mod tests {
         assert!(ks.iter().any(|k| (k.abs() - 0.5).abs() < 1e-12));
         // singular without normal
         let mut s = [[Vec3::ZERO; 3]; 3];
-        assert!(evaluate_geometric(&mut s).is_err());
+        assert_eq!(
+            evaluate_geometric(&mut s).unwrap_err().surface_failure(),
+            Some(&SurfaceFailure::SingularPoint)
+        );
     }
 
     /// `TestSmPrincipalDirectionPairing` (`SM_API_test`, `TestSmGeneral.cpp`): curvatures 1
@@ -8135,7 +9234,13 @@ mod tests {
         assert_eq!(r, vec![Vec2::new(3.0, 2.0)]);
         let r = drop_vectors(Vec3::ZERO, Vec3::Y, &[Vec3::X, Vec3::Y]).unwrap();
         assert_eq!(r, vec![Vec2::new(0.0, 0.0); 2]);
-        assert!(drop_vectors(Vec3::X, 2.0 * Vec3::X, &[Vec3::Y]).is_err());
+        // parallel tangents: no normal
+        assert_eq!(
+            drop_vectors(Vec3::X, 2.0 * Vec3::X, &[Vec3::Y])
+                .unwrap_err()
+                .surface_failure(),
+            Some(&SurfaceFailure::SingularPoint)
+        );
     }
 
     #[test]
@@ -8177,7 +9282,10 @@ mod tests {
                 .unwrap(),
             Point2::new(0.1, 0.2)
         );
-        assert!(base_copy().is_err());
+        assert_eq!(
+            base_copy().unwrap_err().surface_failure(),
+            Some(&SurfaceFailure::UnsupportedSurfaceKind)
+        );
         assert_eq!(base_degree(), 1001);
         assert_eq!(base_natural_uv_domain().max(), Point2::new(0.0, 0.0));
     }
@@ -8194,10 +9302,11 @@ mod tests {
         // a plane is read (an empty stream fails without Unported)
         let e = Surface::read_from_db(&Kernel::default(), PLANE_TYPE, &mut db, 1).unwrap_err();
         assert!(!e.is_unported());
-        assert!(
-            !Surface::read_from_db(&Kernel::default(), 12345, &mut db, 1)
-                .unwrap_err()
-                .is_unported()
+        let e = Surface::read_from_db(&Kernel::default(), 12345, &mut db, 1).unwrap_err();
+        assert!(!e.is_unported());
+        assert_eq!(
+            e.surface_failure(),
+            Some(&SurfaceFailure::UnknownSurfaceType { code: 12345 })
         );
     }
 
@@ -8215,7 +9324,9 @@ mod tests {
         ev.set_uv(Point2::new(0.25, 0.5));
         assert!(!ev.flags()[0]);
         let mut none = SurfaceEval::new(k, None);
-        assert!(none.eval().is_err());
+        let e = none.eval().unwrap_err();
+        assert_eq!(e.surface_failure(), Some(&SurfaceFailure::NoSurfaceGiven));
+        assert_eq!(e.sm_status(), Some(crate::error::SM_ERR_NULL_POINTER));
     }
 
     #[test]
@@ -8253,7 +9364,33 @@ mod tests {
             start_1st_derivs: &d1[..1],
             ..CrossSectionValues::default()
         };
-        assert!(d.create_cross_section_curves(&bad).is_err());
+        assert_eq!(
+            d.create_cross_section_curves(&bad)
+                .unwrap_err()
+                .surface_failure(),
+            Some(&SurfaceFailure::CrossSectionValuesDisagree)
+        );
+    }
+
+    /// A tree no surface cache owns, and a cache's tree built without a surface handle,
+    /// are the caller's.
+    #[test]
+    fn original_surface_names_the_callers_tree() {
+        let node = TreeNode::<u32>::new();
+        let free = Tree::<u32>::new(None);
+        assert_eq!(
+            original_surface(&free, &node)
+                .unwrap_err()
+                .surface_failure(),
+            Some(&SurfaceFailure::TreeNotOfSurfaceCache)
+        );
+        let cache = Tree::<u32>::new(Some(TreeOwner::SurfaceCache));
+        assert_eq!(
+            original_surface(&cache, &node)
+                .unwrap_err()
+                .surface_failure(),
+            Some(&SurfaceFailure::CacheWithoutSurfaceHandle)
+        );
     }
 
     #[test]
@@ -8297,6 +9434,7 @@ mod tests {
             ray_fire: false,
             distance_tolerance: 1e-6,
             surface_cache: None,
+            modes: None,
             face_queries: None,
             face_cache: None,
             kernel: &Kernel::default(),
@@ -8315,6 +9453,30 @@ mod tests {
     impl SolutionObject for ObjectRef2 {
         fn kind(&self) -> crate::geom::solution_array::ObjectKind {
             crate::geom::solution_array::ObjectKind::Surface
+        }
+    }
+
+    /// #13790: a typed `SM_ERR_NOT_WITHIN_TOLERANCE` or `SM_ERR_OUTSIDE_OF_DOMAIN` that
+    /// replaced an analytic inversion's `Upstream` is the same answer.
+    #[test]
+    fn step_inversion_answered_reads_the_status_of_a_typed_failure() {
+        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
+        for code in [SM_ERR_NOT_WITHIN_TOLERANCE, SM_ERR_OUTSIDE_OF_DOMAIN] {
+            let upstream: Result<()> = Err(SolidError::Upstream {
+                operation: "surface::x",
+                code,
+                entity: None,
+            });
+            assert!(Surface::step_inversion_answered(&upstream));
+            for typed in replaced_upstream("surface::x", code, None) {
+                assert!(Surface::step_inversion_answered::<()>(&Err(typed)));
+            }
+            for native in native_failures("surface::x", code) {
+                assert!(!Surface::step_inversion_answered::<()>(&Err(native)));
+            }
+        }
+        for other in replaced_upstream("surface::x", SM_ERR, None) {
+            assert!(!Surface::step_inversion_answered::<()>(&Err(other)));
         }
     }
 }
@@ -8760,7 +9922,6 @@ mod issue_892_tests {
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
 
         let mut k = Kernel::default();
-        k.fixes.join_touching_loops = true;
         // the plane's loops: the hole joined into the outline, one loop of 8 curves
         let plane =
             crate::surface::surface::Surface::create_plane_with_3d_curves(&k, &curves, 1e-6)
@@ -8786,19 +9947,18 @@ mod issue_892_tests {
     }
 
     /// The same 10 x 6 plate with the triangular hole whose corner touches the outline
-    /// at (0, 3), built through the public capped sweep with only
-    /// `Kernel::fixes.join_touching_loops` toggled (WR-405). With the flag off (the
-    /// default, upstream's separate loops) the hole is a second outer loop, so the sweep
-    /// builds 12 faces with volume 122: both loops are taken as material, the plate plus
-    /// the hole's prism (area 1, 2 long) instead of the plate less it. With the flag on it
-    /// is 10 faces and volume 118 (the plate less the hole). `check_brep` at `Level2`
-    /// passes both bodies: validity does not see the difference, only the loops, the face
-    /// count and the volume do.
+    /// at (0, 3), built through the public capped sweep (WR-405). Upstream's ordering (the
+    /// first end by index at the shared vertex) left the hole a second outer loop, and the
+    /// sweep built 12 faces with volume 122: both loops taken as material, the plate plus
+    /// the hole's prism (area 1, 2 long) instead of the plate less it. The loops go on
+    /// round the shared vertex (WR-591) and a touching loop is joined into its outline
+    /// (WR-405), so the sweep builds 10 faces and the closed-form volume
+    /// (60 - 1) * 2 = 118, the plate less the hole, and passes `check_brep` at `Level2`.
     #[test]
-    fn issue_892_only_join_touching_loops_changes_the_sweep() {
+    fn issue_892_touching_hole_is_the_plate_less_the_hole() {
         // the plane's loop structure, the sweep's face count and volume, and the
-        // whole-body check's failure lines, for one setting of the flag
-        fn measure(join: bool) -> (Vec<usize>, Vec<usize>, usize, f64, Vec<String>) {
+        // whole-body check's failure lines
+        fn measure() -> (Vec<usize>, Vec<usize>, usize, f64, Vec<String>) {
             let points = |p: &[(f64, f64)]| -> Vec<Curve> {
                 p.iter()
                     .zip(p.iter().cycle().skip(1))
@@ -8816,7 +9976,6 @@ mod issue_892_tests {
             let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
 
             let mut k = Kernel::default();
-            k.fixes.join_touching_loops = join;
             let plane =
                 crate::surface::surface::Surface::create_plane_with_3d_curves(&k, &curves, 1e-6)
                     .unwrap();
@@ -8847,15 +10006,7 @@ mod issue_892_tests {
             )
         }
 
-        // the flag is not part of the default kernel: pin it before either run
-        assert!(!Kernel::default().fixes.join_touching_loops);
-        let (outer, loops, faces, volume, lines) = measure(false);
-        assert_eq!((outer, loops), (vec![2], vec![5, 3]));
-        assert_eq!(faces, 12);
-        assert!((volume - 122.0).abs() < 1e-6, "volume {volume}");
-        assert!(lines.is_empty(), "{lines:?}");
-
-        let (outer, loops, faces, volume, lines) = measure(true);
+        let (outer, loops, faces, volume, lines) = measure();
         assert_eq!((outer, loops), (vec![1], vec![8]));
         assert_eq!(faces, 10);
         assert!((volume - 118.0).abs() < 1e-6, "volume {volume}");
@@ -9005,23 +10156,31 @@ mod swap_definition_tests {
         .unwrap();
     }
 
-    /// WR-701: a swap keeps the surface as it was made, swapped: a torus marked inside out
-    /// whose copy constructor drops the mark (`keeps_inside_out` false) is still inside out
-    /// after the swap, as it was before the swap was made on a copy.
+    /// WR-701: a swap keeps the surface as it was made, swapped: a torus made inside out
+    /// (its generating circle inside out) is still inside out after the swap, which is made
+    /// on a copy and taken back, and its generator still agrees with it (`SmSurfOfRevolution`
+    /// Test #11).
     #[test]
     fn a_swap_keeps_an_inside_out_torus_inside_out() {
         let k = Kernel::default();
         let frame = Axis2Placement::default();
-        let mut torus =
-            Torus::create_canonical(&k, &frame, 4.0, 1.5, TorusOptions::default(), None).unwrap();
-        torus.inside_out = true;
-        torus.keeps_inside_out = false;
+        let opts = TorusOptions {
+            inside_out: true,
+            ..TorusOptions::default()
+        };
+        let torus = Torus::create_canonical(&k, &frame, 4.0, 1.5, opts, None).unwrap();
+        assert!(torus.inside_out, "made inside out");
         let mut s = Surface::from(torus);
         s.swap_uv(&k).unwrap();
         let SurfaceKind::Torus(t) = s.kind() else {
             panic!("a torus");
         };
         assert!(t.inside_out, "the swap dropped the torus's inside-out mark");
+        let generator = t.base().gen_curve().unwrap();
+        assert!(
+            generator.inside_out_bit(),
+            "the swap turned the generator over"
+        );
         assert!(t.base().swap_uv());
     }
 
@@ -9079,5 +10238,363 @@ mod swap_definition_tests {
             assert_eq!(events, 0, "{what}: notified a swap that failed");
             assert_eq!(format!("{s:?}"), before, "{what}: changed by a failed swap");
         }
+    }
+}
+
+#[cfg(test)]
+mod order_dependence_tests {
+    use super::*;
+    use crate::curve::curve::CurveKind;
+    use crate::math::det;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::{gamma, CPoint};
+    use crate::surface::torus::TorusOptions;
+
+    fn frame(z: f64) -> Axis2Placement {
+        Axis2Placement::new(Point3::new(0.0, 0.0, z), Vec3::X, Vec3::Y)
+    }
+
+    fn sphere(k: &Kernel, radius: f64) -> Surface {
+        Surface::from(Sphere::create_canonical(k, &frame(0.0), radius).unwrap())
+    }
+
+    /// The torus about the z axis through the origin, major radius 10, minor radius 3.
+    fn torus(k: &Kernel) -> Surface {
+        let t = Torus::create_canonical(k, &frame(0.0), 10.0, 3.0, TorusOptions::default(), None)
+            .unwrap();
+        assert!(t.base().planar_generator);
+        Surface::from(t)
+    }
+
+    /// The cylinder of `radius` about the z axis from z = -20 to 20.
+    fn cylinder(k: &Kernel, radius: f64) -> Surface {
+        let mut c = Cone::new_cylinder_bounded(
+            Point3::new(0.0, 0.0, -20.0),
+            Vec3::X,
+            Vec3::Y,
+            radius,
+            0.0,
+            360.0,
+            40.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(k).unwrap();
+        let s = Surface::from(c);
+        assert_eq!(s.type_code(), CYLINDER_TYPE);
+        s
+    }
+
+    /// The cone about the z axis whose radius is `10 + z`, from z = -5 to 5.
+    fn cone(k: &Kernel) -> Surface {
+        let mut c = Cone::new_bounded(
+            Point3::new(0.0, 0.0, -5.0),
+            Vec3::X,
+            Vec3::Y,
+            5.0,
+            15.0,
+            0.0,
+            360.0,
+            10.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(k).unwrap();
+        let s = Surface::from(c);
+        assert_eq!(s.type_code(), CONE_TYPE);
+        s
+    }
+
+    /// The surface of revolution of the line x = `x` from z = -5 to 5 about the z axis.
+    fn revolved_line(k: &Kernel, x: f64) -> Surface {
+        let line = NurbCurve::new(
+            vec![
+                CPoint::new(x, 0.0, -5.0, 1.0),
+                CPoint::new(x, 0.0, 5.0, 1.0),
+            ],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let mut r = SurfOfRevolution::new(
+            k,
+            Curve::from(BSplineCurve::from_nurb(line, 1, false)),
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+            false,
+        )
+        .unwrap();
+        assert!(r.planar_generator());
+        r.make_nurb(k).unwrap();
+        Surface::from(r)
+    }
+
+    /// The curves' points at nine parameters each, to compare two results bit for bit.
+    fn points(k: &Kernel, out: &SurfaceIntersection) -> Vec<Vec<Point3>> {
+        out.curves_3d
+            .iter()
+            .map(|c| {
+                let ivl = c.natural_interval();
+                (0..9)
+                    .map(|i| {
+                        let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 8.0;
+                        c.evaluate_point(k, t).unwrap()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// What is wrong with the intersection of `a` and `b` in either order, against circles
+    /// about the z axis, one at each `(z, rho)` of `want` (from the closed form): each a
+    /// whole analytic circle (the special case ran, not the general intersector, whose
+    /// curves are traced B-splines) crossing the surfaces, the same bit for bit in both
+    /// orders.
+    fn circle_failures(
+        k: &Kernel,
+        what: &str,
+        a: &Surface,
+        b: &Surface,
+        want: &[(f64, f64)],
+    ) -> Vec<String> {
+        typed_circle_failures(k, what, a, b, want, TsectCurveType::Crossing)
+    }
+
+    /// [`circle_failures`] with each circle of type `ty`.
+    fn typed_circle_failures(
+        k: &Kernel,
+        what: &str,
+        a: &Surface,
+        b: &Surface,
+        want: &[(f64, f64)],
+        ty: TsectCurveType,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        let (da, db) = (
+            a.natural_uv_domain_with_nurb(k).unwrap(),
+            b.natural_uv_domain_with_nurb(k).unwrap(),
+        );
+        let ab = a
+            .global_surface_intersect(k, &da, b, &db, [false; 2], None, None)
+            .unwrap();
+        let ba = b
+            .global_surface_intersect(k, &db, a, &da, [false; 2], None, None)
+            .unwrap();
+        // A loose bound, not a derived one: the hand values and the circles' centres, radii
+        // and rational evaluation are each some dozens of rounded operations on coordinates
+        // below 20 (the largest measured distance is 3.6e-15).
+        let bound = gamma(32) * 20.0;
+        for (order, out) in [("first", &ab), ("second", &ba)] {
+            let kinds: Vec<_> = out
+                .curves_3d
+                .iter()
+                .map(|c| matches!(c.kind(), CurveKind::Ellipse(_)))
+                .collect();
+            if kinds != vec![true; want.len()] {
+                failures.push(format!("{what}, {order} order: analytic circles {kinds:?}"));
+                continue;
+            }
+            if out.curve_types != vec![ty; want.len()] {
+                failures.push(format!("{what}, {order} order: {:?}", out.curve_types));
+            }
+            let mut curves = points(k, out);
+            curves.sort_by(|x, y| x[0].z.total_cmp(&y[0].z));
+            for (curve, &(z, rho)) in curves.iter().zip(want) {
+                // on the circle: each point's height and distance from the axis
+                let off = curve
+                    .iter()
+                    .map(|p| (p.z - z).abs().max((det::hypot(p.x, p.y) - rho).abs()))
+                    .fold(0.0f64, f64::max);
+                eprintln!("{what}, {order} order: circle at z {z}, rho {rho}: off {off:e}");
+                // the whole circle: closed, and no half turn between two of its points
+                let (first, last) = (curve[0], curve[curve.len() - 1]);
+                let mut angles: Vec<f64> = curve.iter().map(|p| det::atan2(p.y, p.x)).collect();
+                angles.sort_by(f64::total_cmp);
+                let gap = angles.windows(2).map(|w| w[1] - w[0]).fold(
+                    angles[0] + 2.0 * core::f64::consts::PI - angles[angles.len() - 1],
+                    f64::max,
+                );
+                if off > bound || first.distance(last) > bound || gap >= core::f64::consts::PI {
+                    failures.push(format!(
+                        "{what}, {order} order: circle at z {z}, rho {rho}: {off:e} off it,                          ends {:e} apart, largest angle gap {gap}",
+                        first.distance(last)
+                    ));
+                }
+            }
+        }
+        // the same special case in either order: the same curves bit for bit (the UV curves
+        // of these cases are all `None`, so their swap is not seen here)
+        if points(k, &ab) != points(k, &ba)
+            || ab.curve_types != ba.curve_types
+            || ab.deviations != ba.deviations
+        {
+            failures.push(format!("{what}: the two orders differ"));
+        }
+        failures
+    }
+
+    /// A sphere or torus meets a cylinder, a cone, a sphere or a surface of revolution
+    /// about its own axis in the same exact circles whichever surface comes first.
+    #[test]
+    fn coaxial_sphere_and_torus_pairs_take_their_closed_form_in_either_order() {
+        let k = Kernel::default();
+        let mut failures = Vec::new();
+        // sphere x² + y² + z² = 25 and cylinder rho = 3: z = ±4
+        failures.extend(circle_failures(
+            &k,
+            "sphere/cylinder",
+            &sphere(&k, 5.0),
+            &cylinder(&k, 3.0),
+            &[(-4.0, 3.0), (4.0, 3.0)],
+        ));
+        // the torus (rho - 10)² + z² = 9 and rho = 12: z = ±√5
+        let s5 = 5.0f64.sqrt();
+        failures.extend(circle_failures(
+            &k,
+            "torus/cylinder",
+            &torus(&k),
+            &cylinder(&k, 12.0),
+            &[(-s5, 12.0), (s5, 12.0)],
+        ));
+        failures.extend(circle_failures(
+            &k,
+            "torus/revolved line",
+            &torus(&k),
+            &revolved_line(&k, 12.0),
+            &[(-s5, 12.0), (s5, 12.0)],
+        ));
+        // and rho = 10 + z: 2z² = 9
+        let h = 3.0 / 2.0f64.sqrt();
+        failures.extend(circle_failures(
+            &k,
+            "torus/cone",
+            &torus(&k),
+            &cone(&k),
+            &[(-h, 10.0 - h), (h, 10.0 + h)],
+        ));
+        // and rho² + z² = 100: 20 rho - 100 = 91
+        let rho: f64 = 191.0 / 20.0;
+        let z = (100.0 - rho * rho).sqrt();
+        failures.extend(circle_failures(
+            &k,
+            "torus/sphere",
+            &torus(&k),
+            &sphere(&k, 10.0),
+            &[(-z, rho), (z, rho)],
+        ));
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A sphere and a cylinder of its radius about one axis touch along the sphere's
+    /// equator, and the torus touches the cylinders rho = 13 and rho = 7 and the revolved
+    /// line x = 13 along its outer and inner equators: each pair meets in one circle at
+    /// z = 0, typed `Tangent`, the same in either order.
+    #[test]
+    fn coaxial_tangent_pairs_give_one_tangent_circle_in_either_order() {
+        let k = Kernel::default();
+        let mut failures = Vec::new();
+        // x² + y² + z² = 25 and rho = 5: z² = 0
+        failures.extend(typed_circle_failures(
+            &k,
+            "sphere/cylinder of its radius",
+            &sphere(&k, 5.0),
+            &cylinder(&k, 5.0),
+            &[(0.0, 5.0)],
+            TsectCurveType::Tangent,
+        ));
+        // (rho - 10)² + z² = 9 and rho = 10 ± 3: z² = 0
+        for (what, other, rho) in [
+            ("torus/cylinder outside", cylinder(&k, 13.0), 13.0),
+            ("torus/cylinder inside", cylinder(&k, 7.0), 7.0),
+            ("torus/revolved line outside", revolved_line(&k, 13.0), 13.0),
+        ] {
+            failures.extend(typed_circle_failures(
+                &k,
+                what,
+                &torus(&k),
+                &other,
+                &[(0.0, rho)],
+                TsectCurveType::Tangent,
+            ));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A cylinder of radius a = 2.655 about the line through the centre of the sphere of
+    /// radius R = 52.5 at polar angle 0.25 in the sphere's seam plane (y = 0) meets the
+    /// sphere in one whole circle, which crosses the seam's half plane (x > 0) at polar angles
+    /// 0.25 ± α, sin α = a / R. The circle starts at one of those two points in either order,
+    /// though the cylinder's own circles start off the seam (its x axis is the y axis): a
+    /// start off the seam left a vertex of its own on a face's rim (a sphere patch thickened
+    /// across its seam, SolidCraft's `thicken_a_sphere_patch_across_its_faces_seam`).
+    #[test]
+    fn a_whole_circle_on_a_sphere_starts_on_its_seam() {
+        let k = Kernel::default();
+        let (r, a, polar) = (52.5f64, 2.655f64, 0.25f64);
+        let dir = Vec3::new(det::sin(polar), 0.0, det::cos(polar));
+        let mut c = Cone::new_cylinder_bounded(
+            Point3::ZERO + dir * (r - 20.0),
+            Vec3::Y,
+            dir.cross(Vec3::Y),
+            a,
+            0.0,
+            360.0,
+            40.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(&k).unwrap();
+        let tube = Surface::from(c);
+        assert_eq!(tube.type_code(), CYLINDER_TYPE);
+        let ball = sphere(&k, r);
+        let alpha = det::asin(a / r);
+        let seam_points = [polar - alpha, polar + alpha]
+            .map(|p| Point3::new(r * det::sin(p), 0.0, r * det::cos(p)));
+        // A loose bound, not a derived one: the hand points and the circle's frame are some
+        // dozens of rounded operations on coordinates below 60 (measured: 1.3e-13).
+        let bound = gamma(64) * 60.0;
+        let (db, dt) = (
+            ball.natural_uv_domain_with_nurb(&k).unwrap(),
+            tube.natural_uv_domain_with_nurb(&k).unwrap(),
+        );
+        let mut failures = Vec::new();
+        for (order, out) in [
+            (
+                "sphere first",
+                ball.global_surface_intersect(&k, &db, &tube, &dt, [false; 2], None, None),
+            ),
+            (
+                "cylinder first",
+                tube.global_surface_intersect(&k, &dt, &ball, &db, [false; 2], None, None),
+            ),
+        ] {
+            let out = out.unwrap();
+            let [curve] = out.curves_3d.as_slice() else {
+                failures.push(format!("{order}: {} curves", out.curves_3d.len()));
+                continue;
+            };
+            assert!(matches!(curve.kind(), CurveKind::Ellipse(_)), "{order}");
+            let ivl = curve.natural_interval();
+            let (start, end) = (
+                curve.evaluate_point(&k, ivl.min()).unwrap(),
+                curve.evaluate_point(&k, ivl.max()).unwrap(),
+            );
+            let off = seam_points
+                .iter()
+                .map(|p| p.distance(start))
+                .fold(f64::INFINITY, f64::min);
+            eprintln!("{order}: start {start:?}, {off:e} from the nearer seam point");
+            if off > bound || start.distance(end) > bound {
+                failures.push(format!(
+                    "{order}: starts at {start:?}, {off:e} from the seam points {seam_points:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

@@ -53,7 +53,7 @@ struct Completed {
 
 pub(crate) struct BatchShot {
     pub name: String,
-    pub camera: solidcraft_render::Camera,
+    pub camera: solidcraft_viewport::Camera,
     pub request: Arc<serde_json::Value>,
 }
 
@@ -208,7 +208,7 @@ impl Jobs {
         prepared: solidcraft_render::job::PreparedSubmission,
         replace: bool,
         shot: Option<String>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         self.try_start_prepared(revision, &mut Some(prepared), replace, shot)
     }
 
@@ -218,7 +218,7 @@ impl Jobs {
         slot: &mut Option<solidcraft_render::job::PreparedSubmission>,
         replace: bool,
         shot: Option<String>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         self.try_start_prepared_inner(revision, slot, replace, shot, None)
     }
     pub(crate) fn try_start_prepared_inner(
@@ -228,7 +228,7 @@ impl Jobs {
         replace: bool,
         shot: Option<String>,
         ticket: Option<crate::render_preparation::batch::Ticket>,
-    ) -> Result<JobStatus, JobError> {
+    ) -> Result<(JobStatus, Vec<JobId>), JobError> {
         let prepared = slot.as_ref().ok_or_else(|| JobError::new(ErrorCode::InvalidRequest, "prepared render was already consumed"))?;
         let batch_next = if let Some(ticket) = ticket {
             let native = self
@@ -262,6 +262,7 @@ impl Jobs {
             return Err(JobError::new(ErrorCode::WrongOwner, "prepared render host changed before enqueue"));
         }
         prepared.check_cancel()?;
+        let mut replaced = Vec::new();
         if replace {
             for job in self.live.drain(..) {
                 let mut status = job.handle.cancel()?;
@@ -270,6 +271,10 @@ impl Jobs {
                 // publication; the host can finish releasing its buffers asynchronously.
                 if !status.progress.phase.terminal() {
                     status.progress.phase = Phase::Cancelled;
+                }
+                if status.progress.phase == Phase::Cancelled {
+                    replaced.push(status.job);
+                    status.error = Some(JobError::new(ErrorCode::Cancelled, "render job was replaced by a new render"));
                 }
                 self.history.push_back(status);
             }
@@ -297,7 +302,7 @@ impl Jobs {
             }
             self.batch_job = Some(status.job);
         }
-        Ok(status)
+        Ok((status, replaced))
     }
 
     pub(crate) fn regrade(
@@ -423,7 +428,21 @@ impl Jobs {
     }
 
     pub(crate) fn frame(&mut self, id: JobId) -> Result<Arc<RenderFrame>, JobError> {
+        self.check_owner(id)?;
         self.collect()?;
+        // A retained terminal status is still a known job, even when its
+        // image handle was released. Report why no image can be exported.
+        if let Some(status) = self.history.iter().find(|status| status.job == id) {
+            match status.progress.phase {
+                Phase::Cancelled => {
+                    return Err(status.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::Cancelled, "render job was cancelled")));
+                }
+                Phase::Failed => {
+                    return Err(status.error.clone().unwrap_or_else(|| JobError::new(ErrorCode::NotCompleted, "render job failed")));
+                }
+                _ => {}
+            }
+        }
         self.handle(id)?.frame()?.ok_or_else(|| JobError::new(ErrorCode::NotCompleted, "render has no completed image"))
     }
 }

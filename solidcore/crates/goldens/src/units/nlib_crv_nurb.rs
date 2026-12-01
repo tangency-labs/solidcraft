@@ -24,6 +24,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use solidcore::error::nurbs::nlib_number;
 use solidcore::nurbs::crv_basic::Curve;
 use solidcore::nurbs::crv_nurb::{greville_abscissa, line_from_pt_and_vector, CurveType, Projection};
 use solidcore::nurbs::knots::Side;
@@ -34,6 +35,7 @@ use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::util::{flag, v3};
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 2000;
@@ -441,7 +443,7 @@ fn dump(o: &mut Vec<f64>, c: &Curve) {
 /// Status of a Rust error: the NLib number, `-1` for anything else.
 fn status(e: &SolidError) -> f64 {
     match e {
-        SolidError::Nlib { code, .. } => f64::from(code.code()),
+        e if nlib_number(e).is_some() => f64::from(nlib_number(e).unwrap_or_default()),
         _ => -1.0,
     }
 }
@@ -699,9 +701,9 @@ fn gen_frame(rng: &mut Rng) -> [[f64; 3]; 3] {
         rng.uniform(0.0, std::f64::consts::TAU),
         rng.uniform(0.0, std::f64::consts::TAU),
     );
-    let (sa, ca) = a.sin_cos();
-    let (sb, cb) = b.sin_cos();
-    let (sc, cc) = c.sin_cos();
+    let (sa, ca) = det::sin_cos(a);
+    let (sb, cb) = det::sin_cos(b);
+    let (sc, cc) = det::sin_cos(c);
     [
         [ca * cb, ca * sb * sc - sa * cc, ca * sb * cc + sa * sc],
         [sa * cb, sa * sb * sc + ca * cc, sa * sb * cc - ca * sc],
@@ -738,14 +740,14 @@ fn gen_circle(rng: &mut Rng) -> InlineCrv {
     };
     let three_d = !planar || rng.chance(0.5);
     let dth = sweep / narcs as f64;
-    let w1 = (0.5 * dth).cos();
+    let w1 = det::cos(0.5 * dth);
     let start = rng.uniform(0.0, 6.0);
     let mut cpts = Vec::new();
     let mut push = |pt: [f64; 3], w: f64| {
         let z = if three_d { pt[2] * w } else { NOZ };
         cpts.push([pt[0] * w, pt[1] * w, z, w]);
     };
-    let at = |t: f64, s: f64| apply(&f, o, s * t.cos(), s * t.sin());
+    let at = |t: f64, s: f64| apply(&f, o, s * det::cos(t), s * det::sin(t));
     push(at(start, r), 1.0);
     for k in 0..narcs {
         let t0 = start + k as f64 * dth;

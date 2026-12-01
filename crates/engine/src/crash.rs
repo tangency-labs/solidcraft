@@ -5,6 +5,11 @@
 //!   it was before the command and the command itself, so `solidcraft-cli run replay.json --in
 //!   design.sc` reproduces it. Panics the vendored kernel raises (and
 //!   `solidcraft_kernel::guard` turns into errors) are reported the same way, marked recovered.
+//!   A panic on a Rayon worker does not see this thread's command scope. While a command is
+//!   running it is held and reported with that command when the command ends. It is marked
+//!   recovered when that worker was inside `guard`, or when the command failed with a kernel
+//!   error because the guard on the calling thread caught the panic. Outside any command it is
+//!   written at once, as before.
 //! - **Crashes no hook sees** (an abort, a stack overflow, a segfault, the process being killed)
 //!   are found at the next start: every running app keeps a small, locked command journal; a
 //!   journal nobody holds any more belongs to an app that died. Its report carries the design
@@ -25,6 +30,9 @@
 //!   and on Windows a minidump next to the journal ([`native_paths`]); the next start puts them
 //!   into the unclean exit's report.
 //!
+//! - **Lost graphics devices** ([`device_lost`]): the app closes and starts again by itself, and
+//!   the run that lost its device writes a `device_lost` report first, so the next start offers it.
+//!
 //! Reports are folders `crashes/<time>-<signature>/` holding `report.json`, and when known
 //! `design.sc` (`design.solidcraft` in reports from earlier releases), `replay.json` and `minidump.dmp`. Nothing is ever sent anywhere.
 
@@ -38,9 +46,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
-use solidcraft_doc::Document;
+use solidcraft_doc::{Document, drawing};
 
 use crate::Session;
+use crate::io::civil;
 
 /// Reports kept (the oldest, and recovered kernel panics, go first).
 pub const MAX_REPORTS: usize = 20;
@@ -76,7 +85,8 @@ pub struct Build {
 pub struct Summary {
     /// The report's id, which `diagnostics.crash_report` reads.
     pub id: String,
-    /// `command_panic`, `panic`, `kernel_panic_recovered` or `unclean_exit`.
+    /// `command_panic`, `panic`, `kernel_panic_recovered`, `unclean_exit`, `device_lost` or
+    /// `device_lost_recovered`.
     pub kind: String,
     /// When the report was first recorded (UTC). Unclean exits are recorded at a later launch,
     /// which may be days after the session ended, rather than at the exact exit time.
@@ -93,6 +103,13 @@ pub struct Summary {
     pub path: String,
     /// `replay.json` and the design (`design.sc`) are there: the crash can be replayed.
     pub replayable: bool,
+    /// The renderer of the run that crashed, as it recorded it ([`set_environment`]), if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<String>,
+    /// The graphics failed ([`graphics_failure`]): the device was lost, the run died in a graphics
+    /// startup step, or the native crash was in a graphics driver.
+    #[serde(default)]
+    pub graphics_failure: bool,
 }
 
 struct State {
@@ -122,6 +139,40 @@ thread_local! {
     static IN_COMMAND: Cell<u32> = const { Cell::new(0) };
     /// Panics caught inside the running command, waiting for it to end.
     static PENDING: RefCell<Vec<Panic>> = const { RefCell::new(Vec::new()) };
+    /// The running command, or one it ran, failed with an internal error the kernel caught.
+    static KERNEL_CAUGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A command on this thread failed with an internal error the kernel caught (`guard`, or a
+/// solidcore call): a panic a Rayon worker raised for it was caught too ([`command_done`]).
+pub(crate) fn kernel_caught() {
+    if enabled() {
+        KERNEL_CAUGHT.with(|c| c.set(true));
+    }
+}
+
+/// Command scopes open on any thread, and panics from Rayon workers while one is open.
+///
+/// The count and the queue share one lock: a worker's hook either queues the panic or sees that
+/// the command has already ended, and [`command_done`] cannot take the queue in between.
+struct PoolPanics {
+    /// Command scopes ([`Scope`]) open on any thread.
+    commands: u32,
+    /// Pool-worker panics held for the command that ends last (at most 8).
+    pending: Vec<Panic>,
+}
+
+/// The one [`PoolPanics`] for the process.
+static POOL_PANICS: Mutex<PoolPanics> = Mutex::new(PoolPanics { commands: 0, pending: Vec::new() });
+
+/// Run `f` with [`POOL_PANICS`] locked. A poisoned lock is used as it is: this runs inside the
+/// panic hook, which must not panic again.
+fn with_pool_panics<T>(f: impl FnOnce(&mut PoolPanics) -> T) -> T {
+    let mut gate = match POOL_PANICS.lock() {
+        Ok(gate) => gate,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    f(&mut gate)
 }
 
 /// Crash reporting is on in this process.
@@ -150,21 +201,6 @@ fn now() -> u64 {
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// `secs` since 1970 as (year, month, day, hour, minute, second) in UTC.
-fn civil(secs: u64) -> (i64, i64, i64, u64, u64, u64) {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d, rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// `2026-10-12T14:03:22Z`.
@@ -250,6 +286,9 @@ struct Panic {
     thread: String,
     backtrace: Vec<String>,
     recovered: bool,
+    /// The panic ran on a Rayon worker. That thread is not inside [`solidcraft_kernel::guard`],
+    /// so `recovered` is decided when the command ends.
+    on_pool: bool,
     signature: u64,
 }
 
@@ -281,8 +320,12 @@ fn frames(bt: &str) -> Vec<String> {
             out.push(sym.to_string());
         }
     }
-    // Drop the hook and the panic machinery on top (everything up to where the panic began),
-    // everything below the thread's start, and the standard library's own frames between.
+    clean(out)
+}
+
+/// Drops the hook and the panic machinery on top (everything up to where the panic began),
+/// everything below the thread's start, and the standard library's own frames between.
+fn clean(out: Vec<String>) -> Vec<String> {
     let entry = ["panicking::begin_panic", "panic::panic_any", "rust_begin_unwind", "core::panicking::", "__rust_end_short_backtrace"];
     let skip = out.iter().take(40).rposition(|f| entry.iter().any(|e| f.contains(e))).map_or(0, |i| i + 1);
     let mut v: Vec<String> = out.into_iter().skip(skip).collect();
@@ -292,6 +335,17 @@ fn frames(bt: &str) -> Vec<String> {
     v.retain(|f| !f.contains("(rustc/"));
     v.truncate(MAX_FRAMES);
     v
+}
+
+/// This run's backtrace as frames: named from the app bundle's symbol index when it carries one
+/// ([`crate::crash_symbols`], the stripped release app), else from the running binary's own
+/// symbol table, as a development build has.
+fn backtrace_frames() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(frames) = crate::crash_symbols::frames() {
+        return clean(frames);
+    }
+    frames(&Backtrace::force_capture().to_string())
 }
 
 /// Install the panic hook and start this run's journal; reports the runs that crashed without a
@@ -440,6 +494,222 @@ pub fn end_session() {
     }
 }
 
+/// The window's graphics device was lost (#4172) and the app is closing to start again: a
+/// `device_lost` report, written now (the next start can't learn the reason any other way), so
+/// the next start offers it with this run's renderer and log as it does a crash. The same loss
+/// again (its signature: the driver's reason, digits ignored) is counted, not written again.
+/// Returns the report's id when one was written.
+pub fn device_lost(reason: &str) -> Option<String> {
+    device_lost_report(reason, false)
+}
+
+/// A lost graphics device that was replaced in the same session (our window runner's in-place
+/// recovery): nothing closed, so it is no crash, but it is kept as a report of its own kind,
+/// `device_lost_recovered`, with the run's renderer (API, adapter, driver: [`set_environment`]),
+/// so how often drivers reset can be counted (`diagnostics.crash_reports`). Like recovered kernel
+/// panics it is not announced and is dropped first when reports are pruned.
+pub fn device_lost_recovered(reason: &str) -> Option<String> {
+    device_lost_report(reason, true)
+}
+
+fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
+    let state = STATE.get()?;
+    let reason = limited(reason.trim(), MAX_MESSAGE);
+    let said = if reason.is_empty() { "no reason given".to_string() } else { reason.clone() };
+    let (message, location, kind) = if recovered {
+        (
+            format!("The graphics device was lost and SolidCraft made a new one; the session went on: {said}"),
+            "graphics device lost, replaced",
+            "device_lost_recovered",
+        )
+    } else {
+        (format!("The graphics device was lost (the graphics driver stopped responding or was reset): {said}"), "graphics device lost", "device_lost")
+    };
+    let p = Panic {
+        message,
+        location: location.into(),
+        thread: std::thread::current().name().unwrap_or("(unnamed)").to_string(),
+        backtrace: Vec::new(),
+        recovered,
+        on_pool: false,
+        signature: signature(location, &said),
+    };
+    let known = state.known.lock().ok().and_then(|k| k.get(&p.signature).map(|e| e.1.clone()));
+    let (written, on_file) = match known {
+        Some(id) => {
+            bump(&state.dir, &id, 1);
+            (None, Some(id))
+        }
+        None => {
+            let id = write_from_journal(state, kind, Some(&p));
+            (id.clone(), id)
+        }
+    };
+    // Reported (or counted): the journal left behind, should the process end before its clean
+    // exit, is not an unclean exit at the next start.
+    // A replaced device leaves the session running: a later crash in it is still its own report.
+    if let Some(id) = on_file.as_ref().filter(|_| !recovered)
+        && let Ok(mut j) = state.journal.try_lock()
+    {
+        j.record(&json!({ "reported": id }));
+    }
+    if let Some(id) = &written {
+        if recovered {
+            solidcraft_geom::note!("SolidCraft graphics: device lost and replaced; recorded in {}", state.dir.join(id).display());
+        } else {
+            solidcraft_geom::note!("SolidCraft graphics: device lost; crash report {}", state.dir.join(id).display());
+        }
+    }
+    written
+}
+
+/// The startup steps that are the graphics coming up (egui-wgpu's and the app's): a run that died
+/// in one died in the graphics driver, as far as anyone can tell.
+pub const GRAPHICS_STEPS: &[&str] = &[
+    "graphics instance",
+    "window surface",
+    "adapter request",
+    "adapter chosen",
+    "device creation",
+    "egui renderer (shader compile)",
+    "surface configure",
+    "first frame (present)",
+    "viewport pipelines (shader compile)",
+    "first frame",
+];
+
+/// The start of a native crash's module name (lowercase, no folder) that is a graphics driver
+/// or graphics API runtime: Intel, NVIDIA, AMD, Apple, Mesa, and the APIs' loaders.
+const GRAPHICS_MODULES: &[&str] = &[
+    "igvk",
+    "igd",
+    "ig9icd",
+    "ig7icd",
+    "ig75icd",
+    "igxelp",
+    "igc",
+    "nvogl",
+    "nvwgf",
+    "nvd3dum",
+    "nvldumd",
+    "nvvk",
+    "nvcuda",
+    "atio",
+    "atig",
+    "atiumd",
+    "aticfx",
+    "amdvlk",
+    "amdxc",
+    "amdxx",
+    "vulkan-1",
+    "d3d12",
+    "d3d11",
+    "dxgi",
+    "opengl32",
+    "libgl",
+    "libegl",
+    "libvulkan",
+    "libnvidia",
+    "libagx",
+    "agxmetal",
+    "libmetal",
+    "radeonsi",
+    "iris_dri",
+    "swrast_dri",
+    "libvk_swiftshader",
+];
+
+/// Whether a report (`report.json`) is a graphics failure: a lost device, a run that died in a
+/// graphics startup step ([`GRAPHICS_STEPS`]), or a native crash in a graphics driver
+/// ([`GRAPHICS_MODULES`]).
+pub fn graphics_failure(report: &Value) -> bool {
+    let kind = report.get("kind").and_then(Value::as_str).unwrap_or_default();
+    if kind == "device_lost" || kind == "device_lost_recovered" {
+        return true;
+    }
+    if kind != "unclean_exit" {
+        return false;
+    }
+    let step = report.get("startup_phase").and_then(|p| p.get("step")).and_then(Value::as_str);
+    if step.is_some_and(|s| GRAPHICS_STEPS.contains(&s)) {
+        return true;
+    }
+    let module = report.get("native").and_then(|n| n.get("module")).and_then(Value::as_str).unwrap_or_default();
+    let short = module.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    !short.is_empty() && GRAPHICS_MODULES.iter().any(|m| short.starts_with(m))
+}
+
+/// The graphics a run recorded ([`set_environment`]): its API, adapter and driver.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Graphics {
+    /// The API as wgpu names it (`Vulkan`, `Dx12`, `Gl`, `Metal`).
+    pub api: String,
+    /// The adapter's name.
+    pub adapter: String,
+    /// `IntegratedGpu`, `DiscreteGpu`, `Cpu`, … when recorded.
+    pub device_type: Option<String>,
+    /// The driver's name and version, when recorded.
+    pub driver: Option<String>,
+}
+
+impl Graphics {
+    /// The API as the Graphics preference names it (`vulkan`, `dx12`, `gl`, `metal`).
+    pub fn api_id(&self) -> Option<&'static str> {
+        match self.api.as_str() {
+            "Vulkan" => Some("vulkan"),
+            "Dx12" => Some("dx12"),
+            "Gl" => Some("gl"),
+            "Metal" => Some("metal"),
+            _ => None,
+        }
+    }
+}
+
+/// The graphics in a renderer line ([`set_environment`]): `Renderer: <API> <adapter>
+/// (<device type>, driver <driver>)[, MSAA <n>x]`, and from earlier releases `Renderer: <API>
+/// <adapter> (<driver>), MSAA <n>x`. None for a line that names no API.
+pub fn graphics(environment: &str) -> Option<Graphics> {
+    let line = environment.trim().strip_prefix("Renderer:")?.trim();
+    let line = match line.rfind(", MSAA ") {
+        Some(i) if line[i..].ends_with('x') => &line[..i],
+        _ => line,
+    };
+    let (api, rest) = line.split_once(' ').unwrap_or((line, ""));
+    if !matches!(api, "Vulkan" | "Dx12" | "Gl" | "Metal" | "BrowserWebGpu") {
+        return None;
+    }
+    let rest = rest.trim();
+    // The last bracketed group, brackets inside it (a driver's `Mesa 25.0 (LLVM 19.1.7)`) kept.
+    let open = rest.strip_suffix(')').and_then(|body| {
+        let mut depth = 0usize;
+        for (i, c) in body.char_indices().rev() {
+            match c {
+                ')' => depth += 1,
+                '(' if depth == 0 => return Some(i),
+                '(' => depth -= 1,
+                _ => {}
+            }
+        }
+        None
+    });
+    let (adapter, inner) = match open {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..rest.len() - 1])),
+        None => (rest, None),
+    };
+    let (device_type, driver) = match inner {
+        Some(inner) => match inner.split_once(", driver ") {
+            Some((t, d)) => (Some(t.trim().to_string()), Some(d.trim().to_string())),
+            None => match inner.strip_prefix("driver ") {
+                Some(d) => (None, Some(d.trim().to_string())),
+                None if inner.ends_with("Gpu") || inner == "Cpu" || inner == "Other" => (Some(inner.to_string()), None),
+                None => (None, Some(inner.trim().to_string())),
+            },
+        },
+        None => (None, None),
+    };
+    Some(Graphics { api: api.to_string(), adapter: adapter.trim().to_string(), device_type, driver: driver.filter(|d| !d.is_empty()) })
+}
+
 /// The panic hook. Returns true when the panic was recorded for a command or the kernel (which
 /// will catch it), so the default "thread panicked" message is not printed.
 fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
@@ -452,14 +722,17 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
     if graphics_device_lost(&message, &location) {
         // What met the loss survives it (the window's painter, a command), and the app starts
         // again as for any lost device: not a crash to report.
-        eprintln!("SolidCraft graphics: the device was lost during GPU work ({location}); starting again");
+        solidcraft_geom::note!("SolidCraft graphics: the device was lost during GPU work ({location}); starting again");
         IN_HOOK.store(false, Ordering::SeqCst);
         return true;
     }
     let sig = signature(&location, &message);
     let recovered = solidcraft_kernel::guarded();
     let in_command = IN_COMMAND.with(Cell::get) > 0;
-    let quiet = recovered || in_command;
+    // A pool worker does not inherit this thread's command scope or guard flag.
+    let on_pool = !in_command && solidcraft_kernel::on_pool_thread();
+    let command_open = on_pool && with_pool_panics(|g| g.commands > 0);
+    let quiet = recovered || in_command || command_open;
     // Already reported (this run or before): count it, nothing else. A panic outside commands
     // can end the app before `end_session` writes the counts, so its count goes to the report
     // now, and the journal says it was reported (or the next start reports an unclean exit).
@@ -489,9 +762,9 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
         return quiet;
     }
     let thread = std::thread::current().name().unwrap_or("(unnamed)").to_string();
-    let backtrace = frames(&Backtrace::force_capture().to_string());
-    let p = Panic { message, location, thread, backtrace, recovered, signature: sig };
-    if in_command {
+    let backtrace = backtrace_frames();
+    let p = Panic { message, location, thread, backtrace, recovered, on_pool, signature: sig };
+    let suppress = if in_command {
         // Reported with the design and the command when the outermost command ends.
         PENDING.with(|q| {
             let mut q = q.borrow_mut();
@@ -500,18 +773,61 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
             }
         });
         solidcraft_geom::note!("SolidCraft: internal error caught in a command; a crash report will be written");
-    } else {
-        // Outside any command: what the journal knows has to do.
-        let kind = if recovered { "kernel_panic_recovered" } else { "panic" };
-        if let Some(id) = write_from_journal(state, kind, Some(&p)) {
-            solidcraft_geom::note!("SolidCraft: internal error; crash report {}", state.dir.join(&id).display());
-            if !recovered && let Ok(mut j) = state.journal.try_lock() {
-                j.record(&json!({ "reported": id }));
+        true
+    } else if on_pool {
+        match hold_pool_panic(p) {
+            PoolHold::Kept => {
+                solidcraft_geom::note!("SolidCraft: internal error caught in a command; a crash report will be written");
+                true
+            }
+            PoolHold::Now(p) => {
+                let suppress = p.recovered;
+                write_panic_now(state, &p);
+                suppress
             }
         }
-    }
+    } else {
+        let suppress = p.recovered;
+        write_panic_now(state, &p);
+        suppress
+    };
     IN_HOOK.store(false, Ordering::SeqCst);
-    quiet
+    suppress
+}
+
+/// Queue a pool-worker panic when a command is still open. The check and the push share the
+/// lock with [`Scope`], so the panic cannot land in the queue after [`command_done`] drained it.
+fn hold_pool_panic(p: Panic) -> PoolHold {
+    with_pool_panics(|g| {
+        if g.commands == 0 {
+            return PoolHold::Now(p);
+        }
+        if g.pending.len() < 8 {
+            g.pending.push(p);
+        }
+        PoolHold::Kept
+    })
+}
+
+/// What [`hold_pool_panic`] did with a pool-worker panic.
+enum PoolHold {
+    /// Queued; [`command_done`] reports it with the command.
+    Kept,
+    /// No command was open: the caller writes it at once.
+    Now(Panic),
+}
+
+/// A panic outside any command: what the journal knows has to do.
+fn write_panic_now(state: &State, p: &Panic) {
+    let kind = if p.recovered { "kernel_panic_recovered" } else { "panic" };
+    if let Some(id) = write_from_journal(state, kind, Some(p)) {
+        solidcraft_geom::note!("SolidCraft: internal error; crash report {}", state.dir.join(&id).display());
+        if !p.recovered
+            && let Ok(mut j) = state.journal.try_lock()
+        {
+            j.record(&json!({ "reported": id }));
+        }
+    }
 }
 
 /// A panic inside wgpu that unwraps the driver's `Lost`: a graphics device reset (Windows' TDR)
@@ -525,19 +841,24 @@ fn graphics_device_lost(message: &str, location: &str) -> bool {
 pub(crate) struct Scope(bool);
 
 impl Scope {
+    /// Open a command scope on this thread, and count it in [`POOL_PANICS`] so pool-worker panics
+    /// are held until it ends. Does nothing when crash reporting is off.
     pub(crate) fn enter() -> Scope {
         if !enabled() {
             return Scope(false);
         }
         IN_COMMAND.with(|c| c.set(c.get() + 1));
+        with_pool_panics(|g| g.commands = g.commands.saturating_add(1));
         Scope(true)
     }
 }
 
 impl Drop for Scope {
+    /// Close the scope [`Scope::enter`] opened, on this thread and in [`POOL_PANICS`].
     fn drop(&mut self) {
         if self.0 {
             IN_COMMAND.with(|c| c.set(c.get().saturating_sub(1)));
+            with_pool_panics(|g| g.commands = g.commands.saturating_sub(1));
         }
     }
 }
@@ -553,7 +874,7 @@ pub(crate) fn command_begin(s: &Session, id: &str, params: &Value) {
     let ptr = std::sync::Arc::as_ptr(&s.doc) as usize;
     if ptr != j.last_doc {
         // The design changed outside commands (opened, a new tab, a dialog): what is it now?
-        j.rebase(&journal_base(s), ptr);
+        j.rebase(&journal_base(s), ptr, Some(s.ids.seed()));
     }
     j.run(id, params);
 }
@@ -586,8 +907,9 @@ pub(crate) fn accepted_command(
     let Ok(mut j) = state.journal.lock() else { return };
     let ptr = std::sync::Arc::as_ptr(before) as usize;
     if ptr != j.last_doc {
-        let base = if std::sync::Arc::ptr_eq(&s.doc, before) { journal_base(s) } else { json!("unknown") };
-        j.rebase(&base, ptr);
+        let at_session = std::sync::Arc::ptr_eq(&s.doc, before);
+        let base = if at_session { journal_base(s) } else { json!("unknown") };
+        j.rebase(&base, ptr, at_session.then(|| s.ids.seed()));
     }
     j.run(id, params);
     j.done(&Ok(()), changed);
@@ -595,14 +917,14 @@ pub(crate) fn accepted_command(
 }
 
 /// A top-level command ended: the journal records how, and panics caught inside it are reported
-/// with `before` (the design it started from) and the command, which together reproduce them.
+/// with `before` (the design it started from) and the command (its id, its parameters and the
+/// session's id seed when it started), which together reproduce them.
 pub(crate) fn command_done(
     journaled: bool,
     changed: bool,
     before: &Document,
     after: &std::sync::Arc<Document>,
-    id: &str,
-    params: &Value,
+    (id, params, ids): (&str, &Value, u64),
     outcome: std::result::Result<(), String>,
 ) {
     let Some(state) = STATE.get() else { return };
@@ -613,20 +935,33 @@ pub(crate) fn command_done(
     if IN_COMMAND.with(Cell::get) > 0 {
         return;
     }
-    let pending: Vec<Panic> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    for p in pending {
+    let mut pending: Vec<Panic> = PENDING.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    // Scope has already ended. Pool panics stay queued while another command is still open;
+    // otherwise they belong to the command that just finished.
+    pending.extend(with_pool_panics(|g| if g.commands == 0 { std::mem::take(&mut g.pending) } else { Vec::new() }));
+    // A worker is not inside `guard`. When the kernel caught an internal error for this command
+    // ([`kernel_caught`]), that catch was the worker's panic, resumed on the calling thread.
+    let kernel_error = KERNEL_CAUGHT.with(|c| c.replace(false));
+    for mut p in pending {
+        if p.on_pool && kernel_error {
+            p.recovered = true;
+        }
         let kind = if p.recovered { "kernel_panic_recovered" } else { "command_panic" };
-        let design = solidcraft_io::write_design(before);
-        let replay = json!({ "commands": [{ "command": id, "params": params }] });
+        let (openable, left_out) = drawing::openable(before);
+        // A container, as the design's own file is: it carries binary data a JSON design can't.
+        // Kept even when it would not open again: that may be the fault.
+        let design = solidcraft_io::write_design_container_as_is(&openable).ok();
+        let replay = json!({ "commands": [{ "command": id, "params": params }], "ids": ids });
         let recent = if journaled { read_live_journal(state).recent } else { Vec::new() };
         let extra = Extra {
             command: Some(json!({ "command": id, "params": params })),
-            design: Some(design),
+            design,
             replay: Some(replay),
             recent,
             base: json!("the design as it was when the command started"),
-            notes: Vec::new(),
-            fields: serde_json::Map::new(),
+            notes: left_out,
+            // This run, as its journal names it: the log the app keeps finds its lines by it.
+            fields: [("run".to_string(), json!({ "pid": std::process::id(), "start": utc(state.started) }))].into_iter().collect(),
             attach: Vec::new(),
         };
         write_report(state, kind, Some(&p), extra);
@@ -648,7 +983,7 @@ pub(crate) fn rebased(s: &Session, file: Option<&Path>, autosave: bool) {
         (None, _) if s.doc.features.is_empty() => json!("new"),
         _ => json!("unknown"),
     };
-    j.rebase(&base, std::sync::Arc::as_ptr(&s.doc) as usize);
+    j.rebase(&base, std::sync::Arc::as_ptr(&s.doc) as usize, Some(s.ids.seed()));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -691,7 +1026,7 @@ impl Journal {
             running: false,
             environment: None,
         };
-        j.rebase(&json!("new"), 0);
+        j.rebase(&json!("new"), 0, None);
         j
     }
 
@@ -707,7 +1042,9 @@ impl Journal {
         self.write(&v.to_string());
     }
 
-    fn rebase(&mut self, base: &Value, doc: usize) {
+    /// A new base: `base`, the design the commands after it start from, and `ids`, the session's
+    /// id seed there.
+    fn rebase(&mut self, base: &Value, doc: usize, ids: Option<u64>) {
         if let Some(f) = &self.file
             && f.set_len(0).is_err()
         {
@@ -719,7 +1056,11 @@ impl Journal {
         self.last_doc = doc;
         let h = self.header.clone();
         self.write(&h);
-        self.record(&json!({ "base": base }));
+        let mut line = json!({ "base": base });
+        if let Some(ids) = ids {
+            line["ids"] = json!(ids);
+        }
+        self.record(&line);
         for line in [self.phase.clone(), self.environment.clone()].into_iter().flatten() {
             self.write(&line);
         }
@@ -770,6 +1111,8 @@ impl Journal {
 struct JournalRead {
     header: Value,
     base: Value,
+    /// The session's id seed at the base, when it was kept.
+    ids: Option<u64>,
     /// Commands since the base that changed something or did nothing wrong, in order.
     replay: Vec<Value>,
     /// The command that was running, if one was.
@@ -781,6 +1124,9 @@ struct JournalRead {
     phase: Option<(String, u64)>,
     /// The renderer, once known.
     environment: Option<String>,
+    /// A line did not read (cut off as the app died while writing it, or damaged), or the file
+    /// did not: what follows the last good line is not known.
+    torn: bool,
 }
 
 // Read through the lock-owning file object. On Windows an independently opened
@@ -795,13 +1141,14 @@ fn read_journal(path: &Path) -> JournalRead {
 
 fn read_journal_file(mut file: File) -> JournalRead {
     let mut text = String::new();
-    if file.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = file.take(MAX_JOURNAL_BYTES + (64 << 10)).read_to_string(&mut text);
-    }
-    let mut r = JournalRead { complete: true, ..Default::default() };
+    let read = file.seek(SeekFrom::Start(0)).is_ok() && file.take(MAX_JOURNAL_BYTES + (64 << 10)).read_to_string(&mut text).is_ok();
+    let mut r = JournalRead { complete: true, torn: !read || !(text.is_empty() || text.ends_with('\n')), ..Default::default() };
     let mut running: Option<Value> = None;
     for (i, line) in text.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            r.torn |= !line.trim().is_empty();
+            continue;
+        };
         if i == 0 {
             r.header = v;
             continue;
@@ -812,6 +1159,7 @@ fn read_journal_file(mut file: File) -> JournalRead {
         }
         if let Some(b) = v.get("base") {
             r.base = b.clone();
+            r.ids = v.get("ids").and_then(Value::as_u64);
             r.replay.clear();
             r.recent.clear();
             running = None;
@@ -850,6 +1198,78 @@ fn read_journal_file(mut file: File) -> JournalRead {
     r
 }
 
+/// The largest native crash record [`dead_session`] reads.
+const MAX_NATIVE_BYTES: u64 = 256 << 10;
+
+/// What a run that died left in its journal, read before [`install`] turns it into a report: what
+/// a restart after the crash tells the user (`apps/solidcraft/src/watchdog.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeadSession {
+    /// Changes made after the last recovery copy (autosave) or save: what the copy lacks. Counted
+    /// only while the journal recorded every command ([`DeadSession::complete`]).
+    pub changes_since_copy: usize,
+    /// The journal recorded every command since its base (it did not fill up or skip any).
+    pub complete: bool,
+    /// The command that was running when the run died, if one was.
+    pub in_flight: Option<String>,
+    /// The run died in its graphics: a startup step that is graphics ([`GRAPHICS_STEPS`]) or a
+    /// native crash in a graphics driver ([`GRAPHICS_MODULES`]).
+    pub graphics: bool,
+    /// A native crash handler recorded the crash (Windows, macOS).
+    pub native: bool,
+}
+
+/// The journal `run` left in the crash folder `dir`, once it has ended (nobody holds its lock):
+/// its process id, last written while the run lasted. `None` when there is none, or when it says
+/// the run ended cleanly or was reported already.
+pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSession> {
+    let written = |p: &Path| {
+        fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
+    };
+    // This run's journal by its name and time first, then whether anybody holds it.
+    let path = fs::read_dir(dir.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl") && journal_pid(p) == Some(run.pid))
+        .take(100)
+        .find(|p| written(p).is_some_and(|t| run.covers(t)) && File::open(p).is_ok_and(|f| f.try_lock().is_ok()))?;
+    let j = read_journal(&path);
+    if j.reported {
+        return None;
+    }
+    // A native record is small; a bigger one is not read.
+    let native = File::open(native_paths_for(&path).0)
+        .ok()
+        .and_then(|f| {
+            let mut bytes = Vec::new();
+            f.take(MAX_NATIVE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 <= MAX_NATIVE_BYTES).then_some(bytes)
+        })
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object);
+    let step = j.phase.as_ref().map(|(p, _)| p.as_str()).filter(|p| *p != RUNNING);
+    let module = native.as_ref().and_then(|n| n.get("module")).and_then(Value::as_str).unwrap_or_default();
+    let short = module.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    let graphics = step.is_some_and(|s| GRAPHICS_STEPS.contains(&s)) || (!short.is_empty() && GRAPHICS_MODULES.iter().any(|m| short.starts_with(m)));
+    Some(DeadSession {
+        changes_since_copy: j.replay.len(),
+        complete: j.complete && !j.torn,
+        in_flight: j.in_flight.as_ref().and_then(|c| c.get("command")).and_then(Value::as_str).map(|c| limited(c, 200)),
+        graphics,
+        native: native.is_some(),
+    })
+}
+
+/// The process id in a journal's name (`<time>-<pid>-<seq>.jsonl`).
+fn journal_pid(path: &Path) -> Option<u32> {
+    let stem = path.file_stem()?.to_str()?;
+    let mut parts = stem.rsplitn(3, '-');
+    let _seq = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
 /// Journals of apps that are not running any more (nobody holds their lock).
 fn dead_journals(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir.join("sessions"))
@@ -863,6 +1283,10 @@ fn dead_journals(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Report the app that held `journal` and died without a clean exit (an abort, a native crash,
+/// the process being killed), with what the journal knows. Nothing when the journal says the
+/// crash was reported; a crash already on file only has its count raised. The native crash
+/// record and minidump next to the journal are attached when the crash handler left them.
 fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
     let j = read_journal(journal);
     let (native_file, dump_file) = native_paths_for(journal);
@@ -880,6 +1304,18 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         (None, Some(c)) => format!("while running `{c}`"),
         (None, None) => "between commands".to_string(),
     };
+    // Another version that was up and idle, with nothing a crash handler caught: an update or an
+    // installer most likely closed it, which skips the clean exit (#17890). Not a crash to offer.
+    // Only when the journal shows it: a run that never recorded getting up, or whose journal
+    // stopped recording (it may have been in a command), is still reported.
+    let up = j.phase.as_ref().is_some_and(|(p, _)| p == RUNNING);
+    if up && j.complete && native.is_none() && doing.is_none() && was != "?" && was != build.version {
+        solidcraft_geom::note!(
+            "SolidCraft: {was} (started {when}) ended without a clean exit between commands; not reported, as this is {}",
+            build.version
+        );
+        return;
+    }
     let field = |k: &str| native.as_ref().and_then(|n| n.get(k)).and_then(Value::as_str).map(|v| limited(v, 300));
     let (message, location, signature_text, backtrace) = match &native {
         Some(_) => {
@@ -950,6 +1386,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         thread: "(unknown)".into(),
         backtrace,
         recovered: false,
+        on_pool: false,
         signature: signature(if native.is_some() { "native exception" } else { "unclean exit" }, &signature_text),
     };
     if let Ok(mut k) = state.known.lock()
@@ -1019,13 +1456,22 @@ fn from_journal(j: JournalRead) -> Extra {
         notes.push("the design changed outside commands before this; it cannot be rebuilt from the journal".into());
     }
     let mut fields = serde_json::Map::new();
+    // Which run it was: the log the app keeps finds the run's own lines by them.
+    let pid = j.header.get("pid").and_then(Value::as_u64);
+    let start = j.header.get("start").and_then(Value::as_str);
+    if pid.is_some() || start.is_some() {
+        fields.insert("run".into(), json!({ "pid": pid, "start": start }));
+    }
     if let Some((p, ms)) = j.phase.filter(|(p, _)| p != RUNNING) {
         fields.insert("startup_phase".into(), json!({ "step": p, "ms": ms }));
     }
     Extra {
         command: j.in_flight,
         design,
-        replay: replay.then(|| json!({ "commands": commands })),
+        replay: replay.then(|| match j.ids {
+            Some(ids) => json!({ "commands": commands, "ids": ids }),
+            None => json!({ "commands": commands }),
+        }),
         recent: j.recent,
         base: j.base,
         notes,
@@ -1192,7 +1638,7 @@ pub fn prune(dir: &Path, now_secs: u64) {
             continue;
         }
         let recovered = read_report_file(&folder.join("report.json"))
-            .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "kernel_panic_recovered"))
+            .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "kernel_panic_recovered" || k == "device_lost_recovered"))
             .unwrap_or(false);
         keep.push((id, recovered, folder_bytes(&folder)));
     }
@@ -1225,6 +1671,13 @@ pub fn list(dir: &Path) -> Vec<Summary> {
                 version: v.get("app").and_then(|a| a.get("version")).and_then(Value::as_str).unwrap_or_default().to_string(),
                 path: folder.to_string_lossy().into_owned(),
                 replayable: folder.join("replay.json").is_file(),
+                renderer: v
+                    .get("system")
+                    .and_then(|s| s.get("environment"))
+                    .and_then(Value::as_str)
+                    .filter(|e| !e.is_empty())
+                    .map(|e| limited(e, 500)),
+                graphics_failure: graphics_failure(&v),
                 id,
             })
         })

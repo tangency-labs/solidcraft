@@ -20,9 +20,12 @@ struct State {
     workspace: String,
     source_name: Option<String>,
     popup: Option<Popover>,
+    /// A replacement or deletion waiting for the user's answer in the shared confirmation.
+    confirm: Option<Confirming>,
     escape: bool,
     view: Option<(crate::panel_runtime::PanelLayoutSnapshot, Arc<LayoutPreferencesView>)>,
     list_focus: Option<Id>,
+    restore_list_focus: bool,
     focus_name: Option<String>,
 }
 
@@ -36,12 +39,25 @@ struct Popover {
 #[derive(Clone)]
 enum PopoverKind {
     Save { name: String, chosen: usize },
-    Replace { name: String },
+}
+
+/// What the shared confirmation asks about: replacing or deleting a layout the user saved.
+#[derive(Clone)]
+enum Confirming {
+    Replace(String),
+    Delete(String),
 }
 
 /// Reserve the first Escape for our popover, before the Preferences footer.
 pub(super) fn reserve_escape(ctx: &egui::Context) {
     let key = Id::unique(STATE);
+    // An open confirmation answers Escape with Cancel; Preferences stays open.
+    if ctx.data_mut(|data| data.get_temp_mut_or_default::<State>(key).confirm.is_some())
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<State>(key).escape = true);
+        return;
+    }
     let origin = ctx.data_mut(|data| data.get_temp_mut_or_default::<State>(key).popup.as_ref().map(|popup| popup.origin));
     let Some(origin) = origin else { return };
     if !egui::Popup::is_id_open(ctx, origin.with("popup")) || !ctx.read_response(origin).is_some_and(|owner| owner.enabled()) {
@@ -58,6 +74,8 @@ pub(super) fn closed(ctx: &egui::Context) {
     let origin = ctx.data_mut(|data| {
         let state = data.get_temp_mut_or_default::<State>(key);
         state.escape = false;
+        state.restore_list_focus = false;
+        state.confirm = None;
         state.popup.take().map(|popup| popup.origin)
     });
     if let Some(origin) = origin {
@@ -67,7 +85,6 @@ pub(super) fn closed(ctx: &egui::Context) {
 
 pub(super) fn show(app: &mut SolveApp, ui: &mut Ui) {
     if !crate::panel_runtime::preferences_enabled(app) {
-        ui_kit::settings_section(ui, "panel_layout", app.tr("ui.panel_layout.panel_layout"), |ui| panel_system(app, ui));
         return;
     }
     let key = Id::unique(STATE);
@@ -82,27 +99,23 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut Ui) {
         state.focused = 0;
         state.source_name = None;
         state.popup = None;
+        state.confirm = None;
     }
     if !state.source_name.as_ref().is_some_and(|name| view.entries.iter().any(|entry| entry.matches && &entry.name == name))
         && let Some(entry) = view.entries.iter().find(|entry| entry.selected)
     {
         state.source_name = Some(entry.name.clone());
     }
-    ui_kit::settings_section(ui, "panel_layout", app.tr("ui.panel_layout.panel_layout"), |ui| {
+    ui_kit::settings_section(ui, "panel_layout", tr!(app, "ui.panel_layout.panel_layout"), |ui| {
         ui.spacing_mut().item_spacing.y = Tokens::get().space_16;
-        panel_system(app, ui);
         workspace_selector(app, ui, &view);
         tiles(app, ui, &view, &mut state);
     });
     if ui.is_visible() {
         popover(app, ui, &view, &mut state);
+        confirm(app, ui.ctx(), &view, &mut state);
         ui.ctx().data_mut(|data| data.insert_temp(key, state));
     }
-}
-
-fn panel_system(app: &mut SolveApp, ui: &mut Ui) {
-    ui_kit::checkbox(ui, solidcraft_ui_text::tr("prefs.shared_panel_layout"), &mut app.preferences.shared_panel_layout)
-        .backing_on_hover_text(solidcraft_ui_text::tr("prefs.shared_panel_layout_help"));
 }
 
 fn workspace_selector(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView) {
@@ -111,17 +124,17 @@ fn workspace_selector(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesV
     workspaces.sort_by_key(|workspace| {
         ["modelling", "sketch", "render", "review", "classic"].iter().position(|suffix| workspace.title_key.ends_with(*suffix)).unwrap_or(5)
     });
-    let labels: Vec<_> = workspaces.iter().map(|workspace| app.tr(&workspace.title_key).to_owned()).collect();
+    let labels: Vec<_> = workspaces.iter().map(|workspace| app.tr_by_id(&workspace.title_key).to_owned()).collect();
     let options: Vec<_> = labels.iter().map(String::as_str).collect();
     let current = workspaces.iter().position(|workspace| workspace.id == view.selected_workspace).unwrap_or(0);
     let mut selected = current;
     let mut reset = false;
-    let title = app.tr("ui.panel_layout.layout_workspace").to_owned();
+    let title = tr!(app, "ui.panel_layout.layout_workspace").to_owned();
     ui_kit::settings_form(ui, 0.0, |ui| {
         ui_kit::sized_row(ui, &title, t.control_height, |ui| {
             crate::ui_kit::settings_search::note_choices(ui, &options);
             ui.horizontal(|ui| {
-                let reset_label = app.tr("ui.panel_layout.reset_short");
+                let reset_label = tr!(app, "ui.panel_layout.reset_short");
                 let reset_width = ui_kit::ContentWidth::name(ui, reset_label) + t.space_24 + t.space_16;
                 let width = (ui.available_width() - reset_width - t.space_12).max(t.control_height);
                 ui.allocate_ui_with_layout(vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -168,7 +181,7 @@ fn workspace_selector(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesV
                 });
                 let response = reset_button(ui, reset_label, !view.default_matches);
                 let workspace = labels.get(current).map(String::as_str).unwrap_or_default();
-                let hint = solidcraft_ui_text::format("ui.panel_layout.reset_hint", &[("workspace", workspace)]);
+                let hint = tr!("ui.panel_layout.reset_hint", workspace = workspace);
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &hint));
                 crate::scenario::publish_target("prefs:panel_layout:reset", response.rect);
                 reset = response.backing_on_hover_text(hint).clicked();
@@ -199,7 +212,14 @@ fn reset_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
             "undo",
             ink,
         );
-        ui.painter().text(pos2(rect.left() + t.space_24, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(t.font_label), ink);
+        crate::ui_kit::paint_anchored(
+            ui.painter(),
+            pos2(rect.left() + t.space_24, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(t.font_label),
+            ink,
+        );
         if response.has_focus() {
             ui.painter().rect_stroke(rect, t.control_radius, Stroke::new(1.0, t.form_primary), egui::StrokeKind::Inside);
         }
@@ -236,31 +256,42 @@ fn tiles(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state: &
     }
     let rows = items.len().div_ceil(columns);
     let height = (rows.min(3) as f32 * (TILE_HEIGHT + t.space_12) - t.space_12).max(TILE_HEIGHT);
-    let label = app.tr("ui.panel_layout.panel_layout").to_owned();
+    let label = tr!(app, "ui.panel_layout.panel_layout").to_owned();
     ui_kit::settings_form(ui, 0.0, |ui| {
         ui_kit::sized_row(ui, &label, height, |ui| {
             let names: Vec<_> = items
                 .iter()
                 .map(|item| match item {
-                    Tile::Custom => app.tr("ui.panel_layout.custom"),
-                    Tile::Saved(entry) => entry.name.as_str(),
-                    Tile::Save => app.tr("ui.panel_layout.save_as_tile"),
+                    Tile::Custom => tr!(app, "ui.panel_layout.custom"),
+                    Tile::Saved(entry) => preset_label(app, view, entry),
+                    Tile::Save => tr!(app, "ui.panel_layout.save_as_tile"),
                 })
                 .collect();
             crate::ui_kit::settings_search::note_choices(ui, &names);
             crate::ui_kit::settings_search::note_choices(
                 ui,
-                &[app.tr("ui.panel_layout.save"), app.tr("ui.panel_layout.replace"), app.tr("ui.panel_layout.reset")],
+                &[tr!(app, "ui.panel_layout.save"), tr!(app, "ui.panel_layout.replace"), tr!(app, "ui.panel_layout.reset")],
             );
             let list_id = ui.make_persistent_id("panel_layout_list");
             state.list_focus = Some(list_id);
             let bounds = Rect::from_min_size(ui.next_widget_position(), vec2(ui.available_width(), height));
             let list = ui.interact(bounds, list_id, Sense::focusable_noninteractive());
+            if state.restore_list_focus && state.popup.is_none() && state.confirm.is_none() && !ui_kit::Menu::any_open(ui.ctx()) {
+                // A just-dismissed native confirmation still owns the modal layer for a pass.
+                // Restore only after this actual list can register focus again.
+                if ui.memory(|memory| memory.allows_interaction(list.layer_id)) {
+                    list.request_focus();
+                    state.restore_list_focus = false;
+                } else {
+                    ui.ctx().request_repaint();
+                }
+            }
             list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBox, ui.is_enabled(), &label));
             let mut activate = false;
             let mut menu = false;
+            let mut delete = false;
             let previous_focus = state.focused;
-            if list.has_focus() && state.popup.is_none() {
+            if list.has_focus() && state.popup.is_none() && state.confirm.is_none() && !ui_kit::Menu::any_open(ui.ctx()) {
                 ui.memory_mut(|memory| {
                     memory.set_focus_lock_filter(list_id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() })
                 });
@@ -284,6 +315,9 @@ fn tiles(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state: &
                     activate =
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || input.consume_key(egui::Modifiers::NONE, egui::Key::Space);
                     menu = input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || input.consume_key(egui::Modifiers::NONE, egui::Key::Menu);
+                    // Only a layout the user saved can be deleted; the key does nothing on other tiles.
+                    delete = matches!(items.get(state.focused), Some(Tile::Saved(entry)) if entry.user)
+                        && input.consume_key(egui::Modifiers::NONE, egui::Key::Delete);
                 });
             }
             reveal_focus |= state.focused != previous_focus || list.gained_focus();
@@ -340,6 +374,17 @@ fn tiles(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state: &
                                 if let Tile::Saved(entry) = item
                                     && entry.user
                                 {
+                                    // The focused tile, or the one under the pointer: a click does not
+                                    // always leave the keyboard focus on the list.
+                                    let hovered_delete = !delete
+                                        && !ui_kit::Menu::any_open(ui.ctx())
+                                        && state.popup.is_none()
+                                        && state.confirm.is_none()
+                                        && response.hovered()
+                                        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
+                                    if (delete && state.focused == index) || hovered_delete {
+                                        open_delete(ui.ctx(), state, entry);
+                                    }
                                     tile_menu(app, ui, state, &response, entry, menu && state.focused == index);
                                 }
                             }
@@ -351,17 +396,26 @@ fn tiles(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state: &
     });
 }
 
+fn preset_label<'a>(app: &'a SolveApp, view: &'a LayoutPreferencesView, entry: &'a LayoutPreferenceEntry) -> &'a str {
+    if !entry.user
+        && let Some(workspace) = view.workspaces.iter().find(|workspace| workspace.id == entry.layout.workspace)
+    {
+        return app.tr_by_id(&workspace.title_key);
+    }
+    &entry.name
+}
+
 fn tile(app: &SolveApp, ui: &mut Ui, item: Tile<'_>, view: &LayoutPreferencesView, state: &State, focused: bool) -> Response {
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(TILE_WIDTH, TILE_HEIGHT), Sense::CLICK);
     let thumb = Rect::from_min_size(rect.min, vec2(TILE_WIDTH, THUMB_HEIGHT));
     let (name, selected, fill, ink) = match item {
-        Tile::Custom => (app.tr("ui.panel_layout.custom"), true, t.pref_note_fill, t.form_ink),
+        Tile::Custom => (tr!(app, "ui.panel_layout.custom"), true, t.pref_note_fill, t.form_ink),
         Tile::Saved(entry) => {
             let selected = entry.matches && state.source_name.as_ref().map_or(entry.selected, |name| name == &entry.name);
-            (entry.name.as_str(), selected, if selected { t.selected_bg } else { t.pref_well }, t.form_ink)
+            (preset_label(app, view, entry), selected, if selected { t.selected_bg } else { t.pref_well }, t.form_ink)
         }
-        Tile::Save => (app.tr("ui.panel_layout.save_as_tile"), false, t.pref_well, t.form_primary),
+        Tile::Save => (tr!(app, "ui.panel_layout.save_as_tile"), false, t.pref_well, t.form_primary),
     };
     let custom = matches!(item, Tile::Custom);
     let saved = matches!(item, Tile::Saved(_));
@@ -404,20 +458,21 @@ fn tile(app: &SolveApp, ui: &mut Ui, item: Tile<'_>, view: &LayoutPreferencesVie
         ui.painter().circle_filled(pos2(text_rect.left() + 3.5, text_rect.center().y), 3.5, t.pref_note);
         text_rect.min.x += t.space_12;
     }
-    let font = if selected || matches!(item, Tile::Save) { crate::fonts::semibold(t.font_body) } else { FontId::proportional(t.font_body) };
+    let font =
+        if selected || matches!(item, Tile::Save) { crate::ui_kit::type_face::semibold(t.font_body) } else { FontId::proportional(t.font_body) };
     let mut job = egui::text::LayoutJob::single_section(name.to_owned(), egui::TextFormat::simple(font, ink));
     job.wrap.max_width = text_rect.width();
     job.wrap.max_rows = 1;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     ui.painter().galley(text_rect.min, galley, ink);
-    let kind = if matches!(item, Tile::Saved(entry) if entry.user) { app.tr("ui.panel_layout.your_layout") } else { "" };
+    let kind = if matches!(item, Tile::Saved(entry) if entry.user) { tr!(app, "ui.panel_layout.your_layout") } else { "" };
     let hint = if custom {
-        let source = state.source_name.as_deref().unwrap_or(app.tr("ui.panel_layout.current"));
-        solidcraft_ui_text::format("ui.panel_layout.custom_hint", &[("name", source)])
+        let source = state.source_name.as_deref().unwrap_or(tr!(app, "ui.panel_layout.current"));
+        tr!("ui.panel_layout.custom_hint", name = source)
     } else {
         name.to_owned()
     };
-    let accessible = [name, kind, if custom { &hint } else { "" }, if selected { app.tr("ui.panel_layout.selected") } else { "" }]
+    let accessible = [name, kind, if custom { &hint } else { "" }, if selected { tr!(app, "ui.panel_layout.selected") } else { "" }]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -444,41 +499,105 @@ fn dashed_border(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
 fn tile_menu(app: &SolveApp, ui: &mut Ui, state: &mut State, tile: &Response, entry: &LayoutPreferenceEntry, keyboard: bool) {
     let t = Tokens::get();
     let at = Rect::from_min_size(tile.rect.min + vec2(TILE_WIDTH - 24.0, 4.0), vec2(20.0, 20.0));
-    let id = tile.id.with("menu");
-    let popup = ui_kit::Menu::button_with(
-        ui,
-        |ui, _| {
-            let response = ui.interact(at, id, Sense::CLICK);
-            if keyboard {
-                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
-            }
-            ui.painter().rect(at, 5, t.control_fill, Stroke::new(1.0, t.dialog_border), egui::StrokeKind::Inside);
-            for x in [-4.0, 0.0, 4.0] {
-                ui.painter().circle_filled(at.center() + vec2(x, 0.0), 1.0, t.form_dim);
-            }
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), app.tr("ui.panel_layout.replace_current")));
-            crate::scenario::publish_target(&format!("prefs:panel_layout:menu:{}", entry.name), at);
-            response
-        },
-        |ui| {
-            let action = ui_kit::button(ui, app.tr("ui.panel_layout.replace_current"), ui_kit::Button::Ghost);
-            if keyboard {
-                action.request_focus();
-            }
-            if action.clicked() {
-                state.popup = Some(Popover { origin: tile.id, kind: PopoverKind::Replace { name: entry.name.clone() }, first: true });
-                ui.close();
-            }
-        },
-    );
-    if popup.inner.is_some() {
+    let response = ui.interact(at, tile.id.with("menu"), Sense::CLICK);
+    ui.painter().rect(at, 5, t.control_fill, Stroke::new(1.0, t.dialog_border), egui::StrokeKind::Inside);
+    for x in [-4.0, 0.0, 4.0] {
+        ui.painter().circle_filled(at.center() + vec2(x, 0.0), 1.0, t.form_dim);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!(app, "ui.options")));
+    crate::scenario::publish_target(&format!("prefs:panel_layout:menu:{}", entry.name), at);
+    if !keyboard && !response.clicked() && !ui_kit::Menu::response_is_open(&response) {
+        return;
+    }
+    let mut replace = ui_kit::Item::action("replace_current", tr!(app, "ui.panel_layout.replace_current"), "save");
+    replace.aliases.push("prefs:panel_layout:menu_replace".into());
+    let mut delete = ui_kit::Item::action("delete", tr!(app, "ui.panel_layout.delete"), "delete");
+    delete.danger = true;
+    delete.aliases.push("prefs:panel_layout:delete".into());
+    let items = [ui_kit::Item::heading(&entry.name), replace, ui_kit::Item::sep(), delete];
+    if keyboard {
+        ui_kit::Menu::open_button(&response);
+        ui_kit::Menu::set_cursor(ui.ctx(), response.id.with("shared_menu"), 0, Some(1));
+    }
+    let output = ui_kit::Menu::button_items_output(&response, &items);
+    if output.open {
         crate::ui_kit::settings_search::note_key_sink(ui.ctx());
+    }
+    if output.close
+        && let Some(list) = state.list_focus
+    {
+        ui.memory_mut(|memory| memory.request_focus(list));
+    }
+    if let Some(item) = output.picked {
+        match item.id.as_str() {
+            "replace_current" => {
+                state.popup = None;
+                state.confirm = Some(Confirming::Replace(entry.name.clone()));
+            }
+            "delete" => open_delete(ui.ctx(), state, entry),
+            _ => {}
+        }
+    }
+}
+
+/// Deleting always asks first, from the menu and from the Delete key alike.
+fn open_delete(ctx: &egui::Context, state: &mut State, entry: &LayoutPreferenceEntry) {
+    state.popup = None;
+    state.confirm = Some(Confirming::Delete(entry.name.clone()));
+    ctx.request_repaint();
+}
+
+/// The shared confirmation for replacing or deleting a saved layout, as for deleting a
+/// drawing sheet.
+fn confirm(app: &mut SolveApp, ctx: &egui::Context, view: &LayoutPreferencesView, state: &mut State) {
+    let Some(confirming) = state.confirm.clone() else { return };
+    let (name, icon, title, tone, ok, question) = match &confirming {
+        Confirming::Replace(name) => {
+            (name, "save", tr!(app, "ui.panel_layout.replace"), ui_kit::Tone::Warning, "Replace", "ui.panel_layout.confirm_replace")
+        }
+        Confirming::Delete(name) => {
+            (name, "delete", tr!(app, "ui.panel_layout.delete_layout"), ui_kit::Tone::Danger, "Delete", "ui.panel_layout.confirm_delete")
+        }
+    };
+    let message = solidcraft_ui_text::format(question, &[("name", name)]);
+    let (closed, action) = ui_kit::Confirm::new(Id::unique(("sc_panel_layout_confirm", icon, name)), icon, title)
+        .tone(tone)
+        .actions(ok, "Cancel", None)
+        .show(ctx, true, |ui| {
+            ui.label(&message);
+        });
+    let escape = std::mem::take(&mut state.escape);
+    if action == ui_kit::Action::Ok {
+        state.confirm = None;
+        match confirming {
+            Confirming::Replace(name) => {
+                if run(app, "layout.save", json!({"name":name,"replace":true}), Some((&name, view))) {
+                    state.focus_name = Some(name.clone());
+                    state.source_name = Some(name);
+                }
+            }
+            Confirming::Delete(name) => {
+                if run(app, "layout.delete", json!({"name":name}), None) {
+                    // The panels stay as they are; a hint must not name a layout that is gone.
+                    if state.source_name.as_ref().is_some_and(|source| commands::preset_names_equal(source, &name)) {
+                        state.source_name = None;
+                    }
+                    app.set_status(tr!("ui.panel_layout.deleted", name = &name), false);
+                }
+            }
+        }
+    } else if closed || escape || action == ui_kit::Action::Cancel {
+        state.confirm = None;
+    }
+    if state.confirm.is_none() && state.list_focus.is_some() {
+        state.restore_list_focus = true;
+        ctx.request_repaint();
     }
 }
 
 fn open_save(ctx: &egui::Context, state: &mut State, tile: &Response, view: &LayoutPreferencesView) {
     let name = (1..=2 * commands::MAX_USER_PRESETS + 1)
-        .map(|n| solidcraft_ui_text::format("ui.panel_layout.suggested_name", &[("n", &n.to_string())]))
+        .map(|n| tr!("ui.panel_layout.suggested_name", n = &n.to_string()))
         .find(|name| {
             !view.entries.iter().any(|entry| commands::preset_names_equal(&entry.name, name))
                 && !view.builtin_names.iter().any(|builtin| commands::preset_names_equal(builtin, name))
@@ -535,7 +654,7 @@ fn popover(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state:
         .menu(&anchor)
         .open_memory(None)
         .anchor(anchor.rect)
-        .frame(ui_kit::Menu::frame())
+        .frame(Container::menu_frame())
         .width(width)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -552,12 +671,12 @@ fn popover(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state:
                             let labels: Vec<_> = users.iter().map(|entry| entry.name.as_str()).collect();
                             let full_notice = full.then(|| validation_alert(app, ui, "ui.panel_layout.validation.full", t.pref_note));
                             let mut actions_width = if full {
-                                ui_kit::ContentWidth::button(ui, app.tr("ui.panel_layout.replace_short"))
+                                ui_kit::ContentWidth::button(ui, tr!(app, "ui.panel_layout.replace_short"))
                             } else {
-                                ui_kit::ContentWidth::button(ui, app.tr("ui.save")) + t.control_height + t.space_8
+                                ui_kit::ContentWidth::button(ui, tr!(app, "ui.save")) + t.control_height + t.space_8
                             };
                             if !full && validation(name, view).1.is_some() {
-                                actions_width += ui_kit::ContentWidth::button(ui, app.tr("ui.panel_layout.replace_short")) + t.space_8;
+                                actions_width += ui_kit::ContentWidth::button(ui, tr!(app, "ui.panel_layout.replace_short")) + t.space_8;
                             }
                             let inline = ui.available_width() >= actions_width + t.space_24 * 6.0;
                             let actions = if inline {
@@ -596,25 +715,6 @@ fn popover(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state:
                                 ui.ctx().accesskit_node_builder(*field, |node| node.push_described_by(response.id.accesskit_id()));
                             }
                         }
-                        PopoverKind::Replace { name } => {
-                            let question = solidcraft_ui_text::format("ui.panel_layout.confirm_replace", &[("name", name)]);
-                            ui.label(egui::RichText::new(question).size(t.font_label).color(t.form_ink));
-                            ui.horizontal_wrapped(|ui| {
-                                let cancel = ui_kit::button(ui, app.tr("ui.panel_layout.cancel"), ui_kit::Button::Ghost);
-                                focus_ids.push(cancel.id);
-                                crate::scenario::publish_target("prefs:panel_layout:replace_cancel", cancel.rect);
-                                if first {
-                                    cancel.request_focus();
-                                }
-                                close |= cancel.clicked();
-                                let response = danger_button(ui, app.tr("ui.panel_layout.replace_short"));
-                                focus_ids.push(response.id);
-                                crate::scenario::publish_target("prefs:panel_layout:replace_confirm", response.rect);
-                                if response.clicked() {
-                                    save = Some(name.clone());
-                                }
-                            });
-                        }
                     }
                     trap_focus(ui, &focus_ids);
                     crate::ui_kit::settings_search::pop_force(ui);
@@ -623,22 +723,19 @@ fn popover(app: &mut SolveApp, ui: &mut Ui, view: &LayoutPreferencesView, state:
         });
     if let Some(shown) = &shown {
         crate::scenario::publish_rect("prefs:panel_layout:popover", shown.response.rect);
-        crate::scenario::publish_rect(
-            if matches!(popup.kind, PopoverKind::Replace { .. }) { "prefs:panel_layout:replace_popover" } else { "prefs:panel_layout:save_popover" },
-            shown.response.rect,
-        );
+        crate::scenario::publish_rect("prefs:panel_layout:save_popover", shown.response.rect);
     }
     if let Some(name) = replace {
-        popup.kind = PopoverKind::Replace { name };
-        popup.first = true;
+        // Replacing a saved layout asks in the shared confirmation, as from its menu.
+        state.confirm = Some(Confirming::Replace(name));
+        close = true;
     }
-    if let Some(name) = save {
-        let is_replace = matches!(popup.kind, PopoverKind::Replace { .. });
-        if run(app, "layout.save", json!({"name":name,"replace":is_replace}), Some((&name, view))) {
-            state.focus_name = Some(name.clone());
-            state.source_name = Some(name);
-            close = true;
-        }
+    if let Some(name) = save
+        && run(app, "layout.save", json!({"name":name}), Some((&name, view)))
+    {
+        state.focus_name = Some(name.clone());
+        state.source_name = Some(name);
+        close = true;
     }
     if close {
         egui::Popup::close_id(ui.ctx(), popup_id);
@@ -673,7 +770,7 @@ fn save_field(
         let (enter, response) = ui_kit::text_field_reserving(ui, name, "", t.space_24 * 2.0);
         ids.push(response.id);
         response.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), solidcraft_ui_text::tr("ui.panel_layout.save_as"));
+            let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), tr!("ui.panel_layout.save_as"));
             info.current_text_value = Some(name.clone());
             info
         });
@@ -692,7 +789,8 @@ fn save_field(
         }
         let count = name.trim().chars().count();
         let counter = Rect::from_min_max(pos2(response.rect.right() - t.space_24 * 2.0, response.rect.top()), response.rect.max);
-        ui.painter().text(
+        crate::ui_kit::paint_anchored(
+            ui.painter(),
             counter.center(),
             Align2::CENTER_CENTER,
             format!("{count}/64"),
@@ -717,7 +815,7 @@ fn save_actions(app: &SolveApp, ui: &mut Ui, name: &str, view: &LayoutPreference
     let (message, duplicate) = validation(name, view);
     let valid = message.is_none() && !full;
     if !full {
-        let save = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, app.tr("ui.save"), ui_kit::Button::Primary)).inner;
+        let save = ui.add_enabled_ui(valid, |ui| ui_kit::button(ui, tr!(app, "ui.save"), ui_kit::Button::Primary)).inner;
         if save.enabled() {
             ids.push(save.id);
         }
@@ -727,7 +825,7 @@ fn save_actions(app: &SolveApp, ui: &mut Ui, name: &str, view: &LayoutPreference
         }
     }
     if let Some(name) = duplicate {
-        let response = danger_button(ui, app.tr("ui.panel_layout.replace_short"));
+        let response = danger_button(ui, tr!(app, "ui.panel_layout.replace_short"));
         ids.push(response.id);
         crate::scenario::publish_target("prefs:panel_layout:replace", response.rect);
         if response.clicked() {
@@ -737,7 +835,7 @@ fn save_actions(app: &SolveApp, ui: &mut Ui, name: &str, view: &LayoutPreference
     if !full {
         let (rect, _) = ui.allocate_exact_size(vec2(t.control_height, t.control_height), Sense::hover());
         ui.painter().rect(rect, t.control_radius, t.control_fill, Stroke::new(1.0, t.control_border), egui::StrokeKind::Inside);
-        let close = ui_kit::icon_button_at(ui, rect, "close", app.tr("ui.close"));
+        let close = ui_kit::icon_button_at(ui, rect, "close", tr!(app, "ui.close"));
         crate::scenario::publish_target("prefs:panel_layout:save_close", close.rect);
         ids.push(close.id);
         actions.close = close.clicked();
@@ -751,10 +849,10 @@ fn validation_alert(app: &SolveApp, ui: &mut Ui, message: &str, color: egui::Col
         .horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(t.space_14, t.space_14), Sense::hover());
             crate::icons::paint_ink(ui.painter(), rect, "status_warning", color);
-            ui.label(egui::RichText::new(app.tr(message)).size(t.font_caption).color(color))
+            ui.label(egui::RichText::new(app.tr_by_id(message)).size(t.font_caption).color(color))
         })
         .inner;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Alert, true, app.tr(message)));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Alert, true, app.tr_by_id(message)));
     response
 }
 
@@ -784,9 +882,9 @@ fn run(app: &mut SolveApp, command: &str, params: serde_json::Value, applied: Op
                     .workspaces
                     .iter()
                     .find(|workspace| workspace.id == view.selected_workspace)
-                    .map(|workspace| app.tr(&workspace.title_key))
+                    .map(|workspace| app.tr_by_id(&workspace.title_key))
                     .unwrap_or_default();
-                app.set_status(solidcraft_ui_text::format("ui.panel_layout.applied", &[("name", name), ("workspace", workspace)]), false);
+                app.set_status(tr!("ui.panel_layout.applied", name = name, workspace = workspace), false);
             }
             true
         }

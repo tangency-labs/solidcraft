@@ -1,0 +1,275 @@
+//! The loopback kernel: solidcore, held as if it were another kernel (`docs/design/kernel-layer.md`
+//! §4, §12 "Decoupling stages").
+//!
+//! Only builds with the `backend-loopback` feature have this module, and no build we ship turns
+//! it on. In such a build, `SOLIDCRAFT_KERNEL=loopback` holds every solid body solidcore makes
+//! ([`hold`]) behind the held-body handle ([`crate::Body::held`]'s cell), the way a body another
+//! kernel made is held: the body keeps its own form (here, solidcore's body), answers what a
+//! viewport asks from that form, and its record is made only when something reads it. Every
+//! such read is counted by the line that asked ([`crate::record_reads`]).
+//!
+//! That makes two measurements possible with no second kernel:
+//!
+//! - the naming corpus and the app's tests under loopback must give what they give on solidcore,
+//!   which proves the held path (display, picking, the lazy record) loses nothing;
+//! - [`crate::record_reads`] after a run shows which callers still read the record of a body
+//!   another kernel holds: the work the decoupling stages have left.
+//!
+//! Without the variable, a build with the feature makes the very same bodies as one without it.
+
+use std::sync::{Arc, OnceLock};
+
+use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
+
+use crate::body::Body;
+
+/// The loopback kernel's name, as `SOLIDCRAFT_KERNEL` spells it and as its held bodies report
+/// their kernel.
+pub const NAME: &str = "loopback";
+
+/// Whether `SOLIDCRAFT_KERNEL=loopback` asks for every solid body to be held by the loopback
+/// kernel; read once.
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("SOLIDCRAFT_KERNEL").is_ok_and(|v| v.trim() == NAME);
+        if on {
+            log::info!("SOLIDCRAFT_KERNEL={NAME}: every solid body is held by the loopback kernel; its record is made when read");
+        }
+        on
+    })
+}
+
+/// `body`, held by the loopback kernel when `SOLIDCRAFT_KERNEL=loopback` asks for it ([`on`]),
+/// else `body` itself.
+pub(crate) fn maybe_hold(body: Body) -> Body {
+    if on() { hold(body) } else { body }
+}
+
+/// `body` held by the loopback kernel: the same body behind the held-body handle, its record
+/// made (and counted) when read. A mesh body, a body with no faces and a body already held are
+/// returned as they are.
+pub fn hold(body: Body) -> Body {
+    if body.is_mesh() || body.held_body().is_some() || body.record.lazy().is_some() || body.record().faces.is_empty() {
+        return body;
+    }
+    // Its size, face sources and measured values stay the body's own, so the held body measures
+    // and names as the body does. Its forms and meshes do not: they are made of its record, so
+    // the held body makes its own from its record once read, counted. Its history is the one the
+    // kernel gives in its own ids, renumbered by the router as another kernel's would be.
+    let form = Loopback { body: body.clone() };
+    let mut held = Body {
+        record: crate::body::RecordCell::Held(Arc::new(crate::held::HeldCell::new(Arc::new(form)))),
+        smlib: Arc::default(),
+        ops: Arc::default(),
+        outline: Arc::default(),
+        meshes: None,
+        display_of: None,
+        history: None,
+        ..body
+    };
+    // The operands were solidcore's or the loopback's, numbered by their record indices.
+    held.history = match held.kernel_history(None) {
+        None => None,
+        Some(Ok(h)) => Some(Arc::new(h)),
+        Some(Err(e)) => {
+            log::error!("loopback: the history of a held body does not renumber ({e}); it has none");
+            None
+        }
+    };
+    held
+}
+
+/// A body the loopback kernel holds: solidcore's body, which answers in the record's own
+/// numbering, so nothing is renumbered.
+#[derive(Debug)]
+struct Loopback {
+    body: Body,
+}
+
+impl HeldBody for Loopback {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn export(&self) -> Result<Exported, BackendError> {
+        Ok(Exported { record: self.body.record().clone(), history: None })
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn tolerance(&self) -> Option<f64> {
+        Some(self.body.tolerance())
+    }
+
+    fn counts(&self) -> Option<(usize, usize)> {
+        Some((self.body.face_count(), self.body.edge_count()))
+    }
+
+    fn is_sheet(&self) -> Option<bool> {
+        Some(self.body.is_surface())
+    }
+
+    fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+        let made = self.body.mesh(&crate::MeshTolerance { chord, angle });
+        Some(made.map(held_mesh).map_err(BackendError::from))
+    }
+
+    fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<Result<Vec<FaceHit>, BackendError>> {
+        Some(self.body.face_hits_by_ray(origin, direction).map_err(BackendError::from))
+    }
+
+    fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+        Some(Ok(crate::topology::of_record(self.body.record())))
+    }
+
+    fn history(&self) -> Option<Result<solidcraft_kernel_api::HeldHistory, BackendError>> {
+        let h = self.body.history()?;
+        Some(Ok(solidcraft_kernel_api::HeldHistory {
+            operands: h.operands,
+            faces: h.faces.iter().cloned().zip(0u64..).map(|(f, id)| (id, f)).collect(),
+            edges: h.edges.iter().zip(0u64..).map(|(e, id)| (id, e.origins.clone())).collect(),
+        }))
+    }
+
+    fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        // Its ids are its record's indices (its topology is its record's).
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(match crate::surface_kind::face_surface(&self.body, face) {
+            Some(s) => crate::surface_kind::to_held(s),
+            None => crate::surface_kind::held_label(&self.body, face),
+        }))
+    }
+
+    fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+        let point = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_point(v));
+        Some(point.map(|p| [p.x, p.y, p.z]).ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
+    fn face_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+        Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
+    }
+
+    fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        let curve = usize::try_from(edge).ok().and_then(|e| self.body.edge_curve(e));
+        Some(
+            curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))),
+        )
+    }
+
+    fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
+    }
+
+    fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_tolerance(v));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
+    fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
+        // solidcore's classification names no face for a point on the boundary, which a held
+        // answer must: the record answers instead (counted).
+        None
+    }
+}
+
+/// An edge curve of the loopback's body: solidcore's, in the record's own parameter.
+#[derive(Debug)]
+struct LoopbackCurve(crate::EdgeCurve);
+
+impl HeldCurve for LoopbackCurve {
+    fn interval(&self) -> [f64; 2] {
+        self.0.interval()
+    }
+
+    fn point(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.point(t).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.tangent(t).map(|p| [p.x, p.y, p.z])
+    }
+}
+
+/// solidcore's display mesh as a held body's: the same triangles, edges and edge kinds.
+fn held_mesh(m: solidcraft_geom::Mesh) -> HeldMesh {
+    // Copied as solidcore gave it: no geometry is worked out here.
+    let solidcraft_geom::Mesh { positions, normals, triangles, tri_face, edges, edge_faces, seams, smooth_edges, sharp_edges, .. } = m;
+    let p = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    HeldMesh {
+        positions: positions.into_iter().map(p).collect(),
+        normals: normals.into_iter().map(p).collect(),
+        triangles,
+        tri_face,
+        edges: edges.into_iter().map(|e| e.into_iter().map(p).collect()).collect(),
+        edge_faces,
+        seams,
+        smooth: smooth_edges,
+        sharp: sharp_edges,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::Vec3;
+
+    fn boxed() -> Body {
+        crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap()
+    }
+
+    #[test]
+    fn a_held_body_is_drawn_counted_and_picked_as_solidcore_draws_it_with_no_record() {
+        let solid = boxed();
+        let held = hold(solid.clone());
+        assert!(held.held_body().is_some_and(|h| h.backend() == BackendId(NAME)));
+        let t = crate::display_tolerance(solid.size());
+        let (a, b) = (solid.mesh(&t).unwrap(), held.mesh(&t).unwrap());
+        assert_eq!(a.positions, b.positions);
+        assert_eq!(a.triangles, b.triangles);
+        assert_eq!(a.tri_face, b.tri_face);
+        assert_eq!(a.edge_faces, b.edge_faces);
+        assert_eq!(
+            (a.seams.clone(), a.smooth_edges.clone(), a.sharp_edges.clone()),
+            (b.seams.clone(), b.smooth_edges.clone(), b.sharp_edges.clone())
+        );
+        assert_eq!((held.face_count(), held.edge_count()), (6, 12));
+        assert_eq!(held.size().to_bits(), solid.size().to_bits(), "the same size, so the same tolerances");
+        assert_eq!(
+            held.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0)),
+            solid.raycast_face(Vec3::new(5.0, 5.0, 100.0), Vec3::new(0.0, 0.0, -1.0))
+        );
+        assert!(!held.is_surface());
+        let given = held.held_body().and_then(|h| h.topology()).unwrap().unwrap();
+        assert_eq!(crate::topology::canonical(&given).unwrap().0, crate::topology::record_topology(solid.record()));
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    #[test]
+    fn a_held_body_operates_as_its_record_once_read() {
+        let solid = boxed();
+        let held = hold(solid.clone());
+        assert_eq!(held.record(), solid.record());
+        let tool = crate::box_solid(Vec3::new(5.0, 5.0, 5.0), Vec3::new(15.0, 15.0, 15.0)).unwrap();
+        let a = crate::boolean(&solid, &tool, crate::BoolOp::Union).unwrap().unwrap();
+        let b = crate::boolean(&held, &tool, crate::BoolOp::Union).unwrap().unwrap();
+        assert_eq!(a.record(), b.record());
+        assert!(held.held_record_reads().is_some_and(|(made, _)| made));
+    }
+
+    #[test]
+    fn a_body_held_already_is_held_as_it_is() {
+        let held = hold(boxed());
+        let again = hold(held.clone());
+        assert!(again.same(&held));
+    }
+}

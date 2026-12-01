@@ -24,6 +24,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::blend::fillet_section::station::as_b_spline;
+use crate::error::query::QueryFailure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
@@ -44,15 +45,18 @@ pub const MAX_PATCHES: usize = 4096;
 /// A piece of a face's surface: its homogeneous coordinates about the point, as Bernstein
 /// polynomials on the unit square, and the absolute error each coefficient may carry.
 #[derive(Debug, Clone)]
-struct Piece {
+pub(crate) struct Piece {
     /// `X W - p W`, `Y W - p W`, `Z W - p W`, `W`.
-    h: [Bernstein2; 4],
+    pub(crate) h: [Bernstein2; 4],
     /// The bound on every coefficient's error.
-    err: f64,
+    pub(crate) err: f64,
     /// The certified lower bound of the piece's distance from the point.
-    lower: f64,
+    pub(crate) lower: f64,
     /// Its subdivision depth.
-    depth: usize,
+    pub(crate) depth: usize,
+    /// Its rectangle in the surface's NURB parameters, `[u0, u1, v0, v1]` (to the rounding
+    /// of the splits that made it).
+    pub(crate) uv: [f64; 4],
 }
 
 impl PartialEq for Piece {
@@ -74,21 +78,62 @@ impl Ord for Piece {
 }
 
 impl Piece {
-    /// The piece with its bound, the coefficients `h` within `err` each.
-    fn new(h: [Bernstein2; 4], err: f64, depth: usize) -> Result<Self> {
+    /// The piece with its bound, the coefficients `h` within `err` each, over `uv`.
+    fn new(h: [Bernstein2; 4], err: f64, depth: usize, uv: [f64; 4]) -> Result<Self> {
         let lower = hull_bound(&h, err)?;
         Ok(Self {
             h,
             err,
             lower,
             depth,
+            uv,
         })
+    }
+
+    /// The box of its Euclidean control points about the point, each coordinate widened
+    /// by the error a quotient of coefficients within `err` can carry: every point of the
+    /// piece lies in it (the hull, with positive weights).
+    pub(crate) fn widened_box(&self) -> Result<([f64; 3], [f64; 3])> {
+        let (lo, hi, widen) = euclid_box(&self.h, self.err)?;
+        Ok((lo.map(|l| l - widen), hi.map(|u| u + widen)))
+    }
+
+    /// Its centre's Euclidean point about the point, and the centre's parameters.
+    pub(crate) fn centre(&self) -> ([f64; 3], [f64; 2]) {
+        let [x, y, z, w] = &self.h;
+        let wc = w.eval(0.5, 0.5);
+        let [u0, u1, v0, v1] = self.uv;
+        (
+            [
+                x.eval(0.5, 0.5) / wc,
+                y.eval(0.5, 0.5) / wc,
+                z.eval(0.5, 0.5) / wc,
+            ],
+            [0.5 * (u0 + u1), 0.5 * (v0 + v1)],
+        )
+    }
+
+    /// The certified range of `x . u` over the piece, for a direction `u`: the least and
+    /// largest of its Euclidean control points' (its hull), each moved out by the widening
+    /// along `u` and the products' rounding.
+    pub(crate) fn extent_along(&self, u: [f64; 3]) -> Result<(f64, f64)> {
+        let (lo, hi, widen) = euclid_box(&self.h, self.err)?;
+        let size = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(v.abs())) + widen;
+        let norm1 = u[0].abs() + u[1].abs() + u[2].abs();
+        let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+        for e in euclid_points(&self.h) {
+            let d = e[0] * u[0] + e[1] * u[1] + e[2] * u[2];
+            least = least.min(d);
+            most = most.max(d);
+        }
+        let slack = widen * norm1 + gamma(3) * size * norm1;
+        Ok((least - slack, most + slack))
     }
 
     /// Its four quarters: one de Casteljau level each way, which adds the rounding of a
     /// convex combination per level (`gamma` of twice the degree plus two) of the largest
     /// coefficient.
-    fn quarters(&self) -> Result<[Self; 4]> {
+    pub(crate) fn quarters(&self) -> Result<[Self; 4]> {
         let largest = self
             .h
             .iter()
@@ -102,23 +147,19 @@ impl Piece {
             let (rl, rr) = r.split_v(0.5);
             [ll, lr, rl, rr]
         };
-        let [x, y, z, w] = [
-            split(&self.h[0]),
-            split(&self.h[1]),
-            split(&self.h[2]),
-            split(&self.h[3]),
-        ];
-        let mut out = Vec::new();
-        for i in 0..4 {
-            let pick =
-                |a: &[Bernstein2; 4]| a.get(i).cloned().ok_or_else(|| SolidError::sm_err(OP));
-            out.push(Self::new(
-                [pick(&x)?, pick(&y)?, pick(&z)?, pick(&w)?],
-                err,
-                self.depth + 1,
-            )?);
-        }
-        out.try_into().map_err(|_| SolidError::sm_err(OP))
+        let [x0, x1, x2, x3] = split(&self.h[0]);
+        let [y0, y1, y2, y3] = split(&self.h[1]);
+        let [z0, z1, z2, z3] = split(&self.h[2]);
+        let [w0, w1, w2, w3] = split(&self.h[3]);
+        let [u0, u1, v0, v1] = self.uv;
+        let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let depth = self.depth + 1;
+        Ok([
+            Self::new([x0, y0, z0, w0], err, depth, [u0, um, v0, vm])?,
+            Self::new([x1, y1, z1, w1], err, depth, [u0, um, vm, v1])?,
+            Self::new([x2, y2, z2, w2], err, depth, [um, u1, v0, vm])?,
+            Self::new([x3, y3, z3, w3], err, depth, [um, u1, vm, v1])?,
+        ])
     }
 }
 
@@ -130,42 +171,15 @@ impl Piece {
 /// least the least P . u, and |X| >= X . u / |u|), which, unlike the box, tightens with the
 /// square of the piece's size on a piece tilted to the axes.
 fn hull_bound(h: &[Bernstein2; 4], err: f64) -> Result<f64> {
-    let [x, y, z, w] = h;
-    let (xs, ys, zs, ws) = (
-        x.coefficients(),
-        y.coefficients(),
-        z.coefficients(),
-        w.coefficients(),
-    );
-    let w_min = ws.iter().copied().fold(f64::INFINITY, f64::min);
-    if !above(w_min - err, 0.0) {
-        return Err(SolidError::Unsupported {
-            operation: OP,
-            reason: "a patch's weights are not proved positive",
-        });
-    }
-    let mut points = Vec::new();
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    let mut size = 0.0_f64;
+    let (lo, hi, widen) = euclid_box(h, err)?;
+    let points = euclid_points(h);
+    let size = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(v.abs()));
     let mut sum_points = [0.0_f64; 3];
-    for (((&a, &b), &c), &wi) in xs.iter().zip(ys).zip(zs).zip(ws) {
-        let e = [a / wi, b / wi, c / wi];
-        for (k, v) in e.into_iter().enumerate() {
-            size = size.max(v.abs());
-            if let (Some(l), Some(u), Some(t)) =
-                (lo.get_mut(k), hi.get_mut(k), sum_points.get_mut(k))
-            {
-                *l = l.min(v);
-                *u = u.max(v);
-                *t += v;
-            }
+    for e in &points {
+        for (t, v) in sum_points.iter_mut().zip(e) {
+            *t += v;
         }
-        points.push(e);
     }
-    // |(v + dv) / (w + dw) - v / w| <= err (1 + |v / w|) / (w - err), and the quotient's
-    // own rounding
-    let widen = err * (1.0 + size) / (w_min - err) + gamma(2) * size;
     let mut sum = 0.0_f64;
     for (l, u) in lo.into_iter().zip(hi) {
         let out = (l - widen).max(-(u + widen)).max(0.0);
@@ -200,6 +214,61 @@ fn hull_bound(h: &[Bernstein2; 4], err: f64) -> Result<f64> {
         });
     }
     Ok(bound.max(0.0))
+}
+
+/// The Euclidean control points of the homogeneous coefficients `h`.
+fn euclid_points(h: &[Bernstein2; 4]) -> Vec<[f64; 3]> {
+    let [x, y, z, w] = h;
+    x.coefficients()
+        .iter()
+        .zip(y.coefficients())
+        .zip(z.coefficients())
+        .zip(w.coefficients())
+        .map(|(((&a, &b), &c), &wi)| [a / wi, b / wi, c / wi])
+        .collect()
+}
+
+/// The box of the Euclidean control points of `h`, and how far each coordinate is to be
+/// widened for coefficients within `err` (and the quotients' own rounding): `(lo, hi,
+/// widen)`.
+fn euclid_box(h: &[Bernstein2; 4], err: f64) -> Result<([f64; 3], [f64; 3], f64)> {
+    let [x, y, z, w] = h;
+    let (xs, ys, zs, ws) = (
+        x.coefficients(),
+        y.coefficients(),
+        z.coefficients(),
+        w.coefficients(),
+    );
+    let w_min = ws.iter().copied().fold(f64::INFINITY, f64::min);
+    if !above(w_min - err, 0.0) {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "a patch's weights are not proved positive",
+        });
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut size = 0.0_f64;
+    for (((&a, &b), &c), &wi) in xs.iter().zip(ys).zip(zs).zip(ws) {
+        let e = [a / wi, b / wi, c / wi];
+        for (k, v) in e.into_iter().enumerate() {
+            size = size.max(v.abs());
+            if let (Some(l), Some(u)) = (lo.get_mut(k), hi.get_mut(k)) {
+                *l = l.min(v);
+                *u = u.max(v);
+            }
+        }
+    }
+    // |(v + dv) / (w + dw) - v / w| <= err (1 + |v / w|) / (w - err), and the quotient's
+    // own rounding
+    let widen = err * (1.0 + size) / (w_min - err) + gamma(2) * size;
+    if !(widen.is_finite() && lo.iter().chain(&hi).all(|v| v.is_finite())) {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "a patch's box is not finite",
+        });
+    }
+    Ok((lo, hi, widen))
 }
 
 /// A certified lower bound of the distance from `p` to face `f` of `b`: no point of the face
@@ -301,7 +370,8 @@ pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
 /// # Errors
 ///
 /// `InvalidInput` for a point or `want` not finite, `want` negative, or a UV box not inside
-/// the patches' knot range (to its rounding); `Unsupported` for a surface without a NURBS
+/// the patches' knot range (to its rounding); [`QueryFailure::NoPatchInBox`] for a box inside
+/// that rounding but past every patch; `Unsupported` for a surface without a NURBS
 /// form, a 2D form, or weights not proved positive; those of making the form and of its
 /// Bézier decomposition.
 pub fn surface_distance_lower_bound(
@@ -319,6 +389,116 @@ pub fn surface_distance_lower_bound(
             OP,
             "the bound asked for is finite and not negative",
         ));
+    }
+    let (pieces, slack) = pieces_about(k, surf, uv_box, p)?;
+    let want_net = want + slack;
+    let mut made = pieces.len();
+    let mut heap: BinaryHeap<Piece> = pieces.into_iter().collect();
+    let off = |lower: f64| (lower - slack).max(0.0);
+    loop {
+        // (empty only at the start, for a box within the range's rounding but past every
+        // patch, or a decomposition with no patch: each piece popped later is bounded or
+        // replaced by its quarters)
+        let nearest = heap
+            .pop()
+            .ok_or_else(|| SolidError::query(OP, QueryFailure::NoPatchInBox))?;
+        if nearest.lower >= want_net || made >= MAX_PATCHES {
+            return Ok(off(nearest.lower));
+        }
+        // the piece's centre is a point of the net over the box: nearer than the target, no
+        // bound reaches it
+        let (centre, _) = nearest.centre();
+        if (centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2]).sqrt() < want_net
+        {
+            return Ok(off(nearest.lower));
+        }
+        for q in nearest.quarters()? {
+            heap.push(q);
+        }
+        made += 4;
+    }
+}
+
+/// A certified lower bound of the distance from `p` to a clamped 3D B-spline curve.
+/// The curve is represented as a tensor-product patch constant in its second
+/// parameter: duplicating each homogeneous coefficient preserves the point
+/// set exactly, including rational weights. This reuses the surface bound's
+/// extraction, subdivision and rounding allowances. The same patch budget
+/// applies; subdivision in the redundant direction can limit its tightness.
+///
+/// # Errors
+/// Invalid spline dimensions or knot data, unsupported non-clamped curves,
+/// and the errors of [`surface_distance_lower_bound`].
+pub fn bspline_curve_distance_lower_bound(
+    k: &Kernel,
+    curve: &crate::nurbs::crv_basic::Curve,
+    p: Point3,
+    want: f64,
+) -> Result<f64> {
+    const OP: &str = "query::distance_bound::bspline_curve_distance_lower_bound";
+    let degree = curve.degree();
+    let points = curve.cpts();
+    let knots = curve.knots();
+    if degree == 0
+        || points.len() <= degree
+        || points
+            .len()
+            .checked_add(degree)
+            .and_then(|n| n.checked_add(1))
+            != Some(knots.len())
+        || knots.iter().any(|x| !x.is_finite())
+        || knots.windows(2).any(|pair| matches!(pair, [a, b] if a > b))
+    {
+        return Err(SolidError::invalid_input(OP, "invalid spline data"));
+    }
+    let (&lo, &hi) = knots
+        .first()
+        .zip(knots.last())
+        .ok_or_else(|| SolidError::invalid_input(OP, "empty knot vector"))?;
+    if lo >= hi
+        || !knots.iter().take(degree + 1).all(|x| *x == lo)
+        || !knots.iter().rev().take(degree + 1).all(|x| *x == hi)
+    {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "a curve without a clamped knot domain",
+        });
+    }
+    let net = points.iter().map(|point| vec![*point, *point]).collect();
+    let surface = crate::nurbs::srf_basic::Surface::new(
+        net,
+        degree,
+        1,
+        knots.to_vec(),
+        vec![0.0, 0.0, 1.0, 1.0],
+    )?;
+    // Preserve the curve's knots, rather than applying a surface constructor's
+    // knot fixup to the lifted representation.
+    let surface = Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+        surface, true,
+    ));
+    surface_distance_lower_bound(k, &surface, None, p, want)
+}
+
+/// The pieces of `surf` over `uv_box` (as [`surface_distance_lower_bound`] takes it) about
+/// `p`: its NURBS form's Bézier patches restricted to the box, translated by `-p`, each
+/// with its coefficients' error (the form's against its definition, the extraction's and
+/// the translation's, module docs); and the slack every distance from them is to lose (a
+/// net's certified bound from its definition, 0 for a surface that evaluates on its net).
+/// The one construction of the face pieces that [`surface_distance_lower_bound`] and the
+/// contact test between bodies ([`crate::query::contact`]) bound distances with.
+///
+/// # Errors
+///
+/// As [`surface_distance_lower_bound`]'s, but for `want`.
+pub(crate) fn pieces_about(
+    k: &Kernel,
+    surf: &Surface,
+    uv_box: Option<&Extent2d>,
+    p: Point3,
+) -> Result<(Vec<Piece>, f64)> {
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return Err(SolidError::invalid_input(OP, "point not finite"));
     }
     if !measurable(k, surf)? {
         return Err(SolidError::Unsupported {
@@ -424,16 +604,14 @@ pub fn surface_distance_lower_bound(
             ));
         }
     }
-    let want_net = want + slack;
-    let mut heap = BinaryHeap::new();
-    let mut made = 0_usize;
+    let mut pieces = Vec::new();
     for patch in patches.iter().flatten() {
         let (pu, pv) = patch.degrees();
         let (uk, vk) = (patch.u_knots(), patch.v_knots());
         let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
             (uk.first(), uk.last(), vk.first(), vk.last())
         else {
-            return Err(SolidError::sm_err(OP));
+            return Err(SolidError::query(OP, QueryFailure::Defect { why: "a patch of the surface's Bézier decomposition has no knots, though the decomposition gives each patch the knots of its span" }));
         };
         // the part of the patch inside the UV box, in the patch's [0, 1]^2
         let (mut a0, mut a1, mut b0, mut b1) = (0.0, 1.0, 0.0, 1.0);
@@ -496,39 +674,22 @@ pub fn surface_distance_lower_bound(
         } else {
             h
         };
-        heap.push(Piece::new(h, err, 0)?);
-        made += 1;
+        let uv = [
+            u0 + a0 * (u1 - u0),
+            u0 + a1 * (u1 - u0),
+            v0 + b0 * (v1 - v0),
+            v0 + b1 * (v1 - v0),
+        ];
+        pieces.push(Piece::new(h, err, 0, uv)?);
     }
-    let off = |lower: f64| (lower - slack).max(0.0);
-    loop {
-        // (the box is inside the patches' range, so some patch overlaps it)
-        let nearest = heap.pop().ok_or_else(|| SolidError::sm_err(OP))?;
-        if nearest.lower >= want_net || made >= MAX_PATCHES {
-            return Ok(off(nearest.lower));
-        }
-        // the piece's centre is a point of the net over the box: nearer than the target, no
-        // bound reaches it
-        let [x, y, z, w] = &nearest.h;
-        let wc = w.eval(0.5, 0.5);
-        let centre = (
-            x.eval(0.5, 0.5) / wc,
-            y.eval(0.5, 0.5) / wc,
-            z.eval(0.5, 0.5) / wc,
-        );
-        if (centre.0 * centre.0 + centre.1 * centre.1 + centre.2 * centre.2).sqrt() < want_net {
-            return Ok(off(nearest.lower));
-        }
-        for q in nearest.quarters()? {
-            heap.push(q);
-        }
-        made += 4;
-    }
+    Ok((pieces, slack))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geom::vector2d::{Point2, Vec2};
+    use crate::math::det;
     use crate::math::Vec3;
     use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
     use crate::query::api_queries::face_bounding_box;
@@ -581,7 +742,7 @@ mod tests {
         // eight points per scale cover face interiors, edges and corners.
         // Coordinate scale 2^29 is covered by the nonanalytic bilinear sheet in
         // extracted_and_restricted_bounds_stay_below_the_exact_plane below.
-        for scale in [0.0, 2.0_f64.powi(20)] {
+        for scale in [0.0, det::powi(2.0_f64, 20)] {
             // Dyadic origins with short mantissas ensure adding 16 is exact. A
             // full-mantissa origin alone would not guarantee this across a binade.
             let c = Point3::new(1.5 * scale, -scale, scale * 0.5);
@@ -647,7 +808,7 @@ mod tests {
         let mut k = Kernel::default();
         // Coordinate scale 2^29 is covered by the nonanalytic bilinear sheet below;
         // these analytic sphere fixtures exercise scales through 2^20.
-        for scale in [0.0, 2.0_f64.powi(20)] {
+        for scale in [0.0, det::powi(2.0_f64, 20)] {
             let c = Point3::new(scale * rng.mantissa(), -scale, scale * 0.5);
             let radius = rng.mantissa();
             let b = create_sphere(&mut k, c, radius).unwrap();
@@ -732,7 +893,7 @@ mod tests {
                                 } else {
                                     // 2^-40 is above ulps but keeps the support nearly
                                     // attained, rather than testing a loose hull only.
-                                    base[axis] * w + rng.mantissa() * 2.0_f64.powi(-40)
+                                    base[axis] * w + rng.mantissa() * det::powi(2.0_f64, -40)
                                 }
                             })
                             .collect(),
@@ -781,14 +942,14 @@ mod tests {
         // full-mantissa heights. The extraction charge carried through translation
         // would leave weights unproved at the largest scale, so the bilinear case
         // isolates translation/restriction there without an extraction charge.
-        for scale in [1.0, 2.0_f64.powi(20), 2.0_f64.powi(29)] {
+        for scale in [1.0, det::powi(2.0_f64, 20), det::powi(2.0_f64, 29)] {
             for _ in 0..16 {
                 let height = rng.mantissa() * scale;
                 let points: Vec<_> = [0.0, 1.0, 3.0, 4.0]
                     .into_iter()
                     .flat_map(|x| [Point3::new(x, 0.0, height), Point3::new(x, 2.0, height)])
                     .collect();
-                let net = if scale == 2.0_f64.powi(29) {
+                let net = if scale == det::powi(2.0_f64, 29) {
                     BSplineSurface::create_bilinear_surface(
                         Point3::new(0.0, 0.0, height),
                         Point3::new(4.0, 0.0, height),
@@ -890,7 +1051,10 @@ mod tests {
                     .unwrap()
                 });
                 let exact = h.each_ref().map(exact_quarters);
-                let quarters = Piece::new(h, 0.0, 0).unwrap().quarters().unwrap();
+                let quarters = Piece::new(h, 0.0, 0, [0.0, 1.0, 0.0, 1.0])
+                    .unwrap()
+                    .quarters()
+                    .unwrap();
                 for (q, quarter) in quarters.iter().enumerate() {
                     for (axis, component) in quarter.h.iter().enumerate() {
                         for (rounded, reference) in
@@ -954,18 +1118,18 @@ mod tests {
             ]);
             let x = unit(cross(n, [rng.mantissa(), -rng.mantissa(), rng.mantissa()]));
             let y = cross(n, x);
-            let far = 2.0_f64.powi(10 + i % 21);
+            let far = det::powi(2.0_f64, 10 + i % 21);
             let (s0, t0) = (
                 sign(2) * rng.mantissa() * far,
                 sign(3) * rng.mantissa() * far,
             );
-            let c = rng.mantissa() * 2.0_f64.powi((i / 3) % 9 - 4);
+            let c = rng.mantissa() * det::powi(2.0_f64, (i / 3) % 9 - 4);
             let o = Point3::new(
                 -s0 * x[0] - t0 * y[0] + c * n[0],
                 -s0 * x[1] - t0 * y[1] + c * n[1],
                 -s0 * x[2] - t0 * y[2] + c * n[2],
             );
-            let half = rng.mantissa() * 2.0_f64.powi((i / 5) % 7 - 3);
+            let half = rng.mantissa() * det::powi(2.0_f64, (i / 5) % 7 - 3);
             let dom = Extent2d::from_bounds(s0 - half, t0 - half, s0 + half, t0 + half);
             let plane = Plane::new(
                 o,
@@ -976,7 +1140,7 @@ mod tests {
             );
             let pos = *plane.position();
             let s = Surface::from(plane);
-            let d = c + rng.mantissa() * 2.0_f64.powi((i / 7) % 14 - 10);
+            let d = c + rng.mantissa() * det::powi(2.0_f64, (i / 7) % 14 - 10);
             let p = Point3::new(d * n[0], d * n[1], d * n[2]);
             let (o, xs, ys) = (pos.origin(), pos.x_axis(), pos.y_axis());
             let (xs, ys) = ([xs.x, xs.y, xs.z], [ys.x, ys.y, ys.z]);
@@ -998,6 +1162,32 @@ mod tests {
         }
     }
 
+    /// A UV box inside the rounding of the patches' knot range but past every patch leaves
+    /// no piece to bound: the caller's box, named.
+    #[test]
+    fn a_box_past_every_patch_is_refused_by_name() {
+        use crate::error::query::QueryFailure;
+        let k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &dom,
+        );
+        let s = Surface::from(plane);
+        let full = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let u1 = full.max().x;
+        let du = 4.0 * f64::EPSILON * u1.abs().max(1.0);
+        let past = Extent2d::from_bounds(u1, full.min().y, u1 + du, full.max().y);
+        let p = Point3::new(0.5, 0.5, 1.0);
+        let e = surface_distance_lower_bound(&k, &s, Some(&past), p, 0.0).unwrap_err();
+        assert_eq!(e.query_failure(), Some(&QueryFailure::NoPatchInBox), "{e}");
+        assert_eq!(e.sm_status(), Some(crate::error::SM_ERR));
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+    }
+
     /// A flat rational sheet far from the origin, the point just above it: `z = hz` exactly
     /// (hz and the weights have short mantissas, so every `Z W = hz W` is exact), and
     /// translating to the point rounds each `p.z W` on the size of `p`, far above the
@@ -1008,18 +1198,19 @@ mod tests {
         let k = Kernel::default();
         let mut rng = Samples::new();
         // a 23-bit mantissa (hz, x0, y0) and 25-bit weights in [1/2, 1): products exact
-        let short =
-            |m: f64, bits: i32| (m * 2.0_f64.powi(bits - 1)).floor() * 2.0_f64.powi(1 - bits);
+        let short = |m: f64, bits: i32| {
+            (m * det::powi(2.0_f64, bits - 1)).floor() * det::powi(2.0_f64, 1 - bits)
+        };
         // 64 sheets 2^4 to 2^28 out, 2^-2 to 2^4 wide, 2^-12 to 2^3 below or above the point
         for i in 0..64_i32 {
             let sign = |bit: i32| if (i >> bit) & 1 == 0 { 1.0 } else { -1.0 };
-            let far = 2.0_f64.powi(4 + (i * 7) % 25);
+            let far = det::powi(2.0_f64, 4 + (i * 7) % 25);
             let hz = sign(0) * short(rng.mantissa(), 23) * far;
             let (x0, y0) = (
                 sign(1) * short(rng.mantissa(), 23) * far,
                 sign(2) * short(rng.mantissa(), 23) * far,
             );
-            let half = 2.0_f64.powi(i % 7 - 2);
+            let half = det::powi(2.0_f64, i % 7 - 2);
             let weights: Vec<f64> = (0..4).map(|_| 0.5 * short(rng.mantissa(), 25)).collect();
             let corners: Vec<Point3> = [-half, half]
                 .into_iter()
@@ -1049,7 +1240,7 @@ mod tests {
                     Ordering::Equal
                 );
             }
-            let gap = sign(3) * rng.mantissa() * 2.0_f64.powi((i * 5) % 16 - 12);
+            let gap = sign(3) * rng.mantissa() * det::powi(2.0_f64, (i * 5) % 16 - 12);
             let p = Point3::new(
                 x0 + half * (rng.mantissa() - 1.5),
                 y0 + half * (rng.mantissa() - 1.5),
@@ -1226,8 +1417,8 @@ mod tests {
             let p = 2 + (i % 5) as usize;
             let t = 0.1 + 0.8 * (rng.mantissa() - 1.0);
             let up = if i % 2 == 0 { 1.0 } else { -1.0 };
-            let height = up * rng.mantissa() * 2.0_f64.powi((i * 7) % 21);
-            let bend = rng.mantissa() * 2.0_f64.powi(-(i % 20)) * height.abs().max(1.0);
+            let height = up * rng.mantissa() * det::powi(2.0_f64, (i * 7) % 21);
+            let bend = rng.mantissa() * det::powi(2.0_f64, -(i % 20)) * height.abs().max(1.0);
             let knots: Vec<f64> = std::iter::repeat_n(0.0, p + 1)
                 .chain([t])
                 .chain(std::iter::repeat_n(1.0, p + 1))
@@ -1238,7 +1429,12 @@ mod tests {
                     height - up * bend * (g - t) * (g - t)
                 })
                 .collect();
-            bounded += check(p, t, up * rng.mantissa() * 2.0_f64.powi(-(i % 15)), &z);
+            bounded += check(
+                p,
+                t,
+                up * rng.mantissa() * det::powi(2.0_f64, -(i % 15)),
+                &z,
+            );
         }
         // every ridge up to 2^20 out is bounded, at both targets
         assert_eq!(bounded, 64);
@@ -1284,9 +1480,9 @@ mod tests {
         for i in 0..24 {
             let t = f64::from(i) * 0.37;
             let dir = Point3::new(
-                t.cos() * (0.3 * t).cos(),
-                t.sin() * (0.3 * t).cos(),
-                (0.3 * t).sin(),
+                det::cos(t) * det::cos(0.3 * t),
+                det::sin(t) * det::cos(0.3 * t),
+                det::sin(0.3 * t),
             );
             let p = dir * 7.0;
             // the sphere's distance from p is 2, over all its faces
@@ -1316,9 +1512,9 @@ mod tests {
         for i in 0..24 {
             let t = f64::from(i) * 0.37;
             let dir = Point3::new(
-                t.cos() * (0.3 * t).cos(),
-                t.sin() * (0.3 * t).cos(),
-                (0.3 * t).sin(),
+                det::cos(t) * det::cos(0.3 * t),
+                det::sin(t) * det::cos(0.3 * t),
+                det::sin(0.3 * t),
             );
             let p = c + dir * 3.0;
             let exact = (p - c).length() - 1.0;
@@ -1460,9 +1656,7 @@ mod tests {
         use crate::blend::fillet_section::section::GnSectionFsg;
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
-        let mut k = Kernel::default();
-        k.fixes.fillet_gn_section_generator = true;
-        k.fixes.fillet_round_as_definition = true;
+        let k = Kernel::default();
         let bilinear = |p: [Point3; 4]| {
             BSplineSurface::create_bilinear_surface(p[0], p[1], p[2], p[3]).unwrap()
         };
@@ -1540,6 +1734,52 @@ mod tests {
         );
         assert!(matches!(
             surface_distance_lower_bound(&k, &off, None, p, 1.0),
+            Err(SolidError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn curve_distance_bound_encloses_polynomial_and_rational_segments() {
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        for points in [
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(2.0, 0.0, 0.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(4.0, 0.0, 0.0, 2.0),
+            ],
+        ] {
+            let curve = Curve::new(points, 1, knots.clone()).unwrap();
+            let p = Point3::new(1.0, 3.0, 0.0);
+            let lower = bspline_curve_distance_lower_bound(&k, &curve, p, 2.99).unwrap();
+            assert!((2.99..=3.0).contains(&lower), "{lower}");
+            // A non-nearest endpoint has distance sqrt(10), while the true
+            // minimum is 3. The bound must not certify the endpoint.
+            let lower = bspline_curve_distance_lower_bound(&k, &curve, p, 10.0_f64.sqrt()).unwrap();
+            assert!(lower <= 3.0, "{lower}");
+        }
+    }
+
+    #[test]
+    fn curve_distance_bound_refuses_unclamped_knots() {
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::CPoint;
+        let curve = Curve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+            ],
+            1,
+            vec![0.0, 1.0, 2.0, 3.0],
+        )
+        .unwrap();
+        assert!(matches!(
+            bspline_curve_distance_lower_bound(&Kernel::default(), &curve, Point3::ZERO, 0.0),
             Err(SolidError::Unsupported { .. })
         ));
     }

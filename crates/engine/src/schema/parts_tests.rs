@@ -21,8 +21,28 @@ fn plate(s: &mut Session) -> [[f64; 3]; 2] {
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PartsLibraryParams>(), &["family"]);
-    assert_keys(input_schema_for::<PartsInsertParams>(), &["at", "direction", "family", "length", "name", "point", "size"]);
-    assert_keys(input_schema_for::<PartsResizeParams>(), &["component", "length", "size"]);
+    assert_keys(
+        input_schema_for::<PartsInsertParams>(),
+        &[
+            "at",
+            "auto_length",
+            "direction",
+            "family",
+            "flip",
+            "hardness_class",
+            "length",
+            "material",
+            "min_engagement_d",
+            "name",
+            "point",
+            "property_class",
+            "size",
+            "thread",
+            "through_bolt",
+            "washer_thickness_mm",
+        ],
+    );
+    assert_keys(input_schema_for::<PartsResizeParams>(), &["component", "length", "size", "thread"]);
 }
 
 #[test]
@@ -110,6 +130,34 @@ fn part_commands_reply_with_their_schemas() {
     matches(&library, &run(&mut s, "parts.library", json!({"familly": "washer"})), true);
     matches(&inserted, &run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "lenght": 3})), true);
     matches(&resized, &run(&mut s, "parts.resize", json!({"component": screw, "sise": "M6"})), true);
+}
+
+/// #24115: an insert with `auto_length` replies as the output schema says, with the length it
+/// chose or the warning that kept it from one, and its options are in the input schema.
+#[test]
+fn an_auto_length_insert_replies_with_its_schema() {
+    let inserted = output_schema_for::<InsertedPart>();
+    let inserted = inserted.as_value();
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let holes = plate(&mut s);
+    // A single plate has no thread: no length, and the warning says to pass `through_bolt`.
+    let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "at": holes[0], "auto_length": true}));
+    assert!(conforms(inserted, inserted, &r), "{r} doesn't match {inserted}");
+    assert!(r.get("length_mm").is_none() && r["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{r}");
+    // Through a 10 mm plate for a nut: 10 + 5.2 + 2 = 17.2 mm, the 20 mm screw.
+    let r = run(
+        &mut s,
+        "parts.fastener",
+        json!({"family": "socket_head_cap_screw", "size": "M6", "at": holes[1], "auto_length": true, "through_bolt": true, "min_engagement_d": 1.5, "washer_thickness_mm": 0}),
+    );
+    assert!(conforms(inserted, inserted, &r), "{r} doesn't match {inserted}");
+    assert_eq!(r["length_mm"].as_f64(), Some(20.0), "{r}");
+    assert!(r.get("warnings").is_none() && r.get("param_warnings").is_none(), "{r}");
+    let root = serde_json::to_value(input_schema_for::<PartsInsertParams>()).unwrap();
+    let ok = |key: &str, v: Value| conforms(&root, &root["properties"][key], &v);
+    assert!(ok("auto_length", json!(true)) && !ok("auto_length", json!("auto")));
+    assert!(ok("min_engagement_d", json!(1.5)) && !ok("min_engagement_d", json!(11)));
+    assert!(ok("washer_thickness_mm", json!(2)) && !ok("washer_thickness_mm", json!(-1)));
 }
 
 /// A list of hole picks starts with a point (a list of three numbers), not an object and not a
