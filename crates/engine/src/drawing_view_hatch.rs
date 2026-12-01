@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
 
-use solidcore_record::brep::{Curve, Loop};
+use solidcore_record::brep::Loop;
 use solidcore_record::profile::line_family::LineFamily;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::cutting_line::SectionKind;
@@ -33,6 +33,7 @@ use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{ArcMap, Similarity2};
+use solidcraft_kernel::api::curves::Curve;
 use solidcraft_kernel::hatch::Mark;
 use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin, History};
 use solidcraft_kernel::hlr::SilhouetteClip;

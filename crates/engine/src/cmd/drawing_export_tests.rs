@@ -323,9 +323,9 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
 /// tolerance ([`unexcused_losses`]), and every section must draw some outline edge.
 #[test]
 fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
-    use solidcore_record::Seg2;
     use solidcraft_doc::drawing::cutting_line::MIN_LENGTH;
     use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
 
     /// The section view's outline edges, in the model: level or upright on paper (the hatch
     /// lines run at 45 degrees), their midpoints from the outline's lower left corner. `ratio`
@@ -473,8 +473,8 @@ fn an_offset_section_is_cut_closed_or_refused_at_every_part_size_and_jog() {
 /// hatches on both sides and omits the shoulder line (Suh, *Engineering Graphics & CADD*, §9.4.3).
 #[test]
 fn a_sheet_with_an_offset_section_omits_the_jogs_shoulder() {
-    use solidcore_record::Seg2;
     use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
 
     let (mut s, sheet, [front, _]) = front_and_top();
     let section = run(
@@ -518,8 +518,8 @@ fn a_sheet_with_an_offset_section_omits_the_jogs_shoulder() {
 /// and the visible wall of the hole. Exercise both a planar wall and a cylindrical one.
 #[test]
 fn a_sheet_with_an_offset_section_keeps_the_jog_at_a_hole_wall() {
-    use solidcore_record::Seg2;
     use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
 
     let upright_edges = |pocket: bool| {
         let mut s = Session::default();
@@ -587,8 +587,8 @@ fn a_sheet_with_an_offset_section_keeps_the_jog_at_a_hole_wall() {
 /// The vertical strokes at the jog in the exported section scene, as sorted pairs of
 /// paper Y coordinates in micrometres.
 fn offset_jog_spans(s: &mut Session, length: i32, jog: i32, far_y: i32) -> Vec<(i64, i64)> {
-    use solidcore_record::Seg2;
     use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
 
     run(s, "drawing.create", json!({}));
     let sheet = s.drawing("test").unwrap().sheets[0].id;
@@ -696,9 +696,9 @@ fn a_sheet_with_an_offset_section_exports_when_the_jog_crosses_a_shallow_blind_b
 
 #[test]
 fn a_sheet_with_an_offset_section_omits_jogs_tangent_to_a_bore() {
-    use solidcore_record::{Seg2, Vec2};
     use solidcraft_geom::paper::{Item, ObjectKind};
     use solidcraft_io::{DxfShape, read_dxf_file};
+    use solidcraft_kernel::api::{Seg2, Vec2};
 
     // The Ø6 hole touches the jog at X = 37 or 43 and stays between Y = 7 and 13.
     // Either leg (Y = 2 or 38) cuts the full plate thickness at the jog.
@@ -777,8 +777,8 @@ fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
 
 /// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
 fn check_section_on_pocket_wall(kind: &str, points: Value, reference_hides_model: Option<bool>) {
-    use solidcore_record::Seg2;
     use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
@@ -912,8 +912,8 @@ fn a_full_section_on_a_pocket_wall_honours_reference_occlusion() {
 /// in depth. For the narrower block the second leg removes the entire right half.
 #[test]
 fn a_sheet_with_an_offset_section_keeps_a_jog_beside_an_uncut_front_wall() {
-    use solidcore_record::Seg2;
     use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Seg2;
 
     for (width, expected_x, hatched) in [(12, &[145.0, 150.0, 155.0][..], true), (5, &[147.5, 152.5][..], false)] {
         let mut s = Session::default();
@@ -974,9 +974,9 @@ struct ShallowBlindSectionCase<'a> {
 }
 
 fn check_shallow_blind_section(case: &ShallowBlindSectionCase<'_>) -> std::result::Result<(), String> {
-    use solidcore_record::{Seg2, Vec2};
     use solidcraft_geom::paper::{Item, ObjectKind};
     use solidcraft_io::{DxfShape, read_dxf_file};
+    use solidcraft_kernel::api::{Seg2, Vec2};
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20, "body_name": "Plate"}));
