@@ -1214,7 +1214,14 @@ impl Body {
                         loops: Vec::new(),
                     });
                 }
-                HeldSurface::Other => return None,
+                // A surface its kernel holds by its definition (a blend, a sweep, a placed
+                // revolution): its exact surface says whether it is a cylinder.
+                HeldSurface::Other => {
+                    if let Surface::Cylinder { frame, radius } = self.face_exact(face)?.surface {
+                        uses.push(brep::EdgeUseRef { face: u32::try_from(faces.len()).ok()?, r#loop: 0, position: 0, upper: false });
+                        faces.push(brep::Face { surface: Surface::Cylinder { frame, radius }, nurbs: None, domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]], loops: Vec::new() });
+                    }
+                }
             }
         }
         let [v0, v1] = topology.edge_vertices(edge)?;
