@@ -1,13 +1,15 @@
 //! A loft section's runs of one drawn curve, each joined into one B-spline, and every column of
 //! runs brought to one parameter and one knot vector for the skin.
 //!
-//! Upstream: none (not in SMLib). Replaces SolidCraft's `joined` (`crates/kernel/src/
-//! smlib_sweeps.rs`), the forced first-section knots of its `loft_section_curves`, and the knot
-//! union of `unified` (`crates/kernel/src/loft_rails.rs`).
+//! Upstream: none (not in SMLib). Replaces the forced first-section knots of SolidCraft's
+//! `loft_section_curves` (`crates/kernel/src/smlib_sweeps.rs`) and the knot union of `unified`
+//! (`crates/kernel/src/loft_rails.rs`), and holds the arithmetic of its `joined`, a sweep
+//! profile's pieces of one curve as one B-spline ([`joined_pieces`]).
 //!
 //! | Rust              | Upstream |
 //! |-------------------|----------|
 //! | [`SectionCurve`]  | (none)   |
+//! | [`WeightedCurve`] | (none)   |
 //! | [`RunSection`]    | (none)   |
 //! | [`SectionRun`]    | (none)   |
 //! | [`loft_runs`]     | (none)   |
@@ -84,6 +86,18 @@ pub struct SectionCurve {
     /// The knots, clamped: `points.len() + degree + 1` of them.
     pub knots: Vec<f64>,
     /// The homogeneous control points.
+    pub points: Vec<[f64; 4]>,
+}
+
+/// A curve as a sweep's profile gives it: its degree, its clamped knots and its control points
+/// beside their weights, `[x, y, z, w]` (not homogeneous; `w` positive).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeightedCurve {
+    /// The degree.
+    pub degree: usize,
+    /// The knots, clamped: `points.len() + degree + 1` of them.
+    pub knots: Vec<f64>,
+    /// The control points with their weights.
     pub points: Vec<[f64; 4]>,
 }
 
@@ -581,12 +595,12 @@ fn chain_of(c: &SectionCurve) -> Result<Chain> {
 /// (0, 1)): knots of full multiplicity, then each joint knot removed as often as is certified to
 /// move the curve by rounding at most ([`REMOVAL`]).
 fn bspline(c: &Chain, breaks: &[f64]) -> Result<SectionCurve> {
-    simplified(&full(c, breaks, 1.0)?, breaks)
+    simplified(&full(c, breaks)?, breaks)
 }
 
 /// A chain's B-spline on knots of full multiplicity at the breaks `breaks` (increasing in
-/// (0, `end`)), from 0 to `end`: its spans' own control points.
-fn full(c: &Chain, breaks: &[f64], end: f64) -> Result<SectionCurve> {
+/// (0, 1)), from 0 to 1: its spans' own control points.
+fn full(c: &Chain, breaks: &[f64]) -> Result<SectionCurve> {
     let p = c.degree;
     if breaks.len() + 1 != c.spans.len() {
         return Err(failed("a run's breaks"));
@@ -599,7 +613,7 @@ fn full(c: &Chain, breaks: &[f64], end: f64) -> Result<SectionCurve> {
     for &u in breaks {
         knots.extend(std::iter::repeat_n(u, p));
     }
-    knots.extend(std::iter::repeat_n(end, p + 1));
+    knots.extend(std::iter::repeat_n(1.0, p + 1));
     let out = SectionCurve {
         degree: p,
         knots,
@@ -609,35 +623,73 @@ fn full(c: &Chain, breaks: &[f64], end: f64) -> Result<SectionCurve> {
     Ok(out)
 }
 
-/// Pieces end to end (each starting where the one before ends) joined into the one B-spline they
-/// are, exactly, each joint knot of full multiplicity, so the control polygon stays the pieces'
-/// own: the first piece on its own width of 1, each next one on the width that keeps the speed
-/// through the joint, its weights scaled (the same curve) to meet those the one before ends with.
-/// The pieces of one curve meeting tangentially join with a continuous first derivative.
+/// Bézier pieces of one degree, each its `degree + 1` control points beside their weights
+/// (`[x, y, z, w]`), each starting where the one before ends, as the one B-spline they are,
+/// exactly: their control points in a row, each joint once (the point the piece before ends
+/// with), on knots repeated the degree times at each joint. A rational piece's weights are scaled
+/// (which leaves it the same curve) to meet the weight the piece before ends with; its points stay
+/// as given. The first piece spans a width of 1, each next one the width that keeps the speed
+/// through the joint the same on both sides, so the pieces of one curve meeting tangentially (an
+/// ellipse's quarters, a spline's spans) join with a continuous first derivative. After a joint
+/// with no speed on a side (a cusp halved) the next piece spans 1.
+///
+/// A sweep profile's pieces in the profile's own form; a loft's runs are joined in homogeneous
+/// points, raised to one degree and freed of the knots they need not repeat ([`loft_runs`]).
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for no pieces, a curve that is not a valid clamped NURBS curve,
-/// or a joint with no speed on one side.
-pub fn joined_pieces(pieces: &[SectionCurve]) -> Result<SectionCurve> {
-    if pieces.is_empty() {
-        return Err(invalid("no pieces to join"));
+/// [`SolidError::InvalidInput`] for no pieces, a piece of degree 0 or with other than
+/// `degree + 1` points, pieces of different degrees, or a joint whose weights do not meet at a
+/// positive finite ratio.
+pub fn joined_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
+    let not_one = || invalid("the pieces of one curve are not Béziers of one degree");
+    let xyz = |q: &[f64; 4]| Vec3::new(q[0], q[1], q[2]);
+    let mut degree = None;
+    let mut points: Vec<[f64; 4]> = Vec::new();
+    let mut knots = Vec::new();
+    // The knot at the last joint, and the width of the span before it.
+    let (mut at, mut span) = (0.0, 1.0);
+    for &(d, ps) in pieces {
+        if degree.is_some_and(|p| p != d) || ps.len().checked_sub(1) != Some(d) || d == 0 {
+            return Err(not_one());
+        }
+        degree = Some(d);
+        let (Some(first), Some(second)) = (ps.first(), ps.get(1)) else {
+            return Err(not_one());
+        };
+        let (Some(last), Some(before)) = (
+            points.last(),
+            points.len().checked_sub(2).and_then(|i| points.get(i)),
+        ) else {
+            points.extend(ps.iter().copied());
+            knots.extend(std::iter::repeat_n(0.0, ps.len()));
+            continue;
+        };
+        let scale = last[3] / first[3];
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(not_one());
+        }
+        // The derivative of a rational Bézier on a span of width h at its end is
+        // d (w[d-1] / w[d]) (P[d] - P[d-1]) / h, at its start d (w[1] / w[0]) (P[1] - P[0]) / h;
+        // the degree, the same on both sides, is left out of their ratio.
+        let ending = (xyz(last) - xyz(before)) * (before[3] / last[3]) * (1.0 / span);
+        let starting = (xyz(second) - xyz(first)) * (second[3] / first[3]);
+        let next = starting.length() / ending.length();
+        at += span;
+        span = if next.is_finite() && next > 0.0 {
+            next
+        } else {
+            1.0
+        };
+        points.extend(ps.iter().skip(1).map(|q| [q[0], q[1], q[2], q[3] * scale]));
+        knots.extend(std::iter::repeat_n(at, d));
     }
-    let section = RunSection {
-        pieces: pieces.to_vec(),
-        joins: vec![true; pieces.len()],
-    };
-    let c = chain(&section, &(0..pieces.len()).collect::<Vec<usize>>())?;
-    let mut at = 0.0;
-    let breaks: Vec<f64> = c
-        .widths
-        .iter()
-        .take(c.widths.len().saturating_sub(1))
-        .map(|w| {
-            at += w;
-            at
-        })
-        .collect();
-    full(&c, &breaks, c.widths.iter().sum())
+    let degree = degree.ok_or_else(not_one)?;
+    knots.extend(std::iter::repeat_n(at + span, degree + 1));
+    Ok(WeightedCurve {
+        degree,
+        knots,
+        points,
+    })
 }
 
 /// `c` with each knot of `breaks` removed as often as [`REMOVAL`] certifies.
@@ -1797,8 +1849,46 @@ mod tests {
                 assert!(at(c, u).distance(at(piece, t)) < 1e-9);
             }
         }
+    }
+
+    /// A sweep profile's Bézier pieces join on their own control points, each joint once, the
+    /// weights of a piece scaled to meet the one before (the same curve), each span as wide as
+    /// keeps the speed through its joint, and a span of 1 after a joint with no speed.
+    #[test]
+    fn a_profiles_pieces_join_on_their_own_points_at_the_speed_they_meet() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        // Two quarters of the circle r2, the second given with its weights doubled: the joint
+        // leaves as it arrives, (-2, 0, 0) s, so both span 1, and the second's weights are halved
+        // back to the first's.
+        let a = [
+            [2.0, 0.0, 0.0, 1.0],
+            [2.0, 2.0, 0.0, s],
+            [0.0, 2.0, 0.0, 1.0],
+        ];
+        let b = [
+            [0.0, 2.0, 0.0, 2.0],
+            [-2.0, 2.0, 0.0, 2.0 * s],
+            [-2.0, 0.0, 0.0, 2.0],
+        ];
+        let c = joined_pieces(&[(2, &a[..]), (2, &b[..])]).unwrap();
+        assert_eq!(c.degree, 2);
+        assert_eq!(c.knots, [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(
+            c.points,
+            [a[0], a[1], a[2], [-2.0, 2.0, 0.0, s], [-2.0, 0.0, 0.0, 1.0]]
+        );
+        // Two cubics along x: the first arrives at speed 3 (its last leg 1), the second leaves at
+        // 6 (its first leg 2) on a width of 1, so it spans 2.
+        let a = [0.0, 1.0, 2.0, 3.0].map(|x| [x, 0.0, 0.0, 1.0]);
+        let b = [3.0, 5.0, 7.0, 9.0].map(|x| [x, 0.0, 0.0, 1.0]);
+        let c = joined_pieces(&[(3, &a[..]), (3, &b[..])]).unwrap();
+        assert_eq!(
+            c.knots,
+            [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 3.0]
+        );
+        assert_eq!(c.points, [a[0], a[1], a[2], a[3], b[1], b[2], b[3]]);
         // A cubic with a cusp at its middle, halved there: its halves meet with no speed, and
-        // join on the width the first half had.
+        // the second spans 1.
         let (l, r) = split(
             &cubic([
                 [0.0, 0.0, 0.0],
@@ -1809,12 +1899,24 @@ mod tests {
             .points,
             0.5,
         );
-        let half = |h: Vec<H>| SectionCurve {
-            degree: 3,
-            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-            points: h,
-        };
-        assert!(joined_pieces(&[half(l), half(r)]).is_ok());
+        let c = joined_pieces(&[(3, &l[..]), (3, &r[..])]).unwrap();
+        assert_eq!(
+            c.knots,
+            [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0]
+        );
+        // Not Béziers of one degree: refused.
+        let line = [[3.0, 0.0, 0.0, 1.0], [9.0, 0.0, 0.0, 1.0]];
+        for bad in [
+            &[][..],
+            &[(3, &a[..]), (1, &line[..])][..],
+            &[(3, &a[..]), (2, &b[..])][..],
+            &[(0, &line[..1])][..],
+        ] {
+            assert!(matches!(
+                joined_pieces(bad),
+                Err(SolidError::InvalidInput { .. })
+            ));
+        }
     }
 
     /// A joint that turns a corner ends a run even within one drawn curve (an edge of the loft

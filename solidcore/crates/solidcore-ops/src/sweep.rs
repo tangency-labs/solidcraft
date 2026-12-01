@@ -1729,16 +1729,31 @@ pub fn loft_runs(
         .map_err(argument_or_status)
 }
 
-/// Pieces end to end joined into the one B-spline they are, exactly (the kernel's
-/// `sweep::loft_sections::runs::joined_pieces`): the first on its own width of 1, each next on the
-/// width that keeps the speed through the joint, every joint knot of full multiplicity, so the
-/// control polygon stays the pieces' own.
+/// A profile's Bézier pieces of one degree ([`Curve::Nurbs`], each `degree + 1` points), end to
+/// end, as the one B-spline they are, exactly (the kernel's
+/// `sweep::loft_sections::runs::joined_pieces`): their points as given, each joint once, on knots
+/// repeated the degree times at each joint, the first piece on a width of 1 and each next on the
+/// width that keeps the speed through the joint, a rational piece's weights scaled to meet the
+/// weight the one before ends with. The pieces of one curve so make one wall of a sweep.
 ///
 /// # Errors
-/// [`Error::Argument`] for no pieces, a curve that is not a valid clamped NURBS curve, or a
-/// joint with no speed on one side.
-pub fn join_loft_pieces(pieces: &[LoftCurve]) -> Result<LoftCurve> {
-    solidcore::sweep::loft_sections::runs::joined_pieces(pieces).map_err(argument_or_status)
+/// [`Error::Argument`] for no pieces, a piece that is not such a Bézier, pieces of different
+/// degrees, or a joint whose weights do not meet at a positive finite ratio.
+pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
+    let given = pieces
+        .iter()
+        .map(|c| match c {
+            Curve::Nurbs { degree, points, .. } => Ok((*degree, points.as_slice())),
+            _ => Err(Error::Argument),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let c =
+        solidcore::sweep::loft_sections::runs::joined_pieces(&given).map_err(argument_or_status)?;
+    Ok(Curve::Nurbs {
+        degree: c.degree,
+        points: c.points,
+        knots: c.knots,
+    })
 }
 
 /// Every column of loft section curves (`columns[k][s]`, curve `k` of section `s`) on one degree
