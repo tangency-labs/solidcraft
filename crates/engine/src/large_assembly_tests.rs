@@ -36,6 +36,7 @@ fn generated_assembly(parts: usize) -> Document {
             height: mm(6.0),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         };
         made.push((i, doc.add_feature(block, Some(&format!("Plate {i}"))).unwrap()));
         for (k, x) in [2.0, 9.0, 16.0].into_iter().enumerate() {

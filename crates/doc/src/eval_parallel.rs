@@ -783,6 +783,7 @@ mod tests {
                         height: format!("{}", 10 + k * 2).into(),
                         operation: Operation::NewBody,
                         centred: false,
+                        turn: None,
                     },
                     Some(&format!("Box{k}")),
                 )

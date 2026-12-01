@@ -144,6 +144,7 @@ fn placement_dependent_cross_component_cuts_still_evaluate_and_undo() {
                 height: "4".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -161,6 +162,7 @@ fn placement_dependent_cross_component_cuts_still_evaluate_and_undo() {
                 height: "6".into(),
                 operation: Operation::Cut,
                 centred: false,
+                turn: None,
             },
             None,
         )
