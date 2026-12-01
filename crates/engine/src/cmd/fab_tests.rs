@@ -485,7 +485,12 @@ fn a_mesh_body_is_sliced_and_its_defects_and_gaps_are_worded() {
         let e = s.execute("fab.slice", &p).unwrap_err();
         assert!(matches!(e, crate::EngineError::BadParams { .. }), "{p}: {e}");
         let e = e.to_string();
-        assert!(e.contains("the mesh is open where the slice at Z = ") && e.ends_with("raise mesh_gap or repair the mesh"), "{p}: {e}");
+        assert!(
+            e.contains("the mesh is open where the slice at Z = ")
+                && e.contains("set mesh_gap to at least ")
+                && e.ends_with(" mm or repair the mesh"),
+            "{p}: {e}"
+        );
     }
     let r = run(&mut s, "fab.slice", json!({"thickness": 4, "dowels": 0, "mesh_gap": 25, "sheets": false}));
     assert_eq!(r["count"], 5, "{r}");

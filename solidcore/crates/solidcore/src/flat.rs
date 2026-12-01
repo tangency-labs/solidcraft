@@ -112,20 +112,22 @@ pub enum FlatError {
         /// How far apart the open outline's ends are (mm).
         gap: f64,
     },
-    /// The mesh is open where the plane `axis = at` (the position asked for) crosses it: an
-    /// open end of its section is `gap` mm from the nearest other one, more than the `limit` mm
-    /// the `mesh_gap` setting bridges.
+    /// The mesh is open where the plane `axis = at` (the position asked for) crosses it: closing
+    /// its section's open ends takes a `gap` mm line, more than the `limit` mm the `mesh_gap`
+    /// setting bridges. The text rounds `gap` up, so the `mesh_gap` it names closes the layer.
     #[error(
-        "the mesh is open where the slice at {axis} = {at:.3} mm crosses it: a {gap:.3} mm gap, \
-         wider than the {limit:.3} mm the mesh_gap setting closes; raise mesh_gap or repair the \
-         mesh"
+        "the mesh is open where the slice at {axis} = {at:.3} mm crosses it: a {up:.3} mm gap, \
+         wider than the {limit:.3} mm the mesh_gap setting closes; set mesh_gap to at least \
+         {up:.3} mm or repair the mesh",
+        up = round_up_mm(*.gap)
     )]
     MeshOpen {
         /// The axis the plane is square to.
         axis: slice::Axis,
         /// Where the plane crosses that axis (mm).
         at: f64,
-        /// How far the open end is from the nearest other open end (mm).
+        /// The smallest `mesh_gap` (mm) that closes this section's open ends: the widest pair
+        /// the closest-first pairing uses when it may pair any two ends.
         gap: f64,
         /// The widest gap the `mesh_gap` setting bridges (mm).
         limit: f64,
@@ -134,6 +136,17 @@ pub enum FlatError {
     /// part's corner reliefs ([`finish::relieve_corners`]).
     #[error(transparent)]
     Kernel(#[from] crate::SolidError),
+}
+
+/// `mm` rounded up to the next thousandth, the precision [`FlatError::MeshOpen`] prints, so a
+/// `mesh_gap` set to the printed figure is never below the gap (infinity and NaN pass through).
+fn round_up_mm(mm: f64) -> f64 {
+    let up = (mm * 1000.0).ceil() / 1000.0;
+    if up < mm {
+        up + 0.001
+    } else {
+        up
+    }
 }
 
 /// The result type of this module.

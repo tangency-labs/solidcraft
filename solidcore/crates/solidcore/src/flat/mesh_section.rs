@@ -471,7 +471,8 @@ impl Sectioner for MeshSection {
     /// # Errors
     /// [`FlatError::Setting`] for `at` not finite or a million mm or more from the origin;
     /// [`FlatError::MeshOpen`] when an open end is left farther than `mesh_gap` from any other
-    /// unpaired one, or there are more than [`MAX_OPEN_ENDS`]; [`FlatError::TooBig`] for more
+    /// unpaired one (its gap the `mesh_gap` that pairs that component's ends), or there are
+    /// more than [`MAX_OPEN_ENDS`]; [`FlatError::TooBig`] for more
     /// than [`MAX_SECTION_SAMPLES`] points in the thinned rings.
     fn section(&mut self, axis: Axis, at: f64) -> FlatResult<Region> {
         if !(at.is_finite() && at.abs() < region::KM) {
@@ -572,7 +573,7 @@ type Joint = (P2, Vec<usize>);
 /// (zero-length segments) are dropped after the walk, and rings left with fewer than 3 points.
 ///
 /// # Errors
-/// The gap (mm) of an open end left unpaired ([`pair_open_ends`]).
+/// The `mesh_gap` (mm) that would pair the open ends ([`pair_open_ends`]).
 fn chain(segments: &[Segment], mesh_gap: f64) -> Result<(Vec<Ring>, Bridged), f64> {
     let mut ends: Vec<(Node, usize, usize)> = segments
         .iter()
@@ -658,8 +659,9 @@ fn chain(segments: &[Segment], mesh_gap: f64) -> Result<(Vec<Ring>, Bridged), f6
 /// [`JOIN`]. Pairs within [`JOIN`] are the micro gaps of welding and dropped slivers.
 ///
 /// # Errors
-/// The gap (mm) between the closest two ends left unpaired (both farther than `mesh_gap` from
-/// any other unpaired end); for more than [`MAX_OPEN_ENDS`] ends, the gap from the first one
+/// When an end is left unpaired: the smallest `mesh_gap` (mm) that pairs them all, the widest
+/// pair the same pairing uses with no limit (that `mesh_gap` makes the same pairs); infinite
+/// when even that leaves one. For more than [`MAX_OPEN_ENDS`] ends, the gap from the first one
 /// to its nearest other end.
 fn pair_open_ends(odd: &[(usize, P2)], mesh_gap: f64) -> Result<(Vec<[usize; 2]>, Bridged), f64> {
     let dist = |[x, y]: P2, [qx, qy]: P2| det::hypot(qx - x, qy - y);
@@ -671,7 +673,19 @@ fn pair_open_ends(odd: &[(usize, P2)], mesh_gap: f64) -> Result<(Vec<[usize; 2]>
         });
         return Err(gap);
     }
-    let limit = mesh_gap.max(JOIN);
+    let (pairs, bridged, closed) = pair_closest_first(odd, mesh_gap.max(JOIN));
+    if closed {
+        return Ok((pairs, bridged));
+    }
+    let (_, needed, closed) = pair_closest_first(odd, f64::INFINITY);
+    Err(if closed { needed.widest } else { f64::INFINITY })
+}
+
+/// The ends `odd` paired greedily, closest pair first, over the pairs at most `limit` apart:
+/// the pairs (node ids), the count and widest of those wider than [`JOIN`], and whether every
+/// end was paired.
+fn pair_closest_first(odd: &[(usize, P2)], limit: f64) -> (Vec<[usize; 2]>, Bridged, bool) {
+    let dist = |[x, y]: P2, [qx, qy]: P2| det::hypot(qx - x, qy - y);
     // (distance, index in `odd`, index in `odd`), in a fixed order for equal distances
     let mut near_pairs: Vec<(f64, usize, usize)> = Vec::new();
     for (i, &(_, p)) in odd.iter().enumerate() {
@@ -703,23 +717,8 @@ fn pair_open_ends(odd: &[(usize, P2)], mesh_gap: f64) -> Result<(Vec<[usize; 2]>
             bridged.widest = bridged.widest.max(d);
         }
     }
-    let left: Vec<P2> = odd
-        .iter()
-        .zip(&paired)
-        .filter(|(_, &f)| !f)
-        .map(|(&(_, p), _)| p)
-        .collect();
-    let mut gap = None::<f64>;
-    for (i, &p) in left.iter().enumerate() {
-        for &q in left.iter().skip(i + 1) {
-            let d = dist(p, q);
-            gap = Some(gap.map_or(d, |g| g.min(d)));
-        }
-    }
-    match (left.is_empty(), gap) {
-        (true, _) => Ok((pairs, bridged)),
-        (false, g) => Err(g.unwrap_or(f64::INFINITY)),
-    }
+    let closed = paired.iter().all(|&f| f);
+    (pairs, bridged, closed)
 }
 
 /// The next unused segment at node `at`, marked used; `None` when all are used.
@@ -1602,6 +1601,46 @@ mod tests {
             assert_eq!(m.bridged().gaps, 1);
             assert!((m.bridged().widest - 20.0).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn mesh_section_refusal_names_the_mesh_gap_that_closes_the_layer() {
+        // a cube without its bottom and without the top triangle (4, 5, 6), sliced at X = -3:
+        // open ends (y, z) = (-10, -10) and (10, -10) 20 mm apart below, (-10, 10) and (-3, 10)
+        // 7 mm apart on top. The closest two ends are 7 mm apart, but closing the layer takes
+        // the 20 mm pair too: the refusal names 20, and that mesh_gap slices the layer
+        let (p, mut t) = cube(20.0);
+        t.drain(0..3);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let gap = match m.section(Axis::X, -3.0) {
+            Err(FlatError::MeshOpen {
+                axis,
+                at,
+                gap,
+                limit,
+            }) => {
+                assert_eq!((axis, at, limit), (Axis::X, -3.0, 1.0));
+                assert!((gap - 20.0).abs() < 1e-12, "{gap}");
+                gap
+            }
+            other => panic!("{other:?}"),
+        };
+        let mut m = MeshSection::new(&p, &t, 0.01, Some(gap)).unwrap();
+        let r = m.section(Axis::X, -3.0).unwrap();
+        assert!((region::area(&r) - 400.0).abs() < 1e-9, "{r:?}");
+        assert_eq!(
+            m.bridged(),
+            Bridged {
+                gaps: 2,
+                widest: 20.0
+            }
+        );
+        // the closest pair's 7 mm alone still leaves the 20 mm one open, and says so
+        let mut m = MeshSection::new(&p, &t, 0.01, Some(7.0)).unwrap();
+        assert!(matches!(
+            m.section(Axis::X, -3.0),
+            Err(FlatError::MeshOpen { gap, .. }) if (gap - 20.0).abs() < 1e-12
+        ));
     }
 
     /// Two cubes of side 20 as separate shells, the second moved by `shift`.
