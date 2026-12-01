@@ -555,6 +555,50 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A sheet `body` (a body this kernel holds) thickened to `thickness`, to one side or both
+    /// (`symmetric`), held by this kernel with its history over `[body]`. `None`: the router runs
+    /// solidcore's.
+    fn thicken(&self, _body: &dyn HeldBody, _thickness: f64, _symmetric: bool) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The faces of `body` nearest `at` moved `distance` along their normals, held by this kernel
+    /// with its history over `[body]`. `None`: the router runs solidcore's.
+    fn offset_faces(&self, _body: &dyn HeldBody, _at: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The face of `body` nearest `at` with its support turned by `angle` (radians) about the
+    /// axis through `origin` along `axis`, then moved by `translate`; the faces round it stay on
+    /// their own supports. Held by this kernel with its history over `[body]`. `None`: the
+    /// router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn transform_face(
+        &self,
+        _body: &dyn HeldBody,
+        _at: crate::Vec3,
+        _translate: crate::Vec3,
+        _origin: crate::Vec3,
+        _axis: crate::Vec3,
+        _angle: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The faces of `body` nearest `faces` tilted by `angle` (radians) about their line on the
+    /// `neutral` plane, leaning in going along `pull`. Held by this kernel with its history over
+    /// `[body]`. `None`: the router runs solidcore's.
+    fn draft(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[crate::Vec3],
+        _neutral: &crate::Plane,
+        _pull: crate::Vec3,
+        _angle: f64,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// `region` on `plane` swept along `path` as `options` say, held by this kernel, with its
     /// history over no operands (the faces swept from the profile's segments, the caps).
     /// `None`: the router runs solidcore's.

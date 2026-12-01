@@ -204,6 +204,37 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::shell(Self::own(body)?, open, thickness))
     }
 
+    fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::thicken(Self::own(body)?, thickness, symmetric))
+    }
+
+    fn offset_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::offset_faces(Self::own(body)?, at, distance))
+    }
+
+    fn transform_face(
+        &self,
+        body: &dyn HeldBody,
+        at: solidcore_record::Vec3,
+        translate: solidcore_record::Vec3,
+        origin: solidcore_record::Vec3,
+        axis: solidcore_record::Vec3,
+        angle: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::transform_face(Self::own(body)?, at, translate, origin, axis, angle))
+    }
+
+    fn draft(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[solidcore_record::Vec3],
+        neutral: &solidcore_record::Plane,
+        pull: solidcore_record::Vec3,
+        angle: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::draft(Self::own(body)?, faces, neutral, pull, angle))
+    }
+
     fn sweep(
         &self,
         plane: &solidcore_record::Plane,
@@ -769,6 +800,33 @@ mod tests {
             ("chamfer_carrying_face", &carrying, &want_carrying),
             ("chamfer_sides_carrying_face", &sides_carrying, &want_sides_carrying),
         ] {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, face operations on a body it holds (offset, move, draft)
+    /// are made by it, held by it, with solidcore's faces and history renumbered.
+    #[test]
+    fn a_registered_kernel_moves_and_drafts_faces_of_the_bodies_it_holds() {
+        use solidcore_record::Plane;
+        let solid = boxed();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let top = [Vec3::new(5.0, 10.0, 30.0)];
+        let side = [Vec3::new(10.0, 10.0, 15.0)];
+        let make = |b: &Body| {
+            (
+                crate::offset_faces(b, &top, 2.0).unwrap(),
+                crate::transform_face(b, top[0], Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap(),
+                crate::draft(b, &side, &Plane::XY, Vec3::new(0.0, 0.0, 1.0), 0.05).unwrap(),
+            )
+        };
+        let (want_offset, want_moved, want_draft) = make(&solid);
+        let (offset, moved, drafted) = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&held));
+        for (what, got, want) in [("offset_faces", &offset, &want_offset), ("transform_face", &moved, &want_moved), ("draft", &drafted, &want_draft)]
+        {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
