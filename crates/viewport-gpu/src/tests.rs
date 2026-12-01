@@ -42,6 +42,24 @@ fn out_of_memory_is_reported_before_secondary_validation_errors() {
     assert_eq!(buffer.map(|b| b.size()).map_err(|e| e.to_string()), Ok(wgpu::COPY_BUFFER_ALIGNMENT));
 }
 
+/// Error scopes an early return drops pop last-pushed first, as wgpu requires: a buffer the
+/// device refused between the push and the pop (the GPU cull's `?`) panicked wgpu with
+/// "Mismatched pop_error_scope" and failed a save (#24983).
+#[test]
+fn error_scopes_dropped_by_an_early_return_pop_in_order() {
+    let Ok((_, device, _)) = open_headless(test_env::policy()) else { return };
+    let caller = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let refused = || -> Option<wgpu::Buffer> {
+        let _scopes = error_scopes(&device);
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE;
+        drop(device.create_buffer(&wgpu::BufferDescriptor { label: Some("refused"), size: 16, usage, mapped_at_creation: false }));
+        None
+    };
+    assert!(refused().is_none());
+    let error = popped(caller.pop());
+    assert!(error.is_none(), "the dropped scopes keep the error from the caller's: {error:?}");
+}
+
 /// [`buffer_write`]'s buffer holds what it was given, padded with zeros to whole words as
 /// [`buffer_init`]'s is, in the command buffers submitted after it.
 #[test]
