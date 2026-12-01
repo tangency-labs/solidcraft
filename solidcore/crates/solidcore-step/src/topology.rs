@@ -40,6 +40,7 @@
 //! a whole file is bounded (shared shells count each time a solid uses them).
 
 use crate::vec::Vec3Geom as _;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -262,7 +263,13 @@ pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
     read_solids_in(ex, Some(trims))
 }
 
+// Raw EDGE_CURVE endpoints are independent of the reader's units. Index
+// them once, lazily, for all bodies in an exchange. Exact coincidence is
+// still checked in each builder's own geometry context.
+type EdgePartners = OnceCell<HashMap<u64, Vec<u64>>>;
+
 fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+    let edge_partners = EdgePartners::new();
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
     solids.sort_unstable();
     let mut index = Index::new(ex);
@@ -296,7 +303,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
             (Reader::new(ex, c.units), c)
         });
         let context = *context;
-        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false) {
+        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners) {
             Ok(mut s) => {
                 s.product = index.product.get(&item).cloned();
                 if s.name.is_empty()
@@ -316,14 +323,14 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
 pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid_with`] with the faces `left_out` (file face entities: the ADVANCED_FACE or
@@ -333,7 +340,7 @@ pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims:
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new())
 }
 
 /// [`read_solid_with`] as a surface model of open shells (`sheet`) with every face: what a solid
@@ -342,7 +349,7 @@ pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, tri
 pub fn read_solid_as_sheets(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true)
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new())
 }
 
 /// The file face a refusal of the reader names first (its "face #id"), if it names one.
@@ -427,16 +434,17 @@ fn read_with<'a>(
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets)?;
+    let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
     let shortest = shortest_edge(&first.brep);
-    match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets) {
+    match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
         Ok(solid) if !fine_read_holds(&solid.brep, shortest) => {
             *budget = after;
@@ -477,10 +485,11 @@ fn read_at<'a>(
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
     sheets: bool,
+    edge_partners: &EdgePartners,
 ) -> R<Solid> {
     let e = entity(ex, item)?;
     let name = e.params().first().and_then(Param::as_str).unwrap_or("").to_string();
-    let mut b = Builder::new(ex, reader, tol, budget, trims);
+    let mut b = Builder::new(ex, reader, tol, budget, trims, edge_partners);
     b.asm.stated = stated.max(tol);
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
@@ -514,13 +523,14 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
     let mut out = Vec::new();
+    let edge_partners = EdgePartners::new();
     for s in shells {
         let (faces, flip) = shell_faces(ex, s)?;
         for f in faces {
             if out.len() >= MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
-            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims));
+            let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             let read = b.face(f, 0).and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
@@ -644,13 +654,19 @@ struct Builder<'b, 'a> {
     vertex_members: HashMap<u32, Vec<u64>>,
     /// Each vertex's VERTEX_POINT.
     vertex_step: HashMap<u32, u64>,
-    /// The other ends of the file's EDGE_CURVEs at each VERTEX_POINT (an edge's own two ends
-    /// are never joined), read at the first join.
-    edge_partners: Option<HashMap<u64, Vec<u64>>>,
+    /// The file's raw EDGE_CURVE partners, shared by all builders of this read.
+    edge_partners: &'b EdgePartners,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
-    fn new(ex: &'a Exchange, reader: &'b mut Reader<'a>, tol: f64, budget: &'b mut usize, trims: Option<&'b dyn Trims>) -> Self {
+    fn new(
+        ex: &'a Exchange,
+        reader: &'b mut Reader<'a>,
+        tol: f64,
+        budget: &'b mut usize,
+        trims: Option<&'b dyn Trims>,
+        edge_partners: &'b EdgePartners,
+    ) -> Self {
         Builder {
             ex,
             reader,
@@ -663,7 +679,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             vertex_parent: Vec::new(),
             vertex_members: HashMap::new(),
             vertex_step: HashMap::new(),
-            edge_partners: None,
+            edge_partners,
         }
     }
 
@@ -848,7 +864,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// set to one of `other`'s (both roots). An EDGE_CURVE whose two ends are at one point
     /// ([`Builder::at_one_point`]) does not count: its ends are one vertex, not apart.
     fn edge_between(&mut self, small: u32, other: u32) -> bool {
-        if self.edge_partners.is_none() {
+        let partners = self.edge_partners.get_or_init(|| {
             let ex = self.ex;
             let mut partners: HashMap<u64, Vec<u64>> = HashMap::new();
             for e in ex.entities.values() {
@@ -858,18 +874,19 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let p = e.params();
                 if let (Some(a), Some(z)) = (p.get(1).and_then(Param::as_ref_id), p.get(2).and_then(Param::as_ref_id))
                     && a != z
-                    && !self.at_one_point(a, z)
                 {
                     partners.entry(a).or_default().push(z);
                     partners.entry(z).or_default().push(a);
                 }
             }
-            self.edge_partners = Some(partners);
-        }
+            partners
+        });
         let mut ends = Vec::new();
         for id in self.member_ids(small) {
-            for p in self.edge_partners.as_ref().and_then(|m| m.get(&id)).into_iter().flatten() {
-                if let Some(&v) = self.vertex_ids.get(p) {
+            for p in partners.get(&id).into_iter().flatten() {
+                if let Some(&v) = self.vertex_ids.get(p)
+                    && !self.at_one_point(id, *p)
+                {
                     ends.push(v);
                 }
             }

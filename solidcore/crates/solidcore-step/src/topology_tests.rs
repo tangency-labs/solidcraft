@@ -352,6 +352,53 @@ fn a_corner_written_as_two_vertices_at_one_point_is_one_vertex() {
     faces_away(&s.brep, 0, |_| [5.0, 10.0, 15.0]);
 }
 
+/// The whole-file scan is lazy and shared even when separate readers build
+/// different bodies. A box with a duplicate corner still has eight vertices.
+#[test]
+fn edge_partners_are_indexed_once_for_multiple_bodies() {
+    let mut w = W::default();
+    let mut items = Vec::new();
+    for i in 0..3 {
+        let x = 20.0 * f64::from(i);
+        let faces =
+            box_faces(&mut w, [x, 0.0, 0.0], [x + 10.0, 20.0, 30.0], BoxStyle { dup_vertex: Some(0.0), ..Default::default() }, &mut |_, _| {
+                Vec::new()
+            });
+        let shell = closed_shell(&mut w, &faces);
+        items.push(w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})")));
+    }
+    let ex = w.file(&items);
+    let edge_partners = EdgePartners::new();
+    let context = units::Context::default();
+    let mut budget = MAX_FILE_FACES;
+    assert!(edge_partners.get().is_none());
+
+    let mut first = None;
+    for item in items {
+        let mut reader = Reader::new(&ex, context.units);
+        let solid = read_with(&ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &edge_partners).unwrap();
+        assert!(!solid.sheet);
+        assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
+        solidcore_ops::record_check::validate(&solid.brep).unwrap();
+        solidcore_ops::record_check::agreement(&solid.brep).unwrap();
+
+        let partners = edge_partners.get().expect("duplicate corner initializes the index");
+        // Each of the 36 authored edges has two distinct endpoint IDs.
+        assert_eq!(partners.values().map(Vec::len).sum::<usize>(), 72);
+        if let Some(index) = first {
+            assert!(std::ptr::eq(index, partners));
+        } else {
+            first = Some(partners);
+        }
+    }
+    let all = read_solids(&ex);
+    assert!(all.failures.is_empty(), "{:?}", all.failures);
+    assert_eq!(all.solids.len(), 3);
+    for solid in all.solids {
+        assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
+    }
+}
+
 /// Two vertices that really are apart (1 mm, against tolerances of 1e-7 mm) are never one: the
 /// loop stays open and the solid is refused naming it, as before vertices could join.
 #[test]
@@ -366,7 +413,8 @@ fn a_loop_whose_ends_are_apart_is_still_refused() {
 fn with_builder<T>(ex: &p21::Exchange, f: impl FnOnce(&mut Builder<'_, '_>) -> T) -> T {
     let mut reader = crate::read::Reader::new(ex, crate::read::Units::default());
     let mut budget = MAX_FILE_FACES;
-    let mut b = Builder::new(ex, &mut reader, 1e-7, &mut budget, None);
+    let edge_partners = EdgePartners::new();
+    let mut b = Builder::new(ex, &mut reader, 1e-7, &mut budget, None, &edge_partners);
     f(&mut b)
 }
 
