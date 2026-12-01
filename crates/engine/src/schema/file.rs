@@ -342,6 +342,18 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// STL, 3MF and STEP only: true applies the active setup's manufacturing intent on the file's
+    /// own copy of the bodies, as `intent.setup.export` does (a print bridge's floor is written as
+    /// its own solid beside its body). The file then matches what the view shows with "Show
+    /// manufacturing intent" on. A design with no active setup is written plain. Refused for the
+    /// other formats and with `writer: cadmpeg`. Default: false, the plain design.
+    #[serde(default)]
+    pub manufacturing_intent: Option<bool>,
+    /// With `manufacturing_intent`: true writes the file without the items whose face is gone
+    /// (they are named in the warnings); false stops the export with an error naming each.
+    /// Default: false.
+    #[serde(default)]
+    pub export_anyway: Option<bool>,
     /// URDF only: write motion links as `<mimic>`. Default: false, each joint free.
     #[serde(default)]
     pub mimic: Option<bool>,
@@ -502,6 +514,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
+            manufacturing_intent: None,
+            export_anyway: None,
             hierarchy: None,
             solids: None,
             physics: None,
@@ -572,6 +586,13 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse("`exact_brep` must be true or false")),
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
+        out.manufacturing_intent = flag::<D::Error>(&m, "manufacturing_intent")?;
+        out.export_anyway = flag::<D::Error>(&m, "export_anyway")?;
+        if out.manufacturing_intent == Some(true)
+            && !matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Step)
+        {
+            return Err(refuse("`manufacturing_intent` is for STL, 3MF and STEP: other formats take no intent"));
+        }
         if format == Format::Mjcf {
             // MJCF has no keys of its own; `quality` and `objects` are not read.
             return Ok(out);

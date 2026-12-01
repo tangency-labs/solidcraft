@@ -2754,8 +2754,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 let Some(path) = path else { return };
                 let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
                 crate::toolbar::with_export_writer(app, &path, &mut params);
-                if let Ok(result) = app.run("file.export", params) {
+                crate::export_intent::with_export_intent(app, &path, &mut params);
+                if let Ok(result) = app.run("file.export", params.clone()) {
                     crate::toolbar::exported(app, &path, &result);
+                    crate::export_intent::noted(app, &params);
                 }
             });
         }

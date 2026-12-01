@@ -25,7 +25,19 @@ fn with_box(level: ParamCheck) -> Session {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<SaveMeshParams>(),
-        &["ascii", "bodies", "format", "lay_on_print_faces", "objects", "path", "quality", "single_instance", "slicer"],
+        &[
+            "ascii",
+            "bodies",
+            "export_anyway",
+            "format",
+            "lay_on_print_faces",
+            "manufacturing_intent",
+            "objects",
+            "path",
+            "quality",
+            "single_instance",
+            "slicer",
+        ],
     );
     // `path` is the key the handler refuses when it is left out: required in the schema, optional in the type.
     let schema = input_schema_for::<SaveMeshParams>();

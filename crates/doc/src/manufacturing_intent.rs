@@ -4,8 +4,9 @@
 //! its timeline or its B-rep. A design has *setups*: each names a process (none, FDM, CNC), what
 //! it is for (the whole design or one body) and the process's profile (for FDM the layer height,
 //! print direction, line width and minimum wall). One setup is active: the view draws its intent.
-//! File > Export always writes the nominal design; exporting *from a setup* applies that
-//! setup's intent to the export's own copy. The same part can mean different things in different
+//! File > Export applies the active setup's intent to the export's own copy exactly when the view
+//! shows it (else it writes the plain design); exporting *from a setup* always applies that
+//! setup's intent. The same part can mean different things in different
 //! processes.
 //!
 //! The document holds only data here: the setups, the active one, and the items. The

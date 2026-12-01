@@ -74,6 +74,8 @@ pub(super) struct Send<'a> {
     pub copy: Option<Copy>,
     pub single_instance: bool,
     pub wait: Wait,
+    /// The active setup's manufacturing intent on the sent file's copy, when asked for.
+    pub intent: super::IntentOpt,
 }
 
 fn format_name(f: Format) -> &'static str {
@@ -95,7 +97,7 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
         return Err(bad(r.cmd, format!("{} does not take {}", target.name, format_name(r.format))));
     }
     let mut out = match r.dest {
-        Dest::Path(path) => export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality)?,
+        Dest::Path(path) => export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, r.intent)?,
         Dest::Folder => write_in_folder(s, &r)?,
     };
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -106,7 +108,7 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
 /// Write the bodies into the slicer folder.
 fn write_in_folder(s: &mut Session, r: &Send<'_>) -> Result<Value> {
     use crate::slicer_files;
-    let Exported { bytes, ext, fell_back, bodies, laid } = export_bodies(s, r.cmd, &r.bodies, r.format)?;
+    let Exported { bytes, ext, fell_back, bodies, laid } = export_bodies(s, r.cmd, &r.bodies, r.format, r.intent)?;
     if let Some(copy) = &r.copy {
         // The file the user keeps: named after the design, in their folder, and the slicer opens it.
         let stem = slicer_files::copy_stem(&s.doc.name);

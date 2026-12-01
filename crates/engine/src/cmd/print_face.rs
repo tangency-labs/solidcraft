@@ -137,7 +137,20 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
 /// Lay the bodies of `state` named in `bodies` (all of them when it is empty) on their print faces.
 /// A body that is one of several parts of a 3MF object (`parts`, `objects: component`) stays as it
 /// lies, so the object keeps its shape: turning one part on its own would pull it out of the rest.
+#[cfg(test)]
 pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)]) -> Laid {
+    lay_on_print_faces_with(s, state, bodies, parts, &[])
+}
+
+/// [`lay_on_print_faces`] where each `(added, host)` body an export added (a manufacturing
+/// intent's floor) moves with its host, so the two stay together.
+pub(super) fn lay_on_print_faces_with(
+    s: &Session,
+    state: &mut ModelState,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    hosts: &[(String, String)],
+) -> Laid {
     let mut laid = Laid::default();
     let mut moves = Vec::new();
     for (i, b) in state.bodies.iter().enumerate() {
@@ -166,6 +179,13 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
             }
         };
         moves.push((i, bed_matrix(face, centre)));
+    }
+    // What an export added to a body moves with it.
+    for (added, host) in hosts {
+        let host_move = state.bodies.iter().position(|b| &b.name == host).and_then(|h| moves.iter().find(|(i, _)| *i == h).map(|(_, m)| *m));
+        if let (Some(m), Some(i)) = (host_move, state.bodies.iter().position(|b| &b.name == added)) {
+            moves.push((i, m));
+        }
     }
     for (i, m) in moves {
         let Some(b) = state.bodies.get_mut(i) else { continue };

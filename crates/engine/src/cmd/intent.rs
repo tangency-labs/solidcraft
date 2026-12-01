@@ -2,8 +2,10 @@
 //! apart from the features, so no body ever changes. The design has setups (a process, what it
 //! covers and the process's profile each; none by default), one of them active, and items of
 //! registered kinds (print bridges first, see [`crate::intent`]). The view draws the active
-//! setup's intent as an overlay. File > Export and every other export write the nominal design;
-//! exporting *from a setup* applies its intent to the export's own copy of the bodies.
+//! setup's intent as an overlay. Exporting *from a setup* applies its intent to the export's own
+//! copy of the bodies; File > Export (`file.export`, `file.save_mesh`, `file.send_to_slicer`) does
+//! the same for the active setup when asked with `manufacturing_intent: true`, which the app
+//! passes when the view shows the intent, and writes the plain design otherwise.
 //!
 //! - `intent.setup.add`, `intent.setup.set`, `intent.setup.remove`, `intent.setup.activate`: the setups.
 //! - `intent.setup.export`: the design prepared for a setup, in STL, 3MF or STEP.
@@ -25,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("print_face")
         .contract(&SETUP_ADD_CONTRACT)
         .output(crate::schema::output_schema_for::<SetupResult>)
-        .params("name; process: none | fdm | cnc; body?: name (the setup is for that body; default the whole design); direction?: [x, y, z] (FDM: the layers stack along it, up when printing; any non-zero length; default +Z); layer_height?: mm, 0.01 to 5 (FDM, default 0.2); line_width?: mm, 0.05 to 5 (FDM, default 0.45); min_wall?: mm, 0 to 100 (FDM, default 0.8; 0 is off); activate?: bool (default: only when no setup is active) → {setup, setups}: a way the design is made. A design can have several (a part printed and machined, two printers). The first becomes the active setup, which the view shows. File > Export always writes the nominal design; export from the setup with intent.setup.export. Saved in the design; the model never changes. Undoable"),
+        .params("name; process: none | fdm | cnc; body?: name (the setup is for that body; default the whole design); direction?: [x, y, z] (FDM: the layers stack along it, up when printing; any non-zero length; default +Z); layer_height?: mm, 0.01 to 5 (FDM, default 0.2); line_width?: mm, 0.05 to 5 (FDM, default 0.45); min_wall?: mm, 0 to 100 (FDM, default 0.8; 0 is off); activate?: bool (default: only when no setup is active) → {setup, setups}: a way the design is made. A design can have several (a part printed and machined, two printers). The first becomes the active setup, which the view shows. File > Export writes the active setup's intent when the view shows it (file.export's manufacturing_intent); intent.setup.export always applies its own setup. Saved in the design; the model never changes. Undoable"),
     CommandSpec::new("intent.setup.set", "Change Manufacturing Setup", crate::checked!("intent.setup.set", setup_set))
         .icon("print_face")
         .contract(&SETUP_SET_CONTRACT)
@@ -46,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SETUP_EXPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<SetupExportResult>)
-        .params("setup?: id or name (default the active one); path; format?: stl | stla | 3mf | step (default from the extension: .stl, .3mf, .step, .stp); bodies?: [names] (default the bodies the setup covers); export_anyway?: bool → {path, bytes, setup, applied, skipped: [{kind, body, target, reason}], detached: [...], warnings}: the nominal bodies with the setup's intent applied on the file's own copy, in any of these formats, STEP included (FDM: print bridges). The design and model never change. Items the kernel would not keep valid are left out alone (skipped, with the reason) and the rest applies; the profile's minimum wall is not checked yet because the kernel has no thickness check, and bridges only add material. A detached item (its face is gone) stops the export with an error naming each, unless export_anyway: true, which leaves them out and lists them in `detached`. File > Export and every other export write the design without any intent"),
+        .params("setup?: id or name (default the active one); path; format?: stl | stla | 3mf | step (default from the extension: .stl, .3mf, .step, .stp); bodies?: [names] (default the bodies the setup covers); export_anyway?: bool → {path, bytes, setup, applied, skipped: [{kind, body, target, reason}], detached: [...], warnings}: the nominal bodies with the setup's intent applied on the file's own copy, in any of these formats, STEP included (FDM: print bridges). The design and model never change. Items the kernel would not keep valid are left out alone (skipped, with the reason) and the rest applies; the profile's minimum wall is not checked yet because the kernel has no thickness check, and bridges only add material. A detached item (its face is gone) stops the export with an error naming each, unless export_anyway: true, which leaves them out and lists them in `detached`. file.export, file.save_mesh and file.send_to_slicer apply the active setup's intent the same way (one code path) when asked with manufacturing_intent: true, and write the plain design otherwise"),
     CommandSpec::new("intent.list", "List Manufacturing Intent", crate::checked!("intent.list", list))
         .icon("print_face")
         .noundo()
@@ -271,6 +273,116 @@ fn left_out(kind: &str, body: &str, target: &[String], reason: &str) -> LeftOut 
     LeftOut { kind: kind.to_string(), body: body.to_string(), target: target.to_vec(), reason: reason.to_string() }
 }
 
+/// What applying a setup's intent to an export's own copy found and did.
+pub(crate) struct Applied {
+    pub entries: Vec<Entry>,
+    /// The bodies the setup covers (and that were asked for), as the model shows them.
+    pub covered: Vec<String>,
+    pub added: intent::Added,
+    /// The items whose face is gone; with `anyway` they are left out and listed here.
+    pub detached: Vec<LeftOut>,
+}
+
+/// The one place a setup's intent is applied to an export's copy, shared by `intent.setup.export`
+/// and the exporters' `manufacturing_intent` option: the bodies the setup covers among `named`
+/// (all when empty), the detached items (they stop the export unless `anyway`), and each item
+/// added to `state` or refused alone. `require_covered`: an error when the setup covers none of
+/// the bodies asked for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_setup(
+    s: &Session,
+    cmd: &str,
+    setup: &IntentSetup,
+    world: &ModelState,
+    state: &mut ModelState,
+    format: solidcraft_io::Format,
+    named: &[String],
+    anyway: bool,
+    require_covered: bool,
+) -> Result<Applied> {
+    for name in named {
+        if world.body(name).is_none() {
+            return Err(bad(cmd, format!("no body `{name}`")));
+        }
+    }
+    let covered: Vec<String> = world
+        .bodies
+        .iter()
+        .filter(|b| setup.target.includes(b.definition_name()) && (named.is_empty() || named.contains(&b.name)))
+        .map(|b| b.name.clone())
+        .collect();
+    if covered.is_empty() && require_covered {
+        return Err(bad(cmd, "the setup covers none of the bodies asked for"));
+    }
+    let entries = intent::report(&s.doc, world, setup, None).map_err(|e| bad(cmd, e))?;
+    let detached: Vec<LeftOut> = intent::detached(&entries)
+        .into_iter()
+        .map(|e| left_out(&e.kind, &e.body, &e.target, "the item's face is gone: no rule finds its thing any more"))
+        .collect();
+    if !detached.is_empty() && !anyway {
+        let names: Vec<String> =
+            detached.iter().map(|d| format!("`{}` at `{}` on `{}`", d.kind, d.target.first().map_or("", String::as_str), d.body)).collect();
+        return Err(bad(
+            cmd,
+            format!(
+                "nothing was written: {} detached item(s) no longer find their face: {}; pass export_anyway: true to write the file without them",
+                names.len(),
+                names.join(", ")
+            ),
+        ));
+    }
+    let added = intent::apply_on_copy(&s.doc, state, &covered, format, setup).map_err(|e| bad(cmd, e))?;
+    Ok(Applied { entries, covered, added, detached })
+}
+
+/// What an exporter's `manufacturing_intent` did to its copy.
+#[derive(Default)]
+pub(crate) struct ExportIntent {
+    /// What was left out, refused or noted, for the reply's warnings.
+    pub warnings: Vec<String>,
+    /// Each added body with its host, so laying bodies on their print faces moves them together.
+    pub hosts: Vec<(String, String)>,
+}
+
+/// `manufacturing_intent` and `export_anyway` as the exporters read them. `true` is for the
+/// formats that carry geometry a printer or a machine reads: STL, 3MF and STEP.
+pub(crate) fn export_flags(cmd: &str, p: &Value, format: solidcraft_io::Format) -> Result<(bool, bool)> {
+    use solidcraft_io::Format;
+    let flag = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+    };
+    let (on, anyway) = (flag("manufacturing_intent")?, flag("export_anyway")?);
+    if on && !matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Step) {
+        return Err(bad(cmd, "`manufacturing_intent` is for STL, 3MF and STEP: other formats take no intent"));
+    }
+    Ok((on, anyway))
+}
+
+/// Apply the active setup's intent to an exporter's copy when `on`. With no active setup (or one
+/// with no process) the export is plain. `bodies` is the list the file will hold: empty means every
+/// body, so it is filled in before the added bodies join it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_export(
+    s: &Session,
+    cmd: &str,
+    on: bool,
+    anyway: bool,
+    world: &ModelState,
+    state: &mut ModelState,
+    format: solidcraft_io::Format,
+    bodies: &mut Vec<String>,
+) -> Result<ExportIntent> {
+    let Some(setup) = s.doc.active_setup().filter(|x| on && !x.process.is_none()).cloned() else { return Ok(ExportIntent::default()) };
+    let Applied { added, .. } = apply_setup(s, cmd, &setup, world, state, format, &*bodies, anyway, false)?;
+    if !added.names.is_empty() && bodies.is_empty() {
+        *bodies = world.bodies.iter().map(|b| b.name.clone()).collect();
+    }
+    bodies.extend(added.names.iter().cloned());
+    Ok(ExportIntent { warnings: added.warnings, hosts: added.hosts })
+}
+
 fn setup_export(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_io::Format;
     let cmd = "intent.setup.export";
@@ -301,42 +413,10 @@ fn setup_export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`export_anyway` must be true or false")),
     };
     let named = string_list(cmd, p, "bodies")?;
-    let world = s.world_state()?;
-    for name in &named {
-        if world.body(name).is_none() {
-            return Err(bad(cmd, format!("no body `{name}`")));
-        }
-    }
-    // The bodies the setup covers (and that were asked for), as the model shows them.
-    let covered: Vec<String> = world
-        .bodies
-        .iter()
-        .filter(|b| setup.target.includes(b.definition_name()) && (named.is_empty() || named.contains(&b.name)))
-        .map(|b| b.name.clone())
-        .collect();
-    if covered.is_empty() {
-        return Err(bad(cmd, "the setup covers none of the bodies asked for"));
-    }
-    let entries = intent::report(&s.doc, &world, &setup, None).map_err(|e| bad(cmd, e))?;
-    let detached: Vec<LeftOut> = intent::detached(&entries)
-        .into_iter()
-        .map(|e| left_out(&e.kind, &e.body, &e.target, "the item's face is gone: no rule finds its thing any more"))
-        .collect();
-    if !detached.is_empty() && !anyway {
-        let names: Vec<String> =
-            detached.iter().map(|d| format!("`{}` at `{}` on `{}`", d.kind, d.target.first().map_or("", String::as_str), d.body)).collect();
-        return Err(bad(
-            cmd,
-            format!(
-                "nothing was written: {} detached item(s) no longer find their face: {}; pass export_anyway: true to write the file without them",
-                names.len(),
-                names.join(", ")
-            ),
-        ));
-    }
     solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let world = s.world_state()?;
     let mut state = s.doc.painted(&world);
-    let added = intent::apply_on_copy(&s.doc, &mut state, &covered, format, &setup).map_err(|e| bad(cmd, e))?;
+    let Applied { entries, covered, added, detached } = apply_setup(s, cmd, &setup, &world, &mut state, format, &named, anyway, true)?;
     let mut listed = covered.clone();
     listed.extend(added.names.iter().cloned());
     let name = std::path::Path::new(&path)

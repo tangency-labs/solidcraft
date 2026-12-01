@@ -259,7 +259,7 @@ fn a_setup_export_adds_a_layer_thick_disc_and_file_export_never_does() {
     let mut s = plate(true);
     floor_style(&mut s, [19.0, 15.0, 4.0]);
     run(&mut s, "intent.setup.set", json!({"layer_height": 0.25}));
-    // File > Export writes the nominal design, whatever the setups say.
+    // File > Export writes the plain design unless it is asked for the intent.
     assert_eq!(plain_objects(&mut s, dir.path(), "plain.3mf"), 1);
     // From the setup the file holds the plate and the disc, and the reply says what it did.
     let r = from_setup(&mut s, dir.path(), "with.3mf", json!({}));
@@ -288,7 +288,7 @@ fn a_setup_export_adds_a_layer_thick_disc_and_file_export_never_does() {
     run(&mut untouched, "file.export_step", json!({"path": reference.to_string_lossy()}));
     let count = |p: &std::path::Path, what: &str| std::fs::read_to_string(p).unwrap_or_default().matches(what).count();
     for what in ["ADVANCED_FACE", "MANIFOLD_SOLID_BREP", "CYLINDRICAL_SURFACE"] {
-        assert_eq!(count(&plain_step, what), count(&reference, what), "{what}: File > Export is nominal");
+        assert_eq!(count(&plain_step, what), count(&reference, what), "{what}: File > Export is plain by default");
     }
     assert!(count(&setup_step, "MANIFOLD_SOLID_BREP") > count(&plain_step, "MANIFOLD_SOLID_BREP"), "the setup's STEP holds the floor");
     // The option that used to switch it is gone, and so is the mode.
@@ -296,15 +296,19 @@ fn a_setup_export_adds_a_layer_thick_disc_and_file_export_never_does() {
 }
 
 #[test]
-fn file_export_and_save_as_mesh_write_the_nominal_design_with_setups_active() {
+fn file_export_and_save_as_mesh_are_plain_unless_asked_for_the_intent() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let mut s = plate(true);
     floor_style(&mut s, [19.0, 15.0, 4.0]);
     assert_eq!(s.doc.fabrication_mode(), FabricationMode::Fdm, "an FDM setup is active and the step needs a floor");
+    // Without the option (and with it false) no screen, no surprise: the plain design.
     assert_eq!(plain_objects(&mut s, dir.path(), "export.3mf"), 1);
     let path = dir.path().join("file-export.3mf");
     run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
     assert_eq!(objects(&path).len(), 1);
+    let off = dir.path().join("off.3mf");
+    run(&mut s, "file.export", json!({"path": off.to_string_lossy(), "manufacturing_intent": false}));
+    assert_eq!(objects(&off).len(), 1);
     let saved = dir.path().join("saved.3mf");
     run(&mut s, "file.save_mesh", json!({"path": saved.to_string_lossy(), "format": "3mf"}));
     assert_eq!(objects(&saved).len(), 1);
@@ -313,8 +317,106 @@ fn file_export_and_save_as_mesh_write_the_nominal_design_with_setups_active() {
     run(&mut s, "file.export_stl", json!({"path": stl.to_string_lossy(), "ascii": true}));
     run(&mut plate(true), "file.export_stl", json!({"path": nominal.to_string_lossy(), "ascii": true}));
     assert_eq!(facets(&stl), facets(&nominal));
-    // Send to App has no hook for a setup, so it stays nominal as well.
-    assert_eq!(plain_objects(&mut s, dir.path(), "send-like.3mf"), 1);
+}
+
+#[test]
+fn file_export_with_manufacturing_intent_matches_the_setup_export_and_the_screen() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    run(&mut s, "intent.setup.set", json!({"layer_height": 0.25}));
+    // With the option: the plate and its floor, the floor between z = 4 and 4.25 (as intent.setup.export writes it).
+    let with = dir.path().join("with.3mf");
+    run(&mut s, "file.export", json!({"path": with.to_string_lossy(), "manufacturing_intent": true}));
+    let objs = objects(&with);
+    assert_eq!(objs.len(), 2, "plate and floor");
+    let floor = objs.iter().find(|zs| zs.iter().all(|z| *z >= 4. - 1e-6 && *z <= 4.25 + 1e-6)).expect("the floor");
+    let (lo, hi) = floor.iter().fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(*z), h.max(*z)));
+    assert!(near(lo, 4.) && near(hi, 4.25), "{lo} {hi}");
+    let again = dir.path().join("again.3mf");
+    run(&mut s, "intent.setup.export", json!({"path": again.to_string_lossy()}));
+    assert_eq!(objects(&again).len(), objs.len(), "the same code path as the setup's export");
+    // Save As Mesh and an STL and a STEP take it too; the design never holds the floor.
+    let saved = dir.path().join("saved.3mf");
+    run(&mut s, "file.save_mesh", json!({"path": saved.to_string_lossy(), "format": "3mf", "manufacturing_intent": true}));
+    assert_eq!(objects(&saved).len(), 2);
+    let facets = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default().matches("facet normal").count();
+    let (stl, plain) = (dir.path().join("with.stl"), dir.path().join("plain.stl"));
+    run(&mut s, "file.export", json!({"path": stl.to_string_lossy(), "format": "stla", "manufacturing_intent": true}));
+    run(&mut s, "file.export", json!({"path": plain.to_string_lossy(), "format": "stla"}));
+    assert!(facets(&stl) > facets(&plain), "{} {}", facets(&stl), facets(&plain));
+    let (step, plain_step) = (dir.path().join("with.step"), dir.path().join("plain.step"));
+    run(&mut s, "file.export", json!({"path": step.to_string_lossy(), "manufacturing_intent": true}));
+    run(&mut s, "file.export", json!({"path": plain_step.to_string_lossy()}));
+    let solids = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default().matches("MANIFOLD_SOLID_BREP").count();
+    assert!(solids(&step) > solids(&plain_step), "the STEP holds the floor too");
+    assert_eq!(s.model.state().bodies.len(), 1);
+    // Only the bodies asked for are written, and the floor of a body that is left out is too.
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 60, 0], "operation": "new", "body_name": "Spare"}));
+    let spare = dir.path().join("spare.3mf");
+    run(&mut s, "file.export", json!({"path": spare.to_string_lossy(), "manufacturing_intent": true, "bodies": ["Spare"]}));
+    assert_eq!(objects(&spare).len(), 1);
+    let all = dir.path().join("all.3mf");
+    run(&mut s, "file.export", json!({"path": all.to_string_lossy(), "manufacturing_intent": true}));
+    assert_eq!(objects(&all).len(), 3, "plate, floor and spare");
+    // Other formats take no intent and say so; a non-boolean is refused.
+    let obj = dir.path().join("x.obj");
+    let e = s.execute("file.export", &json!({"path": obj.to_string_lossy(), "manufacturing_intent": true})).unwrap_err().to_string();
+    assert!(e.contains("manufacturing_intent") && e.contains("STL, 3MF and STEP"), "{e}");
+    assert!(s.execute("file.export", &json!({"path": with.to_string_lossy(), "manufacturing_intent": "yes"})).is_err());
+}
+
+#[test]
+fn file_export_with_manufacturing_intent_and_no_active_setup_is_plain() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    run(&mut s, "intent.setup.activate", json!({}));
+    assert!(s.doc.active_setup().is_none());
+    let path = dir.path().join("none.3mf");
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "manufacturing_intent": true}));
+    assert_eq!(objects(&path).len(), 1, "no active setup: the plain design, not an error");
+    let saved = dir.path().join("none-saved.3mf");
+    run(&mut s, "file.save_mesh", json!({"path": saved.to_string_lossy(), "format": "3mf", "manufacturing_intent": true}));
+    assert_eq!(objects(&saved).len(), 1);
+}
+
+#[test]
+fn a_detached_item_stops_file_export_with_the_intent_unless_export_anyway() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "corner": [10, 10, 0], "operation": "join"}));
+    let blocked = dir.path().join("blocked.3mf");
+    let e = s.execute("file.export", &json!({"path": blocked.to_string_lossy(), "manufacturing_intent": true})).unwrap_err().to_string();
+    assert!(e.contains("detached") && e.contains("print_bridge") && e.contains("bore:side"), "the report names the item: {e}");
+    assert!(!blocked.exists(), "nothing was written");
+    let e = s.execute("file.save_mesh", &json!({"path": blocked.to_string_lossy(), "format": "3mf", "manufacturing_intent": true})).unwrap_err();
+    assert!(e.to_string().contains("detached"), "{e}");
+    // The plain design is not blocked by it.
+    let plain = dir.path().join("plain.3mf");
+    run(&mut s, "file.export", json!({"path": plain.to_string_lossy()}));
+    assert_eq!(objects(&plain).len(), 1);
+    // Told to go on, the file is written without the item.
+    let anyway = dir.path().join("anyway.3mf");
+    run(&mut s, "file.export", json!({"path": anyway.to_string_lossy(), "manufacturing_intent": true, "export_anyway": true}));
+    assert_eq!(objects(&anyway).len(), 1);
+}
+
+#[test]
+fn a_file_laid_on_its_print_face_carries_the_floor_with_its_plate() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    // The top face is the print face: laying turns the plate over (z becomes 10 - z), floor and all.
+    run(&mut s, "body.print_face", json!({"body": "Plate", "point": [5.0, 5.0, 10.0]}));
+    let path = dir.path().join("laid.3mf");
+    run(&mut s, "file.save_mesh", json!({"path": path.to_string_lossy(), "format": "3mf", "lay_on_print_faces": true, "manufacturing_intent": true}));
+    let objs = objects(&path);
+    assert_eq!(objs.len(), 2, "plate and floor");
+    let floor = objs.iter().find(|zs| zs.iter().all(|z| *z > 5.0)).expect("the floor moved with its plate");
+    let (lo, hi) = floor.iter().fold((f64::MAX, f64::MIN), |(l, h), z| (l.min(*z), h.max(*z)));
+    assert!(near(lo, 5.8) && near(hi, 6.0), "{lo} {hi}");
 }
 
 #[test]
@@ -405,7 +507,7 @@ fn a_setups_process_decides_what_is_found_and_the_choices_outlive_a_change_of_pr
     run(&mut s, "intent.setup.activate", json!({"setup": "FDM"}));
     floor_style(&mut s, [19.0, 15.0, 4.0]);
     assert_eq!(setup_objects(&mut s, dir.path(), "fdm.3mf", json!({})), 2);
-    assert_eq!(plain_objects(&mut s, dir.path(), "fdm-plain.3mf"), 1, "File > Export is nominal");
+    assert_eq!(plain_objects(&mut s, dir.path(), "fdm-plain.3mf"), 1, "File > Export is plain by default");
     // CNC has no print bridge: the file is the plate alone, and the choices made are kept.
     run(&mut s, "intent.set", json!({"body": "Plate", "point": [19.0, 15.0, 4.0], "state": "on"}));
     run(&mut s, "intent.setup.set", json!({"process": "cnc"}));

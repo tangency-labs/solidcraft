@@ -11,7 +11,7 @@
 //! along its edges, depth-tested against the model so the plate hides it where it is in front),
 //! and an item set to Off is a dashed ring outline (`overlay`). Nothing is added to the model:
 //! an overlay is no geometry, so it is never picked, snapped to, measured or sectioned, and an
-//! export from a setup adds the intent to its own copy (a plain export writes the nominal design). Each change is a command (`intent.set`), so it
+//! an export adds the intent to its own copy (from a setup, or File > Export while the view shows it). Each change is a command (`intent.set`), so it
 //! undoes.
 use std::cell::RefCell;
 use std::rc::Rc;

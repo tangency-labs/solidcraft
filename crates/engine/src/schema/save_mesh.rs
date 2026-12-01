@@ -79,6 +79,17 @@ pub struct SaveMeshKeys {
     /// this says. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// True applies the active setup's manufacturing intent on the saved file's own copy of the
+    /// bodies, as `intent.setup.export` does (a print bridge's floor is written as its own solid
+    /// beside its body), so the file matches what the view shows with "Show manufacturing intent"
+    /// on. A design with no active setup is saved plain. Also applies to a file sent to `slicer`.
+    /// Default: false, the plain design.
+    #[serde(default)]
+    pub manufacturing_intent: Option<bool>,
+    /// With `manufacturing_intent`: true saves the file without the items whose face is gone
+    /// (they are named in the warnings); false stops with an error naming each. Default: false.
+    #[serde(default)]
+    pub export_anyway: Option<bool>,
 }
 
 /// Leaves out the keys the handler never reads for this call: `ascii` unless `format` is `stl`,

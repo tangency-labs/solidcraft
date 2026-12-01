@@ -28,7 +28,7 @@ pub(super) struct Exported {
 /// Export the bodies (the selected ones when none are named), each laid on its print face (a STEP
 /// file too: the bodies are turned before they are written). A 3MF that can't be written is
 /// written as an STL, and `fell_back` says so.
-pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format) -> Result<Exported> {
+pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format, ix: super::IntentOpt) -> Result<Exported> {
     let mut bodies = named.to_vec();
     if bodies.is_empty() {
         bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
@@ -36,11 +36,16 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
     if bodies.is_empty() {
         return Err(bad(cmd, "select the bodies to send, or give `bodies`"));
     }
-    let mut doc = s.doc.painted(&*s.world_state()?);
-    let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &[]);
+    let world = s.world_state()?;
+    let mut doc = s.doc.painted(&world);
+    // The bodies asked for; `listed` also holds what the intent added to the copy.
+    let mut listed = bodies.clone();
+    let note = super::intent::for_export(s, cmd, ix.on, ix.anyway, &world, &mut doc, format, &mut listed)?;
+    let mut laid = super::print_face::lay_on_print_faces_with(s, &mut doc, &listed, &[], &note.hosts);
+    laid.warnings.extend(note.warnings);
     // What meshing the bodies reported goes with the print-face warnings.
     let write = |format| {
-        solidcraft_io::export_with_parts_noted(&doc, &bodies, &[], format, &s.doc.name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)
+        solidcraft_io::export_with_parts_noted(&doc, &listed, &[], format, &s.doc.name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)
     };
     let mut fell_back = false;
     let ((bytes, notes), ext) = match (format, write(format)) {
@@ -75,7 +80,7 @@ pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
     if !bool_(p, "consent").unwrap_or(false) {
         return Err(bad(cmd, "this uploads the model to Printables' servers: ask the user, then pass `consent: true`"));
     }
-    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &string_list(cmd, p, "bodies")?, format)?;
+    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &string_list(cmd, p, "bodies")?, format, super::IntentOpt::default())?;
     if bytes.len() > MAX_BYTES {
         let mb = bytes.len().div_ceil(1_000_000);
         return Err(bad(cmd, format!("the model is {mb} MB and EasyPrint takes {} MB at most: send fewer bodies", MAX_BYTES / 1_000_000)));

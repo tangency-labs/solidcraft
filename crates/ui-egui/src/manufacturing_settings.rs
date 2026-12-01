@@ -5,8 +5,9 @@
 //! OK applies the edits and the choice of the active setup (`intent.setup.set` and
 //! `intent.setup.activate`, each an undo step); Cancel and the close button change nothing.
 //! Adding, removing and exporting from a setup are actions that run at once
-//! (`intent.setup.add`, `intent.setup.remove`, `intent.setup.export`). File > Export always
-//! writes the nominal design: the intent goes only into a file exported from a setup.
+//! (`intent.setup.add`, `intent.setup.remove`, `intent.setup.export`). Export from setup always
+//! applies its setup; File > Export includes the active setup's intent only while the view shows
+//! it (`export_intent`).
 
 use serde_json::json;
 use solidcraft_engine::doc::{FabricationMode, IntentSetup, SetupTarget};
