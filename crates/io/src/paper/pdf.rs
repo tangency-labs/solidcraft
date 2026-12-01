@@ -46,13 +46,13 @@ use std::io::Write as _;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::{Date, Filter, Name, Pdf, Rect, Ref, TextStr};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{
     Clip, Grid, GridDashes, GridGroup, GridItem, GridPath, GridPoint, GridReport, Group, Item, ObjectKind, Picture, Pictures, Piece, Prepared,
 };
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use self::text::{PageFonts, RunText, TextBook};
 use super::TEN_NANOMETRES;

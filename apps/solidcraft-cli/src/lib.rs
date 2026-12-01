@@ -247,6 +247,19 @@ pub fn install_kernel() -> Option<&'static str> {
     solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
 }
 
+/// After a run with another kernel registered: every fallback to solidcore it made, and the
+/// records of held bodies read, so no operation ran on solidcore unseen.
+fn report_kernel(kernel: &str) {
+    let fallbacks = solidcraft_engine::kernel::held_kernel::fallbacks();
+    let total: u64 = fallbacks.iter().map(|(_, n)| n).sum();
+    solidcraft_engine::note!("kernel {kernel}: {total} fallback(s) to solidcore");
+    for (what, n) in &fallbacks {
+        solidcraft_engine::note!("  {n:>6}  {what}");
+    }
+    let reads = solidcraft_engine::kernel::record_reads();
+    solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
+}
+
 pub fn run() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
@@ -262,7 +275,7 @@ pub fn run() -> ExitCode {
     if args.first().map(String::as_str) != Some("kernel-cases") {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
-    install_kernel();
+    let kernel = install_kernel();
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):
     // record from here, and print the table when the command ends.
     let profiling = match args.first().map(String::as_str) {
@@ -326,6 +339,9 @@ pub fn run() -> ExitCode {
                 solidcraft_engine::note!("warning: SOLIDCRAFT_KERNEL_PROFILE {path}: not written: {e}");
             }
         }
+    }
+    if let Some(kernel) = kernel {
+        report_kernel(kernel);
     }
     // The device that drew this run's pictures closes before the process exits: with it open, a
     // driver's exit handler can crash after the work is done (#19431).

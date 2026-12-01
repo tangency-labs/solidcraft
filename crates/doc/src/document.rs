@@ -8023,9 +8023,13 @@ impl Document {
         // Offsets always require another solve after refresh. Only that last report is
         // published; the first report only decides which state the second solve starts from.
         let first_analysis = if offsets { solidcraft_sketch::Analysis::StatusOnly } else { analysis };
-        // A linked or fixed point is not where the stored sketch has it.
-        let given_moved = moved_from
-            .is_some_and(|from| sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos));
+        // A linked or fixed point is not where the stored sketch has it, or a linked circle's
+        // radius is not the stored one (a projected face border grew or shrank about a centre
+        // that stays put: the walk steps such radii too).
+        let given_moved = moved_from.is_some_and(|from| {
+            sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos)
+                || sk.curves.iter().zip(&from.curves).any(|(c, s)| c.link.is_some() && c.id == s.id && linked_radius(c) != linked_radius(s))
+        });
         let mut report = solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), first_analysis);
         // Links that moved far (a large change of a size upstream): when the jump fails, or
         // lands on the mirror image of a side or turn the stored sketch has, or turns a line
@@ -8074,6 +8078,14 @@ impl Document {
             report.wires = Some(sk.solve_wires_with(None, analysis != solidcraft_sketch::Analysis::StatusOnly));
         }
         Ok(report)
+    }
+}
+
+/// A circle's or ellipse's radius, which a linked one keeps as a constant (other curves: none).
+fn linked_radius(c: &solidcraft_sketch::Curve) -> Option<f64> {
+    match c.kind {
+        solidcraft_sketch::CurveKind::Circle { r, .. } | solidcraft_sketch::CurveKind::Ellipse { r, .. } => Some(r),
+        _ => None,
     }
 }
 

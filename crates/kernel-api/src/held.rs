@@ -223,6 +223,18 @@ pub struct FaceExact {
     pub form: Option<Surface>,
 }
 
+/// A held body's volume, area and centre, as its kernel integrates them on its exact faces
+/// ([`HeldBody::mass`]): a sheet's volume is 0, its area its faces', its centre theirs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldMass {
+    /// The volume (mm³) of its material.
+    pub volume: f64,
+    /// The area (mm²) of its faces.
+    pub area: f64,
+    /// The centre of its material (of its faces, for a sheet).
+    pub centroid: [f64; 3],
+}
+
 /// What a kernel's own validity check says of a body it holds ([`HeldBody::check`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Validity {
@@ -430,6 +442,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body's volume, area and centre, integrated by its kernel on its exact faces: what
+    /// measuring the body reads. `None`: the router integrates the record's (a fallback for a
+    /// kernel outside solidcore).
+    fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
+        None
+    }
+
     /// The kernel's own full validity check of the body: what the router asks of a body a
     /// feature keeps (the check at the end of a feature). `faces`: the faces to check, by
     /// [`HeldTopology`] id (`None`: the whole body; a kernel may check the whole body anyway).
@@ -486,6 +505,45 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _edges: &[crate::Vec3],
         _radius: f64,
         _turn: crate::FilletTurn,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// [`HeldKernel::fillet`], with the picks whose edges are gone: where some rounds overflow
+    /// their faces those are built first, and a picked edge one of them removes whole is not
+    /// rounded; those picks come back with the body. `None`: the router runs solidcore's.
+    fn fillet_removing(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _radius: f64,
+        _turn: crate::FilletTurn,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::Vec3>), BackendError>> {
+        None
+    }
+
+    /// Each edge of `body` nearest `edges` rounded at its own radius (`radii` in `edges`'
+    /// order), in one blend, held by this kernel. `None`: the router runs solidcore's.
+    fn fillet_each(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _radii: &[f64],
+        _turn: crate::FilletTurn,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A chamfer of the edges of `body` nearest `edges` with different setbacks on their two
+    /// faces: `d1` along the first face (the one facing up most, the other with `flip`), the
+    /// second as `side` says. `None`: the router runs solidcore's.
+    fn chamfer_sides(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _d1: f64,
+        _side: crate::ChamferSide,
+        _flip: bool,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }

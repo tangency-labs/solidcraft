@@ -24,8 +24,8 @@ use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigi
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind, HeldEdge,
-    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody,
-    UnitNormal, Validity,
+    HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive,
+    StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -286,6 +286,12 @@ impl HeldBody for ProbeBox {
 
     fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<Validity, BackendError>> {
         Some(Ok(Validity::Valid))
+    }
+
+    fn mass(&self) -> Option<Result<HeldMass, BackendError>> {
+        let [dx, dy, dz] = [0, 1, 2].map(|k| self.max[k] - self.min[k]);
+        let centroid = [0, 1, 2].map(|k| (self.min[k] + self.max[k]) / 2.0);
+        Some(Ok(HeldMass { volume: dx * dy * dz, area: 2.0 * (dx * dy + dy * dz + dz * dx), centroid }))
     }
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
