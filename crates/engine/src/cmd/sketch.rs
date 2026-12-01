@@ -1030,6 +1030,42 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
     Ok(cons)
 }
 
+/// The corners of an offset of lines and arcs belong to that offset alone: its curves keep them
+/// fixed and nothing else may run through them. A new curve (index `first_curve` on) that was drawn
+/// from such a corner gets a point of its own there, coincident with the corner. Returns the new
+/// points and the constraints.
+fn untie_offset_corners(sk: &mut Sketch, first_curve: usize) -> Result<(Vec<usize>, Vec<String>)> {
+    let corners: std::collections::BTreeSet<usize> = sk
+        .offsets
+        .iter()
+        .filter_map(|o| o.topology.as_ref())
+        .flat_map(|t| t.roles.iter().flat_map(|r| [&r.start, &r.end]))
+        .filter_map(|id| sk.point_index(id))
+        .collect();
+    let mut own = std::collections::BTreeMap::new();
+    for i in first_curve..sk.curves.len() {
+        let used: Vec<usize> = corners.iter().copied().filter(|n| sk.curves.get(i).is_some_and(|c| c.kind.uses(*n))).collect();
+        for n in used {
+            let q = match own.get(&n) {
+                Some(&q) => q,
+                None => {
+                    let q = sk.add_point(sk.point(n).unwrap_or_default(), None)?;
+                    own.insert(n, q);
+                    q
+                }
+            };
+            if let Some(c) = sk.curves.get_mut(i) {
+                c.kind.map_points(&|x| if x == n { q } else { x });
+            }
+        }
+    }
+    let mut cons = Vec::new();
+    for (&n, &q) in &own {
+        cons.push(add_c(sk, ConstraintKind::Coincident { p: n, q })?);
+    }
+    Ok((own.into_values().collect(), cons))
+}
+
 /// `edit` for drawing commands whose step returns (curve ids, constraint ids): the points it
 /// adds are connected to the existing points they land on (see [`connect_points`]).
 pub(super) fn draw(
@@ -1039,9 +1075,11 @@ pub(super) fn draw(
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<((Vec<String>, Vec<String>), Value)> {
     edit(s, p, cmd, false, |sk, doc| {
-        let first = sk.points.len();
+        let (first, first_curve) = (sk.points.len(), sk.curves.len());
         let (curves, mut cons) = f(sk, doc)?;
-        cons.extend(connect_points(sk, first, p)?);
+        let (own, tied) = untie_offset_corners(sk, first_curve)?;
+        cons.extend(connect_points_except(sk, first, p, &own, &mut [])?);
+        cons.extend(tied);
         drop_implied_axes(sk, &mut cons);
         Ok((curves, cons))
     })

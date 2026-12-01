@@ -203,3 +203,45 @@ fn an_outline_inside_a_dog_bone_rounds_each_notch() {
     let reopened = Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
     check(&reopened);
 }
+
+/// A curve drawn from a corner of an offset of lines and arcs gets a point of its own there,
+/// coincident with the corner, which stays the offset's alone (#24687).
+#[test]
+fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
+    let (mut session, sketch, _) = rounded_source();
+    let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":"3 mm","side":[0,-50]}));
+    let first = offset["curves"][0].as_str().unwrap().to_string();
+    let param = offset["param"].as_str().unwrap().to_string();
+    let corner = |session: &Session| {
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let (solidcraft_sketch::CurveKind::Line { b, .. } | solidcraft_sketch::CurveKind::Arc { b, .. }) =
+            sk.curves[sk.curve_index(&first).unwrap()].kind
+        else {
+            panic!("a line or an arc")
+        };
+        (b, sk.points[b].id.clone(), sk.points[b].pos)
+    };
+    let (_, id, at) = corner(&session);
+    let line = run(&mut session, "sketch.line", json!({"points":[format!("{first}.end"),[60,-60]]}))["curves"][0].as_str().unwrap().to_string();
+    // By the point's id, as a centre too, and as a second curve at the same corner.
+    run(&mut session, "sketch.circle.center", json!({"center":id,"radius":2}));
+    run(&mut session, "sketch.line", json!({"points":[[60,-70],id],"connect":false}));
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "sketch.edit", json!({"sketch":sketch}));
+    run(&mut session, "sketch.line", json!({"points":[[80,80],[90,90]]}));
+    let tied = |session: &Session| {
+        let (n, _, at) = corner(session);
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        sk.validate_offset_topologies().unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&line).unwrap()].kind else { panic!("a line") };
+        assert_ne!(a, n);
+        assert!(sk.points[a].pos.dist(at) < 1e-7, "{:?} is not at the corner {at:?}", sk.points[a].pos);
+        assert!(sk.curves.iter().filter(|c| c.kind.uses(n)).all(|c| offset["curves"].as_array().unwrap().iter().any(|id| id == c.id.as_str())));
+    };
+    tied(&session);
+    run(&mut session, "parameters.change", json!({"name":param,"expression":"5 mm"}));
+    assert!(corner(&session).2.dist(at) > 1.0, "the offset moved");
+    tied(&session);
+}
