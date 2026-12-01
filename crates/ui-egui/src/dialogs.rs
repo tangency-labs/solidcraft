@@ -1256,15 +1256,17 @@ impl Dialog {
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
             "sketch.intersect" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchIntersect { bodies, projection_link: true, construction: s.project_construction },
+                    Kind::SketchIntersect { bodies, projection_link: true, construction },
                     vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true)],
                 )
             }
             "sketch.project" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchProject { bodies, projection_link: true, construction: s.project_construction },
+                    Kind::SketchProject { bodies, projection_link: true, construction },
                     vec![if bodies {
                         SelInput::new("ui.sketch_project_geometry", BODIES, true)
                     } else {
