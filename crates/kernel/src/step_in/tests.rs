@@ -8272,7 +8272,8 @@ fn volume_and_centre(target: u64, volume: f64, centre: [f64; 3]) -> String {
     )
 }
 
-/// What the import says about the figures its file states for its parts.
+/// What the import says about the figures its file states for its parts, in the order of its
+/// warnings (sorted by their words).
 fn stated_issues(text: &str) -> Vec<String> {
     let imp = step_import(text).unwrap();
     let about = |w: &str| w.contains("the file states") || w.contains("was not checked");
@@ -8316,19 +8317,6 @@ fn a_part_that_measures_other_than_its_file_says_is_named() {
     assert!(off.len() == 1 && off[0].contains("surface area") && off[0].contains("9.091% off"), "{off:?}");
 }
 
-/// A figure stated on a shape aspect is the figure of the solids that aspect identifies.
-#[test]
-fn a_figure_on_a_shape_aspect_is_checked_against_its_solids() {
-    let pi = std::f64::consts::PI;
-    let aspect = |volume: f64| {
-        let props = volume_and_centre(310, volume, [0.0, 0.0, 1.5]);
-        format!("{props}#310=SHAPE_ASPECT('washer solid','',#13,.F.);\n#311=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#310,#100,#99);\n")
-    };
-    assert_eq!(stated_issues(&stating(WASHER, &aspect(1125.0 * pi))), Vec::<String>::new());
-    let off = stated_issues(&stating(WASHER, &aspect(1237.5 * pi)));
-    assert!(off.len() == 1 && off[0].contains("volume") && off[0].contains("9.091% off"), "{off:?}");
-}
-
 /// In an assembly the file states a part's centre in the part's own coordinates: a part placed
 /// turned and moved is checked there, not where the assembly puts it. A figure on the assembly
 /// itself is a total over its placed parts, and is not compared with the assembly's own bodies.
@@ -8348,7 +8336,8 @@ fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
     // Where the assembly puts it: #83 sets the part's z axis along (1, 1, 1)/√3 at (40, -25, 10).
     let up = 15.0 / 3f64.sqrt();
     let world = [40.0 + up, -25.0 + up, 10.0 + up];
-    assert_eq!(stated_issues(&stating(text, &centre(21, world))).len(), 1, "the world centre is not the part's own");
+    let at_world = stated_issues(&stating(text, &centre(21, world)));
+    assert!(at_world.len() == 1 && at_world[0].contains("part 'cylinder_placed'") && at_world[0].contains("mm away"), "{at_world:?}");
     let total = "#300=PROPERTY_DEFINITION('geometric validation property','volume',#13);\n\
          #301=REPRESENTATION('',(#302),#5);\n\
          #302=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.),#304);\n\
@@ -8369,7 +8358,13 @@ fn a_part_with_a_solid_not_imported_is_said_not_checked() {
     );
     assert_eq!(step_import(&text).unwrap().bodies.len(), 1, "the washer itself comes in");
     let notes = stated_issues(&text);
-    assert!(!notes.is_empty() && notes.iter().all(|n| n.contains("was not checked") && n.contains("not imported")), "{notes:?}");
+    assert_eq!(
+        notes,
+        [
+            "part 'washer': its centre the file states was not checked: some of its bodies were not imported",
+            "part 'washer': its volume the file states was not checked: some of its bodies were not imported"
+        ]
+    );
 }
 
 /// A part whose solid could not be closed, come in as an open surface of the faces that read, is
@@ -8382,5 +8377,53 @@ fn a_part_whose_solid_came_in_open_is_said_not_checked() {
         .replace("#50=CARTESIAN_POINT('',(0.0,0.0,0.0));", "#50=CARTESIAN_POINT('',(0.0,0.0,-5.0));");
     assert!(step_import(&text).unwrap().bodies.iter().any(|b| !b.closed));
     let notes = stated_issues(&text);
-    assert!(!notes.is_empty() && notes.iter().all(|n| n.contains("came in as open surfaces")), "{notes:?}");
+    assert_eq!(
+        notes,
+        [
+            "part 'washer': its centre the file states was not checked: some of its solids came in as open surfaces",
+            "part 'washer': its volume the file states was not checked: some of its solids came in as open surfaces"
+        ]
+    );
+}
+
+/// A part placed by a transformation that scales it is measured in its own coordinates: the
+/// placement's scale is undone with its turn and move, so the figures of the part as its file
+/// defines it match.
+#[test]
+fn a_part_placed_scaled_is_measured_in_its_own_coordinates() {
+    // The cylinder placed by an operator that doubles it, turned and moved as #83 places it.
+    let text = include_str!("../../../../tests/step-conformance/cylinder_placed.step")
+        .replace("#88=ITEM_DEFINED_TRANSFORMATION('','',#25,#83);", "#88=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',#82,$,#80,2.,#81);");
+    let imp = step_import(&text).unwrap();
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 8.0 * 3000.0 * std::f64::consts::PI) < 1e-6, "placed twice as large: {}", m.volume);
+    let figures = |volume: f64| {
+        format!(
+            "#300=PROPERTY_DEFINITION('geometric validation property','volume and centre',#21);\n\
+             #301=REPRESENTATION('',(#302,#303),#5);\n\
+             #302=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE({volume:?}),#304);\n\
+             #303=CARTESIAN_POINT('centre point',(0.,0.,15.));\n\
+             #304=DERIVED_UNIT((#305));\n#305=DERIVED_UNIT_ELEMENT(#1,3.);\n\
+             #306=PROPERTY_DEFINITION_REPRESENTATION(#300,#301);\n"
+        )
+    };
+    assert_eq!(stated_issues(&stating(&text, &figures(3000.0 * std::f64::consts::PI))), Vec::<String>::new());
+    let placed = stated_issues(&stating(&text, &figures(8.0 * 3000.0 * std::f64::consts::PI)));
+    assert!(placed.len() == 1 && placed[0].contains("volume") && placed[0].contains("87.500% off"), "{placed:?}");
+}
+
+/// A body the file hides is not counted in its part's figures (here the washer, the part's only
+/// body: nothing is compared), and a read of one body occurrence, which brings in a piece of the
+/// file, checks nothing.
+#[test]
+fn hidden_bodies_and_reads_of_one_body_are_not_checked() {
+    let off = stating(WASHER, &volume_and_centre(13, 1237.5 * std::f64::consts::PI, [0.0, 0.0, 1.5]));
+    assert_eq!(stated_issues(&off).len(), 1, "the washer shown is checked");
+    let hidden = stating(&off, "#330=INVISIBILITY((#99));\n");
+    let imp = step_import(&hidden).unwrap();
+    assert!(imp.bodies.iter().all(|b| b.hidden), "the file hides the washer");
+    assert_eq!(stated_issues(&hidden), Vec::<String>::new());
+    let one = step_import_selection_shared(&off, Some(0)).unwrap();
+    assert_eq!(one.bodies.len(), 1);
+    assert!(!one.warnings.iter().any(|w| w.contains("the file states")), "{:?}", one.warnings);
 }

@@ -5,8 +5,9 @@
 //! the bodies it built and words a warning for each part that differs. A face left out, a hole not
 //! cut or a part placed wrong shows there, where the import would otherwise look whole.
 //!
-//! A property is a `PROPERTY_DEFINITION` named `geometric validation property` whose
-//! `PROPERTY_DEFINITION_REPRESENTATION` gives a representation of its values:
+//! A property is a `PROPERTY_DEFINITION` named `geometric validation property` on a part's
+//! `PRODUCT_DEFINITION_SHAPE`, whose `PROPERTY_DEFINITION_REPRESENTATION` gives a representation
+//! of its values:
 //! - `MEASURE_REPRESENTATION_ITEM`s named `volume measure` (a `VOLUME_MEASURE`), and
 //!   `surface area measure`, `wetted area measure` (the outer shells' area) and
 //!   `independent surface area measure` (the surface models' area), each an `AREA_MEASURE`, in
@@ -14,16 +15,13 @@
 //! - `CARTESIAN_POINT`s named `centre point` (the solids' centre) and `surface centre point` (the
 //!   surface models'), in the length unit of the representation's context.
 //!
-//! It is about a part when it is defined on the part's `PRODUCT_DEFINITION_SHAPE`, and about some
-//! of a part's solids when it is defined on a `SHAPE_ASPECT` that identifies them (by a
-//! `GEOMETRIC_ITEM_SPECIFIC_USAGE` or `ITEM_IDENTIFIED_REPRESENTATION_USAGE`, or by a
-//! `SHAPE_DEFINITION_REPRESENTATION` of a property of the aspect). Anything else (a property of an
-//! occurrence, of faces or curves, a figure in a unit that cannot be read) is not read: nothing
-//! here fails.
+//! Anything else is not read: a property of a shape aspect (some of a part's solids) or of an
+//! occurrence, a figure of faces or curves, a figure in a unit that cannot be read. Nothing here
+//! fails.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore::geom::step_matrix::{Matrix4, inverse};
+use solidcore::geom::vector3d::Vec3;
 use solidcore::math::det;
 
 use crate::p21::{Exchange, Param};
@@ -33,12 +31,16 @@ use crate::units::{self, UnitKind};
 /// The name every geometric validation property carries.
 const NAME: &str = "geometric validation property";
 
+/// The items a file lists as solids; every other body item (a surface model, a shell of one, a
+/// tessellated shell) is a sheet, whose figures are the independent surface's.
+const SOLID_ITEMS: [&str; 4] = ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "FACETED_BREP", "TESSELLATED_SOLID"];
+
 /// How far a volume, an area or a centre may be from the file's figure, as a fraction of it (of
 /// the part's size, for a centre): validation properties are written to a few significant
 /// figures, and the bodies are measured far finer than that.
-pub const RELATIVE: f64 = 1e-3;
+const RELATIVE: f64 = 1e-3;
 
-/// What a property states, in millimetres.
+/// What a property states, in millimetres, in the part's coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quantity {
     /// The solids' volume (mm³).
@@ -49,9 +51,9 @@ pub enum Quantity {
     WettedArea(f64),
     /// The surface models' area (mm²).
     SheetArea(f64),
-    /// The solids' centre, in the part's coordinates (mm).
+    /// The solids' centre (mm).
     Centre([f64; 3]),
-    /// The surface models' centre, in the part's coordinates (mm).
+    /// The surface models' centre (mm).
     SheetCentre([f64; 3]),
 }
 
@@ -74,32 +76,23 @@ impl Quantity {
     }
 }
 
-/// What a property is about.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Target {
-    /// A part: the `PRODUCT_DEFINITION` (entity id) whose shape the property is defined on.
-    Part(u64),
-    /// The solids (entity ids, in id order) a shape aspect identifies.
-    Solids(Vec<u64>),
-}
-
-/// One figure a file states.
+/// One figure a file states for a part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stated {
     /// The `PROPERTY_DEFINITION` (entity id).
     pub property: u64,
-    /// What it is about.
-    pub target: Target,
+    /// The part: the `PRODUCT_DEFINITION` (entity id) whose shape the property is defined on.
+    pub definition: u64,
     /// The figure.
     pub quantity: Quantity,
 }
 
-/// Every figure the file's geometric validation properties state, in the order of their
-/// `PROPERTY_DEFINITION_REPRESENTATION`s and, within one, of the representation's items.
+/// Every figure the file's geometric validation properties state for its parts, in the order of
+/// their `PROPERTY_DEFINITION_REPRESENTATION`s and, within one, of the representation's items;
+/// an item a part's properties list again is read once.
 pub fn read(ex: &Exchange) -> Vec<Stated> {
     let mut stated = Vec::new();
-    // The solids each shape aspect identifies, found once the file has a property on an aspect.
-    let mut aspects: Option<BTreeMap<u64, Vec<u64>>> = None;
+    let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
     for e in ex.entities.values() {
         let Some(link) = e.record("PROPERTY_DEFINITION_REPRESENTATION") else { continue };
         let (Some(property), Some(rep)) = (link.first().and_then(Param::as_ref_id), link.get(1).and_then(Param::as_ref_id)) else { continue };
@@ -107,80 +100,27 @@ pub fn read(ex: &Exchange) -> Vec<Stated> {
         if !p.first().and_then(Param::as_str).is_some_and(|n| n.trim().eq_ignore_ascii_case(NAME)) {
             continue;
         }
-        let Some(target) = p.get(2).and_then(Param::as_ref_id).and_then(|t| target(ex, t, &mut aspects)) else { continue };
+        let Some(definition) = p.get(2).and_then(Param::as_ref_id).and_then(|t| part(ex, t)) else { continue };
         let Some((items, context)) = ex.get(rep).and_then(topology::representation) else { continue };
         let length = context.map_or(1.0, |c| units::context(ex, c).units.len);
         for item in items {
+            if !seen.insert((definition, item)) {
+                continue;
+            }
             if let Some(quantity) = quantity(ex, item, length) {
-                stated.push(Stated { property, target: target.clone(), quantity });
+                stated.push(Stated { property, definition, quantity });
             }
         }
     }
     stated
 }
 
-/// What the property defined on `#id` is about: a part (on a `PRODUCT_DEFINITION_SHAPE` of a
-/// product definition), or the solids a `SHAPE_ASPECT` identifies when every item it identifies
-/// but placements is a solid or surface model. `None` for anything else.
-fn target(ex: &Exchange, id: u64, aspects: &mut Option<BTreeMap<u64, Vec<u64>>>) -> Option<Target> {
-    let e = ex.get(id)?;
-    if let Some(p) = e.record("PRODUCT_DEFINITION_SHAPE") {
-        let definition = p.get(2)?.as_ref_id()?;
-        let d = ex.get(definition)?;
-        return (d.has("PRODUCT_DEFINITION") || d.has("PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")).then_some(Target::Part(definition));
-    }
-    if !e.has("SHAPE_ASPECT") {
-        return None;
-    }
-    let identified = aspects.get_or_insert_with(|| aspect_items(ex)).get(&id)?;
-    let mut solids = Vec::new();
-    for &item in identified {
-        let name = ex.get(item)?.name();
-        if name == "AXIS2_PLACEMENT_3D" || name == "AXIS2_PLACEMENT_2D" {
-            continue;
-        }
-        if !topology::is_solid_item(name) {
-            return None;
-        }
-        solids.push(item);
-    }
-    solids.sort_unstable();
-    solids.dedup();
-    (!solids.is_empty()).then_some(Target::Solids(solids))
-}
-
-/// The items each shape aspect (by entity id) identifies: the identified items of every
-/// `ITEM_IDENTIFIED_REPRESENTATION_USAGE` (a `GEOMETRIC_ITEM_SPECIFIC_USAGE` too) whose definition
-/// is the aspect, and the items of every `SHAPE_DEFINITION_REPRESENTATION` whose definition is a
-/// property of the aspect.
-fn aspect_items(ex: &Exchange) -> BTreeMap<u64, Vec<u64>> {
-    let mut items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for e in ex.entities.values() {
-        if let Some(usage) = e.record("GEOMETRIC_ITEM_SPECIFIC_USAGE").or_else(|| e.record("ITEM_IDENTIFIED_REPRESENTATION_USAGE")) {
-            let Some(aspect) = usage.get(2).and_then(Param::as_ref_id) else { continue };
-            let identified: Vec<u64> = match usage.get(4) {
-                Some(Param::Ref(item)) => vec![*item],
-                Some(Param::List(list)) => list.iter().filter_map(Param::as_ref_id).collect(),
-                _ => continue,
-            };
-            items.entry(aspect).or_default().extend(identified);
-        } else if let Some(sdr) = e.record("SHAPE_DEFINITION_REPRESENTATION") {
-            let aspect = sdr
-                .first()
-                .and_then(Param::as_ref_id)
-                .and_then(|p| ex.get(p))
-                .and_then(|p| p.record("PROPERTY_DEFINITION").or_else(|| p.record("PRODUCT_DEFINITION_SHAPE")))
-                .and_then(|p| p.get(2))
-                .and_then(Param::as_ref_id)
-                .filter(|a| ex.get(*a).is_some_and(|a| a.has("SHAPE_ASPECT")));
-            let Some(aspect) = aspect else { continue };
-            let Some((listed, _)) = sdr.get(1).and_then(Param::as_ref_id).and_then(|r| ex.get(r)).and_then(topology::representation) else {
-                continue;
-            };
-            items.entry(aspect).or_default().extend(listed);
-        }
-    }
-    items
+/// The product definition whose shape `#id` is: a `PRODUCT_DEFINITION_SHAPE` of a
+/// `PRODUCT_DEFINITION` (not of an occurrence). `None` for anything else.
+fn part(ex: &Exchange, id: u64) -> Option<u64> {
+    let definition = ex.get(id)?.record("PRODUCT_DEFINITION_SHAPE")?.get(2)?.as_ref_id()?;
+    let d = ex.get(definition)?;
+    (d.has("PRODUCT_DEFINITION") || d.has("PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS")).then_some(definition)
 }
 
 /// The figure validation item `#id` states, scaled to millimetres (`length`: the millimetres in
@@ -244,7 +184,7 @@ fn scale(ex: &Exchange, id: u64, dimension: i64) -> Option<f64> {
     (sum == dimension && scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
-/// One body the importer built and measured, where it built it (in the world).
+/// One body the importer built, measured in its part's coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Measured {
     /// Its volume (mm³; 0 for an open body).
@@ -253,19 +193,18 @@ pub struct Measured {
     pub area: f64,
     /// How many shells it has.
     pub shells: usize,
-    /// Its centre: of its volume, or of its area for an open body (mm, world).
+    /// Its centre: of its volume, or of its area for an open body (mm).
     pub centroid: [f64; 3],
     /// Whether it is a closed solid.
     pub closed: bool,
 }
 
-/// A solid of a part, as the importer read it.
+/// A body item of a part (a solid, a surface model or a shell of one), as the importer read it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Solid {
-    /// The file's item (entity id): a solid or a surface model.
+pub struct PartItem {
+    /// The file's item (entity id).
     pub item: u64,
-    /// The body it became (the caller's index, for [`check`]'s `measure`); `None` when it was not
-    /// imported.
+    /// The body it became (the caller's index); `None` when it was not imported.
     pub body: Option<usize>,
 }
 
@@ -278,143 +217,150 @@ pub struct Part {
     pub name: String,
     /// It places parts of its own (an assembly).
     pub assembly: bool,
-    /// Its placement in the world, in the kernel's row convention
-    /// ([`solidcore::geom::step_matrix`]).
-    pub world: Matrix4,
-    /// Its own solids at this place, the ones that came in and the ones that did not, but those
+    /// Its own body items at this place, those that came in and those that did not, but those
     /// the file hides.
-    pub solids: Vec<Solid>,
+    pub items: Vec<PartItem>,
+}
+
+/// The parts a figure in `stated` is about, each at the first of `parts` that is its definition,
+/// but assemblies: a figure on an assembly is a total over the parts it places, which the import
+/// does not compose, so it is not compared, rather than compared with the assembly's own bodies
+/// alone.
+fn checked<'p>(stated: &[Stated], parts: &'p [Part]) -> BTreeMap<u64, &'p Part> {
+    let wanted: BTreeSet<u64> = stated.iter().map(|s| s.definition).collect();
+    let mut first: BTreeMap<u64, &Part> = BTreeMap::new();
+    for part in parts.iter().filter(|p| wanted.contains(&p.definition)) {
+        first.entry(part.definition).or_insert(part);
+    }
+    first.retain(|_, p| !p.assembly);
+    first
+}
+
+/// The bodies [`check`] needs measured for `stated`: those of the parts its figures are about, in
+/// index order.
+pub fn covered(stated: &[Stated], parts: &[Part]) -> Vec<usize> {
+    let bodies: BTreeSet<usize> = checked(stated, parts).values().flat_map(|p| p.items.iter().filter_map(|i| i.body)).collect();
+    bodies.into_iter().collect()
+}
+
+/// What a part's bodies of one kind (solids, or sheets) add up to.
+enum Totals {
+    /// A body item did not come in.
+    Missing,
+    /// A body could not be measured, or measured to a number that is not finite.
+    Unmeasured,
+    /// A solid came in as an open surface of the faces that read (for the solids' figures).
+    Opened,
+    /// Their volume and area, their volume- and area-weighted centres (sums, not yet divided),
+    /// whether each has one shell, and whether there is any.
+    Sum { volume: f64, area: f64, by_volume: Vec3, by_area: Vec3, single_shells: bool, any: bool },
+}
+
+/// The totals of `part`'s solids (`sheets` false) or sheets, from `measured`.
+fn totals(ex: &Exchange, part: &Part, sheets: bool, measured: &BTreeMap<usize, Measured>) -> Totals {
+    let (mut volume, mut area, mut by_volume, mut by_area, mut single_shells, mut any) = (0.0, 0.0, Vec3::ZERO, Vec3::ZERO, true, false);
+    let mut unmeasured = false;
+    let mut opened = false;
+    for i in &part.items {
+        let Some(k) = i.body else { return Totals::Missing };
+        let Some(m) = measured.get(&k).filter(|m| [m.volume, m.area].into_iter().chain(m.centroid).all(f64::is_finite)) else {
+            unmeasured = true;
+            continue;
+        };
+        let solid = ex.get(i.item).is_some_and(|e| e.records.iter().any(|r| SOLID_ITEMS.contains(&r.name.as_str())));
+        match (solid, sheets) {
+            (true, false) if !m.closed => opened = true,
+            (true, false) | (false, true) => {
+                let c = Vec3::from(m.centroid);
+                volume += m.volume;
+                area += m.area;
+                by_volume += c * m.volume;
+                by_area += c * m.area;
+                single_shells &= m.shells <= 1;
+                any = true;
+            }
+            _ => {}
+        }
+    }
+    if unmeasured {
+        Totals::Unmeasured
+    } else if opened {
+        Totals::Opened
+    } else {
+        Totals::Sum { volume, area, by_volume, by_area, single_shells, any }
+    }
 }
 
 /// A warning for each figure in `stated` that the bodies of `parts` do not match, and for each
-/// one that could not be checked because a solid it covers was not imported or came in open.
+/// one that could not be checked because a body item of its part did not come in, could not be
+/// measured, or (a solid) came in open.
 ///
-/// A part is checked at the first of `parts` that is its definition, and a shape aspect's solids
-/// at the first part that holds each; a centre is compared in the part's coordinates. A figure on
-/// an assembly is a total over the parts it places, which the import does not compose: it is not
-/// compared, rather than compared with the assembly's own bodies alone. `measure` measures body
-/// `k` (each at most once); `None` when it cannot be measured, which leaves its figures
-/// unchecked. A volume or an area matches when it is within [`RELATIVE`] of the file's, a
-/// centre when it is within [`RELATIVE`] of the part's size (the side of a cube of its volume, or
-/// of a square of its area).
-pub fn check(ex: &Exchange, stated: &[Stated], parts: &[Part], measure: &mut dyn FnMut(usize) -> Option<Measured>) -> Vec<String> {
-    let mut first: BTreeMap<u64, &Part> = BTreeMap::new();
-    let mut holder: BTreeMap<u64, &Part> = BTreeMap::new();
-    for part in parts {
-        first.entry(part.definition).or_insert(part);
-        for s in &part.solids {
-            holder.entry(s.item).or_insert(part);
-        }
-    }
-    let mut measured: BTreeMap<usize, Option<Measured>> = BTreeMap::new();
+/// A part is checked at the first of `parts` that is its definition; an assembly is not
+/// ([`covered`] says which bodies that needs). `measured` holds the bodies measured in their
+/// part's coordinates. A solid's figures are its solids' totals (a volume-weighted centre), a
+/// sheet's its surface models' (an area-weighted centre). A volume or an area matches when it is
+/// within a thousandth of the file's figure, a centre when it is within a thousandth of the
+/// part's size (the side of a cube of its volume, or of a square of its area); the outer area is
+/// compared only when each body has one shell, the measured area being every shell's.
+pub fn check(ex: &Exchange, stated: &[Stated], parts: &[Part], measured: &BTreeMap<usize, Measured>) -> Vec<String> {
+    let parts = checked(stated, parts);
+    let mut sums: BTreeMap<(u64, bool), Totals> = BTreeMap::new();
     let mut warnings = Vec::new();
     for s in stated {
-        // The solids the figure covers, each with the part whose coordinates it is stated in.
-        let (name, covered): (&str, Vec<(Solid, &Part)>) = match &s.target {
-            Target::Part(definition) => match first.get(definition) {
-                Some(part) if !part.assembly => (&part.name, part.solids.iter().map(|s| (*s, *part)).collect()),
-                _ => continue,
-            },
-            Target::Solids(items) => {
-                let Some(part) = items.iter().find_map(|i| holder.get(i)) else { continue };
-                let mut covered = Vec::new();
-                for item in items {
-                    match holder.get(item) {
-                        Some(p) => covered.extend(p.solids.iter().filter(|s| s.item == *item).map(|s| (*s, *p))),
-                        None => covered.push((Solid { item: *item, body: None }, *part)),
-                    }
-                }
-                (&part.name, covered)
-            }
-        };
-        let label = if name.trim().is_empty() { "a part".to_string() } else { format!("part '{}'", name.trim()) };
+        let Some(part) = parts.get(&s.definition) else { continue };
+        let name = part.name.trim();
+        let label = if name.is_empty() { "a part".to_string() } else { format!("part '{name}'") };
         let what = s.quantity.name();
         let sheets = s.quantity.of_sheets();
-        // Each covered body of the figure's kind, measured, its centre in its part's coordinates.
-        let mut bodies: Vec<Measured> = Vec::new();
-        let mut missing = false;
-        // A solid the reader could not close, come in as an open surface of the faces that read.
-        let mut opened = false;
-        for (solid, part) in covered {
-            let Some(k) = solid.body else {
-                missing = true;
+        let sum = sums.entry((s.definition, sheets)).or_insert_with(|| totals(ex, part, sheets, measured));
+        let (volume, area, by_volume, by_area, single_shells) = match sum {
+            Totals::Missing => {
+                warnings.push(format!("{label}: its {what} the file states was not checked: some of its bodies were not imported"));
                 continue;
-            };
-            let Some(m) = *measured.entry(k).or_insert_with(|| measure(k)) else {
-                missing = true;
-                continue;
-            };
-            let Some(centroid) = inverse(&part.world).map(|back| apply(&back, m.centroid)) else {
-                missing = true;
-                continue;
-            };
-            let solid_item = ex.get(solid.item).is_some_and(|e| e.name() != "SHELL_BASED_SURFACE_MODEL");
-            let sheet = !m.closed || !solid_item;
-            if sheet == sheets {
-                bodies.push(Measured { centroid, ..m });
-            } else if !sheets && solid_item {
-                opened = true;
             }
-        }
-        if missing {
-            warnings.push(format!("{label}: its {what} the file states was not checked: some of its bodies were not imported"));
-            continue;
-        }
-        if opened {
-            warnings.push(format!("{label}: its {what} the file states was not checked: some of its solids came in as open surfaces"));
-            continue;
-        }
-        if bodies.is_empty() {
-            continue;
-        }
-        let total = |f: fn(&Measured) -> f64| bodies.iter().map(f).sum::<f64>();
+            Totals::Unmeasured => {
+                warnings.push(format!("{label}: its {what} the file states was not checked: some of its bodies could not be measured"));
+                continue;
+            }
+            Totals::Opened => {
+                warnings.push(format!("{label}: its {what} the file states was not checked: some of its solids came in as open surfaces"));
+                continue;
+            }
+            Totals::Sum { any: false, .. } => continue,
+            Totals::Sum { volume, area, by_volume, by_area, single_shells, any: true } => (*volume, *area, *by_volume, *by_area, *single_shells),
+        };
         let scalar = |stated: f64, measured: f64, unit: &str| {
             let off = (measured - stated).abs();
             (off > RELATIVE * stated.abs()).then(|| {
-                format!(
-                    "{label}: the file states its {what} as {stated:.6} {unit}; it imported as {measured:.6} {unit} ({:.3}% off)",
-                    100.0 * off / stated.abs().max(f64::MIN_POSITIVE)
-                )
+                let percent = if stated == 0.0 { String::new() } else { format!(" ({:.3}% off)", 100.0 * off / stated.abs()) };
+                format!("{label}: the file states its {what} as {stated:.6} {unit}; it imported as {measured:.6} {unit}{percent}")
             })
         };
-        let centre = |stated: [f64; 3], weight: fn(&Measured) -> f64| {
-            let w = total(weight);
+        let centre = |stated: [f64; 3], weighted: Vec3, w: f64, size: f64| {
             if !(w > 0.0) {
                 return None;
             }
-            let c = bodies.iter().fold([0.0; 3], |[x, y, z], p| {
-                let ([px, py, pz], wp) = (p.centroid, weight(p));
-                [x + wp * px, y + wp * py, z + wp * pz]
-            });
-            let c = c.map(|v| v / w);
-            let off = c.iter().zip(stated).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
-            let size = if sheets { w.sqrt() } else { det::cbrt(w) };
+            let c = weighted * (1.0 / w);
+            let off = c.distance(Vec3::from(stated));
             let [sx, sy, sz] = stated;
-            let [cx, cy, cz] = c;
-            (off > RELATIVE * size).then(|| {
-                format!("{label}: the file states its {what} at ({sx:.4}, {sy:.4}, {sz:.4}) mm; it imported at ({cx:.4}, {cy:.4}, {cz:.4}) mm, {off:.4} mm away")
+            (!(off <= RELATIVE * size)).then(|| {
+                format!(
+                    "{label}: the file states its {what} at ({sx:.4}, {sy:.4}, {sz:.4}) mm; it imported at ({:.4}, {:.4}, {:.4}) mm, {off:.4} mm away",
+                    c.x, c.y, c.z
+                )
             })
         };
         let warning = match s.quantity {
-            Quantity::Volume(v) => scalar(v, total(|p| p.volume), "mm³"),
-            Quantity::Area(a) | Quantity::SheetArea(a) => scalar(a, total(|p| p.area), "mm²"),
-            // The outer shells' area: the measured area is every shell's, so only bodies of one
-            // shell are compared.
-            Quantity::WettedArea(a) if bodies.iter().all(|p| p.shells <= 1) => scalar(a, total(|p| p.area), "mm²"),
+            Quantity::Volume(v) => scalar(v, volume, "mm³"),
+            Quantity::Area(a) | Quantity::SheetArea(a) => scalar(a, area, "mm²"),
+            Quantity::WettedArea(a) if single_shells => scalar(a, area, "mm²"),
             Quantity::WettedArea(_) => None,
-            Quantity::Centre(c) => centre(c, |p| p.volume),
-            Quantity::SheetCentre(c) => centre(c, |p| p.area),
+            Quantity::Centre(c) => centre(c, by_volume, volume, det::cbrt(volume)),
+            Quantity::SheetCentre(c) => centre(c, by_area, area, area.sqrt()),
         };
         warnings.extend(warning);
     }
     warnings
-}
-
-/// Point `p` placed by `m` (the kernel's row convention: `p' = p·A + t`).
-fn apply(m: &Matrix4, p: [f64; 3]) -> [f64; 3] {
-    let [[a0, a1, a2, _], [b0, b1, b2, _], [c0, c1, c2, _], [t0, t1, t2, _]] = *m;
-    let [x, y, z] = p;
-    [x * a0 + y * b0 + z * c0 + t0, x * a1 + y * b1 + z * c1 + t1, x * a2 + y * b2 + z * c2 + t2]
 }
 
 #[cfg(test)]

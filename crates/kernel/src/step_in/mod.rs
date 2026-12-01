@@ -531,6 +531,8 @@ struct Reader {
     /// its definition, whether it places products of its own, its world placement and its solids
     /// (planned-solid indices).
     read_parts: Vec<(u64, bool, M4, Vec<usize>)>,
+    /// The walk stopped at [`MAX_BODIES`]: some solids were left out without a trace in the tree.
+    bodies_cut: bool,
 }
 
 impl Reader {
@@ -580,6 +582,7 @@ impl Reader {
             cancelled: false,
             stated: Vec::new(),
             read_parts: Vec::new(),
+            bodies_cut: false,
         }
     }
 
@@ -1153,6 +1156,7 @@ impl Reader {
                             continue;
                         }
                         if self.bodies_so_far() >= MAX_BODIES {
+                            self.bodies_cut = true;
                             self.warn(format!("more than {MAX_BODIES} bodies: the rest are left out"));
                             return;
                         }
@@ -1495,35 +1499,74 @@ impl Reader {
     /// The figures the file states for its parts (its geometric validation properties) checked
     /// against the bodies read, each part at the first place the walk read it: a warning about
     /// the file for each part that measures otherwise, or whose figures could not be checked
-    /// ([`solidcore_step::validation::check`]). Bodies the file hides are not counted, and only
-    /// the bodies a figure covers are measured.
+    /// ([`solidcore_step::validation::check`]). Bodies the file hides are not counted. Only the
+    /// bodies a figure covers are measured, each taken back into its part's coordinates by the
+    /// inverse of the place's world placement (so a placement that scales is undone too). A
+    /// file cut short at [`MAX_BODIES`] is not checked: its parts may be missing bodies unsaid.
     fn check_stated(&mut self) {
-        use solidcore_step::validation::{Measured, Part, Solid, check};
+        use solidcore_step::validation::{Measured, Part, PartItem, check, covered};
         if self.stated.is_empty() {
             return;
         }
+        if self.bodies_cut {
+            self.warn("the volume, area and centre the file states for its parts were not checked: not all of its bodies were read");
+            return;
+        }
+        let mut worlds: HashMap<u64, M4> = HashMap::new();
         let parts: Vec<Part> = self
             .read_parts
             .iter()
             .map(|(pd, assembly, world, planned)| {
+                worlds.entry(*pd).or_insert(*world);
                 let (bodies, items, left_out) = self.remap(planned);
                 let shown = bodies
                     .iter()
                     .zip(items)
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
-                    .map(|(b, item)| Solid { item, body: Some(*b) });
-                let solids = shown.chain(left_out.iter().map(|l| Solid { item: l.item, body: None })).collect();
-                Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, world: *world, solids }
+                    .map(|(b, item)| PartItem { item, body: Some(*b) });
+                let items = shown.chain(left_out.iter().map(|l| PartItem { item: l.item, body: None })).collect();
+                Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
             })
             .collect();
-        let bodies = &self.bodies;
-        let mut measure = |k: usize| {
-            let b = bodies.get(k)?;
-            let m = crate::measure_mass(&b.body).ok()?;
-            let centroid = [m.centroid.x, m.centroid.y, m.centroid.z];
-            Some(Measured { volume: m.volume, area: m.area, shells: b.body.shell_count(), centroid, closed: b.closed })
-        };
-        let notes = check(&self.ex, &self.stated, &parts, &mut measure);
+        // Each covered body in its part's coordinates (its part's first place is the one checked).
+        let mut world_of: HashMap<usize, M4> = HashMap::new();
+        for part in &parts {
+            let Some(world) = worlds.get(&part.definition) else { continue };
+            for k in part.items.iter().filter_map(|i| i.body) {
+                world_of.entry(k).or_insert(*world);
+            }
+        }
+        let wanted = covered(&self.stated, &parts);
+        let back: Vec<(usize, Option<Body>)> = wanted
+            .iter()
+            .filter_map(|k| Some((*k, self.bodies.get(*k)?)))
+            .map(|(k, b)| {
+                let world = world_of.get(&k).copied().unwrap_or(IDENTITY);
+                let own = if world == IDENTITY { Some(b.body.clone()) } else { crate::transform_matrix(&b.body, placement_inverse(&world)).ok() };
+                (k, own)
+            })
+            .collect();
+        let shown: Vec<(usize, &Body)> = back.iter().filter_map(|(k, b)| Some((*k, b.as_ref()?))).collect();
+        let masses = crate::measure_mass_many(&shown.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+        let measured: BTreeMap<usize, Measured> = shown
+            .iter()
+            .zip(masses)
+            .filter_map(|((k, b), m)| {
+                let m = m.ok()?;
+                let closed = self.bodies.get(*k).is_some_and(|i| i.closed);
+                Some((
+                    *k,
+                    Measured {
+                        volume: m.volume,
+                        area: m.area,
+                        shells: b.shell_count(),
+                        centroid: [m.centroid.x, m.centroid.y, m.centroid.z],
+                        closed,
+                    },
+                ))
+            })
+            .collect();
+        let notes = check(&self.ex, &self.stated, &parts, &measured);
         for note in notes {
             self.warn(note);
         }
