@@ -408,3 +408,40 @@ fn outline_bounds_hold_the_display_mesh() {
         assert!(outline.diagonal() <= mesh.diagonal() * 1.5, "and is not much larger");
     }
 }
+
+/// An edge's hull holds the piece of curve the edge spans and leaves out the rest: a spline's
+/// piece is cut out of it, a polyline's segments past the piece are dropped. A whole curve, or
+/// one whose knots do not fit its points, keeps all its control points.
+#[test]
+fn an_edge_hull_is_the_piece_of_curve_it_spans() {
+    use solidcore_record::brep::Curve;
+    let hull = |c: &Curve, interval: [f64; 2]| {
+        let mut b = solidcraft_geom::Aabb3::EMPTY;
+        super::curve_hull(c, interval, &mut b);
+        b
+    };
+    let holds = |c: &Curve, interval: [f64; 2], b: &solidcraft_geom::Aabb3| {
+        let e = solidcraft_geom::brep::eval::CurveEval::new(c).unwrap();
+        (0..=64).all(|i| b.inflated(1e-9).contains(e.point(interval[0] + (interval[1] - interval[0]) * f64::from(i) / 64.0).unwrap()))
+    };
+    // Half an ellipse 80 m by 200 mm, its minor vertex at the origin at t = 4.
+    let (a, r, w) = (40_000.0, 100.0, std::f64::consts::FRAC_1_SQRT_2);
+    let half = Curve::RationalSpline {
+        knots: vec![3., 3., 3., 4., 4., 5., 5., 5.],
+        homogeneous: vec![[a, -r, 0., 1.], [a * w, 0., 0., w], [0., 0., 0., 1.], [-a * w, 0., 0., w], [-a, -r, 0., 1.]],
+    };
+    let sliver = [3.9999, 4.0001];
+    let b = hull(&half, sliver);
+    assert!(holds(&half, sliver, &b) && b.diagonal() < 20.0, "{b:?}");
+    assert!(hull(&half, [3., 5.]).diagonal() > 2.0 * a, "the whole half keeps its control points");
+    // A quadratic spline pulled far out by its middle point, cut near its start.
+    let bow = Curve::Spline { knots: vec![0., 0., 0., 1., 1., 1.], points: vec![[0., 0., 0.], [1000., 1000., 0.], [2., 0., 0.]] };
+    let start = [0., 0.001];
+    let b = hull(&bow, start);
+    assert!(holds(&bow, start, &b) && b.diagonal() < 5.0, "{b:?}");
+    let odd = Curve::Spline { knots: vec![0., 0., 1., 0.5, 1., 1.], points: vec![[0., 0., 0.], [1000., 1000., 0.], [2., 0., 0.]] };
+    assert!(hull(&odd, start).diagonal() > 1000.0, "knots that decrease keep all the control points");
+    let path = Curve::Polyline { points: vec![[-1000., 0., 0.], [0., 0., 0.], [1., 0., 0.], [2., 0., 0.], [1000., 0., 0.]] };
+    let b = hull(&path, [1.2, 2.5]);
+    assert!(holds(&path, [1.2, 2.5], &b) && b.min.x == 0.0 && b.max.x == 2.0, "{b:?}");
+}

@@ -337,7 +337,8 @@ pub(crate) fn surface_body(r: &Brep) -> Result<Body> {
 /// `body` (made by an operation on `operands`) with the history that every face and edge is new to
 /// it.
 pub(crate) fn all_new(body: Body, operands: &[&Body]) -> Result<Body> {
-    let r = body.record();
+    // The operation's own record (solidcore's form of the body it made).
+    let r = body.kernel_record();
     let faces = vec![record::generated(Vec::new()); r.faces.len()];
     let h = record_history(r, operands.len(), faces, |_, _, _| Vec::new());
     body.with_history_counts(h, &record::counts(operands))
@@ -833,7 +834,8 @@ pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     if faces.is_empty() {
         return Err(invalid("no faces given"));
     }
-    let r = body.record();
+    // Solidcore's operation, on its own form of the body.
+    let r = body.kernel_record();
     let left: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !faces.contains(f)).map(|f| (f, false)).collect();
     if left.is_empty() {
         return Err(invalid("that would delete every face of the body"));
@@ -1011,7 +1013,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
-    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.record()) {
+    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.kernel_record()) {
         return Err(invalid(format!(
             "not supported yet: thickening a sheet whose faces face different ways (faces {a} and {b}): turn them to one side with Reverse Normal first"
         )));
