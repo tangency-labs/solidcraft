@@ -6790,3 +6790,76 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
         assert!(d < 1e-6, "{p:?} at {d} from the shell's faces");
     }
 }
+
+/// #25014: an ellipse (semi-axes 30 and 20, as a rational quadratic B-spline) extruded 25 along
+/// z with its side drafted `draft` inward (radians), shelled closed at `wall`. A side drafted
+/// inward from the bottom is, at height z, the outline offset inward by z tan(draft), and its
+/// inward offset by the wall is the same family at z tan(draft) + wall / cos(draft) (the
+/// issue's derivation). For an inward offset d below the outline's least radius of curvature
+/// (20^2 / 30 = 13.3 here; d is at most 3.2) the area is Steiner's A(d) = A0 - L d + pi d^2,
+/// A0 = 600 pi, L the ellipse's length (quadrature). So the shell is
+/// int_0^25 A(z t) dz - int_wall^(25 - wall) A(z t + wall / cos(draft)) dz, both polynomials in z.
+/// The side's offset is a B-spline approximation of its offset surface, so the shell's volume is
+/// held to 1e-6 relative (the undrafted spline of the issue built within 8e-8 of its closed form).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn drafted_ellipse_shell(draft: f64, wall: f64) -> f64 {
+    let (a, b, h) = (30.0_f64, 20.0_f64, 25.0_f64);
+    let length = integral(0.0, 2.0 * PI, |th| {
+        (a * a * th.sin() * th.sin() + b * b * th.cos() * th.cos()).sqrt()
+    });
+    let t = draft.tan();
+    // int A(t z + e) dz from z0 to z1
+    let area = |z0: f64, z1: f64, e: f64| {
+        let g = |z: f64| {
+            600.0 * PI * z - length * (t * z * z / 2.0 + e * z)
+                + PI * (t * t * z * z * z / 3.0 + t * e * z * z + e * e * z)
+        };
+        g(z1) - g(z0)
+    };
+    area(0.0, h, 0.0) - area(wall, h - wall, wall / draft.cos())
+}
+
+#[test]
+fn a_drafted_spline_extrusion_shells_closed_to_its_offset_family() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (30.0, 20.0);
+    let ellipse = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, r],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, r],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, r],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, r],
+            [a, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    };
+    // undrafted first: the same closed form at t = 0, against a body that builds today
+    for (draft, wall) in [(0.0, 1.9), (3.0 * PI / 180.0, 1.9), (3.0 * PI / 180.0, 1.0)] {
+        let part = extrude(
+            std::slice::from_ref(&ellipse),
+            [0.0, 0.0, 1.0],
+            25.0,
+            draft,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let o = part.own_order();
+        shell(&part, &o, &[], -wall)
+            .unwrap_or_else(|e| panic!("draft {draft}, wall {wall}: {e:?}"));
+        let want = drafted_ellipse_shell(draft, wall);
+        let got = volume(&part);
+        assert!(
+            rel(got, want) < 1e-6,
+            "draft {draft}, wall {wall}: {got} vs {want}"
+        );
+    }
+}
