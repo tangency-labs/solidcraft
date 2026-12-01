@@ -6058,3 +6058,99 @@ fn a_small_hole_into_a_rim_round_off_its_seam_follows_the_top_up() {
     let got = volume(&body);
     assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
 }
+
+/// SolidCraft #24317: a 100 mm cube with an R30 fillet on one edge, a through-hole puncturing
+/// the fillet, and a 10 mm chamfer on the hole rim produces a swapped `ProceduralBlend` chamfer
+/// face (`s` along `v`) meeting a plane, fillet cylinder, and cone chamfer at two 4-face corners.
+/// Shelling 2 mm inward must extend the swapped blend along its spine (before its section, across
+/// multiple spans as needed), split the curved 4-face corners along the analytic cylinder/cone
+/// crossing, and produce valid closed and open-bottom manifold solids.
+#[test]
+fn cube_with_fillet_punctured_by_chamfered_hole_shells_closed_and_open() {
+    all_fixes();
+    let hole_r = 25.0;
+    let wall = 2.0;
+    // Removing the flat 2 mm bottom face removes (96^2 - pi * 27^2) * 2 mm^3.
+    let expected_bottom_slab = (96.0 * 96.0 - PI * (hole_r + wall) * (hole_r + wall)) * wall;
+
+    for y in [40.0, 45.0] {
+        let b = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]).unwrap();
+        let fillet_edge = edge_at(&b, [50.0, 0.0, 100.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[fillet_edge],
+            &[30.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let hole = make_cylinder([50.0, y, -5.0], hole_r, 110.0).unwrap();
+        let b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let hole_edges = session::with_body("hole_rim_edges", &b, |k, brep| {
+            let mut out = Vec::new();
+            for (i, &ed) in brep.edge_list().iter().enumerate() {
+                let eobj = brep.edge(ed)?;
+                let mid_t = 0.5 * (eobj.interval.min() + eobj.interval.max());
+                let Some(crv) = eobj.curve.as_ref() else {
+                    continue;
+                };
+                let mid = crv.evaluate_point(k, mid_t)?;
+                let dx = mid.x - 50.0;
+                let dy = mid.y - y;
+                let r2 = dx * dx + dy * dy;
+                if r2 > (hole_r - 1.0) * (hole_r - 1.0)
+                    && r2 < (hole_r + 1.0) * (hole_r + 1.0)
+                    && mid.z > 60.0
+                {
+                    out.push(i);
+                }
+            }
+            Ok(Some(out))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(hole_edges.len(), 3, "y={y}: expected 3 rim edges");
+        let radii = vec![10.0; hole_edges.len()];
+        blend(
+            &b,
+            Blend::Chamfer,
+            &hole_edges,
+            &radii,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let ord = b.own_order();
+        let closed = b.copy().unwrap();
+        shell(&closed, &ord, &[], -wall)
+            .unwrap_or_else(|e| panic!("y={y}: closed shell failed: {e:?}"));
+        let rep = closed.check(crate::CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "y={y}: closed shell invalid: {rep}");
+        assert_eq!(closed.counts().unwrap(), [22, 56, 36]);
+        let v_closed = closed.volume(1e-6).unwrap();
+
+        let bottom = (0..ord.faces.len())
+            .find(|&f| {
+                b.face_plane_normal(&ord, f)
+                    .unwrap()
+                    .is_some_and(|n| n.value[2] < -0.5)
+            })
+            .unwrap();
+        let open = b.copy().unwrap();
+        shell(&open, &ord, &[bottom], -wall)
+            .unwrap_or_else(|e| panic!("y={y}: open shell failed: {e:?}"));
+        let rep_open = open.check(crate::CheckLevel::All).unwrap();
+        assert!(rep_open.is_valid(), "y={y}: open shell invalid: {rep_open}");
+        assert_eq!(open.counts().unwrap(), [22, 56, 36]);
+        let v_open = open.volume(1e-6).unwrap();
+        let diff = v_closed - v_open;
+        assert!(
+            (diff - expected_bottom_slab).abs() < 1e-2,
+            "y={y}: removed bottom slab volume {diff} vs expected {expected_bottom_slab}"
+        );
+    }
+}
