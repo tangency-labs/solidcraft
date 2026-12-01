@@ -1,4 +1,4 @@
-#### WR-780. `SmOffsetSurface::SwapUV` keeps the periodic flags and singular sides of the unswapped directions
+#### WR-15666. `SmOffsetSurface::SwapUV` keeps the periodic flags and singular sides of the unswapped directions
 - **Severity:** Wrong result
 - **Area:** Surfaces (offset surfaces)
 - **Location:** `source/SMLib/src/SmOffsetSurface.cpp:1762`, `SmOffsetSurface::SwapUV`. It swaps `m_pExtendedSurface` and `m_pSurface` and negates `m_dOffsetDistance`, and leaves `m_bIsPeriodicOnU`, `m_bIsPeriodicOnV` and `m_lSingularities` as they were. `sm_ExtendSurface` (the same file) wraps a parameter by those flags and clamps it to the singular sides.

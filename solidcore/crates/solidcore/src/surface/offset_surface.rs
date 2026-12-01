@@ -110,7 +110,7 @@
 //!   surface splits the base surface a second time for the extended halves;
 //!   `STEPInversion` retries on the extended surface with the tolerance not widened by
 //!   the offset.
-//! - **`SwapUV` swaps the periodic flags and singular sides** (not upstream, WR-780):
+//! - **`SwapUV` swaps the periodic flags and singular sides** (not upstream, WR-15666):
 //!   upstream keeps `m_bIsPeriodicOnU`/`V` and `m_lSingularities`, so after a swap the
 //!   extension wraps and clamps the wrong directions.
 //! - **Recursion.** The pole step-off of `EvaluatePlainOrSimple` evaluates itself at
@@ -2062,7 +2062,7 @@ impl OffsetSurface {
     /// distance once (`SwapUV`). With an extension present, the base's swap keeps the
     /// extension's one negation, where upstream negates again and leaves the offset on
     /// the wrong side of its base (WR-164).
-    /// Not upstream (WR-780): the periodic flags and the singular sides are swapped with
+    /// Not upstream (WR-15666): the periodic flags and the singular sides are swapped with
     /// the directions they describe.
     ///
     /// # Errors
@@ -2106,7 +2106,7 @@ impl OffsetSurface {
                 SurfaceFailure::BaseSurfaceNotOwned,
             ));
         }
-        // not upstream (WR-780): the periodic flags and the singular sides describe the
+        // not upstream (WR-15666): the periodic flags and the singular sides describe the
         // directions, so they swap with them (upstream keeps them, and the extension
         // then wraps or clamps the wrong direction)
         core::mem::swap(&mut self.is_periodic_on_u, &mut self.is_periodic_on_v);
@@ -3800,7 +3800,7 @@ impl SurfaceEvaluate for OffsetEval<'_> {
 }
 
 /// The singular sides `sides` (an or of `SS_UMIN`, `SS_VMIN`, `SS_UMAX`, `SS_VMAX`, with
-/// any other bit such as `SS_UNKNOWN` kept) with `u` and `v` exchanged (WR-780).
+/// any other bit such as `SS_UNKNOWN` kept) with `u` and `v` exchanged (WR-15666).
 const fn swapped_sides(sides: u32) -> u32 {
     let mut out = sides & !(SS_UMIN | SS_VMIN | SS_UMAX | SS_VMAX);
     if sides & SS_UMIN != 0 {

@@ -1,4 +1,4 @@
-//! tangency-labs/solidcraft#15559 (WR-780): after `SwapUV`, an offset surface past its
+//! tangency-labs/solidcraft#15559 (WR-15666): after `SwapUV`, an offset surface past its
 //! periodic direction is evaluated at the periodic image of the parameter.
 //!
 //! Upstream's `SmOffsetSurface::SwapUV` swaps the base surface's directions but keeps
