@@ -808,6 +808,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         notes: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Container provenance is informational and cannot affect geometry.
+        container_generator: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
     } = a;
