@@ -7623,3 +7623,39 @@ fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
     assert!(scope.check(&root.to_string_lossy()).is_err(), "nothing outside the plugin's folders");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A live screen's face is kept by its persistent name: it survives an upstream edit and a save,
+/// reports itself lost when its face goes, and clears.
+#[test]
+fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
+    let mut s = Session::default();
+    let reply = s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[0,0,0],"body_name":"Cabinet"})).unwrap();
+    let feature = reply["feature"].as_u64().unwrap();
+    // The face looking down -Y: the front of the cabinet.
+    let marked = s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet","point":[20, 0, 15]})).unwrap();
+    assert_eq!(marked["body"], json!("Cabinet"));
+    let face = marked["face"].as_str().unwrap().to_string();
+    let status = |s: &mut Session| s.execute("plugin.screens", &json!({})).unwrap()["screens"][0].clone();
+    assert_eq!(status(&mut s)["status"], json!("set"));
+
+    s.execute("timeline.edit", &json!({"feature": feature, "set": {"length": "60"}})).unwrap();
+    let after = status(&mut s);
+    assert_eq!((after["status"].clone(), after["face"].clone()), (json!("set"), json!(face)), "a wider cabinet keeps its screen");
+    let world = s.world_state().unwrap();
+    let screen = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    let plane = screen.body.body.planar_face(screen.face).unwrap();
+    use solidcraft_geom::prelude::*;
+    assert!(plane.normal().y < -0.99, "still the front face");
+
+    let saved = serde_json::to_value(&s.doc).unwrap();
+    let reopened: solidcraft_doc::Document = serde_json::from_value(saved).unwrap();
+    assert_eq!(reopened.plugin_screens, s.doc.plugin_screens, "the screen is saved with the design");
+
+    s.execute("timeline.delete", &json!({"feature": feature.to_string()})).unwrap();
+    assert_eq!(status(&mut s)["status"], json!("lost"));
+
+    s.execute("plugin.screen", &json!({"plugin":"arcade"})).unwrap();
+    assert!(s.doc.plugin_screens.is_empty());
+    assert!(s.execute("plugin.screen", &json!({"plugin":"Arcade!","body":"Cabinet","point":[0,0,0]})).is_err());
+    assert!(s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet"})).is_err(), "a body needs a point");
+}

@@ -1137,7 +1137,7 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         Item::action(LAST_REPORT, tr!(app, "ui.plugin_menu_last_report"), "").on_if(app.import_report.is_some()),
         Item::sep(),
     ];
-    if app.plugin_menu.listed.iter().all(|plugin| plugin.entries.is_empty()) {
+    if app.plugin_menu.listed.iter().all(|plugin| plugin.entries.is_empty() && plugin.screen.is_none()) {
         rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_empty"), "").on_if(false));
     } else if !app.plugin_menu.listed.iter().any(|p| shown(app, p)) {
         rows.push(Item::action("empty", tr!(app, "ui.plugin_menu_all_off"), "").on_if(false));
@@ -1145,6 +1145,12 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     // A plugin turned off in Preferences › Plugins is left out; the others keep their index.
     // Entries only a docked panel runs are left out (`listed_in_menus`), and so is a plugin that
     // has no other entry.
+    // A live-screen plugin (`screen@0.1`) has no entries: its rows start and stop its screen.
+    for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p)) {
+        if let Some(spec) = &plugin.screen {
+            rows.push(Item::submenu(&format!("plugin:{p}"), &plugin.name, "", crate::plugin_screens::menu_rows(app, p, spec, &plugin.id)));
+        }
+    }
     for (p, plugin) in app.plugin_menu.listed.iter().enumerate().filter(|(_, p)| shown(app, p) && !p.entries.is_empty()) {
         let row = |e: usize, entry: &solidcraft_engine::plugin::Entry| {
             // Keep the menu's unillustrated rows for entries without an annotation.
@@ -1276,6 +1282,9 @@ pub(crate) fn adopt(app: &mut SolveApp, plugins: &[Listed]) {
 
 /// Run the Plugins menu's row `id` (from the menu or the File submenu).
 pub(crate) fn choose(app: &mut SolveApp, id: &str) {
+    if crate::plugin_screens::choose(app, id) {
+        return;
+    }
     if id == INSTALL {
         install_plugin_action(app);
         return;

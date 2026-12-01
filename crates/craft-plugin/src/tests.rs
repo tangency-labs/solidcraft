@@ -2431,3 +2431,47 @@ fn a_manifest_without_themes_reads_and_writes_as_before() {
     assert_eq!(written["runtime"]["module"], "plugin.wasm");
     assert!(parse(&json!({"id":"sample","name":"Sample","version":"1","themes":[{"id":"a","source":"a.json"}]})).is_err());
 }
+
+fn screen_manifest() -> Value {
+    json!({"id":"sample","name":"Sample","version":"1","capabilities":["screen@0.1"],"runtime":{
+        "module":"plugin.wasm","entries":[],"commands":[],
+        "screen":{"title":"Play","width":320,"height":200,"aspect":[4,3],"rate_hz":35,"file":{"label":"Level file","extensions":["wad"]}},
+        "limits":{"fuel":1000000,"memory_mib":64,"deadline_ms":5000}
+    }})
+}
+
+#[test]
+fn a_screen_plugin_declares_its_size_rate_and_file_and_nothing_else() {
+    let parsed = parse(&screen_manifest()).unwrap();
+    let runtime = parsed.runtime.unwrap();
+    let screen = runtime.screen.as_ref().unwrap();
+    assert_eq!((screen.width, screen.height, screen.rate_hz), (320, 200, 35));
+    assert!((screen.display_aspect() - 4.0 / 3.0).abs() < 1e-6);
+    assert_eq!(screen.frame_bytes(), 320 * 200 * 4);
+    assert_eq!(runtime.max_component_bytes(), MAX_IMPORTER_COMPONENT_BYTES, "a screen may carry its own data");
+
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut value = screen_manifest();
+        edit(&mut value);
+        parse(&value).unwrap_err()
+    };
+    refused(&|v| v["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]));
+    refused(&|v| v["runtime"]["commands"] = json!(["app.make"]));
+    refused(&|v| v["runtime"]["permissions"] = json!({"command_groups":["file"]}));
+    refused(&|v| v["runtime"]["screen"]["rate_hz"] = json!(61));
+    refused(&|v| v["runtime"]["screen"]["width"] = json!(1025));
+    refused(&|v| v["runtime"]["screen"]["file"]["extensions"] = json!([".wad"]));
+    refused(&|v| v["capabilities"] = json!(["commands@0.2"]));
+    let mut value = screen_manifest();
+    value["runtime"].as_object_mut().unwrap().remove("screen");
+    assert!(parse(&value).is_err(), "screen@0.1 needs a screen declaration");
+}
+
+#[test]
+fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
+    let spec = parse(&screen_manifest()).unwrap().runtime.unwrap().screen.unwrap();
+    assert!(screen::Frame { width: 320, height: 200, rgba: vec![0; 320 * 200 * 4] }.check(&spec).is_ok());
+    assert!(screen::Frame { width: 321, height: 200, rgba: vec![0; 321 * 200 * 4] }.check(&spec).is_err());
+    assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
+    assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
+}
