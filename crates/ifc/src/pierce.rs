@@ -583,7 +583,7 @@ mod tests {
     }
 
     fn volume(pieces: &[Extrusion]) -> f64 {
-        pieces.iter().map(|piece| piece.to_mesh().volume_mm3()).sum()
+        pieces.iter().map(|piece| piece.to_mesh().unwrap().volume_mm3()).sum()
     }
 
     #[test]
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(pieces.len(), 1);
         // The doorway is a notch in the outline, the window a hole in it.
         assert_eq!((pieces[0].profile.len(), pieces[0].holes.len()), (8, 1));
-        let mesh = pieces[0].to_mesh();
+        let mesh = pieces[0].to_mesh().unwrap();
         assert!(mesh.is_closed());
         let want = (4000.0 * 2700.0 - 900.0 * 2100.0 - 1200.0 * 1200.0) * 200.0;
         assert!((mesh.volume_mm3() - want).abs() < 1.0, "{} against {want}", mesh.volume_mm3());
@@ -614,7 +614,7 @@ mod tests {
         };
         let pieces = pierce(&host, &[hole]).expect("a plain case");
         assert!((volume(&pieces) - (4000.0 * 2700.0 - 900.0 * 2100.0) * 200.0).abs() < 1.0, "{}", volume(&pieces));
-        let (low, high) = pieces[0].to_mesh().bounds().unwrap();
+        let (low, high) = pieces[0].to_mesh().unwrap().bounds().unwrap();
         assert!(near(low, [800.0, 2000.0, 300.0]) && near(high, [1000.0, 6000.0, 3000.0]), "{low:?} {high:?}");
     }
 
@@ -684,10 +684,10 @@ mod tests {
         assert_eq!(pieces.len(), 3);
         let want = plan * 2700.0 - (900.0 * 2100.0 + 1200.0 * 1200.0) * 200.0;
         assert!((volume(&pieces) - want).abs() < 1.0, "{} against {want}", volume(&pieces));
-        assert!(pieces.iter().all(|piece| piece.to_mesh().is_closed()));
+        assert!(pieces.iter().all(|piece| piece.to_mesh().unwrap().is_closed()));
         let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for piece in &pieces {
-            let (l, h) = piece.to_mesh().bounds().unwrap();
+            let (l, h) = piece.to_mesh().unwrap().bounds().unwrap();
             (low, high) = ([0, 1, 2].map(|k| low[k].min(l[k])), [0, 1, 2].map(|k| high[k].max(h[k])));
         }
         assert!(
@@ -731,7 +731,7 @@ mod tests {
         assert_eq!((pieces.len(), pieces[0].holes.len()), (1, 1));
         let round = area(&circle);
         assert!((volume(&pieces) - (6000.0 * 3000.0 + 3000.0 * 2000.0 - round) * 200.0).abs() < 1.0, "{}", volume(&pieces));
-        assert!(pieces[0].to_mesh().is_closed());
+        assert!(pieces[0].to_mesh().unwrap().is_closed());
         // One that only dents the floor, one across its edge, two that
         // run into each other: for a CAD.
         assert!(pierce(&floor, &[shaft([1000.0, 1000.0], 2900.0, 400.0)]).is_none());

@@ -73,6 +73,7 @@ mod tests {
             placement: Placement { origin: low, ..Default::default() },
         }
         .to_mesh()
+        .unwrap()
     }
 
     fn near(got: f64, want: f64) -> bool {
@@ -167,7 +168,8 @@ mod tests {
             // Drawn upright in the wall's face, pushed through it.
             placement: Placement { origin: [0.0, 300.0, 0.0], x_axis: [1.0, 0.0, 0.0], z_axis: [0.0, -1.0, 0.0] },
         }
-        .to_mesh();
+        .to_mesh()
+        .unwrap();
         let left = subtract(&wall, &wedge).unwrap();
         // The cut runs from 2026 high at one end to 3000 at x = 3718.
         let slope = 1100.0 / 4200.0;

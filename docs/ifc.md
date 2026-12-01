@@ -12,12 +12,20 @@ The geometry is built once, at import: the design stores the resulting meshes an
 - **Elements as bodies.** Every element with a shape becomes a body under the element's name: walls, slabs, roofs, beams, columns, members, plates, footings, coverings, stairs, railings, windows, doors, curtain walls, furniture, reinforcement, fasteners, building services and proxies. An element whose parts have different surface styles is one body for each (a window's frame and its glass), the others named after their style: `Window`, `Window (Glass)`. An element its openings cut apart is a body for each piece (a wall a doorway goes right through: `Wall`, `Wall (2)`); the element is shown by all of them.
 - **Shapes.** Extruded area solids (arbitrary profiles with voids, rectangles and circles, solid or hollow, and the I, U and C shapes), triangulated and polygonal face sets, faceted breps and surface models as their facets, advanced breps (their flat faces as their facets; one with curved faces, such as a column whose rims are whole circles, read exactly by the kernel and then meshed), swept disks, mapped items and boolean results, half spaces among them (a wall cut to a roof's slope). Curved outlines are sampled into polygons, a whole circle into 36 sides; where the kernel builds the body, a ring of 36 points evenly round a circle is that circle again. A polygon the file itself gives (a pile written as twenty sides) stays that polygon.
 - **Openings.** An element's openings (`IfcRelVoidsElement`) are cut out of it, so a wall comes in with its door and window holes, and so is what its own boolean results take away (the holes punched in a cold-formed profile). An opening may be an extrusion, the faces of a prism, or any other closed solid given as faces (a splayed reveal, an arched head): the last is taken out of the element as a mesh, so an element it reaches is a mesh in both representations. An opening that has no body, only an outline that marks its place (the element's shape is already cut), is recorded and cuts nothing. One the reader can't read (not a closed solid, or of more than 6000 triangles) cuts nothing either: a single warning names the elements it leaves whole.
-- **Closed bodies.** The parts an element's shape is given in are joined into one mesh that is closed wherever they bound a solid (`solidcore::faceted_exchange::mend`): corners a hair's breadth apart become one (along open edges, as far apart as a file written in single precision puts them), faces that meet part way along each other's edges are split there, a facet left out of a shell is put in, a face two solids share is taken out, and solids that only touch along an edge, or lie in each other, each stay closed. A surface model's faces are turned to look outwards where that closes it. A closed body has a volume and a mass. What stays open (about one body in a hundred over the files this was measured on) is what the file gives as surfaces: open shells, surface models of fittings and furniture whose faces do not meet, trees drawn as cards.
+- **Closed bodies.** The parts an element's shape is given in are joined into one mesh that is closed wherever they bound a solid (`solidcore::faceted_exchange::mend`): corners a hair's breadth apart become one (along open edges, as far apart as a file written in single precision puts them), faces that meet part way along each other's edges are split there, a facet left out of a shell is put in, a face two solids share is taken out, and solids that only touch along an edge, or lie in each other, each stay closed. A surface model's faces are turned to look outwards where that closes it. A closed body has a volume and a mass. Open results include source surfaces (open shells, fittings and furniture whose faces do not meet, trees drawn as cards) and unresolved faceted Boolean cuts described under Limits.
 - **Looks.** A surface style's colour and transparency become the body's look, under the style's name; an element without a style of its own takes its material's. What the file makes wholly clear is shown at 10 % opacity, so it can still be seen and picked.
 - **Structure.** Each storey is a component, in the building's component when the file has several buildings. An element that has parts, or several bodies, is a component in its storey holding them. An element on no storey (the ground, a tree, a footing given to the building) lies in the file's own component, and the model keeps what holds it: the site, or a building. The components are held together by rigid joints, as an imported assembly's are; `component.unlock` releases them.
 - **Placement and units.** Coordinates are converted to millimetres and kept where the file places them. Map-conversion offsets and SI or conversion-based map units are converted to metres. A body that lies further from the origin than a design holds is left out with a warning.
 
 What the reader leaves out is reported in the `warnings` of `doc.open`'s reply, by element name; an element whose shape it can't read whole comes in without a shape, with its data.
+
+Profile meshes use constrained caps with the same boundary as their walls, including long, thin profiles and corners on straight edges. An incomplete or non-finite ring is reported rather than silently filling its hole or returning an uncapped solid. Swept disks use the half-angle mitre at a bend; a degenerate path or mitre is reported rather than shrinking the next section.
+
+Loose-edge repair requires matching, oppositely directed boundary edges and does not collapse an existing edge. Competing ways to fill a missing triangle are left unresolved. Duplicate solids are kept once even when their windings are opposite. If the work limit prevents verifying contact between closed shells, the shells stay separate and the import reports a warning; exhausting the limit is not evidence of contact.
+
+Fragments produced by cutting one solid keep that ownership through later openings and nested Boolean operations. Closed cut fragments are checked for partial internal contacts before accepting their combined boundary; this additional merging is not applied to independent source items. A later cavity stays with its cut solid, separate from any sibling that fills the cavity. Contact uses the existing corner precision, not the looser open-edge repair distance, so it does not bridge resolved gaps. A T-junction along an edge shared by touching shells is split into matching segments before those shells are told apart.
+
+If a source face labels a hole as its outer bound, the reader can exchange their roles only after the kernel verifies a planar enclosing ring with every other ring forming a separate hole. The original points are kept, and a warning reports the correction, including corrections to Boolean cutters. A larger ring alone is not proof: crossing, disjoint, touching or non-planar bounds that prevent verification are refused and reported, not guessed.
 
 ## Meshes or solids
 
@@ -80,6 +88,8 @@ Meshes are written as the flat faces their triangles tile: triangles that meet e
 
 A frame and its glass share one `Body` representation even when the frame is a solid and the glass is an open surface; their styles remain separate. Where pieces of a frame touch along its front, the front is still one face round the opening. Each face is written on its own solid's corners, so solids that only touch stay as far apart as the mesh keeps them. Where a joined outline would cross or touch itself, run back along itself, or come nearer itself than the declared precision, the exporter first leaves out the triangles along the face's edge that are thinner than that precision, writing them beside the face as they are, and otherwise keeps the face's triangles, rather than write a face that a reader could fill across the opening or turn the wrong way.
 
+Planarity and boundary separation are checked on the coordinates actually written, not just the nearby representatives used to discover connectivity. Profile areas and winding are computed about a local origin, so translating a small profile far from the origin does not cancel its area.
+
 Products with `IfcLocalPlacement` and 3D axis placements are positioned on import. Grid and linear placements are not yet resolved; affected elements are retained without geometry and reported in `issues` rather than placed at the origin.
 
 ## Limits
@@ -93,7 +103,7 @@ Products with `IfcLocalPlacement` and 3D axis placements are positioned on impor
 - Solids that lie in each other (a duct fitting given as overlapping boxes) are each kept whole; the body's volume is then their sum, not their union's.
 - An element its openings cut apart is a body for each piece; written out and opened again it is one body of the same shape: a file has no word for which of an element's shapes go together.
 - Only the end of an opening along its sweep is carried out past the face it all but reaches; an outline that ends a hair short of an edge of the element is cut as the file gives it, and leaves a sliver that thin.
-- A solid with another taken away that is no prism (`IfcBooleanResult` with a faceted body) is worked out as a mesh, without the kernel; where the two have faces in one plane that overlap in part, the result may stay open.
+- A solid with another taken away that is no prism (`IfcBooleanResult` with a faceted body) is worked out by SolidCore's source-facet subtraction, not its B-rep Boolean operations; where the two have faces in one plane that overlap in part, the result may stay open.
 - Of an element made of constituents (`IfcMaterialConstituentSet`: a window's frame and glazing) the first one's material is the element's.
 - Spaces, zones, grids and annotations are not imported.
 - There is no window for the building model yet: `ifc.model`, `ifc.element` and `ifc.property.set` are commands (scripts, the control channel, MCP).
@@ -102,6 +112,12 @@ Products with `IfcLocalPlacement` and 3D axis placements are positioned on impor
 ## Checking files of your own
 
 The [buildingSMART IFC Validation Service](https://technical.buildingsmart.org/services/validation-service/) can check an individual exported file against the standard. To generate synthetic IFC4 and IFC4X3 samples (a cone and a curved revolution), set `IFC_VALIDATION_DIR` to an existing output folder and run `cargo test -p solidcraft-io --lib cone_and_curved_revolution_keep_their_exact_faces`. This writes the samples locally; it uploads nothing. A passing file report is not buildingSMART software certification; no certification is claimed for this exporter.
+
+The committed regressions check malformed profiles and their warnings, verified face-bound repairs (including Boolean cutters), shell ownership, all three schema round trips and document metadata. Closure is checked on each owning body: a cavity and a separate sibling filling it have coincident surfaces, not one manifold boundary. Run the IFC and application integration tests together with:
+
+```sh
+cargo nextest run --locked --cargo-profile ci --profile ci -p solidcraft-ifc -p solidcraft-io -p solidcraft-doc -p solidcraft-engine -p solidcraft-kernel -p solidcraft-cli -E 'package(=solidcraft-ifc) | test(ifc) | test(a_read_without_the_check_keeps_the_part_its_check_fails_as_read)'
+```
 
 Two ignored tests take files from the environment and print what they make of them:
 
@@ -138,6 +154,8 @@ tubes, joins an element's parts into closed meshes, orients Boolean operands and
 their facets (`solidcore::faceted_exchange::{mesh, triangulate, mend, difference}`). The IFC
 adapter (`crates/ifc/src/csg.rs`) chooses what to cut and sets the operand and work limits.
 Exceeding either is a refusal, not an empty solid.
+
+Sweep meshing returns a typed refusal for an invalid boundary. Exact circular profiles are checked against the design's coordinate limit using their placed analytic extrema, not only their sample points. Cavity ownership uses referenced shell vertices; unused positions do not change which solid owns a void. Coplanar overlap repair visits candidates lazily rather than storing a quadratic table of facet pairs.
 
 | What | Where |
 |---|---|

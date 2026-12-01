@@ -5,8 +5,8 @@
 
 pub use solidcraft_kernel::services::faceted_exchange::geometry::Placement;
 use solidcraft_kernel::services::faceted_exchange::geometry::{ProfileExtrusion, signed_area as ring_area};
-pub use solidcraft_kernel::services::faceted_exchange::mesh::Mesh;
-pub use solidcraft_kernel::services::faceted_exchange::triangulate::{triangulate, triangulate_face};
+pub use solidcraft_kernel::services::faceted_exchange::mesh::{Mesh, Refusal};
+pub use solidcraft_kernel::services::faceted_exchange::triangulate::{repair_outer_bound, triangulate, triangulate_face};
 
 /// The sides a whole analytic circle of a file is sampled into.
 pub const CIRCLE_SIDES: usize = 36;
@@ -59,7 +59,7 @@ impl Extrusion {
     }
 
     /// The solid as a closed triangle mesh in world coordinates.
-    pub fn to_mesh(&self) -> Mesh {
+    pub fn to_mesh(&self) -> Result<Mesh, Refusal> {
         self.as_profile().to_mesh()
     }
 }

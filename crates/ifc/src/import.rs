@@ -11,21 +11,69 @@ use crate::{
     ProfileKind, PropertySet, Storey,
 };
 
-use crate::geometry::{Extrusion, Mesh, Placement, triangulate_face};
+use crate::geometry::{Extrusion, Mesh, Placement, repair_outer_bound, triangulate_face};
 use crate::schema::IfcVersion;
 use crate::step::{StepEntity, StepFile, StepValue, parse_watched};
 use crate::watch::{Unwatched, Watch, check};
 use crate::{advanced, shapes};
 use solidcraft_kernel::services::faceted_exchange::decode_geometry::{self as geometry, CurvePlane, Frame, HalfSpacePlane, RightPrism};
+use solidcraft_kernel::services::faceted_exchange::geometry::Bounds;
 
 #[derive(Debug, Clone)]
 pub enum ImportedGeometry {
     Extrusion(Extrusion),
     Mesh(Mesh),
+    /// Fragments created by cutting one source solid, not independent representation items.
+    CutPieces(Vec<ImportedGeometry>),
     /// One solid boundary including its oriented cavity shells, never fused with sibling items.
     WithVoids(Mesh),
     /// Explicitly open source geometry; mesh repair must not invent closing faces.
     Surface(Mesh),
+}
+
+impl ImportedGeometry {
+    pub(crate) fn owns_voids(&self) -> bool {
+        match self {
+            Self::WithVoids(_) => true,
+            Self::CutPieces(parts) => parts.iter().any(Self::owns_voids),
+            _ => false,
+        }
+    }
+
+    pub fn to_mesh(&self) -> Result<Mesh, crate::geometry::Refusal> {
+        match self {
+            Self::Extrusion(extrusion) => extrusion.to_mesh(),
+            Self::Mesh(mesh) | Self::WithVoids(mesh) | Self::Surface(mesh) => Ok(mesh.clone()),
+            Self::CutPieces(parts) => {
+                let meshes = parts.iter().map(Self::to_mesh).collect::<Result<Vec<_>, _>>()?;
+                Ok(crate::mend::join_cut_parts(&meshes))
+            }
+        }
+    }
+
+    fn bounds(&self) -> Option<Bounds> {
+        match self {
+            Self::Extrusion(extrusion) => extrusion.as_profile().bounds(),
+            Self::Mesh(mesh) | Self::WithVoids(mesh) | Self::Surface(mesh) => mesh.bounds(),
+            Self::CutPieces(parts) => parts.iter().filter_map(Self::bounds).reduce(geometry::union_bounds),
+        }
+    }
+
+    fn into_parts(self) -> Vec<Self> {
+        match self {
+            Self::CutPieces(parts) => parts.into_iter().flat_map(Self::into_parts).collect(),
+            part => vec![part],
+        }
+    }
+
+    pub(crate) fn from_cut_parts(parts: Vec<Self>) -> Option<Self> {
+        let mut parts: Vec<_> = parts.into_iter().flat_map(Self::into_parts).collect();
+        match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(Self::CutPieces(parts)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -348,17 +396,18 @@ pub fn import_ifc_watched(text: &str, watch: &dyn Watch) -> Result<ImportedModel
             // An opening given as faces is cut as the prism those make; if they make none, as
             // they are.
             unread |= cut.incomplete || cut.solids.is_empty();
-            for solid in cut.solids {
+            for solid in cut.solids.into_iter().flat_map(ImportedGeometry::into_parts) {
                 match solid {
                     ImportedGeometry::Extrusion(extrusion) => openings.push(extrusion),
                     ImportedGeometry::Surface(_) => unread = true,
                     ImportedGeometry::WithVoids(mesh) => cutters.push(mesh),
-                    ImportedGeometry::Mesh(mesh) => match extrusion_of(&mesh) {
-                        Some(extrusion) => openings.push(extrusion),
-                        None => match mesh_cutter(mesh) {
-                            Some(mesh) => cutters.push(mesh),
-                            None => unread = true,
-                        },
+                    solid => match solid.to_mesh().ok().and_then(|mesh| match extrusion_of(&mesh) {
+                        Some(extrusion) => Some(ImportedGeometry::Extrusion(extrusion)),
+                        None => mesh_cutter(mesh).map(ImportedGeometry::Mesh),
+                    }) {
+                        Some(ImportedGeometry::Extrusion(extrusion)) => openings.push(extrusion),
+                        Some(ImportedGeometry::Mesh(mesh)) => cutters.push(mesh),
+                        _ => unread = true,
                     },
                 }
             }
@@ -1379,10 +1428,10 @@ fn read_items(
                         Some(half) => halves.push(half),
                         None => reduced = true,
                     },
-                    cutter => match cutter.and_then(|second| read_cutter(file, units, second, frame, element_id)) {
+                    cutter => match cutter.and_then(|second| read_cutter(file, units, second, frame, element_id, issues)) {
                         Some(ImportedGeometry::Extrusion(taken)) => boxes.push(taken),
                         Some(ImportedGeometry::Mesh(taken) | ImportedGeometry::WithVoids(taken)) => bodies.push(taken),
-                        Some(ImportedGeometry::Surface(_)) | None => reduced = true,
+                        Some(ImportedGeometry::CutPieces(_) | ImportedGeometry::Surface(_)) | None => reduced = true,
                     },
                 }
                 match file.deref(link.attr(1)) {
@@ -1398,20 +1447,13 @@ fn read_items(
             let mut base = Body::default();
             read_items(file, units, styles, first, frame, look.as_ref(), element_id, profile_hint, issues, (depth + 1, &mut *budget), &mut base);
             // A half space has no end: what it takes away is as large as the solid is.
-            let around = base
-                .solids
-                .iter()
-                .filter_map(|solid| match solid {
-                    ImportedGeometry::Extrusion(extrusion) => extrusion.as_profile().bounds(),
-                    ImportedGeometry::Mesh(mesh) | ImportedGeometry::WithVoids(mesh) | ImportedGeometry::Surface(mesh) => mesh.bounds(),
-                })
-                .reduce(geometry::union_bounds);
+            let around = base.solids.iter().filter_map(ImportedGeometry::bounds).reduce(geometry::union_bounds);
             for half in &halves {
                 match around.map(|(low, high)| half.within(low, high)) {
                     Some(Ok(Some(ImportedGeometry::Extrusion(taken)))) => boxes.push(taken),
                     Some(Ok(Some(ImportedGeometry::Mesh(taken) | ImportedGeometry::WithVoids(taken)))) => bodies.push(taken),
                     Some(Ok(None)) | None => {}
-                    Some(Ok(Some(ImportedGeometry::Surface(_)))) | Some(Err(())) => reduced = true,
+                    Some(Ok(Some(ImportedGeometry::CutPieces(_) | ImportedGeometry::Surface(_)))) | Some(Err(())) => reduced = true,
                 }
             }
             if reduced {
@@ -1420,81 +1462,109 @@ fn read_items(
             out.incomplete |= base.incomplete || reduced;
             out.vanished |= base.vanished;
             // Cut only this BooleanResult's first operand, never sibling representation items.
-            bodies.extend(boxes.iter().map(Extrusion::to_mesh));
+            match boxes.iter().map(Extrusion::to_mesh).collect::<Result<Vec<_>, _>>() {
+                Ok(meshes) => bodies.extend(meshes),
+                Err(why) => {
+                    issues.push(format!("#{element_id}: boolean cutter not meshed: {why}; first operand retained"));
+                    out.incomplete = true;
+                    out.solids.extend(base.solids);
+                    out.looks.extend(base.looks);
+                    return;
+                }
+            }
             let had = !base.solids.is_empty();
             let before = out.solids.len();
             for (solid, look) in base.solids.into_iter().zip(base.looks) {
-                let mut cut_pieces = None;
-                if bodies.len() == boxes.len()
-                    && let ImportedGeometry::Extrusion(extrusion) = &solid
-                    && let Ok(pieces) = crate::pierce::try_pierce_watched(extrusion, &boxes, units.watch)
-                {
-                    let bounds = extrusion.as_profile().bounds();
-                    if pieces.len() < 2 || !boxes.iter().any(|tool| crate::csg::may_enclose(bounds, tool.as_profile().bounds())) {
-                        out.looks.extend(std::iter::repeat_n(look, pieces.len()));
-                        out.solids.extend(pieces.into_iter().map(ImportedGeometry::Extrusion));
-                        continue;
+                let grouped = matches!(solid, ImportedGeometry::CutPieces(_));
+                let group_start = out.solids.len();
+                for solid in solid.into_parts() {
+                    let look = look.clone();
+                    let mut cut_pieces = None;
+                    if bodies.len() == boxes.len()
+                        && let ImportedGeometry::Extrusion(extrusion) = &solid
+                        && let Ok(pieces) = crate::pierce::try_pierce_watched(extrusion, &boxes, units.watch)
+                    {
+                        let bounds = extrusion.as_profile().bounds();
+                        if pieces.len() < 2 || !boxes.iter().any(|tool| crate::csg::may_enclose(bounds, tool.as_profile().bounds())) {
+                            let pieces = ImportedGeometry::from_cut_parts(pieces.into_iter().map(ImportedGeometry::Extrusion).collect());
+                            out.looks.extend(pieces.as_ref().map(|_| look));
+                            out.solids.extend(pieces);
+                            continue;
+                        }
+                        cut_pieces = Some(pieces);
                     }
-                    cut_pieces = Some(pieces);
-                }
-                if units.watch.cancelled() {
-                    out.incomplete = true;
-                    return;
-                }
-                let mut hollow = matches!(solid, ImportedGeometry::WithVoids(_));
-                let mut left = match solid {
-                    ImportedGeometry::Extrusion(extrusion) => extrusion.to_mesh(),
-                    ImportedGeometry::Mesh(mesh) | ImportedGeometry::WithVoids(mesh) => mesh,
-                    ImportedGeometry::Surface(_) => {
-                        issues.push(format!("#{element_id}: an open surface cannot be a solid Boolean operand"));
-                        out.incomplete = true;
-                        continue;
-                    }
-                };
-                let mut refused = false;
-                for taken in &bodies {
                     if units.watch.cancelled() {
                         out.incomplete = true;
                         return;
                     }
-                    match crate::csg::subtract(&left, taken) {
-                        Ok(rest) => {
-                            let may_enclose = crate::csg::may_enclose(left.bounds(), taken.bounds());
-                            left = rest;
-                            if hollow || may_enclose {
-                                match crate::csg::hollow_boundary(&left) {
-                                    Ok(Some(boundary)) => {
-                                        left = boundary;
-                                        hollow = true;
-                                    }
-                                    Ok(None) => hollow = false,
-                                    Err(why) => {
-                                        hollow = false;
-                                        issues.push(format!("#{element_id}: cannot classify cavity shells: {why}"));
+                    let mut hollow = matches!(solid, ImportedGeometry::WithVoids(_));
+                    let mut left = match solid {
+                        ImportedGeometry::Surface(_) => {
+                            issues.push(format!("#{element_id}: an open surface cannot be a solid Boolean operand"));
+                            out.incomplete = true;
+                            continue;
+                        }
+                        solid => match solid.to_mesh() {
+                            Ok(mesh) => mesh,
+                            Err(why) => {
+                                issues.push(format!("#{element_id}: boolean operand not meshed: {why}"));
+                                out.incomplete = true;
+                                continue;
+                            }
+                        },
+                    };
+                    let mut refused = false;
+                    for taken in &bodies {
+                        if units.watch.cancelled() {
+                            out.incomplete = true;
+                            return;
+                        }
+                        match crate::csg::subtract(&left, taken) {
+                            Ok(rest) => {
+                                let may_enclose = crate::csg::may_enclose(left.bounds(), taken.bounds());
+                                left = rest;
+                                if hollow || may_enclose {
+                                    match crate::csg::hollow_boundary(&left) {
+                                        Ok(Some(boundary)) => {
+                                            left = boundary;
+                                            hollow = true;
+                                        }
+                                        Ok(None) => hollow = false,
+                                        Err(why) => {
+                                            hollow = false;
+                                            issues.push(format!("#{element_id}: cannot classify cavity shells: {why}"));
+                                        }
                                     }
                                 }
                             }
+                            Err(why) if cut_pieces.is_some() => {
+                                refused = true;
+                                issues.push(format!("#{element_id}: cavity boundary refused: {why}; retaining cut pieces"));
+                                break;
+                            }
+                            Err(why) => issues.push(format!("#{element_id}: subtraction refused: {why}; this cut was not applied")),
                         }
-                        Err(why) if cut_pieces.is_some() => {
-                            refused = true;
-                            issues.push(format!("#{element_id}: cavity boundary refused: {why}; retaining cut pieces"));
-                            break;
-                        }
-                        Err(why) => issues.push(format!("#{element_id}: subtraction refused: {why}; this cut was not applied")),
+                    }
+                    // Nothing left of it: it is no part of the element.
+                    if (!hollow || refused)
+                        && let Some(pieces) = cut_pieces
+                    {
+                        let pieces = ImportedGeometry::from_cut_parts(pieces.into_iter().map(ImportedGeometry::Extrusion).collect());
+                        out.looks.extend(pieces.as_ref().map(|_| look));
+                        out.solids.extend(pieces);
+                    } else if !left.is_empty() {
+                        out.solids.push(if hollow { ImportedGeometry::WithVoids(left) } else { ImportedGeometry::Mesh(left) });
+                        out.looks.push(look);
                     }
                 }
-                // Nothing left of it: it is no part of the element.
-                if (!hollow || refused)
-                    && let Some(pieces) = cut_pieces
-                {
-                    out.looks.extend(std::iter::repeat_n(look, pieces.len()));
-                    out.solids.extend(pieces.into_iter().map(ImportedGeometry::Extrusion));
-                } else if !left.is_empty() {
-                    out.solids.push(if hollow { ImportedGeometry::WithVoids(left) } else { ImportedGeometry::Mesh(left) });
-                    out.looks.push(look);
+                if grouped {
+                    let pieces = ImportedGeometry::from_cut_parts(out.solids.drain(group_start..).collect());
+                    out.looks.truncate(group_start);
+                    out.looks.extend(pieces.as_ref().map(|_| look));
+                    out.solids.extend(pieces);
                 }
             }
-            out.vanished |= had && out.solids.len() == before;
+            out.vanished |= had && out.solids.len() == before && !out.incomplete;
         }
         _ => match read_item(file, units, item, frame, element_id, profile_hint, issues) {
             Some(solid) => {
@@ -1588,19 +1658,21 @@ fn read_item(
                 issues.push(format!("#{element_id}: swept-disk radius must be finite and positive"));
                 return None;
             }
-            let mut mesh = match item.attr(2) {
+            let mesh = match item.attr(2) {
                 StepValue::Null => Mesh::tube(&path, radius, crate::geometry::CIRCLE_SIDES as u32),
                 value => {
-                    match value.as_f64().and_then(|r| Mesh::hollow_tube(&path, radius, r * units.length_to_mm, crate::geometry::CIRCLE_SIDES as u32))
-                    {
-                        Some(mesh) => mesh,
-                        None => {
-                            issues.push(format!("#{element_id}: swept-disk inner radius must be positive and smaller than the outer radius"));
-                            return None;
-                        }
-                    }
+                    let Some(inner) = value.as_f64().map(|r| r * units.length_to_mm).filter(|r| r.is_finite() && *r > 0. && *r < radius) else {
+                        issues.push(format!("#{element_id}: swept-disk inner radius must be positive and smaller than the outer radius"));
+                        return None;
+                    };
+                    Mesh::hollow_tube(&path, radius, inner, crate::geometry::CIRCLE_SIDES as u32)
                 }
             };
+            let mut mesh = mesh
+                .inspect_err(|why| {
+                    issues.push(format!("#{element_id}: swept-disk geometry not meshed: {why}"));
+                })
+                .ok()?;
             mesh.map_positions(|p| frame.point(p));
             (!mesh.is_empty()).then_some(ImportedGeometry::Mesh(mesh))
         }
@@ -1646,8 +1718,17 @@ fn read_item(
                     of = face.shell;
                 }
                 let place = |ring: &[[f64; 3]]| ring.iter().map(|p| frame.point(*p)).collect::<Vec<_>>();
-                let holes: Vec<Vec<[f64; 3]>> = face.holes.iter().map(|h| place(h)).collect();
-                let (points, triangles) = triangulate_face(&place(&face.outer), &holes);
+                let mut outer = place(&face.outer);
+                let mut holes: Vec<Vec<[f64; 3]>> = face.holes.iter().map(|h| place(h)).collect();
+                match repair_outer_bound(&mut outer, &mut holes, 1e-4) {
+                    Ok(true) => issues.push(format!("#{element_id}: mislabeled face outer bound corrected from its enclosing ring")),
+                    Ok(false) => {}
+                    Err(why) => {
+                        issues.push(format!("#{element_id}: invalid or ambiguous face bounds: {why}; geometry left out"));
+                        return None;
+                    }
+                }
+                let (points, triangles) = triangulate_face(&outer, &holes);
                 shell.push_face(&points, &triangles);
             }
             weld_shell(&mut shell, issues)?;
@@ -1667,17 +1748,25 @@ fn read_item(
 /// as it is, a faceted body that is a box or another prism as that
 /// extrusion (both can be cut out as an opening is), any other body as its
 /// mesh. (A half space is read by [`HalfSpace`].)
-fn read_cutter(file: &StepFile, units: &UnitScales, item: &StepEntity, frame: &Frame, element_id: u64) -> Option<ImportedGeometry> {
+fn read_cutter(
+    file: &StepFile,
+    units: &UnitScales,
+    item: &StepEntity,
+    frame: &Frame,
+    element_id: u64,
+    issues: &mut Vec<String>,
+) -> Option<ImportedGeometry> {
     if HalfSpace::is_one(item) {
         return None;
     }
-    // Read for its shape only: what it says of itself is not the element's.
-    let (mut hint, mut said) = (None, Vec::new());
-    Some(match read_item(file, units, item, frame, element_id, &mut hint, &mut said)? {
+    // A cutter's profile is not the element's, but its geometry diagnostics still are.
+    let mut hint = None;
+    Some(match read_item(file, units, item, frame, element_id, &mut hint, issues)? {
         ImportedGeometry::Surface(_) => return None,
         boundary @ ImportedGeometry::WithVoids(_) => boundary,
         ImportedGeometry::Extrusion(extrusion) if extrusion.is_straight().is_some() => ImportedGeometry::Extrusion(extrusion),
-        ImportedGeometry::Extrusion(extrusion) => ImportedGeometry::Mesh(extrusion.to_mesh()),
+        ImportedGeometry::Extrusion(extrusion) => ImportedGeometry::Mesh(extrusion.to_mesh().ok()?),
+        pieces @ ImportedGeometry::CutPieces(_) => ImportedGeometry::Mesh(pieces.to_mesh().ok()?),
         ImportedGeometry::Mesh(mut mesh) => match extrusion_of(&mesh) {
             Some(found) => ImportedGeometry::Extrusion(found),
             None => {
@@ -1740,10 +1829,10 @@ impl HalfSpace {
         if !needs_clip {
             return Ok(Some(ImportedGeometry::Extrusion(prism)));
         }
-        let mesh = prism.to_mesh();
+        let mesh = prism.to_mesh().map_err(|_| ())?;
         let Some(bounds) = mesh.bounds() else { return Ok(None) };
         let left = match self.plane.slab(bounds, true, Self::PAST) {
-            Some(other) => crate::csg::subtract(&mesh, &extrusion(other).to_mesh()).map_err(|_| ())?,
+            Some(other) => extrusion(other).to_mesh().and_then(|tool| crate::csg::subtract(&mesh, &tool)).map_err(|_| ())?,
             None => mesh,
         };
         Ok((!left.is_empty()).then_some(ImportedGeometry::Mesh(left)))

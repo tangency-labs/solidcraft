@@ -63,7 +63,7 @@ fn house(dir: &std::path::Path) -> String {
         },
         ExportElement {
             source: "Roof".into(),
-            meshes: vec![extrusion(vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 4000.0], [0.0, 4000.0]], 200.0, 3000.0).to_mesh()],
+            meshes: vec![extrusion(vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 4000.0], [0.0, 4000.0]], 200.0, 3000.0).to_mesh().unwrap()],
             extrusion: None,
             ..Default::default()
         },
@@ -139,17 +139,7 @@ fn ifc_tessellation_accepts_the_shared_chord_option_and_refuses_two_quality_choi
         run(&mut s, "file.export", json!({"path": path, "format": "ifc2x3", "chord": chord}));
         let text = std::fs::read_to_string(path).unwrap();
         let imported = solidcraft_ifc::import_ifc(&text).unwrap();
-        let count: usize = imported
-            .elements
-            .iter()
-            .flat_map(|e| &e.geometry)
-            .map(|g| match g {
-                solidcraft_ifc::ImportedGeometry::Mesh(mesh)
-                | solidcraft_ifc::ImportedGeometry::WithVoids(mesh)
-                | solidcraft_ifc::ImportedGeometry::Surface(mesh) => mesh.triangles().len(),
-                solidcraft_ifc::ImportedGeometry::Extrusion(extrusion) => extrusion.to_mesh().triangles().len(),
-            })
-            .sum();
+        let count: usize = imported.elements.iter().flat_map(|e| &e.geometry).map(|geometry| geometry.to_mesh().unwrap().triangles().len()).sum();
         facets.push(count);
     }
     assert!(facets[0] > 0 && facets[1] > facets[0], "{facets:?}");
@@ -225,6 +215,7 @@ fn the_model_is_saved_with_the_design_follows_a_renamed_body_and_exports() {
             | solidcraft_ifc::ImportedGeometry::WithVoids(mesh)
             | solidcraft_ifc::ImportedGeometry::Surface(mesh) => mesh.volume_mm3(),
             solidcraft_ifc::ImportedGeometry::Extrusion(extrusion) => extrusion.volume_mm3(),
+            solidcraft_ifc::ImportedGeometry::CutPieces(_) => shape.to_mesh().unwrap().volume_mm3(),
         })
         .sum();
     assert!((volume.abs() - WALL_VOLUME).abs() < 1.0, "{volume}");

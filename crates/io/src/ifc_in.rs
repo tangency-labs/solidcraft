@@ -129,20 +129,29 @@ fn make(body: &solidcraft_ifc::Body, how: IfcBodies, limit: f64) -> Made {
         }
         Shape::Solid { extrusion, openings } => (extrusion, openings),
     };
-    let own = |warnings: &mut Vec<String>| solidcraft_ifc::mend::solids(&body.shape.mesh(&body.name, warnings));
+    let own = |warnings: &mut Vec<String>| {
+        let mesh = body.shape.mesh(&body.name, warnings);
+        match solidcraft_ifc::mend::solids(&mesh) {
+            Ok(pieces) => (pieces, true),
+            Err(why) => {
+                warnings.push(format!("{}: shell contact could not be verified: {why}; shells kept separate", body.name));
+                (solidcraft_ifc::mend::islands(&mesh), false)
+            }
+        }
+    };
     match how {
         IfcBodies::Solids => match solid(extrusion, openings, limit) {
             Ok(pieces) => made.solids = pieces,
             Err(reason) => {
                 made.refused = Some(reason);
-                made.meshes = own(&mut made.warnings);
+                made.meshes = own(&mut made.warnings).0;
             }
         },
         IfcBodies::Meshes => {
             let mut said = Vec::new();
-            let meshes = own(&mut said);
+            let (meshes, contact_verified) = own(&mut said);
             let whole = said.is_empty() && meshes.iter().all(|mesh| mesh.is_empty() || solidcraft_ifc::mend::shown_closed(mesh));
-            let exact = if whole {
+            let exact = if whole || !contact_verified {
                 None
             } else {
                 solid(extrusion, openings, limit).ok().and_then(|pieces| pieces.iter().map(triangles_of).collect::<Option<Vec<_>>>())

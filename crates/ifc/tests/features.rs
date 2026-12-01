@@ -433,7 +433,7 @@ fn looks_go_out_as_surface_styles_and_come_back_in_every_version() {
     let mut model = model_of(&[ElementClass::Window, ElementClass::Wall]);
     model.materials.push(Material { look: Some(concrete.clone()), ..Material::named("Steel") });
     model.elements[0].looks = vec![Some(frame.clone()), Some(pane.clone())];
-    let piece = |source: &str, x: f64| box_of(source, x).extrusion.expect("a box").to_mesh();
+    let piece = |source: &str, x: f64| box_of(source, x).extrusion.expect("a box").to_mesh().unwrap();
     let geometry = vec![
         ExportElement {
             source: "window-1".into(),
@@ -643,6 +643,210 @@ fn the_selected_projects_units_ignore_other_assignments() {
     assert!((mesh.volume_mm3() - 4000.0 * 200.0 * 3000.0).abs() < 1e-3);
 }
 
+fn notched_cube() -> String {
+    wall_with(
+        "#100=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,20.,20.);\n#101=IFCEXTRUDEDAREASOLID(#100,#11,#13,20.);\n\
+         #102=IFCCARTESIANPOINT((5.,5.,10.));\n#103=IFCAXIS2PLACEMENT3D(#102,$,$);\n\
+         #104=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,10.,10.);\n#105=IFCEXTRUDEDAREASOLID(#104,#103,#13,10.);\n\
+         #106=IFCBOOLEANRESULT(.DIFFERENCE.,#101,#105);\n#107=IFCEXTRUDEDAREASOLID(#100,#11,#13,10.);\n\
+         #108=IFCCARTESIANPOINTLIST2D(((-10.,-10.),(10.,-10.),(10.,0.),(0.,0.),(0.,10.),(-10.,10.)));\n\
+         #109=IFCINDEXEDPOLYCURVE(#108,$,.F.);\n#110=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#109);\n\
+         #111=IFCCARTESIANPOINT((0.,0.,10.));\n#112=IFCAXIS2PLACEMENT3D(#111,$,$);\n\
+         #113=IFCEXTRUDEDAREASOLID(#110,#112,#13,10.);",
+        "#106",
+    )
+}
+
+#[test]
+fn cut_fragments_lose_only_their_artificial_interfaces_and_keep_later_openings() {
+    let text = notched_cube();
+    for (items, area) in [("#106", 2400.), ("#107,#113", 3000.)] {
+        let built = solidcraft_ifc::build(&text.replace("'Clipping',(#106)", &format!("'Clipping',({items})"))).unwrap();
+        assert!(built.issues.is_empty(), "{items}: {:?}", built.issues);
+        assert_eq!(built.bodies.len(), 1);
+        let mut issues = Vec::new();
+        let mesh = built.bodies[0].shape.mesh("Wall", &mut issues);
+        assert!(issues.is_empty(), "{items}: {issues:?}");
+        assert!(solidcraft_ifc::mend::shown_closed(&mesh), "{items}");
+        assert!((mesh.volume_mm3() - 7000.).abs() < 1e-6, "{items}: {}", mesh.volume_mm3());
+        assert!((mesh.area_mm2() - area).abs() < 1e-6, "{items}: {}", mesh.area_mm2());
+    }
+    let imported = import_ifc(&text).unwrap();
+    let opening = Extrusion {
+        profile: vec![[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]],
+        holes: Vec::new(),
+        analytic_rings: Vec::new(),
+        depth_mm: 20.,
+        direction: [0., 0., 1.],
+        placement: solidcraft_ifc::Placement { origin: [-5., -5., 0.], ..Default::default() },
+    };
+    for as_mesh in [false, true] {
+        let mut issues = Vec::new();
+        let mesh = if as_mesh {
+            solidcraft_ifc::bodies::mesh_with_cutters(&imported.elements[0].geometry, &[], &[opening.to_mesh().unwrap()], "Wall", &mut issues)
+        } else {
+            solidcraft_ifc::bodies::mesh_with_openings(&imported.elements[0].geometry, std::slice::from_ref(&opening), "Wall", &mut issues)
+        };
+        assert!(issues.is_empty(), "mesh cutter {as_mesh}: {issues:?}");
+        assert!(solidcraft_ifc::mend::shown_closed(&mesh), "mesh cutter {as_mesh}");
+        assert!((mesh.volume_mm3() - 6920.).abs() < 1e-6, "mesh cutter {as_mesh}: {}", mesh.volume_mm3());
+        assert!((mesh.area_mm2() - 2552.).abs() < 1e-6, "mesh cutter {as_mesh}: {}", mesh.area_mm2());
+    }
+}
+
+#[test]
+fn a_later_cavity_keeps_cut_fragments_together_and_a_filling_sibling_separate() {
+    let text = notched_cube()
+        .replace(
+            "#24= IFCSHAPEREPRESENTATION",
+            "#120=IFCCSGSOLID(#106);\n\
+             #121=IFCCARTESIANPOINT((-5.,-5.,4.));\n#122=IFCAXIS2PLACEMENT3D(#121,$,$);\n\
+             #123=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,2.,2.);\n#124=IFCEXTRUDEDAREASOLID(#123,#122,#13,2.);\n\
+             #125=IFCBOOLEANRESULT(.DIFFERENCE.,#120,#124);\n#24= IFCSHAPEREPRESENTATION",
+        )
+        .replace("'Clipping',(#106)", "'Clipping',(#125,#124)");
+    let built = solidcraft_ifc::build(&text).unwrap();
+    assert!(built.issues.is_empty(), "{:?}", built.issues);
+    assert_eq!(built.bodies.len(), 2);
+    assert_eq!(built.model.elements[0].cavity_bodies, ["Wall"]);
+    for (body, (area, volume)) in built.bodies.iter().zip([(2424., 6992.), (24., 8.)]) {
+        let mut issues = Vec::new();
+        let mesh = body.shape.mesh(&body.name, &mut issues);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(solidcraft_ifc::mend::shown_closed(&mesh), "{}", body.name);
+        assert!((mesh.area_mm2() - area).abs() < 1e-6, "{}: area {}", body.name, mesh.area_mm2());
+        assert!((mesh.volume_mm3() - volume).abs() < 1e-6, "{}: volume {}", body.name, mesh.volume_mm3());
+    }
+    let imported = import_ifc(&text).unwrap();
+    let mut issues = Vec::new();
+    let mesh = solidcraft_ifc::bodies::mesh_of(&imported.elements[0].geometry, "Wall", &mut issues);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert!((mesh.area_mm2() - 2448.).abs() < 1e-6, "{}", mesh.area_mm2());
+    assert!((mesh.volume_mm3() - 7000.).abs() < 1e-6, "{}", mesh.volume_mm3());
+    let opening = Extrusion {
+        profile: vec![[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]],
+        holes: Vec::new(),
+        analytic_rings: Vec::new(),
+        depth_mm: 20.,
+        direction: [0., 0., 1.],
+        placement: solidcraft_ifc::Placement { origin: [-5., 5., 0.], ..Default::default() },
+    };
+    for as_mesh in [false, true] {
+        let mut issues = Vec::new();
+        let mesh = if as_mesh {
+            solidcraft_ifc::bodies::mesh_with_cutters(&imported.elements[0].geometry, &[], &[opening.to_mesh().unwrap()], "Wall", &mut issues)
+        } else {
+            solidcraft_ifc::bodies::mesh_with_openings(&imported.elements[0].geometry, std::slice::from_ref(&opening), "Wall", &mut issues)
+        };
+        assert!(issues.is_empty(), "mesh cutter {as_mesh}: {issues:?}");
+        assert!((mesh.area_mm2() - 2600.).abs() < 1e-6, "mesh cutter {as_mesh}: {}", mesh.area_mm2());
+        assert!((mesh.volume_mm3() - 6920.).abs() < 1e-6, "mesh cutter {as_mesh}: {}", mesh.volume_mm3());
+    }
+}
+
+#[test]
+fn mislabeled_face_bounds_are_repaired_only_when_verified_and_are_reported() {
+    let text = wall_with(
+        "#100=IFCCARTESIANPOINT((0.,0.,0.));\n#101=IFCCARTESIANPOINT((10.,0.,0.));\n\
+         #102=IFCCARTESIANPOINT((10.,10.,0.));\n#103=IFCCARTESIANPOINT((0.,10.,0.));\n\
+         #104=IFCPOLYLOOP((#100,#101,#102,#103));\n#105=IFCFACEBOUND(#104,.T.);\n\
+         #106=IFCCARTESIANPOINT((2.,2.,0.));\n#107=IFCCARTESIANPOINT((4.,2.,0.));\n\
+         #108=IFCCARTESIANPOINT((4.,4.,0.));\n#109=IFCCARTESIANPOINT((2.,4.,0.));\n\
+         #110=IFCPOLYLOOP((#106,#107,#108,#109));\n#111=IFCFACEOUTERBOUND(#110,.T.);\n\
+         #112=IFCFACE((#111,#105));\n#113=IFCOPENSHELL((#112));\n#114=IFCSHELLBASEDSURFACEMODEL((#113));",
+        "#114",
+    )
+    .replace("'Clipping'", "'SurfaceModel'");
+    let correct = text.replace("#105=IFCFACEBOUND", "#105=IFCFACEOUTERBOUND").replace("#111=IFCFACEOUTERBOUND", "#111=IFCFACEBOUND");
+    for (source, repaired) in [(&correct, false), (&text, true)] {
+        let built = solidcraft_ifc::build(source).unwrap();
+        assert_eq!(built.bodies.len(), 1, "{:?}", built.issues);
+        if repaired {
+            assert_eq!(built.issues.len(), 1, "{:?}", built.issues);
+            assert!(built.issues[0].contains("mislabeled face outer bound corrected"));
+        } else {
+            assert!(built.issues.is_empty(), "{:?}", built.issues);
+        }
+        let mut issues = Vec::new();
+        let mesh = built.bodies[0].shape.mesh("Wall", &mut issues);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(!solidcraft_ifc::mend::shown_closed(&mesh));
+        assert!((mesh.area_mm2() - 96.).abs() < 1e-6, "{}", mesh.area_mm2());
+    }
+    let disjoint = text
+        .replace("(2.,2.,0.)", "(20.,2.,0.)")
+        .replace("(4.,2.,0.)", "(22.,2.,0.)")
+        .replace("(4.,4.,0.)", "(22.,4.,0.)")
+        .replace("(2.,4.,0.)", "(20.,4.,0.)");
+    let refused = solidcraft_ifc::build(&disjoint).unwrap();
+    assert!(refused.bodies.is_empty());
+    assert_eq!(refused.model.elements.len(), 1);
+    assert!(refused.issues.iter().any(|issue| issue.contains("invalid or ambiguous face bounds")), "{:?}", refused.issues);
+}
+
+#[test]
+fn repaired_boolean_cutter_bounds_keep_their_warning_and_cut_the_correct_volume() {
+    let model = model_of(&[ElementClass::Member]);
+    let cutter = Extrusion {
+        profile: vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]],
+        holes: vec![vec![[2., 2.], [4., 2.], [4., 4.], [2., 4.]]],
+        analytic_rings: Vec::new(),
+        depth_mm: 2.,
+        direction: [0., 0., 1.],
+        placement: Default::default(),
+    };
+    let text = export_ifc(&ExportInput {
+        model: &model,
+        geometry: vec![ExportElement { source: "member-1".into(), meshes: vec![cutter.to_mesh().unwrap()], ..Default::default() }],
+        version: IfcVersion::Ifc2x3,
+        file_name: "cutter.ifc".into(),
+    })
+    .unwrap();
+    let file = parse(&text).unwrap();
+    let representation = file.of_type("IFCSHAPEREPRESENTATION").find(|rep| rep.attr(1).as_str() == Some("Body")).unwrap();
+    let cutter_id = representation.attr(3).as_list().unwrap()[0].as_ref_id().unwrap();
+    let face = file.of_type("IFCFACE").find(|face| face.attr(0).as_list().unwrap().len() == 2).unwrap();
+    let bounds: Vec<_> = face.attr(0).as_list().unwrap().iter().map(|bound| bound.as_ref_id().unwrap()).collect();
+    let first = file.entities.keys().max().unwrap() + 1;
+    let [point, place, direction, profile, solid, cut] = std::array::from_fn::<_, 6, _>(|i| first + i as u64);
+    let additions = format!(
+        "#{point}=IFCCARTESIANPOINT((0.,0.,-10.));\n#{place}=IFCAXIS2PLACEMENT3D(#{point},$,$);\n\
+         #{direction}=IFCDIRECTION((0.,0.,1.));\n#{profile}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,40.,40.);\n\
+         #{solid}=IFCEXTRUDEDAREASOLID(#{profile},#{place},#{direction},40.);\n\
+         #{cut}=IFCBOOLEANRESULT(.DIFFERENCE.,#{solid},#{cutter_id});"
+    );
+    for repaired in [false, true] {
+        let data = file
+            .entities
+            .values()
+            .cloned()
+            .map(|mut entity| {
+                if entity.id == representation.id {
+                    entity.attrs[2] = StepValue::Str("CSG".into());
+                    entity.attrs[3] = StepValue::List(vec![StepValue::Ref(cut)]);
+                }
+                if repaired && bounds.contains(&entity.id) {
+                    entity.name = if entity.name == "IFCFACEBOUND" { "IFCFACEOUTERBOUND" } else { "IFCFACEBOUND" }.into();
+                }
+                entity_line(&entity)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let header = text.split_once("DATA;").unwrap().0;
+        let source = format!("{header}DATA;\n{data}\n{additions}\nENDSEC;\nEND-ISO-10303-21;\n");
+        let built = solidcraft_ifc::build(&source).unwrap();
+        assert_eq!(built.bodies.len(), 1, "repaired {repaired}: {:?}", built.issues);
+        assert_eq!(built.issues.len(), usize::from(repaired), "repaired {repaired}: {:?}", built.issues);
+        assert!(built.issues.iter().all(|issue| issue.contains("mislabeled face outer bound corrected")), "{:?}", built.issues);
+        let mut issues = Vec::new();
+        let mesh = built.bodies[0].shape.mesh("member-1", &mut issues);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(solidcraft_ifc::mend::shown_closed(&mesh), "repaired {repaired}");
+        assert!((mesh.volume_mm3() - 63_808.).abs() < 1e-6, "repaired {repaired}: {}", mesh.volume_mm3());
+        assert!((mesh.area_mm2() - 9888.).abs() < 1e-6, "repaired {repaired}: {}", mesh.area_mm2());
+    }
+}
+
 #[test]
 fn boolean_cutters_do_not_reach_sibling_items() {
     let text = wall_with(
@@ -656,9 +860,18 @@ fn boolean_cutters_do_not_reach_sibling_items() {
     );
     let imported = import_ifc(&text).unwrap();
     assert!(imported.elements[0].openings.is_empty());
-    for (items, area, volume) in [("#106,#110", 3600.0, 8000.0), ("#106", 3000.0, 7000.0), ("#110", 600.0, 1000.0)] {
-        let mesh = built_mesh(&text.replace("#106,#110", items));
-        assert!(mesh.is_closed(), "{items}");
+    for (items, count, area, volume) in [("#106,#110", 2, 3600.0, 8000.0), ("#106", 1, 3000.0, 7000.0), ("#110", 1, 600.0, 1000.0)] {
+        let built = solidcraft_ifc::build(&text.replace("#106,#110", items)).unwrap();
+        assert_eq!(built.bodies.len(), count, "{items}");
+        assert!(built.issues.is_empty(), "{items}: {:?}", built.issues);
+        let mut mesh = Mesh::default();
+        let mut issues = Vec::new();
+        for body in built.bodies {
+            let part = body.shape.mesh(&body.name, &mut issues);
+            assert!(part.is_closed(), "{items}: {}", body.name);
+            mesh.append(&part);
+        }
+        assert!(issues.is_empty(), "{items}: {issues:?}");
         assert!((mesh.volume_mm3() - volume).abs() < 1e-6, "{items}: volume {}", mesh.volume_mm3());
         assert!((mesh.area_mm2() - area).abs() < 1e-6, "{items}: area {}", mesh.area_mm2());
     }
@@ -765,6 +978,35 @@ fn swept_disk_holes_are_retained_and_unsupported_trims_are_reported() {
     let invalid = import_ifc(&disk("12.", "$")).unwrap();
     assert!(invalid.elements[0].geometry.is_empty());
     assert!(invalid.issues.iter().any(|issue| issue.contains("inner radius")));
+    let cusp = import_ifc(&disk("$", "$").replace("IFCPOLYLINE((#10,#100))", "IFCPOLYLINE((#10,#100,#10))")).unwrap();
+    assert!(cusp.elements[0].geometry.is_empty() && cusp.elements[0].incomplete);
+    assert!(cusp.issues.iter().any(|issue| issue.contains("swept-disk geometry not meshed")));
+}
+
+#[test]
+fn a_refused_sweep_reports_its_element_and_keeps_valid_sibling_parts() {
+    let good = box_of("Mixed member", 0.).extrusion.unwrap();
+    let outside_hole = Extrusion {
+        profile: vec![[0., 0.], [800., 0.], [800., 20.], [0., 20.]],
+        holes: vec![vec![[100., 50.], [300., 50.], [300., 150.], [100., 150.]]],
+        depth_mm: 800.,
+        placement: solidcraft_ifc::Placement { origin: [0., 0., 4100.], ..Default::default() },
+        ..good.clone()
+    };
+    for bad in [Extrusion { holes: vec![vec![[1., 1.], [2., 1.]]], ..good.clone() }, outside_hole] {
+        assert!(bad.to_mesh().is_err());
+        let mut issues = Vec::new();
+        let mesh = solidcraft_ifc::bodies::mesh_with_openings(
+            &[ImportedGeometry::Extrusion(good.clone()), ImportedGeometry::Extrusion(bad)],
+            &[],
+            "Mixed member",
+            &mut issues,
+        );
+        assert!(mesh.is_closed());
+        assert!((mesh.volume_mm3() - 50. * 150. * 2700.).abs() < 1e-6);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("Mixed member") && issues[0].contains("extrusion not meshed"));
+    }
 }
 
 #[test]

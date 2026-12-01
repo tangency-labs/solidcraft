@@ -451,10 +451,23 @@ fn the_bodies_of_a_corpus() {
                 if let Ok(read) = solidcraft_ifc::import_ifc(&text) {
                     for (at, part) in read.elements[body.element].geometry.iter().enumerate() {
                         let part = match part {
-                            solidcraft_ifc::ImportedGeometry::Extrusion(extrusion) => extrusion.to_mesh(),
+                            solidcraft_ifc::ImportedGeometry::Extrusion(extrusion) => match extrusion.to_mesh() {
+                                Ok(mesh) => mesh,
+                                Err(why) => {
+                                    println!("      part {at}: extrusion not meshed: {why}");
+                                    continue;
+                                }
+                            },
                             solidcraft_ifc::ImportedGeometry::Mesh(mesh)
                             | solidcraft_ifc::ImportedGeometry::WithVoids(mesh)
                             | solidcraft_ifc::ImportedGeometry::Surface(mesh) => mesh.clone(),
+                            solidcraft_ifc::ImportedGeometry::CutPieces(_) => match part.to_mesh() {
+                                Ok(mesh) => mesh,
+                                Err(why) => {
+                                    println!("      part {at}: cut pieces not meshed: {why}");
+                                    continue;
+                                }
+                            },
                         };
                         let alone = solidcraft_ifc::mend::join(std::slice::from_ref(&part));
                         println!(

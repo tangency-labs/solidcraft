@@ -13,19 +13,30 @@ use crate::import::{ImportedElement, ImportedGeometry};
 use crate::watch::{Unwatched, Watch, check};
 
 /// Solids as one mesh: joined where they touch, closed where they are ([`crate::mend`]).
-pub fn mesh_of(solids: &[ImportedGeometry]) -> Mesh {
+pub fn mesh_of(solids: &[ImportedGeometry], name: &str, issues: &mut Vec<String>) -> Mesh {
+    mesh_of_parts(solids, name, issues, false)
+}
+
+fn mesh_of_parts(solids: &[ImportedGeometry], name: &str, issues: &mut Vec<String>, cut_parts: bool) -> Mesh {
     let parts: Vec<Mesh> = solids
         .iter()
         .filter_map(|solid| match solid {
-            ImportedGeometry::Extrusion(extrusion) => Some(extrusion.to_mesh()),
+            ImportedGeometry::Extrusion(extrusion) => {
+                extrusion.to_mesh().inspect_err(|why| issues.push(format!("{name}: extrusion not meshed: {why}"))).ok()
+            }
             ImportedGeometry::Mesh(mesh) => Some(mesh.clone()),
-            ImportedGeometry::WithVoids(_) | ImportedGeometry::Surface(_) => None,
+            ImportedGeometry::CutPieces(parts) if cut_parts || !solid.owns_voids() => Some(mesh_of_parts(parts, name, issues, true)),
+            ImportedGeometry::WithVoids(mesh) if cut_parts => Some(mesh.clone()),
+            ImportedGeometry::CutPieces(_) | ImportedGeometry::WithVoids(_) | ImportedGeometry::Surface(_) => None,
         })
         .collect();
-    let mut joined = crate::mend::join(&parts);
+    let mut joined = if cut_parts { crate::mend::join_cut_parts(&parts) } else { crate::mend::join(&parts) };
     for solid in solids {
-        if let ImportedGeometry::Surface(mesh) | ImportedGeometry::WithVoids(mesh) = solid {
-            joined.append(mesh);
+        match solid {
+            ImportedGeometry::Surface(mesh) => joined.append(mesh),
+            ImportedGeometry::WithVoids(mesh) if !cut_parts => joined.append(mesh),
+            ImportedGeometry::CutPieces(parts) if !cut_parts && solid.owns_voids() => joined.append(&mesh_of_parts(parts, name, issues, true)),
+            _ => {}
         }
     }
     joined
@@ -54,8 +65,22 @@ fn mesh_with_cutters_watched(
     watch: &dyn Watch,
 ) -> Mesh {
     if openings.is_empty() && cutters.is_empty() {
-        return mesh_of(solids);
+        return mesh_of(solids, name, issues);
     }
+    let mut left = parts_with_openings(solids, openings, name, issues, watch);
+    if !cutters.is_empty() {
+        left = cut_by(left, cutters, name, issues);
+    }
+    mesh_of(&left, name, issues)
+}
+
+fn parts_with_openings(
+    solids: &[ImportedGeometry],
+    openings: &[Extrusion],
+    name: &str,
+    issues: &mut Vec<String>,
+    watch: &dyn Watch,
+) -> Vec<ImportedGeometry> {
     let mut left = Vec::new();
     for solid in solids {
         if watch.cancelled() {
@@ -69,49 +94,63 @@ fn mesh_with_cutters_watched(
         let mut mesh = match solid {
             ImportedGeometry::Extrusion(extrusion) => match crate::pierce::try_pierce_watched(extrusion, openings, watch) {
                 Ok(pieces) => {
-                    left.extend(pieces.into_iter().map(ImportedGeometry::Extrusion));
+                    left.extend(ImportedGeometry::from_cut_parts(pieces.into_iter().map(ImportedGeometry::Extrusion).collect()));
                     continue;
                 }
                 Err(why) => {
                     if why.contains("limit") {
                         issues.push(format!("{name}: {why}; falling back to bounded mesh subtraction"));
                     }
-                    extrusion.to_mesh()
+                    match extrusion.to_mesh() {
+                        Ok(mesh) => mesh,
+                        Err(why) => {
+                            issues.push(format!("{name}: extrusion not meshed: {why}"));
+                            continue;
+                        }
+                    }
                 }
             },
+            ImportedGeometry::CutPieces(parts) => {
+                left.extend(ImportedGeometry::from_cut_parts(parts_with_openings(parts, openings, name, issues, watch)));
+                continue;
+            }
             ImportedGeometry::Mesh(mesh) | ImportedGeometry::WithVoids(mesh) | ImportedGeometry::Surface(mesh) => mesh.clone(),
         };
         for opening in openings {
             if watch.cancelled() {
                 break;
             }
-            match crate::csg::subtract(&mesh, &opening.to_mesh()) {
+            match opening.to_mesh().and_then(|tool| crate::csg::subtract(&mesh, &tool)) {
                 Ok(rest) => mesh = rest,
                 Err(why) => issues.push(format!("{name}: opening not cut: {why}")),
             }
         }
-        left.push(ImportedGeometry::Mesh(mesh));
+        left.push(if solid.owns_voids() { ImportedGeometry::WithVoids(mesh) } else { ImportedGeometry::Mesh(mesh) });
     }
-    if !cutters.is_empty() {
-        left = cut_by(left, cutters, name, issues);
-    }
-    mesh_of(&left)
+    left
 }
 
 /// The parts with each cutter taken away from those it reaches.
 fn cut_by(parts: Vec<ImportedGeometry>, cutters: &[Mesh], name: &str, issues: &mut Vec<String>) -> Vec<ImportedGeometry> {
     parts
         .into_iter()
-        .map(|part| {
+        .filter_map(|part| {
             let mesh = match &part {
-                ImportedGeometry::Extrusion(extrusion) => extrusion.to_mesh(),
+                ImportedGeometry::Extrusion(extrusion) => match extrusion.to_mesh() {
+                    Ok(mesh) => mesh,
+                    Err(why) => {
+                        issues.push(format!("{name}: extrusion not meshed: {why}"));
+                        return None;
+                    }
+                },
                 ImportedGeometry::Mesh(mesh) | ImportedGeometry::WithVoids(mesh) => mesh.clone(),
-                ImportedGeometry::Surface(_) => return part,
+                ImportedGeometry::CutPieces(parts) => return ImportedGeometry::from_cut_parts(cut_by(parts.clone(), cutters, name, issues)),
+                ImportedGeometry::Surface(_) => return Some(part),
             };
-            let Some(bounds) = mesh.bounds() else { return part };
+            let Some(bounds) = mesh.bounds() else { return Some(part) };
             let near: Vec<&Mesh> = cutters.iter().filter(|cutter| cutter.bounds().is_some_and(|other| overlap(bounds, other))).collect();
             if near.is_empty() {
-                return part;
+                return Some(part);
             }
             let mut mesh = mesh;
             for cutter in near {
@@ -120,7 +159,7 @@ fn cut_by(parts: Vec<ImportedGeometry>, cutters: &[Mesh], name: &str, issues: &m
                     Err(why) => issues.push(format!("{name}: opening not cut: {why}")),
                 }
             }
-            ImportedGeometry::Mesh(mesh)
+            Some(if part.owns_voids() { ImportedGeometry::WithVoids(mesh) } else { ImportedGeometry::Mesh(mesh) })
         })
         .collect()
 }
@@ -138,11 +177,11 @@ pub fn by_look(shapes: &ImportedElement) -> Vec<(Option<Look>, Vec<ImportedGeome
             (None, None) => true,
             _ => false,
         };
-        if matches!(solid, ImportedGeometry::WithVoids(_)) {
+        if solid.owns_voids() {
             parts.push((look, vec![solid.clone()]));
             continue;
         }
-        match parts.iter_mut().find(|(known, solids)| !matches!(solids.first(), Some(ImportedGeometry::WithVoids(_))) && same(known)) {
+        match parts.iter_mut().find(|(known, solids)| !solids.first().is_some_and(ImportedGeometry::owns_voids) && same(known)) {
             Some((_, solids)) => solids.push(solid.clone()),
             None => parts.push((look, vec![solid.clone()])),
         }
@@ -248,7 +287,7 @@ pub fn build_watched(text: &str, watch: &dyn Watch) -> Result<Built, String> {
                     _ => Shape::Mesh(mesh_with_cutters_watched(&parts, &shapes.openings, &shapes.cutters, &element.name, &mut issues, watch)),
                 };
                 if !matches!(&shape, Shape::Mesh(mesh) if mesh.is_empty()) {
-                    own.push((look, shape, matches!(&parts[..], [ImportedGeometry::WithVoids(_)])));
+                    own.push((look, shape, parts.iter().any(ImportedGeometry::owns_voids)));
                 }
             }
             if own.is_empty() && !shapes.geometry.is_empty() {

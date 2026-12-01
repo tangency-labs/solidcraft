@@ -20,7 +20,7 @@ fn file(version: IfcVersion) -> String {
     model.layer_sets.push(LayerSet { name: "Outer wall".into(), layers: vec![Layer { material: "Concrete".into(), thickness_mm: 200.0 }] });
     let slab = |x: f64, y: f64, depth_mm: f64, z: f64| Extrusion {
         profile: vec![[0.0, 0.0], [x, 0.0], [x, y], [0.0, y]],
-        holes: vec![vec![[100.0, 50.0], [300.0, 50.0], [300.0, 150.0], [100.0, 150.0]]],
+        holes: vec![vec![[100.0, y / 4.0], [300.0, y / 4.0], [300.0, 3.0 * y / 4.0], [100.0, 3.0 * y / 4.0]]],
         analytic_rings: Vec::new(),
         depth_mm,
         direction: [0.0, 0.0, 1.0],
@@ -48,10 +48,15 @@ fn file(version: IfcVersion) -> String {
     let geometry = vec![
         ExportElement { source: "Wall".into(), meshes: Vec::new(), extrusion: Some(slab(4000.0, 200.0, 3000.0, 0.0)), ..Default::default() },
         ExportElement { source: "Door".into(), meshes: Vec::new(), extrusion: Some(slab(900.0, 200.0, 2000.0, 0.0)), ..Default::default() },
-        ExportElement { source: "Panel".into(), meshes: vec![slab(1000.0, 200.0, 3000.0, 0.0).to_mesh()], extrusion: None, ..Default::default() },
+        ExportElement {
+            source: "Panel".into(),
+            meshes: vec![slab(1000.0, 200.0, 3000.0, 0.0).to_mesh().unwrap()],
+            extrusion: None,
+            ..Default::default()
+        },
         ExportElement {
             source: "Window".into(),
-            meshes: vec![slab(1000.0, 200.0, 1000.0, 4000.0).to_mesh(), slab(800.0, 20.0, 800.0, 4100.0).to_mesh()],
+            meshes: vec![slab(1000.0, 200.0, 1000.0, 4000.0).to_mesh().unwrap(), slab(800.0, 20.0, 800.0, 4100.0).to_mesh().unwrap()],
             extrusion: None,
             ..Default::default()
         },
