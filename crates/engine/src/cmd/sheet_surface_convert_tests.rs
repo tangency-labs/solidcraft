@@ -7,7 +7,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use solidcore_record::{Region2, Seg2, Vec3};
-use solidcraft_doc::sheet::ReliefShape;
+use solidcraft_doc::sheet::{BendReliefShape, ReliefShape};
 use solidcraft_doc::{ConvertRule, SheetFaces, SurfaceConversion, convert_surfaces};
 use solidcraft_geom::Aabb3;
 
@@ -82,6 +82,7 @@ const TEST: ConvertRule = ConvertRule {
     corner_relief_size: 8.0,
     relief_width: 2.0,
     relief_depth: 1.0,
+    bend_relief: BendReliefShape::Rectangular,
 };
 
 /// A channel whose bends are modeled with the rule's radius, one thickness inside: recognized
@@ -368,6 +369,20 @@ fn a_whole_thin_block_under_a_thick_rule_is_refused_naming_its_sides() {
     let rule = ConvertRule { thickness: 0.6, bend_radius: 0.6, gap: 0.1, ..TEST };
     let e = convert(&s, "Block", rule, &[], &[], false).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
+}
+
+/// A plate is sheet metal already (#22938): Convert of the whole plate 199 x 85 x 2 under the
+/// default rule, 2.5 thick, is refused by its four sides, each 2 tall and mitred in 2.5 from both
+/// its long edges, as any thin block under a thicker rule is. The refusal says the body is sheet
+/// metal 2 thick already, as Recognize reads it, and points to Recognize; nothing is made.
+#[test]
+fn a_plate_converted_whole_is_refused_pointing_to_recognize() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 199, "width": 85, "height": 2, "body_name": "Plate"}));
+    let e = s.execute("sheet.convert", &json!({"body": "Plate"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
+    assert!(e.contains("The body is sheet metal 2.000 mm thick already: Recognize it instead"), "{e}");
+    assert!(s.model.state().surface_sheets.is_empty());
 }
 
 /// The shapes of corner relief a rule can ask for.
@@ -675,6 +690,7 @@ fn a_tombstone_rips_along_its_round_as_along_its_sides() {
         corner_relief_size: 10.0,
         relief_width: 0.1,
         relief_depth: 1.25,
+        bend_relief: BendReliefShape::Rectangular,
     };
     let outside = tombstone_body("Outside", 27.5, -23.0, 0.0, 36.0);
     let inside = tombstone_body("Inside", 25.0, -20.5, 2.5, 33.5);

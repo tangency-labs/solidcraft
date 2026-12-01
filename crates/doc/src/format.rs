@@ -241,6 +241,10 @@
 
 use serde_json::Value;
 
+#[path = "format_stream.rs"]
+mod stream;
+pub(crate) use stream::{deserialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
+
 use crate::{DocError, Document, Result};
 
 pub use solidcraft_format::{Alias, Newer};
@@ -309,18 +313,25 @@ pub const DRAWING: Family<'static> = Family {
     formats: Formats { hand: &[], folded: DRAWING_FOLDED, pending: DRAWING_PENDING },
 };
 
-/// Every number a file of a family holds is in range ([`check_numbers`]), but for its top-level
-/// `kept` field: other tools' data (a design's `metadata`, a drawing's `properties`), kept as it is
-/// and never read as a number (#1015); parsing already bounds its nesting.
+/// Every number a file of a family holds is in range ([`crate::json_budget::check_numbers_str`]),
+/// but for its top-level `kept` field: other tools' data (a design's `metadata`, a drawing's
+/// `properties`), kept as it is and never read as a number (#1015); parsing already bounds its
+/// nesting.
 pub(crate) trait CheckNumbers {
     fn check_numbers(&self, v: &Value, kept: &str) -> Result<()>;
 }
 
 impl CheckNumbers for Family<'_> {
     fn check_numbers(&self, v: &Value, kept: &str) -> Result<()> {
+        // The one range rule is the streaming one; a `Value` is written out as text for it.
+        let noun = self.noun();
+        let check = |value: &Value, depth: usize| -> Result<()> {
+            let text = serde_json::to_string(value).map_err(|e| DocError::Invalid(format!("damaged {noun}: {e}")))?;
+            crate::json_budget::check_numbers_str(&text, noun, depth)
+        };
         match v {
-            Value::Object(m) => m.iter().filter(|(k, _)| k.as_str() != kept).try_for_each(|(_, x)| check_numbers(x, self.noun(), 1)),
-            v => check_numbers(v, self.noun(), 0),
+            Value::Object(m) => m.iter().filter(|(k, _)| k.as_str() != kept).try_for_each(|(_, x)| check(x, 1)),
+            v => check(v, 0),
         }
     }
 }
@@ -328,6 +339,42 @@ impl CheckNumbers for Family<'_> {
 /// The names of the pending changes this build writes into a design (`format_pending`).
 pub fn pending_names() -> Vec<String> {
     DESIGN.pending_names()
+}
+
+/// Where format steps list the parameters, text parameters and feature inputs of an older design
+/// named after what a newer build made a unit (`g`, `kg`…). [`read`] takes the list out and
+/// renames them (`Document::rename_unit_word_params`), as the build that saved the design read
+/// them.
+const UNIT_WORD_PARAMS: &str = "unit_word_params";
+
+/// List under [`UNIT_WORD_PARAMS`] which of `words` name a parameter, a text parameter or a
+/// feature input of `v`, in the order of `words`, after the names an earlier step listed (a
+/// damaged list is refused, as `read` refuses it). The names are read once, each looked up in
+/// `words`, so a hostile file's size can't make it slow. A change that makes words units calls this from its step, with its
+/// own words as they were when it was made.
+fn list_unit_word_params(v: &mut Value, words: &[&str]) -> Result<()> {
+    let mut listed = solidcraft_format::take_names(v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
+    let mut hit = vec![false; words.len()];
+    let params =
+        ["params", "text_params"].into_iter().filter_map(|key| v.get(key)).filter_map(Value::as_array).flatten().filter_map(|p| p.get("name"));
+    let inputs =
+        v.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.get("param_names")).filter_map(Value::as_array).flatten();
+    for name in params.chain(inputs).filter_map(Value::as_str) {
+        if let Some(h) = words.iter().position(|w| *w == name).and_then(|i| hit.get_mut(i)) {
+            *h = true;
+        }
+    }
+    for (word, _) in words.iter().zip(&hit).filter(|(_, h)| **h) {
+        if !listed.iter().any(|n| n.as_str() == *word) {
+            listed.push(word.to_string());
+        }
+    }
+    if !listed.is_empty()
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert(UNIT_WORD_PARAMS.into(), listed.into());
+    }
+    Ok(())
 }
 
 pub fn format_string(n: u32) -> String {
@@ -547,25 +594,99 @@ fn v2_to_v3(v: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Read a design file's JSON, upgrading older formats.
-pub fn read(s: &str) -> Result<Document> {
-    let mut v: Value = serde_json::from_str(s).map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
-    let drawings = if v.get("drawings").is_some() {
-        #[derive(serde::Deserialize)]
-        struct Inline<'a> {
-            #[serde(borrow)]
-            drawings: &'a serde_json::value::RawValue,
-        }
-        let raw: Inline<'_> = serde_json::from_str(s).map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
-        serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.drawings.get()).ok()
-    } else {
-        None
-    };
-    let (version, applied) = DESIGN.take_version(&mut v)?;
-    match DESIGN.newer(version, applied.as_deref()) {
-        Some(newer) => crate::newer_file::read(v, version, applied, newer, drawings.as_deref()),
-        None => decode(v, version, applied.as_deref(), drawings.as_deref()),
+enum RawDrawings<'a> {
+    List(Vec<&'a serde_json::value::RawValue>),
+    NotAList,
+    TooMany,
+}
+
+/// Parse a top-level `drawings` slice into bounded raw elements without collecting more than
+/// [`crate::drawing::MAX_DRAWINGS`] entries.
+fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
+    use serde::de::{self, Deserializer as _, SeqAccess, Visitor};
+
+    struct DrawingsVisitor<'b> {
+        too_many: &'b mut bool,
     }
+    impl<'de> Visitor<'de> for DrawingsVisitor<'_> {
+        type Value = Vec<&'de serde_json::value::RawValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of drawings")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut list = Vec::new();
+            while let Some(elem) = seq.next_element::<&'de serde_json::value::RawValue>()? {
+                if list.len() >= crate::drawing::MAX_DRAWINGS {
+                    *self.too_many = true;
+                    return Err(de::Error::custom("too many drawings"));
+                }
+                list.push(elem);
+            }
+            Ok(list)
+        }
+    }
+    let mut too_many = false;
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    match de.deserialize_seq(DrawingsVisitor { too_many: &mut too_many }).and_then(|list| de.end().map(|()| list)) {
+        Ok(list) => RawDrawings::List(list),
+        Err(_) if too_many => RawDrawings::TooMany,
+        Err(_) => RawDrawings::NotAList,
+    }
+}
+
+/// Read a design file's JSON, upgrading older formats.
+///
+/// Current-version files that need no JSON-level upgrade steps are validated and deserialized
+/// directly from `s` without allocating an intermediate whole-document `serde_json::Value` tree.
+/// Legacy migrations and newer-format files still use `Value`, bounded by
+/// [`crate::json_budget::MAX_VALUE_MEMORY_BYTES`]: an older design is upgraded as a `Value`, then
+/// written back out as text and validated by the same streaming validator as a current one
+/// (`decode`), so every design rule exists once.
+pub fn read(s: &str) -> Result<Document> {
+    let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
+    if header.too_large {
+        return Err(match DESIGN.newer(header.version, header.applied.as_deref()) {
+            Some(newer) => crate::newer_file::unreadable(&newer, "a list in it is past what a design may hold (document too large)"),
+            None => DocError::Invalid("document too large".into()),
+        });
+    }
+    let parsed_drawings = header.drawings.map(parse_raw_drawings);
+    let raw_drawings = match &parsed_drawings {
+        Some(RawDrawings::List(list)) => Some(list.as_slice()),
+        _ => None,
+    };
+    if let Some(newer) = DESIGN.newer(header.version, header.applied.as_deref()) {
+        let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
+            .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+        let (version, applied) = DESIGN.take_version(&mut v)?;
+        return crate::newer_file::read(v, version, applied, newer, raw_drawings);
+    }
+    if !DESIGN.needs_upgrade(header.version, header.applied.as_deref()) && header.version >= 10 && !header.has_unit_word_params {
+        let drawings = match &parsed_drawings {
+            None => Vec::new(),
+            Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
+            Some(RawDrawings::TooMany) => {
+                return Err(match crate::drawing::check_count(crate::drawing::MAX_DRAWINGS + 1) {
+                    Err(e) => DocError::Invalid(format!("damaged design: {e}")),
+                    Ok(()) => DocError::Invalid("damaged design: too many drawings".into()),
+                });
+            }
+            Some(RawDrawings::List(list)) => list
+                .iter()
+                .enumerate()
+                .map(|(i, d)| crate::drawing::Drawing::from_json_inline(d.get()).map_err(|e| DocError::Invalid(format!("drawing {}: {e}", i + 1))))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        stream::validate_raw_streaming(s)?;
+        let d: Document =
+            stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
+                .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+        return finish_decode(d, drawings, Vec::new(), &[]);
+    }
+    let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
+        .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+    let (version, applied) = DESIGN.take_version(&mut v)?;
+    decode(v, version, applied.as_deref(), raw_drawings)
 }
 
 /// Whether a design's text says a newer build saved it, read before anything else in it is.
@@ -581,28 +702,175 @@ pub fn says_newer(text: &str) -> bool {
         .is_some_and(|(version, applied)| DESIGN.newer(version, applied.as_deref()).is_some())
 }
 
-/// The checks of a design's JSON that need nothing outside the part of it they are given.
-pub(crate) fn check_raw(v: &Value, version: u32) -> Result<Vec<(usize, usize)>> {
-    check_design_numbers(v)?;
-    crate::config::validate_rules_json(v)?;
-    crate::config::validate_styles_json(v)?;
-    crate::face_anchor::validate_face_anchors_json(v)?;
-    validate_versioned_geometry(v)?;
-    validate_emboss_targets(v)?;
-    validate_freeform_offsets(v)?;
-    validate_freeform_chain_offsets(v)?;
-    validate_sketch_sizes(v)?;
-    crate::format_offsets::validate_raw(v)?;
-    validate_wires(v, version)
+/// The design validator for a design held as a `Value`, which an older design is until it is
+/// upgraded: written back out as text and checked by [`stream::validate_raw_streaming`], the
+/// one place a design's rules live, so an older file meets every rule a current one does. Older
+/// files are the rare, slow path, so the extra serialisation costs nothing that matters.
+pub(crate) fn validate_design_value(v: &Value) -> Result<()> {
+    let text = serde_json::to_string(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    stream::validate_raw_streaming(&text)
 }
 
-/// [`check_raw`], the upgrade and the typed record alone: what a piece of a design must pass by
+/// Restore display guides without changing tangent points. A failed candidate loses only
+/// its tangent data; the normal validators still check the remaining sketch strictly.
+pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> Result<Vec<String>> {
+    use solidcraft_sketch::{CurveKind, Sketch};
+    use std::collections::{BTreeMap, BTreeSet};
+    let splines: BTreeSet<_> = sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect();
+    let mut orphaned = 0;
+    for curve in &mut sketch.curves {
+        let mut orphan = false;
+        for owner in [&mut curve.spline_handle_of, &mut curve.spline_control_polygon_of] {
+            if owner.as_ref().is_some_and(|id| !splines.contains(id)) {
+                *owner = None;
+                orphan = true;
+            }
+        }
+        if orphan {
+            curve.construction = true;
+            orphaned += 1;
+        }
+    }
+    let mut guides = BTreeMap::<String, Vec<usize>>::new();
+    let mut pairs = BTreeMap::<String, BTreeSet<(usize, usize)>>::new();
+    for (i, curve) in sketch.curves.iter().enumerate() {
+        if let Some(owner) = curve.spline_guide_owner() {
+            guides.entry(owner.to_owned()).or_default().push(i);
+            if let CurveKind::Line { a, b } = curve.kind {
+                pairs.entry(owner.to_owned()).or_default().insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    let mut notes = Vec::new();
+    if orphaned > 0 {
+        let noun = if orphaned == 1 { "line belonged to no spline; it was" } else { "lines belonged to no spline; they were" };
+        notes.push(format!("{orphaned} tangent {noun} kept as a construction line"));
+    }
+    let guide_snapshot: BTreeMap<_, Vec<_>> =
+        guides.iter().map(|(id, indices)| (id.clone(), indices.iter().filter_map(|i| sketch.curves.get(*i).cloned()).collect())).collect();
+    let original_count = sketch.curves.len();
+    let mut work = 0usize;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for spline in &mut sketch.curves {
+        let CurveKind::Spline { pts, handles, control, .. } = &spline.kind else { continue };
+        let indices = guides.get(&spline.id).map_or(&[][..], Vec::as_slice);
+        if *control || (handles.is_empty() && indices.is_empty()) {
+            continue;
+        }
+        // Only splines the repair works on count, so a large design that loads today still loads.
+        work = work.saturating_add(pts.len()).saturating_add(handles.len()).saturating_add(indices.len());
+        if work > 1_000_000 {
+            return Err(DocError::Invalid("spline handle repair exceeds the 1000000 work budget".into()));
+        }
+        // Only local points and guides are copied. Map indices in sorted order, retaining
+        // invalid references as out-of-range indices for the ordinary validator to reject.
+        let mut candidate = Sketch::new();
+        let mut local = BTreeMap::new();
+        for point in pts.iter().chain(handles) {
+            if let Some(p) = sketch.points.get(*point) {
+                let next = local.len();
+                if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(*point) {
+                    entry.insert(next);
+                    candidate.points.push(p.clone());
+                }
+            }
+        }
+        let map = |p| local.get(&p).copied().unwrap_or(usize::MAX);
+        let mut curve = spline.clone();
+        curve.kind.map_points(&map);
+        candidate.curves.push(curve);
+        // Guides are populated below from the immutable snapshot, not the whole sketch.
+        let snapshot = guide_snapshot.get(&spline.id).map_or(&[][..], Vec::as_slice);
+        for guide in snapshot {
+            let mut guide = guide.clone();
+            guide.kind.map_points(&map);
+            candidate.curves.push(guide);
+        }
+        let start = added.len();
+        let mut line_template = spline.clone();
+        line_template.kind = CurveKind::Line { a: 0, b: 0 };
+        line_template.reversed = false;
+        line_template.link = None;
+        line_template.centerline = false;
+        line_template.fixed = false;
+        line_template.infinite = false;
+        for (&a, &b) in pts.iter().zip(handles) {
+            if !pairs.get(&spline.id).is_some_and(|pairs| pairs.contains(&(a.min(b), a.max(b)))) {
+                let mut line = line_template.clone();
+                line.kind = CurveKind::Line { a, b };
+                line.id = String::new();
+                line.construction = true;
+                line.spline_handle_of = Some(spline.id.clone());
+                line.spline_control_polygon_of = None;
+                let mut local_line = line.clone();
+                local_line.kind.map_points(&map);
+                candidate.curves.push(local_line);
+                added.push(line);
+            }
+        }
+        if candidate.validate_spline_handles().is_ok() && original_count.saturating_add(added.len()) <= solidcraft_sketch::CEILING_CURVES {
+            let count = added.len() - start;
+            if count > 0 {
+                let noun = if count == 1 { "line; it was" } else { "lines; they were" };
+                notes.push(format!("spline {} was missing {count} tangent {noun} restored", spline.id));
+            }
+        } else {
+            added.truncate(start);
+            removed.extend(indices.iter().copied());
+            if let CurveKind::Spline { handles, .. } = &mut spline.kind {
+                handles.clear();
+            }
+            notes.push(format!(
+                "spline {} had invalid tangent handles; its handles and tangent lines were removed, leaving a fit-point spline",
+                spline.id
+            ));
+        }
+    }
+    // Reserve against all original identities, even those about to be removed.
+    let ids = sketch.fresh_ids_on_load("h", added.len()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    for (curve, id) in added.iter_mut().zip(ids) {
+        curve.id = id;
+    }
+    if !removed.is_empty() {
+        sketch.drop_guides_on_load(&removed);
+    }
+    sketch.curves.extend(added);
+    Ok(notes)
+}
+
+/// The wires of a design older than format 10 saved without a coordinate `space`, as
+/// `(feature, wire)` positions: [`finish_decode`] gives each the space its link implies. Nothing
+/// is judged here; the validator checks the wires once the design is upgraded.
+fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
+    if version >= 10 {
+        return Vec::new();
+    }
+    let Some(features) = value.get("features").and_then(Value::as_array) else { return Vec::new() };
+    let mut legacy = Vec::new();
+    for (feature_index, feature) in features.iter().enumerate() {
+        if feature.get("type").and_then(Value::as_str) != Some("sketch") {
+            continue;
+        }
+        let Some(wires) = feature.get("sketch").and_then(|sketch| sketch.get("wires")).and_then(Value::as_array) else { continue };
+        legacy.extend(
+            wires
+                .iter()
+                .enumerate()
+                .filter(|(_, wire)| wire.is_object() && wire.get("space").is_none())
+                .map(|(wire_index, _)| (feature_index, wire_index)),
+        );
+    }
+    legacy
+}
+
+/// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
 /// itself ([`crate::newer_file`]), with nothing else in the file for it to refer to.
 pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>) -> Result<()> {
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     take_drawings(&mut v, None)?;
-    check_raw(&v, version)?;
     DESIGN.upgrade(&mut v, version, applied)?;
+    validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     check_typed_numbers(&d)
 }
@@ -616,11 +884,22 @@ pub(crate) fn decode(
 ) -> Result<Document> {
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     let drawings = take_drawings(&mut v, drawing_text)?;
-    let legacy_wires = check_raw(&v, version)?;
-    validate_body_transfers(&v)?;
+    let legacy_wires = legacy_wire_spaces(&v, version);
     DESIGN.upgrade(&mut v, version, applied)?;
-    let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
+    validate_design_value(&v)?;
+    let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    finish_decode(d, drawings, legacy_wires, &unit_words)
+}
+
+fn finish_decode(
+    mut d: Document,
+    drawings: Vec<crate::drawing::Drawing>,
+    legacy_wires: Vec<(usize, usize)>,
+    unit_words: &[String],
+) -> Result<Document> {
     check_typed_numbers(&d)?;
+    settle_links(&mut d);
     let mut legacy_by_feature = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     for (feature, wire) in legacy_wires {
         legacy_by_feature.entry(feature).or_default().push(wire);
@@ -648,7 +927,7 @@ pub(crate) fn decode(
     {
         return Err(DocError::Invalid("document too large".into()));
     }
-    crate::point_cloud::check_all(&d.point_clouds)?;
+    crate::point_cloud::check_all_for_read(&d.point_clouds, !crate::render_resources::defer_point_cloud_complex())?;
     let feature_ids: std::collections::BTreeSet<_> = d.features.iter().map(|feature| feature.id).collect();
     let mut group_ids = std::collections::BTreeSet::new();
     let mut grouped_features = std::collections::BTreeSet::new();
@@ -700,6 +979,47 @@ pub(crate) fn decode(
             unplaced.join(", ")
         )));
     }
+    let bad_base: Vec<String> = d
+        .occurrences
+        .iter()
+        .filter(|o| o.base_transform.as_ref().is_some_and(|m| !crate::is_placement(m)))
+        .map(|o| format!("`{}`", o.name))
+        .collect();
+    if !bad_base.is_empty() {
+        return Err(DocError::Invalid(format!(
+            "damaged design: {} an invalid base placement: {}",
+            if bad_base.len() == 1 { "an occurrence has" } else { "occurrences have" },
+            bad_base.join(", ")
+        )));
+    }
+    for j in &d.assembly.joints {
+        if j.base_values.as_ref().is_some_and(|v| v.len() > 64) || j.base_exprs.len() > 64 {
+            return Err(DocError::Invalid(format!("damaged design: joint `{}` has too many base values", j.name)));
+        }
+        if j.base_values.as_ref().is_some_and(|v| v.iter().any(|x| !x.is_finite() || x.abs() > MAX_REAL)) {
+            return Err(DocError::Invalid(format!("damaged design: joint `{}` has an out-of-range base value", j.name)));
+        }
+    }
+    for study in &d.assembly.studies {
+        for key in &study.keys {
+            if key.exprs.len() > key.points.len() {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more expressions than points", study.name)));
+            }
+            if key.exprs.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long expression", study.name)));
+            }
+            let max_segments = key.points.len().saturating_sub(1);
+            if key.easings.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more easings than segments", study.name)));
+            }
+            if key.curves.len() > max_segments {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has more curve formulas than segments", study.name)));
+            }
+            if key.curves.iter().flatten().any(|e| e.len() > 4096) {
+                return Err(DocError::Invalid(format!("damaged design: motion study `{}` has an overly long curve formula", study.name)));
+            }
+        }
+    }
     if !all_unique(d.features.iter().map(|f| f.id))
         || !all_unique(d.components.iter().map(|c| c.id))
         || !all_unique(d.occurrences.iter().map(|o| o.id))
@@ -715,6 +1035,13 @@ pub(crate) fn decode(
             && sketch.validate_wires().is_ok()
         {
             sketch.prune_wire_constraints();
+        }
+    }
+    for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            for note in repair_spline_handles(sketch)? {
+                d.load_warnings.push(format!("{}: {note}", feature.name));
+            }
         }
     }
     for feature in &d.features {
@@ -743,12 +1070,45 @@ pub(crate) fn decode(
         {
             return Err(DocError::Invalid(format!("damaged design: feature `{}` has an invalid profile frame", feature.name)));
         }
+        if let crate::FeatureKind::CapturePosition { moves, joints } = &feature.kind {
+            if moves.len() > crate::MAX_PLACEMENTS || joints.len() > crate::MAX_PLACEMENTS {
+                return Err(DocError::Invalid(format!("damaged design: feature `{}` has too many captured entries", feature.name)));
+            }
+            for m in moves {
+                if let Some(rot) = &m.rotation
+                    && (!crate::is_placement(rot) || rot[3][..3].iter().any(|v| v.abs() >= 1e-9))
+                {
+                    return Err(DocError::Invalid(format!("damaged design: feature `{}` has an invalid captured rotation", feature.name)));
+                }
+                if let Some(axis) = m.rotate_axis
+                    && axis.iter().any(|v| !v.is_finite())
+                {
+                    return Err(DocError::Invalid(format!("damaged design: feature `{}` has an invalid rotation axis", feature.name)));
+                }
+                if let Some(path) = &m.path
+                    && path.len() > crate::MAX_PLACEMENT_DEPTH + 1
+                {
+                    return Err(DocError::Invalid(format!(
+                        "damaged design: feature `{}` has a placement path deeper than {}",
+                        feature.name,
+                        crate::MAX_PLACEMENT_DEPTH
+                    )));
+                }
+            }
+            for cj in joints {
+                if cj.values.len() > 64 || cj.exprs.len() > 64 {
+                    return Err(DocError::Invalid(format!("damaged design: feature `{}` has too many captured joint values", feature.name)));
+                }
+                if cj.values.iter().any(|v| !v.is_finite() || v.abs() > MAX_REAL) {
+                    return Err(DocError::Invalid(format!("damaged design: feature `{}` has an out-of-range captured joint value", feature.name)));
+                }
+            }
+        }
     }
-    // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     crate::format_offsets::validate_typed(&d)?;
     // `next_id` is trusted by nothing: a hand-edited or generated file may omit it or leave it stale,
     // and the next feature, component or occurrence would then reuse an id that is already taken.
-    // It is repaired before `normalise`, which gives an occurrence to each component that has none.
+    // Raised before `normalise`, which adds the occurrences older designs lack under new ids.
     let largest =
         d.features.iter().map(|f| f.id).chain(d.components.iter().map(|c| c.id)).chain(d.occurrences.iter().map(|o| o.id)).max().unwrap_or(0);
     let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("damaged design: the id space is exhausted".into()))?;
@@ -756,11 +1116,40 @@ pub(crate) fn decode(
     // These lists used to allocate independently. Keep their existing identities, but never
     // let a later deletion make them available again after loading an older design.
     d.next_id = d.next_item_id()?;
-    normalise(&mut d)?;
+    mint_plate_keys(&mut d)?;
+    // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
+    normalise(&mut d, unit_words)?;
+    for drawing in &drawings {
+        d.load_warnings.extend(drawing.load_warnings.iter().cloned());
+    }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
+}
+
+/// Gives every Tab and Slot plate pick without a key one, as `next_id` is made safe above: a
+/// hand-edited or generated file may leave keys out or `next_plate_key` stale. Runs on every load,
+/// not as a format step. A keyless pick takes the next key in list order, tab plates first, and
+/// `next_plate_key` ends one past the largest key, so no key is handed out twice. Duplicate keys
+/// are left for the rebuild to report.
+fn mint_plate_keys(d: &mut Document) -> Result<()> {
+    let exhausted = || DocError::Invalid("damaged design: the plate key space of a tab and slot is exhausted".into());
+    for feature in &mut d.features {
+        let crate::FeatureKind::TabSlot { tab_plates, slot_plates, next_plate_key, .. } = &mut feature.kind else { continue };
+        let largest = tab_plates.iter().chain(slot_plates.iter()).filter_map(|p| p.key).max();
+        let mut next = match largest {
+            Some(k) => k.checked_add(1).ok_or_else(exhausted)?,
+            None => 1,
+        }
+        .max(*next_plate_key);
+        for pick in tab_plates.iter_mut().chain(slot_plates.iter_mut()).filter(|p| p.key.is_none()) {
+            pick.key = Some(next);
+            next = next.checked_add(1).ok_or_else(exhausted)?;
+        }
+        *next_plate_key = next;
+    }
+    Ok(())
 }
 
 /// Take a plain JSON design's drawings out of its JSON and read each, before the design's own
@@ -778,461 +1167,109 @@ fn take_drawings(v: &mut Value, text: Option<&[&serde_json::value::RawValue]>) -
         .collect()
 }
 
+/// What a design file says its links keep, and the poses it has, made what this build would
+/// have written: a design file is not trusted, and every command reads these records as sound.
+///
+/// - A component a link keeps is inside the linked one and is no linked component itself; an
+///   occurrence it keeps is of such a component, in the linked one or in another such; each is
+///   kept by one link.
+/// - A flexible occurrence is an occurrence of the linked component, and a joint it has from
+///   the linked design is on it with both sides; an inner occurrence the design holds still is
+///   one the link keeps.
+/// - A pose is for a flexible occurrence and an occurrence its link keeps, or for two
+///   occurrences one link keeps (the linked design's own pose), under occurrences the same
+///   link keeps, and is a placement. The poses are in order, one for each copy.
+///
+/// A record that is none of that is dropped, not the design refused: Update Links writes what a
+/// link keeps again, and a pose is where joints last put something, which the next solve works
+/// out again.
+fn settle_links(d: &mut Document) {
+    use std::collections::{HashMap, HashSet};
+    if d.assembly.poses.is_empty() && d.links.values().all(|link| link.tree.is_none()) {
+        return;
+    }
+    let parents: HashMap<u64, u64> = d.components.iter().map(|c| (c.id, c.parent)).collect();
+    let linked: HashSet<u64> = d.links.keys().copied().collect();
+    let placed: HashMap<u64, (u64, u64)> = d.occurrences.iter().map(|o| (o.id, (o.component, o.parent))).collect();
+    let sides: HashMap<u64, (u64, u64)> = d.assembly.joints.iter().map(|j| (j.id, (j.a.occurrence, j.b.occurrence))).collect();
+    let within = |component: u64, top: u64| {
+        let mut at = component;
+        for _ in 0..=crate::MAX_PLACEMENT_DEPTH {
+            match parents.get(&at) {
+                Some(parent) if *parent == top => return true,
+                Some(parent) if *parent != 0 && *parent != at => at = *parent,
+                _ => return false,
+            }
+        }
+        false
+    };
+    // Each kept occurrence, with the linked component that keeps it; each flexible occurrence.
+    let mut keeper: HashMap<u64, u64> = HashMap::new();
+    let mut flexible: HashSet<u64> = HashSet::new();
+    let (mut components, mut joints): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
+    for (top, link) in &mut d.links {
+        let Some(tree) = link.tree.as_mut() else { continue };
+        tree.components.retain(|_, c| *c != *top && !linked.contains(c) && within(*c, *top) && components.insert(*c));
+        let mine: HashSet<u64> = tree.components.values().copied().collect();
+        tree.occurrences.retain(|_, o| {
+            placed.get(o).is_some_and(|(component, parent)| mine.contains(component) && (parent == top || mine.contains(parent)))
+                && !keeper.contains_key(o)
+                && {
+                    keeper.insert(*o, *top);
+                    true
+                }
+        });
+        tree.fixed.retain(|o| keeper.get(o) == Some(top));
+        tree.nested.retain(|o| keeper.get(o) == Some(top));
+        tree.flexible.retain(|occurrence, _| placed.get(occurrence).is_some_and(|(component, _)| component == top));
+        for (occurrence, own) in &mut tree.flexible {
+            own.retain(|_, joint| sides.get(joint) == Some(&(*occurrence, *occurrence)) && joints.insert(*joint));
+            flexible.insert(*occurrence);
+        }
+    }
+    let of = |occurrence: u64| placed.get(&occurrence).map(|(component, _)| *component);
+    d.assembly.poses.retain(|p| {
+        let kept = keeper.get(&p.inner);
+        crate::is_placement(&p.transform)
+            && kept.is_some()
+            && p.through.len() <= crate::MAX_PLACEMENT_DEPTH
+            && p.through.iter().all(|under| keeper.get(under) == kept)
+            && ((flexible.contains(&p.occurrence) && of(p.occurrence) == kept.copied()) || keeper.get(&p.occurrence) == kept)
+    });
+    d.assembly.order_poses();
+    d.assembly.poses.truncate(crate::MAX_PLACEMENTS);
+}
+
 fn all_unique(ids: impl Iterator<Item = u64>) -> bool {
     let mut seen = std::collections::BTreeSet::new();
     ids.into_iter().all(|id| seen.insert(id))
 }
 
-/// The sketch ceilings ([`solidcraft_sketch::CEILING_POINTS`] and the others, the highest the
-/// limit interactive editing enforces may be raised to), applied to the raw JSON so an oversized
-/// sketch is never deserialised. Every sketch in the timeline is solved when the design opens, and the
-/// solver sizes its dense matrices by the sketch, so a file with hundreds of thousands of
-/// points would ask the allocator for terabytes and abort before anything could report it.
-fn validate_sketch_sizes(value: &Value) -> Result<()> {
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(()) };
-    let invalid = || DocError::Invalid("damaged design: sketch too large".into());
-    for feature in features {
-        if feature.get("type").and_then(Value::as_str) != Some("sketch") {
-            continue;
-        }
-        validate_sketch_plane_placement(feature.get("plane"))?;
-        let Some(sketch) = feature.get("sketch") else { continue };
-        let len = |key: &str| sketch.get(key).and_then(Value::as_array).map_or(0, Vec::len);
-        // The ceilings, not the limits in force: a design made where the limit was raised opens (#10874).
-        if len("points") > solidcraft_sketch::CEILING_POINTS
-            || len("curves") > solidcraft_sketch::CEILING_CURVES
-            || len("constraints") > solidcraft_sketch::CEILING_CONSTRAINTS
-            || len("patterns") > solidcraft_sketch::CEILING_CONSTRAINTS
-            // The 3D constraints too (#10608): refused here, before a typed list is built or
-            // stale entries are pruned from it.
-            || len("wire_constraints") > solidcraft_sketch::CEILING_CONSTRAINTS
-        {
-            return Err(invalid());
-        }
-        if let Some(curves) = sketch.get("curves").and_then(Value::as_array) {
-            let mut point_references = 0usize;
-            for curve in curves {
-                for key in ["pts", "handles"] {
-                    if let Some(points) = curve.get(key) {
-                        let Some(points) = points.as_array() else { return Err(invalid()) };
-                        point_references = point_references.saturating_add(points.len());
-                        if points.len() > solidcraft_sketch::MAX_SPLINE_POINTS || point_references > 1_000_000 {
-                            return Err(invalid());
-                        }
-                    }
-                }
-                if curve.get("spline_handle_of").and_then(Value::as_str).is_some_and(|id| id.len() > 512) {
-                    return Err(invalid());
-                }
-            }
-        }
-        if let Some(patterns) = sketch.get("patterns").and_then(Value::as_array) {
-            let mut points = 0usize;
-            let mut curves = 0usize;
-            let mut constraints = 0usize;
-            for pattern in patterns {
-                let Some(entities) = pattern.get("entities").and_then(Value::as_array) else { return Err(invalid()) };
-                let Some(instances) = pattern.get("instances").and_then(Value::as_array) else { return Err(invalid()) };
-                if entities.len() > solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS || instances.len() >= 500 {
-                    return Err(invalid());
-                }
-                for instance in instances {
-                    let size = |key| instance.get(key).and_then(Value::as_array).map_or(0, Vec::len);
-                    points = points.saturating_add(size("points"));
-                    curves = curves.saturating_add(size("curves"));
-                    constraints = constraints.saturating_add(size("constraints"));
-                    if points > solidcraft_sketch::CEILING_POINTS
-                        || curves > solidcraft_sketch::CEILING_CURVES
-                        || constraints > solidcraft_sketch::CEILING_CONSTRAINTS
-                    {
-                        return Err(invalid());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_sketch_plane_placement(mut plane: Option<&Value>) -> Result<()> {
-    let invalid = || DocError::Invalid("damaged design: invalid captured construction plane placement".into());
-    let mut depth = 0;
-    while let Some(value) = plane {
-        depth += 1;
-        if depth > 64 {
-            return Err(invalid());
-        }
-        if value.get("type").and_then(Value::as_str) == Some("construction")
-            && let Some(placement) = value.get("placement").filter(|p| !p.is_null())
-        {
-            let placement: crate::Mat = serde_json::from_value(placement.clone()).map_err(|_| invalid())?;
-            if !crate::is_placement(&placement) {
-                return Err(invalid());
-            }
-        }
-        plane = value.get("base");
-    }
-    Ok(())
-}
-
-/// Bound arrays before typed allocation; only old files with absent markers need migration.
-fn validate_wires(value: &Value, version: u32) -> Result<Vec<(usize, usize)>> {
-    let invalid = || DocError::Invalid("damaged design: 3D curve arrays, ids or coordinate spaces are invalid".into());
-    let mut legacy = Vec::new();
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(legacy) };
-    if features.len() > crate::document::MAX_FEATURES {
+fn validate_emboss_face(target: &Value) -> Result<()> {
+    let invalid = || DocError::Invalid("damaged design: an emboss face needs a bounded body name and three finite coordinates".into());
+    let object = target.as_object().ok_or_else(invalid)?;
+    if object.keys().any(|key| !matches!(key.as_str(), "body" | "at" | "path" | "author_path")) {
         return Err(invalid());
     }
-    for (feature_index, feature) in features.iter().enumerate() {
-        if feature.get("type").and_then(Value::as_str) != Some("sketch") {
-            continue;
-        }
-        let Some(wires) = feature.get("sketch").and_then(|sketch| sketch.get("wires")) else { continue };
-        let wires = wires.as_array().ok_or_else(invalid)?;
-        if wires.len() > 20_000 {
+    let body = object.get("body").and_then(Value::as_str).ok_or_else(invalid)?;
+    let point = object.get("at").and_then(Value::as_array).ok_or_else(invalid)?;
+    if body.trim().is_empty()
+        || body.len() > 512
+        || body.chars().any(char::is_control)
+        || point.len() != 3
+        || point.iter().any(|coordinate| coordinate.as_f64().is_none_or(|number| !number.is_finite() || number.abs() > MAX_REAL))
+    {
+        return Err(invalid());
+    }
+    for path in ["path", "author_path"].into_iter().filter_map(|key| object.get(key)) {
+        let path = path.as_array().ok_or_else(invalid)?;
+        if path.len() > 64 {
             return Err(invalid());
         }
         let mut ids = std::collections::BTreeSet::new();
-        let mut work = 0usize;
-        for (wire_index, wire) in wires.iter().enumerate() {
-            let id = wire.get("id").and_then(Value::as_str).ok_or_else(invalid)?;
-            if id.is_empty() || id.len() > 512 || !ids.insert(id) {
-                return Err(invalid());
-            }
-            if let Some(link) = wire.get("link").filter(|link| !link.is_null())
-                && link.as_str().is_none_or(|link| link.is_empty() || link.len() > 512)
-            {
-                return Err(invalid());
-            }
-            match wire.get("space") {
-                None if version < 10 => legacy.push((feature_index, wire_index)),
-                None => {}
-                Some(Value::String(space)) if matches!(space.as_str(), "world" | "component") => {}
-                _ => return Err(invalid()),
-            }
-            let pts = wire.get("pts").and_then(Value::as_array).ok_or_else(invalid)?;
-            let fit = match wire.get("fit") {
-                None => &[][..],
-                Some(fit) => fit.as_array().ok_or_else(invalid)?.as_slice(),
-            };
-            work = work.saturating_add(pts.len()).saturating_add(fit.len());
-            if work > 1_000_000 || pts.is_empty() || pts.len() > 100_000 || fit.len() > 500 || (pts.len() == 1 && fit.len() != 1) {
-                return Err(invalid());
-            }
-            for point in pts.iter().chain(fit) {
-                let point = point.as_array().ok_or_else(invalid)?;
-                if point.len() != 3 || point.iter().any(|coordinate| coordinate.as_f64().is_none_or(|n| !n.is_finite() || n.abs() >= MAX_REAL)) {
-                    return Err(invalid());
-                }
-            }
-        }
-    }
-    Ok(legacy)
-}
-
-fn validate_body_transfers(value: &Value) -> Result<()> {
-    let invalid = || DocError::Invalid("damaged design: body transfer needs bounded unique bodies, components and a rigid placement".into());
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(()) };
-    for feature in features {
-        if feature.get("type").and_then(Value::as_str) != Some("body_transfer") {
-            continue;
-        }
-        let bodies = feature.get("bodies").and_then(Value::as_array).ok_or_else(invalid)?;
-        if bodies.is_empty() || bodies.len() > 1000 {
-            return Err(invalid());
-        }
-        let mut names = std::collections::BTreeSet::new();
-        for body in bodies {
-            let body = body.as_str().ok_or_else(invalid)?;
-            if body.trim().is_empty() || body.len() > 512 || body.chars().any(char::is_control) || !names.insert(body) {
-                return Err(invalid());
-            }
-        }
-        for key in ["from", "to"] {
-            if feature.get(key).and_then(Value::as_u64).is_none() {
-                return Err(invalid());
-            }
-        }
-        let owner = match feature.get("component") {
-            None => 0,
-            Some(value) => value.as_u64().ok_or_else(invalid)?,
-        };
-        if feature.get("to").and_then(Value::as_u64) != Some(owner) {
-            return Err(DocError::Invalid("damaged design: body transfer owner must match its destination".into()));
-        }
-        let matrix = feature.get("transform").and_then(Value::as_array).ok_or_else(invalid)?;
-        if matrix.len() != 4 {
-            return Err(invalid());
-        }
-        let mut placement = [[0.0; 4]; 4];
-        for (out, column) in placement.iter_mut().zip(matrix) {
-            let column = column.as_array().ok_or_else(invalid)?;
-            if column.len() != 4 {
-                return Err(invalid());
-            }
-            for (out, number) in out.iter_mut().zip(column) {
-                *out = number.as_f64().ok_or_else(invalid)?;
-            }
-        }
-        if !crate::body_transfer::valid_transfer_matrix(&placement) {
-            return Err(invalid());
-        }
-    }
-    Ok(())
-}
-
-/// Validate new explicit targets before typed decoding. Older planar features have none.
-fn validate_emboss_targets(value: &Value) -> Result<()> {
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(()) };
-    if features.len() > crate::document::MAX_FEATURES {
-        return Err(DocError::Invalid("document too large".into()));
-    }
-    for feature in features {
-        if feature.get("type").and_then(Value::as_str) != Some("emboss") {
-            continue;
-        }
-        let Some(target) = feature.get("face").filter(|target| !target.is_null()) else { continue };
-        let invalid = || DocError::Invalid("damaged design: an emboss face needs a bounded body name and three finite coordinates".into());
-        let object = target.as_object().ok_or_else(invalid)?;
-        if object.keys().any(|key| !matches!(key.as_str(), "body" | "at" | "path" | "author_path")) {
-            return Err(invalid());
-        }
-        let body = object.get("body").and_then(Value::as_str).ok_or_else(invalid)?;
-        let point = object.get("at").and_then(Value::as_array).ok_or_else(invalid)?;
-        if body.trim().is_empty()
-            || body.len() > 512
-            || body.chars().any(char::is_control)
-            || point.len() != 3
-            || point.iter().any(|coordinate| coordinate.as_f64().is_none_or(|number| !number.is_finite() || number.abs() > MAX_REAL))
-        {
-            return Err(invalid());
-        }
-        for path in ["path", "author_path"].into_iter().filter_map(|key| object.get(key)) {
-            let path = path.as_array().ok_or_else(invalid)?;
-            if path.len() > 64 {
-                return Err(invalid());
-            }
-            let mut ids = std::collections::BTreeSet::new();
-            for id in path {
-                let id = id.as_u64().filter(|id| *id != 0).ok_or_else(invalid)?;
-                if !ids.insert(id) {
-                    return Err(invalid());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Bound explicitly versioned geometry before allocating typed spline point arrays.
-fn validate_versioned_geometry(value: &Value) -> Result<()> {
-    let invalid = || DocError::Invalid("damaged design: invalid periodic spline or revolve convention".into());
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(()) };
-    for feature in features {
-        if feature.get("type").and_then(Value::as_str) == Some("revolve")
-            && let Some(convention) = feature.get("convention")
-            && !matches!(convention.as_str(), Some("legacy_axis_start" | "sketch_normal"))
-        {
-            return Err(invalid());
-        }
-        if feature.get("type").and_then(Value::as_str) != Some("sketch") {
-            continue;
-        }
-        let Some(sketch) = feature.get("sketch") else { continue };
-        if let Some(links) = sketch.get("links").and_then(Value::as_array) {
-            for link in links {
-                if link.get("auto_face").is_some_and(|marker| !marker.is_boolean()) {
-                    return Err(invalid());
-                }
-                if let Some(pins) = link.get("sketch_placements") {
-                    let invalid = || DocError::Invalid("damaged design: invalid captured sketch projection placement".into());
-                    if pins.as_array().is_none_or(|pins| pins.len() > crate::project::MAX_SKETCH_PLACEMENTS) {
-                        return Err(invalid());
-                    }
-                    let link: solidcraft_sketch::Link = serde_json::from_value(link.clone()).map_err(|_| invalid())?;
-                    crate::project::validate_link_sketch_placements(&link)?;
-                }
-            }
-        }
-        let Some(curves) = sketch.get("curves").and_then(Value::as_array) else { continue };
-        let points = sketch.get("points").and_then(Value::as_array);
-        let mut work = 0usize;
-        for curve in curves {
-            if curve.get("type").and_then(Value::as_str) != Some("spline") {
-                continue;
-            }
-            let Some(marker) = curve.get("periodic") else { continue };
-            let periodic = marker.as_bool().ok_or_else(invalid)?;
-            if !periodic {
-                continue;
-            }
-            let indices = curve.get("pts").and_then(Value::as_array).ok_or_else(invalid)?;
-            work = work.saturating_add(indices.len());
-            let control = match curve.get("control") {
-                None => false,
-                Some(control) => control.as_bool().ok_or_else(invalid)?,
-            };
-            let degree = match curve.get("degree") {
-                None => 3,
-                Some(degree) => degree.as_u64().and_then(|degree| u8::try_from(degree).ok()).ok_or_else(invalid)?,
-            };
-            if work > 1_000_000 {
-                return Err(invalid());
-            }
-            if control {
-                // A closed control spline: its own degree and count rule.
-                solidcraft_sketch::validate_closed_control(indices.len(), degree).map_err(|_| invalid())?;
-            } else if !(4..=solidcraft_sketch::MAX_SPLINE_POINTS).contains(&indices.len()) || degree != 3 {
-                return Err(invalid());
-            }
-            let count = points.ok_or_else(invalid)?.len();
-            if indices.iter().any(|index| index.as_u64().is_none_or(|index| index >= count as u64)) {
-                return Err(invalid());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_freeform_offsets(value: &Value) -> Result<()> {
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(()) };
-    for feature in features {
-        if feature.get("type").and_then(Value::as_str) != Some("sketch") {
-            continue;
-        }
-        let Some(records) = feature.get("sketch").and_then(|sketch| sketch.get("freeform_offsets")) else { continue };
-        let invalid = || DocError::Invalid("damaged design: invalid free-form offset metadata".into());
-        let records = records.as_array().ok_or_else(invalid)?;
-        if records.len() > 128 {
-            return Err(invalid());
-        }
-        let periodic_outputs: std::collections::BTreeSet<_> = records
-            .iter()
-            .filter(|record| record.get("certificate").and_then(Value::as_u64) == Some(2))
-            .filter_map(|record| record.get("output").and_then(Value::as_str))
-            .collect();
-        let mut periodic_curves = std::collections::BTreeMap::new();
-        if !periodic_outputs.is_empty()
-            && let Some(curves) = feature.get("sketch").and_then(|sketch| sketch.get("curves")).and_then(Value::as_array)
-        {
-            if curves.len() > 1_000_000 {
-                return Err(invalid());
-            }
-            for curve in curves {
-                if let Some(id) = curve.get("id").and_then(Value::as_str)
-                    && periodic_outputs.contains(id)
-                    && periodic_curves.insert(id, curve).is_some()
-                {
-                    return Err(invalid());
-                }
-            }
-        }
-        let mut outputs = std::collections::BTreeSet::new();
-        for record in records {
-            let object = record.as_object().ok_or_else(invalid)?;
-            if object.len() != 9
-                || object.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "source" | "output" | "forward" | "distance" | "divisions" | "pieces" | "closed" | "tolerance" | "certificate"
-                    )
-                })
-            {
-                return Err(invalid());
-            }
-            let source = record.get("source").and_then(Value::as_str).ok_or_else(invalid)?;
-            let output = record.get("output").and_then(Value::as_str).ok_or_else(invalid)?;
-            if [source, output].iter().any(|id| id.is_empty() || id.len() > 512 || id.chars().any(char::is_control))
-                || source == output
-                || !outputs.insert(output)
-            {
-                return Err(invalid());
-            }
-            let divisions = record.get("divisions").and_then(Value::as_u64).ok_or_else(invalid)?;
-            let pieces = record.get("pieces").and_then(Value::as_u64).ok_or_else(invalid)?;
-            let distance = record.get("distance").and_then(Value::as_f64).ok_or_else(invalid)?;
-            let tolerance = record.get("tolerance").and_then(Value::as_f64).ok_or_else(invalid)?;
-            if !(1..=256).contains(&divisions)
-                || !divisions.is_power_of_two()
-                || !(1..=256).contains(&pieces)
-                || pieces * divisions >= solidcraft_sketch::MAX_SPLINE_POINTS as u64
-                || !distance.is_finite()
-                || !(1e-9..=MAX_REAL).contains(&distance.abs())
-                || !tolerance.is_finite()
-                || !(tolerance > 0.0 && tolerance <= 0.002)
-                || !matches!(record.get("certificate").and_then(Value::as_u64), Some(1 | 2))
-                || record.get("forward").and_then(Value::as_bool).is_none()
-                || record.get("closed").and_then(Value::as_bool).is_none()
-            {
-                return Err(invalid());
-            }
-            if record.get("certificate").and_then(Value::as_u64) == Some(2) {
-                let output_curve = periodic_curves.get(output);
-                if record.get("closed").and_then(Value::as_bool) != Some(true)
-                    || output_curve.is_none_or(|curve| {
-                        curve.get("type").and_then(Value::as_str) != Some("spline") || curve.get("periodic").and_then(Value::as_bool) != Some(true)
-                    })
-                {
-                    return Err(invalid());
-                }
-            }
-        }
-        let mut resolved = std::collections::BTreeSet::new();
-        for record in records {
-            let source = record.get("source").and_then(Value::as_str).ok_or_else(invalid)?;
-            let output = record.get("output").and_then(Value::as_str).ok_or_else(invalid)?;
-            if outputs.contains(source) && !resolved.contains(source) {
-                return Err(invalid());
-            }
-            resolved.insert(output);
-        }
-    }
-    Ok(())
-}
-
-/// The trimmed chain offsets of a design's sketches: the sources each was made from, the
-/// curves it made and the distance it runs at.
-fn validate_freeform_chain_offsets(value: &Value) -> Result<()> {
-    let Some(features) = value.get("features").and_then(Value::as_array) else { return Ok(()) };
-    for feature in features {
-        if feature.get("type").and_then(Value::as_str) != Some("sketch") {
-            continue;
-        }
-        let Some(records) = feature.get("sketch").and_then(|sketch| sketch.get("freeform_chain_offsets")) else { continue };
-        let invalid = || DocError::Invalid("damaged design: invalid trimmed chain offset metadata".into());
-        let records = records.as_array().ok_or_else(invalid)?;
-        if records.len() > 128 {
-            return Err(invalid());
-        }
-        let mut outputs = std::collections::BTreeSet::new();
-        for record in records {
-            let object = record.as_object().ok_or_else(invalid)?;
-            if object.len() != 3 || object.keys().any(|key| !matches!(key.as_str(), "sources" | "outputs" | "distance")) {
-                return Err(invalid());
-            }
-            let sources = record.get("sources").and_then(Value::as_array).ok_or_else(invalid)?;
-            let made = record.get("outputs").and_then(Value::as_array).ok_or_else(invalid)?;
-            if sources.is_empty() || sources.len() > 512 || made.is_empty() || made.len() > 512 {
-                return Err(invalid());
-            }
-            for source in sources {
-                let pair = source.as_array().ok_or_else(invalid)?;
-                if pair.len() != 2 {
-                    return Err(invalid());
-                }
-                let id = pair[0].as_str().ok_or_else(invalid)?;
-                if id.is_empty() || id.len() > 512 || id.chars().any(char::is_control) || pair[1].as_bool().is_none() {
-                    return Err(invalid());
-                }
-            }
-            for output in made {
-                let id = output.as_str().ok_or_else(invalid)?;
-                if id.is_empty() || id.len() > 512 || id.chars().any(char::is_control) || !outputs.insert(id) {
-                    return Err(invalid());
-                }
-            }
-            let distance = record.get("distance").and_then(Value::as_f64).ok_or_else(invalid)?;
-            if !distance.is_finite() || !(1e-9..=MAX_REAL).contains(&distance.abs()) {
+        for id in path {
+            let id = id.as_u64().filter(|id| *id != 0).ok_or_else(invalid)?;
+            if !ids.insert(id) {
                 return Err(invalid());
             }
         }
@@ -1242,81 +1279,24 @@ fn validate_freeform_chain_offsets(value: &Value) -> Result<()> {
 
 /// Largest coordinate or size a design may hold (mm): a kilometre-scale part is already far
 /// outside what the kernel's tolerances serve.
-pub(crate) const MAX_REAL: f64 = 1e9;
-
-/// Every number the design itself holds is in range ([`check_numbers`]). `metadata` is left
-/// alone: it is other tools' data, kept as it is and never read as a number (#1015); parsing
-/// already bounds its nesting. Engineering SI constants have their own bounded admission
-/// (e.g. E in Pa): only the exact root user-material card field bypasses the coordinate bound.
-fn check_design_numbers(v: &Value) -> Result<()> {
-    let Some(root) = v.as_object() else { return check_numbers(v, "design", 0) };
-    for (key, value) in root {
-        if key == "metadata" {
-            continue;
-        }
-        if key != "user_materials" {
-            check_numbers(value, "design", 1)?;
-            continue;
-        }
-        let Some(materials) = value.as_array() else { return check_numbers(value, "design", 1) };
-        if materials.len() > crate::MAX_USER_MATERIALS {
-            return Err(DocError::Invalid("document exceeds 1000 user materials".into()));
-        }
-        for material in materials {
-            let Some(fields) = material.as_object() else {
-                check_numbers(material, "design", 2)?;
-                continue;
-            };
-            for (field, data) in fields {
-                // SI engineering constants have separate typed bounds. No other field,
-                // including nested fields with this name, bypasses coordinate limits.
-                if field == "physical_card" && !data.is_null() {
-                    crate::physical_material::validate_card(data)?;
-                } else {
-                    check_numbers(data, "design", 3)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
+pub const MAX_REAL: f64 = 1e9;
 
 /// The range check again, on the typed design: an integer such as `9223372036854775808` passes
-/// [`check_numbers`] in the file (ids and counters are integers and may be large), but once it
+/// the validator in the file (ids and counters are integers and may be large), but once it
 /// lands in a coordinate or size it is a float, and floats are written as floats. Integer fields
 /// (ids, counters, indexes) stay integers and are never limited, so the field's type decides
 /// what is checked, not its name.
 fn check_typed_numbers(d: &Document) -> Result<()> {
-    let typed = serde_json::to_value(d).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    check_design_numbers(&typed)
+    crate::json_budget::check_typed_design_numbers(d)
 }
 
-/// Every non-integer number in a `noun`'s file, outside separately validated engineering cards,
-/// is finite and within ±`MAX_REAL` (a damaged or hostile file is refused instead of overflowing
-/// the geometry later).
-fn check_numbers(v: &Value, noun: &str, depth: usize) -> Result<()> {
-    if depth > 64 {
-        return Err(DocError::Invalid(format!("damaged {noun}: nested too deeply")));
-    }
-    match v {
-        Value::Number(n) if !(n.is_u64() || n.is_i64()) => {
-            let x = n.as_f64().unwrap_or(f64::NAN);
-            if !(x.is_finite() && x.abs() <= MAX_REAL) {
-                return Err(DocError::Invalid(format!("damaged {noun}: the number {n} is out of range")));
-            }
-        }
-        Value::Array(a) => a.iter().try_for_each(|x| check_numbers(x, noun, depth + 1))?,
-        Value::Object(m) => m.values().try_for_each(|x| check_numbers(x, noun, depth + 1))?,
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Feature input names and component occurrences, which format 1 files may predate.
-fn normalise(d: &mut Document) -> Result<()> {
+/// Feature input names and component occurrences, which format 1 files may predate, and new
+/// names for the parameters an upgrade found named after what are now units (`unit_words`).
+fn normalise(d: &mut Document, unit_words: &[String]) -> Result<()> {
     d.normalise_component_color_indices()?;
     d.name_all_feature_inputs();
-    d.place_unplaced_components()
+    d.place_unplaced_components()?;
+    d.rename_unit_word_params(unit_words)
 }
 
 #[cfg(test)]
@@ -1324,13 +1304,163 @@ mod tests {
     use super::*;
     use solidcraft_geom::prelude::*;
 
+    fn tangent_line_fixture() -> (Document, solidcraft_sketch::Sketch) {
+        use solidcraft_sketch::{CurveKind, Sketch};
+        let mut sketch = Sketch::new();
+        // Keep the issue's point ordering and line orientation, using synthetic coordinates.
+        for n in 1..=15 {
+            sketch.add_point(solidcore_record::Vec2::new(n as f64, (n * n) as f64), None).unwrap();
+        }
+        sketch
+            .add_curve(
+                CurveKind::Spline {
+                    pts: vec![9, 8, 3, 4, 5, 6],
+                    handles: vec![10, 11, 15, 12, 13, 14],
+                    degree: 3,
+                    control: false,
+                    periodic: false,
+                    nurbs: None,
+                },
+                Some("s1"),
+            )
+            .unwrap();
+        for (n, a, b) in [(1, 9, 10), (2, 8, 11), (3, 3, 15), (4, 4, 12), (5, 5, 13), (6, 14, 6)] {
+            let line = sketch.add_line_pts(a, b, Some(&format!("h{n}"))).unwrap();
+            sketch.curves[line].construction = true;
+            sketch.curves[line].spline_handle_of = Some("s1".into());
+        }
+        let mut doc = Document::new("Tangent repair");
+        doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sketch.clone() }, Some("Sketch3"))
+            .unwrap();
+        (doc, sketch)
+    }
+
+    #[test]
+    fn loading_restores_a_missing_spline_tangent_line_without_changing_the_curve() {
+        use solidcraft_sketch::CurveKind;
+        let (doc, expected) = tangent_line_fixture();
+        let mut json = serde_json::to_value(doc).unwrap();
+        json["features"][0]["sketch"]["curves"].as_array_mut().unwrap().retain(|c| c["id"] != "h3");
+        let loaded = read(&json.to_string()).unwrap();
+        assert_eq!(loaded.load_warnings, ["Sketch3: spline s1 was missing 1 tangent line; it was restored"]);
+        let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+        sketch.validate_spline_handles().unwrap();
+        assert!(
+            sketch
+                .curves
+                .iter()
+                .any(|c| c.construction && c.spline_handle_of.as_deref() == Some("s1") && matches!(c.kind, CurveKind::Line { a: 3, b: 15 }))
+        );
+        let sample = |sketch: &solidcraft_sketch::Sketch, t| {
+            let CurveKind::Spline { pts, handles, .. } = &sketch.curves[0].kind else { panic!("spline") };
+            let pts: Vec<_> = pts.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            let handles: Vec<_> = handles.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            solidcraft_sketch::spline_point_with_handles(&pts, &handles, false, t)
+        };
+        for n in 0..=100 {
+            assert_eq!(sample(sketch, n as f64 / 100.0), sample(&expected, n as f64 / 100.0));
+        }
+        assert!(read(&serde_json::to_string(&loaded).unwrap()).unwrap().load_warnings.is_empty());
+    }
+
+    #[test]
+    fn repair_multiple_splines_and_surviving_guides() {
+        let (_, mut sketch) = tangent_line_fixture();
+        let mut second = sketch.curves[0].clone();
+        second.id = "s2".into();
+        sketch.curves.push(second);
+        sketch.curves.retain(|c| c.id != "h1" && c.id != "h3");
+        let surviving = sketch.curves.iter().find(|c| c.id == "h2").unwrap().clone();
+        let constraint = sketch.add_constraint(solidcraft_sketch::ConstraintKind::Horizontal { l: 1 }, None).unwrap();
+        let notes = repair_spline_handles(&mut sketch).unwrap();
+        assert_eq!(notes.len(), 2);
+        sketch.validate_spline_handles().unwrap();
+        assert!(sketch.curves.contains(&surviving));
+        assert!(sketch.constraints.iter().any(|c| c.id == constraint));
+        let ids: std::collections::BTreeSet<_> = sketch.curves.iter().map(|c| &c.id).collect();
+        assert_eq!(ids.len(), sketch.curves.len());
+    }
+
+    #[test]
+    fn repair_periodic_and_orphan_guides() {
+        let (_, mut sketch) = tangent_line_fixture();
+        if let solidcraft_sketch::CurveKind::Spline { pts, periodic, .. } = &mut sketch.curves[0].kind {
+            pts.push(pts[0]);
+            *periodic = true;
+        }
+        sketch.curves.retain(|c| c.id != "h3");
+        let mut orphan = sketch.curves[1].clone();
+        orphan.id = "orphan".into();
+        orphan.spline_handle_of = Some("missing".into());
+        sketch.curves.push(orphan);
+        let notes = repair_spline_handles(&mut sketch).unwrap();
+        assert_eq!(notes.len(), 2);
+        sketch.validate_spline_handles().unwrap();
+        let orphan = sketch.curves.iter().find(|c| c.id == "orphan").unwrap();
+        assert!(orphan.construction && orphan.spline_guide_owner().is_none());
+    }
+
+    #[test]
+    fn repair_twenty_thousand_small_splines() {
+        let (_, mut sketch) = tangent_line_fixture();
+        let template = sketch.curves.clone();
+        sketch.curves.clear();
+        for n in 0..20_000 {
+            let owner = format!("s{n}");
+            for (i, curve) in template.iter().enumerate() {
+                if i == 3 {
+                    continue;
+                }
+                let mut curve = curve.clone();
+                curve.id = if i == 0 { owner.clone() } else { format!("guide{n}_{i}") };
+                if i != 0 {
+                    curve.spline_handle_of = Some(owner.clone());
+                }
+                sketch.curves.push(curve);
+            }
+        }
+        assert_eq!(repair_spline_handles(&mut sketch).unwrap().len(), 20_000);
+        sketch.validate_spline_handles().unwrap();
+    }
+
+    #[test]
+    fn newer_file_save_keeps_repairs_and_unknown_curve_fields() {
+        let (doc, _) = tangent_line_fixture();
+        let mut raw = serde_json::to_value(doc).unwrap();
+        raw["format"] = serde_json::json!(DESIGN.format_string(u32::MAX));
+        let curves = raw["features"][0]["sketch"]["curves"].as_array_mut().unwrap();
+        curves.retain(|c| c["id"] != "h3");
+        curves[0]["future_field"] = serde_json::json!(42);
+        let loaded = read(&raw.to_string()).unwrap();
+        let mut saved = serde_json::to_value(&loaded).unwrap();
+        crate::newer_file::restore(&loaded, &mut saved);
+        let reloaded = read(&saved.to_string()).unwrap();
+        assert!(reloaded.load_warnings.is_empty());
+        assert_eq!(saved["features"][0]["sketch"]["curves"][0]["future_field"], 42);
+    }
+
+    #[test]
+    fn loading_discards_unrepairable_spline_handles() {
+        let (doc, _) = tangent_line_fixture();
+        for handles in [vec![10, 11, 99, 12, 13, 14], vec![10, 11, 10, 12, 13, 14], vec![10, 11]] {
+            let mut json = serde_json::to_value(&doc).unwrap();
+            json["features"][0]["sketch"]["curves"][0]["handles"] = serde_json::json!(handles);
+            let loaded = read(&json.to_string()).unwrap();
+            assert!(loaded.load_warnings[0].starts_with("Sketch3: spline s1 had invalid tangent handles"));
+            let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+            sketch.validate_spline_handles().unwrap();
+            assert!(matches!(&sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(sketch.curves.iter().all(|c| c.spline_handle_of.is_none()));
+        }
+    }
+
     #[test]
     fn captured_sketch_reference_placements_reject_damaged_metadata() {
         let valid = serde_json::json!({"features":[{"type":"sketch", "sketch":{"links":[{
             "id":"j1", "source":{"type":"sketch_point", "sketch":7, "point":"p1"},
             "sketch_placements":[{"sketch":7, "placement":crate::IDENTITY}]
         }]}}]});
-        assert!(validate_versioned_geometry(&valid).is_ok());
+        assert!(validate_design_value(&valid).is_ok());
         for pins in [
             serde_json::json!({}),
             serde_json::json!([{"sketch":8,"placement":crate::IDENTITY}]),
@@ -1340,15 +1470,15 @@ mod tests {
         ] {
             let mut damaged = valid.clone();
             damaged["features"][0]["sketch"]["links"][0]["sketch_placements"] = pins;
-            assert!(validate_versioned_geometry(&damaged).is_err());
+            assert!(validate_design_value(&damaged).is_err());
         }
         let mut scaled = crate::IDENTITY;
         scaled[0][0] = 2.;
         let mut damaged = valid;
         damaged["features"][0]["sketch"]["links"][0]["sketch_placements"][0]["placement"] = serde_json::json!(scaled);
-        assert!(validate_versioned_geometry(&damaged).is_err());
+        assert!(validate_design_value(&damaged).is_err());
         let plane = serde_json::json!({"type":"construction", "feature":7,"placement":scaled});
-        assert!(validate_sketch_plane_placement(Some(&plane)).is_err());
+        assert!(validate_design_value(&serde_json::json!({"features":[{"type":"sketch", "plane":plane}]})).is_err());
     }
 
     #[test]
@@ -1849,6 +1979,238 @@ mod tests {
         assert_eq!(opened.format_pending, pending_names());
     }
 
+    /// The parameters an upgrade lists under `unit_word_params` (#4811) are renamed as the design
+    /// opens when their names are reserved words now, as the build that saved it read them; the
+    /// list is never saved, and a damaged one is refused.
+    #[test]
+    fn listed_parameters_named_after_reserved_words_are_renamed_as_the_design_opens() {
+        let mut file: Value = serde_json::from_str(&Document::new("A").to_json()).unwrap();
+        file["params"] = serde_json::json!([
+            {"name": "mm", "expr": "3", "unit": ""},
+            {"name": "twice", "expr": "2 mm", "unit": ""},
+            {"name": "width", "expr": "10", "unit": "mm"}
+        ]);
+        file[UNIT_WORD_PARAMS] = serde_json::json!(["mm", "width", "absent"]);
+        let opened = read(&file.to_string()).unwrap();
+        let params: Vec<(&str, &str)> = opened.params.iter().map(|p| (p.name.as_str(), p.expr.as_str())).collect();
+        assert_eq!(params, [("mm_param", "3"), ("twice", "2 mm_param"), ("width", "10")], "a free name is left alone");
+        assert_eq!(opened.param_values().0["twice"].v, 6.0);
+        assert_eq!(opened.param("mm_param").map(|p| p.comment.as_str()), Some("renamed from `mm`, which is now a unit"));
+        let saved: Value = serde_json::from_str(&opened.to_json()).unwrap();
+        assert_eq!(saved.get(UNIT_WORD_PARAMS), None);
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+        for damaged in [serde_json::json!("mm"), serde_json::json!([1]), serde_json::json!(["x".repeat(200)]), serde_json::json!(vec!["mm"; 1001])] {
+            file[UNIT_WORD_PARAMS] = damaged;
+            let error = read(&file.to_string()).unwrap_err().to_string();
+            assert!(error.contains("`unit_word_params` is not a short list"), "{error}");
+        }
+    }
+
+    /// An older design whose parameters, feature inputs and dimensions are named after what are
+    /// now units (#4811) opens with them renamed, and everything that uses them reads them as the
+    /// build that saved it did: the same values, nothing failing, comments that say why, and the
+    /// same design when it is saved and opened again. A design saved with the change already is
+    /// read as it is: `50 g` there is 50 grams.
+    #[test]
+    fn older_parameters_named_after_new_units_are_renamed_as_they_open() {
+        use crate::config::{Column, ConfigRow, ConfigRule, RuleCondition, RuleEffect, RuleOperator};
+        // Built under stand-in names, which the older file then has as `g`, `lb`, `kg` and `ml`.
+        let mut doc = Document::new("old");
+        doc.set_param("qqg", "4", Some(""), Some("gap count")).unwrap();
+        doc.set_param("qqlb", "10 mm", Some("mm"), None).unwrap();
+        doc.set_param("twice", "2 qqg * qqlb", Some("mm"), None).unwrap();
+        let kind = crate::FeatureKind::Box {
+            corner: ["qqlb".into(), "0".into(), "0".into()],
+            length: "qqlb + 1".into(),
+            width: "qqg mm".into(),
+            height: "twice".into(),
+            operation: crate::Operation::NewBody,
+            centred: false,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let length = doc.feature(id).unwrap().param_names[0].clone();
+        doc.rename_param(&length, "qqkg").unwrap();
+        doc.set_param("wide", "qqkg * 2", Some("mm"), None).unwrap();
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let a = sketch.add_point(solidcore_record::Vec2::ZERO, None).unwrap();
+        let b = sketch.add_point(solidcore_record::Vec2::new(30.0, 0.0), None).unwrap();
+        let line = sketch.add_line_pts(a, b, None).unwrap();
+        let dimension = doc.new_model_param("qqlb * 3", "mm").unwrap();
+        sketch.add_constraint(solidcraft_sketch::ConstraintKind::Length { l: line, value: 30.0 }, Some(dimension.clone())).unwrap();
+        doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        doc.rename_param(&dimension, "qqml").unwrap();
+        doc.set_favorite("qqg", true).unwrap();
+        doc.configs.columns = vec![Column::Param("qqlb".into())];
+        let row = doc.allocate_id().unwrap();
+        doc.configs.rows.push(ConfigRow { id: row, name: "Default".into(), cells: vec!["qqg * 3 mm".into()] });
+        doc.configs.rules.push(ConfigRule {
+            id: "r".into(),
+            name: "r".into(),
+            enabled: true,
+            length_unit: None,
+            condition: RuleCondition::Parameter { parameter: "qqg".into(), operator: RuleOperator::Gt, expression: "1".into() },
+            effect: RuleEffect::DriveParameter { parameter: "qqlb".into(), expression: "qqg * 2 mm".into() },
+        });
+        // Sheet metal and plastic rules and a canvas's plane hold expressions too (#4420).
+        let mut steel = crate::sheet::SheetRule::steel();
+        (steel.thickness, steel.gap) = ("qqlb / 5".into(), "qqg mm / 8".into());
+        doc.sheet.rules.push(steel);
+        let mut housing = crate::plastic::PlasticRule::library().remove(0);
+        (housing.clearance, housing.draft) = ("qqg mm / 40".into(), "qqg deg".into());
+        doc.plastic.rules.push(housing);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend([0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let canvas = doc.allocate_id().unwrap();
+        doc.canvases.push(crate::canvas::Canvas {
+            id: canvas,
+            name: "Canvas1".into(),
+            format: "png".into(),
+            data: png.into(),
+            pixels: [4, 2],
+            plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
+            center: solidcore_record::Vec2::ZERO,
+            width: 40.0,
+            angle: 0.0,
+            opacity: 0.5,
+            flip: false,
+            visible: true,
+            locked: false,
+            component: 0,
+            anchor: None,
+        });
+        // (sheet thickness and gap, plastic clearance and draft, the canvas plane's height)
+        let rule_and_plane_values = |d: &Document| {
+            let vals = d.param_values().0;
+            let sheet = d.rule_values(&vals, &d.sheet.rules[0]).map(|v| (v.thickness, v.gap)).ok();
+            let plastic = d.plastic_values(&vals, &d.plastic.rules[0]).map(|v| (v.clearance, v.draft)).ok();
+            (sheet, plastic, d.canvas_plane(&vals, &d.canvases[0], &crate::ModelState::default()).ok().map(|p| p.origin.z))
+        };
+        let rules_before = rule_and_plane_values(&doc);
+        let draft_is_4_deg = |d: f64| (d - 4f64.to_radians()).abs() < 1e-12;
+        let (sheet, plastic, height) = rules_before;
+        assert_eq!((sheet, height), (Some((2.0, 0.5)), Some(20.0)));
+        assert!(plastic.is_some_and(|(clearance, draft)| clearance == 0.1 && draft_is_4_deg(draft)), "{plastic:?}");
+        let before = doc.param_values().0;
+        let text = doc.to_json().replace("qqkg", "kg").replace("qqml", "ml").replace("qqlb", "lb").replace("qqg", "g");
+        let mut file: Value = serde_json::from_str(&text).unwrap();
+        file["format"] = Value::from("solidcraft/30");
+        file.as_object_mut().unwrap().remove("format_pending");
+
+        let opened = read(&file.to_string()).unwrap();
+        let names: Vec<&str> = opened.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["g_param", "lb_param", "twice", "wide", "ml_param"]);
+        let expr_of = |n: &str| opened.param(n).map(|p| p.expr.as_str());
+        assert_eq!(
+            (expr_of("twice"), expr_of("wide"), expr_of("ml_param")),
+            (Some("2 g_param * lb_param"), Some("kg_param * 2"), Some("lb_param * 3"))
+        );
+        let f = opened.feature(id).unwrap();
+        assert_eq!(f.param_names.first().map(String::as_str), Some("kg_param"));
+        let crate::FeatureKind::Box { corner, length, width, .. } = &f.kind else { panic!("a box") };
+        assert_eq!((corner[0].as_str(), length.as_str(), width.as_str()), ("lb_param", "lb_param + 1", "g_param mm"));
+        let dimensions: Vec<&str> = opened
+            .features
+            .iter()
+            .flat_map(|f| match &f.kind {
+                crate::FeatureKind::Sketch { sketch, .. } => sketch.constraints.iter().filter_map(|c| c.param.as_deref()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(dimensions, ["ml_param"]);
+        assert_eq!(opened.configs.columns, [Column::Param("lb_param".into())]);
+        assert_eq!(opened.configs.rows[0].cells, ["g_param * 3 mm"]);
+        let rule_uses = opened.configs.rules[0].parameter_references();
+        assert!(rule_uses.iter().all(|n| n == "g_param" || n == "lb_param") && rule_uses.len() == 3, "{rule_uses:?}");
+        assert!(opened.favorites.contains("g_param"));
+        let steel = &opened.sheet.rules[0];
+        assert_eq!((steel.thickness.as_str(), steel.gap.as_str()), ("lb_param / 5", "g_param mm / 8"));
+        let housing = &opened.plastic.rules[0];
+        assert_eq!((housing.clearance.as_str(), housing.draft.as_str()), ("g_param mm / 40", "g_param deg"));
+        let crate::PlaneRef::Offset { distance, .. } = &opened.canvases[0].plane else { panic!("an offset plane") };
+        assert_eq!(distance.as_ref(), "lb_param * 2");
+        assert_eq!(rule_and_plane_values(&opened), rules_before);
+        // The same values under the new names, and nothing fails.
+        let (after, errors) = opened.param_values();
+        assert!(errors.is_empty(), "{errors:?}");
+        for (old, new) in [("qqg", "g_param"), ("qqlb", "lb_param"), ("twice", "twice"), ("qqkg", "kg_param"), ("wide", "wide"), ("qqml", "ml_param")]
+        {
+            assert_eq!(after.get(new), before.get(old), "{new}");
+        }
+        assert_eq!((after["twice"].v, after["wide"].v, after["ml_param"].v), (80.0, 22.0, 30.0));
+        // The comments say why, after what they said.
+        assert_eq!(opened.param("g_param").map(|p| p.comment.as_str()), Some("gap count (renamed from `g`, which is now a unit)"));
+        assert_eq!(opened.param("lb_param").map(|p| p.comment.as_str()), Some("renamed from `lb`, which is now a unit"));
+        assert_eq!(opened.param_comments.get("kg_param").map(String::as_str), Some("renamed from `kg`, which is now a unit"));
+        // The model builds as it did, and the configuration's rule still drives its parameter.
+        let mut model = crate::Model::new();
+        model.evaluate(&opened);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let volume = model.state().bodies.first().and_then(|b| solidcraft_kernel::measure(&b.body).ok()).map(|m| m.volume);
+        assert!(volume.is_some_and(|v| (v - 11.0 * 4.0 * 80.0).abs() < 1e-6), "{volume:?}");
+        let mut configured = opened.clone();
+        configured.apply_configuration("Default").unwrap();
+        assert_eq!(configured.param_values().0["lb_param"].v, 8.0, "g_param * 2 mm");
+        // Saved and opened again it is the same design: the step ran once, the list isn't saved.
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+
+        // A design saved with this change reads its units as units.
+        let mut new = Document::new("new");
+        new.set_param("load", "50 g", None, None).unwrap();
+        assert_eq!(new.param("load").map(|p| p.unit.as_str()), Some("kg"));
+        let reopened = read(&new.to_json()).unwrap();
+        assert_eq!(reopened, new);
+        assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
+    }
+
+    #[test]
+    fn opens_strokes_from_the_standalone_grease_pencil_patch() {
+        use solidcore_record::Vec3;
+        use solidcraft_sketch::{Sketch, WireSpace};
+
+        let mut document = Document::new("Studio notes");
+        let mut sketch = Sketch::new();
+        let points = [Vec3::ZERO, Vec3::X];
+        sketch.add_drawn_wire_in(&points, WireSpace::Component).unwrap();
+        sketch.view.three_d = true;
+        let plane = crate::PlaneRef::Origin { name: "XY".into() };
+        let id = document.add_feature(crate::FeatureKind::Sketch { plane, sketch }, Some("SketchGP1")).unwrap();
+        let mut file: Value = serde_json::from_str(&document.to_json()).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        // An early patch saved widths in screen points.
+        file["format_pending"] = serde_json::json!(["grease-pencil-width"]);
+        file["features"][0]["sketch"]["wires"][0]["ink_width"] = Value::from(8.0);
+        let opened = read(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_none());
+        assert_eq!(opened.sketch(id).unwrap().wires[0].ink_diameter, Some(1.0));
+        for (width, diameter) in [(1e-10, 1e-9), (1e11, 1e9)] {
+            file["features"][0]["sketch"]["wires"][0]["ink_width"] = Value::from(width);
+            let opened = read(&file.to_string()).unwrap();
+            assert_eq!(opened.sketch(id).unwrap().wires[0].ink_diameter, Some(diameter));
+        }
+        // Only a wire's own width is a screen width; anywhere else the number is checked as any other.
+        let mut damaged = file.clone();
+        damaged["features"][0]["sketch"]["ink_width"] = Value::from(1e11);
+        assert!(read(&damaged.to_string()).unwrap_err().to_string().contains("out of range"));
+        // A width that is no number is dropped by the upgrade, as it always was, before the design is
+        // checked: nothing out of range is left in the upgraded design to refuse.
+        let mut dropped = file.clone();
+        dropped["features"][0]["sketch"]["wires"][0]["ink_width"] = serde_json::json!({"nested": 1e11});
+        assert_eq!(read(&dropped.to_string()).unwrap().sketch(id).unwrap().wires[0].ink_diameter, None);
+
+        // The next patch added a physical diameter and color. An old screen width
+        // alongside the diameter must not override it.
+        file["format_pending"] = serde_json::json!(["grease-pencil-color", "grease-pencil-diameter", "grease-pencil-width"]);
+        let wire = &mut file["features"][0]["sketch"]["wires"][0];
+        wire["ink_diameter"] = Value::from(2.0);
+        wire["ink_color"] = serde_json::json!([235, 64, 65]);
+        let opened = read(&file.to_string()).unwrap();
+        assert!(opened.newer_file.is_none());
+        let wire = &opened.sketch(id).unwrap().wires[0];
+        assert_eq!(wire.ink_diameter, Some(2.0));
+        assert_eq!(wire.ink_color, Some([235, 64, 65]));
+        assert_eq!(wire.fit, points);
+    }
+
     /// 24 added the corner relief of an edge flange: a no-op step carries a 23 design up, a flange
     /// without a relief of its own saves as before, and one with it is saved under 24 and kept.
     #[test]
@@ -1864,6 +2226,13 @@ mod tests {
             corner_relief_shape: shape.map(Into::into),
             corner_relief: size.map(Into::into),
             height_from: None,
+            bend_relief_shape: None,
+            corners: Vec::new(),
+            offset: None,
+            start_setback: None,
+            end_setback: None,
+            start_extension: None,
+            end_extension: None,
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -1877,7 +2246,7 @@ mod tests {
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        kept.iter_mut().for_each(|f| f.kernel_piece_order = true);
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order) = (true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");
@@ -2014,7 +2383,7 @@ mod tests {
             }
             let mut file = base.clone();
             file["features"] = serde_json::json!([{"type":"sketch","sketch":{"wires":[changed]}}]);
-            assert!(validate_wires(&file, FORMAT).is_err());
+            assert!(validate_design_value(&file).is_err());
         }
         let transfer = serde_json::json!({"type":"body_transfer","component":1,"bodies":["Body1"],"from":0,"to":1,"transform":crate::IDENTITY});
         for damaged in [
@@ -2030,7 +2399,7 @@ mod tests {
             }
             let mut file = base.clone();
             file["features"] = serde_json::json!([changed]);
-            assert!(validate_body_transfers(&file).is_err());
+            assert!(validate_design_value(&file).is_err());
         }
     }
 
@@ -2074,15 +2443,27 @@ mod tests {
                         symmetric_offset: false,
                         through_all: false,
                         second_follows_first: false,
+                        through_all_to_corner: false,
+                        through_all_by_direction: false,
                         taper: Some("0 deg".into()),
+                        taper2: None,
                         corner: Default::default(),
                         to: Some(crate::FacePick(solidcore_record::Vec3::new(0.0, 0.0, 10.0))),
                         to_offset: Some("offset + 1 mm".into()),
                         from: Some(crate::FacePick(solidcore_record::Vec3::new(0.0, 0.0, 5.0))),
                         to_body_apart: false,
+                        through_all2: false,
+                        to2: None,
+                        to_offset2: None,
                         from_level: false,
+                        pick_clamped: false,
+                        from_curved_level: false,
                         picked_placements: Vec::new(),
                         one_sided_direction: None,
+                        to_ref: None,
+                        from_ref: None,
+                        extend_to_face: false,
+                        to_snapped_face: false,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -2118,6 +2499,9 @@ mod tests {
         // The extent is kept, and its From Object keeps starting at the face's level (#17639).
         let mut old_kind = old_kind;
         old_kind["extent"]["from_level"] = Value::Bool(true);
+        // And its To and From picks keep moving clear of the face's edges (`extrude-exact-object-pick`).
+        old_kind["extent"]["pick_clamped"] = Value::Bool(true);
+        old_kind["extent"]["from_curved_level"] = Value::Bool(true);
         for field in ["extent", "sketch", "operation", "profiles"] {
             assert_eq!(saved["features"][1][field], old_kind[field]);
         }
@@ -2164,7 +2548,7 @@ mod tests {
             "source":"ellipse", "output":"offset", "forward":true, "distance":2.0,
             "divisions":8, "pieces":4, "closed":true, "tolerance":0.002, "certificate":1
         }]);
-        assert!(validate_freeform_offsets(&value).is_ok());
+        assert!(validate_design_value(&value).is_ok());
         let error = read(&value.to_string()).unwrap_err().to_string();
         assert!(error.contains("damaged design"), "{error}");
     }
@@ -2181,13 +2565,13 @@ mod tests {
                 "type":"face", "anchor":anchor
             }}]})
         };
-        assert!(crate::face_anchor::validate_face_anchors_json(&make(anchor.clone())).is_ok());
+        assert!(validate_design_value(&make(anchor.clone())).is_ok());
         let mut nested = serde_json::json!({"features":[{"type":"sketch", "plane":{
             "type":"offset", "base":{"type":"at_angle", "base":{"type":"face", "anchor":anchor.clone()}}
         }}]});
-        assert!(crate::face_anchor::validate_face_anchors_json(&nested).is_ok());
+        assert!(validate_design_value(&nested).is_ok());
         nested["features"][0]["plane"]["base"]["base"]["anchor"]["coordinates"] = serde_json::json!([0, 0, 0]);
-        assert!(crate::face_anchor::validate_face_anchors_json(&nested).is_err());
+        assert!(validate_design_value(&nested).is_err());
         let mut malformed = Vec::new();
         for (key, damaged) in [
             ("component", serde_json::json!(-1)),
@@ -2210,7 +2594,7 @@ mod tests {
         malformed.push(invalid_role);
         for candidate in malformed {
             let value = make(candidate);
-            assert!(crate::face_anchor::validate_face_anchors_json(&value).is_err());
+            assert!(validate_design_value(&value).is_err());
             let error = read(&value.to_string()).unwrap_err().to_string();
             assert!(!error.contains("design file:"), "must refuse before typed decode: {error}");
         }
@@ -2224,7 +2608,7 @@ mod tests {
                 "points":[{}, {}, {}, {}], "curves":[curve]
             }}]})
         };
-        assert!(validate_versioned_geometry(&make(curve.clone())).is_ok());
+        assert!(validate_design_value(&make(curve.clone())).is_ok());
         for (key, malformed) in [
             ("periodic", serde_json::json!("true")),
             ("control", serde_json::json!("yes")),
@@ -2235,18 +2619,18 @@ mod tests {
         ] {
             let mut damaged = curve.clone();
             damaged[key] = malformed;
-            assert!(validate_versioned_geometry(&make(damaged)).is_err(), "{key}");
+            assert!(validate_design_value(&make(damaged)).is_err(), "{key}");
         }
         let mut legacy = curve.clone();
         legacy.as_object_mut().unwrap().remove("periodic");
         legacy["control"] = Value::Bool(true);
-        assert!(validate_versioned_geometry(&make(legacy)).is_ok());
+        assert!(validate_design_value(&make(legacy)).is_ok());
         // A closed control spline (#19337) of degree 3 over four points is a valid design.
         let mut closed = curve;
         closed["control"] = Value::Bool(true);
-        assert!(validate_versioned_geometry(&make(closed)).is_ok());
+        assert!(validate_design_value(&make(closed)).is_ok());
         for convention in [serde_json::json!(null), serde_json::json!(false), serde_json::json!("unknown")] {
-            assert!(validate_versioned_geometry(&serde_json::json!({"features":[{"type":"revolve", "convention":convention}]})).is_err());
+            assert!(validate_design_value(&serde_json::json!({"features":[{"type":"revolve", "convention":convention}]})).is_err());
         }
     }
 
@@ -2256,20 +2640,21 @@ mod tests {
             "distance":2.0, "divisions":8, "pieces":4, "closed":true,
             "tolerance":0.002, "certificate":2});
         let mut value = serde_json::json!({"features":[{"type":"sketch", "sketch":{
-            "freeform_offsets":[record], "curves":[{"id":"offset", "type":"spline", "periodic":true}]
+            "points":[{}, {}, {}, {}], "freeform_offsets":[record],
+            "curves":[{"id":"offset", "type":"spline", "pts":[0, 1, 2, 3], "periodic":true}]
         }}]});
-        assert!(validate_freeform_offsets(&value).is_ok());
+        assert!(validate_design_value(&value).is_ok());
         let duplicate = value["features"][0]["sketch"]["curves"][0].clone();
         value["features"][0]["sketch"]["curves"].as_array_mut().unwrap().push(duplicate);
-        assert!(validate_freeform_offsets(&value).is_err(), "periodic output ID must be unique");
+        assert!(validate_design_value(&value).is_err(), "periodic output ID must be unique");
         value["features"][0]["sketch"]["curves"].as_array_mut().unwrap().pop();
         value["features"][0]["sketch"]["curves"][0]["periodic"] = Value::Bool(false);
-        assert!(validate_freeform_offsets(&value).is_err());
+        assert!(validate_design_value(&value).is_err());
         value["features"][0]["sketch"]["curves"][0]["periodic"] = Value::Bool(true);
         value["features"][0]["sketch"]["freeform_offsets"][0]["closed"] = Value::Bool(false);
-        assert!(validate_freeform_offsets(&value).is_err());
+        assert!(validate_design_value(&value).is_err());
         value["features"][0]["sketch"]["freeform_offsets"][0]["certificate"] = Value::from(1);
-        assert!(validate_freeform_offsets(&value).is_ok(), "legacy certificate semantics remain valid");
+        assert!(validate_design_value(&value).is_ok(), "legacy certificate semantics remain valid");
     }
 
     #[test]
@@ -2387,7 +2772,7 @@ mod tests {
         legacy["format"] = Value::from("solidcraft/6");
         let original_table = legacy["configs"].clone();
         let upgraded = read(&legacy.to_string()).unwrap();
-        d.features.iter_mut().for_each(|f| (f.shell_piece_order, f.kernel_piece_order) = (true, true));
+        d.features.iter_mut().for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order) = (true, true, true));
         assert_eq!(upgraded, d, "the identity migration preserves the complete design");
         assert_eq!(serde_json::to_value(&upgraded.configs).unwrap(), original_table);
         assert_eq!(upgraded.format, format_string(FORMAT));
@@ -2428,12 +2813,82 @@ mod tests {
     }
 
     #[test]
+    fn configuration_joint_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        use crate::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
+        let mut d = Document::new("configured joint");
+        let joint_id = d.allocate_id().unwrap();
+        let origin = Snap::Frame { origin: solidcore_record::Vec3::ZERO, z: solidcore_record::Vec3::Z, x: None };
+        d.assembly.joints.push(Joint {
+            id: joint_id,
+            name: "Angle1".into(),
+            kind: JointKind::Rigid,
+            a: JointOrigin::new(0, origin.clone()),
+            b: JointOrigin::new(1, origin),
+            values: Vec::new(),
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            offset_xy: [0.0; 2],
+            angle: 0.0,
+            suppressed: false,
+            exprs: JointExprs::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            constraint: None,
+            dynamics: Vec::new(),
+        });
+        d.configs.columns = vec![Column::SuppressJoint(joint_id)];
+        d.configs.rows = vec![
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Fixed".into(), cells: vec!["false".into()] },
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Free".into(), cells: vec!["true".into()] },
+        ];
+        d.apply_configuration("Free").unwrap();
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened, d);
+        assert!(opened.joint(joint_id).unwrap().suppressed);
+        assert!(opened.configuration_matches());
+    }
+
+    #[test]
+    fn configuration_folder_suppression_roundtrips() {
+        use crate::config::{Column, ConfigRow};
+        let mut d = Document::new("folder suppression");
+        let feature = d
+            .add_feature(
+                crate::FeatureKind::Box {
+                    corner: ["0".into(), "0".into(), "0".into()],
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::NewBody,
+                    centred: false,
+                },
+                Some("Box1"),
+            )
+            .unwrap();
+        let group = d.allocate_id().unwrap();
+        d.timeline_groups.push(crate::TimelineGroup { id: group, name: "Details".into(), parent: None, features: vec![feature], joints: Vec::new() });
+        d.configs.columns = vec![Column::SuppressFolder(group)];
+        d.configs.rows = vec![
+            ConfigRow { id: d.allocate_id().unwrap(), name: "On".into(), cells: vec!["false".into()] },
+            ConfigRow { id: d.allocate_id().unwrap(), name: "Off".into(), cells: vec!["true".into()] },
+        ];
+        d.apply_configuration("Off").unwrap();
+        let opened = read(&d.to_json()).unwrap();
+        assert_eq!(opened, d);
+        assert!(opened.feature(feature).unwrap().suppressed);
+        assert!(opened.configuration_matches());
+    }
+
+    #[test]
     fn version_seven_origin_sketch_keeps_geometry_dimension_ids_and_expressions() {
         use solidcore_record::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("legacy origin dimensions");
         d.set_param("reach", "25 mm", Some("mm"), None).unwrap();
-        let dim = d.new_model_param("reach", "mm");
+        let dim = d.new_model_param("reach", "mm").unwrap();
         let mut sketch = Sketch::new();
         let end = sketch.add_point(Vec2::new(25.0, 0.0), Some("tip")).unwrap();
         let line = sketch.add_line_pts(0, end, Some("edge")).unwrap();
@@ -2446,10 +2901,11 @@ mod tests {
         pieces_in_shell_order(&mut features);
         for f in features.as_array_mut().into_iter().flatten() {
             f["kernel_piece_order"] = Value::Bool(true);
+            f["least_face_piece_order"] = Value::Bool(true);
         }
         let params = legacy["params"].clone();
         let upgraded = read(&legacy.to_string()).unwrap();
-        d.features.iter_mut().for_each(|f| (f.shell_piece_order, f.kernel_piece_order) = (true, true));
+        d.features.iter_mut().for_each(|f| (f.shell_piece_order, f.kernel_piece_order, f.least_face_piece_order) = (true, true, true));
         assert_eq!(upgraded, d);
         let upgraded_json: Value = serde_json::from_str(&upgraded.to_json()).unwrap();
         assert_eq!(upgraded_json["features"], features);
@@ -2462,9 +2918,9 @@ mod tests {
         use solidcore_record::Vec2;
         use solidcraft_sketch::{ConstraintKind, Sketch};
         let mut d = Document::new("persistent typed dimensions");
-        let heading = d.new_model_param("45 deg", "deg");
-        let sweep = d.new_model_param("180 deg", "deg");
-        let overall = d.new_model_param("10 mm", "mm");
+        let heading = d.new_model_param("45 deg", "deg").unwrap();
+        let sweep = d.new_model_param("180 deg", "deg").unwrap();
+        let overall = d.new_model_param("10 mm", "mm").unwrap();
         let mut sketch = Sketch::new();
         let end = sketch.add_point(Vec2::new(2.0, 2.0), None).unwrap();
         let line = sketch.add_line_pts(0, end, None).unwrap();
@@ -2886,7 +3342,7 @@ mod tests {
             (0..MAX_CURVES + 1).map(|i| serde_json::json!({"id": format!("l{}", i + 1), "kind": {"type": "line", "a": i, "b": i + 1}})).collect();
         let mut v: Value = serde_json::from_str(&Document::new("dense drawing").to_json()).unwrap();
         v["features"] = serde_json::json!([{"type": "sketch", "sketch": {"points": points, "curves": curves}}]);
-        assert!(validate_sketch_sizes(&v).is_ok(), "{} points and {} curves", MAX_POINTS + 1, MAX_CURVES + 1);
+        assert!(validate_design_value(&v).is_ok(), "{} points and {} curves", MAX_POINTS + 1, MAX_CURVES + 1);
     }
 
     fn two_components_one_occurrence() -> Document {
@@ -2901,6 +3357,25 @@ mod tests {
         let mut v: Value = serde_json::from_str(&d.to_json()).unwrap();
         f(&mut v);
         v.to_string()
+    }
+
+    #[test]
+    fn occurrences_added_on_open_take_fresh_ids_and_the_design_reopens() {
+        let mut d = Document::new("Legacy");
+        d.add_component(None, 0).unwrap();
+        let b = d.add_component(None, 0).unwrap();
+        // No `next_id`, `b` without its occurrence, and the other occurrence on id 1.
+        let json = edited(&d, |v| {
+            v.as_object_mut().unwrap().remove("next_id");
+            let occurrences = v["occurrences"].as_array_mut().unwrap();
+            occurrences.retain(|o| o["component"] != b);
+            occurrences[0]["id"] = 1.into();
+        });
+        let back = read(&json).unwrap();
+        assert_eq!(back.occurrences.len(), 2);
+        assert!(back.occurrences.iter().any(|o| o.component == b));
+        assert!(all_unique(back.occurrences.iter().map(|o| o.id)), "{:?}", back.occurrences);
+        read(&back.to_json()).unwrap();
     }
 
     #[test]
@@ -3030,6 +3505,7 @@ mod tests {
             parent,
             name: format!("{cname}:{k}"),
             transform,
+            base_transform: None,
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
@@ -3093,7 +3569,17 @@ mod tests {
     }
 
     fn occurrence(id: u64, component: u64, parent: u64, name: String) -> crate::Occurrence {
-        crate::Occurrence { id, component, parent, name, transform: crate::IDENTITY, grounded: false, expressed_moves: Vec::new(), bom_type: None }
+        crate::Occurrence {
+            id,
+            component,
+            parent,
+            name,
+            transform: crate::IDENTITY,
+            base_transform: None,
+            grounded: false,
+            expressed_moves: Vec::new(),
+            bom_type: None,
+        }
     }
 
     /// A small design with components to place while loading. Components share a name or have
@@ -3363,5 +3849,129 @@ mod tests {
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
+    }
+
+    /// Issue #21257: current-version designs skip building a whole-document `serde_json::Value`
+    /// DOM, so a large unknown field full of tiny objects (which expands ~83× in `Value`) reads
+    /// directly without DOM expansion and preserves all validation and legacy upgrade behavior.
+    #[test]
+    fn direct_streaming_path_reads_current_version_without_value_dom_and_keeps_validation() {
+        // The header the writer gives a current design: `format_pending` only while changes are
+        // pending (`to_json`), so right after a release folds them it is absent, not `[]`.
+        let pending = pending_names();
+        let applied = (!pending.is_empty()).then_some(pending.as_slice());
+        let pending_field =
+            if pending.is_empty() { String::new() } else { format!(r#","format_pending":{}"#, serde_json::to_string(&pending).unwrap()) };
+        assert!(!DESIGN.needs_upgrade(FORMAT, applied));
+        assert!(DESIGN.needs_upgrade(1, None));
+
+        let mut d = Document::new("Streaming");
+        let mut sk = solidcraft_sketch::Sketch::new();
+        sk.add_point(solidcore_record::Vec2::new(12.5, 3.0), None).unwrap();
+        d.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("Sk")).unwrap();
+        let base_json = d.to_json();
+        assert_eq!(read(&base_json).unwrap(), d);
+
+        // Inject a large unknown field of 50,000 tiny objects (which expands ~83× in Value).
+        let mut payload = String::with_capacity(base_json.len() + 450_000);
+        let close = base_json.rfind('}').unwrap();
+        payload.push_str(&base_json[..close]);
+        payload.push_str(r#","crafted_padding":["#);
+        for i in 0..50_000 {
+            if i > 0 {
+                payload.push(',');
+            }
+            payload.push_str(r#"{"a":0}"#);
+        }
+        payload.push_str("]}");
+        let reopened = read(&payload).unwrap();
+        assert_eq!(reopened, d);
+
+        // Streaming depth & float range checks preserve exact error contracts.
+        let deep = format!(
+            r#"{{"format":"{}"{},"name":"Deep","params":[],"features":[],"x":{}1{}}}"#,
+            format_string(FORMAT),
+            pending_field,
+            "[".repeat(70),
+            "]".repeat(70)
+        );
+        assert_eq!(read(&deep).unwrap_err().to_string(), "damaged design: nested too deeply");
+
+        let huge_float = format!(r#"{{"format":"{}"{},"name":"Huge","params":[],"features":[],"x":1e10}}"#, format_string(FORMAT), pending_field);
+        let why = read(&huge_float).unwrap_err().to_string();
+        assert!(why.starts_with("damaged design: the number ") && why.ends_with(" is out of range"), "{why}");
+
+        // Header errors match Family::take_version exactly.
+        assert_eq!(read("[]").unwrap_err().to_string(), "not a SolidCraft design (expected a JSON object)");
+        assert_eq!(read(r#"{"format":123}"#).unwrap_err().to_string(), "not a SolidCraft design (format is not a string)");
+        assert_eq!(read(r#"{"format":"solidcraft/0"}"#).unwrap_err().to_string(), "not a SolidCraft design (format 0)");
+        assert_eq!(
+            read(&format!(r#"{{"format":"{}","format_pending":42}}"#, format_string(FORMAT))).unwrap_err().to_string(),
+            "damaged design: `format_pending` is not a short list of names"
+        );
+        assert!(read("{bad json").unwrap_err().to_string().starts_with("not a SolidCraft design: "));
+
+        // Legacy format 1 still upgrades through Value-level migrations identically.
+        let legacy = r#"{"format":"solidcraft/1","name":"Old","params":[],"features":[],"appearances":{"Body1":[51,102,153]}}"#;
+        let upgraded = read(legacy).unwrap();
+        assert_eq!(upgraded.format, format_string(FORMAT));
+        assert_eq!(upgraded.appearances.bodies.get("Body1").map(|l| l.color), Some([51, 102, 153]));
+
+        // Over-cap inline `drawings` arrays are rejected while streaming without collecting all items.
+        let mut too_many =
+            format!(r#"{{"format":"{}"{},"name":"TooManyDrawings","params":[],"features":[],"drawings":["#, format_string(FORMAT), pending_field);
+        for i in 0..=crate::drawing::MAX_DRAWINGS {
+            if i > 0 {
+                too_many.push(',');
+            }
+            too_many.push_str("{}");
+        }
+        too_many.push_str("]}");
+        let err = read(&too_many).unwrap_err().to_string();
+        assert!(err.contains("at most") && err.contains("drawings"), "{err}");
+    }
+
+    /// The ceilings on the top-level record lists are checked on the raw text, before anything is
+    /// built or upgraded: an older or current file is refused as too large, a newer one with the
+    /// update hint.
+    #[test]
+    fn oversized_record_lists_are_refused_before_any_upgrade() {
+        let ceilings: [(&str, usize, fn(usize) -> Value); 5] = [
+            ("components", crate::document::MAX_FEATURES, |i| serde_json::json!({"id": i, "name": "C"})),
+            ("features", crate::document::MAX_FEATURES, |i| serde_json::json!({"id": i, "name": "F", "type": "box"})),
+            ("params", crate::document::MAX_PARAMS, |i| serde_json::json!({"name": format!("p{i}"), "expr": "1"})),
+            ("timeline_groups", crate::document::MAX_FEATURES, |i| serde_json::json!({"id": i, "name": "G", "features": []})),
+            ("occurrences", crate::assembly::MAX_OCCURRENCES, |i| serde_json::json!({"id": i, "component": 1, "parent": 0, "name": "A:1"})),
+        ];
+        for (key, max, record) in ceilings {
+            for format in [None, Some(56), Some(70)] {
+                let mut design: Value = serde_json::from_str(&Document::new("oversized").to_json()).unwrap();
+                if let Some(format) = format {
+                    design["format"] = Value::from(format_string(format));
+                    design.as_object_mut().unwrap().remove("format_pending");
+                }
+                design[key] = Value::Array((1..=max + 1).map(record).collect());
+                let why = read(&design.to_string()).unwrap_err().to_string();
+                assert_eq!(why, "document too large", "{key} in format {format:?}");
+            }
+            let mut newer: Value = serde_json::from_str(&Document::new("oversized").to_json()).unwrap();
+            newer["format"] = Value::from(format_string(FORMAT + 1));
+            newer[key] = Value::Array((1..=max + 1).map(record).collect());
+            let why = read(&newer.to_string()).unwrap_err().to_string();
+            assert!(
+                why.contains("saved by a newer SolidCraft") && why.contains("document too large") && why.ends_with("Update SolidCraft to open it"),
+                "{key}: {why}"
+            );
+        }
+
+        let u64_max_legacy = serde_json::json!({
+            "format": "solidcraft/56",
+            "name": "exhausted",
+            "params": [],
+            "components": [{"id": 1, "name": "A", "parent": 0}, {"id": 2, "name": "B", "parent": 0}],
+            "occurrences": [{"id": u64::MAX, "component": 1, "parent": 0, "name": "A:1"}],
+            "features": [],
+        });
+        assert!(read(&u64_max_legacy.to_string()).is_err());
     }
 }

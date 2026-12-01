@@ -5,6 +5,8 @@
 //! well as any; each place's volume, centre and box are then measured exactly, on the pieces of
 //! the two cuts a − b and b − a that lie there, as `inspect.measure` measures a body.
 
+use std::time::Duration;
+
 use serde_json::Value;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
@@ -14,7 +16,8 @@ use solidcraft_geom::prelude::*;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::compare::{
-    Bounds, CompareParams, CompareSide, Comparison, Deviation, Deviations, Difference, MeasuredBy, Region, Resolution, Sampling, SideTotal,
+    Bounds, CompareParams, CompareSide, Comparison, Deviation, Deviations, Difference, MEASURE_REGIONS_MESSAGE, MeasuredBy, Region, Resolution,
+    Sampling, SideTotal,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
@@ -30,11 +33,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      surfaces closer than this agree; spacing?: mm (default 0.5): the largest piece of a face sampled as one point, coarser for a body that would need \
      more than max_points? (default 8 million, up to 50 million) samples; max_regions? (default 50); color?: true | {only_in_a?, only_in_b?: \"#rrggbb\"} \
      (colours the faces that hold a region, red where only a has material and green where only b has: the faces mostly beyond the tolerance, else the \
-     one with the largest share; an undo step) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
+     one with the largest share; an undo step); measure_regions?: (default true) false skips the exact cuts a − b and b − a, so the regions' \
+     volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
      deviation: a_to_b, b_to_a (max_mm, mean_mm, at, area_beyond_mm2); regions, largest first: side (only_in_a | only_in_b), volume_mm3, center and bbox (measured_by: \"boolean\": exact, the pieces of a − b or \
-     b − a there, measured as inspect.measure does; \"not measured\": the cut could not be made, so volume_mm3 and center are null and \
-     not_measured says why, never an estimate), area_mm2, max_deviation_mm, at, faces_a, faces_b (face indices, as model.faces lists them); identical; verdict; warnings \
-     (a body whose surface does not enclose what it measures, lines left out, a cut that could not be made). The regions are found from the two \
+     b − a there, measured as inspect.measure does; \"not measured\": the cut could not be made, was stopped after 30 s or at its work budget (bodies whose \
+     surfaces lie almost on each other), or was not asked for, so volume_mm3 and center are null and not_measured says why, never an estimate), area_mm2, max_deviation_mm, at, faces_a, faces_b (face indices, as model.faces lists them); identical; verdict; warnings \
+     (a body whose surface does not enclose what it measures, lines left out, a cut that could not be made or was stopped). The regions are found from the two \
      surfaces, so near-identical bodies compare too",
 )];
 
@@ -163,24 +167,170 @@ struct Measured {
     bbox: Aabb3,
 }
 
-/// The pieces of `from` − `tool`, the material only `from` has, each measured as
-/// `inspect.measure` measures a body (none when `tool` takes all of it).
-fn cut_pieces(from: &solidcraft_kernel::Body, tool: &solidcraft_kernel::Body) -> std::result::Result<Vec<Measured>, String> {
-    // SMLib's check of the difference runs here: one it refuses is not measured.
-    let rest = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
-        solidcraft_kernel::boolean(from, tool, solidcraft_kernel::BoolOp::Cut)
+/// How long each exact cut may run before it is stopped, at the kernel's next check for a stop:
+/// the practical bound on the time a comparison takes. Two surfaces lying almost on each other
+/// (two sweeps of one path a tenth of a millimetre apart) make the boolean march along their whole
+/// near-tangent intersection; the reproducer's cuts took 27 to 100 s, real cables more than 400 s,
+/// and they often failed at the end (#24537). The cuts of a normal comparison take well under a
+/// second to a few seconds. The regions and deviations, found on the meshes, need no cut.
+const CUT_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// The work each exact cut may do, in the kernel's checks for a stop
+/// ([`solidcraft_kernel::within_polls`]: a count of work, never of time, so a cut stops at the same
+/// point on every machine): [`CUT_BUDGET_BASE`] and [`CUT_BUDGET_PER_FACE`] for each face of the
+/// two bodies. A deterministic upper bound, under [`CUT_TIME_LIMIT`], which is the practical one:
+/// how many checks a boolean makes a second is not measured.
+///
+/// Generous: the most work a valid kernel call is recorded to have spent is 1,746,027 checks, a
+/// `planar_regions_boolean` of a large STEP part (solidcore-ops' `fuel` notes, with no time
+/// attached), ten times the kernel corpus's most (171,864). A cut of two versions of one part is
+/// one boolean and the check of its result; the base allows more than twice that record.
+const CUT_BUDGET_BASE: u64 = 4_000_000;
+/// The budget a cut gains for each face of the two bodies: larger parts may need more work.
+const CUT_BUDGET_PER_FACE: u64 = 2_000;
+
+/// The work budget of the cut of `a` and `b`, either way round ([`CUT_BUDGET_BASE`]).
+fn cut_budget(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> u64 {
+    let faces = u64::try_from(a.face_count().saturating_add(b.face_count())).unwrap_or(u64::MAX);
+    CUT_BUDGET_BASE.saturating_add(CUT_BUDGET_PER_FACE.saturating_mul(faces))
+}
+
+/// What one exact cut may spend: kernel checks ([`cut_budget`]) and time ([`CUT_TIME_LIMIT`]).
+#[derive(Clone, Copy, Debug)]
+struct CutLimits {
+    checks: u64,
+    time: Duration,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The limits of the cuts a − b and b − a made on this thread, in place of [`cut_budget`]'s and
+    /// [`CUT_TIME_LIMIT`] (`None`: those), for tests.
+    static TEST_BUDGETS: std::cell::Cell<Option<[Option<u64>; 2]>> = const { std::cell::Cell::new(None) };
+    static TEST_TIME_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with the cuts a − b and b − a given these work budgets (`None`: [`cut_budget`]'s), for
+/// tests.
+#[cfg(test)]
+fn with_cut_budgets<R>(budgets: [Option<u64>; 2], f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[Option<u64>; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_BUDGETS.with(|b| b.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_BUDGETS.with(|b| b.replace(Some(budgets))));
+    f()
+}
+
+/// Run `f` with every cut given `limit` of time instead of [`CUT_TIME_LIMIT`], for tests (zero:
+/// stopped before it starts, the same on every machine).
+#[cfg(test)]
+fn with_cut_time_limit<R>(limit: Duration, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TIME_LIMIT.with(|t| t.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_TIME_LIMIT.with(|t| t.replace(Some(limit))));
+    f()
+}
+
+/// Why a cut gave nothing to measure.
+#[derive(Debug)]
+enum CutFailure {
+    /// The kernel could not make it: its words.
+    Failed(String),
+    /// It ran past its work budget (this many of the kernel's checks) and was stopped.
+    OverBudget(u64),
+    /// It ran past its time limit and was stopped.
+    OverTime(Duration),
+    /// The work it belongs to was cancelled (the design closed, its job or request cancelled).
+    Cancelled,
+}
+
+/// Whether the work running on this thread was cancelled by whoever waits for it: the token over
+/// it (a design closing, a job's Cancel) or the watch over it (an agent's request cancelled).
+fn caller_cancelled() -> bool {
+    solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
+}
+
+/// Run `f` with its kernel work stopped once `limit` has passed, at the kernel's next check: a
+/// timer thread stops a token over the work (linked to the one already over it), and ends as soon
+/// as `f` does, joined before this returns. With `f`'s answer, whether the time ran out. A zero
+/// `limit` stops the work before it starts; with no thread to time it, the work runs unlimited.
+#[cfg(not(target_arch = "wasm32"))]
+fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+    use std::sync::mpsc;
+    let timer = solidcraft_kernel::Stop::new();
+    if limit.is_zero() {
+        timer.stop();
+    }
+    let (done, finished) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let watch = (!limit.is_zero())
+            .then(|| {
+                let timer = timer.clone();
+                std::thread::Builder::new()
+                    .name("solidcraft-cut-timer".into())
+                    .stack_size(64 << 10)
+                    .spawn_scoped(scope, move || {
+                        // Woken when `f` ends (its sender dropped), else stops it at the limit.
+                        if let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(limit) {
+                            timer.stop();
+                        }
+                    })
+                    .ok()
+            })
+            .flatten();
+        let answer = timer.within(f);
+        drop(done);
+        if let Some(watch) = watch {
+            let _ = watch.join();
+        }
+        (answer, timer.is_stopped())
     })
-    .0
-    .map_err(|e| e.to_string())?;
-    let Some(rest) = rest else { return Ok(Vec::new()) };
-    rest.lumps()
-        .map_err(|e| e.to_string())?
-        .iter()
-        .map(|piece| {
-            let m = solidcraft_kernel::measure_mass(piece).map_err(|e| e.to_string())?;
-            Ok(Measured { volume: m.volume, center: m.centroid, bbox: m.bbox })
+}
+
+/// The browser has no threads to time the work with: only the work budget bounds it.
+#[cfg(target_arch = "wasm32")]
+fn within_time<R>(_: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+    (f(), false)
+}
+
+/// The pieces of `from` − `tool`, the material only `from` has, each measured as
+/// `inspect.measure` measures a body (none when `tool` takes all of it), the cut and its measures
+/// stopped at `limits`. A cut stopped builds on copies: the bodies are as they were, and the
+/// kernel it ran on is replaced.
+fn cut_pieces(from: &solidcraft_kernel::Body, tool: &solidcraft_kernel::Body, limits: CutLimits) -> std::result::Result<Vec<Measured>, CutFailure> {
+    let ((made, spent), late) = within_time(limits.time, || {
+        solidcraft_kernel::within_polls(limits.checks, || -> std::result::Result<Vec<Measured>, String> {
+            // SMLib's check of the difference runs here: one it refuses is not measured.
+            let rest = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+                solidcraft_kernel::boolean(from, tool, solidcraft_kernel::BoolOp::Cut)
+            })
+            .0
+            .map_err(|e| e.to_string())?;
+            let Some(rest) = rest else { return Ok(Vec::new()) };
+            rest.lumps()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(|piece| {
+                    let m = solidcraft_kernel::measure_mass(piece).map_err(|e| e.to_string())?;
+                    Ok(Measured { volume: m.volume, center: m.centroid, bbox: m.bbox })
+                })
+                .collect()
         })
-        .collect()
+    });
+    match made {
+        Ok(pieces) => Ok(pieces),
+        Err(_) if spent => Err(CutFailure::OverBudget(limits.checks)),
+        Err(_) if late => Err(CutFailure::OverTime(limits.time)),
+        Err(_) if caller_cancelled() => Err(CutFailure::Cancelled),
+        Err(e) => Err(CutFailure::Failed(e)),
+    }
 }
 
 /// How much of `piece` lies by `region`: the volume their boxes, each grown by `pad`, share
@@ -198,8 +348,10 @@ fn overlap(piece: &Aabb3, region: &Aabb3, pad: f64) -> f64 {
 /// Each region's exact measure: the pieces of the cut on its side (a − b for material only `a`
 /// has, b − a for material only `b` has), each given to the region of that side whose box holds
 /// most of it, summed. A piece by no region is thinner than the tolerance or in a region not
-/// listed. `None` for a region whose cut could not be made or that no piece fell to; the second
-/// value says why, once per side.
+/// listed. `None` for a region whose cut could not be made, ran past its work budget
+/// ([`cut_budget`]) or time ([`CUT_TIME_LIMIT`]), was cancelled, or that no piece fell to; the
+/// second value says why, once per side. Each side's cut runs on its own, so one stopped leaves the
+/// other's measures.
 fn exact_regions(
     a: &solidcraft_kernel::Body,
     b: &solidcraft_kernel::Body,
@@ -208,9 +360,19 @@ fn exact_regions(
 ) -> (Vec<Option<Measured>>, Vec<String>) {
     let sides = [Side::OnlyInA, Side::OnlyInB];
     let wanted: Vec<Side> = sides.into_iter().filter(|side| c.regions.iter().any(|r| r.side == *side)).collect();
-    let cuts = solidcraft_kernel::map_on_threads(&wanted, 2, |side| match side {
-        Side::OnlyInA => cut_pieces(a, b),
-        Side::OnlyInB => cut_pieces(b, a),
+    // Each cut's limits, taken here: the cuts run on other threads.
+    #[cfg(test)]
+    let (given, time) = (
+        |side: Side| TEST_BUDGETS.with(std::cell::Cell::get).and_then(|[ab, ba]| if side == Side::OnlyInA { ab } else { ba }),
+        TEST_TIME_LIMIT.with(std::cell::Cell::get).unwrap_or(CUT_TIME_LIMIT),
+    );
+    #[cfg(not(test))]
+    let (given, time) = (|_: Side| -> Option<u64> { None }, CUT_TIME_LIMIT);
+    let limits = |side: Side| CutLimits { checks: given(side).unwrap_or_else(|| cut_budget(a, b)), time };
+    let jobs: Vec<(Side, CutLimits)> = wanted.iter().map(|side| (*side, limits(*side))).collect();
+    let cuts = solidcraft_kernel::map_on_threads(&jobs, 2, |(side, limits)| match side {
+        Side::OnlyInA => cut_pieces(a, b, *limits),
+        Side::OnlyInB => cut_pieces(b, a, *limits),
     });
     // (volume, volume × centre, box) of the pieces each region holds.
     let mut sums: Vec<Option<(f64, Vec3, Aabb3)>> = vec![None; c.regions.len()];
@@ -223,7 +385,7 @@ fn exact_regions(
                 continue;
             }
             None => {
-                failed.push((*side, "the cut failed".to_string()));
+                failed.push((*side, CutFailure::Failed("the cut failed".to_string())));
                 continue;
             }
         };
@@ -250,7 +412,20 @@ fn exact_regions(
         .iter()
         .map(|(side, e)| {
             let (from, tool) = if *side == Side::OnlyInA { ("a", "b") } else { ("b", "a") };
-            format!("the cut {from} − {tool} could not be made ({e}): its regions' volumes are not measured")
+            match e {
+                CutFailure::Failed(e) => format!("the cut {from} − {tool} could not be made ({e}): its regions' volumes are not measured"),
+                CutFailure::OverBudget(budget) => format!(
+                    "the cut {from} − {tool} was stopped at its work budget of {budget} kernel {} (surfaces lying almost on each other make it \
+                     very long): its regions' volumes are not measured",
+                    if *budget == 1 { "check" } else { "checks" }
+                ),
+                CutFailure::OverTime(limit) => format!(
+                    "the cut {from} − {tool} was stopped after {} s (surfaces lying almost on each other make it very long): its regions' \
+                     volumes are not measured",
+                    limit.as_secs_f64()
+                ),
+                CutFailure::Cancelled => format!("the cut {from} − {tool} was cancelled: its regions' volumes are not measured"),
+            }
         })
         .collect();
     let unmatched = c.regions.iter().zip(&measured).filter(|(r, m)| m.is_none() && !failed.iter().any(|(side, _)| *side == r.side)).count();
@@ -271,6 +446,11 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let max_points = number(cmd, p, "max_points", 8e6, 1e4..=5e7)? as usize;
     let max_regions = number(cmd, p, "max_regions", 50.0, 1.0..=1000.0)? as usize;
     let colors = colours(cmd, p)?;
+    let measure_regions = match p.get("measure_regions") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, MEASURE_REGIONS_MESSAGE)),
+    };
     let st = s.world_state()?;
     let (na, nb) = pair(s, &st, p, cmd)?;
     let (Some(ba), Some(bb)) = (st.body(&na), st.body(&nb)) else { return Err(bad(cmd, "no such body")) };
@@ -301,7 +481,9 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The regions' exact volumes, from the cuts of two bodies that enclose volumes.
     let (exact, exact_notes) = if c.regions.is_empty() {
         (Vec::new(), Vec::new())
-    } else if super::inspect::encloses_volume(&ba.body) && super::inspect::encloses_volume(&bb.body) {
+    } else if !measure_regions {
+        (vec![None; c.regions.len()], vec!["not asked (measure_regions: false): the regions' volumes are not measured".to_string()])
+    } else if ba.is_closed() && bb.is_closed() {
         exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance))
     } else {
         (vec![None; c.regions.len()], vec!["a body encloses no volume, so the regions' volumes are not measured".to_string()])
@@ -366,7 +548,10 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let worst = c.a_to_b.max.max(c.b_to_a.max);
     let identical = c.regions.is_empty() && c.unlisted == 0;
     let mut warnings = warnings([(na.as_str(), &measure_a, &mesh_a), (nb.as_str(), &measure_b, &mesh_b)], chord);
-    warnings.extend(exact_notes);
+    // Volumes left out on request make nothing less certain: said on the regions alone.
+    if measure_regions {
+        warnings.extend(exact_notes);
+    }
     let mut verdict = if identical {
         format!("identical within {tolerance} mm (largest deviation {worst:.4} mm)")
     } else {

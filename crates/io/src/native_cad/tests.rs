@@ -2,6 +2,17 @@ use super::*;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
+/// "Revolved", a whole turn of a profile with a B-spline side, and "Extruded", an outline with a
+/// B-spline side extruded 10 mm: a surface of revolution and one of extrusion, with planes. Each
+/// is a compound of the solid and the same solid moved 100 along y, whose faces are placed again
+/// (`fixtures/make_swept_fcstd.py`, FreeCAD 26.3).
+const SWEPT_FCSTD: &[u8] = include_bytes!("fixtures/swept.FCStd");
+/// One object holding a compound of the same box and, again, the box's own 12 edges, as a
+/// compound made from a vendor STEP can (`fixtures/make_edged_block_fcstd.py`, FreeCAD 26.3).
+const EDGED_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/edged_block.FCStd");
+/// One object holding a compound of the same box, a wire of 4 of the box's own edges, a line and a
+/// point clear of the box (`fixtures/make_loose_block_fcstd.py`, FreeCAD 26.3).
+const LOOSE_BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/loose_block.FCStd");
 
 /// The same box as a Rhino 7 file, written with McNeel's MIT-licensed rhino3dm package
 /// (`fixtures/make_block_3dm.py`).
@@ -9,7 +20,7 @@ const BLOCK_3DM: &[u8] = include_bytes!("fixtures/block.3dm");
 
 /// A PartDesign body from sketches: a 40 × 20 × 10 mm pad, a 6 mm hole pocketed through it and
 /// its four vertical edges filleted 2 mm (`fixtures/make_bracket_fcstd.py`, FreeCAD 26.3).
-const BRACKET_FCSTD: &[u8] = include_bytes!("fixtures/bracket.FCStd");
+const BRACKET_FCSTD: &[u8] = crate::BRACKET_FCSTD;
 
 /// A PartDesign body placed off the origin and turned: a sketch on its XZ plane revolved 270°, a
 /// groove and a chamfer (`fixtures/make_knob_fcstd.py`, FreeCAD 26.3).
@@ -82,6 +93,57 @@ fn freecad_box_imports_as_a_solid() {
     let bytes = BLOCK_FCSTD;
     assert!(bytes.starts_with(b"PK"), "an FCStd file is a ZIP archive");
     imports_the_block(bytes, "block.FCStd");
+}
+
+/// The STEP route writes a surface of revolution and of extrusion exactly, not sampled, and keeps
+/// their faces, the moved copies' too: each solid comes in closed, with FreeCAD's volume. The records route does not read a moved
+/// copy of a swept surface yet.
+#[test]
+fn surfaces_of_revolution_and_extrusion_keep_their_faces() {
+    let (step, warnings) = native_cad_to_step(SWEPT_FCSTD, "swept.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!warnings.iter().any(|w| w.contains("unknown or STEP-unsupported surface") || w.contains("sampled")), "{warnings:?}");
+    for entity in ["SURFACE_OF_REVOLUTION", "SURFACE_OF_LINEAR_EXTRUSION", "SURFACE_REPLICA"] {
+        assert!(step.contains(entity), "no {entity}");
+    }
+    let sf = read(SWEPT_FCSTD, "dir/swept.FCStd", crate::StepReader::SolidCraft);
+    assert!(sf.warnings.iter().all(|w| !w.contains("left out") && !w.contains("open")), "{:?}", sf.warnings);
+    assert_eq!(sf.import.bodies.len(), 4, "{:?}", sf.warnings);
+    let mut volumes: Vec<f64> =
+        sf.import.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or_else(|e| panic!("{e}"))).collect();
+    volumes.sort_by(f64::total_cmp);
+    for (v, want) in volumes.iter().zip([3945.430093, 3945.430093, 10461.076454, 10461.076454]) {
+        assert!((v - want).abs() < 1e-3, "volumes {volumes:?}");
+    }
+}
+
+/// cadmpeg reads the compound's loose edges and points as shells beside the box's faces, which
+/// its own check refuses; they are left out with a warning, and the box imports alone.
+/// Left out with the box's own edges, the compound's other loose edges and points go too, with
+/// the edges and points only they held, so the box imports alone; the warning counts each edge
+/// and point, not the shells cadmpeg holds them in (a wire's edges share one).
+#[test]
+fn a_compound_with_other_loose_edges_and_points_imports_the_solid() {
+    let (_, warnings) = native_cad_to_step(LOOSE_BLOCK_FCSTD, "loose.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(warnings.iter().any(|w| w.contains("6 loose edges and points")), "{warnings:?}");
+    for reader in READERS {
+        let sf = read(LOOSE_BLOCK_FCSTD, "dir/loose.FCStd", reader);
+        assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
+        let v = sf.import.bodies.first().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume));
+        assert!(matches!(v, Some(Ok(v)) if (v - 6000.0).abs() < 1e-6), "{reader:?}: volume {v:?}");
+    }
+}
+
+#[test]
+fn a_compound_listing_its_solids_edges_again_imports_the_solid() {
+    let (step, warnings) = native_cad_to_step(EDGED_BLOCK_FCSTD, "edged.FCStd").unwrap_or_else(|e| panic!("{e}"));
+    assert!(step.contains("MANIFOLD_SOLID_BREP"), "no solid in the restated STEP");
+    assert!(warnings.iter().any(|w| w.contains("12 loose edges and points")), "{warnings:?}");
+    for reader in READERS {
+        let sf = read(EDGED_BLOCK_FCSTD, "dir/edged.FCStd", reader);
+        assert_eq!(sf.import.bodies.len(), 1, "{reader:?}");
+        let v = sf.import.bodies.first().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume));
+        assert!(matches!(v, Some(Ok(v)) if (v - 6000.0).abs() < 1e-6), "{reader:?}: volume {v:?}");
+    }
 }
 
 #[test]
@@ -711,7 +773,7 @@ fn colours_read_into_records_are_the_ones_our_step_reader_reads() {
     let theirs = theirs.unwrap_or_else(|e| panic!("{e} {warnings:?}"));
     let look = |imp: &solidcraft_kernel::StepImport| {
         let b = &imp.bodies[0].body;
-        let p = b.paint().cloned().unwrap_or(solidcraft_kernel::Paint { opacity: 1.0, faces: Vec::new(), name: None });
+        let p = b.paint().cloned().unwrap_or(solidcraft_kernel::Paint { opacity: 1.0, faces: Vec::new(), name: None, layer: None });
         let mut faces: Vec<String> = p.faces.iter().map(|f| format!("{:?} {:.3} {:?}", f.color, f.opacity, f.name)).collect();
         faces.sort();
         (b.color(), p.name, format!("{:.3}", p.opacity), faces)
@@ -871,6 +933,32 @@ fn iges_kernel_cases_with_either_reader() {
     }
 }
 
+#[test]
+fn a_byte_counted_legacy_file_name_preserves_the_iges_producer_and_solid() {
+    // Replace the seven data bytes of the global file name, keeping its length and the
+    // following producer field. The old text-first reader lost the G card after decoding it.
+    let mut bytes = box_iges("Example CAD").into_bytes();
+    let start = bytes.windows(9).position(|w| w == b"7Hbox.igs").unwrap() + 2;
+    bytes[start..start + 7].copy_from_slice(&[0xa5, 0x44, 0xb6, 0x62, b'.', b'i', b'g']);
+    let feature = read_iges(&bytes, "box.igs", crate::StepReader::SolidCraft);
+    assert_eq!(feature.import.bodies.len(), 1);
+    assert_eq!(feature.import.system, "Example CAD");
+}
+
+#[test]
+fn an_iges_body_keeps_a_utf8_character_split_between_parameter_cards() {
+    let prefix = "a".repeat(60);
+    let mut bytes = named_box_iges(&format!("{prefix}XX end")).into_bytes();
+    let mut cards = bytes.split_mut(|b| *b == b'\n').filter(|line| line.get(72) == Some(&b'P'));
+    let first = cards.find(|card| card[63] == b'X').unwrap();
+    first[63] = 0xc3;
+    let next = cards.next().unwrap();
+    assert_eq!(next[0], b'X');
+    next[0] = 0xa9;
+    let feature = read_iges(&bytes, "box.igs", crate::StepReader::SolidCraft);
+    assert_eq!(feature.body_names, [format!("{prefix}é end")]);
+}
+
 /// The cadmpeg IGES reader reads only IGES: STEP text named `.igs`, garbage and an empty file
 /// are refused with a message naming the file, and IGES contents are not read as STEP.
 #[test]
@@ -895,14 +983,18 @@ fn box_step(description: &str, preprocessor: &str, system: &str) -> String {
     text.replacen(described, &format!("FILE_DESCRIPTION(('{description}')"), 1).replacen(named, &format!("'{preprocessor}','{system}'"), 1)
 }
 
+fn named_box_iges(name: &str) -> String {
+    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let body = solidcraft_kernel::ExportBody { name: name.into(), body: &block, color: None };
+    let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
+    solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap()
+}
+
 /// The same box as SolidCraft's IGES export writes it, its global section's native system ID
 /// (field 5) `native` as a Hollerith string (left out when empty). The global section is
 /// rewritten whole: its fields run on from line to line, 72 columns each.
 fn box_iges(native: &str) -> String {
-    let block = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
-    let body = solidcraft_kernel::ExportBody { name: "Block".into(), body: &block, color: None };
-    let header = solidcraft_kernel::StepHeader { file_name: "box.igs".into(), ..Default::default() };
-    let text = solidcraft_kernel::iges_export_bodies(&[body], &header).unwrap();
+    let text = named_box_iges("Block");
     let section = |l: &str| l.get(72..73).unwrap_or("").to_string();
     let global: String = text.lines().filter(|l| section(l) == "G").map(|l| l[..72].trim_end()).collect();
     // Field 4 (the file name) then field 5 (the native system ID) then 6 (the preprocessor).
@@ -995,7 +1087,7 @@ fn a_step_header_read_alone_is_the_whole_files() {
     assert!(files.len() > 30, "{} files", files.len());
     for p in files {
         let bytes = std::fs::read(&p).unwrap();
-        let Ok(ex) = solidcraft_kernel::services::step::p21::parse(&crate::step_text(&bytes)) else { continue };
+        let Ok(ex) = solidcore_record::step::p21::parse(&crate::step_text(&bytes)) else { continue };
         let got = super::step_producer(&bytes);
         assert_eq!((got.system, got.preprocessor, got.description), (ex.originating_system, ex.preprocessor, ex.description), "{}", p.display());
     }
@@ -1852,4 +1944,104 @@ fn single_precision_is_said_for_a_mesh_alone_that_it_moves() {
     assert!(export::mesh_only_rounds(&with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", Vec::new())))));
     // Beside an exact B-rep, the B-rep keeps double precision.
     assert!(!export::mesh_only_rounds(&with(triangle(1e9, Some("test:model:body#0")), Some(body("test:model:body#0", vec![region])))));
+}
+
+/// `box_step` with its `FILE_SCHEMA(...);` statement replaced by `file_schema_stmt`.
+fn box_step_with_schema(file_schema_stmt: &str) -> String {
+    let text = box_step("Part", "Example CAD", "Example CAD");
+    let start = text.find("FILE_SCHEMA(").unwrap();
+    let end = start + text[start..].find("));").unwrap() + "));".len();
+    format!("{}{file_schema_stmt}{}", &text[..start], &text[end..])
+}
+
+/// cadmpeg's STEP reader accepts STEP files whose `FILE_SCHEMA` header carries a non-OID `{...}`
+/// suffix such as `{UNKNOWN IMPLEMENTATION LEVEL}`, matching SolidCraft's own STEP reader: single
+/// entries (`AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`), multiple entries, lowercase keywords,
+/// comments and multiline headers.
+#[test]
+fn cadmpeg_step_accepts_non_oid_file_schema_suffixes() {
+    let cases = [
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}'));",
+        "FILE_SCHEMA(('CONFIG_CONTROL_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}'));",
+        "/* schema */\nfile_schema (\n  (\n    'AUTOMOTIVE_DESIGN\n {UNKNOWN IMPLEMENTATION LEVEL}'\n  )\n);",
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}', 'CONFIG_CONTROL_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}'));",
+    ];
+    for stmt in cases {
+        let text = box_step_with_schema(stmt);
+        let read_rec = cadmpeg_step_records(text.as_bytes(), "box.step").unwrap_or_else(|e| panic!("{stmt}: {e}"));
+        assert_eq!(read_rec.records.bodies.len(), 1, "{stmt}");
+        let imp = solidcraft_kernel::records_import(&read_rec.records).unwrap_or_else(|e| panic!("{stmt}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{stmt}");
+        let v = solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume;
+        assert!((v - 6000.0).abs() < 1e-6, "{stmt}: volume {v}");
+        for reader in READERS {
+            let sf = read(text.as_bytes(), "box.step", reader);
+            assert_eq!(sf.import.bodies.len(), 1, "{stmt} ({reader:?})");
+        }
+    }
+}
+
+/// Normal `FILE_SCHEMA` headers (valid OID suffixes and bare schema names) are untouched with no
+/// allocation, and literal `FILE_SCHEMA` / `{UNKNOWN IMPLEMENTATION LEVEL}` text in `DATA;` or in
+/// other header strings is never altered.
+#[test]
+fn step_file_schema_normalization_leaves_valid_headers_and_data_untouched() {
+    for valid_stmt in [
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));",
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { iso standard 10303 part(214) version(1) }'));",
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));",
+    ] {
+        let text = box_step_with_schema(valid_stmt);
+        let normalized = super::normalize_step_file_schema(text.as_bytes());
+        assert!(matches!(normalized, std::borrow::Cow::Borrowed(_)), "{valid_stmt}: should stay borrowed");
+        assert_eq!(normalized.as_ref(), text.as_bytes(), "{valid_stmt}");
+        let read_rec = cadmpeg_step_records(text.as_bytes(), "box.step").unwrap_or_else(|e| panic!("{valid_stmt}: {e}"));
+        assert_eq!(read_rec.records.bodies.len(), 1, "{valid_stmt}");
+    }
+
+    // `FILE_DESCRIPTION` containing literal `FILE_SCHEMA` text inside a string is untouched.
+    let desc_with_schema = box_step("FILE_SCHEMA((''AUTOMOTIVE_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}''))", "Example CAD", "Example CAD");
+    assert!(matches!(super::normalize_step_file_schema(desc_with_schema.as_bytes()), std::borrow::Cow::Borrowed(_)));
+
+    // `DATA;` containing literal `FILE_SCHEMA` and `{UNKNOWN IMPLEMENTATION LEVEL}` is untouched
+    // both when the header is valid and when the header itself is normalized.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let washer = std::fs::read_to_string(dir.join("washer.step")).unwrap();
+    let sentinel = "FILE_SCHEMA((''AUTOMOTIVE_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}'')) {UNKNOWN IMPLEMENTATION LEVEL}";
+    let washer_with_data_sentinel = washer.replacen("PRODUCT('washer','washer',''", &format!("PRODUCT('washer','washer','{sentinel}'"), 1);
+    assert!(washer_with_data_sentinel.contains(sentinel));
+
+    // Valid header + sentinel in DATA;: completely untouched (Borrowed).
+    let untouched = super::normalize_step_file_schema(washer_with_data_sentinel.as_bytes());
+    assert!(matches!(untouched, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(untouched.as_ref(), washer_with_data_sentinel.as_bytes());
+
+    // Non-OID header + sentinel in DATA;: header normalized, DATA; byte-for-byte identical.
+    let bad_header = washer_with_data_sentinel.replacen(
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}'));",
+        1,
+    );
+    let normalized = super::normalize_step_file_schema(bad_header.as_bytes());
+    assert!(matches!(normalized, std::borrow::Cow::Owned(_)));
+    let normalized_text = std::str::from_utf8(normalized.as_ref()).unwrap();
+    assert!(normalized_text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));"), "{normalized_text}");
+    let orig_data = bad_header.split_once("DATA;").unwrap().1;
+    let norm_data = normalized_text.split_once("DATA;").unwrap().1;
+    assert_eq!(norm_data, orig_data, "DATA; section must be untouched byte-for-byte");
+    assert!(norm_data.contains(sentinel), "sentinel in DATA; must be preserved");
+    let read_rec = cadmpeg_step_records(bad_header.as_bytes(), "washer.step").unwrap();
+    assert_eq!(read_rec.records.bodies.len(), 1);
+
+    // Hostile or non-STEP inputs never panic and stay untouched.
+    for hostile in [
+        b"".as_slice(),
+        b"not a step file",
+        b"ISO-10303-21;\nHEADER;\n/* unterminated comment",
+        b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {UNKNOWN",
+        b"ISO-10303-21;\nHEADER;\nDATA;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {UNKNOWN IMPLEMENTATION LEVEL}'));\n",
+    ] {
+        assert!(matches!(super::normalize_step_file_schema(hostile), std::borrow::Cow::Borrowed(_)));
+    }
 }

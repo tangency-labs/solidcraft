@@ -16,11 +16,28 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         if feature.get("type").and_then(Value::as_str) != Some("sketch") {
             continue;
         }
-        let Some(raw) = feature.get_mut("sketch") else { continue };
         // Keep migration work bounded even before the typed document has been validated.
-        if raw.get("curves").and_then(Value::as_array).is_none_or(|curves| curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES) {
+        if feature
+            .get("sketch")
+            .and_then(|raw| raw.get("curves"))
+            .and_then(Value::as_array)
+            .is_none_or(|curves| curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES)
+        {
             continue;
         }
+        // Only a sketch with a projection of a body is of interest: leave the rest alone, unjudged.
+        let projects_a_body = feature
+            .pointer("/sketch/links")
+            .and_then(Value::as_array)
+            .is_some_and(|links| links.iter().any(|link| link.pointer("/source/type").and_then(Value::as_str) == Some("body")));
+        if !projects_a_body {
+            continue;
+        }
+        // The design is only validated once upgraded: judge this sketch by the same validator first.
+        if crate::format::validate_design_value(&serde_json::json!({"features": [&*feature]})).is_err() {
+            continue;
+        }
+        let Some(raw) = feature.get_mut("sketch") else { continue };
         let Ok(sketch) = serde_json::from_value::<Sketch>(raw.clone()) else { continue };
         if sketch.links.len().saturating_mul(sketch.curves.len()) > 4_000_000 {
             continue;

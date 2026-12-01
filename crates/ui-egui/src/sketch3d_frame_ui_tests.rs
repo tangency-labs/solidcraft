@@ -134,7 +134,9 @@ fn second_occurrence_drawn_wire_fit_picks_and_world_drag_stay_aligned() {
     let second = h.app.run("occurrence.copy", json!({"component":component})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.run("occurrence.move", json!({"occurrence":second,"translate":[20,30,40],"axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
     h.app.run("component.activate", json!({"component":component,"occurrence":second})).unwrap();
-    h.app.run("solid.box", json!({"corner":[17,32,45],"length":2,"width":2,"height":10,"body_name":"SnapVertices"})).unwrap();
+    // The box's corner and sizes are along the world axes (#22426): it fills x 15..17, y 32..34,
+    // z 45..55, with a vertex at each end of the wire drawn below.
+    h.app.run("solid.box", json!({"corner":[15,32,45],"length":2,"width":2,"height":10,"body_name":"SnapVertices"})).unwrap();
     h.app.run("browser.visibility", json!({"paths":[[first]],"visible":false})).unwrap();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Wire"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.set_origin_shown(false);
@@ -485,6 +487,95 @@ fn point3d_tool_places_points_and_stays() {
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.point3d"), "the tool stays for the next point");
 }
 
+/// 3D Sketch (#19426), in the menu of the Model tab's Sketch panel, asks for no plane. A 3D sketch
+/// opens with 3D Line running in it, as one undo step, and the view stays where it was.
+#[test]
+fn create3d_in_the_sketch_panel_menu_opens_a_3d_sketch_with_3d_line_and_no_plane_to_pick() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"corner":[10,0,5],"length":10,"width":10,"height":5,"body_name":"Create3d"})).unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    let before = h.app.settled_cam();
+    let undo = h.app.session.undo.len();
+    // New Sketch stays the panel's only button: 3D Sketch is in the panel's menu.
+    assert!(crate::scenario::handle_at("button:sketch.create").is_some());
+    assert!(crate::scenario::handle_at("button:sketch.create3d").is_none(), "the default buttons are unchanged");
+    h.step(&json!({"click": {"handle": "panel:MODEL:SKETCH"}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dropdown:sketch.create3d"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "3D Sketch asks for no plane");
+    let sketch = h.app.session.active_sketch.expect("3D Sketch opens a sketch");
+    assert!(crate::sketch3d::active(&h.app), "with 3D Sketch already on");
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line3d"), "and 3D Line running: {:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "as one undo step");
+    assert_eq!(h.app.settled_cam(), before, "the view does not turn: there is no plane to face");
+    let hint = tr!(h.app, "sketch.hint.create3d").to_owned();
+    assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(hint.as_str()), "the hint says how to leave the plane");
+    // The box's top-face vertices are off the plane the sketch rests on: the line keeps them.
+    for p in OFF_PLANE {
+        h.step(&json!({"click": {"world": p}})).unwrap();
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let wires = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().sketch.wires.clone();
+    assert_eq!(wires.len(), 2, "three clicks draw two joined 3D segments");
+    let expected = [[Vec3::new(10.0, 0.0, 10.0), Vec3::new(20.0, 10.0, 10.0)], [Vec3::new(20.0, 10.0, 10.0), Vec3::new(10.0, 10.0, 10.0)]];
+    for (w, pair) in wires.iter().zip(expected) {
+        assert!(w.fit[0].dist(pair[0]) < 1e-6 && w.fit[1].dist(pair[1]) < 1e-6, "{:?}", w.fit);
+    }
+    // Escape ends the tool as in any sketch, and Finish Sketch keeps what was drawn.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(h.app.tool.is_none(), "Escape ends 3D Line");
+    h.app.start("sketch.finish");
+    h.frames(3);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(h.app.session.doc.sketch(sketch).unwrap().wires.len(), 2);
+}
+
+/// 3D Sketch started and finished with nothing drawn leaves no empty sketch behind, as Create
+/// Sketch does; and Undo takes back a 3D sketch that was started by mistake.
+#[test]
+fn create3d_left_empty_goes_when_it_finishes_and_undo_takes_it_back() {
+    let mut h = crate::scenario::Harness::new();
+    h.frames(2);
+    h.app.start("sketch.create3d");
+    h.frames(2);
+    let sketch = h.app.session.active_sketch.expect("3D Sketch opens a sketch");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.app.start("sketch.finish");
+    h.frames(3);
+    assert!(h.app.session.active_sketch.is_none());
+    assert!(h.app.session.doc.feature(sketch).is_none(), "an empty 3D sketch is not kept");
+
+    let empty = h.app.session.doc.to_json();
+    h.app.start("sketch.create3d");
+    h.frames(2);
+    assert!(h.app.session.active_sketch.is_some());
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.active_sketch.is_none(), "Undo leaves the sketch");
+    assert_eq!(h.app.session.doc.to_json(), empty);
+}
+
+/// With a sketch already open, 3D Sketch finishes it first, as New Sketch does.
+#[test]
+fn create3d_from_inside_a_sketch_finishes_that_sketch_first() {
+    let mut h = crate::scenario::Harness::new();
+    let first = h.app.run("sketch.create", json!({"plane":"XY","name":"Flat"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    h.frames(2);
+    h.app.start("sketch.create3d");
+    h.frames(3);
+    let second = h.app.session.active_sketch.expect("the 3D sketch is open");
+    assert_ne!(second, first);
+    assert!(crate::sketch3d::active(&h.app));
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line3d"), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.sketch(first).unwrap().curves.len(), 4, "the rectangle is kept");
+}
+
 /// Snap points in 3D sketches (#11229): hovering a box's top edge wakes its middle, and the 3D
 /// Point tool takes the middle itself from just beside it on the edge (a woken point beats the
 /// edge it lies on within `snap_wake::ON`).
@@ -659,17 +750,30 @@ fn control_point_spline_tool_leaves_the_plane_in_a_3d_sketch() {
     click_world(&mut h, &on_plane, 1e-3);
     assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(3), "the planar tool took the clicks");
     h.step(&json!({"key": "Escape"})).unwrap();
-    {
+    let planar_curves = {
+        use solidcraft_engine::sketch::CurveKind;
+
         let state = crate::open_meshing::session_world(&h.app.session);
         let sk = &state.sketch(sketch).unwrap().sketch;
         assert!(sk.wires.is_empty(), "no 3D curve from clicks on the plane");
-        assert_eq!(sk.curves.len(), 1, "{:?}", h.app.status.as_ref().map(|s| &s.0));
-        assert!(
-            matches!(&sk.curves[0].kind, solidcraft_engine::sketch::CurveKind::Spline { control: true, degree: 3, pts, .. } if pts.len() == 3),
-            "{:?}",
-            sk.curves[0].kind
-        );
-    }
+        let (polygon, curves): (Vec<_>, Vec<_>) = sk.curves.iter().partition(|curve| curve.spline_control_polygon_of.is_some());
+        let [spline] = curves.as_slice() else {
+            panic!("expected one planar spline, got {curves:?}");
+        };
+        let CurveKind::Spline { control: true, degree: 3, pts, .. } = &spline.kind else {
+            panic!("expected a cubic control point spline, got {:?}", spline.kind);
+        };
+        assert_eq!(pts.len(), on_plane.len());
+        assert_eq!(polygon.len(), pts.len() - 1);
+        assert!(polygon.iter().all(|side| side.construction && side.spline_control_polygon_of.as_deref() == Some(spline.id.as_str())));
+        for pair in pts.windows(2) {
+            assert!(
+                polygon.iter().any(|side| matches!(side.kind, CurveKind::Line { a, b } if [a, b] == pair || [b, a] == pair)),
+                "missing control polygon side joining {pair:?}"
+            );
+        }
+        sk.curves.clone()
+    };
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.control_point"), "the tool stays for the next curve");
     h.app.status = None;
     // Two clicks on the plane, then one on a box vertex above it: the curve leaves the plane, and
@@ -680,7 +784,7 @@ fn control_point_spline_tool_leaves_the_plane_in_a_3d_sketch() {
     h.step(&json!({"key": "Escape"})).unwrap();
     let state = crate::open_meshing::session_world(&h.app.session);
     let sk = &state.sketch(sketch).unwrap().sketch;
-    assert_eq!(sk.curves.len(), 1, "no second curve on the plane");
+    assert_eq!(sk.curves, planar_curves, "the off-plane spline leaves the planar curves unchanged");
     assert_eq!(sk.wires.len(), 1, "{:?}", h.app.status.as_ref().map(|s| &s.0));
     let w = &sk.wires[0];
     assert_eq!(w.control.map(|c| c.degree), Some(3));
@@ -722,4 +826,89 @@ fn a_3d_control_point_drags_parallel_to_the_sketch_plane_in_one_undo_step() {
     assert_eq!(h.app.session.undo.len(), history + 1, "the drag is one undo step");
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(wire(&h).fit[1].dist(Vec3::new(20.0, 10.0, 10.0)) < 1e-9);
+}
+
+/// #22910: a click repeated on the point just taken adds nothing, so the curve is still drawn.
+#[test]
+fn a_repeated_click_adds_no_point_to_a_3d_curve() {
+    let [a, b, c] = [OFF_PLANE[0], OFF_PLANE[1], OFF_PLANE[2]];
+    for cmd in ["sketch.line3d", "sketch.spline3d", "sketch.spline3d.control_point"] {
+        let (mut h, sketch) = box_and_3d_sketch("RepeatedClick3d");
+        h.app.start(cmd);
+        h.frames(2);
+        h.app.status = None;
+        click_world(&mut h, &[a, b, c, c], 1e-5);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let wires = &state.sketch(sketch).unwrap().sketch.wires;
+        let status = h.app.status.as_ref().map(|s| &s.0);
+        assert!(!wires.is_empty(), "{cmd}: {status:?}");
+        // A line chain is a wire for each segment, so neighbours are compared within a wire.
+        assert!(wires.iter().all(|w| w.fit.windows(2).all(|w| w[0] != w[1])), "{cmd}: {wires:?}");
+        let end = wires.last().and_then(|w| w.fit.last());
+        assert!(end.is_some_and(|p| p.dist(Vec3::new(c[0], c[1], c[2])) < 1e-5), "{cmd}: {end:?}");
+    }
+}
+
+/// Two lines along the box's top, both ending at x = 20 and running on along +X. The ends are
+/// 10 mm apart, so the blend's inner control points are 10/3 mm beyond each end along +X.
+#[test]
+fn blend_curve3d_tool_joins_two_clicked_curve_ends() {
+    let (mut h, sketch) = box_and_3d_sketch("Blend3dPicks");
+    for points in [json!([[10, 0, 10], [20, 0, 10]]), json!([[10, 10, 10], [20, 10, 10]])] {
+        h.app.run("sketch.line3d", json!({ "points": points })).unwrap();
+    }
+    let wires = |h: &crate::scenario::Harness| crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().sketch.wires.clone();
+    let on = |h: &crate::scenario::Harness| h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.blend_curve3d");
+    h.app.start("sketch.blend_curve3d");
+    assert!(on(&h), "the 3D Blend Curve entry starts a tool: {:?}", h.app.status);
+    h.frames(2);
+    h.app.status = None;
+    // A click away from every curve end takes nothing and says what to click.
+    h.step(&json!({"click": {"world": [15, 0, 10]}})).unwrap();
+    assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("near an end")), "{:?}", h.app.status.as_ref().map(|s| &s.0));
+    // Esc lets go of an end already taken, and the tool stays.
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(on(&h), "the tool stays after Esc lets go of the first end");
+    assert_eq!(wires(&h).len(), 2);
+    h.app.status = None;
+    h.step(&json!({"click": {"world": [20, 10, 10]}})).unwrap();
+    assert_eq!(wires(&h).len(), 2, "one end is not a curve yet");
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    let all = wires(&h);
+    assert_eq!(all.len(), 3, "{:?}", h.app.status.as_ref().map(|s| &s.0));
+    let blend = all.iter().find(|w| w.control.is_some()).unwrap();
+    let reach = 10.0 / 3.0;
+    let want = [[20.0, 10.0, 10.0], [20.0 + reach, 10.0, 10.0], [20.0 + reach, 0.0, 10.0], [20.0, 0.0, 10.0]];
+    assert_eq!(blend.fit.len(), 4, "{:?}", blend.fit);
+    for (got, want) in blend.fit.iter().zip(want) {
+        assert!(got.dist(Vec3::new(want[0], want[1], want[2])) < 1e-6, "{:?}", blend.fit);
+    }
+    assert!(on(&h), "the tool stays for the next curve");
+}
+
+/// An end the tool took is let go when its curve is gone: after an undo removes the second line,
+/// a click on the first line's end takes that end first, instead of asking for a blend to a
+/// curve that is not there. Esc then lets go of it and the tool stays, as it does for a first end.
+#[test]
+fn blend_curve3d_tool_lets_go_of_an_end_whose_curve_is_gone() {
+    let (mut h, sketch) = box_and_3d_sketch("Blend3dGone");
+    for points in [json!([[10, 0, 10], [20, 0, 10]]), json!([[10, 10, 10], [20, 10, 10]])] {
+        h.app.run("sketch.line3d", json!({ "points": points })).unwrap();
+    }
+    let wires = |h: &crate::scenario::Harness| crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().sketch.wires.len();
+    let on = |h: &crate::scenario::Harness| h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.blend_curve3d");
+    h.app.start("sketch.blend_curve3d");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [20, 10, 10]}})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(wires(&h), 1, "the undo takes the second line away");
+    h.app.status = None;
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    assert_eq!(wires(&h), 1);
+    assert!(h.app.status.is_none(), "{:?}", h.app.status.as_ref().map(|s| &s.0));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(on(&h), "the click took a first end, which Esc lets go of");
 }
