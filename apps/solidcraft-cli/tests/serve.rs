@@ -339,10 +339,16 @@ fn serve_auth_health_viewer_and_cors_origin_checks() {
     assert_eq!(health.json(), json!({"ok": true}));
 
     // Protected endpoints require Bearer token.
-    for path in ["/api/v1/state", "/api/v1/scene", "/api/v1/snapshot", "/api/v1/chat/history", "/api/v1/events"] {
+    for path in ["/api/v1/state", "/api/v1/scene", "/api/v1/snapshot", "/api/v1/agents", "/api/v1/chat/history", "/api/v1/events"] {
         assert_eq!(http_get(addr, path, None, &[]).status, 401, "{path} without token");
         assert_eq!(http_get(addr, path, Some("wrong-token-0123456789abcdef0123456789"), &[]).status, 401, "{path} with wrong token");
     }
+    assert_eq!(http_post_json(addr, "/api/v1/agents/rescan", None, &json!({}), &[]).status, 401);
+    assert_eq!(http_post_json(addr, "/api/v1/agents/select", None, &json!({"id": "direct"}), &[]).status, 401);
+    assert_eq!(
+        http_post_json(addr, "/api/v1/agents/select", Some("wrong-token-0123456789abcdef0123456789"), &json!({"id": "direct"}), &[]).status,
+        401
+    );
     assert_eq!(http_post_json(addr, "/api/v1/execute", None, &json!({"command": "file.new"}), &[]).status, 401);
     assert_eq!(http_post_json(addr, "/mcp", None, &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}), &[]).status, 401);
 
@@ -351,7 +357,13 @@ fn serve_auth_health_viewer_and_cors_origin_checks() {
     assert_eq!(state.status, 200);
     let state_json = state.json();
     assert_eq!(state_json["auth_required"], true);
+    assert_eq!(state_json["agent"]["id"], "direct");
+    assert_eq!(state_json["agent"]["name"], "Direct Commands");
     assert_eq!(state_json["agent"]["mode"], "direct");
+
+    let agents = http_get(addr, "/api/v1/agents", Some(token), &[]);
+    assert_eq!(agents.status, 200);
+    assert_eq!(agents.json()["active_id"], "direct");
 
     // Non-allowed Origin rejected with 403; allowed Origin passes with CORS headers.
     assert_eq!(http_get(addr, "/api/v1/state", Some(token), &[("Origin", "https://evil.example")]).status, 403);
@@ -682,4 +694,220 @@ fn serve_api_mode_tool_calling_and_cmd_mode_env_vars() {
     let text = cmd_done["text"].as_str().unwrap();
     assert!(text.contains(&format!("http://{addr_cmd}/mcp")), "{text}");
     assert!(text.contains(cmd_token), "{text}");
+}
+
+#[test]
+fn serve_agent_discovery_rescan_and_runtime_switching() {
+    let dir = TempDir::new("agent-switch");
+    let fake_bin = dir.path().join("bin");
+    let fake_home = dir.path().join("home");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    // Inherit system PATH (so `sh` stays runnable) after our isolated fake_bin.
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_entries = vec![fake_bin.clone()];
+    path_entries.extend(std::env::split_paths(&base_path));
+    let joined_path = std::env::join_paths(path_entries).unwrap();
+    let joined_path_str = joined_path.to_string_lossy().into_owned();
+    let home_str = fake_home.to_string_lossy().into_owned();
+
+    let (_guard, addr, _) = spawn_serve(
+        &dir,
+        &["--listen", "127.0.0.1:0", "--no-token"],
+        &[("PATH", Some(&joined_path_str)), ("HOME", Some(&home_str)), ("USERPROFILE", Some(&home_str)), ("NPM_CONFIG_PREFIX", None)],
+    );
+
+    let mut sse = open_sse(addr, None);
+
+    // 1. Initial GET /api/v1/agents includes `direct` and known CLIs.
+    let list_resp = http_get(addr, "/api/v1/agents", None, &[]);
+    assert_eq!(list_resp.status, 200);
+    let list_json = list_resp.json();
+    assert_eq!(list_json["active_id"], "direct");
+    let agents = list_json["agents"].as_array().unwrap();
+    assert!(agents.iter().any(|a| a["id"] == "direct" && a["kind"] == "direct" && a["installed"] == true && a["login"] == "ready"));
+    for known_id in ["claude", "codex", "antigravity", "opencode", "gemini", "grok", "copilot", "qwen", "goose", "vibe"] {
+        assert!(agents.iter().any(|a| a["id"] == known_id && a["kind"] == "cli"), "missing known agent {known_id}");
+    }
+
+    // Wrong HTTP methods return 405.
+    assert_eq!(http_post_json(addr, "/api/v1/agents", None, &json!({}), &[]).status, 405);
+    assert_eq!(http_get(addr, "/api/v1/agents/rescan", None, &[]).status, 405);
+    assert_eq!(http_get(addr, "/api/v1/agents/select", None, &[]).status, 405);
+
+    // 2. Install a stub `claude` executable and credential file, then POST /api/v1/agents/rescan.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let claude_path = fake_bin.join("claude");
+        std::fs::write(&claude_path, "#!/bin/sh\necho \"claude-stub:$2\"\n").unwrap();
+        std::fs::set_permissions(&claude_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let claude_path = fake_bin.join("claude.cmd");
+        std::fs::write(&claude_path, "@echo off\r\necho claude-stub:%~2\r\n").unwrap();
+    }
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    std::fs::write(fake_home.join(".claude/.credentials.json"), "{}").unwrap();
+
+    let rescan_resp = http_post_json(addr, "/api/v1/agents/rescan", None, &json!({}), &[]);
+    assert_eq!(rescan_resp.status, 200);
+    let rescan_json = rescan_resp.json();
+    let claude_entry = rescan_json["agents"].as_array().unwrap().iter().find(|a| a["id"] == "claude").unwrap();
+    assert_eq!(claude_entry["installed"], true);
+    assert_eq!(claude_entry["login"], "looks_logged_in");
+    assert_eq!(claude_entry["args"], json!(["-p", "{prompt}"]));
+
+    // 3. Select the discovered `claude` agent and run a turn.
+    let sel_claude = http_post_json(addr, "/api/v1/agents/select", None, &json!({"id": "claude"}), &[]);
+    assert_eq!(sel_claude.status, 200, "{}", sel_claude.text());
+    assert_eq!(sel_claude.json()["id"], "claude");
+    assert_eq!(sel_claude.json()["name"], "Claude Code");
+    assert_eq!(sel_claude.json()["mode"], "cmd");
+    let cfg_ev = wait_for_event(&mut sse, "agent_config");
+    assert_eq!(cfg_ev["id"], "claude");
+    assert_eq!(cfg_ev["mode"], "cmd");
+
+    let claude_chat = http_post_json(addr, "/api/v1/chat", None, &json!({"message": "hello-claude"}), &[]);
+    assert_eq!(claude_chat.status, 202);
+    let claude_done = wait_for_event(&mut sse, "agent_done");
+    assert!(claude_done["text"].as_str().unwrap().contains("claude-stub:hello-claude"), "{claude_done}");
+
+    // 4. Switch to a custom CLI agent via POST /api/v1/agents/select.
+    let sel_cli = http_post_json(
+        addr,
+        "/api/v1/agents/select",
+        None,
+        &json!({
+            "id": "custom_cli",
+            "kind": "cli",
+            "name": "Shell Echo",
+            "program": "sh",
+            "args": ["-c", "echo custom-cli:$SOLIDCRAFT_PROMPT"]
+        }),
+        &[],
+    );
+    assert_eq!(sel_cli.status, 200, "{}", sel_cli.text());
+    assert_eq!(sel_cli.json()["id"], "custom_cli");
+    assert_eq!(sel_cli.json()["name"], "Shell Echo");
+    assert_eq!(sel_cli.json()["mode"], "cmd");
+    let cfg_cli = wait_for_event(&mut sse, "agent_config");
+    assert_eq!(cfg_cli["id"], "custom_cli");
+
+    let cli_state = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(cli_state["agent"]["id"], "custom_cli");
+    assert_eq!(cli_state["agent"]["name"], "Shell Echo");
+    assert_eq!(cli_state["agent"]["mode"], "cmd");
+
+    let cli_chat = http_post_json(addr, "/api/v1/chat", None, &json!({"message": "hi-custom"}), &[]);
+    assert_eq!(cli_chat.status, 202);
+    let cli_done = wait_for_event(&mut sse, "agent_done");
+    assert!(cli_done["text"].as_str().unwrap().contains("custom-cli:hi-custom"), "{cli_done}");
+
+    // 5. Switch to a custom API agent backed by a local mock OpenAI server.
+    let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_thread = std::thread::spawn(move || {
+        let (mut stream, _) = mock_listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let t = line.trim_end_matches(['\r', '\n']);
+            if t.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = t.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        let payload = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Mock API runtime reply."
+                }
+            }]
+        })
+        .to_string();
+        let http_resp =
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+        stream.write_all(http_resp.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let api_url = format!("http://{mock_addr}/v1");
+    let sel_api = http_post_json(
+        addr,
+        "/api/v1/agents/select",
+        None,
+        &json!({
+            "id": "custom_api",
+            "kind": "api",
+            "name": "Runtime Mock API",
+            "api_url": api_url,
+            "api_model": "runtime-mock-model",
+            "approval": "ask"
+        }),
+        &[],
+    );
+    assert_eq!(sel_api.status, 200, "{}", sel_api.text());
+    assert_eq!(sel_api.json()["id"], "custom_api");
+    assert_eq!(sel_api.json()["name"], "Runtime Mock API");
+    assert_eq!(sel_api.json()["mode"], "api");
+    assert_eq!(sel_api.json()["model"], "runtime-mock-model");
+    assert_eq!(sel_api.json()["approval"], "ask");
+    let cfg_api = wait_for_event(&mut sse, "agent_config");
+    assert_eq!(cfg_api["id"], "custom_api");
+    assert_eq!(cfg_api["approval"], "ask");
+
+    let api_chat = http_post_json(addr, "/api/v1/chat", None, &json!({"message": "hello api"}), &[]);
+    assert_eq!(api_chat.status, 202);
+    let api_done = wait_for_event(&mut sse, "agent_done");
+    assert_eq!(api_done["text"], "Mock API runtime reply.");
+    mock_thread.join().unwrap();
+
+    // 6. Switch back to `direct`, verify execution, and verify 409 conflict while busy.
+    let sel_direct = http_post_json(addr, "/api/v1/agents/select", None, &json!({"id": "direct", "approval": "auto"}), &[]);
+    assert_eq!(sel_direct.status, 200);
+    assert_eq!(sel_direct.json()["id"], "direct");
+    assert_eq!(sel_direct.json()["mode"], "direct");
+    assert_eq!(sel_direct.json()["approval"], "auto");
+    let cfg_direct = wait_for_event(&mut sse, "agent_config");
+    assert_eq!(cfg_direct["id"], "direct");
+
+    let direct_chat = http_post_json(addr, "/api/v1/chat", None, &json!({"message": "cube 10"}), &[]);
+    assert_eq!(direct_chat.status, 202);
+    let rev_ev = wait_for_event(&mut sse, "revision");
+    assert_eq!(rev_ev["revision"], 2);
+    let _ = wait_for_event(&mut sse, "agent_done");
+
+    // Busy refusal (409) while awaiting approval.
+    let busy_chat = http_post_json(addr, "/api/v1/chat", None, &json!({"message": "cube 5", "approval": "ask"}), &[]);
+    assert_eq!(busy_chat.status, 202);
+    let _ = wait_for_event(&mut sse, "agent_approval");
+    let busy_sel = http_post_json(addr, "/api/v1/agents/select", None, &json!({"id": "custom_cli"}), &[]);
+    assert_eq!(busy_sel.status, 409, "{}", busy_sel.text());
+    assert_eq!(http_post_json(addr, "/api/v1/chat/stop", None, &json!({}), &[]).status, 200);
+    let _ = wait_for_event(&mut sse, "agent_error");
+
+    // Switching back to previously configured `custom_cli` by id alone works once idle.
+    let sel_prev = http_post_json(addr, "/api/v1/agents/select", None, &json!({"id": "custom_cli", "approval": "auto"}), &[]);
+    assert_eq!(sel_prev.status, 200, "{}", sel_prev.text());
+    assert_eq!(sel_prev.json()["id"], "custom_cli");
+
+    // Invalid selection requests return 400.
+    assert_eq!(http_post_json(addr, "/api/v1/agents/select", None, &json!({"id": "no-such-agent"}), &[]).status, 400);
+    assert_eq!(
+        http_post_json(addr, "/api/v1/agents/select", None, &json!({"id": "custom_api", "kind": "api", "api_url": "http://127.0.0.1:1/v1"}), &[])
+            .status,
+        400
+    );
 }

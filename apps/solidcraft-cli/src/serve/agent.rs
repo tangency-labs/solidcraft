@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::serve::discover::{self, DiscoveredAgent};
 use crate::serve::session::EngineHandle;
 
 const MAX_HISTORY_MESSAGES: usize = 500;
@@ -73,14 +74,76 @@ pub struct AgentConfig {
     pub mcp_token: Option<String>,
 }
 
-impl AgentConfig {
-    pub fn model_label(&self) -> String {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveAgent {
+    id: String,
+    name: String,
+    mode: AgentMode,
+    api_url: Option<String>,
+    api_model: Option<String>,
+    api_key_env: Option<String>,
+    agent_cmd: Option<String>,
+    agent_args: Vec<String>,
+}
+
+impl ActiveAgent {
+    fn direct() -> Self {
+        Self {
+            id: "direct".to_string(),
+            name: "Direct Commands".to_string(),
+            mode: AgentMode::Direct,
+            api_url: None,
+            api_model: None,
+            api_key_env: None,
+            agent_cmd: None,
+            agent_args: Vec::new(),
+        }
+    }
+
+    fn model_label(&self) -> String {
         match self.mode {
             AgentMode::Direct => "direct".to_string(),
             AgentMode::Api => self.api_model.clone().unwrap_or_else(|| "api".to_string()),
             AgentMode::Cmd => self.agent_cmd.clone().unwrap_or_else(|| "cmd".to_string()),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct CustomAgent {
+    id: String,
+    name: String,
+    kind: AgentMode,
+    program: Option<String>,
+    args: Vec<String>,
+    api_url: Option<String>,
+    api_model: Option<String>,
+    api_key_env: Option<String>,
+}
+
+impl CustomAgent {
+    fn to_active(&self) -> ActiveAgent {
+        ActiveAgent {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            mode: self.kind,
+            api_url: self.api_url.clone(),
+            api_model: self.api_model.clone(),
+            api_key_env: self.api_key_env.clone(),
+            agent_cmd: self.program.clone(),
+            agent_args: self.args.clone(),
+        }
+    }
+}
+
+fn cmd_display_name(program: &str) -> String {
+    Path::new(program).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map_or_else(|| "Custom CLI".to_string(), str::to_string)
+}
+
+struct AgentEnv {
+    work_dir: Option<PathBuf>,
+    mcp_url: String,
+    mcp_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -117,6 +180,9 @@ impl ApprovalGate {
 }
 
 struct AgentInner {
+    active: ActiveAgent,
+    discovered: Vec<DiscoveredAgent>,
+    custom_agents: Vec<CustomAgent>,
     busy: bool,
     approval: ApprovalMode,
     messages: Vec<Value>,
@@ -126,9 +192,134 @@ struct AgentInner {
     active_cancel: Option<Arc<AtomicBool>>,
 }
 
+impl AgentInner {
+    fn status_json(&self) -> Value {
+        json!({
+            "id": self.active.id,
+            "name": self.active.name,
+            "mode": self.active.mode.as_str(),
+            "model": self.active.model_label(),
+            "busy": self.busy,
+            "approval": self.approval.as_str(),
+        })
+    }
+
+    fn list_agents_json(&self) -> Value {
+        let mut agents = Vec::with_capacity(1 + self.discovered.len() + self.custom_agents.len());
+        agents.push(json!({
+            "id": "direct",
+            "name": "Direct Commands",
+            "kind": "direct",
+            "installed": true,
+            "login": "ready",
+            "program": Value::Null,
+            "args": Vec::<String>::new(),
+            "api_url": Value::Null,
+            "model": Value::Null,
+            "api_key_env": Value::Null,
+            "install_hint": Value::Null,
+        }));
+
+        for item in &self.discovered {
+            if self.custom_agents.iter().any(|c| c.id == item.id) {
+                continue;
+            }
+            agents.push(json!({
+                "id": item.id,
+                "name": item.name,
+                "kind": "cli",
+                "installed": item.installed,
+                "login": item.login.as_str(),
+                "program": item.program,
+                "args": item.args,
+                "api_url": Value::Null,
+                "model": Value::Null,
+                "api_key_env": Value::Null,
+                "install_hint": item.install_hint,
+            }));
+        }
+
+        for item in &self.custom_agents {
+            agents.push(custom_agent_json(item));
+        }
+
+        json!({
+            "active_id": self.active.id,
+            "agents": agents,
+        })
+    }
+
+    fn upsert_custom(&mut self, custom: CustomAgent) {
+        if let Some(existing) = self.custom_agents.iter_mut().find(|c| c.id == custom.id) {
+            *existing = custom;
+        } else {
+            self.custom_agents.push(custom);
+        }
+    }
+}
+
+fn custom_agent_json(item: &CustomAgent) -> Value {
+    match item.kind {
+        AgentMode::Cmd => {
+            let installed = item.program.as_deref().is_some_and(discover::program_exists);
+            json!({
+                "id": item.id,
+                "name": item.name,
+                "kind": "cli",
+                "installed": installed,
+                "login": "unknown",
+                "program": item.program,
+                "args": item.args,
+                "api_url": Value::Null,
+                "model": Value::Null,
+                "api_key_env": Value::Null,
+                "install_hint": Value::Null,
+            })
+        }
+        AgentMode::Api => {
+            let login = match item.api_key_env.as_deref() {
+                Some(var) if !var.trim().is_empty() => {
+                    if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+                        "key_in_env"
+                    } else {
+                        "missing"
+                    }
+                }
+                _ => "ready",
+            };
+            json!({
+                "id": item.id,
+                "name": item.name,
+                "kind": "api",
+                "installed": true,
+                "login": login,
+                "program": Value::Null,
+                "args": Vec::<String>::new(),
+                "api_url": item.api_url,
+                "model": item.api_model,
+                "api_key_env": item.api_key_env,
+                "install_hint": Value::Null,
+            })
+        }
+        AgentMode::Direct => json!({
+            "id": "direct",
+            "name": "Direct Commands",
+            "kind": "direct",
+            "installed": true,
+            "login": "ready",
+            "program": Value::Null,
+            "args": Vec::<String>::new(),
+            "api_url": Value::Null,
+            "model": Value::Null,
+            "api_key_env": Value::Null,
+            "install_hint": Value::Null,
+        }),
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentHandle {
-    config: Arc<AgentConfig>,
+    env: Arc<AgentEnv>,
     engine: EngineHandle,
     shutdown: Arc<AtomicBool>,
     inner: Arc<Mutex<AgentInner>>,
@@ -138,11 +329,53 @@ pub struct AgentHandle {
 impl AgentHandle {
     pub fn new(config: AgentConfig, engine: EngineHandle, shutdown: Arc<AtomicBool>) -> Self {
         let approval = config.approval;
+        let discovered = discover::discover();
+        let mut custom_agents = Vec::new();
+        let active = match config.mode {
+            AgentMode::Direct => ActiveAgent::direct(),
+            AgentMode::Api => {
+                let name = config.api_model.clone().unwrap_or_else(|| "Custom API".to_string());
+                let custom = CustomAgent {
+                    id: "custom_api".to_string(),
+                    name,
+                    kind: AgentMode::Api,
+                    program: None,
+                    args: Vec::new(),
+                    api_url: config.api_url.clone(),
+                    api_model: config.api_model.clone(),
+                    api_key_env: config.api_key_env.clone(),
+                };
+                let active = custom.to_active();
+                custom_agents.push(custom);
+                active
+            }
+            AgentMode::Cmd => {
+                let prog = config.agent_cmd.clone().unwrap_or_else(|| "custom_cli".to_string());
+                let name = cmd_display_name(&prog);
+                let custom = CustomAgent {
+                    id: "custom_cli".to_string(),
+                    name,
+                    kind: AgentMode::Cmd,
+                    program: Some(prog),
+                    args: config.agent_args.clone(),
+                    api_url: None,
+                    api_model: None,
+                    api_key_env: None,
+                };
+                let active = custom.to_active();
+                custom_agents.push(custom);
+                active
+            }
+        };
+        let env = AgentEnv { work_dir: config.work_dir, mcp_url: config.mcp_url, mcp_token: config.mcp_token };
         Self {
-            config: Arc::new(config),
+            env: Arc::new(env),
             engine,
             shutdown,
             inner: Arc::new(Mutex::new(AgentInner {
+                active,
+                discovered,
+                custom_agents,
                 busy: false,
                 approval,
                 messages: Vec::new(),
@@ -157,12 +390,229 @@ impl AgentHandle {
 
     pub fn status_json(&self) -> Value {
         let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        json!({
-            "mode": self.config.mode.as_str(),
-            "model": self.config.model_label(),
-            "busy": guard.busy,
-            "approval": guard.approval.as_str(),
-        })
+        guard.status_json()
+    }
+
+    pub fn list_agents(&self) -> Value {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.list_agents_json()
+    }
+
+    pub fn rescan_agents(&self) -> Value {
+        let fresh = discover::discover();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.discovered = fresh;
+        guard.list_agents_json()
+    }
+
+    pub fn select_agent(&self, req: &Value) -> Result<Value, (u16, String)> {
+        let Some(obj) = req.as_object() else {
+            return Err((400, "request body must be a JSON object".to_string()));
+        };
+
+        let approval_override = match obj.get("approval") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(ApprovalMode::parse(s).ok_or_else(|| (400, "`approval` must be `auto` or `ask`".to_string()))?),
+            Some(_) => return Err((400, "`approval` must be `auto` or `ask`".to_string())),
+        };
+
+        let req_kind = match obj.get("kind") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let k = s.trim().to_ascii_lowercase();
+                if matches!(k.as_str(), "direct" | "cli" | "api") {
+                    Some(k)
+                } else {
+                    return Err((400, "`kind` must be `direct`, `cli`, or `api`".to_string()));
+                }
+            }
+            Some(_) => return Err((400, "`kind` must be a string".to_string())),
+        };
+
+        let req_id = match obj.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err((400, "`id` must be a non-empty string".to_string()));
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => return Err((400, "`id` must be a string".to_string())),
+        };
+
+        let has_program = obj.get("program").is_some_and(|v| !v.is_null());
+        let has_api_fields = obj.get("api_url").is_some_and(|v| !v.is_null())
+            || obj.get("api_model").is_some_and(|v| !v.is_null())
+            || obj.get("model").is_some_and(|v| !v.is_null());
+
+        let parsed_cli_config = if req_kind.as_deref() == Some("cli") && has_program || (req_kind.is_none() && has_program) {
+            let program = match obj.get("program") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => return Err((400, "`program` must be a non-empty string".to_string())),
+            };
+            let args = match obj.get("args") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(s) = item.as_str() else {
+                            return Err((400, "`args` must be an array of strings".to_string()));
+                        };
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                Some(_) => return Err((400, "`args` must be an array of strings".to_string())),
+            };
+            let name = parse_optional_name(obj.get("name"))?.unwrap_or_else(|| cmd_display_name(&program));
+            Some((name, program, args))
+        } else {
+            None
+        };
+
+        let parsed_api_config = if req_kind.as_deref() == Some("api") && has_api_fields || (req_kind.is_none() && has_api_fields) {
+            let api_url = match obj.get("api_url") {
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    let trimmed = s.trim().to_string();
+                    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                        return Err((400, "`api_url` must start with `http://` or `https://`".to_string()));
+                    }
+                    trimmed
+                }
+                _ => return Err((400, "`api_url` must be a non-empty http(s) URL".to_string())),
+            };
+            let api_model = match obj.get("api_model").or_else(|| obj.get("model")) {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => return Err((400, "`api_model` must be a non-empty string".to_string())),
+            };
+            let api_key_env = match obj.get("api_key_env") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                Some(_) => return Err((400, "`api_key_env` must be a string or null".to_string())),
+            };
+            let name = parse_optional_name(obj.get("name"))?.unwrap_or_else(|| api_model.clone());
+            Some((name, api_url, api_model, api_key_env))
+        } else {
+            None
+        };
+
+        if parsed_cli_config.is_some() && parsed_api_config.is_some() {
+            return Err((400, "cannot configure both CLI and API fields in one request".to_string()));
+        }
+
+        let status = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.busy {
+                return Err((409, "agent is currently busy".to_string()));
+            }
+
+            let next_active = if let Some((name, program, args)) = parsed_cli_config {
+                let id = req_id.unwrap_or_else(|| "custom_cli".to_string());
+                if id == "direct" {
+                    return Err((400, "`direct` cannot be configured as a CLI agent".to_string()));
+                }
+                let custom =
+                    CustomAgent { id, name, kind: AgentMode::Cmd, program: Some(program), args, api_url: None, api_model: None, api_key_env: None };
+                let active = custom.to_active();
+                guard.upsert_custom(custom);
+                active
+            } else if let Some((name, api_url, api_model, api_key_env)) = parsed_api_config {
+                let id = req_id.unwrap_or_else(|| "custom_api".to_string());
+                if id == "direct" {
+                    return Err((400, "`direct` cannot be configured as an API agent".to_string()));
+                }
+                let custom = CustomAgent {
+                    id,
+                    name,
+                    kind: AgentMode::Api,
+                    program: None,
+                    args: Vec::new(),
+                    api_url: Some(api_url),
+                    api_model: Some(api_model),
+                    api_key_env,
+                };
+                let active = custom.to_active();
+                guard.upsert_custom(custom);
+                active
+            } else if req_kind.as_deref() == Some("direct") || (req_kind.is_none() && req_id.as_deref() == Some("direct")) {
+                if req_id.as_deref().is_some_and(|id| id != "direct") {
+                    return Err((400, "`kind` `direct` requires `id` to be `direct`".to_string()));
+                }
+                ActiveAgent::direct()
+            } else if let Some(kind) = req_kind.as_deref() {
+                match kind {
+                    "cli" => {
+                        let id = req_id.unwrap_or_else(|| "custom_cli".to_string());
+                        if let Some(custom) = guard.custom_agents.iter().find(|c| c.id == id && c.kind == AgentMode::Cmd) {
+                            custom.to_active()
+                        } else if let Some(disc) = guard.discovered.iter().find(|d| d.id == id) {
+                            if !disc.installed {
+                                return Err((400, format!("agent `{id}` is not installed")));
+                            }
+                            ActiveAgent {
+                                id: disc.id.to_string(),
+                                name: disc.name.to_string(),
+                                mode: AgentMode::Cmd,
+                                api_url: None,
+                                api_model: None,
+                                api_key_env: None,
+                                agent_cmd: disc.program.clone(),
+                                agent_args: disc.args.clone(),
+                            }
+                        } else {
+                            return Err((400, "`program` is required to configure a custom CLI agent".to_string()));
+                        }
+                    }
+                    "api" => {
+                        let id = req_id.unwrap_or_else(|| "custom_api".to_string());
+                        let Some(custom) = guard.custom_agents.iter().find(|c| c.id == id && c.kind == AgentMode::Api) else {
+                            return Err((400, "`api_url` and `api_model` are required to configure a custom API agent".to_string()));
+                        };
+                        custom.to_active()
+                    }
+                    _ => return Err((400, "`kind` must be `direct`, `cli`, or `api`".to_string())),
+                }
+            } else {
+                let Some(id) = req_id else {
+                    return Err((400, "`id` or `kind` is required".to_string()));
+                };
+                if let Some(custom) = guard.custom_agents.iter().find(|c| c.id == id) {
+                    custom.to_active()
+                } else if let Some(disc) = guard.discovered.iter().find(|d| d.id == id) {
+                    if !disc.installed {
+                        return Err((400, format!("agent `{id}` is not installed")));
+                    }
+                    ActiveAgent {
+                        id: disc.id.to_string(),
+                        name: disc.name.to_string(),
+                        mode: AgentMode::Cmd,
+                        api_url: None,
+                        api_model: None,
+                        api_key_env: None,
+                        agent_cmd: disc.program.clone(),
+                        agent_args: disc.args.clone(),
+                    }
+                } else {
+                    return Err((400, format!("unknown agent `{id}`")));
+                }
+            };
+
+            if guard.active != next_active {
+                guard.active = next_active;
+                guard.llm_history.clear();
+            }
+            if let Some(mode) = approval_override {
+                guard.approval = mode;
+            }
+            guard.status_json()
+        };
+
+        self.engine.sse().broadcast("agent_config", status.clone());
+        Ok(status)
     }
 
     pub fn history_json(&self) -> Value {
@@ -190,7 +640,7 @@ impl AgentHandle {
     pub fn start_turn(&self, message: String, approval_override: Option<ApprovalMode>) -> Result<String, (u16, String)> {
         let turn_id = self.next_uid("turn");
         let cancel = Arc::new(AtomicBool::new(false));
-        let effective_approval = {
+        let (effective_approval, active_snapshot) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.busy {
                 return Err((409, "agent turn is already in progress".to_string()));
@@ -211,13 +661,13 @@ impl AgentHandle {
                 "text": message,
                 "timestamp_ms": now_ms(),
             }));
-            guard.approval
+            (guard.approval, guard.active.clone())
         };
 
         let runner = self.clone();
         let turn_id_worker = turn_id.clone();
         let spawn_res = std::thread::Builder::new().name(format!("solidcraft-agent-{turn_id}")).spawn(move || {
-            runner.run_turn(&turn_id_worker, &message, effective_approval, &cancel);
+            runner.run_turn(&active_snapshot, &turn_id_worker, &message, effective_approval, &cancel);
             let mut guard = runner.inner.lock().unwrap_or_else(PoisonError::into_inner);
             guard.busy = false;
             guard.active_cancel = None;
@@ -355,11 +805,11 @@ impl AgentHandle {
         self.engine.sse().broadcast("agent_error", json!({"turn_id": turn_id, "error": error}));
     }
 
-    fn run_turn(&self, turn_id: &str, message: &str, approval: ApprovalMode, cancel: &AtomicBool) {
-        let res = match self.config.mode {
+    fn run_turn(&self, active: &ActiveAgent, turn_id: &str, message: &str, approval: ApprovalMode, cancel: &AtomicBool) {
+        let res = match active.mode {
             AgentMode::Direct => self.run_direct(turn_id, message, approval, cancel),
-            AgentMode::Api => self.run_api(turn_id, message, approval, cancel),
-            AgentMode::Cmd => self.run_cmd(turn_id, message, approval, cancel),
+            AgentMode::Api => self.run_api(active, turn_id, message, approval, cancel),
+            AgentMode::Cmd => self.run_cmd(active, turn_id, message, approval, cancel),
         };
         match res {
             Ok(final_text) => {
@@ -461,10 +911,10 @@ impl AgentHandle {
         }
     }
 
-    fn run_api(&self, turn_id: &str, message: &str, approval: ApprovalMode, cancel: &AtomicBool) -> Result<String, String> {
-        let base_url = self.config.api_url.as_deref().ok_or("missing --api-url")?;
-        let model = self.config.api_model.as_deref().ok_or("missing --api-model")?;
-        let api_key = match &self.config.api_key_env {
+    fn run_api(&self, active: &ActiveAgent, turn_id: &str, message: &str, approval: ApprovalMode, cancel: &AtomicBool) -> Result<String, String> {
+        let base_url = active.api_url.as_deref().ok_or("missing API URL")?;
+        let model = active.api_model.as_deref().ok_or("missing API model")?;
+        let api_key = match &active.api_key_env {
             Some(var) => std::env::var(var).ok().filter(|s| !s.trim().is_empty()),
             None => None,
         };
@@ -612,10 +1062,10 @@ impl AgentHandle {
         Err(format!("stopped after {MAX_API_STEPS} tool-calling steps"))
     }
 
-    fn run_cmd(&self, turn_id: &str, message: &str, approval: ApprovalMode, cancel: &AtomicBool) -> Result<String, String> {
-        let cmd_bin = self.config.agent_cmd.as_deref().ok_or("missing --agent-cmd")?;
+    fn run_cmd(&self, active: &ActiveAgent, turn_id: &str, message: &str, approval: ApprovalMode, cancel: &AtomicBool) -> Result<String, String> {
+        let cmd_bin = active.agent_cmd.as_deref().ok_or("missing agent command")?;
         if approval == ApprovalMode::Ask {
-            let args_val = json!({"cmd": cmd_bin, "args": self.config.agent_args, "message": message});
+            let args_val = json!({"cmd": cmd_bin, "args": active.agent_args, "message": message});
             let summary = format!("Run agent command `{cmd_bin}`");
             let allowed = self.request_approval(turn_id, cmd_bin, &args_val, &summary, cancel)?;
             if !allowed {
@@ -624,8 +1074,8 @@ impl AgentHandle {
         }
 
         let mut used_placeholder = false;
-        let mut resolved_args = Vec::with_capacity(self.config.agent_args.len());
-        for arg in &self.config.agent_args {
+        let mut resolved_args = Vec::with_capacity(active.agent_args.len());
+        for arg in &active.agent_args {
             if arg.contains("{prompt}") {
                 used_placeholder = true;
                 resolved_args.push(arg.replace("{prompt}", message));
@@ -636,9 +1086,12 @@ impl AgentHandle {
 
         let mut command = Command::new(cmd_bin);
         command.args(&resolved_args);
-        command.env("SOLIDCRAFT_MCP_URL", &self.config.mcp_url);
+        if let Some(path) = discover::merged_path_env() {
+            command.env("PATH", path);
+        }
+        command.env("SOLIDCRAFT_MCP_URL", &self.env.mcp_url);
         command.env("SOLIDCRAFT_PROMPT", message);
-        match &self.config.mcp_token {
+        match &self.env.mcp_token {
             Some(token) => {
                 command.env("SOLIDCRAFT_MCP_TOKEN", token);
             }
@@ -646,7 +1099,7 @@ impl AgentHandle {
                 command.env_remove("SOLIDCRAFT_MCP_TOKEN");
             }
         }
-        if let Some(dir) = &self.config.work_dir {
+        if let Some(dir) = &self.env.work_dir {
             command.current_dir(dir);
         }
         command.stdin(if used_placeholder { Stdio::null() } else { Stdio::piped() });
@@ -1140,6 +1593,17 @@ fn read_chunked_client_body(
         }
     }
     Ok(out)
+}
+
+fn parse_optional_name(val: Option<&Value>) -> Result<Option<String>, (u16, String)> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(_) => Err((400, "`name` must be a string or null".to_string())),
+    }
 }
 
 fn now_ms() -> u64 {

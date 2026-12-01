@@ -18,7 +18,8 @@ AI credentials on the host.
 |                                   |  GET /                     |                          |
 |  - Engine Session (B-rep, undo)   |  GET /api/v1/state         |  - WebGL2 mesh + edges   |
 |  - Tessellator & PNG Snapshotter  |  GET /api/v1/scene (ETag)  |  - PNG snapshot fallback |
-|  - Host Agent (direct / api / cmd)|  GET /api/v1/snapshot      |  - Bodies/Timeline/Param |
+|  - Host Agent (direct / cli / api)|  GET /api/v1/snapshot      |  - Bodies/Timeline/Param |
+|  - Host CLI Discovery & Config    |  GET /api/v1/agents        |  - Agent switcher & modal|
 |  - Shared /mcp endpoint           |  GET /api/v1/events (SSE)  |  - Agent chat & approvals|
 |  - Folder-scoped VFS (--dir)      |  POST /api/v1/chat, /exec  |  - Token in sessionStorage
 +-----------------------------------+                            +--------------------------+
@@ -30,6 +31,8 @@ The server pushes a `revision` SSE event so the browser immediately updates the 
 viewport.
 
 ## Quick start
+
+You do **not** need to pass `--api-url` or `--agent-cmd` to use an AI assistant. Simply start `solidcraft-cli serve` (with `--no-token` on loopback or a Bearer token for remote access), open the viewer in your browser, and use the **Agent Chat** sidebar to pick any installed host AI CLI (such as Claude Code, Codex, OpenCode, or Google Antigravity) or configure a custom CLI / OpenAI-compatible / Ollama endpoint directly in the UI.
 
 ### Local loopback (`--no-token`)
 
@@ -46,7 +49,9 @@ solidcraft-cli serve --in part.sc --dir ~/cad-projects --no-token
 ```
 
 Open the printed URL (by default `http://127.0.0.1:8787/`) in your browser. `--no-token` is
-accepted strictly on loopback addresses (`127.0.0.1` or `[::1]`).
+accepted strictly on loopback addresses (`127.0.0.1` or `[::1]`). In the right-hand **Host Agent**
+panel, use the agent switcher dropdown or click **Configure** to pick an installed host CLI or
+enter an endpoint without restarting the server.
 
 ### Remote LAN or Tailscale (`--token-file` + HTTPS reverse proxy)
 
@@ -108,13 +113,30 @@ solidcraft-cli serve [--in DESIGN.sc|SCRIPT.json] [--dir FOLDER] [--listen 127.0
 ## Agent modes
 
 The host agent runs entirely on the host machine and streams live turn updates to the browser over
-`/api/v1/events`. The active mode and model appear in the badge at the top of the **Host Agent**
+`/api/v1/events`. The active agent kind and model appear in the badge at the top of the **Host Agent**
 sidebar.
+
+You can switch or configure agents at any time from the browser UI—no restart or CLI flags required:
+
+- **Agent Switcher dropdown**: lists **Direct Commands** plus every installed/ready AI CLI discovered
+  on the host (for example **Claude Code (CLI)**, **Codex (CLI)**, **OpenCode (CLI)**, **Google
+  Antigravity (CLI)**, or a custom configured agent). Changing the selection sends
+  `POST /api/v1/agents/select`.
+- **Configure modal** (**Host Agents & Configuration**):
+  - **Discovered Host CLI Agents**: shows all known host CLIs (installed and not-installed) with
+    executable path, login status badge (`ready`, `logged in`, `key in env`, `missing`), a **Use**
+    button for installed agents, install hints for missing ones, and a **Rescan host** button
+    (`POST /api/v1/agents/rescan`).
+  - **Custom Local CLI Agent**: enter any local `program`, optional display `name`, and `args`
+    (space-separated or JSON array) to run as `custom_cli`.
+  - **OpenAI-Compatible / Ollama API Endpoint**: enter `api_url`, `api_model`, optional `name`, and
+    optional host `api_key_env` environment variable name to run as `custom_api`.
 
 ### 1. Direct command mode (`direct`)
 
-When neither `--api-url` nor `--agent-cmd` is configured, the chat starts in `direct` mode. You can
-execute any SolidCraft engine command directly from the chat composer with `/cmd`:
+When neither `--api-url` nor `--agent-cmd` is configured at startup, the chat starts in `direct` mode
+(and shows the `/cmd` hint bar). You can execute any SolidCraft engine command directly from the chat
+composer with `/cmd`:
 
 ```text
 /cmd solid.box {"length":30,"width":20,"height":10}
@@ -128,8 +150,9 @@ Or omit the JSON object for commands that take no parameters:
 
 ### 2. API / local model (`api`)
 
-Use `--api-url` and `--api-model` (and optionally `--api-key-env`) to talk to a local inference
-server such as Ollama or LM Studio, or a hosted OpenAI- or Anthropic-compatible API:
+Configure an OpenAI-compatible or Ollama endpoint in the browser's **Configure** modal, or pass
+`--api-url` and `--api-model` (and optionally `--api-key-env`) on startup to talk to a local
+inference server such as Ollama or LM Studio, or a hosted OpenAI- or Anthropic-compatible API:
 
 ```sh
 solidcraft-cli serve \
@@ -138,12 +161,14 @@ solidcraft-cli serve \
   --api-model qwen2.5-coder:14b
 ```
 
-API keys remain in host environment variables and are never sent to the browser.
+API keys remain in host environment variables (referenced by variable name via `api_key_env`) and
+are never sent to or entered as raw keys in the browser.
 
-### 3. Host CLI / ACP agent (`cmd` via `--agent-cmd`)
+### 3. Host CLI / ACP agent (`cli` / `cmd`)
 
-Pass `--agent-cmd` (and repeatable `--agent-arg`) to run an installed host coding agent or ACP
-adapter:
+Pick any discovered host CLI directly in the **Agent Chat** switcher, configure a custom CLI in the
+**Configure** modal, or pass `--agent-cmd` (and repeatable `--agent-arg`) on startup to run an
+installed host coding agent or ACP adapter:
 
 ```sh
 solidcraft-cli serve \
@@ -190,6 +215,13 @@ external CDN scripts, fonts, or build step:
   - **Server Snapshot (fallback / toggle)**: automatically activated if WebGL2 is unavailable, or
     selected manually at any time. Fetches host-rendered PNG frames via `fetch()` with the
     `Authorization` header and renders them via Blob object URLs so tokens never appear in URLs.
+- **Right Agent Chat sidebar**:
+  - **Agent Switcher & Configure modal**: switch between `Direct Commands`, discovered host CLI
+    agents (Claude Code, Codex, OpenCode, Google Antigravity, etc.), a custom local CLI
+    (`custom_cli`), or a custom OpenAI-compatible / Ollama endpoint (`custom_api`), and rescan the
+    host `PATH` on demand.
+  - **Live streaming & approvals**: streams thoughts, tool call cards, inline `Approve` / `Deny`
+    prompts, and `Auto` / `Ask` approval toggle.
 
 ## HTTP and SSE endpoint reference
 
@@ -201,15 +233,29 @@ is active.
 | `GET /` | — | `text/html` (`viewer.html`) |
 | `GET /api/v1/health` | — | `200 OK` `{"ok": true}` |
 | `GET /api/v1/state` | — | `200 OK` `{revision, design_name, auth_required, agent, bodies, features, parameters}` |
+| `GET /api/v1/agents` | — | `200 OK` `{active_id, agents: [{id, name, kind, installed, login, program, args, api_url, model, api_key_env, install_hint}]}` |
+| `POST /api/v1/agents/rescan` | `{}` | `200 OK` same JSON payload as `GET /api/v1/agents` |
+| `POST /api/v1/agents/select` | `{"id": "..."}`, `custom_cli`, or `custom_api` payload (optional `"approval": "auto"\|"ask"`) | `200 OK` updated active agent JSON (or `409 Conflict` if a turn is running) |
 | `GET /api/v1/scene` | `If-None-Match: "rev-<N>"` | `304 Not Modified` or `200 OK` with `ETag: "rev-<N>"`, `{revision, bounds, bodies: [{name, color, opacity, positions, normals, indices, edges}]}` |
 | `GET /api/v1/snapshot` | `?width=W&height=H&view=iso` or `yaw,pitch,distance,tx,ty,tz` | `200 OK` `image/png` |
-| `GET /api/v1/events` | `Accept: text/event-stream` | SSE stream emitting `revision`, `agent_text`, `agent_tool`, `agent_approval`, `agent_done`, `agent_error` |
+| `GET /api/v1/events` | `Accept: text/event-stream` | SSE stream emitting `revision`, `agent_text`, `agent_tool`, `agent_approval`, `agent_done`, `agent_error`, `agent_config` |
 | `GET /api/v1/chat/history` | — | `200 OK` `{messages, pending_approvals}` |
 | `POST /api/v1/chat` | `{"message": "...", "approval": "auto"\|"ask"}` | `202 Accepted` `{"turn_id": "..."}` |
 | `POST /api/v1/chat/stop` | `{}` | `200 OK` `{"stopped": true}` |
 | `POST /api/v1/chat/approve` | `{"id": "...", "allow": true\|false}` | `200 OK` `{"ok": true}` |
 | `POST /api/v1/execute` | `{"command": "...", "params": {...}}` | `200 OK` `{"result": ..., "revision": N}` |
 | `POST /mcp`, `DELETE /mcp` | Streamable HTTP JSON-RPC | Shared live MCP session synchronized with browser SSE |
+
+### Agent configuration payloads (`POST /api/v1/agents/select`)
+
+- **Select discovered or direct agent**:
+  `{"id": "claude"}` (or `"direct"`, `"codex"`, `"opencode"`, `"antigravity"`, etc.)
+- **Configure custom local CLI (`custom_cli`)**:
+  `{"id": "custom_cli", "kind": "cli", "name": "My CLI", "program": "/path/to/agent", "args": ["--acp"]}`
+  (`name` and `args` optional)
+- **Configure OpenAI-compatible / Ollama API (`custom_api`)**:
+  `{"id": "custom_api", "kind": "api", "name": "Local Ollama", "api_url": "http://127.0.0.1:11434/v1", "api_model": "qwen2.5-coder:14b", "api_key_env": "OPENAI_API_KEY"}`
+  (`name` and `api_key_env` optional; `api_key_env` names a host environment variable, never a raw key)
 
 ### SSE event types
 
@@ -219,6 +265,7 @@ is active.
 - `agent_approval`: pending tool approval request (`id`, `name`, `input`, `description`).
 - `agent_done`: active turn completed; clears busy state and syncs state.
 - `agent_error`: active turn failed with an error message.
+- `agent_config`: active host agent configuration changed; triggers `/api/v1/agents` refresh and updates the switcher and header badge.
 
 ## Security model
 

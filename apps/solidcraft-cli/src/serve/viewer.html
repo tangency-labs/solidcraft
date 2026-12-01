@@ -622,6 +622,39 @@ button.success:hover:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.chat-agent-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.agent-select {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--text);
+  outline: none;
+  cursor: pointer;
+}
+
+.agent-select:focus {
+  border-color: var(--accent);
+}
+
+.agent-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .chat-messages {
@@ -946,6 +979,13 @@ button.success:hover:not(:disabled) {
   border-radius: 8px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+}
+
+.modal.modal-wide {
+  max-width: 640px;
 }
 
 .modal-header {
@@ -956,6 +996,7 @@ button.success:hover:not(:disabled) {
   align-items: center;
   justify-content: space-between;
   font-weight: 600;
+  flex-shrink: 0;
 }
 
 .modal-body {
@@ -963,6 +1004,8 @@ button.success:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .modal-body label {
@@ -974,7 +1017,8 @@ button.success:hover:not(:disabled) {
 }
 
 .modal-body input[type="password"],
-.modal-body input[type="text"] {
+.modal-body input[type="text"],
+.modal-body input[type="url"] {
   width: 100%;
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -998,6 +1042,10 @@ button.success:hover:not(:disabled) {
 .modal-err {
   font-size: 12px;
   color: #f6a09a;
+  background: var(--err-soft);
+  border: 1px solid #7c3532;
+  border-radius: var(--radius);
+  padding: 7px 9px;
   display: none;
 }
 
@@ -1007,6 +1055,124 @@ button.success:hover:not(:disabled) {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Host Agents & Configuration Modal */
+.agent-config-section {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-card {
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agent-card.active {
+  border-color: var(--accent);
+  background: rgba(36, 59, 89, 0.28);
+}
+
+.agent-card.missing {
+  opacity: 0.78;
+}
+
+.agent-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agent-card-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.agent-card-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+
+.agent-install-hint {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  padding: 4px 7px;
+  word-break: break-word;
+}
+
+.agent-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.agent-form-grid .full {
+  grid-column: 1 / -1;
+}
+
+.agent-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+@media (max-width: 600px) {
+  .agent-form-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 980px) {
@@ -1131,6 +1297,19 @@ button.success:hover:not(:disabled) {
         </div>
       </div>
 
+      <div class="chat-agent-bar">
+        <select id="agent-select" class="agent-select" aria-label="Active host agent" title="Switch active host agent">
+          <option value="direct">Direct Commands</option>
+        </select>
+        <button id="btn-agent-config" title="Configure host agents and API endpoints">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Configure</span>
+        </button>
+      </div>
+
       <div class="chat-messages" id="chat-messages"></div>
 
       <div class="direct-hint-bar" id="direct-hint-bar" style="display:none;">
@@ -1203,6 +1382,89 @@ button.success:hover:not(:disabled) {
   </div>
 </div>
 
+<!-- Host Agents & Configuration Modal -->
+<div class="modal-backdrop" id="agent-modal" role="dialog" aria-modal="true" aria-labelledby="agent-modal-title">
+  <div class="modal modal-wide">
+    <div class="modal-header">
+      <span id="agent-modal-title">Host Agents &amp; Configuration</span>
+      <button id="btn-agent-close" aria-label="Close">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-err" id="agent-modal-err"></div>
+
+      <section class="agent-config-section">
+        <div class="agent-section-head">
+          <span class="agent-section-title">Discovered Host CLI Agents</span>
+          <button id="btn-agents-rescan" type="button" title="Rescan host PATH and environment for installed AI CLIs">Rescan host</button>
+        </div>
+        <div class="agent-list" id="agents-discovered-list">
+          <div class="empty-note">Loading host agents...</div>
+        </div>
+      </section>
+
+      <section class="agent-config-section">
+        <div class="agent-section-head">
+          <span class="agent-section-title">Custom Local CLI Agent</span>
+        </div>
+        <form class="agent-form" id="custom-cli-form">
+          <div class="agent-form-grid">
+            <label>
+              Program
+              <input id="custom-cli-program" type="text" placeholder="claude or /usr/local/bin/my-agent" required>
+            </label>
+            <label>
+              Display Name (optional)
+              <input id="custom-cli-name" type="text" placeholder="My Custom CLI">
+            </label>
+            <label class="full">
+              Args (space-separated or JSON array)
+              <input id="custom-cli-args" type="text" placeholder='--acp or ["--model", "sonnet"]'>
+            </label>
+          </div>
+          <div class="agent-form-actions">
+            <button id="btn-custom-cli-submit" type="submit" class="primary">Use Custom CLI</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="agent-config-section">
+        <div class="agent-section-head">
+          <span class="agent-section-title">OpenAI-Compatible / Ollama API Endpoint</span>
+        </div>
+        <p class="modal-note">
+          API keys stay on the host machine. Enter only the host environment variable name (never a raw API key).
+        </p>
+        <form class="agent-form" id="custom-api-form">
+          <div class="agent-form-grid">
+            <label>
+              Base URL
+              <input id="custom-api-url" type="url" placeholder="http://127.0.0.1:11434/v1" required>
+            </label>
+            <label>
+              Model
+              <input id="custom-api-model" type="text" placeholder="qwen2.5-coder:14b" required>
+            </label>
+            <label>
+              API Key Env Var (on host, optional)
+              <input id="custom-api-key-env" type="text" placeholder="OPENAI_API_KEY">
+            </label>
+            <label>
+              Display Name (optional)
+              <input id="custom-api-name" type="text" placeholder="Local Ollama">
+            </label>
+          </div>
+          <div class="agent-form-actions">
+            <button id="btn-custom-api-submit" type="submit" class="primary">Use API Endpoint</button>
+          </div>
+        </form>
+      </section>
+    </div>
+    <div class="modal-footer">
+      <button id="btn-agent-footer-close" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function () {
   "use strict";
@@ -1225,6 +1487,9 @@ button.success:hover:not(:disabled) {
     designName: "Untitled",
     authRequired: false,
     agent: { mode: "direct", model: "", busy: false, approval: "auto" },
+    agents: [],
+    activeAgentId: "direct",
+    agentSwitching: false,
     bodies: [],
     features: [],
     parameters: [],
@@ -1290,6 +1555,8 @@ button.success:hover:not(:disabled) {
     hudStats: document.getElementById("hud-stats"),
     agentBadge: document.getElementById("agent-badge"),
     agentBusyBadge: document.getElementById("agent-busy-badge"),
+    agentSelect: document.getElementById("agent-select"),
+    btnAgentConfig: document.getElementById("btn-agent-config"),
     btnApprovalAuto: document.getElementById("btn-approval-auto"),
     btnApprovalAsk: document.getElementById("btn-approval-ask"),
     chatMessages: document.getElementById("chat-messages"),
@@ -1310,7 +1577,24 @@ button.success:hover:not(:disabled) {
     saveModalErr: document.getElementById("save-modal-err"),
     btnSaveClose: document.getElementById("btn-save-close"),
     btnSaveCancel: document.getElementById("btn-save-cancel"),
-    btnSaveConfirm: document.getElementById("btn-save-confirm")
+    btnSaveConfirm: document.getElementById("btn-save-confirm"),
+    agentModal: document.getElementById("agent-modal"),
+    agentModalErr: document.getElementById("agent-modal-err"),
+    btnAgentClose: document.getElementById("btn-agent-close"),
+    btnAgentFooterClose: document.getElementById("btn-agent-footer-close"),
+    btnAgentsRescan: document.getElementById("btn-agents-rescan"),
+    agentsDiscoveredList: document.getElementById("agents-discovered-list"),
+    customCliForm: document.getElementById("custom-cli-form"),
+    customCliProgram: document.getElementById("custom-cli-program"),
+    customCliName: document.getElementById("custom-cli-name"),
+    customCliArgs: document.getElementById("custom-cli-args"),
+    btnCustomCliSubmit: document.getElementById("btn-custom-cli-submit"),
+    customApiForm: document.getElementById("custom-api-form"),
+    customApiUrl: document.getElementById("custom-api-url"),
+    customApiModel: document.getElementById("custom-api-model"),
+    customApiKeyEnv: document.getElementById("custom-api-key-env"),
+    customApiName: document.getElementById("custom-api-name"),
+    btnCustomApiSubmit: document.getElementById("btn-custom-api-submit")
   };
 
   // --- Utilities ---
@@ -1497,6 +1781,30 @@ button.success:hover:not(:disabled) {
     el.saveModal.classList.remove("open");
   }
 
+  function setAgentModalError(msg) {
+    if (msg) {
+      el.agentModalErr.textContent = msg;
+      el.agentModalErr.style.display = "block";
+    } else {
+      el.agentModalErr.textContent = "";
+      el.agentModalErr.style.display = "none";
+    }
+  }
+
+  function openAgentModal() {
+    setAgentModalError("");
+    prefillCustomAgentForms();
+    renderAgentModal();
+    el.agentModal.classList.add("open");
+    fetchAgents().catch(function (err) {
+      setAgentModalError("Could not load host agents: " + err.message);
+    });
+  }
+
+  function closeAgentModal() {
+    el.agentModal.classList.remove("open");
+  }
+
   // --- State & Inspector ---
 
   async function fetchState(refreshOnRevChange) {
@@ -1506,6 +1814,9 @@ button.success:hover:not(:disabled) {
     appState.designName = data.design_name || "Untitled";
     appState.authRequired = Boolean(data.auth_required);
     appState.agent = Object.assign({ mode: "direct", model: "", busy: false, approval: "auto" }, data.agent || {});
+    if (appState.agent.id || appState.agent.active_id) {
+      appState.activeAgentId = appState.agent.id || appState.agent.active_id;
+    }
     appState.bodies = Array.isArray(data.bodies) ? data.bodies : [];
     appState.features = Array.isArray(data.features) ? data.features : [];
     appState.parameters = Array.isArray(data.parameters) ? data.parameters : [];
@@ -1513,6 +1824,7 @@ button.success:hover:not(:disabled) {
     renderTopbar();
     renderInspector();
     renderAgentHeader();
+    renderAgentSwitcher();
     updateEmptyHint();
     glState.needsRedraw = true;
 
@@ -2614,10 +2926,122 @@ button.success:hover:not(:disabled) {
 
   // --- Agent Chat & SSE ---
 
+  function getActiveAgentEntry() {
+    const id = appState.activeAgentId || appState.agent.id || appState.agent.active_id;
+    for (let i = 0; i < appState.agents.length; i++) {
+      if (appState.agents[i].id === id) {
+        return appState.agents[i];
+      }
+    }
+    return null;
+  }
+
+  function isDirectAgent() {
+    const entry = getActiveAgentEntry();
+    if (entry && entry.kind) {
+      return entry.kind === "direct";
+    }
+    const kindOrMode = appState.agent.kind || appState.agent.mode || "direct";
+    return kindOrMode === "direct";
+  }
+
+  function loginBadgeInfo(login, installed) {
+    switch (login) {
+      case "ready":
+        return { text: "ready", cls: "badge ok" };
+      case "looks_logged_in":
+        return { text: "logged in", cls: "badge ok" };
+      case "key_in_env":
+        return { text: "key in env", cls: "badge ok" };
+      case "missing":
+        return { text: "missing", cls: installed ? "badge warn" : "badge err" };
+      default:
+        return { text: login || "unknown", cls: "badge" };
+    }
+  }
+
+  function parseCliArgs(raw) {
+    const src = String(raw || "").trim();
+    if (!src) return [];
+    if (src.startsWith("[")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(src);
+      } catch (_e) {
+        throw new Error("Args starting with '[' must be a valid JSON array of strings.");
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error("Args JSON must be an array of strings.");
+      }
+      return parsed.map(function (item) { return String(item); });
+    }
+
+    const args = [];
+    let cur = "";
+    let inToken = false;
+    let quote = "";
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (quote) {
+        if (ch === "\\" && quote === "\"" && i + 1 < src.length) {
+          cur += src[++i];
+        } else if (ch === quote) {
+          quote = "";
+        } else {
+          cur += ch;
+        }
+      } else if (ch === "\"" || ch === "'") {
+        quote = ch;
+        inToken = true;
+      } else if (ch === "\\" && i + 1 < src.length) {
+        cur += src[++i];
+        inToken = true;
+      } else if (/\s/.test(ch)) {
+        if (inToken) {
+          args.push(cur);
+          cur = "";
+          inToken = false;
+        }
+      } else {
+        cur += ch;
+        inToken = true;
+      }
+    }
+    if (quote) {
+      throw new Error("Unclosed quote in CLI arguments.");
+    }
+    if (inToken) {
+      args.push(cur);
+    }
+    return args;
+  }
+
+  function prefillCustomAgentForms() {
+    for (let i = 0; i < appState.agents.length; i++) {
+      const a = appState.agents[i];
+      if (a.id === "custom_cli") {
+        if (a.program && !el.customCliProgram.value) el.customCliProgram.value = a.program;
+        if (a.name && !el.customCliName.value) el.customCliName.value = a.name;
+        if (Array.isArray(a.args) && a.args.length && !el.customCliArgs.value) {
+          el.customCliArgs.value = a.args.map(function (x) {
+            return /\s/.test(x) ? JSON.stringify(x) : x;
+          }).join(" ");
+        }
+      } else if (a.id === "custom_api") {
+        if (a.api_url && !el.customApiUrl.value) el.customApiUrl.value = a.api_url;
+        if (a.model && !el.customApiModel.value) el.customApiModel.value = a.model;
+        if (a.api_key_env && !el.customApiKeyEnv.value) el.customApiKeyEnv.value = a.api_key_env;
+        if (a.name && !el.customApiName.value) el.customApiName.value = a.name;
+      }
+    }
+  }
+
   function renderAgentHeader() {
-    const mode = appState.agent.mode || "direct";
-    const model = appState.agent.model;
-    el.agentBadge.textContent = model ? (mode + " · " + model) : mode;
+    const entry = getActiveAgentEntry();
+    const kindOrMode = (entry && entry.kind) || appState.agent.kind || appState.agent.mode || "direct";
+    const model = (entry ? entry.model : appState.agent.model) || "";
+    el.agentBadge.textContent = model ? (kindOrMode + " · " + model) : kindOrMode;
+    el.agentBadge.title = entry ? (entry.name + (entry.program ? " (" + entry.program + ")" : (entry.api_url ? " (" + entry.api_url + ")" : ""))) : el.agentBadge.textContent;
     el.agentBusyBadge.style.display = appState.agent.busy ? "inline-flex" : "none";
     el.btnStop.disabled = !appState.agent.busy;
 
@@ -2625,7 +3049,234 @@ button.success:hover:not(:disabled) {
     el.btnApprovalAuto.classList.toggle("active", approval === "auto");
     el.btnApprovalAsk.classList.toggle("active", approval === "ask");
 
-    el.directHintBar.style.display = mode === "direct" ? "flex" : "none";
+    el.directHintBar.style.display = isDirectAgent() ? "flex" : "none";
+  }
+
+  function renderAgentSwitcher() {
+    const select = el.agentSelect;
+    if (!select) return;
+    const activeId = appState.activeAgentId || appState.agent.id || appState.agent.active_id || "direct";
+    const readyAgents = appState.agents.filter(function (a) {
+      return Boolean(a.installed) || a.id === activeId || a.kind === "direct";
+    });
+
+    select.innerHTML = "";
+    if (!readyAgents.length) {
+      const opt = document.createElement("option");
+      opt.value = activeId;
+      opt.textContent = appState.agent.name || (activeId === "direct" ? "Direct Commands" : activeId);
+      select.appendChild(opt);
+    } else {
+      for (let i = 0; i < readyAgents.length; i++) {
+        const a = readyAgents[i];
+        const opt = document.createElement("option");
+        opt.value = a.id;
+        opt.textContent = a.name || a.id;
+        select.appendChild(opt);
+      }
+    }
+
+    select.value = activeId;
+    if (select.value !== activeId && select.options.length > 0) {
+      select.selectedIndex = 0;
+    }
+    select.disabled = Boolean(appState.agentSwitching);
+  }
+
+  function renderAgentModal() {
+    const list = el.agentsDiscoveredList;
+    if (!list) return;
+    list.innerHTML = "";
+
+    if (!appState.agents.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-note";
+      empty.textContent = "No agents discovered yet. Click 'Rescan host' to scan PATH.";
+      list.appendChild(empty);
+      return;
+    }
+
+    const activeId = appState.activeAgentId || appState.agent.id || appState.agent.active_id || "direct";
+
+    for (let i = 0; i < appState.agents.length; i++) {
+      const a = appState.agents[i];
+      const isActive = a.id === activeId;
+      const card = document.createElement("div");
+      card.className = "agent-card" + (isActive ? " active" : "") + (a.installed ? "" : " missing");
+
+      const top = document.createElement("div");
+      top.className = "agent-card-top";
+
+      const title = document.createElement("div");
+      title.className = "agent-card-title";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "agent-card-name";
+      nameEl.textContent = a.name || a.id;
+      title.appendChild(nameEl);
+
+      const kindBadge = document.createElement("span");
+      kindBadge.className = "badge";
+      kindBadge.textContent = a.kind || "cli";
+      title.appendChild(kindBadge);
+
+      const loginInfo = loginBadgeInfo(a.login, a.installed);
+      const loginBadge = document.createElement("span");
+      loginBadge.className = loginInfo.cls;
+      loginBadge.textContent = loginInfo.text;
+      title.appendChild(loginBadge);
+
+      if (isActive) {
+        const activeBadge = document.createElement("span");
+        activeBadge.className = "badge accent";
+        activeBadge.textContent = "active";
+        title.appendChild(activeBadge);
+      }
+
+      top.appendChild(title);
+
+      if (a.installed) {
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        if (isActive) {
+          useBtn.textContent = "Active";
+          useBtn.disabled = true;
+        } else {
+          useBtn.className = "primary";
+          useBtn.textContent = "Use";
+          useBtn.disabled = Boolean(appState.agentSwitching);
+          useBtn.addEventListener("click", function () {
+            useBtn.disabled = true;
+            selectAgentPayload({ id: a.id }, { closeModal: true }).catch(function () {
+              useBtn.disabled = false;
+            });
+          });
+        }
+        top.appendChild(useBtn);
+      }
+
+      card.appendChild(top);
+
+      const meta = document.createElement("div");
+      meta.className = "agent-card-meta";
+      if (a.program) {
+        const argStr = Array.isArray(a.args) && a.args.length ? (" " + a.args.join(" ")) : "";
+        meta.textContent = a.program + argStr;
+      } else if (a.api_url) {
+        const parts = [a.api_url];
+        if (a.model) parts.push("model: " + a.model);
+        if (a.api_key_env) parts.push("key env: " + a.api_key_env);
+        meta.textContent = parts.join(" · ");
+      } else if (a.kind === "direct") {
+        meta.textContent = "Built-in direct /cmd engine command runner";
+      } else if (!a.installed) {
+        meta.textContent = "Not found on host PATH";
+      }
+      if (meta.textContent) {
+        card.appendChild(meta);
+      }
+
+      if (!a.installed && a.install_hint) {
+        const hint = document.createElement("div");
+        hint.className = "agent-install-hint";
+        hint.textContent = a.install_hint;
+        card.appendChild(hint);
+      }
+
+      list.appendChild(card);
+    }
+  }
+
+  function applyAgentsPayload(data) {
+    if (data && Array.isArray(data.agents)) {
+      appState.agents = data.agents;
+    }
+    if (data && data.active_id) {
+      appState.activeAgentId = data.active_id;
+    }
+    renderAgentSwitcher();
+    renderAgentHeader();
+    renderAgentModal();
+    if (!appState.chatMessages.length && appState.pendingApprovals.size === 0) {
+      renderAllChat();
+    }
+  }
+
+  async function fetchAgents() {
+    const data = await apiJson("/api/v1/agents");
+    applyAgentsPayload(data);
+    return data;
+  }
+
+  async function rescanAgents() {
+    setAgentModalError("");
+    el.btnAgentsRescan.disabled = true;
+    const prevText = el.btnAgentsRescan.textContent;
+    el.btnAgentsRescan.textContent = "Rescanning...";
+    try {
+      const data = await apiJson("/api/v1/agents/rescan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      applyAgentsPayload(data);
+      showToast("Host agents rescanned", "ok");
+      return data;
+    } catch (err) {
+      setAgentModalError("Rescan failed: " + err.message);
+      showToast("Rescan failed: " + err.message, "err");
+      throw err;
+    } finally {
+      el.btnAgentsRescan.disabled = false;
+      el.btnAgentsRescan.textContent = prevText;
+    }
+  }
+
+  async function selectAgentPayload(payload, opts) {
+    setAgentModalError("");
+    appState.agentSwitching = true;
+    renderAgentSwitcher();
+    try {
+      const data = await apiJson("/api/v1/agents/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (data && typeof data === "object") {
+        appState.agent = Object.assign({
+          mode: "direct",
+          model: "",
+          busy: false,
+          approval: appState.agent.approval || "auto"
+        }, data);
+      }
+      appState.activeAgentId = (data && (data.id || data.active_id)) || payload.id || appState.activeAgentId;
+      await fetchAgents().catch(function () {});
+      renderAgentHeader();
+      renderAgentSwitcher();
+      renderAgentModal();
+      if (!appState.chatMessages.length && appState.pendingApprovals.size === 0) {
+        renderAllChat();
+      }
+      if (opts && opts.closeModal) {
+        closeAgentModal();
+      }
+      const entry = getActiveAgentEntry();
+      const label = (entry && entry.name) || (data && data.name) || payload.name || payload.id;
+      showToast("Active host agent: " + label, "ok");
+      return data;
+    } catch (err) {
+      renderAgentSwitcher();
+      if (el.agentModal.classList.contains("open")) {
+        setAgentModalError("Could not switch agent: " + err.message);
+      }
+      showToast("Agent switch failed: " + err.message, "err");
+      throw err;
+    } finally {
+      appState.agentSwitching = false;
+      renderAgentSwitcher();
+      renderAgentModal();
+    }
   }
 
   function scrollChatToBottom() {
@@ -2639,10 +3290,18 @@ button.success:hover:not(:disabled) {
     if (!appState.chatMessages.length && appState.pendingApprovals.size === 0) {
       const welcome = document.createElement("div");
       welcome.className = "chat-welcome";
-      welcome.innerHTML =
-        "<strong>Host Agent Ready</strong><br>" +
-        "Describe a part to model, ask to inspect measurements, or in direct command mode run engine commands directly:" +
-        "<code>/cmd solid.box {\"length\":30,\"width\":20,\"height\":10}</code>";
+      if (isDirectAgent()) {
+        welcome.innerHTML =
+          "<strong>Host Agent Ready (Direct Mode)</strong><br>" +
+          "Run engine commands directly with <code>/cmd</code>, or switch to an installed AI agent above:" +
+          "<code>/cmd solid.box {\"length\":30,\"width\":20,\"height\":10}</code>";
+      } else {
+        const entry = getActiveAgentEntry();
+        const name = (entry && entry.name) || appState.agent.name || appState.agent.mode || "Host Agent";
+        welcome.innerHTML =
+          "<strong>" + escapeHtml(name) + " Ready</strong><br>" +
+          "Describe a part to model or ask to inspect measurements. All execution runs on the host machine.";
+      }
       el.chatMessages.appendChild(welcome);
       return;
     }
@@ -3033,6 +3692,25 @@ button.success:hover:not(:disabled) {
       renderAgentHeader();
       const msg = typeof data === "string" ? data : ((data && (data.error || data.message)) || "Agent error");
       pushChatItem({ kind: "error", text: msg });
+      return;
+    }
+
+    if (eventName === "agent_config") {
+      if (data && typeof data === "object") {
+        appState.agent = Object.assign({
+          mode: "direct",
+          model: "",
+          busy: false,
+          approval: appState.agent.approval || "auto"
+        }, data);
+        if (data.id || data.active_id) {
+          appState.activeAgentId = data.id || data.active_id;
+        }
+      }
+      renderAgentHeader();
+      renderAgentSwitcher();
+      renderAgentModal();
+      fetchAgents().catch(function () {});
     }
   }
 
@@ -3292,6 +3970,104 @@ button.success:hover:not(:disabled) {
       renderAgentHeader();
     });
 
+    el.agentSelect.addEventListener("change", function () {
+      const selectedId = el.agentSelect.value;
+      if (!selectedId || selectedId === appState.activeAgentId) return;
+      selectAgentPayload({ id: selectedId }).catch(function () {});
+    });
+
+    el.btnAgentConfig.addEventListener("click", openAgentModal);
+    el.btnAgentClose.addEventListener("click", closeAgentModal);
+    el.btnAgentFooterClose.addEventListener("click", closeAgentModal);
+    el.agentModal.addEventListener("click", function (ev) {
+      if (ev.target === el.agentModal) {
+        closeAgentModal();
+      }
+    });
+
+    el.btnAgentsRescan.addEventListener("click", function () {
+      rescanAgents().catch(function () {});
+    });
+
+    el.customCliForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      setAgentModalError("");
+      const program = el.customCliProgram.value.trim();
+      const name = el.customCliName.value.trim();
+      const argsRaw = el.customCliArgs.value;
+      if (!program) {
+        setAgentModalError("Program executable path or command name is required.");
+        return;
+      }
+      let args;
+      try {
+        args = parseCliArgs(argsRaw);
+      } catch (err) {
+        setAgentModalError(err.message);
+        return;
+      }
+      const payload = {
+        id: "custom_cli",
+        kind: "cli",
+        program: program,
+        args: args
+      };
+      if (name) {
+        payload.name = name;
+      }
+      el.btnCustomCliSubmit.disabled = true;
+      selectAgentPayload(payload, { closeModal: true })
+        .catch(function () {})
+        .finally(function () {
+          el.btnCustomCliSubmit.disabled = false;
+        });
+    });
+
+    el.customApiForm.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      setAgentModalError("");
+      const apiUrl = el.customApiUrl.value.trim();
+      const apiModel = el.customApiModel.value.trim();
+      const apiKeyEnv = el.customApiKeyEnv.value.trim();
+      const name = el.customApiName.value.trim();
+      if (!apiUrl) {
+        setAgentModalError("Base URL is required.");
+        return;
+      }
+      if (!apiModel) {
+        setAgentModalError("Model is required.");
+        return;
+      }
+      if (apiKeyEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) {
+        setAgentModalError("API Key Env Var must be a host environment variable name (letters, digits, underscores, e.g. OPENAI_API_KEY), never a raw API key.");
+        return;
+      }
+      const payload = {
+        id: "custom_api",
+        kind: "api",
+        api_url: apiUrl,
+        api_model: apiModel
+      };
+      if (name) {
+        payload.name = name;
+      }
+      if (apiKeyEnv) {
+        payload.api_key_env = apiKeyEnv;
+      }
+      el.btnCustomApiSubmit.disabled = true;
+      selectAgentPayload(payload, { closeModal: true })
+        .catch(function () {})
+        .finally(function () {
+          el.btnCustomApiSubmit.disabled = false;
+        });
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && el.agentModal.classList.contains("open")) {
+        closeAgentModal();
+      }
+    });
+
     el.btnTryDirect.addEventListener("click", function () {
       el.chatInput.value = '/cmd solid.box {"length":30,"width":20,"height":10}';
       el.chatInput.focus();
@@ -3316,6 +4092,7 @@ button.success:hover:not(:disabled) {
     try {
       await fetchState(false);
       await Promise.all([
+        fetchAgents().catch(function () {}),
         fetchChatHistory().catch(function () {}),
         refreshViewportData()
       ]);

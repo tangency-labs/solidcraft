@@ -2,6 +2,7 @@
 //! and host-side AI agent runner on one live `Session`.
 
 mod agent;
+mod discover;
 mod http;
 mod session;
 pub mod viewer;
@@ -709,6 +710,9 @@ fn dispatch_request(head: &http::RequestHead, body: &[u8], writer: &mut TcpStrea
             },
             Err(e) => write_json(writer, 400, "Bad Request", &json!({"error": e}), &meta).is_ok(),
         },
+        ("GET", "/api/v1/agents") => write_json(writer, 200, "OK", &shared.agent.list_agents(), &meta).is_ok(),
+        ("POST", "/api/v1/agents/rescan") => write_json(writer, 200, "OK", &shared.agent.rescan_agents(), &meta).is_ok(),
+        ("POST", "/api/v1/agents/select") => handle_agents_select(body, writer, shared, meta),
         ("GET", "/api/v1/chat/history") => {
             let history = shared.agent.history_json();
             write_json(writer, 200, "OK", &history, &meta).is_ok()
@@ -738,6 +742,9 @@ fn is_known_route(path: &str) -> bool {
             | "/api/v1/scene"
             | "/api/v1/snapshot"
             | "/api/v1/events"
+            | "/api/v1/agents"
+            | "/api/v1/agents/rescan"
+            | "/api/v1/agents/select"
             | "/api/v1/chat/history"
             | "/api/v1/chat"
             | "/api/v1/chat/stop"
@@ -749,8 +756,17 @@ fn is_known_route(path: &str) -> bool {
 
 fn allowed_methods(path: &str) -> &'static str {
     match path {
-        "/" | "/api/v1/health" | "/api/v1/state" | "/api/v1/scene" | "/api/v1/snapshot" | "/api/v1/events" | "/api/v1/chat/history" => "GET",
-        "/api/v1/chat" | "/api/v1/chat/stop" | "/api/v1/chat/approve" | "/api/v1/execute" => "POST",
+        "/"
+        | "/api/v1/health"
+        | "/api/v1/state"
+        | "/api/v1/scene"
+        | "/api/v1/snapshot"
+        | "/api/v1/events"
+        | "/api/v1/agents"
+        | "/api/v1/chat/history" => "GET",
+        "/api/v1/agents/rescan" | "/api/v1/agents/select" | "/api/v1/chat" | "/api/v1/chat/stop" | "/api/v1/chat/approve" | "/api/v1/execute" => {
+            "POST"
+        }
         "/mcp" => "POST, DELETE",
         _ => "",
     }
@@ -758,6 +774,18 @@ fn allowed_methods(path: &str) -> &'static str {
 
 fn parse_json_body(body: &[u8]) -> Result<Value, &'static str> {
     serde_json::from_slice(body).map_err(|_| "request body must be valid JSON")
+}
+
+fn handle_agents_select(body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
+    let payload = match parse_json_body(body) {
+        Ok(v) => v,
+        Err(msg) => return write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
+    };
+    match shared.agent.select_agent(&payload) {
+        Ok(status) => write_json(writer, 200, "OK", &status, &meta).is_ok(),
+        Err((409, msg)) => write_json(writer, 409, "Conflict", &json!({"error": msg}), &meta).is_ok(),
+        Err((_, msg)) => write_json(writer, 400, "Bad Request", &json!({"error": msg}), &meta).is_ok(),
+    }
 }
 
 fn handle_chat_post(body: &[u8], writer: &mut TcpStream, shared: &ServerShared, meta: ResponseMeta) -> bool {
