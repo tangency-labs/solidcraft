@@ -328,3 +328,253 @@ fn nested_repeated_subassembly_reports_canonical_paths_warnings_and_mass() {
     let g = &r["groups"][o_sub1["group"].as_u64().unwrap() as usize];
     near(num(&g["mass"]["mass_kg"]), 1000.0 * s.doc.density(&body) * 1e-6, 1e-9);
 }
+
+/// Build a closed B-rep body whose portable record decodes cleanly (`is_closed() == true`) but
+/// fails `solidcraft_kernel::measure_mass`, mirroring an invalid imported solid.
+fn unmeasurable_closed_body() -> solidcraft_kernel::Body {
+    let body = crate::cmd::view_pick::tests::body_without_solidcore_form();
+    assert!(!body.is_surface(), "body must still report as topologically closed");
+    assert!(solidcraft_kernel::measure_mass(&body).is_err(), "measure_mass must reject this body");
+    body
+}
+
+#[test]
+fn unmeasurable_body_is_skipped_with_warning_without_aborting_assembly() {
+    use std::sync::Arc;
+
+    let mut s = Session::default();
+    let (_, occ_partner, partner_body) = part(&mut s, "Partner", [10.0, 10.0, 10.0], "Aluminum");
+    let (_, occ_valid, valid_body) = part(&mut s, "Valid", [10.0, 20.0, 30.0], "Steel");
+
+    // Inject an unmeasurable closed body alongside the valid Steel box in `Valid`.
+    let broken = unmeasurable_closed_body();
+    let last = s.model.results.last_mut().expect("valid box feature result");
+    let mut next = (*last.state).clone();
+    let broken_mb = solidcraft_doc::ModelBody::new("BrokenBox".into(), broken, last.id);
+    assert!(broken_mb.is_closed(), "injected test body must report as closed");
+    next.bodies.push(broken_mb);
+    last.state = Arc::new(next);
+
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+
+    let o_valid = occurrence(&r, occ_valid);
+    assert_eq!(o_valid["open_bodies_skipped"], 1, "{o_valid}");
+    let valid_bodies = o_valid["bodies"].as_array().unwrap();
+    assert_eq!(valid_bodies.len(), 2, "{o_valid}");
+    let broken_entry = valid_bodies.iter().find(|b| b["name"] == "BrokenBox").expect("BrokenBox entry");
+    assert_eq!(broken_entry["closed"], false);
+    assert!(broken_entry["volume_mm3"].is_null());
+    assert!(broken_entry["mass_kg"].is_null());
+
+    // Valid body's mass, centre of mass and inertia are unaffected by its unmeasurable sibling.
+    let m_valid = 6000.0 * s.doc.density(&valid_body) * 1e-6;
+    near(num(&o_valid["mass"]["mass_kg"]), m_valid, 1e-9);
+    for (k, c) in [5.0, 10.0, 15.0].iter().enumerate() {
+        near(num(&o_valid["mass"]["center_of_mass_mm"][k]), *c, 1e-9);
+    }
+    diag(&tensor(&o_valid["mass"]["inertia_world_kg_mm2"]), box_inertia(m_valid, [10.0, 20.0, 30.0]), 1e-9);
+
+    // Other occurrences remain completely accurate.
+    let o_partner = occurrence(&r, occ_partner);
+    let m_partner = 1000.0 * s.doc.density(&partner_body) * 1e-6;
+    near(num(&o_partner["mass"]["mass_kg"]), m_partner, 1e-9);
+    diag(&tensor(&o_partner["mass"]["inertia_world_kg_mm2"]), box_inertia(m_partner, [10.0, 10.0, 10.0]), 1e-9);
+
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(
+        warnings.iter().any(|w| w.contains("`BrokenBox`") && w.contains("could not be measured")),
+        "expected a warning naming BrokenBox and failure reason, got: {warnings:?}"
+    );
+}
+
+/// Every entry of `actual` within `rel` of `expected`'s largest entry.
+fn tensors_near(actual: &Tensor, expected: &Tensor, rel: f64) {
+    let scale = expected.iter().flatten().fold(0.0f64, |a, b| a.max(b.abs()));
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((actual[i][j] - expected[i][j]).abs() <= rel * scale, "[{i}][{j}]: {actual:?} != {expected:?}");
+        }
+    }
+}
+
+/// `inertia` of `mass` about its centre, taken about the point `d` from it: I + m (|d|² E − d dᵀ).
+fn about_point(inertia: &Tensor, mass: f64, d: [f64; 3]) -> Tensor {
+    let d2 = d.iter().map(|x| x * x).sum::<f64>();
+    let mut out = *inertia;
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] += mass * (if i == j { d2 } else { 0.0 } - d[i] * d[j]);
+        }
+    }
+    out
+}
+
+/// A closed mesh body (a cube of 5e-5 mm) so small that its mesh encloses less than the 1e-12 mm³
+/// an inertia is worked out from: it measures as a closed solid of tiny mass, but
+/// `solidcraft_io::mass_properties` finds no usable closed mesh for it (inertia unknown).
+fn tiny_mesh_body(corner: Vec3) -> solidcraft_kernel::Body {
+    let e = 5e-5;
+    let p = |x: f64, y: f64, z: f64| corner + Vec3::new(x * e, y * e, z * e);
+    let positions = [
+        p(0.0, 0.0, 0.0),
+        p(1.0, 0.0, 0.0),
+        p(1.0, 1.0, 0.0),
+        p(0.0, 1.0, 0.0),
+        p(0.0, 0.0, 1.0),
+        p(1.0, 0.0, 1.0),
+        p(1.0, 1.0, 1.0),
+        p(0.0, 1.0, 1.0),
+    ];
+    let triangles: [[u32; 3]; 12] =
+        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    solidcraft_kernel::mesh_body(&positions, &triangles).expect("a closed cube mesh")
+}
+
+/// Adds `body` to the model as one of the bodies of the last feature's component.
+fn inject(s: &mut Session, name: &str, body: solidcraft_kernel::Body) {
+    let last = s.model.results.last_mut().expect("last feature result");
+    let mut next = (*last.state).clone();
+    let injected = solidcraft_doc::ModelBody::new(name.into(), body, last.id);
+    assert!(injected.is_closed(), "injected test body must report as closed");
+    next.bodies.push(injected);
+    last.state = std::sync::Arc::new(next);
+}
+
+#[test]
+fn a_body_of_unknown_inertia_keeps_inertia_null_and_reports_the_partial_tensor_of_the_others() {
+    use crate::schema::mass_properties::AssemblyMassResult;
+    use crate::schema::output_schema_for;
+    use crate::schema::tests::conforms;
+
+    let mut s = Session::default();
+    let (_, occ_partner, partner_body) = part(&mut s, "Partner", [10.0, 10.0, 10.0], "Aluminum");
+    let (_, occ_valid, valid_body) = part(&mut s, "Valid", [10.0, 20.0, 30.0], "Steel");
+    inject(&mut s, "TinyShell", tiny_mesh_body(Vec3::ZERO));
+
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    let schema = output_schema_for::<AssemblyMassResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r} doesn't match {}", schema.as_value());
+
+    // The occurrence: `inertia` stays null, as before; the tiny body is closed and counts in the mass.
+    let o = occurrence(&r, occ_valid);
+    assert_eq!(o["open_bodies_skipped"], 0, "{o}");
+    assert_eq!(o["inertia_omitted_bodies"], json!(["TinyShell"]), "{o}");
+    let mass = &o["mass"];
+    assert!(mass["inertia_world_kg_mm2"].is_null(), "{mass}");
+    assert!(mass["inertia_local_kg_mm2"].is_null(), "{mass}");
+    let m_valid = 6000.0 * s.doc.density(&valid_body) * 1e-6;
+    near(num(&mass["mass_kg"]), m_valid, 1e-9);
+    // The partial tensor is the box's own, about the occurrence's centre of mass (the tiny body
+    // weighs nothing next to it): the closed form of a 10 x 20 x 30 box.
+    let box_tensor = box_inertia(m_valid, [10.0, 20.0, 30.0]);
+    diag(&tensor(&mass["partial_inertia_world_kg_mm2"]), box_tensor, 1e-9);
+    diag(&tensor(&mass["partial_inertia_local_kg_mm2"]), box_tensor, 1e-9);
+
+    // Its rigid group (this occurrence alone) says the same, and names the body.
+    let g = &r["groups"][o["group"].as_u64().unwrap_or(0) as usize];
+    assert_eq!(g["occurrences"], json!([occ_valid]));
+    assert_eq!(g["inertia_omitted_bodies"], json!(["TinyShell"]), "{g}");
+    assert!(g["mass"]["inertia_world_kg_mm2"].is_null());
+    diag(&tensor(&g["mass"]["partial_inertia_world_kg_mm2"]), box_tensor, 1e-9);
+
+    // The per-body warning names the body.
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("body `TinyShell`") && w.contains("inertia")), "{warnings:?}");
+
+    // Another occurrence is untouched: complete tensor, nothing partial, nothing omitted.
+    let partner = occurrence(&r, occ_partner);
+    assert!(partner.get("inertia_omitted_bodies").is_none(), "{partner}");
+    assert!(partner["mass"].get("partial_inertia_world_kg_mm2").is_none(), "{partner}");
+    assert!(partner["mass"].get("partial_inertia_local_kg_mm2").is_none(), "{partner}");
+    let m_partner = 1000.0 * s.doc.density(&partner_body) * 1e-6;
+    diag(&tensor(&partner["mass"]["inertia_world_kg_mm2"]), box_inertia(m_partner, [10.0, 10.0, 10.0]), 1e-9);
+}
+
+#[test]
+fn a_rigid_groups_partial_tensor_is_about_the_centre_of_all_its_closed_bodies() {
+    let mut s = Session::default();
+    // The assembly holds a 10 mm cube; the nested Inner (no joint places it, so it moves with its
+    // parent: one rigid group) holds a 10 x 20 x 30 box at x = 100 and a body of unknown inertia.
+    let outer = run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let cube = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap_or_default();
+    run(&mut s, "material.assign", json!({"bodies": [cube], "material": "Steel"}));
+    let inner = run(&mut s, "component.create", json!({"name": "Inner", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [100, 0, 0]}));
+    let block = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap_or_default();
+    run(&mut s, "material.assign", json!({"bodies": [block], "material": "Steel"}));
+    inject(&mut s, "TinyShell", tiny_mesh_body(Vec3::new(100.0, 0.0, 0.0)));
+    let (occ_outer, occ_inner) = (outer["occurrence"].as_u64().unwrap_or(0), inner["occurrence"].as_u64().unwrap_or(0));
+
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    let (o_outer, o_inner) = (occurrence(&r, occ_outer), occurrence(&r, occ_inner));
+    assert_eq!(o_outer["group"], o_inner["group"]);
+    assert!(o_outer.get("inertia_omitted_bodies").is_none(), "{o_outer}");
+    assert!(!o_outer["mass"]["inertia_world_kg_mm2"].is_null());
+    assert_eq!(o_inner["inertia_omitted_bodies"], json!(["TinyShell"]), "{o_inner}");
+    assert!(o_inner["mass"]["inertia_world_kg_mm2"].is_null());
+
+    let g = &r["groups"][o_outer["group"].as_u64().unwrap_or(0) as usize];
+    assert_eq!(g["inertia_omitted_bodies"], json!(["TinyShell"]), "{g}");
+    assert!(g["mass"]["inertia_world_kg_mm2"].is_null(), "the group's own inertia stays unknown: {g}");
+    let (m1, m2) = (1000.0 * s.doc.density(&cube) * 1e-6, 6000.0 * s.doc.density(&block) * 1e-6);
+    let (c1, c2) = ([5.0, 5.0, 5.0], [105.0, 10.0, 15.0]);
+    let m = m1 + m2;
+    let centre: Vec<f64> = (0..3).map(|k| (m1 * c1[k] + m2 * c2[k]) / m).collect();
+    for (k, c) in centre.iter().enumerate() {
+        near(num(&g["mass"]["center_of_mass_mm"][k]), *c, 1e-9);
+    }
+    let own = |mass: f64, size: [f64; 3]| -> Tensor {
+        let d = box_inertia(mass, size);
+        [[d[0], 0.0, 0.0], [0.0, d[1], 0.0], [0.0, 0.0, d[2]]]
+    };
+    let to = |c: [f64; 3]| [c[0] - centre[0], c[1] - centre[1], c[2] - centre[2]];
+    let a = about_point(&own(m1, [10.0, 10.0, 10.0]), m1, to(c1));
+    let b = about_point(&own(m2, [10.0, 20.0, 30.0]), m2, to(c2));
+    let expected: Tensor = std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] + b[i][j]));
+    tensors_near(&tensor(&g["mass"]["partial_inertia_world_kg_mm2"]), &expected, 1e-9);
+    tensors_near(&tensor(&g["mass"]["partial_inertia_local_kg_mm2"]), &expected, 1e-9);
+}
+
+#[test]
+fn the_partial_tensor_is_about_the_full_centre_so_the_omitted_terms_complete_it() {
+    let unit: Tensor = [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]];
+    let known = MassBody { mass: 2.0, center: Vec3::ZERO, inertia: Some(unit) };
+    let unknown = MassBody { mass: 2.0, center: Vec3::new(100.0, 0.0, 0.0), inertia: None };
+    let all = MassBody::combine(&[known, unknown]).unwrap_or_else(|| panic!("positive mass"));
+    assert_eq!(all.inertia, None);
+    near(all.center.x, 50.0, 1e-12);
+    // Taken about the full centre, 50 mm from the known part: m d² more on yy and zz.
+    let partial = super::known_inertia_about(&[known, unknown], all.center).unwrap_or_else(|| panic!("a known part"));
+    tensors_near(&partial, &[[1.0, 0.0, 0.0], [0.0, 2.0 + 2.0 * 2500.0, 0.0], [0.0, 0.0, 3.0 + 2.0 * 2500.0]], 1e-12);
+    // About the known part's own centre it is its own tensor (that point is not the one used).
+    let own = super::known_inertia_about(&[known, unknown], known.center).unwrap_or_else(|| panic!("a known part"));
+    tensors_near(&own, &unit, 1e-12);
+    // The full tensor, had the other part's been known, is the partial plus that part's terms about the same point.
+    let known_later = MassBody { inertia: Some(unit), ..unknown };
+    let full = MassBody::combine(&[known, known_later]).and_then(|t| t.inertia).unwrap_or_else(|| panic!("combines"));
+    let rest = super::known_inertia_about(&[known_later], all.center).unwrap_or_else(|| panic!("a known part"));
+    let summed: Tensor = std::array::from_fn(|i| std::array::from_fn(|j| partial[i][j] + rest[i][j]));
+    tensors_near(&summed, &full, 1e-12);
+    // Nothing known, nothing partial.
+    assert_eq!(super::known_inertia_about(&[unknown], Vec3::ZERO), None);
+    assert_eq!(super::known_inertia_about(&[], Vec3::ZERO), None);
+}
+
+#[test]
+fn replies_are_unchanged_when_every_body_has_an_inertia() {
+    let mut s = Session::default();
+    let (_, occ, _) = part(&mut s, "Block", [10.0, 20.0, 30.0], "Steel");
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(keys(&r), ["groups", "occurrences"]);
+    let o = occurrence(&r, occ);
+    assert_eq!(keys(o), ["bodies", "component", "fixed", "frame", "group", "mass", "name", "occurrence", "open_bodies_skipped", "path"]);
+    assert_eq!(keys(&o["mass"]), ["center_of_mass_local_mm", "center_of_mass_mm", "inertia_local_kg_mm2", "inertia_world_kg_mm2", "mass_kg"]);
+    let g = &r["groups"][o["group"].as_u64().unwrap_or(0) as usize];
+    assert_eq!(keys(g), ["fixed", "frame", "frame_occurrence", "group", "mass", "occurrences"]);
+}

@@ -122,47 +122,35 @@ struct Iges {
 
 /// Split parameter text into fields at `delim`, stopping at `rdelim`; Hollerith strings (`nH…`)
 /// may contain either.
-fn tokens(s: &str, delim: char, rdelim: char) -> Vec<String> {
-    let chars: Vec<char> = s.chars().collect();
+fn tokens(mut input: &[u8], delim: u8, rdelim: u8, decode: &dyn Fn(&[u8]) -> String) -> Vec<String> {
+    let separator = |b: &u8| *b == delim || *b == rdelim;
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == delim || c == rdelim {
-            out.push(cur.trim().to_string());
-            cur.clear();
-            if c == rdelim {
-                return out;
+    while !input.is_empty() {
+        let end = input.iter().position(separator).unwrap_or(input.len());
+        let field = &input[..end];
+        // Only the length prefix is syntax. A name can contain separators and span cards.
+        let counted = field.iter().position(|b| matches!(b, b'H' | b'h')).and_then(|h| {
+            let digits = field[..h].trim_ascii();
+            if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                return None;
             }
-            i += 1;
-            continue;
+            let n = std::str::from_utf8(digits).ok()?.parse::<usize>().ok()?;
+            Some((h + 1, n))
+        });
+        let end = if let Some((start, n)) = counted {
+            let after = start.saturating_add(n).min(input.len());
+            out.push(decode(&input[start..after]));
+            after + input[after..].iter().position(separator).unwrap_or(input.len() - after)
+        } else {
+            if end < input.len() || !field.trim_ascii().is_empty() {
+                out.push(decode(field.trim_ascii()));
+            }
+            end
+        };
+        if input.get(end) != Some(&delim) {
+            break;
         }
-        if (c == 'H' || c == 'h') && !cur.trim().is_empty() && cur.trim().chars().all(|d| d.is_ascii_digit()) {
-            let n: usize = cur.trim().parse().unwrap_or(0).min(chars.len());
-            let start = i + 1;
-            let end = (start + n).min(chars.len());
-            cur = chars.get(start..end).map(|x| x.iter().collect::<String>()).unwrap_or_default();
-            out.push(cur.clone());
-            cur.clear();
-            i = end;
-            // Skip to the next delimiter.
-            while i < chars.len() && chars[i] != delim && chars[i] != rdelim {
-                i += 1;
-            }
-            if i < chars.len() {
-                if chars[i] == rdelim {
-                    return out;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        cur.push(c);
-        i += 1;
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
+        input = &input[end + 1..];
     }
     out
 }
@@ -186,25 +174,20 @@ fn int(s: &str) -> Option<i64> {
 /// The global section's parameter and record delimiters (`,` and `;` unless it names others) and
 /// its fields from field 3 on (field k, 1-based, is `[k - 3]`), from its text (columns 1–72 of
 /// its lines run on).
-fn global_fields(g: &str) -> (char, char, Vec<String>) {
-    let gc: Vec<char> = g.chars().collect();
-    let (mut delim, mut rdelim, mut pos) = (',', ';', 0usize);
-    if gc.len() >= 3 && gc[0] == '1' && (gc[1] == 'H' || gc[1] == 'h') {
-        delim = gc[2];
-        pos = 3;
+fn global_fields(mut g: &[u8], decode: &dyn Fn(&[u8]) -> String) -> (u8, u8, Vec<String>) {
+    fn delimiter(input: &mut &[u8], default: u8) -> u8 {
+        if let [b'1', b'H' | b'h', value, rest @ ..] = *input {
+            *input = rest;
+            *value
+        } else {
+            default
+        }
     }
-    if gc.get(pos) == Some(&delim) {
-        pos += 1;
-    }
-    if gc.len() >= pos + 3 && gc[pos] == '1' && (gc[pos + 1] == 'H' || gc[pos + 1] == 'h') {
-        rdelim = gc[pos + 2];
-        pos += 3;
-    }
-    if gc.get(pos) == Some(&delim) {
-        pos += 1;
-    }
-    let rest: String = gc.get(pos..).map(|x| x.iter().collect()).unwrap_or_default();
-    (delim, rdelim, tokens(&rest, delim, rdelim))
+    let delim = delimiter(&mut g, b',');
+    g = g.strip_prefix(&[delim]).unwrap_or(g);
+    let rdelim = delimiter(&mut g, b';');
+    g = g.strip_prefix(&[delim]).unwrap_or(g);
+    (delim, rdelim, tokens(g, delim, rdelim, decode))
 }
 
 /// The global section's native system ID (field 5) as the restated STEP header names it: ASCII
@@ -219,52 +202,50 @@ fn header_system(native: &str) -> String {
 /// space, trimmed. Only the global section's lines (`G` in column 73, up to the terminate line)
 /// are read, so the text may be those lines alone. Empty when the file does not say.
 pub fn iges_native_system(text: &str) -> String {
-    let mut g = String::new();
-    for raw in text.lines() {
-        let chars: Vec<char> = raw.trim_end_matches(['\r', '\n']).chars().collect();
-        match chars.get(72) {
-            Some('G') => g.extend(chars.iter().take(72)),
-            Some('T') => break,
+    iges_native_system_bytes(text.as_bytes(), &utf8_field)
+}
+
+fn utf8_field(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Read the producer from raw cards, decoding text only after the byte-counted fields are split.
+pub fn iges_native_system_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> String {
+    let mut g = Vec::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        match line.get(72) {
+            Some(b'G') => g.extend_from_slice(&line[..72]),
+            Some(b'T') => break,
             _ => {}
         }
     }
-    let (_, _, gf) = global_fields(&g);
+    let (_, _, gf) = global_fields(&g, decode);
     header_system(gf.get(2).map_or("", |s| s.trim())).trim().to_string()
 }
 
-fn parse(text: &str) -> R<Iges> {
-    let mut g = String::new();
-    let mut d_lines: Vec<String> = Vec::new();
-    let mut p_lines: HashMap<usize, String> = HashMap::new();
-    for raw in text.lines() {
-        let line = raw.trim_end_matches(['\r', '\n']);
-        if line.trim().is_empty() {
-            continue;
-        }
-        let chars: Vec<char> = line.chars().collect();
-        if chars.len() < 73 {
-            continue;
-        }
-        let sect = chars[72];
-        let body = |a: usize, b: usize| chars.get(a..b.min(chars.len())).map(|x| x.iter().collect::<String>()).unwrap_or_default();
-        match sect {
-            'S' => {}
-            'G' => g.push_str(&body(0, 72)),
-            'D' => d_lines.push(body(0, 72)),
-            'P' => {
-                let seq: usize = body(73, 80).trim().parse().unwrap_or(0);
-                p_lines.insert(seq, body(0, 64));
+fn parse(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> R<Iges> {
+    let mut g = Vec::new();
+    let mut d_lines = Vec::new();
+    let mut p_lines = HashMap::new();
+    for line in bytes.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match line.get(72) {
+            Some(b'G') => g.extend_from_slice(&line[..72]),
+            Some(b'D') => d_lines.push(&line[..72]),
+            Some(b'P') => {
+                let seq = std::str::from_utf8(&line[73..80.min(line.len())]).ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+                p_lines.insert(seq, &line[..64]);
             }
-            'T' => break,
-            'C' => return Err("compressed IGES is not supported".into()),
-            'B' => return Err("binary IGES is not supported".into()),
+            Some(b'T') => break,
+            Some(b'C') => return Err("compressed IGES is not supported".into()),
+            Some(b'B') => return Err("binary IGES is not supported".into()),
             _ => {}
         }
         if d_lines.len() > 2 * MAX_ENTITIES {
             return Err("too many entities".into());
         }
     }
-    let (delim, rdelim, gf) = global_fields(&g);
+    let (delim, rdelim, gf) = global_fields(&g, decode);
     // Field k (1-based) is gf[k - 3].
     let field = |k: usize| gf.get(k.wrapping_sub(3)).map(String::as_str).unwrap_or("");
     let unit = match int(field(14)).unwrap_or(2) {
@@ -293,15 +274,15 @@ fn parse(text: &str) -> R<Iges> {
     let mut des = HashMap::new();
     for (k, pair) in d_lines.chunks(2).enumerate() {
         let [a, b] = pair else { break };
-        let f = |s: &str, i: usize| s.chars().skip(i * 8).take(8).collect::<String>();
+        let number = |card: &[u8], i: usize| std::str::from_utf8(&card[i * 8..i * 8 + 8]).ok().and_then(int).unwrap_or(0);
         let de = De {
-            typ: int(&f(a, 0)).unwrap_or(0),
-            pd: int(&f(a, 1)).unwrap_or(0).max(0) as usize,
-            xform: int(&f(a, 6)).unwrap_or(0),
-            color: int(&f(b, 2)).unwrap_or(0),
-            lines: int(&f(b, 3)).unwrap_or(0).clamp(0, 1_000_000) as usize,
-            form: int(&f(b, 4)).unwrap_or(0),
-            label: f(b, 7).trim().to_string(),
+            typ: number(a, 0),
+            pd: number(a, 1).max(0) as usize,
+            xform: number(a, 6),
+            color: number(b, 2),
+            lines: number(b, 3).clamp(0, 1_000_000) as usize,
+            form: number(b, 4),
+            label: decode(b[56..64].trim_ascii()),
         };
         des.insert(2 * k + 1, de);
     }
@@ -316,15 +297,15 @@ fn parse(text: &str) -> R<Iges> {
         if lines_used > max_lines {
             return Err("the file's parameter data is too large".into());
         }
-        let mut s = String::new();
+        let mut s = Vec::new();
         for l in de.pd..de.pd.saturating_add(de.lines.max(1)) {
             // Columns 1–64 run on (a long string may continue on the next line).
             match p_lines.get(&l) {
-                Some(x) => s.push_str(&format!("{x:<64}")),
+                Some(x) => s.extend_from_slice(x),
                 None => break,
             }
         }
-        let t = tokens(&s, delim, rdelim);
+        let t = tokens(&s, delim, rdelim, decode);
         params.insert(*seq, t);
     }
     if des.is_empty() {
@@ -1359,18 +1340,23 @@ fn write_shell(o: &mut Out, sw: &Sewer, faces: &[FaceB], styles: &mut Vec<(u64, 
 /// This was the one importer stage outside every panic guard, so a panic here reached the CLI
 /// and the wasm build, where nothing catches it.
 pub fn iges_to_step(text: &str) -> std::result::Result<(String, Vec<String>), String> {
+    iges_to_step_bytes(text.as_bytes(), &utf8_field)
+}
+
+/// Restate raw IGES cards as STEP. The caller supplies the file's text decoder for field values.
+pub fn iges_to_step_bytes(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> R<(String, Vec<String>)> {
     let _span = solidcraft_profile::span("import", "iges.to_step");
-    crate::guard("IGES import", || translate(text).map_err(crate::KernelError::Invalid)).map_err(|e| match e {
+    crate::guard("IGES import", || translate(bytes, decode).map_err(crate::KernelError::Invalid)).map_err(|e| match e {
         crate::KernelError::Invalid(m) => m,
         other => other.to_string(),
     })
 }
 
-fn translate(text: &str) -> std::result::Result<(String, Vec<String>), String> {
-    if text.len() > max_bytes() {
+fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Result<(String, Vec<String>), String> {
+    if bytes.len() > max_bytes() {
         return Err("IGES file too large".into());
     }
-    let f = solidcraft_profile::scope("import", "iges.parse", || parse(text))?;
+    let f = solidcraft_profile::scope("import", "iges.parse", || parse(bytes, decode))?;
     let tol = (f.resolution * f.unit).clamp(1e-6, 0.05).max(1e-5);
     let mut t = Tr {
         f: &f,

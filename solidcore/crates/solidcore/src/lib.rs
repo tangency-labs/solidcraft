@@ -36,7 +36,7 @@
 //! Foundation: [`math`], [`error`], [`kernel`], [`limits`], [`topology`], [`geom`]. Algorithm layers (filled
 //! in as units are ported, see `plan/modules.toml`): [`nurbs`], [`curve`],
 //! [`surface`], [`intersect`], [`boolean`], [`blend`], [`offset`], [`heal`], [`mass`],
-//! [`query`], [`sweep`], [`primitive`].
+//! [`query`], [`sweep`], [`primitive`]; [`dogbone`], the reliefs a router cuts into inside corners.
 #![forbid(unsafe_code)]
 
 pub mod error;
@@ -48,25 +48,35 @@ pub mod topology;
 
 pub mod blend;
 pub mod boolean;
+pub mod cam;
 pub mod cell_grid;
 pub mod curve;
+pub mod deform;
 pub mod develop;
+pub mod dogbone;
 pub mod eval;
+pub mod faceted_exchange;
+pub mod finger_joint;
+pub mod gap_wedge;
 pub mod geom;
 pub mod heal;
 pub mod hlr;
 pub mod intersect;
+pub mod line_split;
 pub mod mass;
 pub mod mesh_reduce;
 pub mod nurbs;
 pub mod offset;
+pub mod plate_contact;
 pub mod primitive;
 pub mod prism;
 pub mod profile;
 pub mod query;
 pub mod surface;
 pub mod sweep;
+pub mod tab_slot;
 pub mod teeth;
+pub mod vertex_chamfer;
 pub mod weld_symbol;
 
 pub use error::EntityRef;

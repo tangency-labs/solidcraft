@@ -66,7 +66,7 @@ impl ImportCache {
     }
 
     /// Exact source bytes, file name (which affects component names and format detection),
-    /// and import options, plus the same producer identity as the saved-design cache.
+    /// and import options, plus the saved-design cache's producer and kernel identity.
     pub fn key(bytes: &[u8], file: &str, options: &Value) -> String {
         digest(
             json!([digest(bytes), Path::new(file).file_name().map(|f| f.to_string_lossy()), options, native_cache::identity()])
