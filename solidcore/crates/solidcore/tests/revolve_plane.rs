@@ -8,7 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
 use solidcore::geom::revolve_plane::{
-    Extremum, Frame, ProfileSeg, StopPlane, SweepToPlane, sweep_end_cap_faces, sweep_to_plane,
+    sweep_end_cap_faces, sweep_to_plane, Extremum, Frame, ProfileSeg, StopPlane, SweepToPlane,
 };
 
 const CLOSE: f64 = 1e-12;
