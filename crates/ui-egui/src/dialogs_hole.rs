@@ -22,12 +22,22 @@ pub(crate) enum Dim {
     ThreadDepth,
     Diameter,
     TipAngle,
+    /// The far-side seat's sizes (#17908), at the bottom: its depth or angle, then its diameter
+    /// across the face the hole comes out of.
+    FarDepth,
+    FarAngle,
+    FarDiameter,
 }
 
 impl Dim {
-    /// The field's name, as the rows had it (scenarios find `dialog:<name>`).
+    /// The field's name, as the rows had it (scenarios find `dialog:<name>`). `kind` is the
+    /// Hole Type for the near-side sizes, and the Far Side choice for the far ones.
     pub(crate) fn label(self, kind: usize) -> &'static str {
         match self {
+            Dim::FarDiameter if kind == 2 => "ui.hole_far_cs_diameter",
+            Dim::FarDiameter => "ui.hole_far_cb_diameter",
+            Dim::FarDepth => "ui.hole_far_cb_depth",
+            Dim::FarAngle => "ui.hole_far_cs_angle",
             Dim::TopDiameter if kind == 2 => "Countersink Ø",
             Dim::TopDiameter => "Counterbore Ø",
             Dim::CbDepth => "Counterbore depth",
@@ -182,6 +192,14 @@ pub(crate) fn clearance_rows(ui: &mut egui::Ui, opts: &mut HoleOpts) -> bool {
     enter
 }
 
+/// Whether the Hole window offers a far-side seat (#17908): for a hole that comes out of the part
+/// (Through All, To Object), and for one that already has a seat, such as a hole whose depth ends
+/// on its far face, so an edit keeps that seat. The engine refuses a seat on a hole that doesn't
+/// come out.
+pub(crate) fn far_side_offered(opts: &HoleOpts, to_object: bool) -> bool {
+    opts.all || to_object || opts.far != 0
+}
+
 /// The sizes a hole of type `kind` takes, top to bottom: a depth unless it goes through all or
 /// to an object, a diameter unless tapped or a clearance hole, and a tip angle for an angled
 /// bottom independently of the entry recess.
@@ -202,6 +220,14 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
     }
     if opts.angled && !opts.all {
         v.push(Dim::TipAngle);
+    }
+    // The far-side seat, where a hole that comes out of the part comes out (#17908).
+    if far_side_offered(opts, to_object) {
+        match opts.far {
+            1 => v.extend([Dim::FarDepth, Dim::FarDiameter]),
+            2 => v.extend([Dim::FarAngle, Dim::FarDiameter]),
+            _ => {}
+        }
     }
     v
 }
@@ -249,6 +275,11 @@ struct Section {
     /// Half the countersink's and the tip's angles (radians).
     cs_half: f32,
     tip_half: f32,
+    /// The far-side seat (#17908): 0 none, 1 counterbore, 2 countersink; the bore's diameter over
+    /// the seat's, and half the far countersink's angle (radians).
+    far: usize,
+    far_ratio: f32,
+    far_half: f32,
 }
 
 /// A choice in one of the dialog's dropdowns, which [`preview`] applies to a copy of the form.
@@ -310,9 +341,19 @@ fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, ev
         _ if kind != 0 => 0.55,
         _ => 1.0,
     };
+    // A far seat is only sent for a hole that comes out of the part; drawn, the hole then runs
+    // through the block to it.
+    let far = if far_side_offered(opts, to_object) { opts.far } else { 0 };
+    let far_ratio = match (bore, len(opts.far_diameter.as_str())) {
+        (Some(d), Some(f)) => (d / f).clamp(0.3, 0.8) as f32,
+        _ => 0.55,
+    };
     let section = Section {
+        far,
+        far_ratio,
+        far_half: angle(opts.far_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4) as f32,
         kind,
-        through: opts.all,
+        through: opts.all || far != 0,
         to_object,
         angled: opts.angled,
         tapped: opts.tapped,
@@ -379,6 +420,16 @@ pub(crate) fn rows(
     }
     if dims.contains(&Dim::TipAngle) {
         fields.push((Dim::TipAngle.label(kind), &mut opts.tip_angle));
+    }
+    let far = opts.far;
+    if dims.contains(&Dim::FarDepth) {
+        fields.push((Dim::FarDepth.label(far), &mut opts.far_depth));
+    }
+    if dims.contains(&Dim::FarAngle) {
+        fields.push((Dim::FarAngle.label(far), &mut opts.far_angle));
+    }
+    if dims.contains(&Dim::FarDiameter) {
+        fields.push((Dim::FarDiameter.label(far), &mut opts.far_diameter));
     }
     crate::ui_kit::figure_rows(ui, "hole section", &mut fields, |painter, pic, slots| {
         let slots: Vec<(Dim, Rect, bool)> = dims.iter().zip(slots).map(|(d, s): (&Dim, &FigureSlot)| (*d, s.rect, s.hot)).collect();
@@ -459,9 +510,17 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     let cx = pic.left() + pic.width() * 0.40;
     let wide = pic.width() * 0.20;
     let (left, right) = (pic.left() + pic.width() * 0.04, pic.left() + pic.width() * 0.68);
-    let bottom = pic.bottom() - 3.0;
+    // A far seat's diameter is dimensioned under the block, as the near seat's is over it.
+    let bottom = y_of(Dim::FarDiameter).map_or(pic.bottom() - 3.0, |y| y - 14.0).min(pic.bottom() - 3.0);
     let top_r = wide;
     let bore_r = if s.kind == 0 { wide * 0.55 } else { wide * s.ratio };
+    // The far seat (#17908): its rim on the bottom face, and where it meets the bore.
+    let far_r = (bore_r / s.far_ratio.max(0.3)).min(wide * 1.1);
+    let far_step = match s.far {
+        1 => y_of(Dim::FarDepth).map_or(bottom - 16.0, |y| y - 9.0).min(bottom - 12.0),
+        2 => bottom - ((far_r - bore_r) / s.far_half.tan().max(0.2)).clamp(6.0, 28.0),
+        _ => bottom,
+    };
     // Down: the top face, the counterbore's floor or the countersink's end, the bore's bottom.
     let top = y_of(Dim::TopDiameter).map_or(pic.top() + 14.0, |y| y + 14.0);
     let step = match s.kind {
@@ -497,8 +556,15 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     if s.through
         && let Some(last) = half.last_mut()
     {
-        last.1 = bottom + 1.0;
+        last.1 = if s.far == 0 { bottom + 1.0 } else { far_step };
     }
+    match s.far {
+        1 => half.extend([(far_r, far_step), (far_r, bottom + 1.0)]),
+        2 => half.push((far_r, bottom + 1.0)),
+        _ => {}
+    }
+    // Where the bore ends at the bottom: the block's face, or the far seat's floor or cone.
+    let bore_end = if s.through { far_step } else { shoulder };
     let clear = t.dialog_body;
     for w in half.windows(2) {
         let &[(a, ya), (b, yb)] = w else { continue };
@@ -512,7 +578,7 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     }
     // A tapped hole's thread: thin lines at the thread's major diameter, in the material.
     let thread_start = step + 2.0;
-    let thread_end = thread_start + ((if s.through { bottom } else { shoulder - 3.0 }) - thread_start).max(0.0) * s.thread_fraction;
+    let thread_end = thread_start + ((if s.through { bore_end } else { shoulder - 3.0 }) - thread_start).max(0.0) * s.thread_fraction;
     if s.tapped {
         let r = bore_r * 1.22;
         for x in [cx - r, cx + r] {
@@ -538,8 +604,9 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     p.add(Shape::line(wall(-1.0), edge));
     p.add(Shape::line(wall(1.0), edge));
     if s.through {
-        p.line_segment([pos2(left, bottom), pos2(cx - bore_r, bottom)], edge);
-        p.line_segment([pos2(cx + bore_r, bottom), pos2(right, bottom)], edge);
+        let exit = half.last().map_or(bore_r, |x| x.0);
+        p.line_segment([pos2(left, bottom), pos2(cx - exit, bottom)], edge);
+        p.line_segment([pos2(cx + exit, bottom), pos2(right, bottom)], edge);
     } else {
         p.line_segment([pos2(left, bottom), pos2(right, bottom)], edge);
         if s.angled {
@@ -602,7 +669,7 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     }
     if let Some(y) = y_of(Dim::Diameter) {
         let lo = if s.kind == 0 { top + 3.0 } else { step + 3.0 };
-        let hi = if s.through { bottom - 3.0 } else { shoulder - 3.0 };
+        let hi = bore_end - 3.0;
         let y = if hi > lo { y.clamp(lo, hi) } else { (lo + hi) / 2.0 };
         let (a, b) = (pos2(cx - bore_r, y), pos2(cx + bore_r, y));
         dimension(p, a, b, ink(Dim::Diameter));
@@ -614,6 +681,31 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
         let up = -std::f32::consts::FRAC_PI_2;
         angle_arc(p, apex, r, up - s.tip_half, up + s.tip_half, ink(Dim::TipAngle));
         leader(Dim::TipAngle, apex + vec2((up + s.tip_half).cos(), (up + s.tip_half).sin()) * r);
+    }
+    // The far seat's sizes (#17908), mirroring the near seat's: its depth right of the material,
+    // its angle between the cone's sides, its diameter under the block.
+    if let Some(y) = y_of(Dim::FarDepth) {
+        p.line_segment([pos2(cx + far_r, far_step), pos2(x + 3.0, far_step)], thin(Dim::FarDepth));
+        p.line_segment([pos2(right, bottom), pos2(x + 3.0, bottom)], thin(Dim::FarDepth));
+        dimension(p, pos2(x, far_step), pos2(x, bottom), ink(Dim::FarDepth));
+        leader(Dim::FarDepth, pos2(x, y.clamp(far_step + 2.0, bottom - 2.0)));
+    }
+    if let Some(y) = y_of(Dim::FarAngle) {
+        // About the point where the far countersink's sides meet, opening down.
+        let k = s.far_half.tan().max(0.2);
+        let meet = pos2(cx, bottom - far_r / k);
+        let r = (bottom - meet.y) * 0.7;
+        let down = std::f32::consts::FRAC_PI_2;
+        let mid = angle_arc(p, meet, r, down - s.far_half, down + s.far_half, ink(Dim::FarAngle));
+        let end = meet + vec2((down - s.far_half).cos(), (down - s.far_half).sin()) * r;
+        leader(Dim::FarAngle, if (end.y - y).abs() < (mid.y - y).abs() { end } else { mid });
+    }
+    if let Some(y) = y_of(Dim::FarDiameter) {
+        let (a, b) = (pos2(cx - far_r, y), pos2(cx + far_r, y));
+        p.line_segment([pos2(a.x, bottom + 2.0), pos2(a.x, y + 3.0)], thin(Dim::FarDiameter));
+        p.line_segment([pos2(b.x, bottom + 2.0), pos2(b.x, y + 3.0)], thin(Dim::FarDiameter));
+        dimension(p, a, b, ink(Dim::FarDiameter));
+        leader(Dim::FarDiameter, b);
     }
 }
 
@@ -639,6 +731,9 @@ mod tests {
                         ratio: 0.5,
                         cs_half: std::f32::consts::FRAC_PI_4,
                         tip_half: 1.03,
+                        far: 0,
+                        far_ratio: 0.55,
+                        far_half: std::f32::consts::FRAC_PI_4,
                     };
                     let slots = [
                         (Dim::TopDiameter, 25.0),

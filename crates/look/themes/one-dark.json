@@ -2,8 +2,7 @@
   "order": 130,
   "provenance": "Original SolidCraft mapping of Atom One Dark (MIT palette)",
   "base": "dark",
-  "accepts_accent": true,
-  "colors": {
+    "colors": {
     "accent": "#61afef",
     "accent_soft": "#344b65",
     "agent_busy": "#6cb4f0",

@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-develop"
 description = "SolidCraft sheet development: solidcore's, with SolidCraft's wording of its refusals"
 version.workspace = true

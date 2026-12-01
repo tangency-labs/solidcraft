@@ -794,44 +794,6 @@ pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Walk reference-bearing JSON before typed decoding, excluding bulk geometry payloads.
-pub fn validate_face_anchors_json(value: &Value) -> Result<()> {
-    let mut stack = vec![(value, 0usize)];
-    let mut visited = 0usize;
-    while let Some((value, depth)) = stack.pop() {
-        visited += 1;
-        if visited > 2_000_000 || depth > 128 {
-            return Err(DocError::Invalid("face anchor structure exceeds work limits".into()));
-        }
-        match value {
-            Value::Object(fields) => {
-                if fields.get("type").and_then(Value::as_str) == Some("face")
-                    && let Some(anchor) = fields.get("anchor")
-                    && !anchor.is_null()
-                {
-                    validate_face_anchor_json(anchor)?;
-                }
-                for (key, child) in fields {
-                    if !["sketch", "meshes", "step", "configs", "appearances", "materials"].contains(&key.as_str())
-                        && matches!(child, Value::Array(_) | Value::Object(_))
-                    {
-                        stack.push((child, depth + 1));
-                    }
-                }
-            }
-            Value::Array(values) => {
-                for child in values {
-                    if matches!(child, Value::Array(_) | Value::Object(_)) {
-                        stack.push((child, depth + 1));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

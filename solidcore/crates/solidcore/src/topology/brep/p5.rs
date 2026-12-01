@@ -2755,6 +2755,27 @@ pub fn remove_splits_of_one_sweep(
     r
 }
 
+/// Not upstream (tangency-labs/solidcraft#23831): [`remove_splits_of_one_sweep`] where also a
+/// face whose surface is not analytic (a piece of a cove a blend refitted as a B-spline) comes
+/// out into an analytic face it lies on, the analytic surface covering it
+/// (`Caches::cover_spline_by_analytic`). For a caller that knows the edges it lets go are
+/// splits of one surface: a blend's picks meeting where a cove is split between two blocks.
+///
+/// # Errors
+///
+/// Those of [`remove_topological_edges_and_vertices`].
+pub fn remove_splits_of_one_surface(
+    k: &mut Kernel,
+    b: &mut Brep,
+    keep_edges: Option<&[EdgeId]>,
+    keep_vertices: Option<&[VertexId]>,
+) -> Result<()> {
+    let was = k.caches.cover_spline_by_analytic.replace(true);
+    let r = remove_splits_of_one_sweep(k, b, keep_edges, keep_vertices);
+    k.caches.cover_spline_by_analytic.set(was);
+    r
+}
+
 /// Removes topological entities using the actual edit-notification environment.
 pub fn remove_topological_with_notifications(
     k: &mut Kernel,

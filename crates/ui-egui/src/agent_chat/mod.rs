@@ -408,6 +408,8 @@ struct Turn {
     changes: u32,
     requests: u32,
     limit_told: bool,
+    /// Identical gate refusals shown during this turn.
+    refusals: HashMap<String, u32>,
     tools_available: bool,
     tool_called: bool,
     replied: bool,
@@ -523,6 +525,10 @@ pub struct AgentChat {
     /// creating/opening a design may carry the conversation, but a person's tab switch may not.
     pub(crate) following_document: bool,
     pub items: Vec<Item>,
+    /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
+    /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
+    /// dropped items.
+    pub(crate) evicted_items: u64,
     /// When each item came in, beside it (`times[n]` is `items[n]`'s); shorter when items were
     /// added without one, which then show no time.
     pub(crate) times: Vec<times::Stamp>,
@@ -659,6 +665,8 @@ pub struct AgentChat {
     models_cache: std::collections::HashMap<String, Vec<acp::ModelInfo>>,
     /// The running API agent's endpoint (empty for other agents).
     running_endpoint: String,
+    /// What kind of agent the running backend is (`None`: not known, judged as an endpoint).
+    running_kind: Option<agents::Kind>,
     backend: Option<Box<dyn ChatBackend>>,
     turn: Option<Turn>,
     /// The design as the agent last saw it: at the end of its last turn that it answered or worked
@@ -673,6 +681,8 @@ pub struct AgentChat {
     tools_bridged: bool,
     /// The latest completed turn's notice; older notices remain in the transcript.
     turn_warning: Option<String>,
+    /// Latest token / context-window usage reported by the backend (`None` until reported).
+    pub usage: Option<backend::Usage>,
     held: Vec<Held>,
     next_approval: u64,
     /// The chat's control endpoint: the port, and its requests.
@@ -793,6 +803,7 @@ impl AgentChat {
     pub(crate) fn disconnect_document(&mut self, session: &mut solidcraft_engine::Session, wait: bool) {
         finish_turn(self, session);
         self.clear_config();
+        self.usage = None;
         self.stop_backend(wait);
         if self.state.is_some() {
             self.state = Some(State::Off);
@@ -949,9 +960,11 @@ impl AgentChat {
     }
     fn push(&mut self, item: Item) {
         if self.items.len() >= MAX_ITEMS {
-            self.items.drain(..MAX_ITEMS / 10);
+            let drop = MAX_ITEMS / 10;
+            self.items.drain(..drop);
+            self.evicted_items = self.evicted_items.saturating_add(drop as u64);
             self.chips_version += 1;
-            self.times.drain(..self.times.len().min(MAX_ITEMS / 10));
+            self.times.drain(..self.times.len().min(drop));
         }
         // Items added without a time (none are, outside tests) keep their places unknown.
         self.times.resize(self.items.len(), times::Stamp::default());
@@ -997,6 +1010,29 @@ impl AgentChat {
     fn notice(&mut self, text: impl Into<String>, error: bool) {
         self.push(Item::Notice { text: text.into(), error });
     }
+    /// Keep one notice per refusal in a turn, even with other calls between repeats.
+    fn gate_refused(&mut self, reason: &str) {
+        let text = tr!("ui.agent_chat_refused", reason = reason).to_string();
+        let Some(turn) = self.turn.as_mut() else {
+            self.notice(text, false);
+            return;
+        };
+        let count = turn.refusals.entry(text.clone()).or_default();
+        let previous =
+            if *count > 1 { tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string() } else { text.clone() };
+        *count = count.saturating_add(1);
+        let repeated = tr!("ui.agent_chat_refused_repeat", message = &text, count = &count.to_string()).to_string();
+        if *count > 1
+            && let Some(Item::Notice { text, .. }) =
+                self.items.iter_mut().rev().find(|item| matches!(item, Item::Notice { text, error: false } if text == &previous))
+        {
+            *text = repeated;
+            return;
+        }
+        let shown = if *count > 1 { repeated } else { text };
+        self.notice(shown, false);
+    }
+
     /// Requests waiting for Allow or Deny.
     pub fn waiting(&self) -> usize {
         self.held.len() + self.items.iter().filter(|i| matches!(i, Item::Permission { answer: None, .. })).count()
@@ -1227,6 +1263,14 @@ impl AgentChat {
                 }
             }
             Event::AuthStatus(s) => self.auth_status = Some(s),
+            Event::Usage(usage) => {
+                if !usage.is_empty() {
+                    match &mut self.usage {
+                        Some(current) => current.merge(usage),
+                        None => self.usage = Some(usage),
+                    }
+                }
+            }
             Event::TurnEnded { reason } => {
                 if self.state() == State::Busy {
                     self.state = Some(State::Ready);
@@ -1252,14 +1296,21 @@ impl AgentChat {
             Event::Error(e) => {
                 self.notice(e, true);
                 match self.state() {
-                    State::Starting | State::Failed => self.state = Some(State::Failed),
-                    s if !s.running() => self.state = Some(State::Exited),
+                    State::Starting | State::Failed => {
+                        self.state = Some(State::Failed);
+                        self.queued = None;
+                    }
+                    s if !s.running() => {
+                        self.state = Some(State::Exited);
+                        self.queued = None;
+                    }
                     _ => {}
                 }
             }
             Event::Exited { tail } => {
                 self.clear_config();
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
+                self.queued = None;
                 self.steering = false;
                 for item in &mut self.items {
                     if let Item::Tool { status, .. } = item
@@ -1450,6 +1501,7 @@ pub(crate) fn connect_on(
         None
     };
     let http = services.agent_http.clone();
+    let http_stream = services.agent_http_stream.clone();
     if chat.tools_port.is_none()
         && let Some(start) = starter
     {
@@ -1496,6 +1548,7 @@ pub(crate) fn connect_on(
                         key,
                         allow_insecure_http: entry.allow_insecure_http,
                         http,
+                        http_stream,
                         request_timeout_s: entry.request_timeout_s,
                         reasoning_effort: entry.reasoning_effort.clone(),
                         openai_responses: entry.openai_responses,
@@ -1525,6 +1578,7 @@ pub(crate) fn connect_on(
             chat.models_note = None;
             chat.model_revert = None;
             chat.running_endpoint = if entry.kind.is_api() { entry.base_url.clone() } else { String::new() };
+            chat.running_kind = Some(entry.kind);
             // An endpoint's models from the last time, until the new list arrives.
             if let Some(list) = chat.models_cache.get(&chat.running_endpoint) {
                 chat.models = list.clone();
@@ -1534,6 +1588,7 @@ pub(crate) fn connect_on(
             chat.auth.clear();
             chat.auth_status = None;
             chat.agent.clear();
+            chat.usage = None;
         }
         Err(e) => {
             chat.notice(tr!("ui.agent_chat_failed_start", error = &e), true);
@@ -2320,10 +2375,12 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;
     chat.times.clear();
     chat.turn_warning = None;
+    chat.usage = None;
     chat.gallery = None;
     chat.chips_version += 1;
     chat.pending.clear();
@@ -2467,6 +2524,7 @@ fn start_turn_with_on(
         changes: 0,
         requests: 0,
         limit_told: false,
+        refusals: HashMap::new(),
         label,
         tools_available: chat.tools_available.unwrap_or(chat.tools_port.is_some()),
         tool_called: false,
@@ -3092,6 +3150,9 @@ fn pump_tools_for(
             continue;
         };
         req.chat_turn = Some(Arc::clone(&turn.active));
+        // An agent program has the machine already; an endpoint's model, or an agent not known,
+        // reaches files only through the app (`ControlRequest::app_only`).
+        req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
         // Requests without folders of their own stay inside the chat's working folder; folders
         // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
@@ -3114,13 +3175,17 @@ fn pump_tools_for(
         let mode = policy_mode.unwrap_or_else(|| agents::mode_for(preferences, &chat.running_id));
         let tool = gate::tool_key(&req.method, &req.params);
         let always = policy_mode.is_none() && agents::always_allowed(preferences, &chat.running_id, &tool);
-        // Plugin runs, named tools and importers ask in every mode, alone or as a batch step.
+        // For an endpoint's model, plugin runs, named tools and importers ask in every mode, alone
+        // or as a batch step.
         let plugin_run = gate::runs_plugin(&req.method, &req.params) || crate::plugins::runs_plugin_code(session, &req.method, &req.params);
-        let judged = gate::request(&req.method, &req.params, undo_left);
+        // An ACP agent has the machine already: it is asked nothing about files, plugin runs or
+        // uploads. An endpoint's model, or an agent not known, is (`gate::Reach`).
+        let reach = if chat.running_kind == Some(agents::Kind::Acp) { gate::Reach::OwnFiles } else { gate::Reach::AppOnly };
+        let judged = gate::request_as(&req.method, &req.params, undo_left, reach);
         // A question the gate asks is covered only by answers for each command that asks it (a
         // batch's file steps by their own ids), never by an answer for some other batch.
         let (tool, always) = if matches!(judged, gate::Verdict::Ask(_)) {
-            let keys = gate::asking_keys(&req.method, &req.params, undo_left);
+            let keys = gate::asking_keys_as(&req.method, &req.params, undo_left, reach);
             let always = policy_mode.is_none() && keys.iter().all(|k| agents::always_allowed(preferences, &chat.running_id, k));
             (keys.join("\n"), always)
         } else {
@@ -3156,7 +3221,7 @@ fn pump_tools_for(
                 chat.held.push(Held { id, req, since: crate::now_ms() });
             }
             gate::Verdict::Refuse(e) => {
-                chat.notice(tr!("ui.agent_chat_refused", reason = &e), false);
+                chat.gate_refused(&e);
                 refuse(req, e);
             }
             // A mistyped id: the agent hears what the engine would have said, and nothing runs.
@@ -3412,6 +3477,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             disconnect(app);
             app.agent_chat.open = false;
         }
+        bridge::poll_waits(app, ctx);
         return;
     }
     take_loaded(app, ctx);
@@ -3493,6 +3559,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.agent_chat.held.is_empty() || app.agent_chat.state() == State::Busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
+    bridge::poll_waits(app, ctx);
 }
 
 /// Look for installed agents in the background (cached; Refresh looks again).
@@ -4112,6 +4179,16 @@ pub fn status(app: &SolveApp) -> Value {
         // The same items as one list, as `picked` gave them before the pills (for scripts that read it).
         let picked: Vec<Value> = c.pills.iter().flat_map(|p| &p.context.items).map(|i| json!({"label": i.label, "detail": i.detail})).collect();
         state.insert("picked".into(), Value::Array(picked));
+        state.insert(
+            "usage".into(),
+            c.usage.map_or(Value::Null, |u| {
+                json!({
+                    "inputTokens": u.input_tokens,
+                    "outputTokens": u.output_tokens,
+                    "contextWindow": u.context_window,
+                })
+            }),
+        );
     }
     state
 }

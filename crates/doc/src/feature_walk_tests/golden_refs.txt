@@ -38,6 +38,8 @@ fillet_spline
   remap_bodies: body
 chamfer
   remap_bodies: body
+vertex_chamfer
+  remap_bodies: body
 box
 cylinder
 cylinder_references

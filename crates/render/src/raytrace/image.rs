@@ -240,6 +240,7 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
     }
     let camera_sampling = options.camera_sampling()?;
     options.budget.validate_image(width, height, camera_sampling)?;
+    options.budget.validate_camera_samples(width, height, options)?;
     if let Some(lens) = options.lens {
         lens.validate_camera(&request.camera)?;
     }

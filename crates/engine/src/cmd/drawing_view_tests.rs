@@ -2148,6 +2148,26 @@ fn an_edge_in_iso_reads_foreshortened() {
     assert_eq!(readings(&v)[0].1, "1.000", "{v}");
 }
 
+/// Snapshot measurements accept micrometres spelled with Greek mu (`\u{3bc}m`) as well as `\u{b5}m`
+/// and `um`: 25.4 mm reads `25400.00` and a 10 mm radius reads `R10000.00`.
+#[test]
+fn measurements_accept_greek_mu_micrometres() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 7, "base": [20, 20, -1], "operation": "cut", "targets": ["Plate"]}));
+    let edge = json!({"aligned": {"from": [0, 0, 0], "to": [25.4, 0, 0]}});
+    let rim = json!({"radius": {"edge": [30, 20, 5]}});
+    for units in ["\u{3bc}m", "\u{b5}m", "um"] {
+        let v = snap(&mut s, json!({"view": "top", "measure": [edge.clone(), rim.clone()], "units": units}));
+        let got = readings(&v);
+        assert_eq!(got.len(), 2, "{units}: {v}");
+        assert!((got[0].0 - 25.4).abs() < 1e-9 && got[0].1 == "25400.00", "{units}: {got:?}");
+        assert!((got[1].0 - 10.0).abs() < 1e-9 && got[1].1 == "R10000.00", "{units}: {got:?}");
+    }
+    let one_dp = snap(&mut s, json!({"view": "top", "measure": [edge], "units": "\u{3bc}m", "decimals": 1}));
+    assert_eq!(readings(&one_dp)[0].1, "25400.0", "{one_dp}");
+}
+
 /// A 20 mm hole reads R10 where the view sees it round, on paper at the view's scale, and is refused
 /// end on, by its place in the list.
 #[test]
@@ -5114,7 +5134,6 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
     for (kind, points, expected) in [
         ("half", json!([[-10.0, 10.0], [50.0, 10.0], [50.0, 30.0]]), "not supported yet: a half section"),
-        ("offset", json!([[-10.0, 5.0], [50.0, 5.0], [50.0, 15.0], [110.0, 15.0]]), "not supported yet: an offset section"),
         ("aligned", json!([[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]]), "not supported yet: an aligned section"),
     ] {
         let params = json!({

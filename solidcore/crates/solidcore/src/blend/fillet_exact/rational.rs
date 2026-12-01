@@ -1091,7 +1091,51 @@ pub fn calc_rational_spine_fillet_geom(
                 while span > 2.0 * PI {
                     span -= 2.0 * PI;
                 }
-                if !within(t0, span, mid) {
+                // Not upstream (#23831): the edge's middle lies on the edge, the trace's ends
+                // on the spine, a radius away: where the arc between those ends is narrower
+                // than that shift (a plane all but along the quadric's axis, its section a
+                // long ellipse), the middle falls outside the short arc it belongs to. The
+                // edge's own arc, its ends read round the axis as its middle is, says which
+                // arc it is by its length; only where both arcs are near that length does the
+                // middle decide.
+                let place = |t: f64| -> Result<f64> {
+                    ellipse_param_about_axis(
+                        &kc,
+                        blend.point,
+                        blend.dir,
+                        &q,
+                        &q_face,
+                        curve.evaluate_point(k, ivl.evaluate(t))?,
+                    )
+                };
+                // an end the axis cannot place leaves the choice to the middle
+                let edge_arc = match (place(0.0), place(1.0)) {
+                    (Ok(from), Ok(to)) => {
+                        let mut ahead = to - from;
+                        ahead -= 2.0 * PI * (ahead / (2.0 * PI)).floor();
+                        Some(if within(from, ahead, mid) {
+                            ahead
+                        } else {
+                            2.0 * PI - ahead
+                        })
+                    }
+                    (Err(err), _) | (_, Err(err)) if err.is_unported_or_cancelled() => {
+                        return Err(err)
+                    }
+                    _ => None,
+                };
+                // how far each way round from t0 to t1 is from the edge's own arc
+                let clear = 0.25;
+                let forward = match edge_arc {
+                    Some(arc) if (arc - span).abs() + clear < (arc - (2.0 * PI - span)).abs() => {
+                        true
+                    }
+                    Some(arc) if (arc - (2.0 * PI - span)).abs() + clear < (arc - span).abs() => {
+                        false
+                    }
+                    _ => within(t0, span, mid),
+                };
+                if !forward {
                     span -= 2.0 * PI;
                 }
                 dir = if span >= 0.0 { 1.0 } else { -1.0 };
@@ -1441,12 +1485,19 @@ fn rational_spine_parts(
     let v_mult = [nv, nv];
     // the weights scaled about 1 (the surface is the same); they must stay within the
     // range a NURBS takes
+    // each segment's reparametrisation, t -> c t / ((1 - t) + c t) (none: c = 1)
+    let mut mobius = vec![1.0; nseg];
     {
-        let mut wmin = BIG_DOUBLE;
-        let mut wmax = 0.0;
-        for &w in &wts {
-            wmin = min2(wmin, w);
-            wmax = max2(wmax, w);
+        let range = |wts: &[f64]| {
+            wts.iter()
+                .fold((BIG_DOUBLE, 0.0), |(lo, hi), &w| (min2(lo, w), max2(hi, w)))
+        };
+        let (mut wmin, mut wmax) = range(&wts);
+        if positive(wmin) && wmax > 1e4 * wmin {
+            // Not upstream (#23831): weights that swing from one end of a segment to the
+            // other are balanced by reparametrising each segment (the same surface)
+            mobius = balance_segment_weights(&mut wts, nseg, deg, nv);
+            (wmin, wmax) = range(&wts);
         }
         if !positive(wmin) || wmax > 1e4 * wmin {
             return Err(SolidError::blend(
@@ -1480,11 +1531,17 @@ fn rational_spine_parts(
 
     // the round is the ball's: its rails on their faces, every point at r from the spine
     // One first knot and one per done segment give each segment exactly one span.
-    for (sd, (&ua, &ub)) in done.iter().zip(u_knots.iter().zip(u_knots.iter().skip(1))) {
+    for ((sd, &c), (&ua, &ub)) in done
+        .iter()
+        .zip(mobius.iter())
+        .zip(u_knots.iter().zip(u_knots.iter().skip(1)))
+    {
         for a in 0..=4 {
             let t = f64::from(a) / 4.0;
-            let w = eval(&sd.w, t);
-            let m = v_eval(&sd.m, t) * (1.0 / w);
+            // the segment's parameter where the (reparametrised) round is at t
+            let s = c * t / ((1.0 - t) + c * t);
+            let w = eval(&sd.w, s);
+            let m = v_eval(&sd.m, s) * (1.0 / w);
             let u = ua + (ub - ua) * t;
             for bb in 0..=4 {
                 let x = round.evaluate_point(k, Point2::new(u, vlen * f64::from(bb) / 4.0))?;
@@ -1524,13 +1581,23 @@ fn rational_spine_parts(
         let mut sp: Vec<Point3> = Vec::new();
         let mut sw: Vec<f64> = Vec::new();
         let mut sm: Vec<usize> = Vec::new();
-        for (kk, d) in done.iter().enumerate() {
-            for i in usize::from(kk != 0)..=sdeg {
-                let w = at(&d.w, i);
-                let [m0, m1, m2] = &d.m.a;
-                sp.push(Point3::new(at(m0, i) / w, at(m1, i) / w, at(m2, i) / w));
-                sw.push(w);
+        // the round's reparametrisation carried to the spine: weight i of a segment
+        // times c^i, each segment scaled to meet the one before at their joint
+        let mut joint = 1.0;
+        for (kk, (d, &c)) in done.iter().zip(mobius.iter()).enumerate() {
+            let mut ci = 1.0;
+            for i in 0..=sdeg {
+                if i >= usize::from(kk != 0) {
+                    let w = at(&d.w, i);
+                    let [m0, m1, m2] = &d.m.a;
+                    sp.push(Point3::new(at(m0, i) / w, at(m1, i) / w, at(m2, i) / w));
+                    sw.push(w * joint * ci);
+                }
+                if i < sdeg {
+                    ci *= c;
+                }
             }
+            joint *= ci;
             sm.push(if kk == 0 { sdeg + 1 } else { sdeg });
         }
         sm.push(sdeg + 1);
@@ -1554,6 +1621,117 @@ fn rational_spine_parts(
     })
 }
 
+/// Balances the weights of a round's `nseg` Bézier segments of degree `deg` in u (`nv`
+/// rows in v; `wts[(kk * deg + i) * nv + j]`, all positive) without changing the surface.
+/// Each segment is reparametrised in u by t -> c t / ((1 - t) + c t), which multiplies its
+/// weight i by c^i and leaves the control points, then scaled by a constant to meet the
+/// segment before it at their shared joint; the whole surface is reparametrised in v the
+/// same way, row j times d^j, which keeps its rails (v at its ends) and every u
+/// section. In logarithms every weight is then its own plus a linear function of the
+/// factors, so the spread (the largest minus the smallest) is convex in them: it is
+/// brought down coordinate by coordinate, from the factors that make each segment's end
+/// weights equal. Returns each segment's c (the u reparametrisation the spine and the
+/// round's checks must follow); a non-positive weight leaves everything as it was.
+fn balance_segment_weights(wts: &mut [f64], nseg: usize, deg: usize, nv: usize) -> Vec<f64> {
+    let identity = vec![1.0; nseg];
+    if deg == 0
+        || nv == 0
+        || wts.len() != (nseg * deg + 1) * nv
+        || !wts.iter().all(|&w| positive(w))
+    {
+        return identity;
+    }
+    let logs: Vec<f64> = wts.iter().map(|&w| det::ln(w)).collect();
+    let lw = |lu: usize, j: usize| logs.get(lu * nv + j).copied().unwrap_or(0.0);
+    let (fdeg, fnv) = (deg as f64, nv as f64);
+    // the log weight at (segment kk, i, row j) for u factors x (logs of c) and v factor y
+    let log_weight = |x: &[f64], y: f64, kk: usize, i: usize, j: usize, joint: f64| {
+        lw(kk * deg + i, j) + joint + i as f64 * x.get(kk).copied().unwrap_or(0.0) + j as f64 * y
+    };
+    let spread = |x: &[f64], y: f64| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut joint = 0.0;
+        for kk in 0..nseg {
+            for i in 0..=deg {
+                for j in 0..nv {
+                    let l = log_weight(x, y, kk, i, j, joint);
+                    lo = lo.min(l);
+                    hi = hi.max(l);
+                }
+            }
+            joint += fdeg * x.get(kk).copied().unwrap_or(0.0);
+        }
+        hi - lo
+    };
+    // the start: each segment's end weights equal (the mean over its rows), v as it is
+    let mut x: Vec<f64> = (0..nseg)
+        .map(|kk| {
+            (0..nv)
+                .map(|j| lw(kk * deg, j) - lw(kk * deg + deg, j))
+                .sum::<f64>()
+                / (fnv * fdeg)
+        })
+        .collect();
+    let mut y = 0.0;
+    // one coordinate at a time, a golden-section search of the convex spread along it
+    let search = |f: &dyn Fn(f64) -> f64, centre: f64| {
+        let (mut a, mut b) = (centre - 25.0, centre + 25.0);
+        let g = 0.5 * (5.0_f64.sqrt() - 1.0);
+        for _ in 0..80 {
+            let (m1, m2) = (b - g * (b - a), a + g * (b - a));
+            if f(m1) <= f(m2) {
+                b = m2;
+            } else {
+                a = m1;
+            }
+        }
+        let best = 0.5 * (a + b);
+        if f(best) <= f(centre) {
+            best
+        } else {
+            centre
+        }
+    };
+    for _ in 0..40 {
+        let before = spread(&x, y);
+        y = search(&|v| spread(&x, v), y);
+        for kk in 0..nseg {
+            let centre = x.get(kk).copied().unwrap_or(0.0);
+            let best = search(
+                &|v| {
+                    let mut trial = x.clone();
+                    if let Some(slot) = trial.get_mut(kk) {
+                        *slot = v;
+                    }
+                    spread(&trial, y)
+                },
+                centre,
+            );
+            if let Some(slot) = x.get_mut(kk) {
+                *slot = best;
+            }
+        }
+        if before - spread(&x, y) < 1e-9 {
+            break;
+        }
+    }
+    if !x.iter().all(|v| v.is_finite()) || !y.is_finite() {
+        return identity;
+    }
+    let mut joint = 0.0;
+    for kk in 0..nseg {
+        for i in 0..=deg {
+            for j in 0..nv {
+                if let Some(slot) = wts.get_mut((kk * deg + i) * nv + j) {
+                    *slot = det::exp(log_weight(&x, y, kk, i, j, joint));
+                }
+            }
+        }
+        joint += fdeg * x.get(kk).copied().unwrap_or(0.0);
+    }
+    x.iter().map(|&v| det::exp(v)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1564,6 +1742,53 @@ mod tests {
     use crate::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
     use crate::surface::procedural_blend::exact::{ExactClass, ExactRound};
     use crate::surface::sphere::Sphere;
+
+    /// Balancing a round's segment weights (#23831) keeps the round: each row of each
+    /// segment, reparametrised by the segment's factor, gives the same points, and the
+    /// weight range shrinks from one past the limit to near 1.
+    #[test]
+    fn balanced_segment_weights_keep_the_round_and_shrink_the_range() {
+        let (deg, nv, nseg) = (2usize, 2usize, 2usize);
+        // two quadratic segments sharing their joint; weights swinging 1 -> 1e5
+        let points = [0.0, 1.0, 3.0, 4.0, 7.0];
+        let rows = [[1.0, 3e2, 1e5, 1e3, 1e1], [2.0, 6e2, 2e5, 2e3, 2e1]];
+        let mut wts = vec![0.0; (nseg * deg + 1) * nv];
+        for lu in 0..=nseg * deg {
+            for (j, row) in rows.iter().enumerate() {
+                wts[lu * nv + j] = row[lu];
+            }
+        }
+        let original = wts.clone();
+        let factors = balance_segment_weights(&mut wts, nseg, deg, nv);
+        let value = |w: &[f64], kk: usize, j: usize, t: f64| {
+            let b = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let (mut num, mut den) = (0.0, 0.0);
+            for (i, bi) in b.iter().enumerate() {
+                let lu = kk * deg + i;
+                num += points[lu] * w[lu * nv + j] * bi;
+                den += w[lu * nv + j] * bi;
+            }
+            num / den
+        };
+        for (kk, &c) in factors.iter().enumerate() {
+            for j in 0..nv {
+                for a in 0..=8 {
+                    let t = f64::from(a) / 8.0;
+                    let s = c * t / ((1.0 - t) + c * t);
+                    let (now, before) = (value(&wts, kk, j, t), value(&original, kk, j, s));
+                    assert!(
+                        (now - before).abs() < 1e-9,
+                        "segment {kk} row {j} t {t}: {now} vs {before}"
+                    );
+                }
+            }
+        }
+        let range = |w: &[f64]| {
+            w.iter().fold(0.0_f64, |m, &x| m.max(x)) / w.iter().fold(f64::MAX, |m, &x| m.min(x))
+        };
+        assert!(range(&original) > 1e4);
+        assert!(range(&wts) < 1e2, "{}", range(&wts));
+    }
 
     /// A homogeneous quartic segment as the canonical curve the identity checker reads.
     fn segment_curve(segment: &Segment) -> BSplineCurve {

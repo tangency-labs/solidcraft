@@ -918,8 +918,9 @@ fn is_tube_refusal(e: &SolidError) -> bool {
 /// side the offset moves it to, for [`OffsetFailure::Collapses`]: the one
 /// [`crate::offset::construction::sheets::proved_singular`] finds over the face's parameter
 /// box, on the face's own surface displaced by `displacement` along its NURB normal (the
-/// signed distance its collapse test offset it by, recorded with the collapsed face). That
-/// radius is attained but sampled (a grid and a pattern search), not a certified minimum,
+/// signed distance its collapse test offset it by, recorded with the collapsed face); a
+/// sphere's is its radius, read from its definition. The radius found on a NURB
+/// is attained but sampled (a grid and a pattern search), not a certified minimum,
 /// and it is only reported: the refusal itself rests on the collapse test. A face without a
 /// recorded displacement, or that the proof finds nothing on or fails on (no surface, no
 /// NURB, a radius it does not reach, an error), reports `|distance|`: its collapse test
@@ -942,6 +943,11 @@ fn collapsed_face_radius(
         let Some(surface) = original.face(face)?.surface.as_ref() else {
             return Ok(None);
         };
+        // a sphere's radius of curvature is its radius everywhere, by its definition: the
+        // search below samples its net, whose normal vanishes at the poles
+        if let crate::surface::surface::SurfaceKind::Sphere(sphere) = surface.kind() {
+            return Ok(Some(sphere.radius));
+        }
         let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, surface)? else {
             return Ok(None);
         };
@@ -956,6 +962,39 @@ fn collapsed_face_radius(
         )
     };
     proved().ok().flatten().unwrap_or_else(|| distance.abs())
+}
+
+/// Not upstream (WR-346): the extended offset's refusal of collapsed face `face`, whose
+/// offset by `distance` is no surface and which the offset cannot close across:
+/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports.
+fn collapses(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    distance: f64,
+    displacement: Option<f64>,
+) -> SolidError {
+    let radius = collapsed_face_radius(kernel, original, face, distance, displacement);
+    Failure::new(
+        OP_EXTENDED,
+        OffsetFailure::Collapses {
+            face,
+            distance,
+            radius,
+        },
+    )
+    .into_error()
+}
+
+/// Not upstream (solidcraft#13704): whether `face` has an open edge, one no other face
+/// shares (a lamina edge, [`eu::edge_is_lamina`]): only a sheet's face has one.
+fn face_has_lamina_edge(original: &Brep, face: FaceId) -> Result<bool> {
+    for edge in crate::topology::face::p4::edges(original, face, None, false, None)? {
+        if eu::edge_is_lamina(original, edge)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#20961): a face's place in its surface's parameters, for the fold test of
@@ -1696,6 +1735,13 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         let original = given(original, OP_EXTENDED, SM_ERR_NULL_POINTER)?;
         self.check_resolvable(OP_EXTENDED, original)?;
+        // (not upstream, solidcraft#18301) a local operation's moved face whose loops touch
+        // at a vertex has that vertex split into one per fan first: the moved surface meets
+        // each side's walls in its own point (`split_moved_face_pinches`). The input here is
+        // the local operation's own copy, which the built faces replace
+        if self.operation() == OffsetOperation::LocalOperation {
+            self.split_moved_face_pinches(kernel, original)?;
+        }
         self.allocate_offset_brep(kernel, notifications)?;
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -1947,17 +1993,7 @@ impl OffsetExecutive {
                         .iter()
                         .find(|&&(f, _)| f == face)
                         .map(|&(_, d)| d);
-                    let radius =
-                        collapsed_face_radius(kernel, original, face, distance, displacement);
-                    return Err(Failure::new(
-                        OP_EXTENDED,
-                        OffsetFailure::Collapses {
-                            face,
-                            distance,
-                            radius,
-                        },
-                    )
-                    .into_error());
+                    return Err(collapses(kernel, original, face, distance, displacement));
                 }
             }
 
@@ -2350,6 +2386,51 @@ impl OffsetExecutive {
         Ok(())
     }
 
+    /// (not upstream, solidcraft#18301) In a local operation, the vertices where a moved
+    /// face's loops touch split into one per fan of faces
+    /// ([`crate::topology::brep::vertex_fans::split_moved_face_pinches`]), the move at a
+    /// vertex the distance from it to the face's new surface (a point drop; a drop that
+    /// finds nothing reads as no move, which keeps the vertex).
+    ///
+    /// # Errors
+    ///
+    /// Those of the split and of the drops other than finding no point.
+    fn split_moved_face_pinches(&self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+        let moved: Vec<FaceId> = self
+            .local_faces
+            .iter()
+            .copied()
+            .filter(|f| self.moved_faces.contains(f))
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let surfaces = &self.local_surfaces;
+        let faces = &self.local_faces;
+        let mut moves = |k: &Kernel, b: &Brep, f: FaceId, v: VertexId| -> Result<f64> {
+            let Some(surface) = faces
+                .iter()
+                .position(|&g| g == f)
+                .and_then(|i| surfaces.get(i))
+            else {
+                return Ok(0.0);
+            };
+            let p = crate::topology::vertex::point(b, v)?;
+            let domain = surface.natural_uv_domain_if_built();
+            match surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default()) {
+                Ok(dropped) if dropped.success && dropped.gap.is_finite() => Ok(dropped.gap),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Ok(_) | Err(_) => Ok(0.0),
+            }
+        };
+        crate::topology::brep::vertex_fans::split_moved_face_pinches(
+            kernel, original, &moved, &mut moves,
+        )?;
+        Ok(())
+    }
+
     fn allocate_offset_brep(
         &mut self,
         kernel: &Kernel,
@@ -2538,8 +2619,24 @@ impl OffsetExecutive {
             } else {
                 1.0
             };
-            self.collapsed_displacements
-                .push((id, sense * self.offset_distance()));
+            let displacement = sense * self.offset_distance();
+            // Not upstream (solidcraft#13704): a sheet's collapsed face with an open edge (a
+            // bend thickened to its axis or past it, a half sphere to its centre) has no
+            // offset edge to rule that edge's side wall to, and no neighbour to mate across
+            // it there: the thickened sheet would be left open along it. Refused for its
+            // cause, as an unbridged collapsed face is in `do_extended_offset`. The distance
+            // it names is the one asked for: negative, as this is an inset, where the
+            // executive holds its size.
+            if self.create_offset_solid() && face_has_lamina_edge(original, id)? {
+                return Err(collapses(
+                    kernel,
+                    original,
+                    id,
+                    -self.offset_distance(),
+                    Some(displacement),
+                ));
+            }
+            self.collapsed_displacements.push((id, displacement));
             return Ok(());
         }
         if self.skip_offset_face_geometry(id, extended, surface.is_some(), ssi.curves_3d.len())? {
@@ -3187,6 +3284,15 @@ pub struct SimpleShell {
 /// it (`shell_seams`, solidcore#3353). A turn that fails leaves its face's seam where it
 /// was and is reported with its cause in [`SimpleShell::seams`]; it refuses nothing.
 ///
+/// Where that shell is refused, it is made again with the seams also turned clear of the
+/// features that break their faces' rims (a notch cut into a cylinder's rim), and with the
+/// faces a seam splits apart joined first (#18285): a seam whose end the notch's offset
+/// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
+/// A seam turn moves no point of the body, so either shell is the same solid; the shell
+/// that builds first is kept, and where neither builds, the first refusal stands (a
+/// cancellation of the second is passed on). The second is not tried where it would turn
+/// no seam the first did not.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -3196,15 +3302,68 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    let source_id = BrepId::from_index(0);
+    use crate::offset::shell_seams::Clearance;
+    kernel.work_counters.add_shell();
+    let (source, cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+    match shell_of_cleared(kernel, source, cleared, options, faces) {
+        Err(refused) if !refused.is_unported_or_cancelled() => {
+            // the second shell only stands in for the first: a cancellation is passed on,
+            // every other failure of it leaves the first refusal
+            let (source, cleared) =
+                match cleared_source(kernel, original, faces, Clearance::Features) {
+                    Ok(cleared) => cleared,
+                    Err(again) if again.is_cancelled() => return Err(again),
+                    Err(_) => return Err(refused),
+                };
+            if cleared.features == 0 {
+                return Err(refused);
+            }
+            match shell_of_cleared(kernel, source, cleared, options, faces) {
+                Err(again) if !again.is_cancelled() => Err(refused),
+                r => r,
+            }
+        }
+        r => r,
+    }
+}
+
+/// [`shell_brep_simple_reporting`]'s working copy of `original`, with the seams of its cones
+/// and cylinders turned clear of `clearance` (`faces` open), and the turns made.
+///
+/// # Errors
+///
+/// Those of copying `original`; a cancellation, or an unported step, of a seam's turn.
+fn cleared_source(
+    kernel: &mut Kernel,
+    original: &Brep,
+    faces: &[FaceId],
+    clearance: crate::offset::shell_seams::Clearance,
+) -> Result<(Brep, crate::offset::shell_seams::SeamsCleared)> {
     // The working copy keeps the faces' definitions (not upstream: an exact round's
     // definition rides beside its net, #2485), so that a round offsets by its definition
     // (#2487: the round of the moved radius on the offset supports), never by its net.
-    kernel.work_counters.add_shell();
     let mut source = original.clone_standing_for_self_keeping_definitions()?;
     // (not upstream, solidcore#3353) a cylinder's seam turned clear of the holes in it, so
     // that no hole's offset crosses it; turned back on the faces the shell keeps
-    let cleared = crate::offset::shell_seams::seams_clear_of_loops(kernel, &mut source)?;
+    let cleared =
+        crate::offset::shell_seams::seams_clear_of_loops(kernel, &mut source, faces, clearance)?;
+    Ok((source, cleared))
+}
+
+/// The shell of the working copy `source` ([`cleared_source`]), its seams turned back by
+/// `cleared` on the faces the shell keeps.
+///
+/// # Errors
+///
+/// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
+fn shell_of_cleared(
+    kernel: &mut Kernel,
+    mut source: Brep,
+    cleared: crate::offset::shell_seams::SeamsCleared,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    let source_id = BrepId::from_index(0);
     source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
     let mut records = attributes::simple_records(&source);
     let mut store = AttributeStore::default();

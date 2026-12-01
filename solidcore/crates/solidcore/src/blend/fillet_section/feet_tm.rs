@@ -20,16 +20,19 @@
 //!   `D + C R` lies in R's interior, the operator `K_t = p0(t) - Y G(p0(t), t) +
 //!   (I - Y J(X_t, t)) (X_t - p0(t))` maps `X_t = p0(t) + R` into its interior for every t:
 //!   by Krawczyk's theorem (Rump's form) G has exactly one root in `X_t`, and it lies in
-//!   `p0(t) + (D + C R)`. The contraction `q = |C|` (row sums) is required below 1, as the
-//!   interval enclosure requires it. The tube at the middle (t = 0) must hold the middle's
-//!   point enclosure: its root there is then the middle's, and the one root of every `X_t`
-//!   (none on its boundary) is the feet's branch continued from the middle.
+//!   `p0(t) + (D + C R)`. The contraction `q = |C|` is required below 1, as the interval
+//!   enclosure requires it: its row sums, or where those are not below 1, the row sums in
+//!   the unknowns' own scales ([`crate::geom::krawczyk::contraction_in`]; any norm proves
+//!   the theorem), and the coefficients' `|x - P|` below is bounded in that norm. The tube
+//!   at the middle (t = 0) must hold the middle's point enclosure: its root there is then
+//!   the middle's, and the one root of every `X_t` (none on its boundary) is the feet's
+//!   branch continued from the middle.
 //! - **The coefficients, order by order.** Each order's coefficients solve `J x = -R_i`,
 //!   `R_i` the residual of the lower orders (exact algebra of the series, enclosed by the
 //!   models for every t): `x = b + C x`, `b = -Y R_i`. `P`, a polynomial close to the root
 //!   (`b + C P` iterated on the models' middles), leaves the defect `D = b + C P - P`; for
 //!   every t, `|x - P| <= |D| / (1 - q)` (rows' maximum), so `x` lies in
-//!   `P + D + C [-e, e]`, `e` that bound.
+//!   `P + D + C [-e, e]`, `e` that bound per unknown ([`crate::geom::krawczyk::radii_in`]).
 //! - **Rounding.** Every model's coefficients and remainder are outward-rounded intervals
 //!   ([`TmN`]); the faces' partials are their polynomial pieces' Taylor polynomials at the
 //!   tube's middle (exact point derivatives) about a local origin (the middle's point:
@@ -65,7 +68,7 @@ use super::station::{
 use super::taylor_model::TmN;
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionProof};
 use crate::error::{Result, SolidError};
-use crate::geom::krawczyk::{contraction, plus_c_times, start_minus_y};
+use crate::geom::krawczyk::{contraction_in, plus_c_times, radii_in, start_minus_y};
 use crate::kernel::Kernel;
 
 const OP: &str = "blend::fillet_section::feet_tm";
@@ -476,11 +479,17 @@ fn system_tm<'a>(
     }
 }
 
-/// `I - Y J` ([`contraction`] over models), its models' ranges, and its row sums' largest
-/// magnitude over those ranges (`q`).
-fn contraction_ranges(y: &[[f64; 4]; 4], jac: &[[Ft; 4]; 4]) -> ([[Ft; 4]; 4], [[Ivl; 4]; 4], f64) {
-    let (cm, q) = contraction(y, jac);
-    (cm, cm.map(|row| row.map(|c| c.range())), q)
+/// `I - Y J` ([`contraction_in`] over models, `jm` the Jacobian `Y` inverts), its models'
+/// ranges, its norm over those ranges (`q`), and the norm's scales (`None`: the row sums,
+/// the maximum norm; #13692).
+#[allow(clippy::type_complexity)]
+fn contraction_ranges(
+    y: &[[f64; 4]; 4],
+    jac: &[[Ft; 4]; 4],
+    jm: &[[f64; 4]; 4],
+) -> ([[Ft; 4]; 4], [[Ivl; 4]; 4], f64, Option<[f64; 4]>) {
+    let (cm, q, d) = contraction_in(y, jac, jm);
+    (cm, cm.map(|row| row.map(|c| c.range())), q, d)
 }
 
 /// `-Y g` as models ([`start_minus_y`] from 0).
@@ -573,7 +582,7 @@ pub fn gn_enclose_tm(
     let dm = minus_y_times(&y, &g0);
     let dr = dm.map(|d| d.range());
     // the tube: a box R about the polynomial whose Krawczyk image lies inside it
-    let (_, cr0, q0) = contraction_ranges(&y, &jac0);
+    let (_, cr0, q0, _) = contraction_ranges(&y, &jac0, &jm);
     let next_radii = |cr: &[[Ivl; 4]; 4], q: f64| -> Option<[f64; 4]> {
         let contracts = q < 1.0;
         if !contracts {
@@ -620,7 +629,7 @@ pub fn gn_enclose_tm(
             law_r,
             equal_setback,
         ));
-        let (_, cr, q) = contraction_ranges(&y, &jac);
+        let (_, cr, q, _) = contraction_ranges(&y, &jac, &jm);
         let contracts = q < 1.0;
         if !contracts {
             return Ok(None);
@@ -673,7 +682,7 @@ pub fn gn_enclose_tm(
         law_r,
         equal_setback,
     ));
-    let (cm, cr, q) = contraction_ranges(&y, &jk);
+    let (cm, cr, q, scales) = contraction_ranges(&y, &jk, &jm);
     // 1 - q rounded down: the quotient rounded up is then at least the exact one
     let gap = round_down(1.0 - q);
     if !(gap.is_finite() && gap > 0.0) {
@@ -709,22 +718,19 @@ pub fn gn_enclose_tm(
                     for _ in 0..4 {
                         pp = plus_c_times(b, &cm, &pp).map(|x| x.mid_poly());
                     }
-                    // the defect D = b + C P - P, and |x - P| <= |D| / (1 - q)
+                    // the defect D = b + C P - P, and |x - P| <= |D| / (1 - q), in the norm
+                    // q was taken in (#13692)
                     let mut b_minus_p = b;
                     for (bp, &pi) in b_minus_p.iter_mut().zip(&pp) {
                         *bp = *bp - pi;
                     }
                     let dd = plus_c_times(b_minus_p, &cm, &pp).map(|v| v.range());
-                    let mut e = 0.0_f64;
-                    for di in &dd {
-                        e = cmax(e, di.mag());
-                    }
-                    let e = round_up(e / gap);
-                    if !e.is_finite() {
+                    let e = radii_in(&dd.map(Ivl::mag), gap, scales.as_ref());
+                    if !e.iter().all(|x| x.is_finite()) {
                         not_finite = true;
                         break;
                     }
-                    let rems = plus_c_times(dd, &cr, &[Ivl::new(-e, e); 4]);
+                    let rems = plus_c_times(dd, &cr, &e.map(|ej| Ivl::new(-ej, ej)));
                     for ((sxc, &pc), &rem) in sx.iter_mut().zip(&pp).zip(&rems) {
                         sxc.set(i, kk, pc.with_rem(rem));
                     }

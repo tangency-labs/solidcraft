@@ -8,6 +8,10 @@ use std::path::PathBuf;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod native;
 
+/// A live screen (`screen@0.1`): one instance the app keeps running on a worker of its own.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub use native::screen::{ScreenSession, thread_stack_bytes as screen_thread_stack_bytes};
+
 /// Trusted app configuration, separate from the untrusted package's budgets.
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeOptions {
@@ -229,3 +233,8 @@ pub fn run_export<H: PluginHost + 'static>(host: H, manifest: &Manifest, compone
         (host, Err(craft_plugin::HostError::Trap { reason: "component execution requires an x86-64 or AArch64 native build".into() }))
     }
 }
+
+/// Shared compile-time input: `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE: &str = include_str!("importer_storage_fixture.wat");
+/// Path for file-based readers of `crates/craft-plugin-wasm/src/importer_storage_fixture.wat`.
+pub const IMPORTER_STORAGE_FIXTURE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/importer_storage_fixture.wat");

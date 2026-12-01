@@ -111,6 +111,8 @@ pub struct Plugin {
     pub updates: Option<String>,
     /// Its colour themes (`themes@0.1`): key `plugin:id/theme`, name and theme file.
     pub themes: Vec<(String, String, String)>,
+    /// Its live screen (`screen@0.1`): the frames it draws on a face of the model.
+    pub screen: Option<solidcraft_engine::plugin::screen::ScreenSpec>,
 }
 
 /// A folder under the plugins directory that is not a plugin.
@@ -188,6 +190,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         pictures: Vec::new(),
         updates: None,
         themes: Vec::new(),
+        screen: None,
     })
 }
 
@@ -277,6 +280,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     plugin.themes = themes;
     let executable = parsed.runtime.is_some();
     if let Some(runtime) = parsed.runtime {
+        plugin.screen = runtime.screen.clone();
         plugin.panel_entries = runtime.ui.as_ref().map(panel_entries).unwrap_or_default();
         plugin.entries = runtime.entries;
         plugin.ribbon_groups = runtime.ribbon_groups;
@@ -2106,8 +2110,8 @@ mod tests {
     fn legacy_shader_plugins_show_no_picture_rows() {
         let mut h = crate::scenario::Harness::new();
         let dir = h.dir.join("public-plugins");
-        write(&dir, "dusk", include_str!("../../../docs/plugin-examples/dusk/plugin.json"));
-        write(&dir, "panorama", include_str!("../../../docs/plugin-examples/panorama/plugin.json"));
+        write(&dir, "dusk", solidcraft_engine::PLUGIN_DUSK_MANIFEST);
+        write(&dir, "panorama", solidcraft_engine::PLUGIN_PANORAMA_MANIFEST);
         crate::prefs::control(&mut h.app, &serde_json::json!({"open":"Plugins"})).unwrap();
         let ctx = crate::fonts::test_context();
         for _ in 0..3 {
@@ -2538,6 +2542,7 @@ mod tests {
             pictures: Vec::new(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
             id: "ftc-frc-parts".into(),
             name: "FTC and FRC parts".into(),
             version: "0.1.0".into(),

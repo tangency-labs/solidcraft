@@ -3901,6 +3901,8 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             }
             app.viewport.hl_key = highlight_key;
         }
+        // Live plugin screens show in the Render preview as in the 3D view.
+        let screens = crate::plugin_screens::gpu_images(app);
         let slot = app.render_workspace.slot.clone();
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
@@ -3925,7 +3927,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             cap: [0.0; 4],
-            images: Vec::new(),
+            images: screens,
             clouds: Vec::new(),
             analysis: [0.0; 8],
             analysis_colors: [0.0; 36],

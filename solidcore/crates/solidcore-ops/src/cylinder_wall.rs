@@ -19,6 +19,19 @@ pub fn wall_frame(
     solidcore::surface::cylinder_wall::wall_frame(normal, w, axis, radius, convex, tol)
 }
 
+/// The angle of `p` about the axis through `o`, from `radial` towards `tangent`
+/// ([`solidcore::surface::cylinder_wall::angle_about`]).
+#[must_use]
+pub fn angle_about(
+    p: [f64; 3],
+    o: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    tangent: [f64; 3],
+) -> f64 {
+    solidcore::surface::cylinder_wall::angle_about(p, o, axis, radial, tangent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

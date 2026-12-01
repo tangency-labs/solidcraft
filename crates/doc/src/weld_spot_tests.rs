@@ -512,6 +512,126 @@ fn sheets_apart_or_overlapping_are_refused() {
     assert_eq!(site(&[&lower, &sunk], 1, [0.0, 0.0, 2.0]), Err(SpotRefusal::SheetsOverlap { sheet: 0 }));
 }
 
+/// The spot as built on a site found: the site's frame and thicknesses, diameter `D`.
+fn on_site(s: &SpotSite, style: SpotStyle) -> SpotWeld {
+    SpotWeld { at: s.at, normal: s.normal, thicknesses: s.sheets.iter().map(|x| x.thickness).collect(), diameter: D, style }
+}
+
+/// As found, sheets 0.5 apart build with a notice naming the gap: the far marks lie on the far
+/// sheet's real face (z = 3), the picked marks on the picked face (z = 0), and a ball sits in the
+/// middle of the gap (z = 1.75).
+#[test]
+fn sheets_apart_build_as_found_with_the_gap_named_and_the_marks_on_the_real_faces() {
+    let lower = sheet(0.0, 1.5);
+    let apart = sheet(2.0, 1.0);
+    let found = spot_site_as_found(&[&lower, &apart], 0, face_at(&lower, [0.0; 3]), [0.0; 3], D).unwrap();
+    let [SpotNotice::Gap { sheet: 1, gap }] = found.notices[..] else {
+        panic!("{:?}", found.notices);
+    };
+    assert!((gap - 0.5).abs() < 1e-9, "gap {gap}");
+    assert!(found.fit.gaps.len() == 1 && found.fit.upper.is_none(), "{:?}", found.fit);
+    for piece in spot_weld_fitted(&on_site(&found.site, STYLES[0]), &found.fit).unwrap() {
+        check(&piece.body, "marks across a gap");
+        let (lo, hi) = extent(&piece.body);
+        match piece.side {
+            SpotSide::Lower => assert!(hi <= 1e-9, "{hi}"),
+            SpotSide::Upper => assert!(lo >= 3.0 - 1e-9, "{lo}"),
+            SpotSide::Through => panic!("no pin in this style"),
+        }
+    }
+    let got = spot_weld_fitted(&on_site(&found.site, SpotLook::MarksSmallBall.style()), &found.fit).unwrap();
+    let ball = got.iter().find(|p| p.side == SpotSide::Through).expect("a ball");
+    let (lo, hi) = extent(&ball.body);
+    assert!(((lo + hi) / 2.0 - 1.75).abs() < 1e-6, "ball from {lo} to {hi}");
+}
+
+/// As found, sheets that overlap by 0.5 build with a notice naming the overlap; the far marks lie
+/// on the far sheet's real face (z = 2). Gaps not one per faying face are bad input. A sheet whose
+/// outer face lies inside the first sheet (#23629 review: [0.25, 1.25] in [0, 1.5]) is refused as
+/// an overlap, and a fit that puts it there is bad input, not a piece too thin.
+#[test]
+fn sheets_overlapping_build_as_found_with_the_overlap_named() {
+    let lower = sheet(0.0, 1.5);
+    let sunk = sheet(1.0, 1.0);
+    let found = spot_site_as_found(&[&lower, &sunk], 0, face_at(&lower, [0.0; 3]), [0.0; 3], D).unwrap();
+    let [SpotNotice::Overlap { sheet: 1, overlap }] = found.notices[..] else {
+        panic!("{:?}", found.notices);
+    };
+    assert!((overlap - 0.5).abs() < 1e-9, "overlap {overlap}");
+    let spot = on_site(&found.site, STYLES[0]);
+    for piece in spot_weld_fitted(&spot, &found.fit).unwrap() {
+        let (lo, _) = extent(&piece.body);
+        if piece.side == SpotSide::Upper {
+            assert!((2.0 - 1e-9..=2.0 + 1e-6).contains(&lo), "{lo}");
+        }
+    }
+    let wrong = SpotFit { gaps: vec![0.0, 0.0], upper: None };
+    assert!(matches!(spot_weld_fitted(&spot, &wrong), Err(SpotRefusal::Invalid(_))));
+    let buried = sheet(0.25, 1.0);
+    let face = face_at(&lower, [0.0; 3]);
+    assert!(matches!(spot_site_as_found(&[&lower, &buried], 0, face, [0.0; 3], D), Err(SpotRefusal::SheetsOverlap { sheet: 1 })));
+    let inside = SpotFit { gaps: vec![-1.25], upper: None };
+    let Err(SpotRefusal::Invalid(why)) = spot_weld_fitted(&spot, &inside) else {
+        panic!("a fit with the outer face inside the first sheet");
+    };
+    assert!(why.contains("inside the first sheet"), "{why}");
+}
+
+/// As found, a sheet tilted 5° builds with a notice for each of its tilted faces, 5° each; the far
+/// marks lie on its tilted outer face, the same rings as on the picked face, tilted. A curved face
+/// is still refused, naming the curved spot as the fix.
+#[test]
+fn a_tilted_sheet_builds_as_found_with_its_marks_on_the_tilted_face() {
+    let lower = sheet(0.0, 1.5);
+    let tilted = block([-20.0, -20.0, 1.5], [40.0, 40.0, 1.0]);
+    let tilted = transform_matrix(&tilted, affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap()).unwrap();
+    let found = spot_site_as_found(&[&lower, &tilted], 0, face_at(&lower, [0.0; 3]), [0.0; 3], D).unwrap();
+    assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
+    for notice in &found.notices {
+        let SpotNotice::Tilted { sheet: 1, angle, .. } = *notice else {
+            panic!("{notice:?}");
+        };
+        assert!((angle - 5f64.to_radians()).abs() < 1e-9, "{angle}");
+    }
+    let (_, n) = found.fit.upper.expect("the outer face is tilted");
+    assert!(near(n, [5f64.to_radians().sin(), 0.0, 5f64.to_radians().cos()]), "{n:?}");
+    let got = spot_weld_fitted(&on_site(&found.site, STYLES[0]), &found.fit).unwrap();
+    let edge = |side| got.iter().find(|p| p.side == side && p.zone == SpotZone::Edge).expect("an edge ring");
+    let (up, down) = (edge(SpotSide::Upper), edge(SpotSide::Lower));
+    check(&up.body, "tilted edge ring");
+    close(volume(&up.body), volume(&down.body), "tilted edge ring");
+    let (lo, hi) = extent(&up.body);
+    assert!(hi - lo >= 1.05 * D * 5f64.to_radians().sin(), "{lo} {hi}");
+    let ball = solidcraft_kernel::profiles::ball([0.0, 0.0, 10.0], 5.0, None).unwrap();
+    assert_eq!(spot_site_as_found(&[&ball, &lower], 0, 0, [0.0, 0.0, 15.0], D), Err(SpotRefusal::FaceNotFlat { sheet: 0, face: 0 }));
+}
+
+/// As found, a sheet tilted 60° whose lower face's edge lies 3 from where the line crosses that
+/// face, along the face, and 1.5 from the line itself: the room is the line's (#23629 review), so a
+/// spot of 5 is refused naming 3, and one of 2.9 is taken with a room of 1.5. Both its faces are
+/// named tilted by 60°.
+#[test]
+fn a_tilted_face_s_room_is_measured_from_the_line() {
+    let lower = sheet(0.0, 1.5);
+    let steep = block([-10.0, -10.0, 1.5], [13.0, 20.0, 0.2]);
+    let steep = transform_matrix(&steep, affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 60f64.to_radians()).unwrap()).unwrap();
+    let face = face_at(&lower, [0.0; 3]);
+    let got = spot_site_as_found(&[&lower, &steep], 0, face, [0.0; 3], D);
+    let Err(SpotRefusal::PastFaceEdge { sheet: 1, fits, .. }) = got else {
+        panic!("{got:?}");
+    };
+    assert!((fits - 3.0).abs() < 1e-6, "fits {fits}");
+    let found = spot_site_as_found(&[&lower, &steep], 0, face, [0.0; 3], 2.9).unwrap();
+    assert!((found.site.room - 1.5).abs() < 1e-6, "room {}", found.site.room);
+    assert_eq!(found.notices.len(), 2, "{:?}", found.notices);
+    for notice in &found.notices {
+        let SpotNotice::Tilted { sheet: 1, angle, .. } = *notice else {
+            panic!("{notice:?}");
+        };
+        assert!((angle - 60f64.to_radians()).abs() < 1e-9, "{angle}");
+    }
+}
+
 /// A listed sheet the line does not reach is missed; one on the outer side of the picked face means
 /// the face is not an outer face of the stack.
 #[test]
@@ -933,4 +1053,74 @@ fn marks_thicker_than_a_concave_face_curves_are_refused_with_a_diameter_that_bui
     assert!(fits < d && fits > 0.5, "fits {fits}");
     let site = spot_site_curved(both, 0, face, p, fits).unwrap();
     assert_eq!(spot_weld_on(both, &site, fits, style).unwrap().len(), 6);
+}
+
+/// Every look on `site` builds with [`spot_weld_on`], each body passing the kernel's check.
+fn every_look_builds_on(sheets: &[&Body], site: &SpotSite, what: &str) {
+    for style in STYLES {
+        let got = spot_weld_on(sheets, site, D, style).unwrap_or_else(|e| panic!("{what}, {style:?}: {e:?}"));
+        assert!(!got.is_empty(), "{what}, {style:?}");
+        for piece in &got {
+            check(&piece.body, what);
+        }
+    }
+}
+
+/// A sheet whose top is a gentle bump along x (a B-spline profile extruded along y, the wall an
+/// extrusion of a B-spline curve) on a flat sheet, picked on the bump off its crest: the curved
+/// site takes it (#24081 proves the extrusion's normals), its line tilted off the vertical with
+/// the face, and every look builds on it.
+#[test]
+fn a_spot_on_an_extruded_spline_face_builds_every_look() {
+    let lower = block([-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]);
+    let top = solidcraft_kernel::profiles::ProfileCurve::Nurbs {
+        degree: 3,
+        points: [(-30.0, 1.0), (-15.0, 1.0), (-5.0, 2.0), (5.0, 2.0), (15.0, 1.0), (30.0, 1.0)].iter().map(|&(x, z)| [x, -20.0, z, 1.0]).collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        pline([30.0, -20.0, 0.0], [-30.0, -20.0, 0.0]),
+        pline([-30.0, -20.0, 0.0], [-30.0, -20.0, 1.0]),
+        top,
+        pline([30.0, -20.0, 1.0], [30.0, -20.0, 0.0]),
+    ];
+    let upper = solidcraft_kernel::profiles::extrude_curves(&profile, [0.0, 1.0, 0.0], 40.0, true).unwrap();
+    let both: &[&Body] = &[&lower, &upper];
+    let (face, p) = first_hit(&upper, [4.0, 3.0, 10.0], [0.0, 0.0, -1.0]);
+    let site = spot_site_curved(both, 1, face, p, D).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(site.normal[2] < -0.9 && site.normal[0].abs() > 1e-3, "{site:?}");
+    assert_eq!(site.sheets.iter().map(|s| s.sheet).collect::<Vec<_>>(), [1, 0]);
+    every_look_builds_on(both, &site, "an extruded spline face");
+}
+
+/// Two sheets cut from one slab by a bicubic B-spline sheet (one Bezier patch over x and y from
+/// -30 to 30, its middle control points 3 up: `z = 3 w(t) w(s)`, `w(t) = 3 t (1 - t)`), so their
+/// faying faces are B-spline faces; picked on the slab's flat top off the bump's middle: the
+/// curved site proves the B-spline faces single-valued over the footprint (#24081), each sheet's
+/// thickness along the vertical line is the bump's height there, and every look builds.
+#[test]
+fn a_spot_across_b_spline_faying_faces_builds_every_look() {
+    use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+    let xs = [-30.0, -10.0, 10.0, 30.0];
+    let ctrl = xs
+        .iter()
+        .flat_map(|&y| xs.iter().map(move |&x| HPoint::weighted(Vec3::new(x, y, if x.abs() < 20.0 && y.abs() < 20.0 { 3.0 } else { 0.0 }), 1.0)))
+        .collect();
+    let knots = || vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let surface = NurbsSurface::from_homogeneous([3, 3], [knots(), knots()], ctrl).unwrap();
+    let cutter = solidcraft_kernel::nurbs_sheet(&surface).unwrap();
+    let slab = block([-20.0, -20.0, -2.0], [40.0, 40.0, 6.0]);
+    let parts = split_body_by_sheet_where_it_cuts(&slab, &cutter, 0).unwrap().expect("the bump cuts the slab in two");
+    assert_eq!(parts.len(), 2);
+    let top_of = |b: &Body| b.exact_bounds().unwrap().max.z;
+    let (lower, upper) = if top_of(&parts[0]) < top_of(&parts[1]) { (&parts[0], &parts[1]) } else { (&parts[1], &parts[0]) };
+    let both: &[&Body] = &[lower, upper];
+    let (face, p) = first_hit(upper, [3.0, 2.0, 10.0], [0.0, 0.0, -1.0]);
+    let site = spot_site_curved(both, 1, face, p, D).unwrap_or_else(|e| panic!("{e:?}"));
+    let w = |t: f64| 3.0 * t * (1.0 - t);
+    let z = 3.0 * w(33.0 / 60.0) * w(32.0 / 60.0);
+    assert_eq!(site.sheets.iter().map(|s| s.sheet).collect::<Vec<_>>(), [1, 0]);
+    let (t_up, t_low) = (site.sheets[0].thickness, site.sheets[1].thickness);
+    assert!((t_up - (4.0 - z)).abs() < 1e-6 && (t_low - (z + 2.0)).abs() < 1e-6, "{t_up} {t_low}, bump {z}");
+    every_look_builds_on(both, &site, "B-spline faying faces");
 }

@@ -435,7 +435,7 @@ struct Writer {
     last_threads: Option<(Arc<ModelState>, Vec<usize>)>,
     states: Vec<Json>,
     state_index: HashMap<usize, usize>,
-    /// Each kernel body's place in `bodies`, by its record.
+    /// Each kernel body's place in `bodies`, by its solid (`Body::solid_id`: no record is read).
     body_index: HashMap<usize, usize>,
     /// The rounds that made bodies (`Body::rounds`): the body, the body they were made on (both
     /// places in `bodies`), and the edges they rounded there with their radii.
@@ -572,7 +572,7 @@ impl Writer {
     /// were made on, each written once though no state holds it: a later round at a corner where
     /// they meet blends them again, in a model opened from the file as in one evaluated anew.
     fn body(&mut self, body: &Body) -> usize {
-        let key = |b: &Body| std::ptr::from_ref(b.record()).addr();
+        let key = |b: &Body| b.solid_id();
         self.bodies.push(body.clone());
         let first = self.bodies.len() - 1;
         self.body_index.entry(key(body)).or_insert(first);
@@ -1313,6 +1313,19 @@ impl SavedModel {
     /// and the bytes it counted: over `budget` when the final state alone is. `None` only for
     /// records it cannot read.
     pub fn thinned(&self, pieces: &[Vec<(usize, usize)>], budget: usize) -> Option<(SavedModel, Vec<usize>, usize)> {
+        self.thinned_without(pieces, budget, &[])
+    }
+
+    /// [`Self::thinned`] for a model some of whose kernel bodies cannot be stored (`unusable[i]`
+    /// is set for `self.bodies[i]`, a body that did not survive the cache's round-trip, #21610).
+    /// A state is whole: it lists every body of the model at that point, so one body cannot be
+    /// left out of it (the state would open as another model). A state holding an unusable body
+    /// (or one whose rounds were made on it) is left out as a whole, with the features that
+    /// result in it, and opening evaluates those again from the state before them; the other
+    /// states and their bodies keep the cache. `None` also when the final state is one of them:
+    /// it is what the design shows and is kept whatever it costs, so there is nothing sound left
+    /// to keep.
+    pub fn thinned_without(&self, pieces: &[Vec<(usize, usize)>], budget: usize, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>, usize)> {
         let list = |key: &str| self.records.get(key).and_then(Json::as_array);
         let (features, states, model_bodies) = (list("features")?, list("states")?, list("model_bodies")?);
         let (names, sketches) = (list("names")?, list("sketches")?);
@@ -1381,7 +1394,18 @@ impl SavedModel {
         let named_faces = list("named_faces")?.clone();
         let mut used =
             [&surface_sheets, &threads, &key_sets, &named_faces].iter().flat_map(|l| bytes(l.as_slice())).fold(0usize, |t, b| t.saturating_add(b));
+        // Per model body: whether it, or a body its rounds were made on, cannot be stored.
+        let any_unusable = unusable.contains(&true);
+        let bad: Vec<bool> =
+            if any_unusable { body_of.iter().map(|&k| with_before(k).iter().any(|b| unusable.get(*b) == Some(&true))).collect() } else { Vec::new() };
         for s in std::iter::once(last).chain(order) {
+            // A state holding a body the cache cannot store exactly is not kept (see above).
+            if any_unusable && state_bodies.get(s)?.iter().any(|&m| bad.get(m) == Some(&true)) {
+                if s == last {
+                    return None;
+                }
+                continue;
+            }
             let (mut adds, mut new_names, mut new_sketches) = (HashMap::new(), std::collections::HashSet::new(), std::collections::HashSet::new());
             let mut records = *state_bytes.get(s)?;
             for &m in state_bodies.get(s)? {
@@ -1605,7 +1629,7 @@ impl Model {
                 if digest == 0 {
                     return Err(bad("saved model: import heals"));
                 }
-                if heal && let Some((_, step_digest)) = import_digests.steps.get(&id) {
+                if heal && let Some((_, step_digest, _)) = import_digests.steps.get(&id) {
                     import_digests.heals.insert(id, (*step_digest, ImportHeal::Digest(digest)));
                 }
             }
@@ -1668,7 +1692,7 @@ impl Model {
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
                 for body in &mut Arc::make_mut(current).bodies {
-                    let key = (std::ptr::from_ref(body.body.record()).addr(), body.names.id());
+                    let key = (body.body.solid_id(), body.names.id());
                     if original && body.feature == f.id && before.body(&body.name).is_none() {
                         construction.insert(key, f.id);
                     }

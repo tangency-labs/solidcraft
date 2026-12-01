@@ -117,8 +117,8 @@ use crate::curve::curve::p2::{
     proj_signed_angle, CcGlobalSolver, CciGlobalSolver, Curve, CurveKind, CurvePropertyType,
     BSPLINE_CURVE_TYPE, LINE_TYPE,
 };
-use crate::curve::curve::p3::local_curve_intersect;
 use crate::curve::curve::p3::PointSolveOptions;
+use crate::curve::curve::p3::{curve_solve_newton, local_curve_intersect};
 use crate::curve::curve::p4::proj_dist;
 use crate::curve::curve::p5::{local_property_analysis, make_curve_cache};
 use crate::curve::curve::p6::is_measurable_box;
@@ -950,18 +950,36 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
         for (&g1, &g2) in guesses1.iter().zip(&guesses2) {
             // call LocalCurveSolve (status ignored upstream; passed on as the fork,
             // tangency-labs/smlib 8311f8e)
-            let found = match curve1.local_curve_solve::<O>(
-                k,
-                &ivl1,
-                curve2,
-                &ivl2,
-                local_solver_op,
-                tol,
-                Some(self.base.at_distance),
-                opt_slice,
-                [g1, g2],
-                handles,
-            )? {
+            let result = if local_solver_op == Op::ProjectedMinimize {
+                curve_solve_newton(
+                    k,
+                    curve1,
+                    &ivl1,
+                    curve2,
+                    &ivl2,
+                    local_solver_op,
+                    tol,
+                    Some(self.base.at_distance),
+                    opt_slice,
+                    [g1, g2],
+                    handles,
+                    Some(&mut self.rejected_projected_distance),
+                )
+            } else {
+                curve1.local_curve_solve::<O>(
+                    k,
+                    &ivl1,
+                    curve2,
+                    &ivl2,
+                    local_solver_op,
+                    tol,
+                    Some(self.base.at_distance),
+                    opt_slice,
+                    [g1, g2],
+                    handles,
+                )
+            };
+            let found = match result? {
                 (true, s) => Some(s),
                 (false, _) => None,
             };
@@ -1650,6 +1668,17 @@ impl Curve {
             },
             &mut sols,
         )?;
+
+        // A rejected pair is still a feasible witness. Do not claim a global
+        // minimum farther than a point that the search itself evaluated.
+        if op == Op::ProjectedMinimize && gs.rejected_projected_distance.is_finite() {
+            for index in (0..sols.len()).rev() {
+                if sols.at(index)?.start.solution_value > gs.rejected_projected_distance + dist_tol
+                {
+                    sols.remove_at(index, 1);
+                }
+            }
+        }
 
         Ok(sols)
     }

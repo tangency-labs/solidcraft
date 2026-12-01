@@ -6,7 +6,9 @@
 use solidcore_ops::develop as ops;
 use solidcore_ops::develop::{BendOps as _, LapOps as _, Rigid2Ops as _, Rigid3Ops as _};
 use solidcore_record::brep::Curve;
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Rigid2, Rigid3, Sheet, Surface, Zone,
+};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::develop::{
     BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Develop, Folded, HoleBend, HoleRefusal,
@@ -99,6 +101,11 @@ fn bead_against(r: ops::BeadAgainst) -> BeadAgainst {
 }
 
 /// The kernel's refusal of a contour, as the interface's.
+/// The bends' zones as `solidcore-ops` takes them.
+fn hole_bends(bends: &[HoleBend<ops::Bent>]) -> Vec<ops::HoleBend> {
+    bends.iter().map(|b| ops::HoleBend { zone: b.zone.clone(), bent: b.bent, tabs: b.tabs.clone() }).collect()
+}
+
 fn hole_refusal(r: ops::HoleRefusal) -> HoleRefusal {
     match r {
         ops::HoleRefusal::Thickness => HoleRefusal::Thickness,
@@ -109,6 +116,8 @@ fn hole_refusal(r: ops::HoleRefusal) -> HoleRefusal {
         ops::HoleRefusal::TwoBends => HoleRefusal::TwoBends,
         ops::HoleRefusal::Unreadable => HoleRefusal::Unreadable,
         ops::HoleRefusal::NoVolume => HoleRefusal::NoVolume,
+        ops::HoleRefusal::Meet { fields } => HoleRefusal::Meet { fields },
+        ops::HoleRefusal::KeepOut { field } => HoleRefusal::KeepOut { field },
     }
 }
 
@@ -240,8 +249,34 @@ impl Develop for Solidcore {
         holes: &[(Vec2, f64)],
         t: f64,
     ) -> Result<Vec<HoleMass>, HoleRefusal> {
-        let bends: Vec<ops::HoleBend> = bends.iter().map(|b| ops::HoleBend { zone: b.zone.clone(), bent: b.bent, tabs: b.tabs.clone() }).collect();
-        ops::hole_masses(panels, material, &bends, holes, t).map_err(hole_refusal)
+        ops::hole_masses(panels, material, &hole_bends(bends), holes, t).map_err(hole_refusal)
+    }
+
+    fn cut_holes(
+        &self,
+        panels: &[HolePanel],
+        material: &[(usize, Region2)],
+        bends: &[HoleBend<ops::Bent>],
+        holes: &[((Vec2, f64), u64, bool)],
+        keep_out: &[Region2],
+    ) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
+        ops::cut_holes(panels, material, &hole_bends(bends), holes, keep_out).map_err(hole_refusal)
+    }
+
+    fn zone_middle(&self, zone: &Zone) -> Vec2 {
+        ops::zone_middle(zone)
+    }
+
+    fn zones_cross(&self, a: &Zone, b: &Zone) -> bool {
+        ops::zones_cross(a, b)
+    }
+
+    fn overlap_across(&self, a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+        ops::overlap_across(a, common, zone)
+    }
+
+    fn shared_edge_ways(&self, a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+        ops::shared_edge_ways(a, b, zone)
     }
 
     fn curve_through(&self, points: &[Vec2]) -> Vec<Seg2> {

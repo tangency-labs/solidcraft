@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use solidcore_record::Vec3;
 use solidcraft_doc::{IDENTITY, Mat, ModelBody, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_kernel::hlr::SilhouetteClip;
 use solidcraft_kernel::{KernelError, map_with_local_pools};
 
 use super::Refused;
@@ -25,11 +26,37 @@ const MESH_MIB: usize = 512;
 const MESH_BYTES: usize = MESH_MIB * 1024 * 1024;
 const MAX_BODIES: usize = 100_000;
 
+/// An edge's drawable heights along a jog, measured along `axis` from `origin`.
+#[derive(Clone)]
+pub(crate) struct EdgeClip {
+    pub origin: Vec3,
+    pub axis: Vec3,
+    pub kept: Vec<[f64; 2]>,
+    pub line_heights: Option<[f64; 2]>,
+}
+
+impl EdgeClip {
+    /// The intervals of a straight edge, as fractions from its start to its end.
+    pub fn line_ranges(&self) -> Option<Vec<[f64; 2]>> {
+        let [start, end] = self.line_heights?;
+        let fraction = |height: f64| ((height - start) / (end - start)).clamp(0.0, 1.0);
+        Some(if start < end {
+            self.kept.iter().map(|&[lo, hi]| [fraction(lo), fraction(hi)]).collect()
+        } else {
+            self.kept.iter().rev().map(|&[lo, hi]| [fraction(hi), fraction(lo)]).collect()
+        })
+    }
+}
+
 pub(crate) struct Placement {
     pub mesh: usize,
     pub transform: Mat,
     /// Per edge: whether it is drawn.
     pub visibility: Vec<bool>,
+    /// Edges clipped before their lines take part in visibility and coincidence.
+    pub edge_clips: BTreeMap<usize, EdgeClip>,
+    /// Coplanar jog spans clipped from apparent contours before occlusion.
+    pub silhouette_clips: Vec<SilhouetteClip>,
     /// Per edge, when sources are asked for: whether it is a tangent edge.
     pub tangent: Vec<bool>,
     /// The pairs of faces every edge between which is drawn, sorted.
@@ -198,10 +225,15 @@ pub(crate) fn prepare(
     says: fn(Refused) -> String,
 ) -> Result<Scene> {
     let items = placed(s, world, shown, cmd)?;
-    prepare_placed(&items, cmd, tolerance, ask, says, MESH_BYTES, tessellate)
+    prepare_placed(&items, cmd, tolerance, ask, says)
 }
 
-fn prepare_placed(
+/// The export meshes of already placed bodies, including a drawing view's cut geometry.
+pub(crate) fn prepare_placed(items: &[Placed<'_>], cmd: &str, tolerance: f64, ask: Ask, says: fn(Refused) -> String) -> Result<Scene> {
+    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, tessellate)
+}
+
+fn prepare_limited(
     items: &[Placed<'_>],
     cmd: &str,
     tolerance: f64,
@@ -323,6 +355,8 @@ fn prepare_placed(
             mesh: item.group,
             transform: item.transform,
             visibility: p.visibility,
+            edge_clips: BTreeMap::new(),
+            silhouette_clips: Vec::new(),
             tangent: p.tangent,
             joins: p.joins,
             reference: false,
@@ -486,7 +520,7 @@ mod tests {
             calls.fetch_add(1, Ordering::Relaxed);
             tessellate(item, tolerance)
         };
-        let run_at_limit = |items: &[Placed<'_>], limit| prepare_placed(items, "test", 0.02, ask, |why| why.to_string(), limit, counted);
+        let run_at_limit = |items: &[Placed<'_>], limit| prepare_limited(items, "test", 0.02, ask, |why| why.to_string(), limit, counted);
         let reuse = run_at_limit(&items, MESH_BYTES).unwrap();
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
         assert_eq!(reuse.placements.len(), 2);

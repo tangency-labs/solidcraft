@@ -61,7 +61,7 @@ const MAX_VOLUMES: usize = 16;
 const MAX_BOOLEANS: usize = 256;
 
 /// How many samples `p` asks for (`min`…`MAX_SAMPLES`, default the study's steps + 1).
-fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
+pub(in crate::cmd) fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
     if m.steps == 0 {
         return Err(bad(cmd, "the study has no steps"));
     }
@@ -84,7 +84,14 @@ fn step_of(m: &MotionStudy, k: usize, n: usize) -> f64 {
 /// closed loops follow on their branch, as `motion.play` places them; contact sets stop it only
 /// when `contact`). `each` sees the copy at every sample and answers whether to go on. Returns
 /// where the motion stopped short (all `None` when it did not).
-fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl FnMut(&Session, usize) -> Result<bool>) -> Result<Stopped> {
+pub(in crate::cmd) fn play(
+    s: &Session,
+    m: &MotionStudy,
+    n: usize,
+    contact: bool,
+    cmd: &str,
+    mut each: impl FnMut(&Session, usize) -> Result<bool>,
+) -> Result<Stopped> {
     let mut t = s.scratch();
     // Played from where the parts are placed: moves only shown are not where joints are solved.
     t.clear_pending_moves();
@@ -93,7 +100,7 @@ fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl Fn
     }
     let given = keyed(m);
     for k in 0..n {
-        let want = values_at(&t, m, step_of(m, k, n));
+        let want = values_at(&t, m, step_of(m, k, n), cmd)?;
         let (r, _) = drive_with_contact(&mut t, &want, &given)?;
         let go = each(&t, k)?;
         let (by_loop, by_contact) = (r["stopped_by_loop"].as_object(), r["stopped_by_contact"].as_object());
@@ -109,9 +116,9 @@ fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl Fn
 
 /// Where [`play`] stopped short: the replies' `stopped_at` and `stopped_by_loop`, and the
 /// contact that stopped it (which only a plot reports: interference plays without contact).
-struct Stopped {
-    stop: StudyStop,
-    by_contact: Option<Map<String, Value>>,
+pub(in crate::cmd) struct Stopped {
+    pub(in crate::cmd) stop: StudyStop,
+    pub(in crate::cmd) by_contact: Option<Map<String, Value>>,
 }
 
 /// The derivative of samples `v` spaced `h` apart: central differences inside, second-order
@@ -206,7 +213,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); series.len()];
     let mut path: Vec<Vec3> = Vec::new();
     let mut taken = 0;
-    let stop = play(s, &m, n, true, |t, _| {
+    let stop = play(s, &m, n, true, cmd, |t, _| {
         taken += 1;
         let now = active_joint_values(&t.doc);
         for ((id, i), out) in series.iter().zip(values.iter_mut()) {
@@ -488,7 +495,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let mut found: BTreeMap<(u64, u64), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
     let mut booleans = MAX_BOOLEANS;
-    let stop = play(s, &m, n, false, |t, k| {
+    let stop = play(s, &m, n, false, cmd, |t, k| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
             return Ok(false);

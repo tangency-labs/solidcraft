@@ -3060,10 +3060,38 @@ impl FilletBrep {
         } else {
             mid_guess()
         };
+        // Not upstream (solidcore#3453): elsewhere the midpoint stays the guess, but where
+        // the rails cross twice it can lie past halfway to their other crossing. A round
+        // whose side face meets the common face at a shallow kink stands off its edge by
+        // far less than its radius, so the midpoint (about a radius off each edge) is no
+        // nearer the corner than the other crossing: a round of 3 on a straight edge and on
+        // one 12.7 degrees off a circle's tangent found the crossing 4.9 mm on, where the
+        // ball touches the circle past the arc's end. The rails' crossing to second order is
+        // solved from as well, and taken only where it is another crossing nearer the corner's
+        // vertex: the second-order guess can also reach a neighbouring corner's crossing (a notch
+        // narrower than its chamfers), which lies farther off, and there the midpoint's crossing
+        // stays the corner. Where the midpoint's solve finds none the vertex fails as before.
+        let second_guess = if past_end || near_tangent {
+            None
+        } else {
+            ignore_status(second_order_rail_guess(
+                k,
+                target,
+                face,
+                [(fs1, rail_index1), (fs2, rail_index2)],
+                ends,
+            ))?
+        };
+        // two crossings within the filleted edges' tolerance are one
+        let mut same_tol = 0.0_f64;
+        for (e, _, _) in ends.iter().flatten() {
+            same_tol = same_tol.max(edge::tolerance(target, *e)?);
+        }
 
         // Get the TsectPnts and call the solver.
         let (vu1, mut tsect1) = self.rail_end_tsect(v, Some(fillet_geom1), None, OP)?;
         let (vu2, mut tsect2) = self.rail_end_tsect(v, Some(fillet_geom2), None, OP)?;
+        let (start1, start2) = (tsect1.clone(), tsect2.clone());
         // WR-300 (the fork's tangency-labs/smlib@465b62b): the radii are held at their
         // end values only at a corner calculated as constant radius, as the rail/side-edge
         // search holds them; upstream holds them anywhere, so the rails met at a ball that
@@ -3082,6 +3110,49 @@ impl FilletBrep {
             hold_end_radii,
             OP,
         );
+        // the second-order guess's crossing, where it is another one nearer the corner's vertex
+        let found = match (second_guess, &found) {
+            (Some(guess), Ok(true)) => {
+                let (mut second1, mut second2) = (start1, start2);
+                let second = ignore_status(solvers.rail_rail_intersect(
+                    k,
+                    target,
+                    s1,
+                    guess,
+                    rail_index1,
+                    s2,
+                    rail_index2,
+                    &mut second1,
+                    &mut second2,
+                    hold_end_radii,
+                    OP,
+                ))?;
+                let parted = if second == Some(true) {
+                    let common = face_surface(target, face, OP)?;
+                    let at = |t: &TsectPnt| -> Result<Point3> {
+                        common.evaluate_point(k, t.uv_pos(srf(rail_index1, OP)?))
+                    };
+                    let (one, two) = (at(&tsect1)?, at(&second1)?);
+                    match cp_vertex {
+                        Some(cv) => {
+                            let corner_pnt = vertex::point(target, cv)?;
+                            two.distance(one) > same_tol
+                                && two.distance(corner_pnt) < one.distance(corner_pnt)
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if parted {
+                    (tsect1, tsect2) = (second1, second2);
+                    Ok(true)
+                } else {
+                    found
+                }
+            }
+            _ => found,
+        };
         // the vertex uses' points are written in place, also on a failure
         self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
         self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);

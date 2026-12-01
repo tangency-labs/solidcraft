@@ -467,6 +467,40 @@ pub fn set_tolerance(
     Ok(())
 }
 
+/// Not upstream (#17295): raises the B-rep's tolerance to cover its widest face, edge or vertex
+/// tolerance, and with it every smaller one ([`set_tolerance`]); whether it raised.
+///
+/// The check refuses an item whose tolerance reaches
+/// [`LARGE_SMALL_SIZE_RATIO`](crate::geom::tol::LARGE_SMALL_SIZE_RATIO) times the B-rep's
+/// (`SmBrep` Test #5 for a face, #59 for an edge, #82 for a vertex). A stitch across a gap
+/// gives its edge a tolerance a little over the gap, and a body at the context's zone tolerance
+/// (1e-5 by default, a limit of 0.01) reaches the limit at a gap in the hundredths; so do
+/// the wide edges the input already had. Where the widest tolerance is at or past the limit the
+/// body's goes to a thousandth of it with 1 % room, as a weld bead's does; a body whose items
+/// are all under the limit is left as it is.
+///
+/// # Errors
+///
+/// Those of [`set_tolerance`]; [`SolidError::NotFound`] for a dangling id.
+pub fn cover_widest_tolerance(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let mut widest = 0.0_f64;
+    for f in brep_faces(b)? {
+        widest = widest.max(b.face(f)?.tolerance);
+    }
+    for e in brep_edges(b)? {
+        widest = widest.max(b.edge(e)?.tolerance);
+    }
+    for v in brep_vertices(b, None)? {
+        widest = widest.max(b.vertex(v)?.tolerance);
+    }
+    let ratio = crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
+    if !widest.is_finite() || widest < ratio * b.tolerance() {
+        return Ok(false);
+    }
+    set_tolerance(k, b, widest * 1.01 / ratio, true, true)?;
+    Ok(true)
+}
+
 // ---- UV trim curves -----------------------------------------------------------------------
 
 /// `RebuildUVTrimCurves`: rebuilds the UV trim curve of every edge use that has one

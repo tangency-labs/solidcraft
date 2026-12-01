@@ -1,9 +1,9 @@
 //! Original, headless CPU/GPU Glass evidence. This is not an application or image-quality acceptance test.
 //! Run with `--features solidcraft-render/raytrace-cpu`; output directory must not exist.
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_geom::MeshGeom;
 use solidcraft_geom::{Aabb3, Mesh, Vec3Geom};
+use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
     glass_model::{Dispersion, GlassModel, ThinFilm},

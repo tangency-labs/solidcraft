@@ -57,7 +57,7 @@ pub(super) struct Resolution {
 
 impl Resolution {
     pub(super) fn of(body: &Body) -> Self {
-        let tolerance = body.record().tolerance;
+        let tolerance = body.tolerance();
         let size = body.size();
         let rounding = 4096. * f64::EPSILON;
         let linear = if tolerance.is_finite() && tolerance > 0. { tolerance } else { 0. };

@@ -304,6 +304,19 @@ fn an_app_serves_prompts_templates_and_markdown_or_binary_resources() {
     assert_eq!(s.tools().asked, [r#"describe {"part":"bracket"}"#]);
 }
 
+#[test]
+fn resource_reads_require_a_nonempty_uri() {
+    let mut server = Server::new(info(), Library::default());
+    for params in [json!({}), json!({"uri": null}), json!({"uri": 42}), json!({"uri": ""}), json!({"uri": "   "})] {
+        let response = reply(&mut server, &json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": params})).unwrap();
+        assert_eq!(response["error"]["code"], -32602, "{params}: {response}");
+    }
+    let missing = reply(&mut server, &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "lib://missing"}})).unwrap();
+    assert_eq!(missing["error"]["code"], -32002);
+    let known = reply(&mut server, &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "lib://readme"}})).unwrap();
+    assert_eq!(known["result"]["contents"][0]["uri"], "lib://readme");
+}
+
 /// A prompt is filled in only with the arguments its listing declares, each a string, the
 /// required ones present; anything else is invalid params and the app is never asked.
 #[test]

@@ -216,8 +216,8 @@ fn component_origin_datums_are_drawn_like_the_design_origin() {
     h.step(&json!({"click":{"handle":format!("fold:occurrence:{occurrence}")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("fold:o:{occurrence}/origin")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("eye:o:{occurrence}/origin")}})).unwrap();
-    let size = crate::selection::origin_size(h.app.cam.half_height());
     let at = Vec3::new(20., 30., 40.);
+    let size = crate::viewport::origin_axis_size_at(&h.app, at);
     for (name, _, q) in crate::viewport::construction_quads(&h.app) {
         assert!(q[0].dist(at) < 1e-8, "{name} starts at the placement's origin, not a square around it");
         assert!((q[1].dist(at) - size).abs() < 1e-8, "{name} spans one origin size along its own axis");

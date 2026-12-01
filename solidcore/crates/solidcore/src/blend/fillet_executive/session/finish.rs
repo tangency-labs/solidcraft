@@ -1695,9 +1695,11 @@ mod pre_edit_tests {
 
 /// A ball that does not fit a face it rolls on (WR-462, tangency-labs/solidcore#1172; since the
 /// retirement of `fillet_refuse_ball_not_fitting`, judged by `BallIsRegular`, WR-696): a
-/// 60 x 40 x 20 box, its top edge at x = 60 rounded r3, then the round's end arc on the face
-/// y = 40 with the two edges tangent to it (the top edge at y = 40, the vertical edge at
-/// x = 60, y = 40): the ball rolls on the r3 round, so one of radius over 3 does not fit it.
+/// 60 x 40 x 20 box, its top edge at x = 60 rounded r3. Rounding the unjoined r3 end arc alone on
+/// face y = 40 at a radius over 3 is refused before the corners (`BallDoesNotFit`, naming <= 3),
+/// while rounding the full 3-edge tangent chain (end arc plus its two perpendicular straight
+/// flanking edges on y = 40) at R = 3.1 or 7.0 now builds an exact `TightCorner` bridge
+/// (#17346 / solidcore#2546) with closed-form removed volume.
 /// (The box's earlier case, an r5 round on the top edge at y = 40 then the r3 round into
 /// it, rounded the seam the old corner made between the two rounds; the blend corner ends
 /// the r3 round at its smooth vertex instead, so that seam is gone, #2400.)
@@ -1739,16 +1741,36 @@ mod ball_fit_tests {
         nearest.1.unwrap()
     }
 
-    /// The executive's error code after the round of `radius` on the r3 round's end, and its
-    /// result.
-    fn end_round(radius: f64) -> (i32, Result<()>) {
-        let mut k = Kernel::default();
+    fn r3_box(k: &mut Kernel) -> Brep {
         let mut body =
-            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 60.0, 40.0, 20.0)
+            crate::primitive::api_primitives::create_box(k, Point3::ZERO, 60.0, 40.0, 20.0)
                 .unwrap();
-        let e = edge_near(&k, &body, [60.0, 20.0, 20.0]);
-        crate::blend::fillet_executive::api::fillet_edges(&mut k, &mut body, &[e], 3.0, 1, 1, 1.0)
+        let e = edge_near(k, &body, [60.0, 20.0, 20.0]);
+        crate::blend::fillet_executive::api::fillet_edges(k, &mut body, &[e], 3.0, 1, 1, 1.0)
             .unwrap();
+        body
+    }
+
+    /// The executive's error code after rounding only the unjoined r3 end arc on y = 40 at
+    /// `radius`, and its result.
+    fn end_round_arc_only(radius: f64) -> (i32, Result<()>) {
+        let mut k = Kernel::default();
+        let mut body = r3_box(&mut k);
+        let h = 3.0 * core::f64::consts::FRAC_1_SQRT_2;
+        let arc = edge_near(&k, &body, [57.0 + h, 40.0, 17.0 + h]);
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[arc], radius, 1, 1, 1.0)
+            .unwrap();
+        let result = session.do_fillet(&mut k);
+        (session.executive.error.code, result)
+    }
+
+    /// The executive's error code after the round of `radius` on the r3 round's end tangent chain
+    /// on y = 40, its result, and the resulting body.
+    fn end_round_body(radius: f64) -> (i32, Result<()>, Kernel, Brep) {
+        let mut k = Kernel::default();
+        let mut body = r3_box(&mut k);
         // the r3 round's end arc on y = 40 (about (57, 40, 17)) and the edges tangent to it
         let h = 3.0 * core::f64::consts::FRAC_1_SQRT_2;
         let edges: Vec<_> = [
@@ -1764,13 +1786,20 @@ mod ball_fit_tests {
             .prepare_constant_radius_edges(&mut k, &edges, radius, 1, 1, 1.0)
             .unwrap();
         let result = session.do_fillet(&mut k);
-        (session.executive.error.code, result)
+        let code = session.executive.error.code;
+        drop(session);
+        (code, result, k, body)
+    }
+
+    fn end_round(radius: f64) -> (i32, Result<()>) {
+        let (code, result, _, _) = end_round_body(radius);
+        (code, result)
     }
 
     #[test]
     fn a_ball_that_does_not_fit_is_no_room_before_the_corners() {
         for radius in [3.1, 7.0] {
-            let (code, result) = end_round(radius);
+            let (code, result) = end_round_arc_only(radius);
             eprintln!("r{radius}: code {code} {result:?}");
             let Err(SolidError::FilletRefused { reason, fit, .. }) = result else {
                 panic!("r{radius}: {result:?}");
@@ -1782,6 +1811,42 @@ mod ball_fit_tests {
             );
             assert!(fit.size > 0.0 && fit.size <= 3.0, "r{radius}: {}", fit.size);
             assert_eq!(code, NO_ROOM, "r{radius}: NoRoom");
+        }
+    }
+
+    #[test]
+    fn end_round_chain_past_r3_builds_exact_tight_corner() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
+        use crate::topology::brep::p2::is_manifold_solid;
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        use core::f64::consts::PI;
+
+        let vol_before = 60.0 * 40.0 * 20.0 - 40.0 * (1.0 - 0.25 * PI) * 9.0;
+        let store = AttributeStore::default();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        for radius in [3.1, 7.0] {
+            let (code, result, mut k, mut body) = end_round_body(radius);
+            result.unwrap_or_else(|e| panic!("r{radius}: {e:?}"));
+            assert_ne!(code, NO_ROOM, "r{radius}");
+            assert!(
+                check_brep(&mut k, &mut body, CheckLevel::Level2)
+                    .unwrap()
+                    .lines()
+                    .is_empty(),
+                "r{radius}: check_brep failed"
+            );
+            assert!(is_manifold_solid(&body).unwrap(), "r{radius}: not manifold");
+            let removed = vol_before - brep_volume(&k, &mut body, 1e-10, &attrs).unwrap();
+            let want = (80.0 - 2.0 * radius) * (1.0 - 0.25 * PI) * radius * radius
+                + (radius / 3.0) * (radius * radius - 9.0 * (1.0 - 0.25 * PI));
+            assert!(
+                (removed - want).abs() <= 1e-9 * want,
+                "r{radius}: removed {removed:.12} want {want:.12}"
+            );
         }
     }
 

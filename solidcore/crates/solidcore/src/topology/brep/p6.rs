@@ -31,6 +31,11 @@
 //! Not upstream (WR-18287): after the split the inner shell, the side of the closed
 //! boundary that encloses its region, is put first in its region's list; upstream leaves
 //! the old region's list as it was, a void's shell possibly ahead of it.
+//! Not upstream (WR-24294): when the split's other half is a bounded region (a boundary
+//! closed inside a region that is not the infinite one: a fillet's stitch on a cavity's
+//! edges), the shell enclosing that half comes first in it, and the two halves take
+//! alternating flags from the region beyond that shell; upstream makes the new half
+//! solid and leaves the old half's flag.
 //! Not upstream (WR-797): a shell to nest is sampled at its first edge use, in stored
 //! order, whose step of 20 edge tolerances stays in its face's UV domain; upstream steps
 //! off the first edge use of the first face use only and fails where that face is
@@ -1880,16 +1885,88 @@ fn split_closed(
     // a shell that stayed in the region, such as a void's, can come first.
     if let Some(rays) = shells_for_rays {
         let region = split_link(brep.shell(rays.inner)?.region)?;
-        let list = &mut brep.region_mut(region)?.shells;
-        if let Some(at) = list.iter().position(|&s| s == rays.inner) {
-            // SmRegion::SetList(InnerShell): the circular list now starts at it
-            if let (Some(tail), Some(head)) = (list.get(at..), list.get(..at)) {
-                *list = tail.iter().chain(head).copied().collect();
-            }
+        put_shell_first(brep, region, rays.inner)?;
+        // Not upstream (WR-24294): the split of a bounded region.
+        let other_region = split_link(brep.shell(rays.other)?.region)?;
+        if Some(other_region) != brep.infinite_region() {
+            nest_bounded_split(k, brep, rays, region, other_region)?;
         }
     }
 
     remove_empty_split_objects(k, brep, env, old_shell, new_shell)
+}
+
+/// Not upstream (WR-24294): the order and the flags of the two halves of a split whose
+/// other half, `other_region`, is bounded: the split closed a boundary inside material
+/// or inside a void that is not the infinite region (a fillet on the edges of a cavity
+/// is stitched in the cavity's region, which the material joined when the fillet's trim
+/// opened the cavity's shell). The other shell lies outside the boundary, a hole in its
+/// region, so the shell enclosing that region is one the nesting moved there: it comes
+/// first, as the inner shell does in its own region (`SmBrep::AssertValid` test 12).
+/// Upstream makes the new half solid and leaves the old half's flag, which is right for
+/// one half only by chance; it fixes the flags only for a split of the infinite region
+/// (`FindAndSetInfiniteRegion`). Here the halves alternate as a nested solid's regions
+/// do (`set_region_is_void_flags_for_nested_solids`, applied to the two halves alone,
+/// as other regions keep their flags): the other half takes the flag opposite to the
+/// region beyond its enclosing shell, the inner half the opposite of the other's. When
+/// no closed shell of the other region is found to enclose it (a failed or unsure
+/// test), the halves stay as upstream leaves them.
+fn nest_bounded_split(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    rays: RayShells,
+    inner_region: RegionId,
+    other_region: RegionId,
+) -> Result<()> {
+    let mut enclosing = None;
+    for shell in brep.region(other_region)?.shells.clone() {
+        if shell == rays.other
+            || !brep.shell(shell)?.is_faceuse_shell()
+            || !brep.shell(shell)?.is_closed(brep, shell)?
+        {
+            continue;
+        }
+        let faceuses = brep.shell(shell)?.get_faceuses()?;
+        if native(tr::is_inner_shell(k, brep, &faceuses))? == Some(true) {
+            enclosing = Some(shell);
+            break;
+        }
+    }
+    let Some(enclosing) = enclosing else {
+        return Ok(());
+    };
+    put_shell_first(brep, other_region, enclosing)?;
+    let mut beyond = None;
+    for mated in brep.shell(enclosing)?.mated_shells(k, brep)? {
+        let region = split_link(brep.shell(mated)?.region)?;
+        if beyond.is_some_and(|seen| seen != region) {
+            // the enclosing shell borders more than one region: no single flag beyond it
+            return Ok(());
+        }
+        beyond = Some(region);
+    }
+    let Some(beyond) = beyond else {
+        return Ok(());
+    };
+    // `!IsVoid()` on the raw flag, as the nested-solid flags: an UNSURE region beyond
+    // counts as void, and the other half as solid
+    let other_is_void = i32::from(brep.region(beyond)?.is_void() == 0);
+    brep.region_mut(other_region)?.set_is_void(other_is_void);
+    brep.region_mut(inner_region)?
+        .set_is_void(i32::from(other_is_void == 0));
+    Ok(())
+}
+
+/// `SmRegion::SetList(shell)`: `region`'s circular shell list now starts at `shell`, the
+/// others in their order after it; nothing changes when `shell` is not in it.
+fn put_shell_first(brep: &mut Brep, region: RegionId, shell: ShellId) -> Result<()> {
+    let list = &mut brep.region_mut(region)?.shells;
+    if let Some(at) = list.iter().position(|&s| s == shell) {
+        if let (Some(tail), Some(head)) = (list.get(at..), list.get(..at)) {
+            *list = tail.iter().chain(head).copied().collect();
+        }
+    }
+    Ok(())
 }
 
 // The shells and regions of a closed-shell split.
@@ -2324,6 +2401,18 @@ fn nest_shells(
                 Some(region) => region,
                 None => split_link(brep.shell(rays.other)?.region)?,
             }
+        };
+        // Not upstream (tangency-labs/solidcore#3432): the shell lay in the region being
+        // split, so it goes to one of its two halves. A ray that meets the inner shell from
+        // inside reports the inner shell's region; any other answer means the point is
+        // outside it, in the other half. Taking the reported region as it is moved a shell
+        // into a third region when the ray crossed that region and met an inner-shell face
+        // shared with it (a box merged flush onto another), making a solid lump a void.
+        let inner_region = split_link(brep.shell(rays.inner)?.region)?;
+        let found = if found == inner_region {
+            found
+        } else {
+            split_link(brep.shell(rays.other)?.region)?
         };
         let old = split_link(brep.shell(shell_id)?.region)?;
         // skip the move when they are the same: it might break 'the region's 1st

@@ -588,6 +588,20 @@ impl SurfaceEval {
         Ok(self.collapse(uv, reach)?.flags())
     }
 
+    /// [`Self::pole_within`], except that a point off a spline's knot range within the reach
+    /// whose certificate (twice the bound on the move onto the range) exceeds it is not
+    /// certified a pole, and no pole is answered, not a refusal
+    /// ([`super::collapse::collapse_near_certified`]): the stricter no-pole path applies (a
+    /// loop's uses must meet within half a period) and a point never read as a pole without a
+    /// certificate. Every other refusal stays, a point far past the range (a certificate of
+    /// twice the reach or more) and a rational net's off both ranges included.
+    pub fn pole_if_certified(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], EvalError> {
+        if let SurfaceEval::Eval(e, _) = self {
+            return Ok(super::collapse::collapse_near_certified(e, uv, reach)?.flags());
+        }
+        self.pole_within(uv, reach)
+    }
+
     /// Whether the piece of the iso-line along `d` through `uv` over the `d` parameters `range`
     /// lies within `reach` mm of `centre`, certified ([`super::collapse::iso_within`]): where a
     /// loop's uses meet a jump apart at a vertex, the run between them inside its tolerance. A

@@ -35,12 +35,17 @@ pub struct DocumentListResult {
     pub documents: Vec<OpenDocument>,
     /// The `document_id` of the design every other command acts on now.
     pub active_document_id: String,
+    /// Whether the window's File / Start page covers the designs, so the active design is not on
+    /// screen whatever the view commands do; `document.activate` with its id shows it (#24254).
+    /// Always false on the command line and headless servers, which have no window.
+    pub start_page: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// Show an open design in its tab and make it the one every other command acts on.
+/// Show an open design in its tab and make it the one every other command acts on. In the
+/// window this also closes the File / Start page when it covers the designs (#24254).
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentActivateParams {

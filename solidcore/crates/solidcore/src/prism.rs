@@ -1,6 +1,7 @@
 //! Planar prisms: profiles of lines, arcs, conics and Béziers in a frame's coordinates, the
 //! exact reading of a curve in a plane, a planar sheet read back as regions, a region extruded
-//! between two levels, a channel between two walls filled to a region ([`fill`]), the
+//! between two levels, a channel between two walls filled to a region ([`fill`]) and two walls
+//! cut back to the line touching both ([`bridge`]), the
 //! certified section of a body that is a uniform prism, and straight members: a section run
 //! along a line, its ends where trims and butt joints put them.
 //!
@@ -14,9 +15,12 @@
 //! exception is [`fill`], a construction that keeps the margins its docs give, with the two
 //! queries it is built from, [`profile::loop_crosses`] and [`fill::arc_clearance`]: they decide
 //! at the near-miss tolerance ([`profile::near_miss`]), not at a proved bound.
+//! [`bridge`] is a construction too: it finds its line and its walls' ends in closed form and
+//! takes two points within the kernel's zone tolerance as one.
 
 pub mod arc_conversion;
 pub mod bounds;
+pub mod bridge;
 pub mod extrude;
 pub mod fill;
 pub mod fit;

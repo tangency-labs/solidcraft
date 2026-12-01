@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="640" height="540" viewBox="0 0 640 540">
+  <title>WR-591--addendum-2026-11-30-an-end-leaving-along-the-arriving-curve</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="background" x="0" y="0" width="640" height="540" fill="#ffffff"/>
+    <circle id="circle" cx="320" cy="260" r="100" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <line id="side" x1="420" y1="470" x2="420" y2="60" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <line id="back_ray" data-name="back ray" x1="444" y1="262" x2="444" y2="400" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <path id="angles_grow" data-name="angles grow" d="M420 300 C397.909 300 380 282.091 380 260" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="4 3"/>
+    <polygon id="arrow_arriving" data-name="arrow arriving" points="420,320 414,334 426,334" fill="#1f6fb2"/>
+    <polygon id="arrow_going_on" data-name="arrow going on" points="420,120 414,134 426,134" fill="#1f6fb2"/>
+    <polygon id="arrow_forwards" data-name="arrow forwards" points="411.23,301.72 421.66,290.61 410.38,286.51" fill="#1f6fb2"/>
+    <polygon id="arrow_backwards" data-name="arrow backwards" points="411.23,218.28 421.66,229.39 410.38,233.49" fill="#555555"/>
+    <circle id="T" cx="420" cy="260" r="4" fill="#555555"/>
+    <text transform="matrix(1 0 0 1 20 34)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">Ends leaving the touch point T, ordered from the back ray</tspan></text>
+    <text transform="matrix(1 0 0 1 430 256)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">T</tspan></text>
+    <text transform="matrix(1 0 0 1 430 456)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">arriving side</tspan></text>
+    <text transform="matrix(1 0 0 1 452 392)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">back ray: angle 0</tspan></text>
+    <text transform="matrix(1 0 0 1 430 100)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">side going on: angle π</tspan></text>
+    <text transform="matrix(1 0 0 1 300 266)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">hole</tspan></text>
+    <text transform="matrix(1 0 0 1 318 300)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">angles grow</tspan></text>
+    <line id="leader_forwards" data-name="leader forwards" x1="236" y1="402" x2="404" y2="304" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 20 410)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">circle run forwards: leaves along the back ray and</tspan><tspan x="0" y="16.8">bends towards larger angles; now angle 0, taken first</tspan></text>
+    <line id="leader_backwards" data-name="leader backwards" x1="236" y1="112" x2="404" y2="214" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 20 88)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">circle run backwards: angle π, bends the other way;</tspan><tspan x="0" y="16.8">main took it, and the disc counted as material</tspan></text>
+    <text transform="matrix(1 0 0 1 20 512)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Main moved angle 0 to 2π, so the forward circle came last and the backward circle won the tie at π.</tspan></text>
+  </g>
+</svg>

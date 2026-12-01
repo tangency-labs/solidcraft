@@ -369,8 +369,9 @@ mod tests {
             "3\nA\n",
             "1\nA\n3\nB\n",
             "1\nA\n1\nB\n",
-            "1\n\\H2x;A\n",
-            "1\n{\\fArial;A}\n",
+            // `\H2x;A` and `{\fArial;A}` read as their text now (text_value
+            // `mtext_formatting_reads_as_the_text_it_formats`); a code without its `;` does not.
+            "1\n\\H2x\n",
             "1\nA%%%\n",
             "1\n𠀋\n",
         ] {

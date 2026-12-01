@@ -1,8 +1,8 @@
 //! The router's exchange helpers ([`solidcraft_kernel_api::Exchange`]).
 
 use cadmpeg_ir::document::{CadIr, Model};
-use solidcore_record::brep::Brep;
-use solidcraft_kernel_api::{CadirBodies, CadirRefused, CadirWritten, Exchange, OpKind};
+use solidcore_record::brep::{Brep, Surface};
+use solidcraft_kernel_api::{CadirBodies, CadirRefused, CadirWritten, Exchange, OpKind, StepRefused};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -11,6 +11,13 @@ use crate::backend::Solidcore;
 pub fn step_string(text: &str) -> String {
     match which(OpKind::Exchange) {
         Which::Solidcore => Solidcore.step_string(text),
+    }
+}
+
+/// A record as native STEP geometry, substituting parameter forms for selected analytic surfaces.
+pub fn step_brep_with_forms(record: &Brep, name: &str, use_form: fn(&Surface) -> bool) -> Result<String, StepRefused> {
+    match which(OpKind::Exchange) {
+        Which::Solidcore => Solidcore.step_brep_with_forms(record, name, use_form),
     }
 }
 

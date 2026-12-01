@@ -98,9 +98,16 @@ pub struct RepairDone {
     /// in a line; face indices in the rest of the report are the healed part's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healed: Option<String>,
+    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
+    /// repaired within `gap`, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_repaired: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
+    /// The part was a closed solid inside out (negative volume) and its faces were turned over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reoriented: bool,
 }
 
 /// What `body.repair` returns.
@@ -1118,6 +1125,9 @@ pub struct VisibilityState {
     /// Browser folders and groups hidden themselves, by tree key. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_folders: Vec<String>,
+    /// Placements turned off with Enable/Disable, by occurrence path. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// The bodies and placements drawn below 100% opacity (`browser.opacity`). Present when there
     /// are any.
     #[serde(default, skip_serializing_if = "OpacityState::is_empty")]
@@ -1175,6 +1185,7 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             locked_bodies: v.locked_bodies.clone(),
             hidden_folders: v.hidden_folders.clone(),
             opacity: OpacityState::from(&*v.opacity),
+            disabled_occurrences: v.disabled_occurrences.clone(),
         }
     }
 }
@@ -1285,6 +1296,26 @@ pub enum Isolated {
     Paths(Vec<Vec<u64>>),
 }
 
+/// `browser.show_hidden_at` (#24208): a ray in world space, as the view casts it under the
+/// cursor. The app fills it in when the command is started by its key or from command search.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ShowHiddenAtParams {
+    /// Where the ray starts, in mm.
+    pub origin: [f64; 3],
+    /// Which way it runs; any length but zero.
+    pub direction: [f64; 3],
+}
+
+/// What `browser.show_hidden_at` returns: the hidden body it showed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ShownHiddenBody {
+    /// The body shown again.
+    pub body: String,
+    /// Where the ray first meets it, in mm.
+    pub point: [f64; 3],
+}
+
 /// What `browser.visibility` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserVisibilityResult {
@@ -1298,6 +1329,33 @@ pub struct BrowserVisibilityResult {
     pub isolated: Option<Isolated>,
     /// What is hidden and shown now.
     pub visibility: VisibilityState,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `occurrence.enable`: turn placements on or off. A disabled placement, with everything inside
+/// it, is drawn see-through; a click on its faces goes through to an enabled part behind it,
+/// while its edges and vertices stay pickable. It still counts in mass, the bill of materials
+/// and joints. Saved with the design and undone like any other change.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct OccurrenceEnableParams {
+    /// The placements, each by its occurrence ids from the design down.
+    pub paths: PlacementPaths,
+    /// `true` turns them on, `false` off.
+    pub enabled: bool,
+}
+
+/// What `occurrence.enable` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct OccurrenceEnableResult {
+    /// What was asked for.
+    pub enabled: bool,
+    /// How many of the placements changed (those already as asked are not counted).
+    pub changed: usize,
+    /// Every placement turned off now, by occurrence path.
+    pub disabled_occurrences: Vec<Vec<u64>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -362,7 +362,7 @@ fn every_scene_colour_comes_from_its_palette_and_appearances_stay() {
     assert_eq!(mesh(&marked, "Picked").0, MARK.body_selected);
     let (plain, faces) = mesh(&marked, "Plain");
     assert_eq!(plain, MARK.body);
-    assert!(!faces.is_empty() && faces.iter().all(|(_, c)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
+    assert!(!faces.is_empty() && faces.iter().all(|(_, c, _)| *c == Rgb(0, 255, 0)), "face colours are the design's: {faces:?}");
 
     // The default palette is the scene everyone else gets, line for line.
     let default = scene_with_palette(&s, &cam, &s.section, world_curve_parts, &Palette::DEFAULT).unwrap();

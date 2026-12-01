@@ -540,7 +540,7 @@ use crate::geom::krawczyk::{
     contraction, inverse_of_columns2, inverse_of_columns3, k_operator, krawczyk_region, newton,
     plus_c_times, start_minus_y, Linearised, KRAWCZYK_STEPS,
 };
-use crate::geom::nurbs_enclosure::nurbs_partials_over_box_about;
+use crate::geom::nurbs_enclosure::{nurbs_partials_over_box_about_memo, MiddleMemo};
 use crate::geom::solution_array::{Contact, ContactId, SideRecord};
 use crate::kernel::{CancelToken, Kernel, WorkCounters};
 use crate::math::{Point3, Vec3};
@@ -572,6 +572,56 @@ pub(crate) const MAX_DROP_ENCLOSURES: usize = MAX_SOLVE_BOXES;
 /// Three intervals: a vector's components, or a box in `(u, v, t)`.
 type I3 = [Ivl; 3];
 
+/// The nets a thread keeps [`MiddleMemo`]s for, the most recently used last.
+type SharedMemos = std::collections::VecDeque<(Vec<u64>, std::rc::Rc<MiddleMemo>)>;
+
+/// The most nets whose [`MiddleMemo`]s a thread keeps for the passes of later solves.
+const SHARED_MEMO_NETS: usize = 8;
+
+thread_local! {
+    /// The [`MiddleMemo`] of each net this thread's passes enclosed lately, keyed by every
+    /// word of the net (its degrees, counts, knots and weighted points, each `f64` by its
+    /// bits): a solve on the same net, the next line an operation solves against the same
+    /// face, takes the middles the last one computed. A key is the whole net, so two nets
+    /// share a memo only when they are the same net, and an enclosure is the one computed
+    /// afresh, bit for bit.
+    static SHARED_MEMOS: core::cell::RefCell<SharedMemos> =
+        const { core::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// The [`MiddleMemo`] this thread keeps for `net` ([`SHARED_MEMOS`]), made and kept (the
+/// oldest let go past [`SHARED_MEMO_NETS`]) where it keeps none.
+fn shared_memo(net: &Nurbs) -> std::rc::Rc<MiddleMemo> {
+    let mut key = Vec::new();
+    key.extend([net.p, net.q, net.nu, net.nv].map(count_word));
+    key.push(count_word(net.u.len()));
+    key.extend(net.u.iter().map(|x| x.to_bits()));
+    key.push(count_word(net.v.len()));
+    key.extend(net.v.iter().map(|x| x.to_bits()));
+    key.extend(net.pw.iter().map(|x| x.to_bits()));
+    SHARED_MEMOS.with(|held| {
+        // (a borrow refused shares nothing: this net gets a memo of its own)
+        let Ok(mut held) = held.try_borrow_mut() else {
+            return std::rc::Rc::new(MiddleMemo::default());
+        };
+        if let Some(entry) = held
+            .iter()
+            .position(|(k, _)| *k == key)
+            .and_then(|at| held.remove(at))
+        {
+            let memo = entry.1.clone();
+            held.push_back(entry);
+            return memo;
+        }
+        if held.len() >= SHARED_MEMO_NETS {
+            held.pop_front();
+        }
+        let memo = std::rc::Rc::new(MiddleMemo::default());
+        held.push_back((key, memo.clone()));
+        memo
+    })
+}
+
 /// The exact net of a surface the certified pass runs on, with its parameter range.
 #[derive(Debug, Clone)]
 pub(crate) struct LineNet {
@@ -594,6 +644,27 @@ pub(crate) struct LineNet {
     /// solve covers the whole knots' range too, its parameter space wraps there
     /// ([`LineNet::seams`]).
     closes: [bool; 2],
+    /// The point derivatives at the pieces' middles the enclosures of this net have taken
+    /// ([`MiddleMemo`]): a box is enclosed at its middle and over itself, by its search and
+    /// again by its exclusion, drop and typing, all about one middle. Each enclosure is the
+    /// one computed afresh, bit for bit.
+    memo: NetMemo,
+}
+
+/// A [`LineNet`]'s [`MiddleMemo`], shared with every net of the same words on this thread
+/// ([`shared_memo`]); none with [`Kernel::memoize_curve_caches`] off, where every enclosure
+/// is computed in full. A clone starts a memo of its own: a clone may be changed after.
+#[derive(Debug)]
+struct NetMemo(Option<std::rc::Rc<MiddleMemo>>);
+
+impl Clone for NetMemo {
+    fn clone(&self) -> Self {
+        NetMemo(
+            self.0
+                .as_ref()
+                .map(|_| std::rc::Rc::new(MiddleMemo::default())),
+        )
+    }
 }
 
 impl LineNet {
@@ -638,6 +709,7 @@ impl LineNet {
         let revolved = Revolved::of(surface, &net);
         let form = revolved.and_then(|_| base.gw_nurb().cloned());
         let closes = [closes_exactly(&net, true), closes_exactly(&net, false)];
+        let memo = NetMemo(k.memoize_curve_caches.then(|| shared_memo(&net)));
         Ok(Some(Self {
             net,
             range: [u, v],
@@ -646,6 +718,7 @@ impl LineNet {
             revolved,
             form,
             closes,
+            memo,
         }))
     }
 
@@ -781,6 +854,27 @@ impl LineNet {
         u.lo >= u0 && u.hi <= u1 && v.lo >= v0 && v.hi <= v1 && u.lo <= u.hi && v.lo <= v.hi
     }
 
+    /// The partials up to order `lk` of `S − about` over the box (knot lines crossed below
+    /// `continuity` refused), through this net's memo where it keeps one ([`NetMemo`]): the
+    /// same enclosure either way, bit for bit.
+    fn partials(
+        &self,
+        u: Ivl,
+        v: Ivl,
+        lk: usize,
+        continuity: usize,
+        about: [f64; 3],
+    ) -> Result<crate::blend::fillet_section::station::Partials<Ivl>> {
+        match &self.memo.0 {
+            Some(memo) => nurbs_partials_over_box_about_memo(
+                &self.net, u.lo, u.hi, v.lo, v.hi, lk, continuity, about, memo,
+            ),
+            None => crate::geom::nurbs_enclosure::nurbs_partials_over_box_about(
+                &self.net, u.lo, u.hi, v.lo, v.hi, lk, continuity, about,
+            ),
+        }
+    }
+
     /// `S − about`, `S_u` and `S_v` over the box, enclosed; `None` where the box leaves the
     /// knots' range or the enclosure is refused (a break of the surface inside the box,
     /// weights not proved positive over it).
@@ -791,8 +885,7 @@ impl LineNet {
         // continuity 0: a box may cross a knot line the surface is continuous across; the
         // hull of the pieces' partials then holds each one-sided partial, which is what the
         // mean-value form needs (`geom::krawczyk`, module docs)
-        let p =
-            nurbs_partials_over_box_about(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0, about).ok()?;
+        let p = self.partials(u, v, 1, 0, about).ok()?;
         let out = [i3(p.at(0, 0)), i3(p.at(1, 0)), i3(p.at(0, 1))];
         out.iter().flatten().all(|x| x.is_finite()).then_some(out)
     }
@@ -804,8 +897,7 @@ impl LineNet {
         if !self.holds(u, v) {
             return None;
         }
-        let p =
-            nurbs_partials_over_box_about(&self.net, u.lo, u.hi, v.lo, v.hi, 2, 1, about).ok()?;
+        let p = self.partials(u, v, 2, 1, about).ok()?;
         let out = [i3(p.at(2, 0)), i3(p.at(1, 1)), i3(p.at(0, 2))];
         out.iter().flatten().all(|x| x.is_finite()).then_some(out)
     }
@@ -816,8 +908,7 @@ impl LineNet {
         if !self.holds(u, v) {
             return None;
         }
-        let p =
-            nurbs_partials_over_box_about(&self.net, u.lo, u.hi, v.lo, v.hi, 0, 0, about).ok()?;
+        let p = self.partials(u, v, 0, 0, about).ok()?;
         let out = i3(p.at(0, 0));
         out.iter().all(|x| x.is_finite()).then_some(out)
     }
@@ -828,8 +919,7 @@ impl LineNet {
         if !self.holds(u, v) {
             return None;
         }
-        let p =
-            nurbs_partials_over_box_about(&self.net, u.lo, u.hi, v.lo, v.hi, 0, 0, about).ok()?;
+        let p = self.partials(u, v, 0, 0, about).ok()?;
         let out = i3(p.at(0, 0));
         out.iter().all(|x| x.is_finite()).then_some(out)
     }
@@ -6678,6 +6768,8 @@ impl LineNet {
             revolved,
             form,
             closes,
+            // (a cache of what the enclosures compute from the fields above: no input)
+            memo: _,
         } = self;
         let mut out = Vec::new();
         let list = |out: &mut Vec<u64>, xs: &[f64]| {

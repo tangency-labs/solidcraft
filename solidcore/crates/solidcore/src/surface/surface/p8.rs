@@ -5430,6 +5430,68 @@ mod tests {
         assert_eq!(c.max_distance, BIG_DOUBLE);
     }
 
+    /// #19957: the end faces of a thickened twisted strip and of its copy turned a quarter
+    /// turn about z. Bilinear patches are exact saddles: the strip along x is z = -xy/100
+    /// (|x| <= 50, |y| <= 1), the turned one along y is z = xy/100 (|x| <= 1, |y| <= 50).
+    /// They meet along the axes only, where they cross, and part by 2|xy|/100, 0.02 at the
+    /// corners of their common square. Their boundaries do not meet within the tolerance
+    /// (at (1, -1) they are 0.02 apart), so the overlap check drops the middle of each onto
+    /// the other: the middle of the second is the origin, on the first, with the same
+    /// normal z. Both have zero normal curvature along x and along y, the first surface's
+    /// parameter directions; along the diagonal theirs are -1/100 and 1/100 (z = c x y has
+    /// curvature c there), so their shapes differ and they are not coincident.
+    fn quarter_turned_saddles() -> (Surface, Surface) {
+        let saddle = |c: [[f64; 3]; 4]| {
+            let [p00, p10, p01, p11] = c.map(|[x, y, z]| Vec3::new(x, y, z));
+            Surface::from(BSplineSurface::create_bilinear_surface(p00, p10, p01, p11).unwrap())
+        };
+        let along_x = saddle([
+            [-50.0, -1.0, -0.5],
+            [50.0, -1.0, 0.5],
+            [-50.0, 1.0, 0.5],
+            [50.0, 1.0, -0.5],
+        ]);
+        let along_y = saddle([
+            [-1.0, -50.0, 0.5],
+            [1.0, -50.0, -0.5],
+            [-1.0, 50.0, -0.5],
+            [1.0, 50.0, 0.5],
+        ]);
+        (along_x, along_y)
+    }
+
+    #[test]
+    fn saddles_that_cross_at_a_point_are_not_coincident() {
+        let k = Kernel::default();
+        let (a, b) = quarter_turned_saddles();
+        for (s, o) in [(&a, &b), (&b, &a)] {
+            let c = s.base_coincidence_check(&k, o, 1e-5, false).unwrap();
+            assert!(!c.are_coincident);
+        }
+    }
+
+    /// The control of the case above: the same saddle with its parameters swapped (the
+    /// corners given in the other order) is one surface with the first, and the overlap
+    /// check, which compares the shapes in the first surface's directions, still finds it.
+    #[test]
+    fn a_saddle_is_coincident_with_itself_reparameterised() {
+        let k = Kernel::default();
+        let (a, _) = quarter_turned_saddles();
+        let swapped = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(-50.0, -1.0, -0.5),
+                Vec3::new(-50.0, 1.0, 0.5),
+                Vec3::new(50.0, -1.0, 0.5),
+                Vec3::new(50.0, 1.0, -0.5),
+            )
+            .unwrap(),
+        );
+        for (s, o) in [(&a, &swapped), (&swapped, &a)] {
+            let c = s.base_coincidence_check(&k, o, 1e-5, false).unwrap();
+            assert!(c.are_coincident);
+        }
+    }
+
     #[test]
     fn bilinear_surface_has_no_interior_knots() {
         let k = Kernel::default();

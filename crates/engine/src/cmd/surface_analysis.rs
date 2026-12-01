@@ -8,7 +8,7 @@ use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, str_, vec3};
+use crate::params::{bad, bool_, direction3, num, str_, vec3};
 use crate::schema::{TypedContract, output_schema_for, surface_analysis as contract};
 use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
 
@@ -197,7 +197,7 @@ fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
 fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.draft";
     let pull = match p.get("pull") {
-        Some(v) => vec3(v).and_then(Vec3::normalized).ok_or_else(|| bad(cmd, "`pull` must be a non-zero [x,y,z]"))?,
+        Some(v) => direction3(v).and_then(Vec3::normalized).ok_or_else(|| bad(cmd, "`pull` must be a non-zero [x,y,z]"))?,
         None => Vec3::Z,
     };
     let angle = num(p, "angle").unwrap_or(1.0);
@@ -209,7 +209,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = match p.get("direction") {
-        Some(v) => vec3(v).and_then(Vec3::normalized).ok_or_else(|| bad("inspect.accessibility", "`direction` must be a non-zero [x,y,z]"))?,
+        Some(v) => direction3(v).and_then(Vec3::normalized).ok_or_else(|| bad("inspect.accessibility", "`direction` must be a non-zero [x,y,z]"))?,
         None => Vec3::Z,
     };
     set(s, p, SurfaceAnalysis::Access { dir })

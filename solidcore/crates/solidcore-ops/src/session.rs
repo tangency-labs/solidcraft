@@ -974,6 +974,44 @@ pub(crate) fn with_body<T: Answer>(
     })
 }
 
+/// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
+/// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
+/// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:
+/// the snapshot taken first and put back on a refusal, a failure, a cancellation or a panic,
+/// the proof and the template dropped, a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_rays<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &mut Option<crate::body::RayCache>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, rays) = b.for_rays();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, rays),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
 /// Whether [`with_body`] keeps the edit that answered `r`: an answer that is no refusal, of a
 /// call not cancelled part way and not out of fuel (such a call returns no result
 /// ([`run_with`]): its edit goes too).

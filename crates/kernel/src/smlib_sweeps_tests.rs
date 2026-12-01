@@ -269,6 +269,38 @@ fn a_loft_to_a_point_is_a_pyramid() {
     assert_eq!(origins(&b), want);
 }
 
+/// #12195: a loft to a point with a tangent tip is a dome. Over the square of half side 10 to
+/// the point 15 above its centre, the wall on the edge y = -10 is
+/// (x cos t, -10 cos t, 15 sin t), a quarter ellipse from each point of the edge, so the dome's
+/// volume is 2/3 x 400 x 15 = 4000 and the wall's outward normal runs along
+/// (0, -15 cos t, 10 sin t): square to the base's plane at the base, and along +z at the tip.
+/// Its faces are named as the pyramid's. A circle of radius 10 to the point 10 above its centre
+/// is the hemisphere: volume 2/3 pi 10^3, area 3 pi 10^2 with its base.
+#[test]
+fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
+    let sq = Loop2::polygon(&[Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]);
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(0.0, 0.0, 15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome");
+    let mut want = vec![cap(false), profile(0), profile(1), profile(2), profile(3)];
+    want.sort();
+    assert_eq!(origins(&b), want);
+    for t in [0.2, FRAC_PI_2 / 2.0, 1.5, FRAC_PI_2 - 1e-3] {
+        let at = Vec3::new(3.0 * t.cos(), -10.0 * t.cos(), 15.0 * t.sin());
+        let got = (0..b.face_count()).find_map(|f| b.face_normal_at(f, at).ok().flatten()).unwrap_or_else(|| panic!("no face at t = {t}"));
+        let len = (15.0 * t.cos()).hypot(10.0 * t.sin());
+        let want = Vec3::new(0.0, -15.0 * t.cos() / len, 10.0 * t.sin() / len);
+        assert!((got - want).len() < 1e-9, "normal at t = {t}: {got:?} vs {want:?}");
+    }
+    // Below the base and off its centre: the same volume, the base's area times 2/3 of the height.
+    let b = crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(4.0, -7.0, -15.0)).unwrap();
+    close(volume(&b), 4000.0, 1e-7, "dome below, off centre");
+    let b = crate::loft_to_point_tangent(&Plane::XY, &Loop2::circle(Vec2::ZERO, 10.0), Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, 2000.0 * PI / 3.0, 1e-7, "hemisphere");
+    close(m.area, 300.0 * PI, 1e-7, "hemisphere and its base");
+    assert!(crate::loft_to_point_tangent(&Plane::XY, &sq, Vec3::new(1.0, 1.0, 0.0)).is_err(), "a point in the base's plane");
+}
+
 #[test]
 fn a_drafted_extrusion_stands_on_a_straight_foot() {
     // A 10 x 10 square, 1 straight, then sloping out 5 degrees (taken from the base) up to 10:

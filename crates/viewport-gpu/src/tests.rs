@@ -254,5 +254,11 @@ fn the_window_device_request_fits_the_adapter_and_opens() {
         request.required_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
         adapter.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
     );
-    ok(pollster::block_on(adapter.request_device(&request)));
+    assert_eq!(request.required_features.contains(FLOAT_DEPTH_STENCIL), adapter.features().contains(FLOAT_DEPTH_STENCIL));
+    let (device, _) = ok(pollster::block_on(adapter.request_device(&request)));
+    if adapter.features().contains(FLOAT_DEPTH_STENCIL) {
+        let depth = depth_format(&device, true);
+        assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
+        assert!(view::reversed_depth(Some(depth)));
+    }
 }

@@ -1234,6 +1234,25 @@ pub fn collapse_near(s: &EvalSurface, uv: [f64; 2], reach: f64) -> Result<Collap
     collapse(s, near, (reach - shift) * (1.0 - 2.0 * UNIT))
 }
 
+/// [`collapse_near`], except where `uv` is off a spline's knot range by a shift `δ` not under
+/// `reach` but under twice it (the surface moves by less than `reach` itself, as `δ` bounds
+/// twice that move): there the point is not certified a pole, so [`Collapse::Neither`] is
+/// answered, not refused. Every other case, a rational net off both ranges, a shift of twice the
+/// reach or more included, is [`collapse_near`]'s answer or refusal.
+pub fn collapse_near_certified(
+    s: &EvalSurface,
+    uv: [f64; 2],
+    reach: f64,
+) -> Result<Collapse, EvalError> {
+    check(uv, reach)?;
+    if let Some((_, shift)) = onto_range(s, uv)? {
+        if !(shift < reach) && shift < reach + reach {
+            return Ok(Collapse::Neither);
+        }
+    }
+    collapse_near(s, uv, reach)
+}
+
 /// Where `uv` is off a polynomial spline's knot range: the nearest point of the range and a
 /// certified bound `δ` on twice the distance a move between them shifts the surface's points,
 /// along either iso-line; `None` on the range.

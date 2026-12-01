@@ -1153,7 +1153,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
     let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
     // Not the defaults, so the profile has something to carry.
-    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "modeled", "arrows": false, "home": false}));
+    run(&mut h, "view.navigator", json!({"style": "custom", "body": body, "texture": "themed", "arrows": false, "home": false}));
     run(&mut h, "settings.profile.save", json!({"name": "Gizmo"}));
     let exported = capture(&h.app, "Gizmo");
     assert!(exported["view_gizmo"]["v"].is_array(), "the body is carried in the profile as plain numbers: {}", exported["view_gizmo"]);
@@ -1170,7 +1170,7 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     assert_eq!(shape.name, body);
     assert_eq!(shape.mesh.triangles.len(), h.app.view_gizmo.shape.as_ref().unwrap().mesh.triangles.len());
     assert_eq!(other.app.preferences.navigator_style, crate::prefs::NavigatorStyle::Custom);
-    assert_eq!(other.app.preferences.navigator_texture, crate::prefs::NavigatorTexture::Modeled);
+    assert_eq!(other.app.preferences.navigator_texture, crate::prefs::NavigatorTexture::Themed);
 
     // A profile saved before a body was chosen keeps the current body.
     run(&mut other, "settings.profile.apply", json!({"name": "Plain"}));

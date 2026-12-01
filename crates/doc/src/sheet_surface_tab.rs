@@ -12,6 +12,7 @@ use solidcraft_kernel::BoolOp;
 
 use crate::sheet::{FlatWork, TAB_ADDS_NOTHING, TAB_APART, TAB_CUT_AWAY, TAB_IN_BEND, TAB_OFF_SHEET, TAB_OVERLAPS, TAB_PAST_BEND, TAB_SEVERAL};
 use crate::sheet_surface::{Piece, RegionOrigins, compose_regions};
+use crate::sheet_surface_features::PieceMetal;
 use crate::{DocError, Result, SurfaceSheet};
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -167,14 +168,7 @@ impl SurfaceSheet {
             return err(TAB_ADDS_NOTHING);
         }
         // Folded, what the tab adds must stay clear of the sheet's other pieces.
-        let others: Vec<Other> = self
-            .piece_boxes_in_space()
-            .map(|(_, boxes)| boxes)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(piece, _, _)| !matches!(piece, Some(Piece::Panel(p)) if *p == i))
-            .map(|(_, b, slab)| (b, slab))
-            .collect();
+        let others = self.others(|piece| matches!(piece, Piece::Panel(p) if p == i));
         self.clear_folded(i, &added, &others)?;
         self.set_panel_region(i, one, origins)?;
         self.flat_apart()
@@ -193,14 +187,33 @@ impl SurfaceSheet {
         Ok(())
     }
 
+    /// The sheet's pieces as they are now, folded, but those `mine` keeps out (see [`Others`]).
+    fn others(&self, mine: impl Fn(Piece) -> bool) -> Others {
+        let pieces: Vec<_> = self
+            .piece_boxes_in_space()
+            .map(|(_, boxes)| boxes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(piece, _, _)| !piece.is_some_and(&mine))
+            .map(|(piece, b, metal)| (b, piece, metal))
+            .collect();
+        let bent = pieces.iter().any(|(_, _, metal)| matches!(metal, PieceMetal::Bent(_)));
+        let fold = bent.then(|| self.develop().ok()).flatten().and_then(|dev| {
+            let fold = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok()?;
+            Some((dev, fold))
+        });
+        Others { pieces, fold }
+    }
+
     /// Folded, `added` (panel `i`'s chart) must stay clear of the sheet's `others`. Where its box
     /// meets another piece's box (the body's coordinates) by more than the allowance across every
-    /// direction, that piece's slab, where it has one, must share no metal with the slab `added`
-    /// makes that spans more than the allowance across every direction (a face on a face shares
-    /// none): two panels' boxes overlap wherever one stands at a slant over the other, however far
-    /// apart their metal (a tab beside a slanted wall, #23742). A bend's zone has only its box,
-    /// and a meeting box refuses the tab.
-    fn clear_folded(&self, i: usize, added: &[Region2], others: &[Other]) -> Result<()> {
+    /// direction, that piece's metal, where it is known (its slab, or a bend's zone as the bend
+    /// folds it), must share no metal with the slab `added` makes that spans more than the
+    /// allowance across every direction (a face on a face shares none): a box holds much that is
+    /// not metal wherever a panel stands at a slant (a tab beside a slanted wall, #23742) and
+    /// round every bend (a tab in the hollow inside one, #24365). A panel on a curved surface has
+    /// only its box, and a meeting box refuses the tab.
+    fn clear_folded(&self, i: usize, added: &[Region2], others: &Others) -> Result<()> {
         let t = self.thickness;
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let Some(frame) = crate::sheet_surface_cuts::frames(self, &dev)?.get(i).copied().flatten() else { return Ok(()) };
@@ -222,16 +235,27 @@ impl SurfaceSheet {
             Ok::<_, DocError>(solidcraft_kernel::extrude_planar_regions(&plane, regions, 0.0, t)?)
         };
         let mut tab = None;
-        for (o, slab) in others {
+        for (o, piece, metal) in &others.pieces {
             if !overlaps(o) {
                 continue;
             }
-            let Some((at, own)) = slab else { return err(TAB_OVERLAPS) };
+            let theirs = match (metal, piece, &others.fold) {
+                (PieceMetal::Slab(at, own), _, _) => slab_body(at, std::slice::from_ref(own))?,
+                (PieceMetal::Bent(own), Some(piece), Some((dev, fold))) => {
+                    let zone = [(*piece, own.clone())];
+                    let source = crate::sheet_surface::PieceSource { geometry: &zone, origins: &[] };
+                    match crate::sheet_surface_fold::solid(dev, fold, t, source, &[], &[], &mut FlatWork::new(), &|_, _| None) {
+                        Ok((body, _)) => body,
+                        Err(_) => return err(TAB_OVERLAPS),
+                    }
+                }
+                _ => return err(TAB_OVERLAPS),
+            };
             let tab = match &mut tab {
                 Some(body) => &*body,
                 None => &*tab.insert(slab_body(&frame, added)?),
             };
-            let meets = match solidcraft_kernel::boolean(tab, &slab_body(at, std::slice::from_ref(own))?, BoolOp::Intersect) {
+            let meets = match solidcraft_kernel::boolean(tab, &theirs, BoolOp::Intersect) {
                 Ok(None) => false,
                 Ok(Some(common)) => solidcraft_kernel::measure_mass(&common).map_or(true, |m| m.volume > 0.0 && overlaps(&m.bbox)),
                 Err(_) => true,
@@ -276,14 +300,7 @@ impl SurfaceSheet {
         clear_of(profile, strips.0)?;
         let tiny = 1e-6 * area(std::slice::from_ref(&joined(region, profile, self.panel_origins(i))?.0)).max(1.0);
         let here = dev.placements.get(i).copied().flatten().ok_or_else(|| DocError::Invalid(TAB_OFF_SHEET.into()))?;
-        let others: Vec<Other> = self
-            .piece_boxes_in_space()
-            .map(|(_, boxes)| boxes)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(piece, _, _)| !matches!(piece, Some(Piece::Panel(p) | Piece::Tab(_, p)) if *p == i))
-            .map(|(_, b, slab)| (b, slab))
-            .collect();
+        let others = self.others(|piece| matches!(piece, Piece::Panel(p) | Piece::Tab(_, p) if p == i));
         let (riding, rest) = riding_with(dev, i)?;
         let before = crate::sheet_surface::planar_union(crate::sheet_surface::Regions::unknown(riding), &mut FlatWork::new())?.geometry;
         // The profile touches what the panel has built: no part of what it joins floats apart.
@@ -379,9 +396,14 @@ impl SurfaceSheet {
     }
 }
 
-/// Another piece of the sheet, folded: a box round it in the body's coordinates, and its slab
-/// where it lies flat on a plane (see [`SurfaceSheet::piece_boxes_in_space`]).
-type Other = (solidcraft_geom::Aabb3, Option<(Rigid3, Region2)>);
+/// The sheet's other pieces, folded, as they were before the tab: each one's box in the body's
+/// coordinates, its piece of the flat (`None` for a loose piece) and its metal (see
+/// [`SurfaceSheet::piece_boxes_in_space`]); and, where a bend's zone is among them, the sheet's
+/// development and its fold, which carry the zone into space.
+struct Others {
+    pieces: Vec<(solidcraft_geom::Aabb3, Option<Piece>, PieceMetal)>,
+    fold: Option<(Development, solidcraft_develop::Fold)>,
+}
 
 /// No part of `profile` lies in `strips`, the strips across its panel's joints (see
 /// [`SurfaceSheet::tab_on`]).

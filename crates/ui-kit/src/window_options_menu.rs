@@ -171,7 +171,7 @@ fn definition(menu: &WindowMenu<'_>) -> Vec<crate::Item> {
         entry("use_defaults", &text.use_default, "star"),
         crate::Item::sep(),
         entry("return", &text.return_views, "undo"),
-        entry("close", &text.close_window, "close").key("Ctrl+W"),
+        entry("close", &text.close_window, "close").key(&super::chord_label("Ctrl+W")),
     ]
 }
 

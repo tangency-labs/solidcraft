@@ -345,6 +345,9 @@ fn project_records(
             }
             DxfShape::SourcePolyline { vertices, closed } => {
                 let count = if *closed { vertices.len() } else { vertices.len().saturating_sub(1) };
+                // Repeated INSERTs must pay for every segment examined, even
+                // if coincident vertices produce no sketch geometry.
+                visit(work, count)?;
                 for i in 0..count {
                     let (Some(a), Some(b)) = (vertices.get(i), vertices.get((i + 1) % vertices.len())) else { continue };
                     if a.at.dist(b.at) < 1e-12 {
@@ -394,7 +397,8 @@ fn project_records(
             }
             DxfShape::Text { at, height, angle_deg, text } => {
                 let raw = entity.source_text().and_then(|s| s.raw_group1());
-                let text = if let Some(raw) = raw { legacy_text(raw.trim(), work)? } else { copy_text(text, work)? };
+                let mtext = entity.source_text().is_some_and(|s| s.kind() == crate::DxfTextRecordKind::MText);
+                let text = if let Some(raw) = raw { legacy_text(raw.trim(), mtext, work)? } else { copy_text(text, work)? };
                 let at = entity.source_text().and_then(|s| s.first_anchor_mm()).unwrap_or(*at);
                 push(out, Geom2::Text { text, at, height: *height, angle: angle_deg.to_radians() })?;
             }
@@ -485,8 +489,13 @@ pub(super) fn copy_text(text: &str, work: &mut usize) -> Result<String> {
     copied.push_str(text);
     Ok(copied)
 }
-fn legacy_text(text: &str, work: &mut usize) -> Result<String> {
+/// MTEXT's formatting codes (`{\fArial;Hi}`) are read as the text they format, not put into
+/// the sketch text literally.
+fn legacy_text(text: &str, mtext: bool, work: &mut usize) -> Result<String> {
     visit(work, text.len())?;
+    if mtext && let Some(decoded) = super::text_value::mtext_or_raw(text) {
+        return Ok(decoded);
+    }
     paragraph_text(text)
 }
 fn paragraph_text(text: &str) -> Result<String> {

@@ -147,10 +147,10 @@ fn finish_inner(session: &mut Session, prepared: &mut Prepared, ticket: Option<b
         prepared.completed = true;
         return serde_json::to_value(&prepared.capture.reply).map_err(|e| crate::params::bad(prepared.kind.command(), e.to_string()));
     }
-    let status = session
+    let (status, replaced) = session
         .render_jobs
         .try_start_prepared_inner(session.revision, &mut prepared.capture.submission, prepared.capture.replace, prepared.shot.clone(), ticket)
         .map_err(crate::render_jobs::job_error)?;
     prepared.completed = true;
-    Ok(crate::cmd::render_started(prepared.kind.command(), &status, &prepared.capture.reply))
+    Ok(crate::cmd::render_started(prepared.kind.command(), &status, &prepared.capture.reply, &replaced))
 }

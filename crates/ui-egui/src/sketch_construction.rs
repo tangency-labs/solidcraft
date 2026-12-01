@@ -394,20 +394,23 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     for (i, line) in lines.iter().enumerate().filter(|_| !waiting) {
         let selected = chosen == Some(i);
         // A length previews the segment the click will create, on the pointer's side.
-        let points = match length {
+        // The whole line is dashed from its own point, so its dashes stay put while the view pans.
+        let (points, phase) = match length {
             Some(length) if selected => {
                 let (a, b) = construction_segment(*line, length, Some(pointer.0));
                 ends = vec![a, b];
-                [ss.plane.to_world(a), ss.plane.to_world(b)]
+                ([ss.plane.to_world(a), ss.plane.to_world(b)], 0.0)
             }
             _ => {
                 let origin = line.start + line.direction * (center - line.start).dot(line.direction);
-                [ss.plane.to_world(origin - line.direction * extent), ss.plane.to_world(origin + line.direction * extent)]
+                let first = origin - line.direction * extent;
+                let phase = (first - line.start).dot(line.direction) / line.direction.len().max(1e-12);
+                ([ss.plane.to_world(first), ss.plane.to_world(origin + line.direction * extent)], phase)
             }
         };
         let stroke =
             Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { tokens.preview_new } else { tokens.sketch_accent.gamma_multiply(0.35) });
-        crate::tools::paint_sketch_path(&points, if selected { style } else { 3 }, painter, proj, stroke);
+        crate::tools::paint_sketch_path(&points, if selected { style } else { 3 }, phase, painter, proj, stroke);
     }
     // After a segment's first click, its end's coordinates in grey beside the pointer, as the Line
     // tool shows them (#15618).
@@ -441,6 +444,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
 /// `point`'s sketch coordinates in grey below and right of the pointer at `at`, where the Line
 /// tool shows them.
 fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2, point: Vec2) {
+    if !app.preferences.sketch_cursor_coordinates {
+        return;
+    }
     let shown = painter.text(
         crate::tool_cursor::readout_at(painter, proj.rect, at),
         egui::Align2::LEFT_TOP,

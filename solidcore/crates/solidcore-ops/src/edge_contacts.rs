@@ -4,13 +4,14 @@
 //! is read on its own and only read; nothing is copied.
 //!
 //! An application asks this for the places two parts could be joined (a weld's joint picking)
-//! and computes nothing itself.
+//! and computes nothing itself; [`Body::open_stretches`] tells it where a third part stands on
+//! such a place.
 
 use std::collections::HashMap;
 
 use solidcore::query::edge_contacts::{self as q, SideEdge};
 use solidcore::topology::{EdgeId, FaceId};
-use solidcore::Vec3;
+use solidcore::{Point3, Vec3};
 
 use crate::body::Body;
 use crate::order::Order;
@@ -42,6 +43,8 @@ pub struct EdgeOnFace {
     pub run: [[f64; 3]; 2],
     /// The distance from `face`'s plane at the run's ends; negative inside the faces' body.
     pub gap: [f64; 2],
+    /// The unit direction off the run into the open corner, for [`Body::open_stretches`].
+    pub air: [f64; 3],
 }
 
 /// An edge of each body side by side with the faces beside them flush, in record indices.
@@ -55,6 +58,18 @@ pub struct FlushEdges {
     pub run: [[f64; 3]; 2],
     /// The gap across the facing faces at the run's ends; negative where the bodies overlap.
     pub gap: [f64; 2],
+    /// The unit direction off the run into the open space over the joint (the first body's
+    /// flush face's normal), for [`Body::open_stretches`].
+    pub air: [f64; 3],
+}
+
+/// A stretch of a run that a body leaves open ([`Body::open_stretches`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenStretch {
+    /// Where it starts and ends along the run, from 0 at its first end to 1 at its second.
+    pub t: [f64; 2],
+    /// Its two ends on the run.
+    pub run: [[f64; 3]; 2],
 }
 
 impl Body {
@@ -125,7 +140,40 @@ impl Body {
                     face: *faces.get(&j.face)?,
                     run: j.run.map(array),
                     gap: j.gap,
+                    air: array(j.air),
                 })
+            })
+            .collect())
+    }
+
+    /// The stretches of `run` (another body's contact, from [`Body::edges_on_faces`] or
+    /// [`flush_edges`]) that this body leaves open beside it, `air` that contact's own
+    /// ([`q::open_stretches`]): where this body does not stand on it. All of it when this body
+    /// keeps clear. This body is only read.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a `tol` that is not finite and positive or a coordinate that is
+    /// not finite; the kernel's error (a run of no length among them).
+    pub fn open_stretches(
+        &self,
+        run: [[f64; 3]; 2],
+        air: [f64; 3],
+        tol: f64,
+    ) -> Result<Vec<OpenStretch>> {
+        let finite = |p: [f64; 3]| p.iter().all(|x| x.is_finite());
+        if !(tol.is_finite() && tol > 0.0 && run.iter().all(|&p| finite(p)) && finite(air)) {
+            return Err(Error::Argument);
+        }
+        let run = run.map(point);
+        let air = point(air);
+        let open = with_body("open_stretches", self, |k, b| {
+            q::open_stretches(k, b, run, air, tol).map(Ok)
+        })??;
+        Ok(open
+            .into_iter()
+            .map(|o| OpenStretch {
+                t: o.t,
+                run: o.run.map(array),
             })
             .collect())
     }
@@ -152,6 +200,7 @@ pub fn flush_edges(a: &SideEdges, b: &SideEdges, reach: f64, tol: f64) -> Vec<Fl
                 flush: [fa, fb],
                 run: j.run.map(array),
                 gap: j.gap,
+                air: array(j.air),
             })
         })
         .collect()
@@ -168,6 +217,10 @@ fn places<T: Copy + Eq + std::hash::Hash>(list: &[T]) -> HashMap<T, usize> {
 
 fn array(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
+}
+
+fn point([x, y, z]: [f64; 3]) -> Point3 {
+    Point3::new(x, y, z)
 }
 
 #[cfg(test)]

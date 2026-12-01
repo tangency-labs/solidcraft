@@ -29,6 +29,7 @@ pub mod curve_query;
 // each type says what it is, and its fields are the names it says.
 #[allow(missing_docs)]
 pub mod develop;
+pub mod facets;
 pub mod frame;
 pub mod hole_stacks;
 pub mod native;

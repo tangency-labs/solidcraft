@@ -2304,3 +2304,61 @@ fn converted_plate_side_attachment_survives_saved_model_adoption_and_source_edit
         assert_eq!(converted_plate_attachment_ref(&reopened, fixed), &fixed_reference);
     }
 }
+
+/// A 200 x 150 plate 0.8 thick (GI_0.8T: R 0.5, K 0.44, gap 0.5, torn corners) with a 100 x 80
+/// opening, and walls 0.8 thick and 20 high standing on its top face along the opening's edges
+/// `walls` names (S, N, W, E), each its own box, so the corners between them stay open; or,
+/// `closed`, one ring of walls round the opening, #11903's B_SOLID. Returns the bends to give
+/// Convert: each wall's foot on the top face.
+fn collar_solid(s: &mut Session, walls: &[&str], closed: bool) -> Vec<[f64; 3]> {
+    let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "corner_relief_shape": "tear", "active": true});
+    run(s, "sheet.manage_rules", rule);
+    run(s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Collar"}));
+    if closed {
+        run(s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
+    }
+    run(s, "solid.box", json!({"corner": [-50, -40, -1], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
+    let mut bends = Vec::new();
+    for w in walls {
+        let (corner, length, width, bend) = match *w {
+            "S" => ([-50.0, -40.8, 0.8], 100.0, 0.8, [0.0, -40.8, 0.8]),
+            "N" => ([-50.0, 40.0, 0.8], 100.0, 0.8, [0.0, 40.8, 0.8]),
+            "W" => ([-50.8, -40.0, 0.8], 0.8, 80.0, [-50.8, 0.0, 0.8]),
+            _ => ([50.0, -40.0, 0.8], 0.8, 80.0, [50.8, 0.0, 0.8]),
+        };
+        if !closed {
+            run(s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 20, "operation": "join"}));
+        }
+        bends.push(bend);
+    }
+    bends
+}
+
+/// #11903's Convert route: walls standing on the edges of an opening convert as flanges laid flat
+/// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls at a
+/// corner of the opening, apart there or a closed ring (B_SOLID), would run into each other in
+/// the opening's corner when laid flat: Convert refuses them, as Unfold of such a sheet did,
+/// saying so (a ring's corners would have to be cut on the diagonal), and makes no sheet. Before,
+/// the ring converted into a body of 8 shells, its corners' reliefs parting the plate.
+#[test]
+fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_corner_are_refused() {
+    for walls in [&["S"][..], &["S", "N"][..]] {
+        let mut s = Session::default();
+        let bends = collar_solid(&mut s, walls, false);
+        run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{walls:?}: {m}");
+        assert_eq!(flat(&mut s)["bends"].as_array().map_or(0, Vec::len), walls.len(), "{walls:?}");
+        run(&mut s, "sheet.unfold", json!({}));
+    }
+    for (walls, closed, says) in [
+        (&["S", "W"][..], false, "two flanges at a corner of a hole run into each other when laid flat"),
+        (&["S", "N", "W", "E"][..], true, "would have to be cut on the diagonal"),
+    ] {
+        let mut s = Session::default();
+        let bends = collar_solid(&mut s, walls, closed);
+        let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
+        assert!(e.contains(says), "{walls:?}: {e}");
+        assert!(s.model.state().surface_sheets.is_empty(), "{walls:?}: no sheet");
+    }
+}

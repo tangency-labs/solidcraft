@@ -36,6 +36,8 @@ fillet_spline
   moves: edges[0][0], edges[0][1], edges[0][2], style.start[0], style.start[1], style.start[2]
 chamfer
   moves: edges[0][0], edges[0][1], edges[0][2]
+vertex_chamfer
+  moves: vertices[0][0], vertices[0][1], vertices[0][2]
 box
   moves: corner[0], corner[1], corner[2]
   placement: box.x, box.y, box.z

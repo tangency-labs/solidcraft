@@ -54,6 +54,16 @@ fn display_segs(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj) -> Ve
         .collect()
 }
 
+/// Where the dash pattern stands at the first point of `piece`, a drawn piece of curve `index`
+/// ([`solidcraft_engine::render::dash_phase`]): a straight curve cut to the view keeps its dashes
+/// in place on the line while the view pans.
+pub fn dash_phase(sketch: &Sketch, index: usize, plane: &Plane, piece: &[Vec3]) -> f64 {
+    match sketch.exact_segs(index).unwrap_or_else(|| sketch.segs(index)).as_slice() {
+        [segment] => solidcraft_engine::render::dash_phase(segment, plane, piece),
+        _ => 0.0,
+    }
+}
+
 pub fn curve_with_budget(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj, ppp: f32, budget: &mut SamplingBudget) -> SampledPath {
     curve_with_budget_placed(sketch, index, plane, proj, ppp, budget, None)
 }

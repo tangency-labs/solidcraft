@@ -926,7 +926,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         && app.dialog.is_none()
         && app.viewport.context_menu.is_none();
     let had_touch = app.viewport.touch.owned;
-    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit);
+    // Pencil mode's palms (a touch that landed while the pen tip was down) stay out of the
+    // gesture; palms that a second finger turned into a gesture join it where they are now.
+    let sources = TouchSources { ignore: &app.viewport.fingers.ignore_now, promote: &app.viewport.fingers.promote_now };
+    let touch = app.viewport.touch.frame(ui, resp.rect, &[axes, readout.unwrap_or(Rect::NOTHING)], inside, touch_enabled, caps.orbit, sources);
 
     // ---- navigation ----
     let trackpad_pan = app.preferences.trackpad_pans();
@@ -2085,8 +2088,28 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
     (vector.iter().all(|coordinate| coordinate.is_finite()) && narrowed.is_finite()).then_some(narrowed)
 }
 
+/// What the platform's input says about this frame's touches beyond egui's events
+/// (`pencil::filter` reads it from `input_sources`).
+#[derive(Clone, Copy, Default)]
+struct TouchSources<'a> {
+    /// Touches to leave out: palms.
+    ignore: &'a [(egui::TouchDeviceId, egui::TouchId)],
+    /// Touches left out until now that join the gesture this frame, where each is now.
+    promote: &'a [(egui::TouchDeviceId, egui::TouchId, Pos2)],
+}
+
 impl TouchNavigation {
-    fn frame(&mut self, ui: &egui::Ui, rect: Rect, excluded: &[Rect], can_start: bool, enabled: bool, orbit: bool) -> TouchMotion {
+    #[allow(clippy::too_many_arguments)]
+    fn frame(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        excluded: &[Rect],
+        can_start: bool,
+        enabled: bool,
+        orbit: bool,
+        sources: TouchSources<'_>,
+    ) -> TouchMotion {
         if !enabled || !ui.input(|i| i.focused) {
             *self = Self::default();
             return TouchMotion::default();
@@ -2101,7 +2124,18 @@ impl TouchNavigation {
                 && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
         };
         // Hit-testing also reads the context, so release its input lock first.
-        let events = ui.input(|i| i.events.clone());
+        let promoted = sources.promote.iter().map(|(device_id, id, pos)| egui::Event::Touch {
+            device_id: *device_id,
+            id: *id,
+            phase: egui::TouchPhase::Start,
+            pos: *pos,
+            force: None,
+        });
+        let own = ui.input(|i| i.events.clone()).into_iter().filter(|e| match e {
+            egui::Event::Touch { device_id, id, .. } => !sources.ignore.contains(&(*device_id, *id)),
+            _ => true,
+        });
+        let events: Vec<egui::Event> = promoted.chain(own).collect();
         let mut ended_last = false;
         for event in &events {
             let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { continue };
@@ -5221,6 +5255,17 @@ mod tests {
         time: &mut f64,
         rect: egui::Rect,
     ) -> super::TouchMotion {
+        touch_motion_frame_with(touch, ctx, events, time, rect, super::TouchSources::default())
+    }
+
+    fn touch_motion_frame_with(
+        touch: &mut super::TouchNavigation,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+        rect: egui::Rect,
+        sources: super::TouchSources<'_>,
+    ) -> super::TouchMotion {
         *time += 1.0 / 60.0;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
@@ -5231,7 +5276,7 @@ mod tests {
         };
         let mut motion = super::TouchMotion::default();
         let mut out = ctx.run_ui(raw, |ui| {
-            motion = touch.frame(ui, rect, &[], true, true, false);
+            motion = touch.frame(ui, rect, &[], true, true, false, sources);
         });
         out.textures_delta.clear();
         motion
@@ -5243,6 +5288,61 @@ mod tests {
         assert_eq!(motion.centre, Some(centre));
         assert_eq!(motion.delta, egui::Vec2::ZERO);
         assert_eq!(motion.zoom, 1.0);
+    }
+
+    /// A palm (Pencil mode: one touch that landed while the pen tip was down) moves nothing:
+    /// its touches are left out of the gesture.
+    #[test]
+    fn touchscreen_palm_moves_nothing() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(700.0, 500.0));
+        let mut time = 0.0;
+        let mut touch = super::TouchNavigation::default();
+        let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
+        let sources = super::TouchSources { ignore: &palm, promote: &[] };
+        touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Start, 300.0, 300.0)], &mut time, rect, sources);
+        for step in 1..6 {
+            let x = 300.0 + 20.0 * step as f32;
+            let motion = touch_motion_frame_with(&mut touch, &ctx, vec![finger(1, Move, x, 300.0)], &mut time, rect, sources);
+            assert!(!motion.active && motion.delta == egui::Vec2::ZERO, "{step}");
+        }
+        assert!(touch.contacts.is_empty());
+    }
+
+    /// A second finger landing beside a palm makes both a gesture: the palm joins where it is
+    /// now, and the two pan and pinch-zoom the view as any two fingers do.
+    #[test]
+    fn touchscreen_palm_joined_by_a_finger_pans_and_zooms() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = crate::fonts::test_context();
+        let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(700.0, 500.0));
+        let mut time = 0.0;
+        let mut touch = super::TouchNavigation::default();
+        let palm = [(egui::TouchDeviceId(1), egui::TouchId(1))];
+        touch_motion_frame_with(
+            &mut touch,
+            &ctx,
+            vec![finger(1, Start, 300.0, 300.0)],
+            &mut time,
+            rect,
+            super::TouchSources { ignore: &palm, promote: &[] },
+        );
+        let promote = [(egui::TouchDeviceId(1), egui::TouchId(1), egui::pos2(300.0, 300.0))];
+        touch_motion_frame_with(
+            &mut touch,
+            &ctx,
+            vec![finger(2, Start, 400.0, 300.0)],
+            &mut time,
+            rect,
+            super::TouchSources { ignore: &[], promote: &promote },
+        );
+        assert_eq!(touch.contacts.len(), 2);
+        let motion = touch_motion_frame(&mut touch, &ctx, vec![finger(1, Move, 280.0, 310.0), finger(2, Move, 440.0, 310.0)], &mut time, rect);
+        assert!(motion.active);
+        assert_eq!(motion.mode, Some(super::NavMode::Pan));
+        assert_eq!(motion.delta, egui::vec2(10.0, 10.0));
+        assert!(motion.zoom > 1.0, "{}", motion.zoom);
     }
 
     #[test]

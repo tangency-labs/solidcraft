@@ -505,11 +505,12 @@ fn curve_replica_round_trips() {
 }
 
 /// A SURFACE_REPLICA (#2340) is its parent moved, as the same kind of surface with the parent's
-/// parameters, whether the operator is written with its description or without it. The operator
-/// turns x' = +Y, z' = +Z (so y' = -X) about the origin (5, 0, 0).
+/// parameters, whether the operator is written with both its names and its description, with
+/// its description or without it. The operator turns x' = +Y, z' = +Z (so y' = -X) about the
+/// origin (5, 0, 0).
 #[test]
 fn surface_replica_is_its_parent_moved() {
-    for op in ["('','',#5,$,#20,1.,#2)", "('',#5,$,#20,1.,#2)"] {
+    for op in ["('','','',#5,$,#20,1.,#2)", "('','',#5,$,#20,1.,#2)", "('',#5,$,#20,1.,#2)"] {
         let moved = format!("#20=CARTESIAN_POINT('',(5.,0.,0.));#21=CARTESIAN_TRANSFORMATION_OPERATOR_3D{op};");
         let p = surface(&format!("{moved}#10=PLANE('',#4);#11=SURFACE_REPLICA('',#10,#21);"), 11, MM);
         assert!(matches!(*p, Surface::Plane { .. }), "{p:?}");
@@ -526,6 +527,30 @@ fn surface_replica_is_its_parent_moved() {
         MM,
     );
     at_surface(&s, 0.0, 0.0, [25.0, 0.0, 0.0]);
+}
+
+/// A SURFACE_REPLICA of a swept surface is the sweep of its profile moved as a CURVE_REPLICA
+/// moves it, about the moved axis or along the turned direction, with the parent's parameters:
+/// the torus and the extruded circle of `swept_surfaces`, turned x' = +Y about (5, 0, 0), then
+/// also scaled by 2.
+#[test]
+fn surface_replica_of_a_swept_surface_moves_its_profile() {
+    let rev = "#10=CARTESIAN_POINT('',(10.,0.,0.));#11=AXIS2_PLACEMENT_3D('',#10,#5,#3);#12=CIRCLE('',#11,2.);\
+               #13=AXIS1_PLACEMENT('',#1,#2);#14=SURFACE_OF_REVOLUTION('',#12,#13);";
+    let ext = "#15=CIRCLE('',#4,3.);#16=VECTOR('',#2,4.);#17=SURFACE_OF_LINEAR_EXTRUSION('',#15,#16);";
+    let turned = "#20=CARTESIAN_POINT('',(5.,0.,0.));#21=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#5,$,#20,1.,#2);";
+    let r = surface(&format!("{turned}{rev}#30=SURFACE_REPLICA('',#14,#21);"), 30, MM);
+    assert!(matches!(*r, Surface::Revolution { .. }), "{r:?}");
+    at_surface(&r, 0.0, 0.0, [5.0, 12.0, 0.0]);
+    at_surface(&r, FRAC_PI_2, 0.0, [-7.0, 0.0, 0.0]);
+    let e = surface(&format!("{turned}{ext}#30=SURFACE_REPLICA('',#17,#21);"), 30, MM);
+    assert!(matches!(*e, Surface::Extrusion { .. }), "{e:?}");
+    at_surface(&e, FRAC_PI_2, 0.5, [2.0, 0.0, 2.0]);
+    let r = surface(&format!("{TURNED}{rev}#30=SURFACE_REPLICA('',#14,#21);"), 30, MM);
+    at_surface(&r, 0.0, 0.0, [5.0, 24.0, 0.0]);
+    at_surface(&r, FRAC_PI_2, 0.0, [-19.0, 0.0, 0.0]);
+    let e = surface(&format!("{TURNED}{ext}#30=SURFACE_REPLICA('',#17,#21);"), 30, MM);
+    at_surface(&e, FRAC_PI_2, 0.5, [-1.0, 0.0, 4.0]);
 }
 
 /// An operator that leaves `axis1` out takes +X for it (+Y when `axis3` is along X), as

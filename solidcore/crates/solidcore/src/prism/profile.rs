@@ -229,6 +229,18 @@ pub struct Region2 {
 }
 
 impl Region2 {
+    /// The region moved by `shift`, its shape unchanged.
+    #[must_use]
+    pub fn translated(&self, shift: Vec2) -> Self {
+        let mut out = self.clone();
+        for l in std::iter::once(&mut out.outer).chain(out.holes.iter_mut()) {
+            for seg in &mut l.segs {
+                seg.translate(shift);
+            }
+        }
+        out
+    }
+
     /// The outer loop, then the holes.
     pub fn loops(&self) -> impl Iterator<Item = &Loop2> + Clone {
         std::iter::once(&self.outer).chain(&self.holes)

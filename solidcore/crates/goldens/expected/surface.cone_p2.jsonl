@@ -514,7 +514,7 @@
 {"case":"gen0199","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1001.0]}}
 {"case":"gen0200","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1000.0],"out":[0.0],"status":[1000.0]}}
 {"case":"gen0201","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1000.0],"out":[0.0],"status":[1000.0]}}
-{"case":"gen0202","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1000.0],"out":[1.0,-5.684341886080802e-14,-5.684341886080802e-14],"status":[1000.0]}}
+{"case":"gen0202","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1000.0],"out":[1.0,-1.1368683772161603e-13,-1.1368683772161603e-13],"status":[1000.0]}}
 {"case":"gen0203","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1000.0],"out":{"blocks":[["-inf","inf","-inf"]],"n":212},"status":[1000.0]}}
 {"case":"gen0204","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1000.0],"out":{"blocks":[["-inf","inf","-inf"]],"n":128},"status":[1000.0]}}
 {"case":"gen0205","deferred":null,"error":null,"ints":{},"topology":null,"values":{"build":[1000.0],"out":{"blocks":[["-inf","inf","-inf"]],"n":213},"status":[1000.0]}}

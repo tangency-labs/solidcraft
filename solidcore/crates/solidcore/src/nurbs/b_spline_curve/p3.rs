@@ -320,7 +320,7 @@ enum CurveProperty {
 /// (11-14) for a bounded curve whose bounding box has diagonal `size_xyz` over a
 /// parameter interval `size_t` long: a ten-thousandth of its average speed, and its size
 /// over at least 20.
-fn bounded_scale(size_xyz: f64, size_t: f64) -> (f64, f64) {
+pub(crate) fn bounded_scale(size_xyz: f64, size_t: f64) -> (f64, f64) {
     ((size_xyz / size_t) / 10000.0, size_xyz / max2(20., size_t))
 }
 

@@ -364,11 +364,12 @@ crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
         Perforate("sheet.perforate", "ui.perforate_title", [("Body (last if none)", BODIES | FACES, false)],
-            FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, .. }) {
+            FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
             pitch: String = "6 mm".into() => pitch.to_string(),
             margin: String = String::new() => margin.as_deref().map(str::to_string).unwrap_or_default(),
             pattern: usize = 0 => pattern.as_deref().and_then(|p| PERFORATION_PATTERNS.iter().position(|x| *x == p)).unwrap_or(0),
+            cut: bool = false => cut.as_deref() == Some("model"),
         } => json!({"diameter": diameter, "pitch": pitch, "pattern": PERFORATION_PATTERNS.get(*pattern).copied().unwrap_or("staggered")});
         Hem("sheet.hem", "HEM", [("Edges", EDGES, true)],
             FeatureKind::SheetHem { length, gap, flip, .. }) {
@@ -1160,11 +1161,12 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Sm, inputs: &mut Vec<
                 crate::ui_kit::options(ui, "sheet_options", &mut [("Flip", flip)]);
             }
         }
-        Sm::Perforate { diameter, pitch, margin, pattern } => {
+        Sm::Perforate { diameter, pitch, margin, pattern, cut } => {
             enter |= expr_row(ui, "ui.diameter", diameter);
             enter |= expr_row(ui, "ui.perforate_pitch", pitch);
             enter |= hint_row(ui, "Margin", margin, solidcraft_ui_text::tr_label("ui.perforate_margin_default"));
             choice_row(ui, "Pattern", "sm_perforate_pattern", pattern, &PERFORATION_LABELS);
+            crate::ui_kit::options(ui, "sm_perforate_options", &mut [("ui.perforate_cut_model", cut)]);
         }
         Sm::Hem { length, gap, flip } => {
             form_row(ui, "Type", |ui| {
@@ -1565,7 +1567,7 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
             match app.run(command, params) {
                 Ok(_) => {
                     let shown = crate::display_user_path(&path);
-                    app.set_status(format!("Exported {shown}"), false);
+                    app.set_localized_status(format!("Exported {shown}"), false);
                     format!("Saved {shown}")
                 }
                 Err(e) => e,
@@ -2111,9 +2113,13 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 None => return Err("select the tab's profile: a closed sketch on a flat face of the sheet".into()),
             }
         }
-        Sm::Perforate { margin, .. } => {
+        Sm::Perforate { margin, cut, .. } => {
             let mut p = json!({});
             put(&mut p, &[("margin", margin)]);
+            // Cut into the solid: only said when asked, so a field left in the flat pattern saves as before.
+            if *cut {
+                p["cut"] = json!("model");
+            }
             match items(inputs, 0).first() {
                 Some(Sel::Body { name }) => p["body"] = json!(name),
                 Some(Sel::Face { body, .. }) => p["body"] = json!(body),

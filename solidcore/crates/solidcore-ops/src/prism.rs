@@ -11,7 +11,8 @@
 //! operand's boundary, cut where it crosses the other, never refitted.
 //!
 //! [`fill_channel`] is the kernel's channel fill (`solidcore::prism::fill`) in the record's
-//! types, its typed refusal with the size that builds returned as a value.
+//! types, its typed refusal with the size that builds returned as a value; [`bridge_walls`] the
+//! kernel's walls cut back to the line touching both (`solidcore::prism::bridge`), the same way.
 
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -23,7 +24,7 @@ use solidcore::eval::Frame;
 use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
-use solidcore::prism::{extrude, fill, measure, profile as kp, read, sheet};
+use solidcore::prism::{bridge, extrude, fill, measure, profile as kp, read, sheet};
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
 use solidcore_convert as convert;
@@ -1003,4 +1004,62 @@ pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
         depth_normal: None,
     };
     Ok(run("fill_margin", |k| Ok(Margin(fill::margin(k, &channel))))?.0)
+}
+
+/// Two walls cut back to the line touching both from one side ([`bridge_walls`], the kernel's
+/// [`bridge::Bridge`] in the record's types).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BridgedWalls {
+    /// The left wall from its toe down to the root.
+    pub left: Vec<Seg2>,
+    /// The right wall from its toe down to the root.
+    pub right: Vec<Seg2>,
+    /// The toes, left then right.
+    pub toes: [Vec2; 2],
+    /// The touching line's unit normal, on the asked side.
+    pub normal: Vec2,
+    /// How far below the touching line the root lies.
+    pub depth: f64,
+}
+
+/// [`bridge_walls`]'s answer inside [`run`]: the walls or the refusal, neither an error.
+struct Bridging(std::result::Result<BridgedWalls, FillRefusal>);
+
+impl Answer for Bridging {}
+
+/// `left` and `right` (each one line or one arc) cut back to the line touching both from `up`'s
+/// side, the face `below` that line ([`bridge::bridge`]): each wall from its toe down to where
+/// the walls meet or come nearest, ready for [`fill_channel`]. A refusal the kernel types
+/// ([`FillFailure::NoTouchingLine`], [`FillFailure::FaceBelowRoot`]) comes back as `Ok(Err(..))`
+/// with its fit.
+///
+/// # Errors
+/// [`Error::Refused`] for walls, a side or a depth the kernel refuses as input; the kernel's
+/// other errors.
+pub fn bridge_walls(
+    left: &Seg2,
+    right: &Seg2,
+    up: Vec2,
+    below: f64,
+) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
+    let (l, r, u) = (convert::seg2(left), convert::seg2(right), convert::vec2(up));
+    let out = run("bridge_walls", |k| {
+        match bridge::bridge(k, &l, &r, u, below) {
+            Ok(b) => Ok(Bridging(Ok(BridgedWalls {
+                left: b.left.iter().map(convert::record_seg2).collect(),
+                right: b.right.iter().map(convert::record_seg2).collect(),
+                toes: b.toes.map(convert::record_vec2),
+                normal: convert::record_vec2(b.normal),
+                depth: b.depth,
+            }))),
+            Err(e) => match e.failure().map(|f| &f.reason) {
+                Some(&Reason::Fill(why)) => Ok(Bridging(Err(FillRefusal {
+                    why,
+                    fit: e.fit().map(|f| f.size),
+                }))),
+                _ => Err(e),
+            },
+        }
+    })?;
+    Ok(out.0)
 }

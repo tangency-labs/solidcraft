@@ -466,7 +466,8 @@ fn uv_at(v: &[f64], i: usize, op: &'static str) -> Result<Point2> {
 
 /// Whether two surface evaluations (matrices with two derivatives) match in position,
 /// normal and the normal curvatures in the directions of the first surface's first
-/// derivatives (`smsurf_CheckShapeMatch`).
+/// derivatives (`smsurf_CheckShapeMatch`) and, not upstream (#19957), in the direction
+/// between them, so that the whole second fundamental form is compared.
 ///
 /// # Errors
 ///
@@ -521,8 +522,17 @@ pub fn check_shape_match(
         return Ok(false);
     }
 
-    // If we arrive here then everything matches.
-    Ok(true)
+    // Not upstream (#19957): and in a third direction, between the two. The normal
+    // curvature is a quadratic form in the direction (Euler's theorem), with three
+    // coefficients; two directions fix only two of them, and surfaces that differ only
+    // in the third (twist) pass. Two saddles z = c x y and z = -c x y touching at the
+    // origin both have zero normal curvature along x and y: in the diagonal they have
+    // c and -c.
+    // This test is written to accept, so that a NaN curvature does not match.
+    let dir3 = dir1.unitize()? + dir2.unitize()?;
+    let kappa0 = smsurf_evaluate_normal_section(pvv0, dir3)?.1;
+    let kappa1 = smsurf_evaluate_normal_section(pvv1, dir3)?.1;
+    Ok((flip * kappa0 - kappa1).abs() <= ang_tol_rad)
 }
 
 /// `SmSurface::EvaluateGeometric` for code generic over the surface type (the
@@ -3340,5 +3350,23 @@ mod tests {
             .unevaluated_guess_solution(&k, &plane, SolverOperation::Minimize, &away)
             .unwrap();
         assert!(gap.is_none());
+    }
+
+    /// #19957 review: the shape match accepts only a finite curvature difference within the
+    /// tolerance. Two evaluations of the saddle z = xy at the origin match; when the second
+    /// one's twist derivative is NaN, its curvatures are NaN and it does not match.
+    #[test]
+    fn a_nan_curvature_is_no_shape_match() {
+        let saddle = |twist: f64| {
+            let mut pvv = [[Vec3::ZERO; 3]; 3];
+            pvv[1][0] = Vec3::new(1.0, 0.0, 0.0);
+            pvv[0][1] = Vec3::new(0.0, 1.0, 0.0);
+            pvv[1][1] = Vec3::new(0.0, 0.0, twist);
+            pvv
+        };
+        let matches =
+            |twist: f64| check_shape_match(&mut saddle(1.0), &mut saddle(twist), 1e-6, 1e-6).ok();
+        assert_eq!(matches(1.0), Some(true));
+        assert_eq!(matches(f64::NAN), Some(false));
     }
 }

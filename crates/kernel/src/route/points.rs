@@ -7,7 +7,7 @@ use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::{OpKind, Points};
 
 pub use solidcraft_kernel_api::points::{
-    ClassifiedPoint, Distance, HoleSpacing, PitchCircle, PointNormalFace, PointSetSummary, PointsRefused, SpacingPattern, UnitNormal,
+    ClassifiedPoint, Distance, EdgeEnd, HoleSpacing, PitchCircle, PointNormalFace, PointSetSummary, PointsRefused, SpacingPattern, UnitNormal,
 };
 
 use super::{Which, which};
@@ -103,6 +103,19 @@ pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, 
 pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
     match which(OpKind::Points) {
         Which::Solidcore => Solidcore.stored_edge(record, edge, point),
+    }
+}
+
+/// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
+/// within `tolerance` of an edge of `record`: the one face at the edge that can end the
+/// extrusion, both of two flat faces at an angle (a ridge or a valley), or no edge pick.
+///
+/// # Errors
+/// The kernel's refusal, in its words: a coordinate not finite, a direction of no length, a
+/// tolerance not positive, a record it cannot read.
+pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.edge_end(record, point, direction, tolerance),
     }
 }
 

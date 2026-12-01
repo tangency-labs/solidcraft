@@ -77,7 +77,14 @@ fn imported(session: &mut Session, step: String, name: &str) -> u64 {
     let id = session
         .doc_mut()
         .add_feature(
-            FeatureKind::Import { file: "fixture.step".into(), step: step.into(), components: vec![], skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "fixture.step".into(),
+                step: step.into(),
+                components: vec![],
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             Some(name),
         )
         .unwrap();

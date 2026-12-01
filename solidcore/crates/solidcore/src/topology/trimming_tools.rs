@@ -1540,8 +1540,10 @@ fn curve_within(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<bool> {
 /// whose leaving tangent comes next round the vertex from the arriving curve's,
 /// counterclockwise about `turn_normal` (unit, one for all the vertices of a call, from
 /// `loops_turn_normal`; zero where the curves lie on one line; tangency-labs/smlib
-/// b0ee3f9), ends leaving tangent to each other in the order they bend, so the loop
-/// never crosses itself there. Returns the end to go on from.
+/// b0ee3f9), ends leaving tangent to each other in the order they bend, and an end leaving
+/// along the arriving curve right after it or a full turn on, as it bends off it (a circle
+/// the loop runs round from the point it touches a side at, run the way that keeps it a
+/// hole), so the loop never crosses itself there. Returns the end to go on from.
 ///
 /// # Errors
 ///
@@ -1605,11 +1607,11 @@ fn next_round_the_vertex(
         let tangent = if at_start { d1 } else { -1.0 * d1 };
         Ok((tangent, at(&d, 2)?))
     };
-    let (mut back, _) = leaving(arrive)?;
-    if back.length() <= 0.0 {
+    let (back_ray, back_acc) = leaving(arrive)?;
+    if back_ray.length() <= 0.0 {
         return Err(failure(TopologyFailure::CurveEndWithoutTangent));
     }
-    back /= back.length();
+    let back = back_ray / back_ray.length();
 
     let mut rays = Vec::new();
     let mut accs = Vec::new();
@@ -1627,8 +1629,13 @@ fn next_round_the_vertex(
         return Ok(found);
     }
     let normal = turn_normal;
+    let bending = |ray: Vec3, acc: Vec3| {
+        let speed = ray.length();
+        normal.dot(ray.cross(acc)) / (speed * speed * speed)
+    };
+    let back_bend = bending(back_ray, back_acc);
 
-    // each ray's angle round the vertex from the arriving one, (0, 2 pi], and for rays
+    // each ray's angle round the vertex from the arriving one, [0, 2 pi], and for rays
     // leaving along one line, its bending towards larger angles (curvature about the
     // normal)
     let two_pi = 2.0 * PI;
@@ -1641,8 +1648,17 @@ fn next_round_the_vertex(
         if angle <= 0.0 {
             angle += two_pi;
         }
-        let speed = ray.length();
-        let bend = normal.dot(ray.cross(*acc)) / (speed * speed * speed);
+        let bend = bending(*ray, *acc);
+        // a ray leaving along the arriving curve (a circle the loop runs round from the
+        // point it touches a line at) comes first when it bends off that curve towards
+        // larger angles, and a full turn on when it bends off towards smaller ones
+        if angle < EFF_ZERO_SQRT || angle > two_pi - EFF_ZERO_SQRT {
+            if bend > back_bend {
+                angle = 0.0;
+            } else if bend < back_bend {
+                angle = two_pi;
+            }
+        }
         if ii == 0
             || angle < best_angle - EFF_ZERO_SQRT
             || (angle < best_angle + EFF_ZERO_SQRT && bend < best_bend)

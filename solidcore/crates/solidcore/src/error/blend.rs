@@ -2761,7 +2761,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::WeldNotBuilt(WeldGap::BeadsMeetAtVertex) => write!(
                 f,
-                "{}: weld beads that meet at a vertex are not built yet (their corner, #17916)",
+                "{}: this corner of weld beads meeting at a vertex is not built yet (#17916)",
                 self.class()
             ),
             Self::WeldNotBuilt(WeldGap::ConcaveNotProved) => write!(
@@ -2779,16 +2779,6 @@ impl core::fmt::Display for BlendFailure {
                 "{}: the exact weld bead is built only along a straight edge between two planes; the bead body builds on any joint",
                 self.class()
             ),
-            Self::WeldNotBuilt(WeldGap::EndShapeOfFlatBead) => write!(
-                f,
-                "{}: a tapered or rounded end of a flat bead (sagitta 0) is not built yet; give the bead a sagitta",
-                self.class()
-            ),
-            Self::WeldNotBuilt(WeldGap::EndShapeOnCurvedJoint) => write!(
-                f,
-                "{}: a tapered or rounded bead end is built only straight between two planes so far",
-                self.class()
-            ),
             Self::WeldNotBuilt(WeldGap::FaceBeyondToe) => write!(
                 f,
                 "{}: a convex weld bead is not built where another face of the part stands over it beyond a toe (an undercut lip, a dovetail, a hem); this face crosses the toe's normal within the bead's reach",
@@ -2797,6 +2787,11 @@ impl core::fmt::Display for BlendFailure {
             Self::WeldNotBuilt(WeldGap::ObtuseToe) => write!(
                 f,
                 "{}: a weld bead with an obtuse toe (one leg at most the other's cosine of the angle between the faces) is not built yet",
+                self.class()
+            ),
+            Self::WeldNotBuilt(WeldGap::StripNotProved) => write!(
+                f,
+                "{}: a weld bead between two bodies is built only where its strip from the root to the toe is proved on the face; here the proof did not finish",
                 self.class()
             ),
         }
@@ -3220,19 +3215,15 @@ mod tests {
                 ErrorKind::Unsupported,
             ),
             (
-                BlendFailure::WeldNotBuilt(WeldGap::EndShapeOfFlatBead),
-                ErrorKind::Unsupported,
-            ),
-            (
-                BlendFailure::WeldNotBuilt(WeldGap::EndShapeOnCurvedJoint),
-                ErrorKind::Unsupported,
-            ),
-            (
                 BlendFailure::WeldNotBuilt(WeldGap::FaceBeyondToe),
                 ErrorKind::Unsupported,
             ),
             (
                 BlendFailure::WeldNotBuilt(WeldGap::ObtuseToe),
+                ErrorKind::Unsupported,
+            ),
+            (
+                BlendFailure::WeldNotBuilt(WeldGap::StripNotProved),
                 ErrorKind::Unsupported,
             ),
             (

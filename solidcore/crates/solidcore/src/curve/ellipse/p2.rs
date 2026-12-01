@@ -70,6 +70,11 @@
 //!   STEP interval restored, so the temporary full-circle domain does not leak.
 //!   An open arc's (WR-719, the fork's cbeb14b) end angles are its ends' own polar angles rather than
 //!   `STEPInversion`'s, whose seam rule turns an end just short of 360 into 0.
+//!   A NURB end angle keeps the STEP interval's end where the two are one point to the
+//!   scaled zero of the end point's coordinates (`SM_EFF_ZERO * (1 + |p|)`), as well as
+//!   where they are within upstream's 1e-9 degrees (#18461): a measured angle is off by the
+//!   rounding of the point's coordinates over the radius, which grows with the distance
+//!   from the origin, so a small arc far from it lost its own interval to rounding.
 //!   [`PolarConversion::angle_param_to_nurb_param`] takes the span's end weights and
 //!   maps the standard-form root to the span's own parameter, exact for a span whose
 //!   end weights differ (an arc split off a longer arc away from its middle); upstream
@@ -98,6 +103,14 @@
 //!   a tangent line's touch as two points on its flanks. It certifies the one touch they
 //!   stand for by the circle's contact rule read on the ellipse's support function
 //!   ([`line_coplanar_ellipse_touch`]), for `curve.curve_p8` to replace them with.
+//! - **A point's angle is its foot** (not upstream). `STEPInversion` and the open arc's own
+//!   end angles take the angle of the point's nearest point on the ellipse ([`foot_angle`]) in
+//!   place of upstream's affine angle `atan2(rx / ry * y, x)`, which is off the foot along the
+//!   curve by about `e (rx / ry) |sin t cos t|` for a point `e` off it: millimetres on the very
+//!   eccentric section of a plane a hair off a cylinder's axis. A circle keeps upstream's angle
+//!   bit for bit. For an off-curve point this redefines the inversion as the nearest point,
+//!   which the classification's distance test reads (upstream's own test of the inversion,
+//!   `my_test_analytic_curve`, inverts only points of the curve).
 //! - **Co-port.** The geometric constructor belongs to unit `curve.ellipse_p1`; it is
 //!   ported here because every method of this unit needs an ellipse with its NURB
 //!   (made by `MakeNurb`, `p1`).
@@ -1437,9 +1450,11 @@ impl Ellipse {
     }
 
     /// The ellipse angle in degrees of `point` (in the ellipse plane) and, when
-    /// `classify`, its location (`STEPInversion`). The angle is
-    /// `atan2(rx / ry * y, x)` of the point's local coordinates, in `[0, 360)`, mapped
-    /// periodically into the domain; on a closed ellipse a point within the
+    /// `classify`, its location (`STEPInversion`). The angle is that of the point's foot on
+    /// the ellipse ([`foot_angle`], from upstream's `atan2(rx / ry * y, x)` of the point's
+    /// local coordinates; not upstream, which returns that affine angle itself, off the foot
+    /// along the curve by about `e (rx / ry) |sin t cos t|` for a point `e` off it), in
+    /// `[0, 360)`, mapped periodically into the domain; on a closed ellipse a point within the
     /// approximation tolerance (`zone_tol / 100`; `zone_tol == 0` uses the context
     /// zone tolerance) of the end point at the domain end returns the domain start.
     /// The location is exterior outside the arc or farther than the scaled zero from
@@ -1464,7 +1479,13 @@ impl Ellipse {
         // get dAngleParam in radians [-Pi, +Pi]
         let mut angle_param = 0.0;
         if self.radius_y != 0.0 {
-            angle_param = det::atan2(self.radius_x / self.radius_y * dy, dx);
+            angle_param = foot_angle(
+                dx,
+                dy,
+                self.radius_x,
+                self.radius_y,
+                det::atan2(self.radius_x / self.radius_y * dy, dx),
+            );
         }
 
         // convert to degrees, in [ 0, 360 ) strictly positive result [B630]
@@ -2541,6 +2562,21 @@ impl Ellipse {
     }
 }
 
+/// Not upstream (#18461): whether the angles `a_deg` and `b_deg` of `e` are one point to the
+/// scaled zero of coordinates as large as `scale`, `SM_EFF_ZERO * (1 + scale)`: the chord
+/// between them, at most the larger radius times the angle between them, is within it. An
+/// angle measured from a point is off by the rounding of its coordinates over the radius, so
+/// a small ellipse far from the origin cannot tell such angles apart. The angles are never
+/// more than `SM_EFF_ZERO_DEG` apart, the angle within which the table set-up takes a knot's
+/// angle as an interval end: an ellipse no larger than the zero has every angle at one point.
+#[must_use]
+pub(crate) fn same_point_angles(e: &Ellipse, a_deg: f64, b_deg: f64, scale: f64) -> bool {
+    // (a radius may be signed)
+    let radius = max2(e.radius_x.abs(), e.radius_y.abs());
+    let apart_deg = (a_deg - b_deg).abs();
+    apart_deg <= EFF_ZERO_DEG && radius * (apart_deg * PI / 180.0) <= EFF_ZERO * (1.0 + scale)
+}
+
 /// `SmPolarConversion::SetUpPolarConversion(cpQuadCircle, .., ..)` of `pc` for the
 /// ellipse `e`: the ellipse's own table (taken out for the call), or the table of a
 /// surface of revolution that owns the circle
@@ -2639,9 +2675,13 @@ pub(crate) fn set_up_polar_conversion(
             } else {
                 let own_angle = |pnt: Point3| {
                     let vec = pnt - e.position.origin();
-                    let mut angle = det::atan2(
-                        e.radius_x / e.radius_y * vec.dot(e.position.y_axis()),
-                        vec.dot(e.position.x_axis()),
+                    let (dx, dy) = (vec.dot(e.position.x_axis()), vec.dot(e.position.y_axis()));
+                    let mut angle = foot_angle(
+                        dx,
+                        dy,
+                        e.radius_x,
+                        e.radius_y,
+                        det::atan2(e.radius_x / e.radius_y * dy, dx),
                     );
                     if angle < 0.0 {
                         angle += TWO_PI;
@@ -2692,14 +2732,18 @@ pub(crate) fn set_up_polar_conversion(
                 this_mid = next_mid;
             }
 
-            // watch out for tolerance creep
-            let low_change_deg = lowest_deg - anal_ivl.min();
-            if low_change_deg < EFF_ZERO * 1000.0 && low_change_deg > -EFF_ZERO * 1000.0 {
+            // watch out for tolerance creep: a measured end that is the STEP end to rounding
+            // keeps the STEP end, by its angle (upstream) or, not upstream (#18461), where the
+            // two are one point to the scaled zero of the measured point's coordinates
+            let same_end = |measured_deg: f64, step_deg: f64, pnt: Point3| {
+                let change_deg = measured_deg - step_deg;
+                (change_deg < EFF_ZERO * 1000.0 && change_deg > -EFF_ZERO * 1000.0)
+                    || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+            };
+            if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
             }
-
-            let high_change_deg = highest_deg - anal_ivl.max();
-            if high_change_deg < EFF_ZERO * 1000.00 && high_change_deg > -EFF_ZERO * 1000.0 {
+            if same_end(highest_deg, anal_ivl.max(), pnt2) {
                 highest_deg = anal_ivl.max();
             }
 
@@ -2914,6 +2958,195 @@ impl crate::geom::content::Content for PolarConversion {
     }
 }
 
+/// The most halvings [`foot_in_first_quadrant`]'s bracket can take before its ends are adjacent
+/// doubles: each halves its width, which starts below `2^1025` and is under the smallest double
+/// spacing, `2^-1074`, after 2100 (the ends are positive doubles, so then the midpoint is one). The bracket stops earlier when it no longer changes the
+/// foot, so the bound is never what ends the search.
+const FOOT_HALVINGS: usize = 2100;
+
+/// The angle (radians, in atan2's range `[-π, π]`) of the point of the ellipse
+/// `(rx cos t, ry sin t)` nearest the point of local coordinates `(dx, dy)` in the ellipse's
+/// frame: the orthogonal foot point. `start` is the caller's affine angle,
+/// `atan2(dy / ry, dx / rx)`, and is returned for a circle (`rx == ry`, bit for bit: there the
+/// affine angle is the foot exactly) and for radii or a point that are not finite and positive.
+///
+/// The affine angle is the foot point only for a point exactly on the curve. For a point a
+/// distance `e` off it, it lies along the curve by about `e (rx / ry) |sin t cos t|` from the
+/// foot: on the very eccentric section of a plane nearly parallel to a cylinder's axis (radii
+/// `R / sin φ` and `R`) a rounding-level `e` puts it millimetres away.
+///
+/// The foot is found as in Eberly's "Distance from a Point to an Ellipse, an Ellipsoid, or a
+/// Hyperellipsoid" (Geometric Tools): by symmetry it lies in the point's quadrant, so the point is
+/// folded into the first and the axes are swapped to make the first radius the larger; there the
+/// foot is the one root of a strictly decreasing function, found by halving a bracket
+/// ([`foot_in_first_quadrant`]), and the point's signs are put back. So the search ends by
+/// construction, its result is the global nearest point to rounding (also inside the evolute,
+/// where Newton's method from the affine angle can stop at another foot), and the angle stays in
+/// the point's quadrant: its sine takes the sign of `dy`, so the vertex on the negative x axis is
+/// `-π` for a `dy` below zero or `-0`, as atan2 gives it.
+#[must_use]
+pub(crate) fn foot_angle(dx: f64, dy: f64, rx: f64, ry: f64, start: f64) -> f64 {
+    #[allow(clippy::float_cmp)] // an identity, not a tolerance: a circle's affine angle is its foot
+    if rx == ry {
+        return start;
+    }
+    if !(rx > 0.0
+        && ry > 0.0
+        && rx.is_finite()
+        && ry.is_finite()
+        && dx.is_finite()
+        && dy.is_finite())
+    {
+        return start;
+    }
+    let (c, s) = if rx > ry {
+        foot_in_first_quadrant(dx.abs(), dy.abs(), rx, ry)
+    } else {
+        let (s, c) = foot_in_first_quadrant(dy.abs(), dx.abs(), ry, rx);
+        (c, s)
+    };
+    let t = det::atan2(s.copysign(dy), c.copysign(dx));
+    if t.is_finite() {
+        t
+    } else {
+        start
+    }
+}
+
+/// The foot of the point `(y0, y1)`, `y0, y1 ≥ 0`, on the ellipse of radii `e0 > e1 > 0`, as
+/// `(x0 / e0, x1 / e1)` (its cosine and sine): Eberly's construction (see [`foot_angle`]).
+///
+/// Off the axes the foot is `x_i = e_i² y_i / (λ + e_i²)` for the Lagrange multiplier `λ` with
+/// `Σ (x_i / e_i)² = 1`. In `u = λ / e1² + 1`, with `z_i = y_i / e_i`, `r0 = (e0 / e1)²` and
+/// `q = r0 − 1` (computed as `((e0 − e1) / e1) ((e0 + e1) / e1)`), that is
+/// `G(u) = (r0 z0 / (u + q))² + (z1 / u)² − 1 = 0`, and `G` falls strictly for `u > 0`, where
+/// the foot's coordinates keep the point's signs. `G(z1) ≥ 0`; `G(1)` has the sign of
+/// `z0² + z1² − 1` (outside or inside); and `G(|(r0 z0, z1)|) ≤ 0` because `q ≥ 0`. So the root
+/// lies in `[z1, 1]` for a point inside and in `[1, |(r0 z0, z1)|]` outside, and halving keeps it
+/// bracketed by the sign of `G` at the midpoint. (In `u` rather than Eberly's `u − 1` the root
+/// keeps its relative precision near 0, for a point just off the major axis inside the evolute's
+/// cusps.) The halving stops when the midpoint is an end (the ends are adjacent doubles), or when
+/// the ends give the same `u + q` and `z1 / u`: correctly rounded `+` and `/` are monotone, so
+/// every `u` between them then gives the same foot.
+///
+/// On an axis the foot is closed form: on the minor axis (`y0 = 0`) the minor vertex; on the
+/// major axis (`y1 = 0`) the major vertex, unless the point is inside the evolute's cusps
+/// (`e0 y0 < e0² − e1²`), where the two nearest points are off the axis at
+/// `x0 = e0² y0 / (e0² − e1²)`; this returns the one with `x1 > 0`, and [`foot_angle`] gives it
+/// the sign of `dy` (so of `-0`). Radii whose squared ratio overflows make an ellipse flat to
+/// doubles, solved in units of `e0` ([`flat_foot`]); a point so far out that
+/// `|(r0 z0, z1)|` overflows takes the foot whose normal is along it; and a point whose `z0` or
+/// `z1` overflows returns NaN, for [`foot_angle`] to keep its start.
+fn foot_in_first_quadrant(y0: f64, y1: f64, e0: f64, e1: f64) -> (f64, f64) {
+    if y1 > 0.0 {
+        if y0 <= 0.0 {
+            return (0.0, 1.0);
+        }
+        let (z0, z1) = (y0 / e0, y1 / e1);
+        let g = z0 * z0 + z1 * z1 - 1.0;
+        if g == 0.0 {
+            return (z0, z1);
+        }
+        let r0 = (e0 / e1) * (e0 / e1);
+        let q = ((e0 - e1) / e1) * ((e0 + e1) / e1);
+        if !(r0.is_finite() && q.is_finite()) {
+            return flat_foot(z0, y1 / e0 * (e1 / e0));
+        }
+        let n0 = r0 * z0;
+        let top = det::hypot(n0, z1);
+        if !top.is_finite() {
+            // so far out that the bracket's top overflows: the foot's normal is along the
+            // point (the limit of the root as the point recedes); NaN if `z0` or `z1` itself
+            // overflowed, for `foot_angle` to keep its start
+            let (fc, fs) = (z0, z1 / r0);
+            let h = det::hypot(fc, fs);
+            return (fc / h, fs / h);
+        }
+        let (mut lo, mut hi) = if g < 0.0 { (z1, 1.0) } else { (1.0, top) };
+        for _ in 0..FOOT_HALVINGS {
+            #[allow(clippy::float_cmp)] // exact: every u in the bracket rounds to the same foot
+            if lo + q == hi + q && z1 / lo == z1 / hi {
+                break;
+            }
+            let mid = 0.5 * lo + 0.5 * hi;
+            #[allow(clippy::float_cmp)] // exact: the bracket's ends are adjacent doubles
+            if mid == lo || mid == hi {
+                break;
+            }
+            let (a, b) = (n0 / (mid + q), z1 / mid);
+            let gm = a * a + b * b - 1.0;
+            if gm > 0.0 {
+                lo = mid;
+            } else if gm < 0.0 {
+                hi = mid;
+            } else {
+                return (a, b);
+            }
+        }
+        let u = 0.5 * lo + 0.5 * hi;
+        return (n0 / (u + q), z1 / u);
+    }
+    // on the major axis, in units of `e0` so that no product leaves the doubles: inside the
+    // cusp, `y0 / e0 < 1 - (e1 / e0)²`, the foot is off the axis at `c = (y0 / e0) / (1 - k²)`
+    let (z0, k) = (y0 / e0, e1 / e0);
+    let den = (1.0 - k) * (1.0 + k);
+    if z0 < den {
+        let c = z0 / den;
+        return (c, (1.0 - c * c).max(0.0).sqrt());
+    }
+    (1.0, 0.0)
+}
+
+/// [`foot_in_first_quadrant`] for an ellipse flat to doubles (`(e0 / e1)²` overflows), in units of
+/// `e0`: the curve is `(cos t, k sin t)` with `k = e1 / e0` below about 1e-154, and the point is
+/// `(z0, v)`, `z0 = y0 / e0 > 0`, `v = y1 / e0 > 0`, given as `z0` and `w = k v`. Its squared
+/// distance is `cos² t - 2 z0 cos t - 2 w sin t + k² sin² t` plus a constant, and `k² sin² t`
+/// (below 1e-308) is dropped. On the unit circle the minimum of what is left is at
+/// `(c, s) = (z0 / (λ + 1), w / λ)` for the one `λ > 0` with `c² + s² = 1` (Lagrange), and
+/// `G(λ) = (z0 / (λ + 1))² + (w / λ)² - 1` falls strictly there: `G(w) ≥ 0` and
+/// `G(|(z0, w)|) ≤ 0`, so it is bracketed and halved as the main case is. The minor-axis term
+/// `w` matters only for a point about `e0² / e1` from the curve; where it underflows to 0 the
+/// foot is the point's projection onto the major axis, `c = min(z0, 1)`. A `w` or bracket that
+/// overflows takes the limit of the point receding along its own direction.
+fn flat_foot(z0: f64, w: f64) -> (f64, f64) {
+    if w <= 0.0 {
+        let c = z0.min(1.0);
+        return (c, (1.0 - c * c).max(0.0).sqrt());
+    }
+    let m = z0.max(w);
+    let top = det::hypot(z0, w);
+    if !top.is_finite() {
+        if !m.is_finite() {
+            return (0.0, 1.0);
+        }
+        let h = det::hypot(z0 / m, w / m);
+        return (z0 / m / h, w / m / h);
+    }
+    let (mut lo, mut hi) = (w, top);
+    for _ in 0..FOOT_HALVINGS {
+        #[allow(clippy::float_cmp)] // exact: every λ in the bracket rounds to the same foot
+        if lo + 1.0 == hi + 1.0 && w / lo == w / hi {
+            break;
+        }
+        let mid = 0.5 * lo + 0.5 * hi;
+        #[allow(clippy::float_cmp)] // exact: the bracket's ends are adjacent doubles
+        if mid == lo || mid == hi {
+            break;
+        }
+        let (a, b) = (z0 / (mid + 1.0), w / mid);
+        let gm = a * a + b * b - 1.0;
+        if gm > 0.0 {
+            lo = mid;
+        } else if gm < 0.0 {
+            hi = mid;
+        } else {
+            return (a, b);
+        }
+    }
+    let l = 0.5 * lo + 0.5 * hi;
+    (z0 / (l + 1.0), w / l)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3083,6 +3316,234 @@ mod tests {
                 assert_eq!(e.step_interval().max(), original.max());
             }
         }
+    }
+
+    /// The section of a plane 7.1e-8 rad from a radius-7 cylinder's axis: radii 9.84e7 and 7.
+    /// A point 1e-9 off the curve, across it, has its affine angle about 5.4e-3 along the curve
+    /// from its foot (the lateral error times `(rx / ry) sin t cos t`); its foot angle puts the
+    /// curve's point within that 1e-9 (and rounding) of it.
+    #[test]
+    fn foot_angle_of_a_point_beside_a_very_long_ellipse_is_its_foot() {
+        let (rx, ry) = (9.839_544_383_656_32e7, 7.0);
+        let t = 244.985_259_f64.to_radians();
+        let (c, s) = (det::cos(t), det::sin(t));
+        // the outward normal of (rx cos t, ry sin t) is along (ry cos t, rx sin t)
+        let n = {
+            let (nx, ny) = (ry * c, rx * s);
+            let l = (nx * nx + ny * ny).sqrt();
+            (nx / l, ny / l)
+        };
+        let (dx, dy) = (rx * c + 1e-9 * n.0, ry * s + 1e-9 * n.1);
+        let affine = det::atan2(rx / ry * dy, dx);
+        let foot = foot_angle(dx, dy, rx, ry, affine);
+        let gap = |a: f64| {
+            ((rx * det::cos(a) - dx) * (rx * det::cos(a) - dx)
+                + (ry * det::sin(a) - dy) * (ry * det::sin(a) - dy))
+                .sqrt()
+        };
+        assert!(
+            gap(affine) > 1e-4,
+            "the affine angle is {} off",
+            gap(affine)
+        );
+        // rounding of points 4e7 from the centre: a few ulps of 4e7
+        assert!(gap(foot) < 1e-7, "the foot angle is {} off", gap(foot));
+        assert!(gap(foot) <= gap(affine));
+    }
+
+    /// On a circle the affine angle is the foot point: returned bit for bit.
+    #[test]
+    fn foot_angle_on_a_circle_is_the_affine_angle() {
+        for (dx, dy) in [(3.0, 4.0), (-1e-9, 2.0), (0.0, 0.0), (7.0, -1e-300)] {
+            let a = det::atan2(dy, dx);
+            assert_eq!(foot_angle(dx, dy, 5.0, 5.0, a).to_bits(), a.to_bits());
+        }
+    }
+
+    /// The distance from `(dx, dy)` to the ellipse point at angle `a`.
+    fn foot_gap(a: f64, dx: f64, dy: f64, rx: f64, ry: f64) -> f64 {
+        let (ex, ey) = (rx * det::cos(a) - dx, ry * det::sin(a) - dy);
+        (ex * ex + ey * ey).sqrt()
+    }
+
+    /// Points inside the ellipse, also inside the evolute and at the centre: the angle is in
+    /// atan2's range and its point is the nearest, to rounding, of 200,000 even samples refined
+    /// by golden-section search. The first two are the review's points where Newton's method
+    /// from the affine angle left the range (7.81 rad, and 64.8 rad on a point 1.7 times as far
+    /// as the foot); the points a hair off the major axis inside the evolute's cusps are where
+    /// a bracket on `λ / e1²` rather than `λ / e1² + 1` loses the root.
+    #[test]
+    fn foot_angle_inside_is_in_range_and_the_nearest_point() {
+        for (dx, dy, rx, ry) in [
+            (0.12, 0.04, 3.0, 1.0),
+            (-6.9, -1.7, 20.0, 7.0),
+            (0.0, 0.0, 3.0, 1.0),
+            (0.5, 0.1, 3.0, 1.0),
+            (-1.0, -0.2, 3.0, 1.0),
+            (2.0, 0.0, 3.0, 1.0),
+            (1e-300, 0.0, 3.0, 1.0),
+            (0.0, -0.3, 1.0, 3.0),
+            (2.9, -0.01, 3.0, 1.0),
+            (1.0, 3e-16, 3.0, 1.0),
+            (1.0, 1e-20, 3.0, 1.0),
+            (2.5, 1e-18, 3.0, 1.0),
+            (1e-20, 1e-20, 3.0, 1.0),
+            (-5.0, -0.0, 3.0, 1.0),
+        ] {
+            let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+            assert!((-PI..=PI).contains(&t), "({dx}, {dy}): {t}");
+            let n = 200_000;
+            let mut best = (f64::MAX, 0.0);
+            for i in 0..n {
+                let a = -PI + TWO_PI * f64::from(i) / f64::from(n);
+                let g = foot_gap(a, dx, dy, rx, ry);
+                if g < best.0 {
+                    best = (g, a);
+                }
+            }
+            let (mut lo, mut hi) = (
+                best.1 - TWO_PI / f64::from(n),
+                best.1 + TWO_PI / f64::from(n),
+            );
+            for _ in 0..200 {
+                let (m1, m2) = (lo + (hi - lo) * 0.382, lo + (hi - lo) * 0.618);
+                if foot_gap(m1, dx, dy, rx, ry) < foot_gap(m2, dx, dy, rx, ry) {
+                    hi = m2;
+                } else {
+                    lo = m1;
+                }
+            }
+            let nearest = foot_gap(0.5 * (lo + hi), dx, dy, rx, ry);
+            let got = foot_gap(t, dx, dy, rx, ry);
+            assert!(
+                got <= nearest + 1e-12 * rx.max(ry),
+                "({dx}, {dy}): {got} > {nearest}"
+            );
+        }
+    }
+
+    /// An ellipse flat to doubles (radii 1 and 5e-324, so `(rx / ry)²` overflows and the affine
+    /// angle is `atan2(inf * 0, x)`, NaN): a point near it (its `dy ry` underflows) takes the
+    /// angle of its projection onto the major axis. And a point 1e300 out on a 3 x 1 ellipse: the foot whose normal is along it.
+    #[test]
+    fn foot_angle_on_a_flat_ellipse_and_from_far_away() {
+        let (rx, ry) = (1.0, 5e-324);
+        for (dx, dy, want) in [
+            (1.0, 0.0, 0.0),
+            (-1.0, 0.0, PI),
+            (
+                0.955_863_246_106_974_3,
+                0.0,
+                det::acos(0.955_863_246_106_974_3),
+            ),
+            (0.5, 0.3, det::acos(0.5)),
+            (0.5, -1e-300, -det::acos(0.5)),
+            (2.0, 0.1, 0.0),
+        ] {
+            let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+            assert!((t - want).abs() < 1e-15, "({dx}, {dy}): {t} against {want}");
+        }
+        let t = foot_angle(1e300, 1e300, 3.0, 1.0, 0.0);
+        // the normal (cos t / 3, sin t) is along (1, 1): tan t = 1 / 3
+        assert!((t - det::atan(1.0 / 3.0)).abs() < 1e-15, "{t}");
+    }
+
+    /// On a flat ellipse a point about `rx² / ry` from the curve feels the minor axis: radii 1 and
+    /// 1e-160, point (0.5, 1e160), so `dy ry = 1`. The nearest point is at t = 1.3221463754715161
+    /// (cos t = 0.2461), found at 50 digits by minimising the full squared distance, not at the
+    /// projection's pi / 3 (objective -2.1240 against -1.9821, with `dx² + dy²` taken off).
+    #[test]
+    fn foot_angle_on_a_flat_ellipse_keeps_the_minor_axis_term() {
+        let t = foot_angle(0.5, 1e160, 1.0, 1e-160, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+        // and the same ellipse and point scaled by 1e100 and 1e-100: rx 1e100, ry 1e-60
+        let t = foot_angle(0.5e100, 1e260, 1e100, 1e-60, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+        let t = foot_angle(0.5e-100, 1e60, 1e-100, 1e-260, 0.0);
+        assert!((t - 1.322_146_375_471_516_1).abs() < 1e-14, "{t}");
+    }
+
+    /// A point on the major axis inside the evolute's cusp, at three scales: radii 3 and 1 and
+    /// point (1, 0) times 1, 1e200 and 1e-200, and the same with the axes swapped. The two nearest points are off the axis at
+    /// `cos t = (x / rx) / (1 - (ry / rx)²) = 3 / 8`, whatever the scale (the products of the
+    /// closed form would overflow at 1e200 and underflow at 1e-200).
+    #[test]
+    fn foot_angle_on_the_major_axis_is_scale_free() {
+        for scale in [1.0, 1e200, 1e-200] {
+            let t = foot_angle(scale, 0.0, 3.0 * scale, scale, 0.0);
+            assert!((t - det::acos(0.375)).abs() < 1e-15, "scale {scale}: {t}");
+            // the same with the axes swapped and the point below: sin t = -3 / 8, cos t > 0
+            let t = foot_angle(0.0, -scale, scale, 3.0 * scale, 0.0);
+            assert!((t + det::asin(0.375)).abs() < 1e-15, "scale {scale}: {t}");
+        }
+    }
+
+    /// The review's point 4.61e-12 outside the 3 x 1 ellipse at t = 0.313738, where Newton's
+    /// method cycled between adjacent doubles until its step cap: the foot is found, at the
+    /// point's distance to rounding, and the start is not read.
+    #[test]
+    fn foot_angle_near_the_curve_is_the_foot_whatever_the_start() {
+        let (rx, ry, t0) = (3.0_f64, 1.0_f64, 0.313_738_f64);
+        let (c, s) = (det::cos(t0), det::sin(t0));
+        let l = det::hypot(ry * c, rx * s);
+        let (dx, dy) = (
+            rx * c + 4.61e-12 * ry * c / l,
+            ry * s + 4.61e-12 * rx * s / l,
+        );
+        let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+        assert!((t - t0).abs() < 1e-14, "{t} against {t0}");
+        assert!((foot_gap(t, dx, dy, rx, ry) - 4.61e-12).abs() < 2e-15);
+        for start in [0.0, 1.0, -2.0, 3.0] {
+            assert_eq!(foot_angle(dx, dy, rx, ry, start).to_bits(), t.to_bits());
+        }
+    }
+
+    /// The review's point 9.1e-6 inside a 1e7 x 1 ellipse near its vertex (t = -3.46e-5, outside
+    /// the evolute): Newton's first step overshot and the affine angle came back 2.7e-3 from the
+    /// point. The foot is at the point's distance.
+    #[test]
+    fn foot_angle_beside_a_needle_vertex_is_the_foot() {
+        let (rx, ry, t0) = (1e7_f64, 1.0_f64, -3.46e-5_f64);
+        let (c, s) = (det::cos(t0), det::sin(t0));
+        let l = det::hypot(ry * c, rx * s);
+        let (dx, dy) = (rx * c - 9.1e-6 * ry * c / l, ry * s - 9.1e-6 * rx * s / l);
+        let t = foot_angle(dx, dy, rx, ry, det::atan2(rx / ry * dy, dx));
+        let got = foot_gap(t, dx, dy, rx, ry);
+        // rounding of points 1e7 from the centre: a few ulps of 1e7
+        assert!((got - 9.1e-6).abs() < 1e-8, "{got}");
+    }
+
+    /// An arc of the very long section ellipse trimmed inside its interval: its STEP domain,
+    /// set from its NURB ends' own angles, puts its STEP points on its NURB points. With the
+    /// affine angle those ends were taken micrometres along the curve from where they are.
+    #[test]
+    fn a_trimmed_arc_of_a_very_long_ellipse_keeps_its_step_and_nurb_ends_together() {
+        let k = kernel();
+        let (rx, ry) = (9.839_544_383_656_32e7, 7.0);
+        let o = Vec3::new(6_776_715.169_531_312, 980.5, -41_051_470.944_352_06);
+        let x = Vec3::new(-0.162_814_632_920_642_13, 0.0, -0.986_656_675_499_09).unitize_or_z();
+        let y = Vec3::Y;
+        let arc = Extent1d::from_min_max(244.985_167, 244.985_351);
+        let mut e =
+            Ellipse::new(&k, o, x, y, arc, rx, ry, &EllipseOptions::default()).expect("ellipse");
+        let nat = e.base.natural_interval();
+        let mut piece = Extent1d::from_min_max(nat.evaluate(0.25), nat.evaluate(0.75));
+        e.trim(
+            &k,
+            &mut piece,
+            crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+        )
+        .expect("trim");
+        let step = e.step_interval();
+        let mut off = 0.0_f64;
+        for i in 0..=16 {
+            let deg = step.evaluate(f64::from(i) / 16.0);
+            let t = e.convert_t_from_step_to_nurbs(&k, deg).expect("t");
+            let a = e.base.evaluate_point(t).expect("a");
+            let b = e.evaluate_step_point(deg).expect("b");
+            off = off.max((a - b).length());
+        }
+        assert!(off < 1e-6, "STEP and NURB points {off} apart");
     }
 
     #[test]

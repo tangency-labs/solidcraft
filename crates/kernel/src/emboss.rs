@@ -41,9 +41,7 @@ fn refuse(s: &str) -> KernelError {
     KernelError::Invalid(format!("emboss: {s}"))
 }
 fn angle(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3) -> f64 {
-    let w = p - o;
-    let w = w - axis * w.dot(axis);
-    w.dot(tangent).atan2(w.dot(radial))
+    solidcore_ops::cylinder_wall::angle_about(arr(p), arr(o), arr(axis), arr(radial), arr(tangent))
 }
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -337,7 +335,7 @@ fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body
     }
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
     let [(first, patch), (second, next_patch), ..] = ranked.as_slice() else { return Ok(None) };
-    let tol = body.record().tolerance.max(patch.record().tolerance).max(next_patch.record().tolerance);
+    let tol = body.tolerance().max(patch.tolerance()).max(next_patch.tolerance());
     Ok((second - first > tol).then(|| patch.clone()))
 }
 

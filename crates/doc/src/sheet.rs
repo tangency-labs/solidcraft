@@ -698,6 +698,10 @@ pub struct SheetPerforation {
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<Region2>>,
+    /// The holes are cut into the solid too (`cut: model`), each that lies on a flat panel clear of
+    /// every bend's zone; the others stay in the flat pattern and the measured mass only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model: bool,
 }
 
 /// The mounting hole of press-in hardware (a self-clinching nut, stud or standoff) in the flat
@@ -1315,6 +1319,7 @@ mod tests {
                 square,
                 from_right,
                 outline: with_outline.then(|| outline.clone()),
+                model: false,
             };
             let got = perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
             let want = ref_perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);

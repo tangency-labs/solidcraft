@@ -979,6 +979,15 @@ impl SurfaceIntersector<'_> {
             return Ok(());
         }
 
+        // A run of singular points at a singular end of the trace that all lie within the
+        // tolerance of that end makes spans too short to be curves of their own (their control
+        // points coincide, and their tangents are not the surfaces' crossing direction): the
+        // run becomes one span when that span passes the trace's accuracy test.
+        let (pnts, run_deviation, run_angle, dropped) = self.collapse_end_runs(k, pnts)?;
+        let Some(first) = pnts.first() else {
+            return Ok(());
+        };
+
         // knot and control point arrays
         let mut knots = vec![first.curve_parameter];
         let mut ctrl_3d = vec![first.crv_pos()];
@@ -988,8 +997,8 @@ impl SurfaceIntersector<'_> {
         ];
 
         // init curve statistics
-        let mut max_deviation = first.deviation;
-        let mut max_angle = first.tangent_plane_angle_rad;
+        let mut max_deviation = first.deviation.max(run_deviation);
+        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle);
         let mut curve_type = if first.point_type == IntersectionPointType::TangentCurve {
             TsectCurveType::Tangent
         } else {
@@ -1097,11 +1106,122 @@ impl SurfaceIntersector<'_> {
         out.deviations.push(max_deviation);
 
         // near tangent crossing curves
-        if max_angle < deg2rad(5.0) && curve_type == TsectCurveType::Crossing && ctrl_3d.len() > 4 {
+        // (each collapsed point was a span of its own, three control points: the label is the
+        // trace's, not the collapse's)
+        if max_angle < deg2rad(5.0)
+            && curve_type == TsectCurveType::Crossing
+            && ctrl_3d.len() + 3 * dropped > 4
+        {
             curve_type = TsectCurveType::NearTangent;
         }
         out.curve_types.push(curve_type);
         Ok(())
+    }
+
+    /// Not upstream: the points of `pnts` with each run of two or more points that lie within
+    /// `this_approx_tol_3d` of the start (or of the end) of the trace dropped, when the span that
+    /// replaces the run passes [`SurfaceIntersector::span_keeps_accuracy`] (otherwise the run
+    /// stays). A dropped point lies within the tolerance of the retained end, which is an end of
+    /// the span, so it lies within the tolerance of the span. The second and third results are the
+    /// largest deviation and tangent plane angle of the dropped points, and the distance of each
+    /// from the retained end joins the deviation. The fourth result is the number of points
+    /// dropped.
+    ///
+    /// Only singular points (`SM_IP_SINGULARITY`, a nexus of intersection curves) make a run,
+    /// and only at a singular end: `compute_point_values` does not give a singular point the
+    /// surfaces' crossing direction, so the trace's tangents there need not follow its chords,
+    /// and spans far shorter than the tolerance between them fold (a hole touching the floor of
+    /// a swept groove: the B-spline check refused their coincident control points and tiny radius
+    /// of curvature). A crossing or tangent point's tangent is the surfaces' own, and the short
+    /// spans it ends are the trace's: they stay, exactly as traced.
+    ///
+    /// A run whose span's accuracy can't be evaluated (a zero tangent at a trace end, at a
+    /// tangency: the tangent turn is undefined) stays, as it does on the uncollapsed path.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and unported operations from [`SurfaceIntersector::span_keeps_accuracy`].
+    fn collapse_end_runs(
+        &self,
+        k: &Kernel,
+        pnts: Vec<TsectPnt>,
+    ) -> Result<(Vec<TsectPnt>, f64, f64, usize)> {
+        let tol = self.this_approx_tol_3d;
+        let (mut deviation, mut angle) = (0.0_f64, 0.0_f64);
+        let n = pnts.len();
+        if n < 4 {
+            return Ok((pnts, deviation, angle, 0));
+        }
+        let singular = |p: &TsectPnt| p.point_type == IntersectionPointType::Singularity;
+        // `b` joins the run of the end `a`: both singular, `b` within the tolerance of `a`
+        let near = |a: &TsectPnt, b: &TsectPnt| {
+            singular(a) && singular(b) && a.crv_pos().closer_than(tol, b.crv_pos())
+        };
+        // The start: pnts[1..=j] within the tolerance of pnts[0], replaced by pnts[0] -> pnts[j+1].
+        let mut start = 0;
+        if let Some(first) = pnts.first() {
+            while pnts.get(start + 1).is_some_and(|p| near(first, p)) {
+                start += 1;
+            }
+        }
+        // The end: pnts[m+1..=n-2] within the tolerance of pnts[n-1], replaced by pnts[m] -> pnts[n-1].
+        let mut end = n - 1;
+        if let Some(last) = pnts.last() {
+            while end > 0 && pnts.get(end - 1).is_some_and(|p| near(last, p)) {
+                end -= 1;
+            }
+        }
+        // `start` and `end` are the first and last points the runs leave out. The ends stay.
+        let mut keep_from = 0;
+        let mut keep_to = n - 1;
+        if start >= 2 && start + 1 < n {
+            if let (Some(a), Some(b)) = (pnts.first(), pnts.get(start + 1)) {
+                if self.run_span_keeps_accuracy(k, a, b)? {
+                    keep_from = start;
+                }
+            }
+        }
+        if n - 1 - end >= 2 && end > keep_from + 1 {
+            if let (Some(a), Some(b)) = (pnts.get(end - 1), pnts.last()) {
+                if self.run_span_keeps_accuracy(k, a, b)? {
+                    keep_to = end;
+                }
+            }
+        }
+        let first = pnts.first().cloned();
+        let last = pnts.last().cloned();
+        let mut kept = Vec::with_capacity(n);
+        for (i, p) in pnts.into_iter().enumerate() {
+            let dropped_start = keep_from > 0 && i >= 1 && i <= keep_from;
+            let dropped_end = keep_to < n - 1 && i >= keep_to && i < n - 1;
+            if dropped_start || dropped_end {
+                let anchor = if dropped_start {
+                    first.as_ref()
+                } else {
+                    last.as_ref()
+                };
+                if let Some(anchor) = anchor {
+                    deviation = deviation
+                        .max(p.deviation)
+                        .max(p.crv_pos().distance(anchor.crv_pos()));
+                    angle = angle.max(p.tangent_plane_angle_rad);
+                }
+            } else {
+                kept.push(p);
+            }
+        }
+        let dropped = n - kept.len();
+        Ok((kept, deviation, angle, dropped))
+    }
+
+    /// [`SurfaceIntersector::span_keeps_accuracy`] for a run: an error other than cancellation or
+    /// an unported operation (the test can't be evaluated) is "does not pass", so the run stays.
+    fn run_span_keeps_accuracy(&self, k: &Kernel, a: &TsectPnt, b: &TsectPnt) -> Result<bool> {
+        match self.span_keeps_accuracy(k, a, b) {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(false),
+            Ok(pass) => Ok(pass),
+        }
     }
 
     /// The point values at the offset surface / offset surface / plane intersection
@@ -2121,6 +2241,179 @@ mod tests {
         si.add_point_to_curve(first).unwrap();
         si.flush_curve(k, &mut out).unwrap();
         assert_eq!(out.curves_3d.len(), 2);
+    }
+
+    /// The points of a trace along `x` at `ts`, each on both planes at (t, 0.5), the tangent
+    /// along +x, `curve_parameter = t`; `zero_tangent_first` makes the first a tangent end
+    /// point (a zero curve tangent, as `compute_point_values` stores at a tangency).
+    fn trace_along_x(
+        k: &Kernel,
+        si: &mut SurfaceIntersector,
+        ts: &[f64],
+        zero_tangent_first: bool,
+    ) {
+        for (i, &t) in ts.iter().enumerate() {
+            let mut p = TsectPnt::new();
+            si.compute_point_values(
+                k,
+                [Point2::new(t, 0.5), Point2::new(t, 0.5)],
+                &mut p,
+                None,
+                None,
+            )
+            .unwrap();
+            if p.crv_deriv().x < 0.0 {
+                p.curve_pv[1] = -p.curve_pv[1];
+                for s in 0..2 {
+                    p.uv_curve_pv[s][1] = -p.uv_curve_pv[s][1];
+                }
+            }
+            p.curve_parameter = t;
+            if zero_tangent_first && i == 0 {
+                p.curve_pv[1] = Vec3::ZERO;
+            }
+            let id = si.alloc_point(p);
+            si.add_point_to_curve(id).unwrap();
+        }
+    }
+
+    /// Marks the trace's points at `idx` singular (`SM_IP_SINGULARITY`), as the trace marks
+    /// the points it places at a nexus of intersection curves.
+    fn mark_singular(si: &mut SurfaceIntersector, idx: &[usize]) {
+        let ids: Vec<_> = si.curve_points().to_vec();
+        for &i in idx {
+            si.point_mut(ids[i]).unwrap().point_type = IntersectionPointType::Singularity;
+        }
+    }
+
+    /// A zero tangent at a trace end (a tangency) makes the collapse's accuracy test
+    /// unevaluable: the run stays, as on the base, and the curve flushes. The six points keep
+    /// five spans: 6 knots, multiplicities 4, 3, 3, 3, 3, 4 (cubic, C0 at each interior knot).
+    #[test]
+    fn zero_tangent_at_an_end_run_still_flushes() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        let tol = si.this_approx_tol_3d();
+        trace_along_x(
+            k,
+            &mut si,
+            &[0.0, 0.3 * tol, 0.6 * tol, 0.9 * tol, 0.5, 1.0],
+            true,
+        );
+        mark_singular(&mut si, &[0, 1, 2, 3]);
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        let (knots, mults) = out.curves_3d[0].knots(k, None).unwrap();
+        assert_eq!(knots.len(), 6);
+        assert_eq!(mults, vec![4, 3, 3, 3, 3, 4]);
+    }
+
+    /// Two planes 2 degrees apart meeting along the x axis cross at under 5 degrees: the curve
+    /// is near tangent whether or not an end run of points was collapsed to one span.
+    #[test]
+    fn a_collapsed_near_tangent_crossing_stays_near_tangent() {
+        let k = &Kernel::default();
+        let a = plane([0.0, -0.5, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        // cos and sin of 2 degrees
+        let (cos, sin) = (0.999_390_827_019_095_8, 0.034_899_496_702_500_97);
+        let b = plane(
+            [0.0, -0.5 * cos, -0.5 * sin],
+            [1.0, 0.0, 0.0],
+            [0.0, cos, sin],
+        );
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        trace_along_x(k, &mut si, &[0.0, 1e-4, 2e-4, 1.0], false);
+        mark_singular(&mut si, &[0, 1, 2]);
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curve_types, vec![TsectCurveType::NearTangent]);
+        // the run did collapse: one span, two knots
+        let (knots, _) = out.curves_3d[0].knots(k, None).unwrap();
+        assert_eq!(knots.len(), 2);
+    }
+
+    /// A NaN curve parameter at the trace end is still refused (the base built a curve holding NaN):
+    /// "keep the run" is for an unevaluable tangent only.
+    #[test]
+    fn a_nan_parameter_in_an_end_run_is_still_refused() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        let tol = si.this_approx_tol_3d();
+        trace_along_x(
+            k,
+            &mut si,
+            &[0.0, 0.3 * tol, 0.6 * tol, 0.9 * tol, 0.5, 1.0],
+            false,
+        );
+        mark_singular(&mut si, &[0, 1, 2, 3]);
+        let ids: Vec<_> = si.curve_points().to_vec();
+        si.point_mut(ids[5]).unwrap().curve_parameter = f64::NAN;
+        let mut out = TsectCurves::default();
+        assert!(si.flush_curve(k, &mut out).is_err());
+        assert!(out.curves_3d.is_empty());
+    }
+
+    /// The points of a trace along `x` whose last four lie within the tolerance of its end:
+    /// `0, 0.5, 1 - 0.9 tol, 1 - 0.6 tol, 1 - 0.3 tol, 1`.
+    fn end_run_trace(k: &Kernel, si: &mut SurfaceIntersector) {
+        let tol = si.this_approx_tol_3d();
+        trace_along_x(
+            k,
+            si,
+            &[
+                0.0,
+                0.5,
+                1.0 - 0.9 * tol,
+                1.0 - 0.6 * tol,
+                1.0 - 0.3 * tol,
+                1.0,
+            ],
+            false,
+        );
+    }
+
+    /// A run of crossing points within the tolerance of a trace end keeps its spans: the
+    /// trace computed each tangent from the surfaces, and the short spans are the trace's
+    /// (the kernel rig's intersection curves keep theirs). Six points, five spans: 6 knots,
+    /// multiplicities 4, 3, 3, 3, 3, 4.
+    #[test]
+    fn a_crossing_end_run_keeps_its_spans() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        end_run_trace(k, &mut si);
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        let (knots, mults) = out.curves_3d[0].knots(k, None).unwrap();
+        assert_eq!(knots.len(), 6);
+        assert_eq!(mults, vec![4, 3, 3, 3, 3, 4]);
+    }
+
+    /// The same run of points at a singular end (a nexus of intersection curves, where the
+    /// trace's tangents are not the surfaces' crossing direction) becomes one span: the
+    /// knots 0, 0.5 and 1, multiplicities 4, 3, 4.
+    #[test]
+    fn a_singular_end_run_becomes_one_span() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        end_run_trace(k, &mut si);
+        mark_singular(&mut si, &[2, 3, 4, 5]);
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        let (knots, mults) = out.curves_3d[0].knots(k, None).unwrap();
+        assert_eq!(knots, vec![0.0, 0.5, 1.0]);
+        assert_eq!(mults, vec![4, 3, 4]);
     }
 
     #[test]

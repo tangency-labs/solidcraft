@@ -8,14 +8,22 @@
 //! and inward directions of their faces, and [`edges_on_faces`] tests them against the other
 //! body's faces, so neither body is copied and every id stays the body's own.
 //!
+//! Each contact carries the direction off its run into the open space beside it (`air`), and
+//! [`open_stretches`] tells where a third body takes that space, so the caller can cut a run
+//! where another part stands on it.
+//!
 //! Planar faces and straight edges only. Any other face or edge, and a seam, is no candidate
 //! and is passed over; a query that fails is the caller's error, never taken for no contact.
 
-use crate::geom::tol::ANG_TOL_RAD;
+use crate::error::EntityRef;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType, ANG_TOL_RAD};
 use crate::intersect::api_intersectors::curve_plane_parameters;
+use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
+use crate::mass::integrator::properties::region_material;
 use crate::math::det;
 use crate::query::api_queries::{edge_inward, face_normal_at_edge, get_edges, get_faces};
+use crate::query::brep::{face_hits, BrepClassifier, Ray};
 use crate::query::face::p1::point_on_face;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2::outer_faceuse;
@@ -75,6 +83,9 @@ pub struct EdgeOnFace {
     /// The distance from `face`'s plane at the run's ends, along its outward normal; negative
     /// where the edge lies inside the faces' body.
     pub gap: [f64; 2],
+    /// The unit direction off the run into the open corner between `face` and `rising`: halfway
+    /// between the way along `face` away from the edge and the way up `rising`.
+    pub air: Vec3,
 }
 
 /// An edge of each body side by side: a face beside each facing the other, the other faces
@@ -90,6 +101,18 @@ pub struct FlushEdges {
     /// The gap across the facing faces at the run's ends, from the first body's facing face;
     /// negative where the bodies overlap.
     pub gap: [f64; 2],
+    /// The unit direction off the run into the open space over the joint: the first body's
+    /// flush face's outward normal.
+    pub air: Vec3,
+}
+
+/// A stretch of a run that a body leaves open ([`open_stretches`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenStretch {
+    /// Where it starts and ends along the run, from 0 at `run[0]` to 1 at `run[1]`.
+    pub t: [f64; 2],
+    /// Its two ends on the run.
+    pub run: [Point3; 2],
 }
 
 /// The straight edges of `b` longer than `tol` between two vertices, with exactly two faces, both
@@ -224,6 +247,9 @@ pub fn edges_on_faces(
                 let Ok(away) = (into_against - n * into_against.dot(n)).unitize() else {
                     continue;
                 };
+                let Ok(air) = (rise - away).unitize() else {
+                    continue;
+                };
                 let mid = plane.foot(lerp(run[0], run[1], 0.5));
                 let probe = mid - away * (10.0 * tol);
                 if point_on_face(k, faces_body, f, probe, tol)?.is_none() {
@@ -236,6 +262,7 @@ pub fn edges_on_faces(
                     face: f,
                     run,
                     gap,
+                    air,
                 });
             }
         }
@@ -275,6 +302,7 @@ pub fn flush_edges(a: &[SideEdge], b: &[SideEdge], reach: f64, tol: f64) -> Vec<
                         flush: [fa, fb],
                         run: here.0,
                         gap: here.1,
+                        air: here.2,
                     });
                 }
             }
@@ -287,14 +315,14 @@ pub fn flush_edges(a: &[SideEdge], b: &[SideEdge], reach: f64, tol: f64) -> Vec<
 /// other at its ends, `sa`'s face `facing[0]` and `sb`'s face `facing[1]` facing each other with
 /// `sb`'s edge within `reach` of the first's plane, and the other faces flush (parallel within
 /// [`ANG_TOL_RAD`], `sb`'s edge within `tol` of `sa`'s other face's plane). The run's ends on
-/// `sa` and the gap from its facing face.
+/// `sa`, the gap from its facing face and its flush face's normal.
 fn side_by_side(
     sa: &SideEdge,
     sb: &SideEdge,
     facing: [usize; 2],
     reach: f64,
     tol: f64,
-) -> Option<([Point3; 2], [f64; 2])> {
+) -> Option<([Point3; 2], [f64; 2], Vec3)> {
     let [p0, p1] = sa.ends;
     let along = Vec3::between(p0, p1);
     let length = along.length();
@@ -337,7 +365,94 @@ fn side_by_side(
     if gap.iter().any(|g| g.abs() > reach) {
         return None;
     }
-    Some(([on_a(lo), on_a(hi)], gap))
+    Some(([on_a(lo), on_a(hi)], gap, ta.normal))
+}
+
+/// The stretches of the run from `run[0]` to `run[1]`, with their parameters in [0, 1], where `body`
+/// leaves the space beside it open: where the run's points, moved `10 tol` along the unit `air`
+/// (an entry's own, into its open corner or over its flush joint), lie outside `body`, not in its
+/// material nor on its boundary. The moved run is cut where it meets `body`'s faces
+/// ([`face_hits`] along it) and each piece is tested at its middle ([`BrepClassifier`]), both at
+/// `body`'s own zone tolerance ([`brep_zone_tol_3d`]): a point that close to a face is a hit, so
+/// no piece between two cuts holds one and its middle speaks for all of it. `tol` sets the step
+/// off the run and the shortest piece kept; pieces no longer than `tol` are dropped and touching
+/// ones joined. All of `[0, 1]`
+/// when `body` keeps clear. For a caller cutting a contact found between two bodies where a
+/// third one stands on it.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `tol` that is not finite and positive, a run of no length
+/// or a point or `air` that is not finite; [`SolidError::UnsureRegion`] for a piece's middle in
+/// a region the kernel is unsure is material; those of the hits and the classification.
+pub fn open_stretches(
+    k: &Kernel,
+    body: &mut Brep,
+    run: [Point3; 2],
+    air: Vec3,
+    tol: f64,
+) -> Result<Vec<OpenStretch>> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tolerance that is not finite and positive",
+        ));
+    }
+    // (scaled: a finite direction of any size, its square past the floating range included)
+    let (_, air) = air
+        .length_and_unit()
+        .ok_or_else(|| SolidError::invalid_input(OP, "an air direction of no length"))?;
+    let step = air * (10.0 * tol);
+    let [p0, p1] = run.map(|p| p + step);
+    let along = Vec3::between(p0, p1);
+    let length = along.length();
+    let ray = Ray::new(p0, along)?;
+    let mut cuts = vec![0.0, 1.0];
+    for hit in face_hits(k, body, ray)? {
+        let t = hit.distance / length;
+        if t > 0.0 && t < 1.0 {
+            cuts.push(t);
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    let zone = brep_zone_tol_3d(k, body, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(body);
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for w in cuts.windows(2) {
+        let &[t0, t1] = w else {
+            continue;
+        };
+        if (t1 - t0) * length <= tol {
+            continue;
+        }
+        let pc = classifier.point_3d_classify(k, lerp(p0, p1, 0.5 * (t0 + t1)), zone, true)?;
+        let open = match (pc.point_class(), pc.object()) {
+            (PointClassType::Region, Some(EntityRef::Region(r))) => {
+                !region_material(classifier.brep(), r)?
+            }
+            (PointClassType::Region, _) => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "a region classified without its region",
+                ));
+            }
+            _ => false,
+        };
+        if !open {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if (t0 - last[1]) * length <= tol => last[1] = t1,
+            _ => out.push([t0, t1]),
+        }
+    }
+    let [r0, r1] = run;
+    Ok(out
+        .into_iter()
+        .map(|t| OpenStretch {
+            t,
+            run: t.map(|t| lerp(r0, r1, t)),
+        })
+        .collect())
 }
 
 /// The intervals of `t` in [0, 1] where the foot of `p0 + t (p1 - p0)` on `plane` lies on face

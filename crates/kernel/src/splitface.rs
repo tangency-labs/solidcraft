@@ -1017,14 +1017,14 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
     let mut out = Vec::new();
     let travel = if far > start { n } else { n * -1.0 };
     for part in split_at_facing_side(tool, target, face, near, travel)? {
-        let own = part.record().tolerance;
+        let own = part.tolerance();
         let cut = solidcore_ops::cap::PrismCut {
             origin: a3(plane.origin),
             normal: a3(n),
             start,
             far,
             cap_tolerance: own.min(0.25 * (far - start).abs()),
-            section_tolerance: own.max(target.record().tolerance),
+            section_tolerance: own.max(target.tolerance()),
         };
         let planar: Vec<_> = (0..part.face_count())
             .filter_map(|i| part.planar_face(i))
@@ -1107,7 +1107,7 @@ pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plan
 /// cap there), by the body's own tolerance never over a quarter of `span`
 /// ([`solidcore_ops::cap::is_square_plane_at_height`]).
 pub fn has_cap_at(body: &Body, plane: &Plane, height: f64, span: f64) -> bool {
-    let tol = body.record().tolerance.min(0.25 * span.abs());
+    let tol = body.tolerance().min(0.25 * span.abs());
     let n = a3(plane.normal());
     (0..body.face_count())
         .filter_map(|i| body.planar_face(i))

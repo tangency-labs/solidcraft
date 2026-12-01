@@ -446,6 +446,28 @@ fn the_distance_row_has_a_copy_button_that_copies_the_shown_value() {
     assert_eq!(copied, [want]);
 }
 
+/// With the pointer on an offset's row, the view draws that offset alone.
+#[test]
+fn hovering_an_offset_row_draws_only_that_offset() {
+    for dual in [false, true] {
+        let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+        if let Some(Kind::Measure { dual_units, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *dual_units = dual;
+        }
+        h.frames(4);
+        let drawn = || ["x", "y", "z"].map(|axis| crate::scenario::rect_of(&format!("measure:label:{axis}")).is_some());
+        assert_eq!(drawn(), [true; 3]);
+        let row = if dual { "dialog:report:measure_value_ΔY" } else { "dialog:report:ΔY" };
+        let at = crate::scenario::rect_of(row).unwrap().center();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+        assert_eq!(drawn(), [false, true, false], "dual units: {dual}");
+        h.call("ui.move", json!({"x": 5, "y": 5}));
+        h.frames(3);
+        assert_eq!(drawn(), [true; 3]);
+    }
+}
+
 /// STL outlines are real distances even though they are not B-rep operands.
 #[test]
 fn measure_imported_stl_edges_and_vertices_from_viewport_clicks() {

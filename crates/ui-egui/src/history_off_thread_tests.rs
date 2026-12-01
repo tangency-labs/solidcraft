@@ -1925,6 +1925,55 @@ fn design_notifications_run_on_the_command_worker_and_return_panel_data() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A listener's time limit is the wall clock in the app, so a busy machine counts against it. In
+/// these tests the harness stops that clock, and the stopped clock goes with the call to the
+/// worker that runs it: the worker's session reads it, and a listener with a 1 ms limit returns its
+/// panel data however busy the machine is.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_busy_machine_cannot_stop_a_test_listener_on_the_command_worker() {
+    let mut h = Harness::new();
+    let root = plugin_package_for_worker_test("busy-machine");
+    let dir = root.join("sample");
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let wat = include_str!("plugin_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version).replace(
+        "i32.const 0\n    )\n    (data",
+        "i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store i32.const 0\n    )\n    (data",
+    );
+    std::fs::write(dir.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({
+            "id":"sample","name":"Worker sample","version":"1","capabilities":["commands@0.1","design@0.1"],
+            "runtime":{"module":"plugin.wasm","entries":[{"name":"refresh","effect":"read"}],"commands":[],
+                "listeners":[{"entry":"refresh","on":["design.changed"]}],"limits":{"fuel":1000000,"memory_mib":16,"deadline_ms":1}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+    h.app.session.plugin_state.grants.insert(
+        "sample".into(),
+        solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+    );
+    h.app.preferences.plugin_grants.clone_from(&h.app.session.plugin_state.grants);
+    h.app.now = 1.0;
+    crate::plugin_events::observe(&mut h.app);
+    h.app.now = 1.11;
+    let mut worker_clock_stopped = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
+        worker_clock_stopped = Some(scratch.plugin_state.time_limit_clock_stopped());
+        None
+    });
+    assert_eq!(worker_clock_stopped, Some(true), "the listener's worker reads the harness's stopped clock");
+    h.app.now = 1.22;
+    crate::plugin_events::tick(&mut h.app, &h.ctx);
+    crate::plugin_events::drain(&mut h.app).unwrap();
+    assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+    assert_eq!(h.app.session.plugin_state.listener_data.get("sample.refresh"), Some(&json!({"design":h.app.session.design_token()})));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {

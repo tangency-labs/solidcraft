@@ -5,14 +5,18 @@
 //! A wall is the material between two faces that face each other
 //! ([`face_pair`](crate::surface::face_pair) for planes,
 //! [`face_pair_cylinder`](crate::surface::face_pair_cylinder) for cylinders): a flat wall is the
-//! slab behind its first face, as thick as the pair is; a round wall is the shell between the two
-//! radii about the shared axis. A point lies in it when it is within `slack` of that slab or shell.
+//! slab behind its first face, as thick as the pair is; a drafted wall is the wedge behind both of
+//! its faces (two planes tilted apart, [`drafted_planes`](crate::surface::face_pair::drafted_planes));
+//! a round wall is the shell between the two radii about the shared axis. A point lies in it when
+//! it is within `slack` of that slab, wedge or shell.
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::surface::face_pair::OutwardPlane;
+use crate::math::{det, Vec2, PI};
+use crate::prism::profile::Region2;
+use crate::surface::face_pair::{unit_normal, OutwardPlane};
 
 const HOLDS: &str = "surface::mid_sheet::wall_holds";
 const AREA: &str = "surface::mid_sheet::polygon_area";
@@ -20,6 +24,40 @@ const FRAME: &str = "surface::mid_sheet::frame";
 
 /// The most points one call takes.
 pub const MAX_POINTS: usize = 1_000_000;
+
+/// Nine copies of `regions` whose common part keeps every part of them wider than `width`: the
+/// regions themselves, and eight copies each moved `width / 2` along one of eight directions 45°
+/// apart (the first along `x`). Every point of the common part lies in the regions (the unmoved
+/// copy), and a disc of them wider than `width` keeps its centre in all nine, so every part wider
+/// than `width` keeps some area. A straight strip no wider than `width × cos 22.5°` (about
+/// 0.92 × `width`), in any direction, keeps none: of the two opposite directions nearest its
+/// normal, each within 22.5° of it, the copies stand at least that far apart across it. The
+/// eight directions are a sample of the disc's, so a narrow part that bends or branches (a thin
+/// ring, a web of strips) may keep some area too: the common part errs toward keeping, never
+/// toward losing a part wider than `width`.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a `width` that is not finite or not positive (a finite width
+/// moves by less than the largest number). A copy past the representable range is the region
+/// boolean's to refuse.
+pub fn eroding_copies(regions: &[Region2], width: f64) -> Result<Vec<Vec<Region2>>> {
+    const OP: &str = "surface::mid_sheet::eroding_copies";
+    if !(width.is_finite() && width > 0.0) {
+        return Err(SolidError::InvalidInput {
+            operation: OP,
+            reason: "the width must be finite and positive",
+        });
+    }
+    let step = width * 0.5;
+    let mut copies = Vec::with_capacity(9);
+    copies.push(regions.to_vec());
+    for k in 0..8_u8 {
+        let angle = f64::from(k) * PI / 4.0;
+        let shift = Vec2::new(det::cos(angle) * step, det::sin(angle) * step);
+        copies.push(regions.iter().map(|r| r.translated(shift)).collect());
+    }
+    Ok(copies)
+}
 
 /// A thin wall, as two faces that face each other bound it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,6 +69,14 @@ pub enum Wall {
         face: OutwardPlane,
         /// The distance to the other face (positive).
         thickness: f64,
+    },
+    /// A drafted wall: the wedge behind both faces (each face's outward normal points out of the
+    /// wall), two planes tilted apart.
+    Drafted {
+        /// The wall's first face.
+        first: OutwardPlane,
+        /// The wall's second face.
+        second: OutwardPlane,
     },
     /// A round wall: the shell between two radii about one axis.
     Round {
@@ -61,7 +107,8 @@ fn finite(v: Vec3) -> bool {
 }
 
 /// Whether every one of `points` lies in `wall`, within `slack`: no farther in front of the
-/// first face or behind the second than `slack` (flat), or no nearer the axis than the inner
+/// first face or behind the second than `slack` (flat), no farther in front of either face than
+/// `slack` (drafted), or no nearer the axis than the inner
 /// radius less `slack` nor farther than the outer radius and `slack` (round). True for no points.
 ///
 /// # Errors
@@ -90,11 +137,29 @@ pub fn wall_holds(wall: &Wall, points: &[Point3], slack: f64) -> Result<bool> {
             if thickness <= 0.0 {
                 return Err(bad("a flat wall's thickness must be positive"));
             }
-            let n = face.outward.unitize()?;
+            let n = unit_normal(HOLDS, face.outward)?;
             // How deep behind the first face: 0 on it, the thickness on the other face.
             Ok(points.iter().all(|p| {
                 let depth = face.point.distance_along(*p, n);
                 depth >= -slack && depth <= thickness + slack
+            }))
+        }
+        Wall::Drafted { first, second } => {
+            if !(finite(first.point)
+                && finite(first.outward)
+                && finite(second.point)
+                && finite(second.outward))
+            {
+                return Err(bad("a drafted wall's faces must be finite"));
+            }
+            let (na, nb) = (
+                unit_normal(HOLDS, first.outward)?,
+                unit_normal(HOLDS, second.outward)?,
+            );
+            // How far in front of each face: negative behind it, in the wall.
+            Ok(points.iter().all(|p| {
+                p.distance_along(first.point, na) <= slack
+                    && p.distance_along(second.point, nb) <= slack
             }))
         }
         Wall::Round {
@@ -226,6 +291,94 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    #[test]
+    fn a_wall_read_through_huge_normals_holds_what_it_did() {
+        // A plate 2 thick, z = 0 to 2, and the 3 degree wedge behind z = 2 and z = 0, their
+        // normals scaled so far up that their squared length overflows: a point outside each is
+        // still outside, one inside still inside.
+        let t = 3.0_f64.to_radians();
+        let plate = |s: f64| Wall::Flat {
+            face: OutwardPlane {
+                point: v(0.0, 0.0, 2.0),
+                outward: v(0.0, 0.0, s),
+            },
+            thickness: 2.0,
+        };
+        let wedge = |s: f64| Wall::Drafted {
+            first: OutwardPlane {
+                point: v(0.0, 0.0, 2.0),
+                outward: v(-det::sin(t) * s, 0.0, det::cos(t) * s),
+            },
+            second: OutwardPlane {
+                point: v(0.0, 0.0, 0.0),
+                outward: v(0.0, 0.0, -s),
+            },
+        };
+        for s in [1.0, 1e200] {
+            assert!(
+                wall_holds(&plate(s), &[v(5.0, 0.0, 1.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+            assert!(
+                !wall_holds(&plate(s), &[v(5.0, 0.0, 3.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+            assert!(
+                wall_holds(&wedge(s), &[v(5.0, 0.0, 1.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+            assert!(
+                !wall_holds(&wedge(s), &[v(5.0, 0.0, 5.0)], 0.0).unwrap(),
+                "{s:e}"
+            );
+        }
+        assert!(wall_holds(&plate(0.0), &[v(5.0, 0.0, 1.0)], 0.0).is_err());
+    }
+
+    #[test]
+    fn eroding_copies_are_the_region_moved_eight_ways_and_refuse_a_bad_width() {
+        use crate::prism::profile::{Loop2, Seg2};
+        let c = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        let segs = (0..4)
+            .map(|k| Seg2::Line {
+                a: c[k],
+                b: c[(k + 1) % 4],
+            })
+            .collect();
+        let square = Region2 {
+            outer: Loop2 { segs },
+            holes: Vec::new(),
+        };
+        let copies = eroding_copies(std::slice::from_ref(&square), 0.2).unwrap();
+        assert_eq!(copies.len(), 9);
+        // The square itself, then each corner moved 0.1 one way, the first along x.
+        assert_eq!(copies[0], vec![square.clone()]);
+        let step = 0.1;
+        let first = copies[1][0].outer.segs[0].start();
+        assert!(
+            (first.x - step).abs() < 1e-12 && first.y.abs() < 1e-12,
+            "{first:?}"
+        );
+        for c in copies.iter().skip(1) {
+            let p = c[0].outer.segs[0].start();
+            assert!(
+                ((p.x * p.x + p.y * p.y).sqrt() - step).abs() < 1e-12,
+                "{p:?}"
+            );
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                eroding_copies(std::slice::from_ref(&square), bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -399,5 +552,46 @@ mod tests {
             ..frame
         };
         assert!(in_frame(&broken, v(0.0, 0.0, 0.0)).is_err());
+    }
+
+    #[test]
+    fn a_drafted_wall_holds_the_wedge_behind_both_faces() {
+        // The bottom z = 0 facing down, the top through (0, 0, 2) tilted 5 degrees about y.
+        let t = 5.0_f64.to_radians();
+        let wall = Wall::Drafted {
+            first: OutwardPlane {
+                point: v(0.0, 0.0, 2.0),
+                outward: v(-det::sin(t), 0.0, det::cos(t)),
+            },
+            second: OutwardPlane {
+                point: v(0.0, 0.0, 0.0),
+                outward: v(0.0, 0.0, -1.0),
+            },
+        };
+        // Inside, on either face, and 10 along x where the top has risen 10 tan 5 degrees.
+        let rise = 2.0 + 10.0 * det::tan(t);
+        let inside = [
+            v(0.0, 0.0, 1.0),
+            v(0.0, 5.0, 0.0),
+            v(10.0, 0.0, rise - 1e-9),
+        ];
+        assert!(wall_holds(&wall, &inside, 0.0).unwrap());
+        // Above the top, below the bottom, and past the line the faces meet in.
+        for p in [v(0.0, 0.0, 2.1), v(0.0, 0.0, -0.1), v(-30.0, 0.0, 0.0)] {
+            assert!(!wall_holds(&wall, &[p], 0.0).unwrap(), "{p:?}");
+        }
+        // The slack reaches a little out of the wall.
+        assert!(wall_holds(&wall, &[v(0.0, 0.0, -0.05)], 0.1).unwrap());
+        let bad = Wall::Drafted {
+            first: OutwardPlane {
+                point: v(0.0, 0.0, 0.0),
+                outward: v(0.0, 0.0, 0.0),
+            },
+            second: OutwardPlane {
+                point: v(0.0, 0.0, 0.0),
+                outward: v(0.0, 0.0, -1.0),
+            },
+        };
+        assert!(wall_holds(&bad, &[v(0.0, 0.0, 0.0)], 0.0).is_err());
     }
 }

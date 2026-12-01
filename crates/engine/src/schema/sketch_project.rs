@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 
 use super::check::whole;
 use super::motion::require;
-use super::types::Point3;
+use super::types::{Direction3, Point3};
 use crate::cmd::{RefForm, ref_form};
 use crate::params;
 
@@ -589,7 +589,11 @@ impl<'de> Deserialize<'de> for IsoDirection {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         let word = matches!(&v, Value::String(d) if d.eq_ignore_ascii_case("u") || d.eq_ignore_ascii_case("v"));
-        if word || params::vec3(&v).is_some() { Ok(IsoDirection(v)) } else { Err(D::Error::custom(whole("`direction` must be u, v or [x,y,z]"))) }
+        if word || params::direction3(&v).is_some() {
+            Ok(IsoDirection(v))
+        } else {
+            Err(D::Error::custom(whole("`direction` must be u, v or [x,y,z]")))
+        }
     }
 }
 
@@ -598,10 +602,10 @@ impl JsonSchema for IsoDirection {
         "IsoDirection".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<Point3>();
+        let direction = generator.subschema_for::<Direction3>();
         json_schema!({
             "description": "u or v (any case): along the face's parametric direction; or a direction [x, y, z].",
-            "anyOf": [{"type": "string", "enum": ["u", "v", "U", "V"]}, point]
+            "anyOf": [{"type": "string", "enum": ["u", "v", "U", "V"]}, direction]
         })
     }
 }

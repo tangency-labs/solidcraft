@@ -6,7 +6,7 @@ use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
 use crate::dialogs::{Dialog, Kind};
-use crate::ui_kit::{self, Button, Text};
+use crate::ui_kit::{self, BackingTooltipExt as _, Button, Text};
 use solidcraft_ui_text::tr_by_id;
 
 const MAX_PRESETS: usize = 64;
@@ -459,6 +459,69 @@ impl Library {
         let preset = self.0.get_mut(index).ok_or("hole_presets.missing")?;
         preset.name = new.into();
         Ok(())
+    }
+}
+
+/// The name the last hole's settings are kept under: a preset's row needs one, and it is never shown.
+const LAST_HOLE: &str = "Last hole";
+
+/// The settings of the last new Hole applied with Remember the last hole's settings on
+/// (`hole_remember`), kept in preferences as a preset is, without geometry references, so a new
+/// Hole opens with them after a restart too. A saved row this version can't read or check is
+/// dropped, never the other preferences.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct LastHole(Option<Preset>);
+
+impl<'de> Deserialize<'de> for LastHole {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let row = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(serde_json::from_value::<Preset>(row).ok().filter(|preset| preset.validate().is_ok())))
+    }
+}
+
+/// After a new Hole is applied: with `hole_remember` on, its settings become the last hole's.
+/// A dialog whose settings can't be kept (no Hole, a value that no longer evaluates) leaves the
+/// last ones as they were, and so does Edit Holes on a folder, which edits holes already made.
+pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
+    if !app.preferences.hole_remember || d.editing.is_some() || crate::hole_folder::active(d) {
+        return;
+    }
+    if let Ok(preset) = Preset::capture(d, LAST_HOLE, &app.session.doc)
+        && preset.validate_active(&app.session.doc).is_ok()
+    {
+        app.preferences.hole_last = LastHole(Some(preset));
+    }
+}
+
+/// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
+/// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
+/// made, so its dialog has no such option.
+pub(crate) fn options(app: &mut crate::SolveApp, ui: &mut egui::Ui, d: &Dialog) {
+    if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
+        return;
+    }
+    ui_kit::section(ui, "hole_options", "Options", true, |ui| {
+        ui_kit::checkbox(ui, tr!("hole.remember_last"), &mut app.preferences.hole_remember).backing_on_hover_text(tr!("hole.remember_last_tip"));
+    });
+}
+
+/// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks
+/// stay, and the input to pick next stays the one it was (a To Object extent adds its input
+/// after the others, waiting for a pick). Settings that don't evaluate in this design (a
+/// parameter it lacks) are left out, so the dialog opens with its usual defaults.
+pub(crate) fn recall_last(app: &crate::SolveApp, d: &mut Dialog) {
+    let Some(preset) = app.preferences.hole_last.0.as_ref() else { return };
+    if !app.preferences.hole_remember
+        || d.editing.is_some()
+        || !matches!(d.kind, Kind::Hole { .. })
+        || preset.validate_active(&app.session.doc).is_err()
+    {
+        return;
+    }
+    let active = d.active;
+    if preset.recall(d).is_ok() {
+        d.active = active;
     }
 }
 

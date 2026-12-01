@@ -29,16 +29,20 @@ pub(crate) fn offer(app: &mut SolveApp, result: &Value) {
     let Some(report) = result.get("loss_report").and_then(|r| serde_json::from_value::<LossReport>(r.clone()).ok()) else { return };
     let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let plugin = text("plugin");
-    app.set_status(
+    let name = text("name");
+    // The design name stays literal. An English engine diagnostic in the summary is translated
+    // once; importer text that is already in the user's language does not match those patterns.
+    app.set_localized_status(
         if report.summary.is_empty() {
-            tr!("import_report.opened", name = &text("name"), plugin = &plugin)
+            tr!("import_report.opened", name = &name, plugin = &plugin)
         } else {
-            tr!("import_report.opened_summary", name = &text("name"), plugin = &plugin, summary = &report.summary)
+            let summary = crate::i18n::tr_diagnostic(&report.summary);
+            tr!("import_report.opened_summary", name = &name, plugin = &plugin, summary = &summary)
         },
         false,
     );
     let outline = outline(&report.details, SHOWN);
-    app.import_report = Some(Shown { design: text("name"), plugin, report, outline, open: true });
+    app.import_report = Some(Shown { design: name, plugin, report, outline, open: true });
 }
 
 /// Plugins › Last import report…: show the last import's report again.
@@ -240,6 +244,12 @@ fn report_json(shown: &Shown) -> Result<String, String> {
     serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
 }
 
+/// The status line when the report could not be written. `error` is an engine or system
+/// message, so it is translated on its own; the line around it is built here and shown as is.
+fn save_failed_status(error: &str) -> String {
+    tr!("import_report.save_failed", error = &crate::i18n::tr_diagnostic(error))
+}
+
 /// Save report…: a `.txt` file gets the text, a `.json` file the report as programs get it.
 fn save(app: &mut SolveApp) {
     let Some(shown) = app.import_report.as_ref() else { return };
@@ -253,8 +263,8 @@ fn save(app: &mut SolveApp) {
         let written = if as_json { json } else { Ok(text) }
             .and_then(|body| solidcraft_engine::io::vfs::write(&path, body.as_bytes()).map_err(|e| e.to_string()));
         match written {
-            Ok(()) => app.set_status(tr!("import_report.saved", path = crate::display_user_path(&path)), false),
-            Err(error) => app.set_status(tr!("import_report.save_failed", error = &error), true),
+            Ok(()) => app.set_localized_status(tr!("import_report.saved", path = crate::display_user_path(&path)), false),
+            Err(error) => app.set_localized_status(save_failed_status(&error), true),
         }
     });
 }
@@ -576,5 +586,40 @@ mod tests {
         shown.open = false;
         crate::plugin_menu::choose(&mut app, "last_import_report");
         assert!(app.import_report.as_ref().is_some_and(|s| s.open), "Plugins › Last import report… opens it again");
+    }
+
+    /// Save report… says where the report went. A picked path whose name is the English
+    /// stitch diagnostic stays literal in the German status.
+    #[cfg(unix)]
+    #[test]
+    fn german_import_report_save_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let _language = solidcraft_ui_text::scope("de");
+        let reply = serde_json::json!({"name":"Bracket","plugin":"Sample","loss_report":{"summary":"done","items":[]}});
+        offer(&mut h.app, &reply);
+        let slot: crate::picker_test_support::Slot = Default::default();
+        crate::picker_test_support::save(&mut h.app, &slot);
+        save(&mut h.app);
+        let path = h.dir.join("Stitch result `A` remains open (boundary edges: 2).sc").to_string_lossy().into_owned();
+        *slot.borrow_mut() = Some(Some(path.clone()));
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
+        assert_eq!(status, format!("Importbericht gespeichert unter {path}"));
+        assert!(!status.contains("Das Ergebnis des Vernähens"), "{status}");
+    }
+
+    /// Save report… failing says why. An engine sentence inside the reason is translated on its
+    /// own, the way the other statuses of this window's language show one.
+    #[test]
+    fn german_import_report_save_failure_translates_an_engine_error() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let error = "Stitch result `A` remains open (boundary edges: 2).";
+        let translated = crate::i18n::tr_diagnostic(error);
+        assert_ne!(translated, error, "the sample is a known engine sentence");
+        assert_eq!(save_failed_status(error), tr!("import_report.save_failed", error = &translated));
+        assert!(save_failed_status(error).contains(&translated));
     }
 }

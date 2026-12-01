@@ -536,6 +536,36 @@ impl Camera {
     pub fn half_height(&self) -> f64 {
         if self.fov > 0.0 { self.distance * (self.fov * 0.5).tan() } else { self.distance * 0.4 }
     }
+    /// Half the visible height at the depth of world point `p`: what [`Camera::half_height`] is at
+    /// the target, taken where `p` is. A widget that keeps a share of the view's height (the origin
+    /// planes and axes, #24137) takes its size from this at its own position, so it keeps that share
+    /// wherever the target is.
+    ///
+    /// Orthographic views have no depth scale: exactly [`Camera::half_height`]. In perspective it is
+    /// `depth * tan(fov / 2)`, the depth being `p`'s distance from the eye along the view axis. The
+    /// size an object of world length `L = k * half_height_at(p)` takes on screen is then
+    /// `L / (2 * depth * tan(fov / 2)) = k / 2`, the same at every depth in front of the eye.
+    /// Measured at the target instead, `zoom_at` and panning can leave the target far behind `p`
+    /// (depth(p) << distance) and the widget grows by `distance / depth(p)` until it fills the view.
+    ///
+    /// A point at or behind the eye plane, or nearer than the near-plane floor [`Camera::clip`] keeps
+    /// (a thousandth of the distance), is taken at that floor: the size stays finite and positive,
+    /// shrinks continuously to it as the point nears the eye, and never turns negative, zero or
+    /// infinite. The point itself is clipped there; a widget reaching it from just in front of the
+    /// eye keeps a constant share of the view down to the floor, where a larger value would flare
+    /// it up in the instant before it leaves the view.
+    /// A non-finite depth falls back to [`Camera::half_height`].
+    pub fn half_height_at(&self, p: Vec3) -> f64 {
+        if self.fov > 0.0 {
+            // From the target, not the eye: at the target this is exactly `distance`, so a widget
+            // sized at the target keeps the size `half_height` gave it.
+            let depth = self.distance + (self.target - p).dot(self.back());
+            if depth.is_finite() {
+                return depth.max((self.distance * 1e-3).max(1e-9)) * (self.fov * 0.5).tan();
+            }
+        }
+        self.half_height()
+    }
     /// Near/far planes that keep a scene of radius `radius` around the target visible.
     pub fn clip(&self, radius: f64) -> (f64, f64) {
         let r = radius.max(1e-3);
@@ -842,10 +872,18 @@ impl Camera {
     /// and swings Z to the side. Turning right round has no shortest way, so it turns about the
     /// screen's up axis. With `square`, for a view along a world axis, the picture then turns
     /// to the nearest quarter turn that lays a world axis across the screen; a halfway tie takes
-    /// the first of X, Y, Z, −X, −Y, −Z in the up-axis frame. Unchanged for a direction that
-    /// isn't finite and nonzero.
+    /// the first of X, Y, Z, −X, −Y, −Z in the up-axis frame. An upright view, looking neither
+    /// straight up nor down, stays upright unless it turns to straight up or down: the shortest
+    /// turn would roll it on the way to a side that faces between the axes. Unchanged for a
+    /// direction that isn't finite and nonzero.
     pub fn turned_to(&self, back: Vec3, square: bool) -> Camera {
         let Some(back) = back.normalized() else { return *self };
+        let level = |c: f64| 1.0 - c.abs() > 1e-9;
+        let roll = self.roll.rem_euclid(std::f64::consts::TAU);
+        let upright = roll < 1e-9 || std::f64::consts::TAU - roll < 1e-9;
+        if upright && level(self.pitch.sin()) && level(self.to_frame(back).z) {
+            return self.looking_from(back);
+        }
         let (right, up, old_back) = self.basis();
         // The new direction in screen coordinates; the turn is about their cross product.
         let (x, y, z) = (back.dot(right), back.dot(up), back.dot(old_back));
@@ -1574,6 +1612,13 @@ mod tests {
         use std::f64::consts::{FRAC_PI_2, PI};
         let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-9;
         let frame = |c: &Camera| c.basis();
+        // With a design frame of its own, upright means along its top (here the world's X): the
+        // world's Z is a side there, and the view stays upright turning to it.
+        let own = ViewFrame::new(-Vec3::Y, Vec3::X).unwrap();
+        let framed = Camera { frame: Some(own), yaw: 0.6, pitch: 0.5, roll: 0.0, ..Camera::default() };
+        let to = framed.turned_to(Vec3::Z, false);
+        let (_, up, back) = frame(&to);
+        assert!(near(back, Vec3::Z) && near(up, Vec3::X), "{up:?} {back:?}");
         // The issue's case: Top, then X. Y stays up the screen and Z points left.
         let front = Camera { yaw: 0.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
         let top = Camera { pitch: FRAC_PI_2, ..front };
@@ -1616,6 +1661,10 @@ mod tests {
                         assert!((pivot.dot(r) - pivot.dot(r0)).abs() < 1e-9 && (pivot.dot(u) - pivot.dot(u0)).abs() < 1e-9, "{msg}");
                     }
                     // A slanted direction: the turn's axis keeps its place and the tilt is exact.
+                    // (An upright side view stays upright instead, below.)
+                    if roll == 0.0 && pitch == 0.0 {
+                        continue;
+                    }
                     for dir in [Vec3::new(1.0, 1.0, 1.0), Vec3::new(0.0, 0.3, -0.9), Vec3::new(-0.2, 0.7, 0.1)] {
                         let to = cam.turned_to(dir, false);
                         let (r, u, b) = frame(&to);
@@ -1625,6 +1674,16 @@ mod tests {
                         assert!((pivot.dot(r) - pivot.dot(r0)).abs() < 1e-9 && (pivot.dot(u) - pivot.dot(u0)).abs() < 1e-9, "{dir:?} from {cam:?}");
                     }
                 }
+            }
+        }
+        // An upright view stays upright on a side facing between the axes (a navigator face or
+        // a slanted one), and looks along it.
+        for up in [UpAxis::Z, UpAxis::Y] {
+            let from = Camera { up, ..iso };
+            for dir in [Vec3::new(0.5, -0.866, 0.0), Vec3::new(-0.8, 0.1, 0.6), Vec3::new(1.0, 1.0, 1.0)] {
+                let dir = up.from_frame(dir.normalized().unwrap());
+                let to = from.turned_to(dir, false);
+                assert!(to.roll == 0.0 && near(to.back(), dir), "{dir:?}: {to:?}");
             }
         }
         // Nothing to look from leaves the camera alone.
@@ -1839,5 +1898,59 @@ mod tests {
         assert!(huge.is_valid() && (huge.pitch - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{huge:?}");
         let a = huge.view_angles();
         assert!(a.yaw.is_finite() && a.roll.is_finite() && a.pitch == 90.0, "{a:?}");
+    }
+
+    /// #24137: sized at the target, a widget grows without bound when the target sits far behind
+    /// it; `half_height_at` takes the depth of the point itself.
+    #[test]
+    fn half_height_at_follows_the_depth_of_the_point_in_perspective() {
+        let cam = Camera { target: Vec3::new(3.0, -2.0, 1.0), distance: 120.0, fov: 0.7, ..Default::default() };
+        assert_eq!(cam.half_height_at(cam.target), cam.half_height(), "at the target it is the target's half height");
+        // Halfway to the eye: half the depth, half the height.
+        let mid = cam.target + cam.back() * (cam.distance * 0.5);
+        assert!((cam.half_height_at(mid) - 0.5 * cam.half_height()).abs() < 1e-9);
+        // As far beyond the target as the eye is before it: twice.
+        let far = cam.target - cam.back() * cam.distance;
+        assert!((cam.half_height_at(far) - 2.0 * cam.half_height()).abs() < 1e-9);
+        // Sideways in the view plane: the same depth, the same height.
+        let (r, u, _) = cam.basis();
+        assert!((cam.half_height_at(cam.target + r * 50.0 + u * 20.0) - cam.half_height()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn half_height_at_is_the_half_height_in_orthographic_views() {
+        let cam = Camera { target: Vec3::new(50.0, 40.0, -30.0), distance: 80.0, fov: 0.0, ..Default::default() };
+        for p in [Vec3::ZERO, cam.target, cam.eye(), cam.target - cam.back() * 1e6, Vec3::new(f64::NAN, 0.0, 0.0)] {
+            assert_eq!(cam.half_height_at(p), cam.half_height(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn half_height_at_stays_finite_and_positive_at_and_behind_the_eye() {
+        let cam = Camera { target: Vec3::new(0.0, 0.0, 400.0), distance: 100.0, fov: 0.6, ..Default::default() };
+        let floor = cam.distance * 1e-3 * (cam.fov * 0.5).tan();
+        // The point `depth` in front of the eye along the view axis.
+        let ahead = |depth: f64| cam.eye() - cam.back() * depth;
+        for depth in [100.0, 1.0, 0.2, 0.1, 0.05, 0.0, -1e-9, -50.0, -1e9] {
+            let h = cam.half_height_at(ahead(depth));
+            assert!(h.is_finite() && h > 0.0 && h >= floor * (1.0 - 1e-12), "depth {depth}: {h}");
+        }
+        // Continuous down to the floor, then flat.
+        assert!((cam.half_height_at(ahead(0.1)) - floor).abs() < 1e-9);
+        assert_eq!(cam.half_height_at(ahead(0.0)), cam.half_height_at(ahead(-50.0)));
+        // A hostile point falls back to the target's half height.
+        assert_eq!(cam.half_height_at(Vec3::new(f64::NAN, 0.0, 0.0)), cam.half_height());
+        assert_eq!(cam.half_height_at(Vec3::new(f64::INFINITY, 0.0, 0.0)), cam.half_height());
+    }
+
+    /// The reported case: the target far behind the origin (the origin 100 from the eye, the target
+    /// 10000), so the half height at the target is a hundred times the one at the origin.
+    #[test]
+    fn half_height_at_the_origin_is_small_when_the_target_is_far_behind_it() {
+        let mut cam = Camera { distance: 10_000.0, fov: 0.7, ..Default::default() };
+        cam.target = Vec3::ZERO - cam.back() * 9_900.0;
+        assert!((cam.eye().dist(Vec3::ZERO) - 100.0).abs() < 1e-6);
+        let ratio = cam.half_height() / cam.half_height_at(Vec3::ZERO);
+        assert!((ratio - 100.0).abs() < 1e-6, "{ratio}");
     }
 }

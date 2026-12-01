@@ -802,7 +802,7 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                     } else {
                         h.app.dialog = None;
                     }
-                    h.app.status = Some(("Viewport message".into(), crate::now_ms(), false));
+                    h.app.status = Some(("Viewport message".into(), h.app.status_now_ms(), false));
                     h.frames(3);
                     let Some(layout) = h.app.viewport.layout.as_ref() else {
                         assert_eq!((width, height), (1, 1), "only a window without a viewport skips notices");
@@ -837,7 +837,7 @@ fn toast_stays_in_free_content_above_history_and_navigation() {
                 }
             }
             h.call("ui.resize", json!({"width":900,"height":720}));
-            h.app.status = Some(("Expired".into(), crate::now_ms() - 6001.0, true));
+            h.app.status = Some(("Expired".into(), h.app.status_now_ms() - 6001.0, true));
             h.frame();
             assert!(h.app.status.is_none());
             assert!(crate::scenario::rect_of("toast").is_none());
@@ -1694,7 +1694,7 @@ fn corner_toast_keeps_its_width_beside_a_docked_dialog() {
         h.call("ui.resize", json!({"width":1600,"height":1000}));
         let text = "Calibrating your 3D mouse fixes swapped or reversed axes and sets its speed and feel.";
         h.app.start("parts.insert");
-        h.app.status = Some((text.into(), crate::now_ms(), true));
+        h.app.status = Some((text.into(), h.app.status_now_ms(), true));
         h.frames(3);
         let dialog = h.app.viewport.dialog_rect.expect("the dialog is open");
         let layout = h.app.viewport.layout.as_ref().unwrap();
@@ -1707,7 +1707,7 @@ fn corner_toast_keeps_its_width_beside_a_docked_dialog() {
             assert!(!toast.intersects(covered), "{mode:?}: {toast:?} under {covered:?}");
         }
         h.app.dialog = None;
-        h.app.status = Some((text.into(), crate::now_ms(), true));
+        h.app.status = Some((text.into(), h.app.status_now_ms(), true));
         h.frames(3);
         let layout = h.app.viewport.layout.as_ref().unwrap();
         let content = crate::shell::content_rect(&h.app, layout.viewport);
@@ -2505,7 +2505,7 @@ fn the_status_toast_closes_with_its_x_and_shows_its_time_left() {
     let mut h = Harness::new();
     h.app.home.open = false;
     // Half its time gone.
-    h.app.status = Some(("Opened".into(), crate::now_ms() - STATUS_TOAST_MS / 2.0, false));
+    h.app.status = Some(("Opened".into(), h.app.status_now_ms() - STATUS_TOAST_MS / 2.0, false));
     h.frames(2);
     let toast = crate::scenario::rect_of("toast").expect("the status toast");
     let close = crate::scenario::handle_at("toast:status:close").expect("its ×");
@@ -2532,11 +2532,79 @@ fn the_status_toast_closes_with_its_x_and_shows_its_time_left() {
     assert!(!h.app.messages.open, "the × doesn't open the messages");
     assert!(crate::scenario::rect_of("toast").is_none());
     // A click elsewhere on it still opens them.
-    h.app.status = Some(("Opened".into(), crate::now_ms(), false));
+    h.app.status = Some(("Opened".into(), h.app.status_now_ms(), false));
     h.frames(2);
     h.step(&json!({"click": {"handle": "status:chip"}})).unwrap();
     h.frames(2);
     assert!(h.app.messages.open, "the card opens the messages");
+}
+
+/// The scenario harness ages the status message on its own clock, a frame each 1/60 s: on a machine
+/// so loaded that more than the toast's six seconds of wall time go by between a step's frames,
+/// the message the step posted is still there when the next step checks it, and it still goes
+/// after six seconds of harness frames. Under load, `move_disabled_in_sketch` and
+/// `print_face_ctrl_b` read no status at all.
+#[test]
+fn the_harness_ages_the_status_on_its_own_clock_not_the_wall_clock() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":10,"height":5})).unwrap();
+    h.settle();
+    // Posted during a frame: Ctrl+B with no face selected says what to select.
+    h.step(&json!({"key":"B","ctrl":true})).unwrap();
+    let posted = h.app.status.clone().expect("Ctrl+B says what to select");
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| &s.0), Some(&posted.0), "a stalled wall clock took the message away");
+    assert!(crate::scenario::rect_of("toast").is_some(), "the toast still shows it");
+    // Posted between frames (as a control request does), then a frame shows it.
+    h.app.set_status("Between frames", false);
+    h.frame();
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frames(2);
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Between frames"));
+    // The same six seconds on the harness clock: 360 frames.
+    h.frames(300);
+    assert!(h.app.status.is_some(), "gone before six seconds of frames");
+    h.frames(70);
+    assert!(h.app.status.is_none(), "still there after six seconds of frames: {:?}", h.app.status);
+    assert!(crate::scenario::rect_of("toast").is_none());
+}
+
+/// The same stall before the message's first frame: a
+/// message posted between frames, then more than six seconds of wall time before the next frame,
+/// is still there after that one frame.
+#[test]
+fn a_status_posted_between_frames_outlives_a_stall_before_its_first_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    h.app.set_status("Between frames", false);
+    crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Between frames"));
+}
+
+/// The same stall in the middle of a frame: more than six
+/// seconds of wall time going by inside one frame, before the toast decides whether its message
+/// is due to go, does not take the message away.
+#[test]
+fn a_status_outlives_a_stall_in_the_middle_of_a_frame() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    h.app.set_status("Seen once", false);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Seen once"));
+    let once = std::sync::Once::new();
+    h.ctx.on_begin_pass(
+        "stall",
+        std::sync::Arc::new(move |_| {
+            once.call_once(|| crate::test_support::skip_wall_clock(STATUS_TOAST_MS + 1000.0));
+        }),
+    );
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Seen once"));
 }
 
 #[test]
@@ -3202,4 +3270,34 @@ fn what_an_isolate_hid_shows_see_through_or_as_edges_and_can_be_picked() {
     h.app.run("browser.unisolate", json!({})).unwrap();
     h.app.run("view.isolate_others", json!({"show": "transparent"})).unwrap();
     assert!(crate::viewport::isolate_ghost(&h.app, "B").is_none(), "nothing isolated: nothing ghosted");
+}
+
+/// A status posted on an app swapped into the harness before that app's first frame ages on the
+/// harness clock too, not the wall clock: with the wall clock 20 s ahead it is gone after 400
+/// frames (360 are six seconds).
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_slow_machine() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.settle();
+    crate::test_support::skip_wall_clock(20_000.0);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frames(400);
+    assert!(h.app.status.is_none(), "still there after 400 frames: {:?}", h.app.status);
+}
+
+/// The same with the harness clock far ahead of the wall clock (1200 frames, 20 s): the message
+/// is still there after its first frame.
+#[test]
+fn a_status_on_a_swapped_app_before_its_first_frame_ages_on_the_harness_clock_fast_frames() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.frames(1200);
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    h.app.home.open = false;
+    h.app.set_status("Posted on a fresh app", false);
+    h.frame();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Posted on a fresh app"));
 }

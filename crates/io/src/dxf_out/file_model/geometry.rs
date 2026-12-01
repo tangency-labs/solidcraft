@@ -1,5 +1,8 @@
 //! Conservative bounds and positive uniform transforms for owned DXF geometry.
 //!
+//! An unclamped spline's curve lies in its control points' hull too, and maps with them, so it
+//! has bounds and transforms like a clamped one.
+//!
 //! POINT bounds are its stored location; the positive transform maps that point.
 //! ARC bounds enclose its supporting circle; ELLIPSE uses an outward L1 box;
 //! clamped continuous positive-weight SPLINE uses its control-point hull.
@@ -125,11 +128,6 @@ fn valid_spline(degree: u8, knots: &[f64], ctrl: &[Vec2], weights: Option<&[f64]
     let end = *knots.get(ctrl.len()).ok_or_else(|| invalid("missing DXF spline end knot"))?;
     if start >= end {
         return Err(invalid("DXF spline parameter domain must be nonempty"));
-    }
-    let prefix = knots.get(..=degree).ok_or_else(|| invalid("missing DXF spline start clamp"))?;
-    let suffix = knots.get(ctrl.len()..).ok_or_else(|| invalid("missing DXF spline end clamp"))?;
-    if prefix.iter().any(|value| *value != start) || suffix.iter().any(|value| *value != end) {
-        return Err(invalid("not supported yet: unclamped DXF spline bounds/transform"));
     }
     let interior = knots.get(degree + 1..ctrl.len()).ok_or_else(|| invalid("invalid DXF spline interior knot range"))?;
     let mut previous = None;
@@ -1028,7 +1026,8 @@ mod tests {
         assert!(valid_spline(2, &knots[..5], &ctrl, None).is_err());
         assert!(valid_spline(2, &[0.0, 0.0, 0.0, 1.0, 0.5, 1.0], &ctrl, None).is_err());
         assert!(valid_spline(2, &[0.0; 6], &ctrl, None).is_err());
-        assert!(valid_spline(2, &[0.0, 0.25, 0.5, 1.0, 1.0, 1.0], &ctrl, None).is_err());
+        // Unclamped (domain [0.5, 1]) used to be refused; its curve is in the hull too.
+        assert!(valid_spline(2, &[0.0, 0.25, 0.5, 1.0, 1.0, 1.0], &ctrl, None).is_ok());
         assert!(valid_spline(2, &[0.0, 0.0, 0.0, f64::NAN, 1.0, 1.0], &ctrl, None).is_err());
         for weights in [vec![1.0, 1.0], vec![1.0, 0.0, 1.0], vec![1.0, -1.0, 1.0], vec![1.0, f64::INFINITY, 1.0]] {
             assert!(valid_spline(2, &knots, &ctrl, Some(&weights)).is_err());

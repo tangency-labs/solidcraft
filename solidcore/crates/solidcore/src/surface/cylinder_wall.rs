@@ -4,6 +4,8 @@
 //! bore. The wrapped profile's x then runs so that x, then the axis, turn about that normal: the
 //! same handedness of a loop on either wall.
 
+use crate::math::det;
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -18,6 +20,10 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 /// A unit vector along `a`, or `None` where it is zero or not finite.
@@ -71,4 +77,33 @@ pub fn wall_frame(
         cross(radial, axis)
     };
     Some(WallFrame { radial, tangent })
+}
+
+/// The angle of `p` about the axis through `o` (unit direction `axis`), from `radial` towards
+/// `tangent`, in (-pi, pi].
+#[must_use]
+pub fn angle_about(
+    p: [f64; 3],
+    o: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    tangent: [f64; 3],
+) -> f64 {
+    let w = sub(p, o);
+    let w = sub(w, scale(axis, dot(w, axis)));
+    det::atan2(dot(w, tangent), dot(w, radial))
+}
+
+#[cfg(test)]
+mod angle_tests {
+    use super::*;
+
+    #[test]
+    fn the_angle_about_an_axis_runs_from_radial_towards_tangent() {
+        let (z, x, y, o) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 3]);
+        assert!(
+            (angle_about([0.0, 2.0, 5.0], o, z, x, y) - std::f64::consts::FRAC_PI_2).abs() < 1e-12
+        );
+        assert!((angle_about([-3.0, 0.0, -1.0], o, z, x, y) - std::f64::consts::PI).abs() < 1e-12);
+    }
 }

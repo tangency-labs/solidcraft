@@ -63,6 +63,9 @@ fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) ->
     true
 }
 
+/// `occurrence.reparent`, as the module comment describes it. The move is made on a scratch copy
+/// of the session and taken over only when no feature that worked before fails after it, so a
+/// refusal changes nothing.
 pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.reparent";
     let id = occurrence(s, p, cmd)?;
@@ -74,8 +77,14 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.inside_component(to, o.component) {
         return Err(bad(cmd, format!("{} can't go inside itself or a component within it", o.name)));
     }
+    if let Some(why) = crate::cmd::component_link::kept_component_refusal(s, to) {
+        return Err(bad(cmd, why));
+    }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(cmd, "finish timeline rollback before moving placements"));
+    }
+    if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
     }
     if s.held_by_rigid_group(id).is_some() {
         return Err(bad(cmd, format!("{} is held by a rigid group: Unlock Contents (component.unlock) first", o.name)));
@@ -254,10 +263,10 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"occurrence": id, "parent": to, "path": new_path, "transform": transform}))
 }
 
-/// Hidden placements and folders under `old_path` follow it to `new_path`: in the computed copy
+/// Hidden and disabled placements and folders under `old_path` follow it to `new_path`: in the computed copy
 /// before its refresh, and in the session after accepting it, for what was hidden meanwhile.
 pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u64]) {
-    for hidden in &mut s.visibility.hidden_occurrences {
+    for hidden in s.visibility.hidden_occurrences.iter_mut().chain(s.visibility.disabled_occurrences.iter_mut()) {
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }

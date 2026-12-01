@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -257,4 +259,189 @@ fn bad_parameters_are_refused() {
     assert_eq!(r["only_in_a"]["regions"], 1, "{r}");
     assert!(close(f(&r["only_in_a"]["volume_mm3"]), 12_000.0 - 125.0, 1e-9), "{r}");
     assert!(r["verdict"].as_str().unwrap_or_default().starts_with("1 region differs by more than 0.01 mm"), "{}", r["verdict"]);
+}
+
+/// The volume of each crescent [`bracket`]s with holes 2 mm apart leave (as
+/// `a_hole_moved_2_mm_leaves_two_crescents` works it out).
+fn crescent() -> f64 {
+    let (rr, d, t) = (2.5f64, 2.0f64, 2.5);
+    (std::f64::consts::PI * rr * rr - 2.0 * rr * rr * (d / (2.0 * rr)).acos() + d / 2.0 * (4.0 * rr * rr - d * d).sqrt()) * t
+}
+
+/// Two brackets whose holes are 2 mm apart: one region only in each.
+fn moved_hole() -> Session {
+    let mut s = Session::default();
+    bracket(&mut s, "Before", 50.0);
+    bracket(&mut s, "After", 52.0);
+    s
+}
+
+/// #24537: a cut that runs past its work budget (two sweeps of one path a tenth of a millimetre
+/// apart kept the kernel busy for minutes, then often failed) is stopped. Its regions are still
+/// listed with their deviations and say why their volumes are not measured; the other side's
+/// cut, within its budget, still measures its own. A budget of one check stops a cut at its first,
+/// the same on every machine, so the test needs no slow geometry.
+#[test]
+fn a_cut_past_its_work_budget_is_stopped_and_its_regions_are_not_measured() {
+    let mut s = moved_hole();
+    let r = super::with_cut_budgets([Some(1), None], || run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"})));
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 2, "{r}");
+    assert!(f(&r["deviation"]["max_mm"]) > 0.5, "{}", r["deviation"]);
+    for g in &rs {
+        assert!(f(&g["max_deviation_mm"]) > 0.01 && f(&g["area_mm2"]) > 0.0, "{g}");
+        match g["side"].as_str() {
+            Some("only_in_a") => {
+                assert_eq!(g["measured_by"], "not measured", "{g}");
+                assert!(g["volume_mm3"].is_null() && g["center"].is_null(), "{g}");
+                let why = g["not_measured"].as_str().unwrap_or_default();
+                assert!(why.starts_with("the cut a − b was stopped at its work budget of 1 kernel check "), "{g}");
+            }
+            Some("only_in_b") => {
+                assert_eq!(g["measured_by"], "boolean", "{g}");
+                assert!(close(f(&g["volume_mm3"]), crescent(), 1e-6), "{g}");
+            }
+            _ => panic!("{g}"),
+        }
+    }
+    assert!(r["only_in_a"]["volume_mm3"].is_null(), "{r}");
+    assert!(close(f(&r["only_in_b"]["volume_mm3"]), crescent(), 1e-6), "{r}");
+    let warned = |r: &Value, what: &str| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains(what))));
+    assert!(warned(&r, "the cut a − b was stopped at its work budget"), "{r}");
+    assert!(!warned(&r, "the cut b − a"), "{r}");
+    assert!(r["verdict"].as_str().is_some_and(|v| v.contains("volume not measured")), "{r}");
+
+    // Both cuts stopped: every region listed, none measured.
+    let r = super::with_cut_budgets([Some(1), Some(1)], || run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"})));
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 2, "{r}");
+    assert!(rs.iter().all(|g| g["measured_by"] == "not measured" && g["volume_mm3"].is_null()), "{r}");
+    assert!(warned(&r, "the cut a − b was stopped") && warned(&r, "the cut b − a was stopped"), "{r}");
+
+    // The stopped cuts left the bodies and the kernel as they were: with the budgets it has, the
+    // same comparison measures both crescents.
+    let r = run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"}));
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 2, "{r}");
+    for g in &rs {
+        assert_eq!(g["measured_by"], "boolean", "{g}");
+        assert!(close(f(&g["volume_mm3"]), crescent(), 1e-6), "{g}");
+    }
+    assert!(!warned(&r, "the cut"), "{r}");
+}
+
+/// A cut whose work is cancelled stops and says so, not that it could not be made or ran out of
+/// budget: the token over the design's work (the design closed, its job cancelled), or the watch
+/// over an agent's request. Not stopped, the same cut is made again; with too small a budget, it
+/// is stopped there.
+#[test]
+fn a_cancelled_cut_says_so_and_the_bodies_cut_again() {
+    let s = moved_hole();
+    let st = match s.world_state() {
+        Ok(st) => st,
+        Err(e) => panic!("{e}"),
+    };
+    let (Some(a), Some(b)) = (st.body("Before"), st.body("After")) else { panic!("the brackets are missing") };
+    let (a, b) = (&a.body, &b.body);
+    let budget = super::CutLimits { checks: super::cut_budget(a, b), time: super::CUT_TIME_LIMIT };
+    assert!(budget.checks >= super::CUT_BUDGET_BASE);
+
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let r = stop.within(|| super::cut_pieces(a, b, budget));
+    assert!(matches!(r, Err(super::CutFailure::Cancelled)), "{r:?}");
+
+    struct Cancelled;
+    impl solidcraft_kernel::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let r = solidcraft_kernel::watch::watching(std::sync::Arc::new(Cancelled), || super::cut_pieces(a, b, budget));
+    assert!(matches!(r, Err(super::CutFailure::Cancelled)), "{r:?}");
+
+    let r = super::cut_pieces(a, b, super::CutLimits { checks: 1, ..budget });
+    assert!(matches!(r, Err(super::CutFailure::OverBudget(1))), "{r:?}");
+
+    if cfg!(not(target_arch = "wasm32")) {
+        let r = super::cut_pieces(a, b, super::CutLimits { time: Duration::ZERO, ..budget });
+        assert!(matches!(r, Err(super::CutFailure::OverTime(t)) if t.is_zero()), "{r:?}");
+    }
+
+    let pieces = match super::cut_pieces(a, b, budget) {
+        Ok(p) => p,
+        Err(e) => panic!("{e:?}"),
+    };
+    let volume: f64 = pieces.iter().map(|p| p.volume).sum();
+    assert!(close(volume, crescent(), 1e-6), "{pieces:?}");
+}
+
+/// A cut past its time limit is stopped and says after how long; its regions are listed with
+/// their deviations, not measured, while the comparison still answers. A zero limit stops each
+/// cut before it starts, so the test waits for no clock.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cut_past_its_time_limit_is_stopped_and_says_so() {
+    let mut s = moved_hole();
+    let r = super::with_cut_time_limit(Duration::ZERO, || run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"})));
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 2, "{r}");
+    assert!(f(&r["deviation"]["max_mm"]) > 0.5, "{}", r["deviation"]);
+    for g in &rs {
+        assert_eq!(g["measured_by"], "not measured", "{g}");
+        assert!(g["volume_mm3"].is_null() && g["center"].is_null() && f(&g["max_deviation_mm"]) > 0.01, "{g}");
+        let (from, tool) = if g["side"] == "only_in_a" { ("a", "b") } else { ("b", "a") };
+        let why = g["not_measured"].as_str().unwrap_or_default();
+        assert!(why.starts_with(&format!("the cut {from} − {tool} was stopped after 0 s")), "{g}");
+    }
+    let warnings = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("was stopped after"))).count());
+    assert_eq!(warnings, 2, "{r}");
+    // The default limit leaves the same cuts to measure both crescents.
+    let r = run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After"}));
+    assert!(regions(&r).iter().all(|g| g["measured_by"] == "boolean" && close(f(&g["volume_mm3"]), crescent(), 1e-6)), "{r}");
+}
+
+/// The timer that bounds a cut stops the work under it once its time has passed, and ends with
+/// the work: work that finishes first is neither stopped nor kept waiting for the limit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_cut_timer_stops_late_work_and_ends_with_quick_work() {
+    let started = std::time::Instant::now();
+    let (answer, late) = super::within_time(Duration::from_secs(30), || 7);
+    assert_eq!((answer, late), (7, false));
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    // Work that checks for a stop, as the kernel does, until stopped (or 20 s, a failure).
+    let (stopped, late) = super::within_time(Duration::from_millis(20), || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    });
+    assert!(stopped && late);
+}
+
+/// `measure_regions: false` makes no cut: the regions and deviations are given, every region's
+/// volume is not measured because it was not asked for, and that is no warning.
+#[test]
+fn regions_not_asked_for_are_not_measured() {
+    let mut s = moved_hole();
+    let r = run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After", "measure_regions": false}));
+    let rs = regions(&r);
+    assert_eq!(rs.len(), 2, "{r}");
+    assert!(f(&r["deviation"]["max_mm"]) > 0.5, "{}", r["deviation"]);
+    for g in &rs {
+        assert_eq!(g["measured_by"], "not measured", "{g}");
+        assert!(g["volume_mm3"].is_null() && g["center"].is_null() && f(&g["max_deviation_mm"]) > 0.01, "{g}");
+        assert!(g["not_measured"].as_str().is_some_and(|w| w.starts_with("not asked (measure_regions: false)")), "{g}");
+    }
+    assert!(r["only_in_a"]["volume_mm3"].is_null() && r["only_in_b"]["volume_mm3"].is_null(), "{r}");
+    assert!(r["warnings"].as_array().is_some_and(|w| !w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("not asked")))), "{r}");
+    // true, the default, measures them.
+    let r = run(&mut s, "inspect.compare", json!({"a": "Before", "b": "After", "measure_regions": true}));
+    assert!(regions(&r).iter().all(|g| g["measured_by"] == "boolean" && close(f(&g["volume_mm3"]), crescent(), 1e-6)), "{r}");
 }

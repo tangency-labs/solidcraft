@@ -30,4 +30,4 @@ pub use p2::{
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p1::ApproximateCurveOptions;
-pub use p3::compute_crvs_normal;
+pub use p3::{compute_crvs_normal, ArcLengthParameter};

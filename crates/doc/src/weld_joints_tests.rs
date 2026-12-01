@@ -1,6 +1,7 @@
 //! Joint finding: a T, a lap and a butt joint between boxes, each joint's faces, run and gap
 //! checked by hand; a gap and an overlap measured, the reach honoured; the joints moving and
-//! turning with the parts (T216).
+//! turning with the parts (T216); plates edge to edge at a box corner, each corner once; a plate
+//! standing in a wall's corner on a base cutting the wall's run and taking a run of its own away.
 
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
@@ -149,4 +150,66 @@ fn the_joints_move_and_turn_with_the_parts() {
             assert!(Vec3::from(want).dist(Vec3::from(q)) < 1e-6, "{want:?} against {q:?}");
         }
     }
+}
+
+#[test]
+fn plates_edge_to_edge_have_an_inside_and_an_outside_corner_each_found_once() {
+    // A box corner: a bottom plate and two walls set on its edges (the complex nodes probe, case 6).
+    let bottom = cuboid([0.0, 0.0, -10.0], [100.0, 100.0, 0.0]);
+    let x_wall = cuboid([-10.0, 0.0, 0.0], [0.0, 100.0, 100.0]);
+    let y_wall = cuboid([0.0, -10.0, 0.0], [100.0, 0.0, 100.0]);
+    for (a, b) in [(&bottom, &x_wall), (&bottom, &y_wall), (&x_wall, &y_wall)] {
+        let joints = find_joints([a, b], DEFAULT_REACH_MM).unwrap();
+        assert_eq!(joints.len(), 2, "{joints:?}");
+        assert!(joints.iter().all(|j| j.kind == JointKind::InsideCorner));
+        assert_ne!(joints[0].faces, joints[1].faces);
+        joints.iter().for_each(|j| close(length(j), 100.0));
+    }
+    let joints = find_joints([&bottom, &x_wall], DEFAULT_REACH_MM).unwrap();
+    let pair = |j: &FoundJoint| {
+        let mut f = j.faces;
+        f.sort_by_key(|p| p.part);
+        [f[0].face, f[1].face]
+    };
+    let inside = [face(&bottom, [0.0, 0.0, 1.0]), face(&x_wall, [1.0, 0.0, 0.0])];
+    let outside = [face(&bottom, [-1.0, 0.0, 0.0]), face(&x_wall, [0.0, 0.0, -1.0])];
+    assert!(joints.iter().any(|j| pair(j) == inside), "{joints:?}");
+    assert!(joints.iter().any(|j| pair(j) == outside), "{joints:?}");
+}
+
+#[test]
+fn a_part_standing_on_a_run_cuts_it_among_the_picked_parts() {
+    // A wall on a base and a plate standing on the base against the wall at x -5..5 (the complex
+    // nodes probe, case 1, square): the wall's front corner is cut under the plate's foot, and the
+    // plate's foot edge against the wall, wholly in the wall's corner, is no joint.
+    let base = cuboid([-60.0, -60.0, -10.0], [60.0, 60.0, 0.0]);
+    let wall = cuboid([-60.0, 0.0, 0.0], [60.0, 10.0, 80.0]);
+    let plate = cuboid([-5.0, 10.0, 0.0], [5.0, 50.0, 80.0]);
+    let pairwise = find_joints([&base, &wall], DEFAULT_REACH_MM).unwrap();
+    assert!(pairwise.iter().any(|j| j.path.iter().all(|p| (p[1] - 10.0).abs() < 1e-6) && (length(j) - 120.0).abs() < 1e-6));
+    let picked = find_joints_among(&[&base, &wall, &plate], DEFAULT_REACH_MM).unwrap();
+    let of = |parts: [usize; 2], y: f64| -> Vec<f64> {
+        let mut l: Vec<f64> = picked
+            .iter()
+            .filter(|p| p.parts == parts && p.joint.kind == JointKind::InsideCorner && p.joint.path.iter().all(|q| (q[1] - y).abs() < 1e-6))
+            .map(|p| length(&p.joint))
+            .collect();
+        l.sort_by(f64::total_cmp);
+        l
+    };
+    let front = of([0, 1], 10.0);
+    assert_eq!(front.len(), 2, "{picked:?}");
+    front.iter().for_each(|&l| close(l, 55.0));
+    let back = of([0, 1], 0.0);
+    assert_eq!(back.len(), 1);
+    close(back[0], 120.0);
+    assert!(of([0, 2], 10.0).is_empty(), "the plate's foot against the wall: {picked:?}");
+    assert_eq!(of([0, 2], 50.0).len(), 1);
+    // The plate against the wall: its two upright corners, uncut, and the flush top (both 80 high).
+    let plate_on_wall: Vec<_> = picked.iter().filter(|p| p.parts == [1, 2]).collect();
+    assert_eq!(plate_on_wall.len(), 3, "{plate_on_wall:?}");
+    for p in &plate_on_wall {
+        close(length(&p.joint), if p.joint.kind == JointKind::Flush { 10.0 } else { 80.0 });
+    }
+    picked.iter().flat_map(|p| p.joint.gap).for_each(|g| close(g, 0.0));
 }
