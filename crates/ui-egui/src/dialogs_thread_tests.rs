@@ -178,7 +178,6 @@ fn cosmetic_thread_clears_fade_even_when_ends_are_collapsed() {
     assert_eq!(params(&h)["ease_out"], "1 mm");
     click(&mut h, &["dialog:section:Ends"]);
     click(&mut h, &["dialog:Modeled"]);
-    assert_eq!(options(&h).ease_out, Ease::default());
     assert!(params(&h).get("ease_out").is_none());
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Cylindrical face"]);
     click(&mut h, &["dialog:section:Ends"]);
@@ -188,6 +187,8 @@ fn cosmetic_thread_clears_fade_even_when_ends_are_collapsed() {
     assert!(shown("End"));
     assert!(!shown("Fade Length"));
     assert!(params(&h).get("ease_out").is_none());
+    choose(&mut h, "End", "ui.fade");
+    assert_eq!(params(&h)["ease_out"], "standard", "the previous explicit fade length must not return");
 }
 
 /// The picks: the end the thread starts from, and a plane or a face to run up to.
