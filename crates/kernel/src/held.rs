@@ -523,7 +523,8 @@ mod tests {
         };
         assert_eq!(lengths(&body), lengths(&solid));
         let corners = |b: &Body| {
-            let mut c: Vec<[i64; 3]> = (0..8).map(|v| b.vertex_point(v).unwrap()).map(|p| [p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64)).collect();
+            let mut c: Vec<[i64; 3]> =
+                (0..8).map(|v| b.vertex_point(v).unwrap()).map(|p| [p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64)).collect();
             c.sort_unstable();
             c
         };

@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldLoop, HeldPlane,
-    HeldRegion, HeldShell, HeldSurface, HeldTopology, StoredBody, Validity,
+    BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldLoop, HeldPlane, HeldRegion,
+    HeldShell, HeldSurface, HeldTopology, StoredBody, Validity,
 };
 
 /// The probe kernel's name.
@@ -211,7 +211,8 @@ impl HeldBody for ProbeBox {
             }
             faces.push(HeldFace { id: face_id(f), loops: vec![HeldLoop::Edges(uses)] });
         }
-        let held_edges = all.iter().enumerate().rev().map(|(e, &[p, q])| HeldEdge { id: edge_id(e), vertices: [vertex_id(p), vertex_id(q)] }).collect();
+        let held_edges =
+            all.iter().enumerate().rev().map(|(e, &[p, q])| HeldEdge { id: edge_id(e), vertices: [vertex_id(p), vertex_id(q)] }).collect();
         // Each plane's normal points out of the box: every face is used forward.
         let shell = HeldShell::Faces { faces: [3, 0, 5, 1, 4, 2].iter().map(|&f| (face_id(f), true)).collect(), wires: Vec::new() };
         let regions = vec![HeldRegion { shells: vec![shell.clone()], void: false }, HeldRegion { shells: vec![shell], void: false }];
@@ -337,7 +338,9 @@ mod tests {
             let HeldSurface::Plane { point, normal } = b.face_surface(id).unwrap().unwrap() else { panic!("a plane") };
             let out = sub(point, centre);
             assert!(out.iter().zip(normal).map(|(a, n)| a * n).sum::<f64>() > 0.0, "face {id}");
-            let FaceExact { surface: Surface::Plane { u_axis: u, v_axis: v, .. }, .. } = b.face_exact(id).unwrap().unwrap() else { panic!("a plane") };
+            let FaceExact { surface: Surface::Plane { u_axis: u, v_axis: v, .. }, .. } = b.face_exact(id).unwrap().unwrap() else {
+                panic!("a plane")
+            };
             let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
             assert_eq!(cross, normal, "face {id}");
             assert_eq!(b.face_sense(id).unwrap().unwrap(), true);
