@@ -107,18 +107,18 @@ pub fn mat_inverse(m: &Mat) -> Option<Mat> {
 /// from 1 and each pair's cosine. Infinite when anything is not finite or an axis has no length.
 /// The one measure behind [`is_placement`] and [`is_turn`].
 pub fn rotation_deviation(m: &Mat) -> f64 {
-    let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
-    let axes = [axis(0), axis(1), axis(2)];
+    // The rows' first three entries are the axes; plain sums over the entries, checking numbers.
+    let times = |i: usize, j: usize| m[i][0] * m[j][0] + m[i][1] * m[j][1] + m[i][2] * m[j][2];
     if !m.iter().flatten().all(|v| v.is_finite()) {
         return f64::INFINITY;
     }
-    let lengths = axes.map(|a| a.dot(a).sqrt());
+    let lengths = [times(0, 0).sqrt(), times(1, 1).sqrt(), times(2, 2).sqrt()];
     if lengths.iter().any(|l| !l.is_finite() || *l <= 0.0) {
         return f64::INFINITY;
     }
     let mut worst = lengths.iter().map(|l| (l - 1.0).abs()).fold(0.0, f64::max);
     for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-        worst = worst.max((axes[i].dot(axes[j]) / (lengths[i] * lengths[j])).abs());
+        worst = worst.max((times(i, j) / (lengths[i] * lengths[j])).abs());
     }
     worst
 }
