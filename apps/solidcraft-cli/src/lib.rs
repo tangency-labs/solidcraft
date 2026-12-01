@@ -228,6 +228,24 @@ fn is_cli_name(program: &std::ffi::OsStr) -> bool {
 }
 
 /// Runs the command this process's arguments name, as `solidcraft-cli` does.
+/// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
+/// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
+/// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
+/// kernel with the `kernel-probe` feature, for testing the seam.
+pub fn compiled_kernels() -> Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>> {
+    #[allow(unused_mut)]
+    let mut kernels: Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>> = Vec::new();
+    #[cfg(feature = "kernel-probe")]
+    kernels.push(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    kernels
+}
+
+/// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
+/// binary picks its kernel. Called once at start by the window and the CLI.
+pub fn install_kernel() -> Option<&'static str> {
+    solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
+}
+
 pub fn run() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
@@ -238,6 +256,7 @@ pub fn run() -> ExitCode {
     logger::init(&mut args);
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
+    install_kernel();
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):
     // record from here, and print the table when the command ends.
     let profiling = match args.first().map(String::as_str) {
