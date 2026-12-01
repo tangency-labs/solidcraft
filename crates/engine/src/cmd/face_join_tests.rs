@@ -394,6 +394,55 @@ fn to_body_apart_needs_a_join_to_an_object() {
     assert!(error.contains("to_body_apart"), "{error}");
 }
 
+/// A Join that runs to a body on its second side (`to2`) keeps that body apart as the first
+/// side's does: the call names its targets, so they alone take the tool, and `to_body_apart`
+/// may say so. The base and the target, with a body under the base for the second side.
+#[test]
+fn a_join_whose_second_side_runs_to_another_body_keeps_that_body_apart() {
+    let under = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner":[0,0,-30],"length":40,"width":40,"height":10,"body_name":"Under"}));
+    };
+    let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    // Up 5 mm, and down to the top of the body under the base: 20 x 20 x 25 joined to the base.
+    for to_body_apart in [None, Some(true)] {
+        let (mut s, sketch) = base_and_target();
+        under(&mut s);
+        let mut p = json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"]});
+        if let Some(apart) = to_body_apart {
+            p["to_body_apart"] = json!(apart);
+        }
+        run(&mut s, "solid.extrude", p);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{to_body_apart:?}: {:?}", s.model.results);
+        assert_eq!(s.model.state().bodies.len(), 3, "{to_body_apart:?}: the body under the base stays its own body");
+        assert!((volume(&s, "Base") - 26_000.0).abs() < 1e-6, "{to_body_apart:?}: the base took the tool: {}", volume(&s, "Base"));
+        assert!((volume(&s, "Under") - 16_000.0).abs() < 1e-6, "{to_body_apart:?}: the body under it is untouched");
+    }
+    // Both sides to an object: up to the target and down to the body under the base, both kept.
+    let (mut s, sketch) = base_and_target();
+    under(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"to2":[20,20,-20],"operation":"join","targets":["Base"]}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(s.model.state().bodies.len(), 3, "both bodies it runs to stay their own");
+    assert!((volume(&s, "Base") - 36_000.0).abs() < 1e-6, "the base took the tool: {}", volume(&s, "Base"));
+    // `false` takes the body under the base too, as a call naming no targets does.
+    let (mut s, sketch) = base_and_target();
+    under(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"],"to_body_apart":false}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(s.model.state().bodies.len(), 2, "the body under the base joins");
+    assert!((volume(&s, "Base") - 42_000.0).abs() < 1e-6, "the base took it: {}", volume(&s, "Base"));
+    // An edit that leaves the choice out keeps the extrude's own, as for the first side: a design
+    // whose second side joined that body keeps it joined.
+    let extrude = s.doc.features.last().map(|f| f.id).unwrap();
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":extrude,"command":"solid.extrude","params":{"sketch":sketch,"distance":6,"to2":[20,20,-20],"operation":"join","targets":["Base"]}}),
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(s.model.state().bodies.len(), 2, "the edit keeps the body under the base joined");
+}
+
 /// #8151: a design saved before a Join To Object also joined the body it runs to (format 39 and
 /// older) keeps that body apart when it opens, so its later features still find it, and an edit
 /// of the extrude keeps it apart too.
