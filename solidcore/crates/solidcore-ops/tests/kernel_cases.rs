@@ -4650,8 +4650,10 @@ fn a_notched_torus_band_leaves_another_bands_seam_in_place() {
     };
     let (bands, _) = split_faces(&body, &order, &[0], &[plane]).unwrap().unwrap();
     let (record, _) = bands.to_record().unwrap();
-    let mut k = solidcore::Kernel::default();
-    k.fixes = solidcraft_fixes::solidcraft_fixes();
+    let mut k = solidcore::Kernel {
+        fixes: solidcraft_fixes::solidcraft_fixes(),
+        ..Default::default()
+    };
     let (mut b, order) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
     let mut notched = None;
     let mut intact = None;
@@ -4664,7 +4666,7 @@ fn a_notched_torus_band_leaves_another_bands_seam_in_place() {
                     solidcore::surface::surface::SurfaceKind::Torus(_)
                 ) =>
             {
-                intact = Some(f)
+                intact = Some(f);
             }
             Placement::Leave(_) => {}
         }
