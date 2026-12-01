@@ -55,10 +55,10 @@ pub(crate) fn is_pen_release(pen: Option<Pos2>, at: Pos2) -> bool {
 /// since then is the user's, and from then on their choice stays. Returns whether a pen was here.
 pub(crate) fn pen_turns_on_touch(prefs: &mut crate::prefs::Prefs, seen: &mut Option<bool>, pen: &PenFrame) -> bool {
     if seen.is_some_and(|s| s != prefs.touchscreen_navigation) {
-        prefs.touchscreen_navigation_chosen = true;
+        prefs.touchscreen_navigation_set_by_user = true;
     }
     let pen_here = pen.samples.iter().any(|s| !matches!(s.phase, crate::pen::PenPhase::Leave | crate::pen::PenPhase::Cancel));
-    if pen_here && !prefs.touchscreen_navigation_chosen {
+    if pen_here && !prefs.touchscreen_navigation_set_by_user {
         prefs.touchscreen_navigation = true;
     }
     *seen = Some(prefs.touchscreen_navigation);

@@ -712,7 +712,8 @@ mod tests {
         on_canvas: bool,
     }
 
-    /// Replay a page as the browser ran it: this backend and `mouse_buttons` note each event, and
+    /// Replay a page as the browser ran it: this backend and `mouse_buttons` note each event (and
+    /// the web shell's hook runs on each frame as it does), and
     /// eframe's own listeners make egui's events from the same ones, running a frame at once on
     /// `pointerdown` and `pointerup` and otherwise once every 16 ms. Returns, for each finger
     /// that went down, whether the view moved while it was down.
@@ -741,7 +742,10 @@ mod tests {
                 let fixes = corrections(down, &events, observed, pos, egui::Modifiers::NONE);
                 events.extend(fixes);
             }
-            h.frame_with_pen(events, pen);
+            // The rest of `Shell::raw_input_hook` before the app's own hook.
+            let mut raw = egui::RawInput { events, ..Default::default() };
+            solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons(&h.ctx, &mut raw);
+            h.frame_with_pen(raw.events, pen);
         };
         for (n, text) in recording.lines().enumerate() {
             let e: PageEvent = serde_json::from_str(text).unwrap_or_else(|why| panic!("line {}: {why}", n + 1));
@@ -847,6 +851,72 @@ mod tests {
         assert!(h.app.dialog.is_some(), "the pen's tap opened Extrude");
         // Five drags, a tap, a finger that moved under six points, and one more drag.
         assert_eq!(moved, [true, true, true, true, true, false, false, true]);
+    }
+
+    /// Two fingers on the HP Envy x360's touchscreen in Chrome 155 on Linux (Wayland), from a
+    /// test page on that laptop: the first finger's `touchstart` comes with no `pointerdown` at
+    /// all, the second's with one. After the pen, the two fingers pan the view and turn nothing.
+    #[test]
+    fn two_fingers_after_the_pen_pan_the_view() {
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        h.call("ui.resize", serde_json::json!({"width": 1504, "height": 702}));
+        h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+        h.app.fit_view();
+        h.frames(2);
+        let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
+        backend.note(&raw(RawKind::Move, 2, egui::pos2(300.0, 300.0), 0, true));
+        let pen = backend.take(&[]);
+        h.frame_with_pen(vec![Event::PointerMoved(egui::pos2(300.0, 300.0))], pen);
+        h.app.session.selection.clear();
+        let before = h.app.cam;
+        replay_page(&mut h, include_str!("../../../crates/ui-egui/src/test_data/pen/chrome155-linux-elan2513-two-fingers.jsonl"));
+        assert_ne!(h.app.cam.target, before.target, "the fingers panned the view");
+        assert_eq!((h.app.cam.yaw, h.app.cam.pitch), (before.yaw, before.pitch), "and turned nothing");
+        assert!(!h.app.session.has_selection(), "and selected nothing");
+    }
+
+    /// Every beta of the web app on one address shares one settings entry, and an open tab writes
+    /// its whole copy there, which the other tabs load (`load_other_tabs_prefs`). A tab of an older
+    /// build, or one that never saw the pen, writes touchscreen navigation off. That isn't the
+    /// user's choice: the pen turns it back on, and a finger drag moves the view.
+    #[test]
+    fn another_tabs_settings_dont_turn_touch_navigation_off_for_good() {
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        h.call("ui.resize", serde_json::json!({"width": 1504, "height": 702}));
+        h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+        h.app.fit_view();
+        h.frames(2);
+        let other_tab = solidcraft_ui_egui::SolveApp::new(Default::default(), Default::default()).prefs();
+        let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
+        let mut hover = |h: &mut solidcraft_ui_egui::scenario::Harness, time: f64| {
+            backend.note(&RawPointerEvent { time, ..raw(RawKind::Move, 2, egui::pos2(300.0, 300.0), 0, true) });
+            let pen = backend.take(&[]);
+            h.frame_with_pen(vec![Event::PointerMoved(egui::pos2(300.0, 300.0))], pen);
+        };
+        hover(&mut h, 1000.0);
+        assert!(h.app.preferences.touchscreen_navigation, "the pen turned it on");
+        h.app.load_prefs(&other_tab);
+        assert!(!h.app.preferences.touchscreen_navigation, "the other tab's copy");
+        h.frame();
+        hover(&mut h, 2000.0);
+        assert!(h.app.preferences.touchscreen_navigation, "the pen turns it on again");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user, "nobody chose");
+        let at = h.app.viewport.rect.map(|r| r.center()).unwrap_or(egui::pos2(700.0, 350.0));
+        let mut finger = vec![
+            format!(
+                r#"{{"src":"touch","kind":"pointerdown","id":9,"x":{},"y":{},"time":3000,"buttons":1,"pressure":0.5,"on_canvas":true}}"#,
+                at.x, at.y
+            ),
+            format!(r#"{{"src":"touchevent","kind":"touchstart","id":0,"x":{},"y":{},"time":3000}}"#, at.x, at.y),
+        ];
+        for i in 1..=10 {
+            let (x, y, t) = (at.x + 8.0 * i as f32, at.y + 3.0 * i as f32, 3000 + 20 * i);
+            finger.push(format!(r#"{{"src":"touchevent","kind":"touchmove","id":0,"x":{x},"y":{y},"time":{t}}}"#));
+        }
+        let (x, y) = (at.x + 80.0, at.y + 30.0);
+        finger.push(format!(r#"{{"src":"touch","kind":"pointerup","id":9,"x":{x},"y":{y},"time":3220,"buttons":0,"on_canvas":true}}"#));
+        finger.push(format!(r#"{{"src":"touchevent","kind":"touchend","id":0,"x":{x},"y":{y},"time":3220}}"#));
+        assert_eq!(replay_page(&mut h, &finger.join("\n")), [true], "a finger drag moves the view");
     }
 
     /// A tip pressed with a barrel button held, then both let go together (the lift reports no

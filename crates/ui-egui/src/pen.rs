@@ -399,11 +399,11 @@ mod tests {
         assert!(!prefs.touchscreen_navigation, "no pen");
         crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &pen);
         assert!(prefs.touchscreen_navigation, "a pen, and nothing chosen");
-        assert!(!prefs.touchscreen_navigation_chosen);
+        assert!(!prefs.touchscreen_navigation_set_by_user);
         prefs.touchscreen_navigation = false;
         crate::pencil::pen_turns_on_touch(&mut prefs, &mut seen, &pen);
-        assert!(!prefs.touchscreen_navigation && prefs.touchscreen_navigation_chosen, "turned off by the user, it stays off");
-        let mut chosen = crate::prefs::Prefs { touchscreen_navigation_chosen: true, ..Default::default() };
+        assert!(!prefs.touchscreen_navigation && prefs.touchscreen_navigation_set_by_user, "turned off by the user, it stays off");
+        let mut chosen = crate::prefs::Prefs { touchscreen_navigation_set_by_user: true, ..Default::default() };
         crate::pencil::pen_turns_on_touch(&mut chosen, &mut None, &pen);
         assert!(!chosen.touchscreen_navigation, "chosen off in an earlier launch");
     }
