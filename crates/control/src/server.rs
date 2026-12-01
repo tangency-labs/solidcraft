@@ -1767,11 +1767,11 @@ mod tests {
             }
         });
         let hub = hub(Waits::default(), &WATCH);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (tx, hub) = (tx.clone(), Arc::clone(&hub));
-                std::thread::spawn(move || hub.serve(stream, token, tx, false));
-            }
+        let (closed_tx, closed) = channel();
+        let connection = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            hub.serve(stream, token, tx, false);
+            closed_tx.send(()).unwrap();
         });
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1783,16 +1783,32 @@ mod tests {
         let reply: Value = serde_json::from_str(&l).unwrap();
         assert!(reply["ok"] == true, "{reply}");
         assert!(WATCH.subscribed(), "the connection is subscribed");
-        // Let the events thread settle into its wait: the design stands still, so it has nothing
-        // to write, and only the end of the connection can retire it.
-        std::thread::sleep(Duration::from_millis(200));
         // The client goes away without asking anything else.
         drop((out, lines));
-        let deadline = Instant::now() + Duration::from_millis(900);
-        while WATCH.subscribed() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        closed.recv_timeout(Duration::from_secs(10)).unwrap();
+        connection.join().unwrap();
         assert!(!WATCH.subscribed(), "a closed connection is not counted on the watch");
+    }
+
+    /// The event worker's reference stays alive, so it cannot hide a missing connection-side
+    /// release by ending first. No scheduling deadline is needed to check the seat goes at once.
+    #[test]
+    fn an_event_worker_cannot_keep_a_closed_connection_subscribed() {
+        static WATCH: DocumentWatch = DocumentWatch::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let event_seat = Arc::new(Seat::new(WATCH.join()));
+        let connection = Subscription {
+            lines: Arc::new(Lines { socket, turn: Mutex::new(()) }),
+            stop: Arc::new(AtomicBool::new(false)),
+            seat: Arc::clone(&event_seat),
+        };
+        assert!(WATCH.subscribed());
+        drop(connection);
+        assert!(!WATCH.subscribed(), "the connection leaves before the event worker ends");
+        drop(event_seat);
+        assert!(!WATCH.subscribed(), "the seat is released only once");
     }
 
     /// The token is read from a request object without building the rest of it: other fields,

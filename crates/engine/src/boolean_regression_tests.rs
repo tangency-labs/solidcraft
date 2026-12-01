@@ -905,6 +905,7 @@ impl Drop for OwnProcessChild {
 /// The most of one pipe's output [`drain_child`] and [`drain_pipe`] keep: the first
 /// [`HEAD_KEPT`] bytes and the last [`TAIL_KEPT`], so a child that never stops writing cannot fill
 /// this process's memory and libtest's summary and a panic message, which come last, survive.
+#[cfg(unix)]
 const OUTPUT_KEPT: usize = HEAD_KEPT + TAIL_KEPT;
 const HEAD_KEPT: usize = 4 << 20;
 const TAIL_KEPT: usize = 4 << 20;
