@@ -1273,23 +1273,27 @@ fn concentric_arcs_read_with_centres_apart_keep_their_ids() {
 #[test]
 fn a_face_whose_edge_pieces_are_numbered_afresh_keeps_its_curve_ids() {
     let v = Vec2::new;
-    let spline = |pts: [Vec2; 3], k: f64| LinkGeom::Spline {
-        pts: pts.to_vec(),
-        control: true,
-        degree: 2,
-        periodic: false,
-        nurbs: Some(crate::Nurbs { knots: vec![0., 0., 0., k, k, k], weights: vec![] }),
+    // A spline through `pts` (degree 2), its inner knots spread over `0..k`.
+    let spline = |pts: Vec<Vec2>, k: f64| {
+        let inner = pts.len() - 3;
+        let mut knots = vec![0.; 3];
+        knots.extend((1..=inner).map(|i| k * i as f64 / (inner + 1) as f64));
+        knots.extend([k; 3]);
+        LinkGeom::Spline { pts, control: true, degree: 2, periodic: false, nurbs: Some(crate::Nurbs { knots, weights: vec![] }) }
     };
-    // Two bulging splines and two arcs of the unit circle, closing one loop.
-    // `e`: rounding in the last digits; `gap`: how far apart a fresh reading leaves the second
-    // spline's end and the arc after it (past the 1e-7 the link merges its points at, as the
-    // design in #22919 does); `far`: how far a spline really moved.
+    // Two bulging splines, of five and four control points as the two pieces of a cut rim have
+    // as many as their lengths need, and two arcs of the unit circle closing one loop, in the
+    // order a face's edges came in #22919: each arc ends where the next-but-one spline starts.
+    // `e`: rounding in the last digits; `gap`: how far from the arc's end a fresh reading leaves
+    // the first spline's start. A spline's ends are merged with other points only where they are
+    // equal, so a rounding apart they are two points, and the arc's end takes the held one (as in
+    // #22919), leaving the spline's start without it; `far`: how far a spline really moved.
     let read = |e: f64, gap: f64, far: f64| {
         vec![
-            spline([v(1., 0.), v(1.5 + e + far, 1.5), v(0., 1.)], 30.0 + e),
-            LinkGeom::Arc { c: Vec2::ZERO, a: v(0., 1.), b: v(-1., 0.) },
-            spline([v(-1., 0.), v(-1.5, -1.5 - e), v(gap, -1.)], 30.0),
+            spline(vec![v(1., gap), v(1.4, 0.6 + e), v(1.5 + e + far, 1.5), v(0.6, 1.4), v(0., 1.)], 30.0 + e),
             LinkGeom::Arc { c: Vec2::ZERO, a: v(0., -1.), b: v(1., 0.) },
+            spline(vec![v(-1., 0.), v(-1.4, -0.8), v(-0.8, -1.4 - e), v(0., -1.)], 20.0 - e),
+            LinkGeom::Arc { c: Vec2::ZERO, a: v(0., 1.), b: v(-1., 0.) },
         ]
     };
     let names = |a: u8, b: u8| vec![format!("rim#{a}"), "rim#2".to_string(), format!("rim#{b}"), "rim#4".to_string()];
@@ -1312,11 +1316,9 @@ fn a_face_whose_edge_pieces_are_numbered_afresh_keeps_its_curve_ids() {
     assert!(!sk.update_link_named(&link, &read(1e-12, 0., 0.), &names(3, 1)).unwrap(), "the same rim is not rebuilt");
     assert!(same_ids(&ids(&sk), &saved), "{:?}", ids(&sk));
     assert_eq!(sk.links[0].curve_edges, names(3, 1), "each curve takes the name its edge has now");
-    // And with one junction left open by 2e-7 as well: the link is made again with the two points
-    // apart (#20280), each curve under its own id.
-    let points = sk.link_points(&link).len();
-    sk.update_link_named(&link, &read(1e-12, 2e-7, 0.), &names(1, 3)).unwrap();
-    assert_eq!(sk.link_points(&link).len(), points + 1, "the open junction has a point each side");
+    // And with the first spline's start read a rounding off the arc's end as well: the link is
+    // made again with the two points apart, each curve under its own id.
+    sk.update_link_named(&link, &read(1e-12, 1e-14, 0.), &names(1, 3)).unwrap();
     assert!(same_ids(&ids(&sk), &saved), "{:?}", ids(&sk));
     let edge_of = |sk: &Sketch, id: &str| {
         let k = sk.link_curves(&link).into_iter().position(|c| sk.curves[c].id == id)?;
@@ -1328,8 +1330,316 @@ fn a_face_whose_edge_pieces_are_numbered_afresh_keeps_its_curve_ids() {
     // A spline that really moved is not taken for the one held: it follows.
     sk.update_link_named(&link, &read(0., 0., 0.1), &names(3, 1)).unwrap();
     let moved = sk.link_curves(&link).into_iter().find_map(|c| match &sk.curves[c].kind {
-        CurveKind::Spline { pts, .. } if sk.points[pts[0]].pos.dist(v(1., 0.)) < 1e-9 => Some(sk.points[pts[1]].pos),
+        CurveKind::Spline { pts, .. } if sk.points[pts[0]].pos.dist(v(1., 0.)) < 1e-9 => Some(sk.points[pts[2]].pos),
         _ => None,
     });
     assert!(moved.is_some_and(|p| p.dist(v(1.6, 1.5)) < 1e-9), "{moved:?}");
+}
+
+/// The floor and the roof of a channel layer, cut square to its axis: two circles a section
+/// sketch holds an arc on each (concentric and equal). Where the layer's faces are cylinders,
+/// cones and tori the fit puts both about one point; where they are splines, about centres some
+/// 1e-5 mm apart.
+fn layer_section(sk: &mut Sketch, geom: &[LinkGeom]) -> (String, [String; 2]) {
+    let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Layer".into() }, geom).unwrap();
+    let circles = sk.link_curves(&link);
+    assert_eq!(circles.len(), 2);
+    let mut ids = Vec::new();
+    for (k, c) in circles.into_iter().enumerate() {
+        sk.curves[c].construction = true;
+        let CurveKind::Circle { r, .. } = sk.curves[c].kind else { panic!("{:?}", sk.curves[c].kind) };
+        let arc = sk.add_arc(Vec2::ZERO, Vec2::new(0.6, r), Vec2::new(-0.6, r), [None; 3], Some(["on_first", "on_second"][k])).unwrap();
+        sk.add_constraint(ConstraintKind::Concentric { a: c, b: arc }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Equal { a: c, b: arc }, None).unwrap();
+        ids.push(sk.curves[c].id.clone());
+    }
+    (link, [ids[0].clone(), ids[1].clone()])
+}
+
+/// The link read again as `geom`, rebuilt, with no constraint dropped; then each of its two
+/// circles is the one of that id, of the radius given, still a construction curve and still
+/// holding the arc drawn on it.
+fn assert_layer_section(sk: &mut Sketch, link: &str, geom: &[LinkGeom], ids: &[String; 2], radii: [f64; 2]) {
+    let update = sk.update_link_detail(link, geom).unwrap();
+    assert!(update.rebuilt);
+    assert!(update.dropped.is_empty(), "{:?}", update.dropped);
+    assert_eq!(sk.constraints.len(), 4, "{:?}", sk.constraints);
+    for ((id, radius), arc) in ids.iter().zip(radii).zip(["on_first", "on_second"]) {
+        let c = sk.curve_index(id).unwrap_or_else(|| panic!("{id} is gone: {:?}", sk.curves));
+        assert!(matches!(sk.curves[c].kind, CurveKind::Circle { r, .. } if r == radius), "{id}: {:?}", sk.curves[c].kind);
+        assert!(sk.curves[c].construction, "{id} must stay out of the profiles");
+        let arc = sk.curve_index(arc).unwrap();
+        for kind in [ConstraintKind::Concentric { a: c, b: arc }, ConstraintKind::Equal { a: c, b: arc }] {
+            assert!(sk.constraints.iter().any(|k| k.kind == kind), "{id}: {kind:?} is gone: {:?}", sk.constraints);
+        }
+    }
+}
+
+/// Two circles about one point read again about centres 1e-5 mm apart, the inner one first:
+/// the point maps to the nearer centre, and both new circles are each one's own.
+#[test]
+fn concentric_section_circles_keep_their_identity_when_their_centres_split() {
+    let mut sk = Sketch::new();
+    let (link, ids) = layer_section(&mut sk, &[LinkGeom::Circle(Vec2::ZERO, 19.0), LinkGeom::Circle(Vec2::ZERO, 17.5)]);
+    let split = [LinkGeom::Circle(Vec2::new(3.7e-6, 7.0e-8), 17.54), LinkGeom::Circle(Vec2::new(1.4e-5, 1.5e-7), 18.94)];
+    assert_layer_section(&mut sk, &link, &split, &ids, [18.94, 17.54]);
+}
+
+/// Two circles about centres 1e-5 mm apart read again about one point: the circle whose centre
+/// no new point stands for is still found, about the point the other centre became.
+#[test]
+fn concentric_section_circles_keep_their_identity_when_their_centres_merge() {
+    let mut sk = Sketch::new();
+    let apart = [LinkGeom::Circle(Vec2::new(1.4e-5, 1.5e-7), 18.94), LinkGeom::Circle(Vec2::new(3.7e-6, 7.0e-8), 17.54)];
+    let (link, ids) = layer_section(&mut sk, &apart);
+    let merged = [LinkGeom::Circle(Vec2::ZERO, 17.5), LinkGeom::Circle(Vec2::ZERO, 19.0)];
+    assert_layer_section(&mut sk, &link, &merged, &ids, [19.0, 17.5]);
+}
+
+/// The same merge about an axis away from the origin: both old centres are found where they
+/// were, so no new point stands for either, and both circles are found about where they were.
+#[test]
+fn concentric_section_circles_keep_their_identity_when_their_centres_merge_off_the_origin() {
+    let mut sk = Sketch::new();
+    let apart = [LinkGeom::Circle(Vec2::new(100.0 + 1.4e-5, 1.5e-7), 18.94), LinkGeom::Circle(Vec2::new(100.0 + 3.7e-6, 7.0e-8), 17.54)];
+    let (link, ids) = layer_section(&mut sk, &apart);
+    let merged = [LinkGeom::Circle(Vec2::new(100.0, 0.0), 17.5), LinkGeom::Circle(Vec2::new(100.0, 0.0), 19.0)];
+    assert_layer_section(&mut sk, &link, &merged, &ids, [19.0, 17.5]);
+}
+
+/// The same split with other geometry in the link: the old centre is no new point, and both
+/// circles are still found about where it was.
+#[test]
+fn concentric_section_circles_keep_their_identity_when_their_centres_split_beside_other_geometry() {
+    let mut sk = Sketch::new();
+    let (link, ids) = layer_section(&mut sk, &[LinkGeom::Circle(Vec2::ZERO, 19.0), LinkGeom::Circle(Vec2::ZERO, 17.5)]);
+    let split = [
+        LinkGeom::Circle(Vec2::new(3.7e-6, 7.0e-8), 17.54),
+        LinkGeom::Circle(Vec2::new(1.4e-5, 1.5e-7), 18.94),
+        LinkGeom::Point(Vec2::new(40.0, 0.0)),
+    ];
+    assert_layer_section(&mut sk, &link, &split, &ids, [18.94, 17.54]);
+}
+
+/// Both circles about one point shrink by more than half the distance between them, and a
+/// point the section gained makes it a rebuild: the roof's new radius is nearer the floor's old
+/// one than its own old one, and still the inner one is the floor.
+#[test]
+fn concentric_section_circles_keep_their_order_when_both_resize_past_each_other() {
+    let mut sk = Sketch::new();
+    let (link, ids) = layer_section(&mut sk, &[LinkGeom::Circle(Vec2::ZERO, 28.35), LinkGeom::Circle(Vec2::ZERO, 26.69)]);
+    let after = [LinkGeom::Circle(Vec2::ZERO, 27.09), LinkGeom::Circle(Vec2::ZERO, 25.51), LinkGeom::Point(Vec2::new(40.0, 0.0))];
+    assert_layer_section(&mut sk, &link, &after, &ids, [27.09, 25.51]);
+}
+
+/// Two concentric circles that change their radii get the same ids whether the link is
+/// updated in place or, with a point the section gained, rebuilt: by their rank by radius, even
+/// where one new radius is an old one (a tube of 10 and 8 that becomes 8 and 6).
+#[test]
+fn concentric_circles_get_the_same_ids_updated_in_place_or_rebuilt() {
+    let before = [LinkGeom::Circle(Vec2::ZERO, 10.0), LinkGeom::Circle(Vec2::ZERO, 8.0)];
+    let after = [LinkGeom::Circle(Vec2::ZERO, 8.0), LinkGeom::Circle(Vec2::ZERO, 6.0)];
+    let mut in_place = Sketch::new();
+    let (link, ids) = layer_section(&mut in_place, &before);
+    assert!(!in_place.update_link(&link, &after).unwrap());
+    let mut rebuilt = Sketch::new();
+    assert_eq!(layer_section(&mut rebuilt, &before), (link.clone(), ids.clone()), "two fresh sketches give the same ids");
+    let gained = [after[0].clone(), after[1].clone(), LinkGeom::Point(Vec2::new(40.0, 0.0))];
+    assert_layer_section(&mut rebuilt, &link, &gained, &ids, [8.0, 6.0]);
+    for (id, r) in ids.iter().zip([8.0, 6.0]) {
+        let c = in_place.curve_index(id).unwrap();
+        assert!(matches!(in_place.curves[c].kind, CurveKind::Circle { r: s, .. } if s == r), "{id}: {:?}", in_place.curves[c].kind);
+    }
+}
+
+/// Of two concentric circles one is left, of the radius of one of them: that one keeps its id
+/// (#14249), and the constraints on the other are reported as dropped.
+#[test]
+fn of_two_concentric_circles_the_one_that_kept_its_radius_is_left() {
+    let mut sk = Sketch::new();
+    let (link, ids) = layer_section(&mut sk, &[LinkGeom::Circle(Vec2::ZERO, 4.0), LinkGeom::Circle(Vec2::ZERO, 3.0)]);
+    let on_three: Vec<String> = sk.constraints[2..].iter().map(|k| k.id.clone()).collect();
+    let update = sk.update_link_detail(&link, &[LinkGeom::Circle(Vec2::ZERO, 4.0), LinkGeom::Point(Vec2::new(40.0, 0.0))]).unwrap();
+    assert_eq!(update.dropped, on_three);
+    let four = sk.curve_index(&ids[0]).expect("the circle of 4 keeps its id");
+    assert!(matches!(sk.curves[four].kind, CurveKind::Circle { r, .. } if r == 4.0));
+    assert!(sk.curve_index(&ids[1]).is_none());
+}
+
+/// One of two concentric circles is gone (the plane left the roof's face): the one that is left
+/// is the old circle nearest to it, and the constraints on the other are reported as dropped.
+#[test]
+fn the_concentric_circle_left_is_the_nearest_old_one() {
+    let mut sk = Sketch::new();
+    let (link, ids) = layer_section(&mut sk, &[LinkGeom::Circle(Vec2::ZERO, 19.0), LinkGeom::Circle(Vec2::ZERO, 17.5)]);
+    let on_roof: Vec<String> = sk.constraints[..2].iter().map(|k| k.id.clone()).collect();
+    let update = sk.update_link_detail(&link, &[LinkGeom::Circle(Vec2::new(3.7e-6, 7.0e-8), 17.54)]).unwrap();
+    assert_eq!(update.dropped, on_roof);
+    assert_eq!(sk.link_curves(&link).len(), 1);
+    let floor = sk.curve_index(&ids[1]).expect("the floor keeps its id");
+    assert!(matches!(sk.curves[floor].kind, CurveKind::Circle { r, .. } if r == 17.54));
+    assert!(sk.curve_index(&ids[0]).is_none(), "the roof's circle is gone");
+    let arc = sk.curve_index("on_second").unwrap();
+    assert_eq!(sk.constraints.len(), 2, "{:?}", sk.constraints);
+    assert!(
+        sk.constraints
+            .iter()
+            .all(|k| matches!(k.kind, ConstraintKind::Concentric { a, b } | ConstraintKind::Equal { a, b } if a == floor && b == arc))
+    );
+}
+
+/// Two concentric circles read again as three about the same point, a new bore among them:
+/// the two that keep the order and move the least are the old ones, the bore is new, and
+/// nothing is dropped.
+#[test]
+fn two_concentric_circles_read_again_as_three_keep_their_order() {
+    let mut sk = Sketch::new();
+    let (link, ids) = layer_section(&mut sk, &[LinkGeom::Circle(Vec2::ZERO, 28.35), LinkGeom::Circle(Vec2::ZERO, 26.69)]);
+    let three = [LinkGeom::Circle(Vec2::ZERO, 27.09), LinkGeom::Circle(Vec2::ZERO, 25.51), LinkGeom::Circle(Vec2::ZERO, 5.0)];
+    assert_layer_section(&mut sk, &link, &three, &ids, [27.09, 25.51]);
+    assert_eq!(sk.link_curves(&link).len(), 3);
+}
+
+/// Two circles about centres 1e-5 mm apart read again about one point, the section moved in its
+/// plane: only one old centre becomes the new point, and both circles are still found about it.
+#[test]
+fn concentric_section_circles_keep_their_identity_when_their_centres_merge_and_move() {
+    let mut sk = Sketch::new();
+    let apart = [LinkGeom::Circle(Vec2::new(1.4e-5, 1.5e-7), 18.94), LinkGeom::Circle(Vec2::new(3.7e-6, 7.0e-8), 17.54)];
+    let (link, ids) = layer_section(&mut sk, &apart);
+    let moved = [LinkGeom::Circle(Vec2::new(5.0, 0.0), 17.5), LinkGeom::Circle(Vec2::new(5.0, 0.0), 19.0)];
+    assert_layer_section(&mut sk, &link, &moved, &ids, [19.0, 17.5]);
+}
+
+/// A circle the sketch holds and one beside it that nothing holds, about one centre, read again
+/// as one circle nearer the free one: the held one takes it (#14249), and keeps what it holds.
+#[test]
+fn a_held_concentric_circle_takes_the_one_left_before_a_free_one() {
+    let mut sk = Sketch::new();
+    let link = sk
+        .add_link(
+            LinkKind::Intersect,
+            LinkSource::Body { body: "Layer".into() },
+            &[LinkGeom::Circle(Vec2::ZERO, 19.0), LinkGeom::Circle(Vec2::ZERO, 18.95)],
+        )
+        .unwrap();
+    let held = sk.link_curves(&link).into_iter().find(|c| matches!(sk.curves[*c].kind, CurveKind::Circle { r, .. } if r == 19.0)).unwrap();
+    let id = sk.curves[held].id.clone();
+    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(0.6, 19.0), Vec2::new(-0.6, 19.0), [None; 3], Some("on_held")).unwrap();
+    sk.add_constraint(ConstraintKind::Concentric { a: held, b: arc }, None).unwrap();
+    let update = sk.update_link_detail(&link, &[LinkGeom::Circle(Vec2::ZERO, 18.97)]).unwrap();
+    assert!(update.dropped.is_empty(), "{:?}", update.dropped);
+    let c = sk.curve_index(&id).expect("the held circle keeps its id");
+    assert!(matches!(sk.curves[c].kind, CurveKind::Circle { r, .. } if r == 18.97));
+}
+
+/// A large circle about the origin and a small hole 5 from it are not about one centre, however
+/// large the circle: each keeps its own id through a rebuild.
+#[test]
+fn a_large_circle_and_a_hole_beside_its_centre_keep_their_ids() {
+    let mut sk = Sketch::new();
+    let (link, ids) = layer_section(&mut sk, &[LinkGeom::Circle(Vec2::ZERO, 1.0e6), LinkGeom::Circle(Vec2::new(5.0, 0.0), 1.0)]);
+    let after = [LinkGeom::Circle(Vec2::new(5.0, 0.0), 1.5), LinkGeom::Circle(Vec2::ZERO, 1.1e6), LinkGeom::Point(Vec2::new(40.0, 0.0))];
+    assert_layer_section(&mut sk, &link, &after, &ids, [1.1e6, 1.5]);
+}
+
+/// A circle of the profiles and a construction circle about one point, rebuilt with a point the
+/// section gained: each keeps its id and its line type, the outer one in the profiles.
+#[test]
+fn concentric_circles_keep_their_line_type_through_a_rebuild() {
+    let mut sk = Sketch::new();
+    let link = sk
+        .add_link(
+            LinkKind::Intersect,
+            LinkSource::Body { body: "Layer".into() },
+            &[LinkGeom::Circle(Vec2::ZERO, 10.0), LinkGeom::Circle(Vec2::ZERO, 8.0)],
+        )
+        .unwrap();
+    let circles = sk.link_curves(&link);
+    sk.curves[circles[1]].construction = true;
+    let ids: Vec<String> = circles.iter().map(|c| sk.curves[*c].id.clone()).collect();
+    let after = [LinkGeom::Circle(Vec2::ZERO, 8.0), LinkGeom::Circle(Vec2::ZERO, 6.0), LinkGeom::Point(Vec2::new(40.0, 0.0))];
+    assert!(sk.update_link(&link, &after).unwrap());
+    for (id, (radius, construction)) in ids.iter().zip([(8.0, false), (6.0, true)]) {
+        let c = &sk.curves[sk.curve_index(id).unwrap_or_else(|| panic!("{id} is gone"))];
+        assert!(matches!(c.kind, CurveKind::Circle { r, .. } if r == radius), "{id}: {:?}", c.kind);
+        assert_eq!(c.construction, construction, "{id}");
+    }
+}
+
+/// A held circle and a free one about one point whose radii cannot be told apart, read again as
+/// one circle and a point the section gained: the new circle is neither of them.
+#[test]
+fn a_free_circle_not_told_from_a_held_one_does_not_take_its_place() {
+    let mut sk = Sketch::new();
+    let link = sk
+        .add_link(
+            LinkKind::Intersect,
+            LinkSource::Body { body: "Layer".into() },
+            &[LinkGeom::Circle(Vec2::ZERO, 3.0), LinkGeom::Circle(Vec2::ZERO, 3.0 + 1e-8)],
+        )
+        .unwrap();
+    let circles = sk.link_curves(&link);
+    assert_eq!(circles.len(), 2);
+    let ids: Vec<String> = circles.iter().map(|c| sk.curves[*c].id.clone()).collect();
+    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(0.6, 3.0), Vec2::new(-0.6, 3.0), [None; 3], Some("on_held")).unwrap();
+    sk.add_constraint(ConstraintKind::Concentric { a: circles[0], b: arc }, None).unwrap();
+    let update = sk.update_link_detail(&link, &[LinkGeom::Circle(Vec2::ZERO, 3.1), LinkGeom::Point(Vec2::new(40.0, 0.0))]).unwrap();
+    assert!(update.rebuilt);
+    assert!(ids.iter().all(|id| sk.curve_index(id).is_none()), "{:?}", sk.curves);
+}
+
+/// A circle that kept its radius keeps it beside one halfway between two new ones: of old 5 and
+/// 9 and new 5, 8 and 10, the 5 is paired, the 9 is left unpaired rather than guessed.
+#[test]
+fn concentric_circles_pair_what_every_best_pairing_agrees_on() {
+    let old = [(0, 5.0, true), (1, 9.0, true)];
+    assert_eq!(pair_by_radius(&old, &[(0, 5.0), (1, 8.0), (2, 10.0)]), Some(vec![(0, 0)]));
+    // old 3 and 4, new 1, 4 and 6: the order kept, the radii moved least (#14249).
+    assert_eq!(pair_by_radius(&[(0, 3.0, false), (1, 4.0, false)], &[(0, 1.0), (1, 4.0), (2, 6.0)]), Some(vec![(0, 0), (1, 1)]));
+    // one old circle halfway between two new ones: neither.
+    assert_eq!(pair_by_radius(&[(0, 3.0, false)], &[(0, 2.0), (1, 4.0)]), Some(vec![]));
+    // a held circle is paired before a free one nearer.
+    assert_eq!(pair_by_radius(&[(0, 18.95, false), (1, 19.0, true)], &[(0, 18.97)]), Some(vec![(1, 0)]));
+    // as many of each: by rank.
+    assert_eq!(pair_by_radius(&[(0, 10.0, false), (1, 8.0, false)], &[(0, 6.0), (1, 8.0)]), Some(vec![(1, 0), (0, 1)]));
+}
+
+/// What cannot be told apart is not paired, and hostile input is no crash: radii not apart, not
+/// numbers or infinite, an empty side, more than MAX_FAMILY circles a side.
+#[test]
+fn concentric_circles_that_cannot_be_told_apart_are_not_paired() {
+    assert_eq!(pair_by_radius(&[(0, 3.0, false), (1, 3.0, false)], &[(0, 3.0)]), Some(vec![]));
+    assert_eq!(pair_by_radius(&[(0, f64::NAN, false), (1, 3.0, false)], &[(0, 3.0)]), Some(vec![(1, 0)]));
+    // two circles of one radius: the third is still paired.
+    let old = [(0, 8.0, false), (1, 8.0, false), (2, 10.0, true)];
+    assert_eq!(pair_by_radius(&old, &[(0, 8.2), (1, 8.2), (2, 10.3)]), Some(vec![(2, 2)]));
+    assert_eq!(pair_by_radius(&[(0, f64::INFINITY, false)], &[(0, 3.0), (1, 4.0)]), Some(vec![]));
+    assert_eq!(pair_by_radius(&[], &[(0, 3.0)]), Some(vec![]));
+    assert_eq!(pair_by_radius(&[(0, 3.0, false)], &[]), Some(vec![]));
+    let many: Vec<(usize, f64)> = (0..=MAX_FAMILY).map(|i| (i, 1.0 + i as f64)).collect();
+    assert_eq!(pair_by_radius(&[(0, 3.0, false)], &many), None);
+}
+
+/// A section through a plate of 1500 holes, each held by the sketch, rebuilt with a point the
+/// section gained: every hole keeps its id and nothing is dropped. The bound on the work of
+/// matching circles does not cut off a large, ordinary link.
+#[test]
+fn a_rebuilt_link_of_many_held_holes_drops_nothing() {
+    let mut holes: Vec<LinkGeom> = (0..1500).map(|i| LinkGeom::Circle(Vec2::new(f64::from(i % 50) * 3.0, f64::from(i / 50) * 3.0), 1.0)).collect();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Plate".into() }, &holes).unwrap();
+    let circles = sk.link_curves(&link);
+    assert_eq!(circles.len(), 1500);
+    for pair in circles.chunks(2) {
+        if let [a, b] = pair {
+            sk.add_constraint(ConstraintKind::Equal { a: *a, b: *b }, None).unwrap();
+        }
+    }
+    let ids: Vec<String> = circles.iter().map(|c| sk.curves[*c].id.clone()).collect();
+    holes.push(LinkGeom::Point(Vec2::new(1.5, 1.5)));
+    let update = sk.update_link_detail(&link, &holes).unwrap();
+    assert!(update.rebuilt);
+    assert!(update.dropped.is_empty(), "{} dropped", update.dropped.len());
+    assert!(ids.iter().all(|id| sk.curve_index(id).is_some()));
 }

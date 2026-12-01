@@ -22,6 +22,7 @@ fn schemas_and_the_key_check_agree() {
         "scale",
         "scene",
         "sheet",
+        "shows",
         "source",
         "tangent_edges",
         "units",
@@ -41,6 +42,7 @@ fn schemas_and_the_key_check_agree() {
         "reference_style",
         "scale",
         "sheet",
+        "shows",
         "source",
         "tangent_edges",
         "view",
@@ -51,7 +53,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<EditParams>(), &["set", "view"]);
     assert_keys(input_schema_for::<MoveParams>(), &["break_alignment", "position_mm", "sheet", "view"]);
     assert_keys(input_schema_for::<CopyParams>(), &["position_mm", "sheet", "view", "with_linked"]);
-    assert_keys(input_schema_for::<ProjectedParams>(), &["parent", "place", "side"]);
+    assert_keys(input_schema_for::<ProjectedParams>(), &["axonometry", "parent", "place", "side"]);
 }
 
 /// `drawing.view.edit` changes what a saved view sets itself, field for field, and its direction,
@@ -68,6 +70,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
         occurrences: Some(Vec::new().into()),
         hide: Some(Vec::new().into()),
         hide_bodies: Some(Vec::new().into()),
+        shows: Some(Default::default()),
         line_group: Some(Default::default()),
         exploded: Some(Default::default()),
         pose: Some(Default::default()),
@@ -77,7 +80,7 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
     // And the view's label (#13044), which isn't a setting a child follows, and a section view's line (#13046).
-    theirs.extend(["label", "line", "linked", "place", "reference_shown_percent", "view"].map(String::from));
+    theirs.extend(["axonometry", "label", "line", "linked", "place", "reference_shown_percent", "view"].map(String::from));
     theirs.sort();
     let schema = input_schema_for::<ViewSet>();
     let mut ours: Vec<String> = schema.as_value()["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
@@ -93,9 +96,9 @@ fn the_contract_lists_the_view_settings() {
     let settings = serde_json::to_value(ViewSettings { scale: "1:2".parse().ok(), ..ViewSettings::default() }).unwrap_or_default();
     let mut theirs: Vec<String> = settings.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     // Beside a view's settings, the request's own: where it goes, its page, its lines' chord and
-    // accuracy check, whether it wants the paper scene, what it draws, and what it reads.
+    // accuracy check, whether it wants the paper scene, what it draws (and whether it follows the design's eyes), and what it reads.
     theirs.extend(
-        ["position_mm", "sheet", "chord_mm", "max_error_mm", "scene", "source", "hide", "hide_bodies", "measure", "units", "decimals"]
+        ["position_mm", "sheet", "chord_mm", "max_error_mm", "scene", "source", "hide", "hide_bodies", "shows", "measure", "units", "decimals"]
             .map(String::from),
     );
     theirs.sort();

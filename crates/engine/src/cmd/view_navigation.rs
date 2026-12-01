@@ -4,7 +4,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
 
 use super::CommandSpec;
-use crate::params::{bad, num, req_vec2, req_vec3, vec3};
+use crate::params::{bad, direction3, num, req_vec2, req_vec3};
 use crate::schema::view_navigation::{
     AmbientOcclusionParams, AmbientOcclusionResult, BrowserTreeParams, BrowserTreeResult, CameraReply, DisplayToggleParams, DisplayToggleResult,
     FitHomeParams, FitHomeResult, GraphicsPreset, GraphicsPresetParams, GraphicsPresetResult, HistoryDock, HistoryLayoutParams, HistoryLayoutResult,
@@ -655,12 +655,12 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut fit = framed;
     if let Some(value) = p.get("direction") {
-        let dir = vec3(value)
+        let dir = direction3(value)
             .filter(|v| v.is_finite() && v.len() <= 2.0)
             .and_then(|v| v.normalized())
             .ok_or_else(|| bad(cmd, "direction must be a finite nonzero vector of length at most 2"))?;
         // The view turns the shortest way, so how the screen is turned carries over; a view
-        // along an axis squares up to a quarter turn (#21480).
+        // along an axis squares up to a quarter turn (#21480). An upright view stays upright.
         let along_an_axis = [dir.x, dir.y, dir.z].iter().filter(|c| c.abs() > 1e-9).count() == 1;
         cam = cam.turned_to(cam.from_frame(dir), along_an_axis);
     } else {
@@ -689,11 +689,22 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
                 cam.looking_from(b * cos + toward * sin)
             }
         };
+        // A left or right step turns about the world's up axis alone: the yaw moves and the pitch
+        // stays. Turning toward the camera's right instead also tilts a pitched view, because
+        // that turn runs in a leaning plane (#12995). Left raises the yaw.
+        let step = |sign: f64| {
+            if quarter {
+                None
+            } else {
+                let yaw = cam.yaw + sign * sin.atan2(cos);
+                Some(Camera { yaw: yaw.sin().atan2(yaw.cos()), roll: 0.0, ..cam })
+            }
+        };
         // Screen axes for `rotate_in_view`: a turn about up moves the view toward the right.
         let (x, y) = (solidcore_record::Vec3::X, solidcore_record::Vec3::Y);
         match p.get("action").and_then(Value::as_str) {
-            Some("left") => cam = turn(-r, -y),
-            Some("right") => cam = turn(r, y),
+            Some("left") => cam = step(1.0).unwrap_or_else(|| turn(-r, -y)),
+            Some("right") => cam = step(-1.0).unwrap_or_else(|| turn(r, y)),
             Some("up") => cam = turn(u, -x),
             Some("down") => cam = turn(-u, x),
             Some("clockwise") => cam.roll = (cam.roll + FRAC_PI_2).rem_euclid(std::f64::consts::TAU),
@@ -1059,6 +1070,33 @@ mod tests {
         }
     }
 
+    /// #12995: from a tilted view, a left or right arrow-key step changes only the yaw, by the
+    /// step; up and down change only the pitch. Before, left and right also moved the pitch.
+    #[test]
+    fn arrow_key_steps_from_a_tilted_view_change_one_angle() {
+        let mut s = Session::default();
+        let step = f64::to_radians(15.0);
+        let close = |a: f64, b: f64| {
+            let d = a - b;
+            d.sin().atan2(d.cos()).abs() < 1e-9
+        };
+        let (iso_yaw, iso_pitch) = StandardView::Iso.angles();
+        for (yaw, pitch) in [(iso_yaw, iso_pitch), (0.3, 0.61), (-2.0, -0.9), (3.0, 1.2), (0.0, std::f64::consts::FRAC_PI_2)] {
+            let cam = Camera { yaw, pitch, distance: 100.0, ..Default::default() };
+            for (action, dyaw, dpitch) in [("left", step, 0.0), ("right", -step, 0.0), ("up", 0.0, step), ("down", 0.0, -step)] {
+                // Up from a view this steep goes over the top; that turn is not what this test is about.
+                if action == "up" && pitch + step > std::f64::consts::FRAC_PI_2 {
+                    continue;
+                }
+                let result = s.execute("view.navigate", &json!({"camera": cam, "action": action, "degrees": 15})).unwrap();
+                let to: Camera = serde_json::from_value(result["camera"].clone()).unwrap();
+                assert!(close(to.yaw, yaw + dyaw), "{action} from ({yaw}, {pitch}): yaw {} wanted {}", to.yaw, yaw + dyaw);
+                assert!((to.pitch - (pitch + dpitch)).abs() < 1e-6, "{action} from ({yaw}, {pitch}): pitch {} wanted {}", to.pitch, pitch + dpitch);
+                assert_eq!((to.target, to.distance, to.roll), (cam.target, cam.distance, 0.0));
+            }
+        }
+    }
+
     /// #10091: a turn asked to frame the model reports `fit`, as home does; a motion can't.
     #[test]
     fn a_turn_with_fit_asks_the_window_to_frame_the_model() {
@@ -1231,8 +1269,8 @@ mod tests {
     }
 
     /// #21480: a direction chosen on a navigator turns the view the shortest way, so how the
-    /// screen is turned carries over. A direction along an axis squares up; a slanted one keeps
-    /// the exact tilt. The issue's case: from Front rolled 90°, Top keeps world X where it was.
+    /// screen is turned carries over. A direction along an axis squares up; from a rolled view a
+    /// slanted one keeps the exact tilt. The issue's case: from Front rolled 90°, Top keeps world X where it was.
     #[test]
     fn a_chosen_direction_turns_the_view_the_shortest_way() {
         use std::f64::consts::{FRAC_PI_2, PI};
@@ -1274,7 +1312,8 @@ mod tests {
             ] {
                 let mut s = Session::default();
                 let before = s.doc.to_json();
-                let cam = Camera { up, yaw, pitch, roll, target: Vec3::new(10.0, 20.0, 30.0), distance: 123.0, fov: 0.6 };
+                // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
+                let cam = Camera { up, yaw, pitch, roll, target: Vec3::new(10.0, 20.0, 30.0), distance: 123.0, fov: 0.6, frame: None };
                 let (right, screen_up, back) = cam.basis();
                 for fit in [false, true] {
                     let result = s.execute("view.navigate", &json!({"camera":cam,"action":"turn_around","fit":fit})).unwrap();

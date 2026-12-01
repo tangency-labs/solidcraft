@@ -56,6 +56,14 @@ pub fn install() {
     }
 }
 
+/// The graphics start-up test's child (`gpu_probe`): a driver crash in it ends it at once, without
+/// the system's "has stopped working" dialog, which would keep it open until its time is up.
+pub fn quiet_child() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode};
+    // SAFETY: sets this process's error mode; no pointers.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) };
+}
+
 /// Put the filter back on top: a DLL loaded since (a graphics driver) may have set its own,
 /// which is then called after ours.
 pub fn reinstall() {
