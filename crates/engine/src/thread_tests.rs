@@ -974,6 +974,139 @@ fn a_thread_on_a_boss_never_cuts_into_the_plate_below() {
     }
 }
 
+/// #24989: a pick on a rim of a boss's cylindrical face lies on the cylinder and on the face
+/// beside it (the top, the chamfer, or the body under the boss). The boss is the only cylinder
+/// that touches the pick, so it is the face meant, on a body of any height. The pick was refused
+/// with "no cylindrical face there to thread" when the boss stood on a bigger body.
+///
+/// A Ø1 × 0.5 boss on the axis stands on a Ø6 cylinder or on a cone from Ø6 to Ø1, H tall, or on
+/// nothing; its top edge is plain or chamfered. Each pick at (0, −0.5, z) is on the boss's
+/// cylinder: x² + y² = 0.25 = r², with z inside the face's extent H..H + h. The face's top h is
+/// 0.5 when plain and 0.5 less the chamfer when chamfered. The face found there is the boss's
+/// cylinder over exactly that extent, and the thread is the one a mid-face pick builds. The body
+/// before the thread: π·3²·H (or the cone's π·H·(3² + 3·0.5 + 0.5²)/3), plus the boss's π·0.5²·0.5,
+/// less the chamfer's ring of section c²/2 about the radius 0.5 − c/3 (Pappus).
+#[test]
+fn a_pick_on_a_rim_of_a_boss_threads_the_boss_at_every_size() {
+    #[derive(Clone, Copy, Debug)]
+    enum Base {
+        None,
+        Cylinder,
+        Cone,
+    }
+    let part = |base: Base, h: f64, chamfer: f64| {
+        let mut s = Session::default();
+        let boss_base = match base {
+            Base::None => 0.0,
+            Base::Cylinder | Base::Cone => h,
+        };
+        match base {
+            Base::None => {}
+            Base::Cylinder => {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"radius": 3, "height": h, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}),
+                );
+            }
+            Base::Cone => {
+                run(
+                    &mut s,
+                    "solid.cone",
+                    json!({"radius": 3, "top_radius": 0.5, "height": h, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}),
+                );
+            }
+        }
+        let boss = match base {
+            Base::None => json!({"radius": 0.5, "height": 0.5, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}),
+            Base::Cylinder | Base::Cone => {
+                json!({"radius": 0.5, "height": 0.5, "base": [0, 0, h], "axis": "Z", "operation": "join", "targets": ["Part"]})
+            }
+        };
+        run(&mut s, "solid.cylinder", boss);
+        if chamfer > 0.0 {
+            run(&mut s, "solid.chamfer", json!({"edges": [[0, -0.5, boss_base + 0.5]], "distance": chamfer}));
+        }
+        let under = match base {
+            Base::None => 0.0,
+            Base::Cylinder => PI * 9.0 * h,
+            Base::Cone => PI * h * (9.0 + 1.5 + 0.25) / 3.0,
+        };
+        let want = under + PI * 0.25 * 0.5 - 2.0 * PI * (0.5 - chamfer / 3.0) * chamfer * chamfer / 2.0;
+        let got = exact_volume(&s, "Part");
+        assert!((got - want).abs() < want * 1e-9, "{base:?} {h} chamfer {chamfer}: {got} vs {want}");
+        (s, boss_base)
+    };
+    // The issue's own numbers: π·3²·10 + π·0.5²·0.5 = 283.136 mm³ before the thread.
+    let (base_case, _) = part(Base::Cylinder, 10.0, 0.0);
+    assert!((exact_volume(&base_case, "Part") - 283.136).abs() < 5e-4);
+
+    // (base, height, chamfer, the pick's height above the boss's base, what the pick is)
+    let mut rows = vec![(Base::None, 0.0, 0.0, 0.5, "top rim"), (Base::None, 0.0, 0.25, 0.25, "chamfer rim")];
+    for base in [Base::Cylinder, Base::Cone] {
+        for h in [10.0, 100.0, 1000.0] {
+            rows.push((base, h, 0.0, 0.5, "top rim"));
+            rows.push((base, h, 0.0, 0.0, "bottom rim"));
+            rows.push((base, h, 0.25, 0.25, "chamfer rim"));
+            rows.push((base, h, 0.25, 0.125, "mid-face"));
+        }
+    }
+    rows.push((Base::Cone, 10.0, 0.1, 0.25, "mid-face of a shorter chamfer"));
+    let mut refused = Vec::new();
+    for (base, h, chamfer, up, what) in rows {
+        let row = format!("{base:?} {h} tall, chamfer {chamfer}, {what}");
+        let (mut s, z0) = part(base, h, chamfer);
+        let top = 0.5 - chamfer;
+        let pick = Vec3::new(0.0, -0.5, z0 + up);
+        let mid = Vec3::new(0.0, -0.5, z0 + top / 2.0);
+        // The face at the pick is the boss's cylinder, over its whole extent z0..z0 + top.
+        let found = {
+            let st = s.model.state();
+            solidcraft_kernel::cylinder_face_at(&st.body("Part").unwrap().body, pick)
+        };
+        let Some(c) = found else {
+            refused.push(format!("{row}: no cylindrical face at {pick:?}"));
+            continue;
+        };
+        let at = |t: f64| c.axis_point.z + c.axis.z * t;
+        let (lo, hi) = (at(c.start).min(at(c.end)), at(c.start).max(at(c.end)));
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1.0 + b.abs());
+        assert!(near(c.radius, 0.5) && !c.internal, "{row}: {c:?}");
+        assert!(near(c.axis.z.abs(), 1.0) && near(c.axis_point.x, 0.0) && near(c.axis_point.y, 0.0), "{row}: {c:?}");
+        assert!(near(lo, z0) && near(hi, z0 + top), "{row}: the face runs {lo}..{hi}, not {z0}..{}: {c:?}", z0 + top);
+        // The thread from the pick is the one from the middle of the face.
+        let reply = match s.execute("solid.thread", &json!({"face": [pick.x, pick.y, pick.z], "designation": "M1x0.25"})) {
+            Ok(v) => v,
+            Err(e) => {
+                refused.push(format!("{row}: {e}"));
+                continue;
+            }
+        };
+        let (mut at_mid, _) = part(base, h, chamfer);
+        let from_mid = run(&mut at_mid, "solid.thread", json!({"face": [mid.x, mid.y, mid.z], "designation": "M1x0.25"}));
+        let (a, b) = (thread_z(&reply), thread_z(&from_mid));
+        assert!(near(a.0, b.0) && near(a.1, b.1), "{row}: the thread runs {a:?}, from mid-face {b:?}");
+        assert!(a.0 >= z0 - 1e-9 && a.1 <= z0 + 0.5 + 1e-9, "{row}: the thread {a:?} leaves the boss");
+        assert_eq!(reply["thread"]["radius"], from_mid["thread"]["radius"], "{row}");
+        assert_eq!(reply["thread"]["internal"], json!(false), "{row}");
+    }
+    assert!(refused.is_empty(), "rim picks refused:\n{}", refused.join("\n"));
+
+    // The issue's script, modelled: the top rim (0, −0.5, 10.5) cuts the same groove as the middle
+    // of the face, which lies in the boss's outer ring: less than π (0.5² − r3²) 0.5, r3 the
+    // M1 × 0.25 root radius (d3 = d − 1.22687 P).
+    let cut = |z: f64| {
+        let (mut s, _) = part(Base::Cylinder, 10.0, 0.0);
+        run(&mut s, "solid.thread", json!({"face": [0, -0.5, z], "designation": "M1x0.25", "modeled": true}));
+        exact_volume(&s, "Part")
+    };
+    let (rim, mid) = (cut(10.5), cut(10.25));
+    let before = PI * 9.0 * 10.0 + PI * 0.25 * 0.5;
+    let r3 = (1.0 - 1.22687 * 0.25) / 2.0;
+    assert!((rim - mid).abs() < 1e-9 * before, "rim {rim} vs mid-face {mid}");
+    assert!(before - rim > 0.0 && before - rim < PI * (0.25 - r3 * r3) * 0.5, "the groove took {}", before - rim);
+}
+
 /// Rig 602: "from the end nearest the pick" took the head end for a pick a little above the
 /// middle. A thread of limited length starts at the face's only free end, wherever it is picked.
 #[test]

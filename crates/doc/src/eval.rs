@@ -24982,6 +24982,18 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
     }
 }
 
+/// The name of the face that face point `slot` of `kind` picks at `p` in `st`: for a face a
+/// Thread threads, the cylinder a pick on its rim lies on as well
+/// ([`crate::naming::cylinder_face_names_at`], #24989); for any other, the face holding `p`.
+fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> String {
+    let names = if kind.thread_face_slot(slot) {
+        crate::naming::cylinder_face_names_at(st, std::slice::from_ref(&p))
+    } else {
+        crate::naming::face_names_at(st, std::slice::from_ref(&p))
+    };
+    names.into_iter().next().unwrap_or_default()
+}
+
 /// The names of the faces a feature's face points lie on (empty where none), found in
 /// [`face_point_state`]. A To / From point is named after the nearest face over every body, the
 /// one `object_height` resolves it to, not the first body with a face within tolerance: a part
@@ -24994,6 +25006,7 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
 /// A Shaft Spline names each pick on the body whose round face of the pick's own kind lies there
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
+/// A Thread names a pick on a rim after the cylinder it lies on ([`slot_face_name`]).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
     if let FeatureKind::TransformFace { body, face, .. } = kind {
         let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -25054,7 +25067,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             } else {
                 st
             };
-            names.push(crate::naming::face_names_at(input, std::slice::from_ref(point)).pop().unwrap_or_default());
+            names.push(slot_face_name(kind, slot, input, *point));
         }
         return Ok(names);
     }
@@ -25069,12 +25082,13 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         return Ok(on_named
             .into_iter()
             .zip(&pts)
-            .map(|(name, p)| {
+            .enumerate()
+            .map(|(slot, (name, p))| {
                 if !name.is_empty() {
                     return name;
                 }
-                let name = crate::naming::face_names_at(&own, std::slice::from_ref(p)).pop().unwrap_or_default();
-                if name.is_empty() { crate::naming::face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default() } else { name }
+                let name = slot_face_name(kind, slot, &own, *p);
+                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
             })
             .collect());
     }
