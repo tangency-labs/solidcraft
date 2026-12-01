@@ -2572,13 +2572,15 @@ impl OffsetExecutive {
             // bend thickened to its axis or past it, a half sphere to its centre) has no
             // offset edge to rule that edge's side wall to, and no neighbour to mate across
             // it there: the thickened sheet would be left open along it. Refused for its
-            // cause, as an unbridged collapsed face is in `do_extended_offset`.
+            // cause, as an unbridged collapsed face is in `do_extended_offset`. The distance
+            // it names is the one asked for: negative, as this is an inset, where the
+            // executive holds its size.
             if self.create_offset_solid() && face_has_lamina_edge(original, id)? {
                 return Err(collapses(
                     kernel,
                     original,
                     id,
-                    self.offset_distance(),
+                    -self.offset_distance(),
                     Some(displacement),
                 ));
             }

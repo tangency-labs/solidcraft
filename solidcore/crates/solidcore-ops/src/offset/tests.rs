@@ -2739,7 +2739,11 @@ fn a_bent_sheet_thickened_past_its_bend_is_refused_naming_the_radius() {
                 why: crate::OffsetRefusal::Collapses { distance, radius },
             }) => {
                 assert_eq!(f, bend, "by {t}");
-                assert!((distance.abs() - t).abs() < 1e-12, "by {t}: {distance}");
+                assert_eq!(
+                    distance,
+                    BENT_INSIDE * t,
+                    "by {t}: the distance as asked for"
+                );
                 assert!((radius - 2.0).abs() < 1e-9, "by {t}: {radius}");
             }
             other => panic!("by {t}: {other:?}"),
@@ -2801,7 +2805,11 @@ fn a_hemisphere_thickened_to_its_centre_is_refused_naming_the_radius() {
             face: Some(0),
             why: crate::OffsetRefusal::Collapses { distance, radius },
         }) => {
-            assert!((distance.abs() - 5.0).abs() < 1e-12, "{distance}");
+            assert_eq!(
+                distance,
+                HALF_SPHERE_INSIDE * 5.0,
+                "the distance as asked for"
+            );
             assert!((radius - 5.0).abs() < 1e-9, "{radius}");
         }
         other => panic!("{other:?}"),
