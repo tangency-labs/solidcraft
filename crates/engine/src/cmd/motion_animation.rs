@@ -531,7 +531,7 @@ fn advance_frame(
     match motion {
         Motion::None => {}
         Motion::Drive(given, plan) => {
-            let want = plan(t, k, n);
+            let want = plan(t, k, n)?;
             let (r, _) = drive_with_contact(t, &want, given)?;
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {
                 *stop = Some((k, r["stopped_by_loop"].as_object().cloned(), r["stopped_by_contact"].as_object().cloned()));
