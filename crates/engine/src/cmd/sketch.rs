@@ -48,7 +48,7 @@ use drag::drag_entity;
 /// The `connect` parameter every drawing command takes (see `connect_points_except`).
 macro_rules! connect_doc {
     () => {
-        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is made coincident with it)"
+        "; connect?: bool (default true: a new point landing exactly on an existing point, the origin too, is joined to it: merged into it when neither point is special (the origin, linked, fixed, placed by or named in expressions, owned by a pattern or offset), otherwise made coincident with it; a point placed by expressions is not joined; `sketch.point` with an `id` keeps its point and makes it coincident)"
     };
 }
 
@@ -995,6 +995,13 @@ fn connect_points_remapping(sk: &mut Sketch, first: usize, p: &Value, remap: &mu
 /// which are not joined again, to that point or to another at the same place. Any caller-owned
 /// point indices in `remap` are updated whenever a merged point is removed.
 fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
+    connect_points_keeping(sk, first, p, joined, &[], remap)
+}
+
+/// [`connect_points_except`], where the new points `keep` are never merged away: each gets a
+/// coincident constraint instead, so a point made with an id the caller asked for keeps that
+/// id (#24863).
+fn connect_points_keeping(sk: &mut Sketch, first: usize, p: &Value, joined: &[usize], keep: &[usize], remap: &mut [usize]) -> Result<Vec<String>> {
     if !bool_(p, "connect").unwrap_or(true) {
         return Ok(Vec::new());
     }
@@ -1018,7 +1025,7 @@ fn connect_points_except(sk: &mut Sketch, first: usize, p: &Value, joined: &[usi
     ties.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut cons = Vec::new();
     for (o, q) in ties {
-        if let Some(survive_after) = merge_points(sk, o, q) {
+        if let Some(survive_after) = if keep.contains(&q) { None } else { merge_points(sk, o, q) } {
             for idx in remap.iter_mut() {
                 if *idx == q {
                     *idx = survive_after;
@@ -3225,7 +3232,9 @@ fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
             None => sk.add_point(req_vec2(cmd, p, "point")?, id.as_deref())?,
         };
         let mut tracked = [i];
-        let cons = connect_points_remapping(sk, i, p, &mut tracked)?;
+        // A point given an id keeps it: merged into the point it lands on, the id would be gone.
+        let keep: &[usize] = if id.is_some() { &[i] } else { &[] };
+        let cons = connect_points_keeping(sk, i, p, &[], keep, &mut tracked)?;
         Ok((sk.points.get(tracked[0]).map(|q| q.id.clone()).unwrap_or_default(), cons))
     })?;
     point_reply(pid, cons, info)
