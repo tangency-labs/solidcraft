@@ -263,18 +263,6 @@ crate::dialog_descriptor::dialog_descriptors! {
             Sketch,
             ScaleInk { strokes: Vec<Value>, factor: String },
             EditInk(crate::brush_3d::EditStroke),
-            /// One face-edit window for offset, translation and rotation. It dispatches to the
-            /// existing Offset Face or Transform Face feature commands.
-            MoveFace {
-                mode: usize,
-                distance: String,
-                translate: [String; 3],
-                axis: usize,
-                custom_axis: [String; 3],
-                angle: String,
-                explicit_pivot: bool,
-                origin: [String; 3],
-            },
             Extrude {
                 distance: String,
                 direction: usize,
@@ -1458,7 +1446,6 @@ impl Dialog {
                 ]
             }),
             "solid.move" => Dialog::new(crate::dialogs_move::kind(0, &s.doc), crate::dialogs_move::inputs(0)),
-            "solid.move_face" => transform_face::start_move(s),
             "solid.transform_face" => transform_face::start(s),
             "solid.hole" => Dialog::new(hole_defaults(s), single_hole_inputs()),
             "solid.box" => Dialog::new(
@@ -1922,7 +1909,6 @@ impl Dialog {
                 | Kind::Scale { .. }
                 | Kind::OffsetFaces { .. }
                 | Kind::TransformFace { .. }
-                | Kind::MoveFace { .. }
                 | Kind::PatternRect { .. }
                 | Kind::PatternCirc { .. }
                 | Kind::Loft { .. }
@@ -3755,7 +3741,6 @@ fn title(k: &Kind) -> &'static str {
         Kind::Loft { .. } => "LOFT",
         Kind::Sweep { .. } => "SWEEP",
         Kind::Move { .. } => "MOVE",
-        Kind::MoveFace { .. } => "cmd.solid_move_face",
         Kind::TransformFace { .. } => "cmd.solid_transform_face",
         Kind::Hole { .. } => "HOLE",
         Kind::Primitive { cmd, .. } => match *cmd {
@@ -6139,7 +6124,6 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Scale { .. }
             | Kind::OffsetFaces { .. }
             | Kind::TransformFace { .. }
-            | Kind::MoveFace { .. }
             | Kind::Stock { .. }
             | Kind::Pipe { .. }
             | Kind::Emboss { .. }
@@ -8525,31 +8509,6 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 None => p["about"] = json!("centre"),
             }
             ("solid.scale", p)
-        }
-        Kind::MoveFace { mode, distance, translate, axis, custom_axis, angle, explicit_pivot, origin } => {
-            let [pick @ Sel::Face { body, index, .. }] = sels(d, 0) else {
-                return Err("select one face first".into());
-            };
-            if *mode == 0 {
-                let state = crate::open_meshing::session_world(s);
-                let owner = state.body(body).ok_or("select a face first")?;
-                let face = solidcraft_engine::doc::naming::face_names(owner)
-                    .get(*index)
-                    .filter(|name| !name.is_empty())
-                    .cloned()
-                    .ok_or_else(|| solidcraft_engine::doc::DocError::reselect("face").to_string())?;
-                ("solid.offset_face", with_single_body(json!({"faces": [face], "distance": distance.trim()}), sels(d, 0)))
-            } else {
-                let at = transform_face::pick_point(s, pick).ok_or_else(|| tr!("ui.transform_face.pick_interior").to_owned())?;
-                let zero = std::array::from_fn(|_| "0 mm".to_string());
-                let move_by = if *mode == 2 { &zero } else { translate };
-                let turn = if *mode == 1 { "0 deg" } else { angle.as_str() };
-                let pivot = explicit_pivot.then_some(origin);
-                let mut p = transform_face::motion(s, move_by, *axis, custom_axis, turn, pivot)?;
-                p["face"] = pt(at);
-                p["body"] = json!(body);
-                ("solid.transform_face", p)
-            }
         }
         Kind::OffsetFaces { .. } => {
             need(0, "faces")?;
