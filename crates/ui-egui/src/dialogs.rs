@@ -811,6 +811,11 @@ pub struct Dialog {
     /// An extrude Press Pull opened with nothing selected: its first pick may be a curved face or
     /// an edge, which reopens Press Pull on it (an offset or a fillet).
     pub press_pull: bool,
+    /// Offset, translate or rotate when starting Move Face.
+    pub(crate) face_move_mode: usize,
+    /// World X, Y or Z for translation and rotation.
+    pub(crate) face_move_axis: usize,
+    pub(crate) face_move_angle: String,
     /// The operation the window chooses by itself (#6901).
     pub op_auto: crate::op_auto::OpAuto,
     /// Plane, Axis or Point standing in for the method its picks call for: this dialog is that
@@ -1133,6 +1138,7 @@ impl Dialog {
     /// taken yet beyond the inputs' own, no error, and not standing in for Plane, Axis or Point.
     pub(crate) fn new(kind: Kind, inputs: Vec<SelInput>) -> Dialog {
         let chain_applied = matches!(kind, Kind::Fillet { chain: true, .. });
+        let preview_enabled = !matches!(kind, Kind::OffsetFaces { .. });
         Dialog {
             kind,
             inputs,
@@ -1151,7 +1157,7 @@ impl Dialog {
             confirm: false,
             collapsed: false,
             reset_scroll: true,
-            preview_enabled: true,
+            preview_enabled,
             repeat_after_apply: false,
             extra: serde_json::Map::new(),
             refused: None,
@@ -1164,6 +1170,9 @@ impl Dialog {
             list_hover: None,
             shell_chain: Default::default(),
             press_pull: false,
+            face_move_mode: 0,
+            face_move_axis: 0,
+            face_move_angle: "5 deg".into(),
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
@@ -1999,6 +2008,7 @@ impl Dialog {
             Kind::AnglePlane { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::Scale { per_axis: true, .. } => return None,
             Kind::Scale { factor, .. } => ("Scale", ValueKind::Unitless, factor),
+            Kind::OffsetFaces { .. } if self.face_move_mode == 2 => ("Angle", ValueKind::Angle, &mut self.face_move_angle),
             Kind::OffsetFaces { distance } => ("Distance", ValueKind::Length, distance),
             Kind::Sheet(k) => return k.primary(&self.inputs),
             Kind::Surface(k) => return k.primary(),
@@ -2006,6 +2016,15 @@ impl Dialog {
             Kind::SketchModify(k) => return k.primary(move_field),
             _ => return None,
         })
+    }
+
+    /// World-space axis chosen by Move Face's translate/rotate control.
+    pub(crate) fn face_move_direction(&self) -> Vec3 {
+        match self.face_move_axis {
+            1 => Vec3::Y,
+            2 => Vec3::Z,
+            _ => Vec3::X,
+        }
     }
 
     pub fn wants_picks(&self) -> bool {
@@ -5633,6 +5652,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(_) => crate::dialogs_save_mesh::ready(&d.inputs),
+        // Without the exact preview, Move Face draws its target in the viewport and validates
+        // only the selected planar reference and the value that this mode consumes.
+        Kind::OffsetFaces { distance } if !d.preview_enabled => {
+            let picks = sels(&d, 0);
+            if d.face_move_mode == 2 {
+                picks.len() == 1 && !d.face_move_angle.trim().is_empty()
+            } else {
+                !picks.is_empty() && (d.face_move_mode == 0 || picks.len() == 1) && !distance.trim().is_empty()
+            }
+        }
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A drawing whose Resolution was just changed is being measured again, and the Simplify
@@ -8510,7 +8539,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             }
             ("solid.scale", p)
         }
-        Kind::OffsetFaces { .. } => {
+        Kind::OffsetFaces { distance } => {
             need(0, "faces")?;
             // A curved face's viewport hit lies on a display triangle. Keep the selected
             // topology identity instead of asking that approximate point to pick a face again.
@@ -8524,7 +8553,43 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 })
                 .collect();
             let faces = faces.ok_or("select faces first")?;
-            ("solid.offset_face", with_single_body(json!({"faces": faces}), sels(d, 0)))
+            let mut params = with_single_body(json!({"faces": faces}), sels(d, 0));
+            if d.face_move_mode != 0 && d.editing.is_none() {
+                let [Sel::Face { body, index, point }] = sels(d, 0) else {
+                    return Err(tr!("ui.face_move_one_plane").into());
+                };
+                let plane = state.body(body).and_then(|b| b.body.planar_face(*index))
+                    .ok_or_else(|| tr!("ui.face_move_one_plane").to_owned())?;
+                let normal = plane.normal();
+                let axis = d.face_move_direction();
+                let along_normal = axis.dot(normal);
+                if d.face_move_mode == 1 {
+                    if along_normal.abs() < 1e-9 {
+                        return Err(tr!("ui.face_move_parallel_translation").into());
+                    }
+                    // Moving the support plane by a vector changes its signed normal distance
+                    // by the projection of that vector. The neighbouring faces trim to it.
+                    let dist = if along_normal == 1.0 {
+                        distance.clone()
+                    } else {
+                        crate::length_input::no_definition(distance, tr!("ui.face_move_distance"))?;
+                        format!("({distance}) * {along_normal:.15}")
+                    };
+                    params["distance"] = json!(dist);
+                    return Ok(vec![("solid.offset_face".into(), params)]);
+                }
+                if along_normal.abs() > 1e-9 {
+                    return Err(tr!("ui.face_move_parallel_rotation").into());
+                }
+                // The intersection of the selected face and this neutral plane is the
+                // requested axis. The exact planar draft uses that line as its hinge.
+                let hinge = *point - normal * (*point - plane.origin).dot(normal);
+                let neutral_normal = axis.cross(normal);
+                params["neutral"] = json!({"origin": pt(hinge), "normal": pt(neutral_normal)});
+                params["angle"] = json!(d.face_move_angle.trim());
+                return Ok(vec![("solid.draft".into(), params)]);
+            }
+            ("solid.offset_face", params)
         }
         Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
             let [pick @ Sel::Face { body, .. }] = sels(d, 0) else { return Err("select a face first".into()) };
