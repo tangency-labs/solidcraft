@@ -49,13 +49,15 @@
 use super::{
     along_line, edge_nurbs, exact_class, interval_maximum, mean_value, plan_of, plane_trace,
     point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact, Implicit, Ivl, PieceBound,
-    Plan, Slack, Trace, LOCAL_OP,
+    Plan, Slack, Trace,
 };
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::{edge, Brep, EdgeuseId};
+
+const OP: &str = "offset::offset_executive::reach::opening_crossing";
 
 /// A line of the wall's offset through an edge point, from the point and the edge's tangent.
 type Line<'a> = Box<dyn Fn(Dv, Dv) -> Option<Trace> + 'a>;
@@ -271,7 +273,7 @@ pub fn opening_crossing(
         Exact::Quadric(_) | Exact::Net(_) | Exact::Torus(_) => return Ok(None),
     };
     let f = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-        k.check_cancelled(LOCAL_OP)?;
+        k.check_cancelled(OP)?;
         Ok(piece(over, mid, dt, &*trace, &target, &into, tolerance))
     };
     Ok(

@@ -2131,8 +2131,9 @@ impl OffsetExecutive {
                 // and ends on no circle about the point. Its copy's edges are not the
                 // boundary of a cap (a wall mated to the dome near its pole leaves a small
                 // circle there, which is the wall's end).
-                let mut open = true;
-                for edgeuse in crate::topology::edge::edgeuses(original, *only, None, None)? {
+                let uses = crate::topology::edge::edgeuses(original, *only, None, None)?;
+                let mut open = !uses.is_empty();
+                for edgeuse in uses {
                     open &= eu::face(original, edgeuse)?
                         .is_some_and(|f| self.shell_faces().contains(&f));
                 }

@@ -920,7 +920,8 @@ impl OffsetExecutive {
     ///
     /// # Errors
     ///
-    /// Those of [`super::reach::opening_crossing`] and of the tangency test;
+    /// A cancellation or an unported step of [`super::reach::opening_crossing`] (any other
+    /// failure of it leaves its edge bridged); those of the tangency test;
     /// [`SolidError::NotFound`] for a dangling id.
     pub(super) fn record_open_face_crossings(
         &mut self,
@@ -976,8 +977,15 @@ impl OffsetExecutive {
                         let Some(moved) = face::surface(offset_brep, *offset)? else {
                             continue;
                         };
+                        // an edge whose decision fails is not decided: it keeps the
+                        // bridge, and the shell is refused for nothing the bridge needs
                         let reach =
-                            super::reach::opening_crossing(kernel, original, open_use, moved)?;
+                            match super::reach::opening_crossing(kernel, original, open_use, moved)
+                            {
+                                Ok(reach) => reach,
+                                Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                                Err(_) => None,
+                            };
                         if let Some(reach) = reach {
                             found.push((e, wall, reach));
                         }
