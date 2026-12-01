@@ -72,6 +72,9 @@ solidcraft-3dx-client = { path = "crates/threedx-client" }
 # `git subtree` at solidcore: that tree is the source of truth, and
 # .github/workflows/solidcore-mirror.yml pushes changes in it back to its own repository (#13153).
 solidcore = { path = "solidcore/crates/solidcore" }
+# Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
+# subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
+cad-values = { path = "solidcore/crates/cad-values" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
 # and the native body file. Vendored with solidcore, in the same subtree.
 solidcore-record = { path = "solidcore/crates/solidcore-record" }

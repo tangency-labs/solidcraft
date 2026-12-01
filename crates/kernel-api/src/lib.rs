@@ -22,11 +22,13 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+/// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
+/// (`docs/design/kernel-layer.md` §3, "The neutral crate").
+pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 /// The record, the exchange format a body crosses kernels in (`docs/design/kernel-layer.md` §3):
 /// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
 /// dependency of its own on the record's crate.
 pub use solidcore_record as record;
-pub use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 pub mod affine;
 pub mod cell_grid;
@@ -400,7 +402,7 @@ pub trait Backend: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn every_operation_has_its_own_name() {

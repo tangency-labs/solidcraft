@@ -1,8 +1,8 @@
 //! The body-making operations: primitives, extrude and revolve, booleans, blends and offsets
 //! ([`Modelling`]), with their inputs.
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
 use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SweepOptions};

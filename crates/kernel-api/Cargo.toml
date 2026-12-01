@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# The kernel-neutral values (points, planes, profiles), which belong to no kernel (docs/design/kernel-layer.md §3).
+cad-values = { workspace = true }
 # The record's data types only (points, planes, regions, the body record and its history): the body format.
 solidcore-record = { workspace = true }
 serde = { workspace = true }

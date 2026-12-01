@@ -436,6 +436,46 @@ Each conversion is counted per call site, so the rig shows what each stage still
 - **The rule for new code:** if it needs a body's insides, it goes in the kernel. If it is maths on
   plain values, it goes in the neutral crate.
 
+#### The neutral crate: `cad-values` (amendment, 2026-12-01)
+
+The neutral crate is `cad-values`, at `solidcore/crates/cad-values`. Why there, and what it holds:
+
+- **It sits in the solidcore subtree only so the mirror stays whole.** solidcore's own repository
+  builds on its own (`.github/workflows/solidcore-mirror.yml`), and solidcore-record must name the
+  same types, so the crate lives where both trees see it. It belongs to no kernel: it depends on
+  serde alone, names no solidcore crate, and its name says nothing about solidcore. A build with
+  the solidcore crates removed keeps it, as it keeps serde.
+- **It holds plain values and computes nothing.** Like the record, it has clippy's
+  `disallowed-methods` ban on square roots, trigonometry and the rest. A function that measures
+  or builds goes in a kernel; maths on plain values that several kernels would share is a later
+  decision, and until then stays solidcore's.
+- **solidcore-record re-exports it under the record's own paths.** `solidcore_record::Vec3` and
+  `cad_values::Vec3` are one type, so no caller changes when a type moves, and nothing converts.
+
+What moves, one landable pull request each, with no path change for any caller:
+
+1. **Values.** `Vec2`, `Vec3`, `Plane`, `Seg2`, `Loop2`, `Region2` and the Bézier limits. The
+   operation metadata on profiles (`BoundaryLoop`, `InputBoundary`, `RegionWithHistory`,
+   `line_family`) stays in the record for now.
+2. **kernel-api names the values from `cad-values`.** Its `pub use` of the value types comes from
+   the neutral crate. App crates that use only values (the shared display crates, layer-0 crates
+   that cannot depend on kernel-api) depend on `cad-values` instead of solidcore-record, and their
+   lines in `xtask/kernel-coupling.txt` fall.
+3. **Per-feature data.** The plain data kernel-api's operation families take and give: frame
+   stock, sheet development, cell grids, tube copes, shaft splines, hole stacks, projections and
+   outlines, curve-query answers, round-face ends, hatch line families, the mesh shape. One module
+   per pull request, re-exported by the record.
+4. **The exchange record's schema.** The body record (`brep`: `Brep`, `Surface`, `Curve`,
+   `Curve2`, the history records) is exact data with no kernel inside (§3, "The record as the
+   exchange format"), so its types move too. solidcore-record keeps what is solidcore's about it:
+   structural validation, the native body file and the STEP model and parser. A schema change is
+   still made in the solidcore tree, and still updates every adapter (as above).
+5. **kernel-api drops solidcore-record.** Its only geometry dependency is `cad-values`, and a
+   `cargo xtask layers` rule keeps it that way: kernel-api may depend on no `solidcore*` crate.
+
+Steps 1 and 2 change no type and no behaviour, so they need no rig or ladder run (gates: the
+naming corpus on solidcore and through the loopback, the app tests of the crates touched).
+
 ### The acceptance test
 
 A build with solidcore removed, and a stub kernel in its place, compiles and runs the app's
