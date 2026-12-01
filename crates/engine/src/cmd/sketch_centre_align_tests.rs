@@ -3,8 +3,9 @@
 //! engine already accepts centre refs (`c1.center`) and midpoint refs, so these pin the
 //! acceptance criteria the reporter's manual tool path needed.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 
 use crate::Session;
 

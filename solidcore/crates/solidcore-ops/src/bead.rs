@@ -1,13 +1,14 @@
-//! Beads laid along joints, each a body of its own (#15130): the bead an application's welds,
-//! sealant and glue share. The kernel builds them ([`beads_apart`]); ops picks the joints'
+//! Beads laid along joints, a body of their own per part (#15130): the bead an application's
+//! welds, sealant and glue share. The kernel builds them through its one entry point
+//! ([`bead_body`]), which picks the build from the geometry (the exact planar bead for a
+//! straight edge between two planes, the foot blend otherwise); ops picks the joints'
 //! entities, makes one kernel call per body, on a copy of it, and gives the refusals as
 //! [`Error`]s. The parts are never changed or merged into.
 //!
-//! So far a joint is a straight edge between two planes in an inside corner of one body, sized
-//! by its two legs, on a solid or a sheet; one sagitta gives every bead of a call its profile
-//! (one call, one weld).
+//! A joint is an edge of one body, sized by its two legs, on a solid or a sheet; one sagitta
+//! gives every bead of a call its profile (one call, one weld).
 
-use solidcore::blend::weld_bead::beads_apart;
+use solidcore::blend::weld_bead::{bead_body, BeadEnd};
 use solidcore::error::{FitMeasure, TargetEdge};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::{Brep, Kernel, SolidError};
@@ -21,8 +22,7 @@ use crate::{Error, FitKind, Result};
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Joint {
-    /// Edge `edge` (its index in the body's native edge list) of `bodies[body]`: straight,
-    /// between two planes, in an inside corner. The bead lies between the two faces `faces`
+    /// Edge `edge` (its index in the body's native edge list) of `bodies[body]`. The bead lies between the two faces `faces`
     /// (their indices in the body's native face list, two different faces of the edge) when
     /// given, else between the edge's two faces, in the angle under 180 degrees between them
     /// (on a sheet as on a solid). `legs` run from the edge to the bead's toes, the first
@@ -41,8 +41,9 @@ pub enum Joint {
     },
 }
 
-/// The beads along `joints`, one body each in the order of `joints`, every one with the
-/// profile `sagitta` (the arc's height over the chord between the toes: `> 0` convex, `< 0`
+/// The beads along `joints`, one body per body that has joints, in the order of `bodies`
+/// (beads that meet at a vertex joined there, the others lumps of that body), every one with
+/// the profile `sagitta` (the arc's height over the chord between the toes: `> 0` convex, `< 0`
 /// concave, `0` flat). The beads are built on a copy of each body, so `bodies` are left as they
 /// were, their proofs and caches included, whether the beads are built or refused. Each body
 /// is a distinct body; the joints refer to them by index.
@@ -56,9 +57,10 @@ pub enum Joint {
 /// magnitude: the smallest over all the joints of the call, `at` the middle of the edge that
 /// sets it, so a retry at it builds on every joint); [`Error::NoRoom`] where no leg builds
 /// (none at or above the body's resolution, eight times its tolerance);
-/// [`Error::BlendFailed`] with the kernel's statement for joints it does not build yet (two
-/// beads meeting at a vertex, an edge not straight between two planes, an obtuse toe) and a
-/// leg below the body's resolution; [`Error::Refused`] for an edge listed twice, `faces` that
+/// [`Error::BlendFailed`] with the kernel's statement for joints it does not build yet (a
+/// corner of beads it does not join yet, a sagitta whose bound it does not prove on a face)
+/// and a leg below the body's resolution; [`Error::BlendNotCertified`] for a foot blend bead
+/// not certified within its tolerance; [`Error::Refused`] for an edge listed twice, `faces` that
 /// are not two different faces of the edge, no `faces` on an edge with more than two, an edge
 /// not in an inside corner between its two faces and another face standing in their corner;
 /// the kernel's other errors.
@@ -76,7 +78,7 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
             return Err(Error::Argument);
         }
     }
-    let mut made: Vec<(usize, Body)> = Vec::with_capacity(joints.len());
+    let mut made: Vec<Body> = Vec::with_capacity(bodies.len());
     // a sagitta too large is refused with the smallest fit over every body's joints, so a
     // retry at it builds on all of them
     let mut sagitta_refusal: Option<(f64, Error)> = None;
@@ -91,7 +93,7 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
             continue;
         }
         match measure_body("beads", body, |k, b| on_body(k, b, &on, sagitta))? {
-            Ok(beads) => made.extend(on.iter().map(|(j, _)| *j).zip(beads)),
+            Ok(bead) => made.push(bead),
             Err(e) => {
                 let Error::TooLarge {
                     size,
@@ -113,17 +115,16 @@ pub fn beads(bodies: &[&Body], joints: &[Joint], sagitta: f64) -> Result<Vec<Bod
     if let Some((_, e)) = sagitta_refusal {
         return Err(e);
     }
-    made.sort_by_key(|(j, _)| *j);
-    Ok(made.into_iter().map(|(_, bead)| bead).collect())
+    Ok(made)
 }
 
-/// The beads along `on` (each joint with its place in the call), all on `b`.
+/// The beads along `on` (each joint with its place in the call), all on `b`, in one body.
 fn on_body(
     k: &mut Kernel,
     b: &mut Brep,
     on: &[(usize, Joint)],
     sagitta: f64,
-) -> solidcore::Result<Result<Vec<Body>>> {
+) -> solidcore::Result<Result<Body>> {
     let (mut edges, mut sizes, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     for &(
         _,
@@ -145,18 +146,13 @@ fn on_body(
             None => None,
         });
     }
-    let beads = match beads_apart(k, b, &edges, &sizes, sagitta, &pairs) {
-        Ok(beads) => beads,
+    let square = [BeadEnd::Square; 2];
+    let bead = match bead_body(k, b, &edges, &sizes, sagitta, &pairs, &[], square) {
+        Ok(bead) => bead,
         Err(e) => return refused(k, b, e).map(Err),
     };
-    let mut out = Vec::with_capacity(beads.len());
-    for bead in beads {
-        match finish_under(k, bead, Expect::SOLID, Contract::Closed)? {
-            Ok((bead, proof)) => out.push(Body::held(bead, proof)),
-            Err(e) => return Ok(Err(e)),
-        }
-    }
-    Ok(Ok(out))
+    Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
+        .map(|(bead, proof)| Body::held(bead, proof)))
 }
 
 /// The kernel's refusal `e` of the beads on `b` as ops': a leg or a sagitta too large with

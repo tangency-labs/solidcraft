@@ -33,6 +33,9 @@ pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
 }
 
 fn primitive(p: &Primitive) -> Result<Body> {
+    if let Some(held) = super::held_kernel::run(OpKind::of_primitive(p).name(), |k| k.primitive(p)) {
+        return Ok(Body::held(held));
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::of_primitive(p), &[], |k, _| k.primitive(p).map(Some)) {
         let named =
@@ -200,6 +203,9 @@ fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: 
 /// everything or an intersection of disjoint bodies. The result carries its exact history
 /// ([`Body::history`]) over the operands `[a, b]` where the kernel reports it.
 pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    if let Some(made) = held_boolean(a, b, op) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Boolean, &[a, b], |k, f| match f {
         [fa, fb] => k.boolean(fa, fb, op),
@@ -210,6 +216,25 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     match which(OpKind::Boolean) {
         Which::Solidcore => Solidcore.boolean(a, b, op),
     }
+}
+
+/// The boolean of two bodies the registered kernel holds ([`super::held_kernel`]), made by that
+/// kernel and held by it, with its history renumbered and checked over `[a, b]`. `None` when no
+/// kernel is registered, it does not hold both bodies, or it does not take the boolean: solidcore
+/// runs it then.
+fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
+    let (ha, hb) = (a.held_body()?, b.held_body()?);
+    let made = super::held_kernel::run(OpKind::Boolean.name(), |k| {
+        let ours = |h: &dyn solidcraft_kernel_api::HeldBody| h.backend() == k.backend();
+        if ours(ha) && ours(hb) { k.boolean(ha, hb, op) } else { None }
+    })?;
+    let Some(made) = made else { return Some(Ok(None)) };
+    let body = Body::held(made);
+    Some(match body.kernel_history(Some(&[a, b])) {
+        Some(Ok(history)) => body.with_history(history, &[a, b]).map(Some),
+        Some(Err(e)) => Err(e),
+        None => Ok(Some(body)),
+    })
 }
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
@@ -565,6 +590,14 @@ pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
 pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)
+}
+
+/// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
+/// reaching the apex tangent to the plane through it parallel to `plane`.
+pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
+    match which(OpKind::Loft) {
+        Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
+    }
 }
 
 /// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
