@@ -138,8 +138,16 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             let dir = by_sketch.first().and_then(|(sk, ids)| solidcraft_engine::doc::sketch_hole_direction(&st, *sk, ids, flip));
             (at, normal.or(dir.map(|d| -d)))
         }
-        // A curved face offsets along its outward normal where it was picked.
-        Kind::OffsetFaces { .. } => (at, normal.or_else(|| solidcraft_engine::doc::hole_direction_at(&st, at, &[]).map(|d| -d))),
+        Kind::OffsetFaces { .. } if d.face_move_mode == 1 => {
+            let axis = d.face_move_direction();
+            (at, normal.filter(|n| axis.dot(*n).abs() >= 1e-9).map(|_| axis))
+        }
+        Kind::OffsetFaces { .. } if d.face_move_mode == 2 => (at, None),
+        // Read the outward normal of the picked body only, including its cylindrical faces.
+        Kind::OffsetFaces { .. } => {
+            let Sel::Face { body, .. } = first else { return None };
+            (at, normal.or_else(|| solidcraft_engine::doc::hole_direction_at(&st, at, std::slice::from_ref(body)).map(|d| -d)))
+        }
         // A section's distance runs against the plane's normal, into the part from a face.
         Kind::Section { .. } => (at, normal.map(|n| -n)),
         Kind::OffsetPlane { .. } => (at, normal),
@@ -669,6 +677,16 @@ fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation
     let (angle, (centre, axis)) = match &d.kind {
         Kind::Move { angle, .. } => (angle, crate::dialogs_move::rotation_axis(app, d)?),
         Kind::RotateMember(c) => (&c.angle, crate::dialogs_rotate_member::dial(app, &d.inputs)?),
+        Kind::OffsetFaces { .. } if d.face_move_mode == 2 => {
+            let [Sel::Face { body, index, point }] = d.inputs.first()?.items.as_slice() else { return None };
+            let (origin, normal) = crate::dialogs::planar_face(&app.session, body, *index)?;
+            let axis = d.face_move_direction();
+            if normal.dot(axis).abs() > 1e-9 {
+                return None;
+            }
+            let hinge = *point - normal * (*point - origin).dot(normal);
+            (&d.face_move_angle, (hinge, axis))
+        }
         _ => return None,
     };
     let angle = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite()).unwrap_or(0.0);
@@ -684,6 +702,7 @@ fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     let (angle, name) = match &mut d.kind {
         Kind::Move { angle, .. } => (angle, "move_rotate"),
         Kind::RotateMember(c) => (&mut c.angle, "rotate_member"),
+        Kind::OffsetFaces { .. } if d.face_move_mode == 2 => (&mut d.face_move_angle, "move_face_rotate"),
         _ => return None,
     };
     let before = angle.clone();
