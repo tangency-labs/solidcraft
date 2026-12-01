@@ -1,38 +1,137 @@
 {
   "en": {
     "cmd.component_warm_caches": "Warm Link Caches",
-    "help.component.warm_caches": "Recursively builds and stores up-to-date geometry and preview caches in linked design files, from leaf parts up through subassemblies, without altering design history."
+    "file_load.warming_caches": "Warming link caches",
+    "help.component.warm_caches": "Recursively builds and stores up-to-date geometry and preview caches in linked design files, from leaf parts up through subassemblies, without altering design history.",
+    "warm_caches.done": "Warmed {count} linked design cache(s).",
+    "warm_caches.done_none": "All linked design caches are already up to date.",
+    "warm_caches.done_warnings": "Warmed {cached} linked cache(s) ({errors} error(s)).",
+    "warm_caches.prompt_all_many": "This assembly has {total} linked designs without an up-to-date cache. Warm their caches now for faster future opens?",
+    "warm_caches.prompt_all_one": "This assembly has 1 linked design without an up-to-date cache. Warm its cache now for faster future opens?",
+    "warm_caches.prompt_not_now": "Not now",
+    "warm_caches.prompt_part_many": "{needs} of {total} linked designs need their cache updated. Warm their caches now?",
+    "warm_caches.prompt_part_one": "1 of {total} linked designs needs its cache updated. Warm its cache now?",
+    "warm_caches.prompt_title": "Warm Link Caches",
+    "warm_caches.prompt_warm": "Warm caches"
   },
   "ar": {
     "cmd.component_warm_caches": "تهيئة ذاكرة التخزين المؤقت للروابط",
-    "help.component.warm_caches": "يبني ويخزّن ذواكر التخزين المؤقت للهندسة والمعاينة بشكل متكرر في ملفات التصميم المرتبطة، من الأجزاء الطرفية صعودًا عبر التجميعات الفرعية، دون تغيير سجل التصميم."
+    "file_load.warming_caches": "جارٍ تهيئة ذاكرة التخزين المؤقت للروابط",
+    "help.component.warm_caches": "يبني ويخزّن ذواكر التخزين المؤقت للهندسة والمعاينة بشكل متكرر في ملفات التصميم المرتبطة، من الأجزاء الطرفية صعودًا عبر التجميعات الفرعية، دون تغيير سجل التصميم.",
+    "warm_caches.done": "تمت تهيئة ذاكرة التخزين المؤقت لـ {count} تصميم مرتبط.",
+    "warm_caches.done_none": "جميع ذواكر التخزين المؤقت للتصاميم المرتبطة محدثة بالفعل.",
+    "warm_caches.done_warnings": "تمت تهيئة {cached} ذاكرة تخزين مؤقت مرتبطة ({errors} أخطاء).",
+    "warm_caches.prompt_all_many": "يحتوي هذا التجميع على {total} تصاميم مرتبطة بدون ذاكرة تخزين مؤقت محدثة. هل تريد تهيئة ذواكر التخزين المؤقت لها الآن لتسريع الفتح مستقبلاً؟",
+    "warm_caches.prompt_all_one": "يحتوي هذا التجميع على تصميم مرتبط واحد بدون ذاكرة تخزين مؤقت محدثة. هل تريد تهيئة ذاكرة التخزين المؤقت له الآن لتسريع الفتح مستقبلاً؟",
+    "warm_caches.prompt_not_now": "ليس الآن",
+    "warm_caches.prompt_part_many": "{needs} من أصل {total} تصاميم مرتبطة تحتاج إلى تحديث ذاكرة التخزين المؤقت. هل تريد تهيئتها الآن؟",
+    "warm_caches.prompt_part_one": "تصميم مرتبط واحد من أصل {total} يحتاج إلى تحديث ذاكرة التخزين المؤقت. هل تريد تهيئته الآن؟",
+    "warm_caches.prompt_title": "تهيئة ذاكرة التخزين المؤقت للروابط",
+    "warm_caches.prompt_warm": "تهيئة الذاكرة المؤقتة"
   },
   "de": {
     "cmd.component_warm_caches": "Verknüpfungs-Caches aufwärmen",
-    "help.component.warm_caches": "Erstellt und speichert aktuelle Geometrie- und Vorschau-Caches rekursiv in verknüpften Konstruktionsdateien, von Einzelteilen bis hin zu Unterbaugruppen, ohne den Konstruktionsverlauf zu verändern."
+    "file_load.warming_caches": "Verknüpfungs-Caches werden aufgewärmt",
+    "help.component.warm_caches": "Erstellt und speichert aktuelle Geometrie- und Vorschau-Caches rekursiv in verknüpften Konstruktionsdateien, von Einzelteilen bis hin zu Unterbaugruppen, ohne den Konstruktionsverlauf zu verändern.",
+    "warm_caches.done": "{count} verknüpfte Design-Cache(s) aktualisiert.",
+    "warm_caches.done_none": "Alle verknüpften Design-Caches sind bereits aktuell.",
+    "warm_caches.done_warnings": "{cached} verknüpfte(r) Cache(s) aktualisiert ({errors} Fehler).",
+    "warm_caches.prompt_all_many": "Diese Baugruppe hat {total} verknüpfte Designs ohne aktuellen Cache. Caches jetzt für schnelleres Öffnen erstellen?",
+    "warm_caches.prompt_all_one": "Diese Baugruppe hat 1 verknüpftes Design ohne aktuellen Cache. Cache jetzt für schnelleres Öffnen erstellen?",
+    "warm_caches.prompt_not_now": "Nicht jetzt",
+    "warm_caches.prompt_part_many": "{needs} von {total} verknüpften Designs benötigen einen aktuellen Cache. Caches jetzt erstellen?",
+    "warm_caches.prompt_part_one": "1 von {total} verknüpften Designs benötigt einen aktuellen Cache. Cache jetzt erstellen?",
+    "warm_caches.prompt_title": "Verknüpfungs-Caches aufwärmen",
+    "warm_caches.prompt_warm": "Caches erstellen"
   },
   "fr": {
     "cmd.component_warm_caches": "Préchauffer les caches des liens",
-    "help.component.warm_caches": "Construit et enregistre de manière récursive les caches de géométrie et d'aperçu à jour dans les fichiers de conception liés, des pièces feuilles vers les sous-assemblages, sans modifier l'historique."
+    "file_load.warming_caches": "Mise en cache des fichiers liés",
+    "help.component.warm_caches": "Construit et enregistre de manière récursive les caches de géométrie et d'aperçu à jour dans les fichiers de conception liés, des pièces feuilles vers les sous-assemblages, sans modifier l'historique.",
+    "warm_caches.done": "{count} fichier(s) lié(s) mis en cache.",
+    "warm_caches.done_none": "Tous les caches des fichiers liés sont déjà à jour.",
+    "warm_caches.done_warnings": "{cached} fichier(s) lié(s) mis en cache ({errors} erreur(s)).",
+    "warm_caches.prompt_all_many": "Cet assemblage comporte {total} fichiers liés à mettre en cache pour accélérer les prochaines ouvertures. Voulez-vous les mettre en cache maintenant ?",
+    "warm_caches.prompt_all_one": "Cet assemblage comporte 1 fichier lié à mettre en cache pour accélérer les prochaines ouvertures. Voulez-vous le mettre en cache maintenant ?",
+    "warm_caches.prompt_not_now": "Pas maintenant",
+    "warm_caches.prompt_part_many": "{needs} fichiers liés sur {total} ne sont pas en cache. Voulez-vous les mettre en cache maintenant ?",
+    "warm_caches.prompt_part_one": "1 fichier lié sur {total} n'est pas en cache. Voulez-vous le mettre en cache maintenant ?",
+    "warm_caches.prompt_title": "Mettre en cache les liens",
+    "warm_caches.prompt_warm": "Mettre en cache"
   },
   "he": {
     "cmd.component_warm_caches": "חימום מטמון קישורים",
-    "help.component.warm_caches": "בונה ושומר באופן רקורסיבי מטמוני גיאומטריה ותצוגה מקדימה עדכניים בקובצי התכן המקושרים, מחלקי העלים כלפי מעלה דרך תתי-ההרכבות, מבלי לשנות את היסטוריית התכן."
+    "file_load.warming_caches": "מחמם מטמוני קישורים",
+    "help.component.warm_caches": "בונה ושומר באופן רקורסיבי מטמוני גיאומטריה ותצוגה מקדימה עדכניים בקובצי התכן המקושרים, מחלקי העלים כלפי מעלה דרך תתי-ההרכבות, מבלי לשנות את היסטוריית התכן.",
+    "warm_caches.done": "נשמרו מטמונים עבור {count} קבצים מקושרים.",
+    "warm_caches.done_none": "כל המטמונים של הקבצים המקושרים כבר מעודכנים.",
+    "warm_caches.done_warnings": "נשמרו {cached} מטמונים מקושרים ({errors} שגיאות).",
+    "warm_caches.prompt_all_many": "להרכבה זו יש {total} קבצי תכן מקושרים ללא מטמון עדכני. לחמם את המטמונים כעת לפתיחה מהירה יותר בעתיד?",
+    "warm_caches.prompt_all_one": "להרכבה זו יש קובץ תכן מקושר אחד ללא מטמון עדכני. לחמם את המטמון כעת לפתיחה מהירה יותר בעתיד?",
+    "warm_caches.prompt_not_now": "לא עכשיו",
+    "warm_caches.prompt_part_many": "{needs} מתוך {total} קבצי תכן מקושרים זקוקים לעדכון מטמון. לחמם כעת?",
+    "warm_caches.prompt_part_one": "קובץ תכן מקושר 1 מתוך {total} זקוק לעדכון מטמון. לחמם כעת?",
+    "warm_caches.prompt_title": "חימום מטמון קישורים",
+    "warm_caches.prompt_warm": "חמם מטמונים"
   },
   "ja": {
     "cmd.component_warm_caches": "リンクキャッシュを事前構築",
-    "help.component.warm_caches": "リンクされたデザインファイルのジオメトリおよびプレビューキャッシュを、末端部品からサブアセンブリへとボトムアップで再帰的に構築・保存します。デザイン履歴は変更しません。"
+    "file_load.warming_caches": "リンクキャッシュを構築中",
+    "help.component.warm_caches": "リンクされたデザインファイルのジオメトリおよびプレビューキャッシュを、末端部品からサブアセンブリへとボトムアップで再帰的に構築・保存します。デザイン履歴は変更しません。",
+    "warm_caches.done": "{count} 個のリンクデザインキャッシュを構築しました。",
+    "warm_caches.done_none": "すべてのリンクデザインキャッシュは最新です。",
+    "warm_caches.done_warnings": "{cached} 個のリンクキャッシュを構築しました（エラー {errors} 件）。",
+    "warm_caches.prompt_all_many": "このアセンブリには最新のキャッシュがないリンクデザインが {total} 件あります。次回の読み込みを高速化するため今すぐキャッシュを作成しますか？",
+    "warm_caches.prompt_all_one": "このアセンブリには最新のキャッシュがないリンクデザインが 1 件あります。次回の読み込みを高速化するため今すぐキャッシュを作成しますか？",
+    "warm_caches.prompt_not_now": "今はしない",
+    "warm_caches.prompt_part_many": "{total} 件中 {needs} 件のリンクデザインでキャッシュの更新が必要です。今すぐ作成しますか？",
+    "warm_caches.prompt_part_one": "{total} 件中 1 件のリンクデザインでキャッシュの更新が必要です。今すぐ作成しますか？",
+    "warm_caches.prompt_title": "リンクキャッシュを事前構築",
+    "warm_caches.prompt_warm": "キャッシュを作成"
   },
   "ko": {
     "cmd.component_warm_caches": "링크 캐시 미리 준비",
-    "help.component_warm_caches": "연결된 디자인 파일의 지오메트리 및 미리보기 캐시를 하위 부품에서 상위 어셈블리 순으로 재귀적으로 생성하여 저장합니다. 디자인 히스토리는 변경하지 않습니다."
+    "file_load.warming_caches": "링크 캐시 준비 중",
+    "help.component.warm_caches": "연결된 디자인 파일의 지오메트리 및 미리보기 캐시를 하위 부품에서 상위 어셈블리 순으로 재귀적으로 생성하여 저장합니다. 디자인 히스토리는 변경하지 않습니다.",
+    "warm_caches.done": "연결된 디자인 캐시 {count}개를 준비했습니다.",
+    "warm_caches.done_none": "모든 연결된 디자인 캐시가 이미 최신 상태입니다.",
+    "warm_caches.done_warnings": "연결된 캐시 {cached}개를 준비했습니다(오류 {errors}건).",
+    "warm_caches.prompt_all_many": "이 어셈블리에는 최신 캐시가 없는 연결된 디자인 {total}개가 있습니다. 다음 열기 속도를 높이기 위해 지금 캐시를 생성할까요?",
+    "warm_caches.prompt_all_one": "이 어셈블리에는 최신 캐시가 없는 연결된 디자인 1개가 있습니다. 다음 열기 속도를 높이기 위해 지금 캐시를 생성할까요?",
+    "warm_caches.prompt_not_now": "나중에",
+    "warm_caches.prompt_part_many": "연결된 디자인 {total}개 중 {needs}개의 캐시 업데이트가 필요합니다. 지금 생성할까요?",
+    "warm_caches.prompt_part_one": "연결된 디자인 {total}개 중 1개의 캐시 업데이트가 필요합니다. 지금 생성할까요?",
+    "warm_caches.prompt_title": "링크 캐시 미리 준비",
+    "warm_caches.prompt_warm": "캐시 생성"
   },
   "vi": {
     "cmd.component_warm_caches": "Làm ấm bộ nhớ đệm liên kết",
-    "help.component.warm_caches": "Xây dựng và lưu trữ đệ quy bộ nhớ đệm hình học và xem trước mới nhất trong các tệp thiết kế được liên kết, từ các chi tiết lá lên đến cụm lắp ráp con, mà không làm thay đổi lịch sử thiết kế."
+    "file_load.warming_caches": "Đang tạo bộ nhớ đệm liên kết",
+    "help.component.warm_caches": "Xây dựng và lưu trữ đệ quy bộ nhớ đệm hình học và xem trước mới nhất trong các tệp thiết kế được liên kết, từ các chi tiết lá lên đến cụm lắp ráp con, mà không làm thay đổi lịch sử thiết kế.",
+    "warm_caches.done": "Đã tạo bộ nhớ đệm cho {count} tệp thiết kế liên kết.",
+    "warm_caches.done_none": "Tất cả bộ nhớ đệm của tệp thiết kế liên kết đã được cập nhật.",
+    "warm_caches.done_warnings": "Đã tạo {cached} bộ nhớ đệm liên kết ({errors} lỗi).",
+    "warm_caches.prompt_all_many": "Cụm lắp ráp này có {total} tệp thiết kế liên kết chưa có bộ nhớ đệm mới nhất. Tạo bộ nhớ đệm ngay để mở nhanh hơn lần sau?",
+    "warm_caches.prompt_all_one": "Cụm lắp ráp này có 1 tệp thiết kế liên kết chưa có bộ nhớ đệm mới nhất. Tạo bộ nhớ đệm ngay để mở nhanh hơn lần sau?",
+    "warm_caches.prompt_not_now": "Để sau",
+    "warm_caches.prompt_part_many": "{needs} trên {total} tệp thiết kế liên kết cần cập nhật bộ nhớ đệm. Tạo ngay bây giờ?",
+    "warm_caches.prompt_part_one": "1 trên {total} tệp thiết kế liên kết cần cập nhật bộ nhớ đệm. Tạo ngay bây giờ?",
+    "warm_caches.prompt_title": "Làm ấm bộ nhớ đệm liên kết",
+    "warm_caches.prompt_warm": "Tạo bộ nhớ đệm"
   },
   "zh": {
     "cmd.component_warm_caches": "预热链接缓存",
-    "help.component.warm_caches": "按从底层零件到子装配体的顺序，递归为链接的设计文件生成并保存最新的几何与预览缓存，而不修改设计历史记录。"
+    "file_load.warming_caches": "正在预热链接缓存",
+    "help.component.warm_caches": "按从底层零件到子装配体的顺序，递归为链接的设计文件生成并保存最新的几何与预览缓存，而不修改设计历史记录。",
+    "warm_caches.done": "已为 {count} 个链接设计生成缓存。",
+    "warm_caches.done_none": "所有链接设计缓存均已是最新。",
+    "warm_caches.done_warnings": "已生成 {cached} 个链接缓存（{errors} 个错误）。",
+    "warm_caches.prompt_all_many": "此装配体包含 {total} 个尚未生成最新缓存的链接设计。是否立即生成缓存以加快下次打开速度？",
+    "warm_caches.prompt_all_one": "此装配体包含 1 个尚未生成最新缓存的链接设计。是否立即生成缓存以加快下次打开速度？",
+    "warm_caches.prompt_not_now": "暂不",
+    "warm_caches.prompt_part_many": "{total} 个链接设计中有 {needs} 个需要更新缓存。是否立即生成？",
+    "warm_caches.prompt_part_one": "{total} 个链接设计中有 1 个需要更新缓存。是否立即生成？",
+    "warm_caches.prompt_title": "预热链接缓存",
+    "warm_caches.prompt_warm": "立即生成"
   }
 }

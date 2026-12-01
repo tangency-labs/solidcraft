@@ -197,7 +197,7 @@ pub(crate) use view_navigation::camera_form;
 pub use view_navigation::standard_view;
 mod component_link;
 pub(crate) use component_link::kept_changed;
-pub use component_link::resolve_design_links;
+pub use component_link::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links, resolve_design_links};
 mod config;
 mod design_link;
 mod documents;

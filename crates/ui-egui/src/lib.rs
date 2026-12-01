@@ -484,6 +484,7 @@ mod viewport_details;
 mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
+pub mod warm_caches_prompt;
 mod weld_figures;
 #[doc(hidden)]
 pub mod weld_panel;
@@ -1097,6 +1098,12 @@ pub struct SolveApp {
     /// Links held back by Not now, by design ([`solidcraft_engine::Session::uid`]) and component:
     /// not read by themselves, nor asked about again, until their folder is allowed.
     pub link_folders_held: Vec<(u64, u64)>,
+    /// Assemblies just opened whose linked `.sc` dependencies need cache warming, asking whether to
+    /// warm them in the background: one prompt per design, shown while its tab is active.
+    pub warm_caches_prompt: Vec<warm_caches_prompt::WarmCachesPrompt>,
+    /// Designs ([`solidcraft_engine::Session::uid`]) for which cache warming was already answered or dismissed.
+    pub warm_caches_dismissed: Vec<u64>,
+    warm_caches_inspect: Vec<warm_caches_prompt::PendingInspection>,
     /// Designs left by crashed apps, offered for recovery.
     pub recoverable: Vec<solidcraft_engine::recovery::Entry>,
     /// The recovery folder holding this launch's reopen-guard marker (#5064); `None` when
@@ -1492,6 +1499,9 @@ impl SolveApp {
             network_prompt: None,
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
+            warm_caches_prompt: Vec::new(),
+            warm_caches_dismissed: Vec::new(),
+            warm_caches_inspect: Vec::new(),
             recoverable: Vec::new(),
             reopen_guard_dir: None,
             recovery_discard_all: false,
@@ -3449,6 +3459,10 @@ impl SolveApp {
             // thread, the overlay naming the one being read (#5329). A link on a network server
             // not allowed yet asks first.
             network_prompt::update_links(self);
+            return;
+        }
+        if id == "component.warm_caches" {
+            warm_caches_prompt::run_async(self);
             return;
         }
         if id == "component.insert_design" {
@@ -5711,6 +5725,7 @@ impl SolveApp {
         network_prompt::show(self, ui.ctx());
         forms_prototype::repair_prompt(self, ui.ctx());
         link_folders_prompt::show(self, ui.ctx());
+        warm_caches_prompt::show(self, ui.ctx());
         update::show(self, ui.ctx());
         install::show(self, ui.ctx());
         // Settings › AI's Add agent dialog: Settings opens over Home too (#3483).

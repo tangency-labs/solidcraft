@@ -2,7 +2,7 @@ use std::io::{Cursor, Read as _, Write as _};
 use std::path::Path;
 
 use serde_json::{Value, json};
-use solidcraft_io::{CacheStanding, DesignCompression, DesignContainerReader, ProvenanceChain, ProvenanceSave};
+use solidcraft_io::{CacheStanding, DesignContainerReader};
 
 use crate::Session;
 
@@ -188,11 +188,26 @@ fn skips_signed_and_readonly_containers_cleanly() {
     let ro_path = dir.path().join("readonly_part.sc");
     let ok_path = dir.path().join("writable_part.sc");
 
-    let mut signed_s = Session::default();
-    run(&mut signed_s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
-    let chain = ProvenanceChain::default();
-    let provenance = ProvenanceSave { source: None, chain: &chain, author: None, tool: None, note: None, created: None };
-    let signed_bytes = signed_s.design_container_signed(None, DesignCompression::Fast, false, false, &provenance).unwrap();
+    save_box_part(&signed_path, 15, false);
+    let mut archive = zip::ZipArchive::new(Cursor::new(std::fs::read(&signed_path).unwrap())).unwrap();
+    let mut signed_buf = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut signed_buf);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.start_file("provenance/log.cbor", options).unwrap();
+        writer.write_all(b"signed").unwrap();
+        writer.finish().unwrap();
+    }
+    let signed_bytes = signed_buf.into_inner();
+    assert!(DesignContainerReader::new(Cursor::new(&signed_bytes[..])).unwrap().has_provenance());
     std::fs::write(&signed_path, &signed_bytes).unwrap();
 
     save_box_part(&ro_path, 25, false);
@@ -293,4 +308,74 @@ fn skips_dirty_active_session_and_honors_vfs_path_scope() {
     let skipped = res["skipped"].as_array().unwrap();
     assert!(skipped.iter().any(|s| s["reason"].as_str().unwrap().contains("unsaved")), "{skipped:?}");
     assert!(res["error_count"].as_u64().unwrap() >= 1, "{res}");
+}
+
+#[test]
+fn three_level_synthetic_assembly_inspect_partial_and_warm() {
+    let dir = tempfile::tempdir().unwrap();
+    let part_1 = dir.path().join("part_1.sc");
+    let part_2 = dir.path().join("part_2.sc");
+    let part_3 = dir.path().join("part_3.sc");
+    let sub_a = dir.path().join("sub_a.sc");
+    let sub_b = dir.path().join("sub_b.sc");
+    let top = dir.path().join("top.sc");
+
+    save_box_part(&part_1, 10, false);
+    save_box_part(&part_2, 15, false);
+    save_box_part(&part_3, 20, false);
+
+    let mut sub_a_s = Session::default();
+    run(&mut sub_a_s, "component.insert_design", json!({"path": &part_1, "name": "Part1"}));
+    run(&mut sub_a_s, "component.insert_design", json!({"path": &part_2, "name": "Part2", "translate": [20, 0, 0]}));
+    run(&mut sub_a_s, "file.save", json!({"path": &sub_a, "cache": false}));
+    strip_all_caches(&sub_a);
+
+    let mut sub_b_s = Session::default();
+    run(&mut sub_b_s, "component.insert_design", json!({"path": &part_3, "name": "Part3"}));
+    run(&mut sub_b_s, "file.save", json!({"path": &sub_b, "cache": false}));
+    strip_all_caches(&sub_b);
+
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &sub_a, "name": "SubA", "structure": true}));
+    run(&mut top_s, "component.insert_design", json!({"path": &sub_b, "name": "SubB", "structure": true, "translate": [50, 0, 0]}));
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    let mut opened_top = Session::default();
+    run(&mut opened_top, "doc.open", json!({"path": &top}));
+    let initial = crate::inspect_linked_caches(&opened_top);
+    assert_eq!(initial.total_linked, 5);
+    assert_eq!(initial.needs_cache, 5);
+    assert_eq!(initial.already_current, 0);
+
+    // Warm 3 of 5 linked dependencies via sub_a (part_1, part_2, sub_a).
+    let mut opened_sub_a = Session::default();
+    run(&mut opened_sub_a, "doc.open", json!({"path": &sub_a}));
+    let partial_res = run(&mut opened_sub_a, "component.warm_caches", json!({}));
+    assert_eq!(partial_res["cached_count"], 3, "{partial_res}");
+
+    let partial = crate::inspect_linked_caches(&opened_top);
+    assert_eq!(partial.total_linked, 5);
+    assert_eq!(partial.needs_cache, 2);
+    assert_eq!(partial.already_current, 3);
+
+    // Warm the rest via top (part_3, sub_b, and active top).
+    let full_res = run(&mut opened_top, "component.warm_caches", json!({}));
+    assert_eq!(full_res["cached_count"], 3, "{full_res}");
+    assert_eq!(full_res["already_current_count"], 3, "{full_res}");
+    assert_eq!(full_res["error_count"], 0, "{full_res}");
+
+    let done = crate::inspect_linked_caches(&opened_top);
+    assert_eq!(done.total_linked, 5);
+    assert_eq!(done.needs_cache, 0);
+    assert_eq!(done.already_current, 5);
+
+    for p in [&part_1, &part_2, &part_3, &sub_a, &sub_b, &top] {
+        assert_eq!(cache_standing_of(p), Some(CacheStanding::Current), "{}", p.display());
+        assert!(has_preview_of(p), "{}", p.display());
+    }
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": &top}));
+    assert_eq!(reopened.model.last_recomputed, 0);
 }

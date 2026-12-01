@@ -1,12 +1,12 @@
 //! Bottom-up model and display cache warming for linked design hierarchies (`component.warm_caches`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use solidcraft_doc::Document;
-use solidcraft_io::{CacheStanding, DesignContainerReader};
+use solidcraft_doc::{DesignLink, Document};
+use solidcraft_io::{CacheStanding, DesignCacheStatus, DesignContainerReader};
 
 use super::{forget_file_digests, link_refused};
 use crate::cmd::design_link::{MAX_LINK_EDGES, MAX_LINK_SCAN_BYTES, absolute, located, real_file, resolve};
@@ -417,6 +417,72 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
     state.cached.push(shown);
 }
 
+/// Summary of reachable linked `.sc` dependencies' container cache status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkedCacheSummary {
+    /// Distinct reachable `.sc` dependency files discovered across the linked DAG.
+    pub total_linked: usize,
+    /// Reachable `.sc` dependency files that are cache-eligible, writable, and lack a current cache.
+    pub needs_cache: usize,
+    /// Reachable `.sc` dependency files that already carry a valid current cache for this build.
+    pub already_current: usize,
+}
+
+fn collect_discovered_designs(design_path: Option<&str>, links: &BTreeMap<u64, DesignLink>, state: &mut WarmState) -> Vec<DiscoveredDesign> {
+    let active_key = design_path.map(|p| canonical_key(&absolute(Path::new(p))));
+    let mut graph = DiscoveryGraph::new(active_key.as_ref());
+
+    for link in links.values() {
+        if link.path.is_empty() || link.importer.is_some() || link.step_names.is_some() {
+            continue;
+        }
+        if let Err(err) = link_refused(design_path, &link.path) {
+            record_refused_link(&link.path, &err, state, &mut graph);
+            continue;
+        }
+        let abs = absolute(&resolve(design_path, &link.path));
+        let shown = abs.to_string_lossy().into_owned();
+        if !solidcraft_io::is_design_path(&shown) {
+            continue;
+        }
+        discover_design(design_path, shown, abs, state, &mut graph);
+    }
+
+    graph.post_order
+}
+
+/// Fast read-only recursive inspection of linked `.sc` dependencies from a design's path and link
+/// table. Runs metadata/header checks only without B-rep decoding or evaluation, and is safe to call
+/// on a background thread without borrowing `Session`.
+pub fn inspect_linked_caches_from_links(design_path: Option<&str>, links: &BTreeMap<u64, DesignLink>) -> LinkedCacheSummary {
+    let mut state = WarmState::default();
+    let discovered = collect_discovered_designs(design_path, links, &mut state);
+    let mut summary = LinkedCacheSummary::default();
+
+    for entry in discovered {
+        if is_cancelled() {
+            break;
+        }
+        summary.total_linked += 1;
+        match solidcraft_io::inspect_design_cache_status(&entry.shown) {
+            Ok(DesignCacheStatus::Current) => summary.already_current += 1,
+            Ok(DesignCacheStatus::NeedsWarm) => {
+                if check_writable_target(&entry.shown, &entry.abs).is_ok() {
+                    summary.needs_cache += 1;
+                }
+            }
+            Ok(DesignCacheStatus::Ineligible) | Err(_) => {}
+        }
+    }
+
+    summary
+}
+
+/// Fast read-only recursive inspection of the active session's linked `.sc` dependencies.
+pub fn inspect_linked_caches(s: &Session) -> LinkedCacheSummary {
+    inspect_linked_caches_from_links(s.path.as_deref(), &s.doc.links)
+}
+
 /// Recursively discover linked `.sc` dependencies bottom-up and populate missing or stale
 /// model/preview caches without altering authoritative document content or session dirty state.
 pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
@@ -425,33 +491,20 @@ pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
     let generate_preview = params.preview.unwrap_or(true);
     let validation = s.validation();
 
-    let active_key = s.path.as_deref().map(|p| canonical_key(&absolute(Path::new(p))));
     let mut state = WarmState::default();
-    let mut graph = DiscoveryGraph::new(active_key.as_ref());
+    let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
+    let total_deps = discovered.len();
 
-    for link in s.doc.links.values() {
-        if link.path.is_empty() || link.importer.is_some() || link.step_names.is_some() {
-            continue;
-        }
-        if let Err(err) = link_refused(s.path.as_deref(), &link.path) {
-            record_refused_link(&link.path, &err, &mut state, &mut graph);
-            continue;
-        }
-        let abs = absolute(&resolve(s.path.as_deref(), &link.path));
-        let shown = abs.to_string_lossy().into_owned();
-        if !solidcraft_io::is_design_path(&shown) {
-            continue;
-        }
-        discover_design(s.path.as_deref(), shown, abs, &mut state, &mut graph);
-    }
-
-    for entry in graph.post_order {
+    for (idx, entry) in discovered.into_iter().enumerate() {
         if is_cancelled() {
             state.warnings.push("cache warming cancelled".into());
             break;
         }
+        let item_name = entry.abs.file_name().map_or_else(|| entry.shown.clone(), |n| n.to_string_lossy().into_owned());
+        solidcraft_doc::progress::item(Some((&item_name, idx, total_deps)));
         warm_dependency(entry, validation, generate_preview, &mut state);
     }
+    solidcraft_doc::progress::item(None);
 
     if include_active && !is_cancelled() {
         warm_active_design(s, validation, generate_preview, &mut state);

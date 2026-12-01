@@ -43,6 +43,7 @@ pub(crate) use extract::unlinked;
 mod tree;
 #[path = "component_warm_caches.rs"]
 mod warm_caches;
+pub use warm_caches::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links};
 
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;

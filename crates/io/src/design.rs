@@ -1439,6 +1439,52 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     Ok(DesignFile { doc, disk, model, signed, chain, report, stale })
 }
 
+/// Cache standing summary returned by [`inspect_design_cache_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesignCacheStatus {
+    /// Model cache is valid and current for this build and `document.json`.
+    Current,
+    /// Design container is cache-eligible and missing or has a stale model cache.
+    NeedsWarm,
+    /// Not eligible for container caching (plain JSON, drawing, signed, empty, or saved without linked bodies).
+    Ineligible,
+}
+
+/// Inspect a single design file's container cache standing using metadata/header reads only,
+/// without decoding B-rep bodies or evaluating geometry.
+pub fn inspect_design_cache_status(path: &str) -> Result<DesignCacheStatus> {
+    use serde::Deserialize;
+    use serde::de::IgnoredAny;
+
+    #[derive(Deserialize)]
+    struct CacheEligibility {
+        #[serde(default)]
+        features: Vec<IgnoredAny>,
+        #[serde(default)]
+        linked_bodies_left_out: bool,
+        #[serde(default)]
+        links: BTreeMap<String, IgnoredAny>,
+    }
+
+    let mut source = open_regular_file(path)?;
+    if !is_container_source(&mut source)? {
+        return Ok(DesignCacheStatus::Ineligible);
+    }
+    let mut reader = DesignContainerReader::new(source)?;
+    if reader.is_drawing()? || reader.has_provenance() {
+        return Ok(DesignCacheStatus::Ineligible);
+    }
+    let document = reader.reader.document(max_design())?;
+    if reader.has_model_cache() && native_cache::standing_of(&mut reader.reader, &document) == Some(CacheStanding::Current) {
+        return Ok(DesignCacheStatus::Current);
+    }
+    let meta: CacheEligibility = serde_json::from_slice(&document).map_err(invalid)?;
+    if meta.features.is_empty() || (meta.linked_bodies_left_out && !meta.links.is_empty()) {
+        return Ok(DesignCacheStatus::Ineligible);
+    }
+    Ok(DesignCacheStatus::NeedsWarm)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 type FileSource = std::fs::File;
 #[cfg(target_arch = "wasm32")]
