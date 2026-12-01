@@ -480,13 +480,15 @@ fn a_ball_written_as_a_cap_and_the_rest_round_it_imports_whole() {
 /// takes away the square roots at both ends, Gauss–Legendre quadrature gives 131.0363616589 at
 /// 50 to 400 points alike. The file's spline lies within 1.26e-4 mm of the torus along its
 /// 45.69 mm, so the body differs from the exact ring only in a strip that narrow along the flat's
-/// edge; allowing that strip right through the tube, 45.69 × 1.26e-4 × 10 < 0.06 mm³.
+/// edge; allowing that strip right through the tube, 45.69 × 1.26e-4 × 10 < 0.06 mm³. That gap
+/// is more than the 1e-5 mm the file states, so the body is still noted as needing repair, as
+/// the same ring written with the torus's seams as an extra bound is.
 #[test]
 fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     use std::f64::consts::PI;
     let imp = step_import(include_str!("../../../../tests/step-regressions/torus_ring_flat_one_loop.step")).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out") || w.contains("needs repair")), "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out")), "{:?}", imp.warnings);
     assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
     assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 3, 2, 1));
