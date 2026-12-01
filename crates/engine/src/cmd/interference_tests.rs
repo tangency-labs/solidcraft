@@ -1,6 +1,7 @@
 //! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, and the budget.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -697,6 +698,29 @@ fn measure_overlap_stops_when_deadline_expires() {
     assert!(matches!(active, super::Outcome::Hit(h) if (h.volume_mm3 - 500.0).abs() < 1e-6), "active deadline must find the 500 mm³ overlap");
 }
 
+/// #2665: the overlap of an eccentric pin and its bore is a circular crescent.
+/// Opening the bore with a slot removes the entire crescent, even though the bodies'
+/// bounding boxes still overlap. The pin must not be reported as interfering.
+#[test]
+fn a_slot_through_the_bore_clears_an_eccentric_pin() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 9, "base": [0, 0, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 9, "base": [0.1, 0, -2], "operation": "new", "body_name": "Pin"}));
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["Plate", "Pin"]}));
+    // Independent reference: the crescent area is 2R² asin(d / (2R)) + (d/2) sqrt(4R² - d²).
+    // R = 3 mm, d = 0.1 mm, overlap height = 5 mm.
+    let want = 2.999_861_105_323_5;
+    assert_eq!(r["count"], 1, "{r}");
+    assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!((f(&r["interferences"][0]["volume_mm3"]) - want).abs() < 1e-4, "{r}: expected {want}");
+    // Every point in the crescent has x > d/2, so the slot covers it completely.
+    run(&mut s, "solid.box", json!({"length": 4, "width": 8, "height": 7, "corner": [0, -4, -1], "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["Plate", "Pin"]}));
+    assert_eq!(r["count"], 0, "{r}");
+    assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(0), "{r}");
+}
+
 /// Whole-body overlap verification rejects a fabricated 100%-volume overlap for a Ø12 x 2 disk
 /// sitting inside a Ø12.4 x 4.2 pocket (all interior points of the disk classify strictly outside
 /// the pocketed housing), while accepting a genuine 100%-volume overlap when the same disk is
@@ -743,6 +767,130 @@ fn whole_body_overlap_contradicted_rejects_pocket_seated_disk_and_accepts_embedd
     assert_eq!(super::unchecked_overlap_invalid(&disk_mass, disk, solid_block), None);
 }
 
+fn cube(s: &mut Session, name: &str, size: f64, corner: [f64; 3]) {
+    run(s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": corner, "operation": "new", "body_name": name}));
+}
+
+/// The sorted pairs `{a, b}` of the interferences listed, sorted by name.
+fn hit_pairs(i: &Value) -> Vec<[String; 2]> {
+    let mut v: Vec<[String; 2]> = i["interferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let mut p = [h["a"].as_str().unwrap_or("").to_string(), h["b"].as_str().unwrap_or("").to_string()];
+            p.sort();
+            p
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn pair_of(a: &str, b: &str) -> [String; 2] {
+    [a.to_string(), b.to_string()]
+}
+
+/// `against` keeps the pairs with one body in `bodies` and the other in `against`, each pair once
+/// and never a body with itself, as `inspect.clearance` does: A and B share 200 mm³, B and C
+/// share 200 mm³, A and C are apart, and Far touches nothing.
+#[test]
+fn against_limits_the_pairs_to_bodies_and_against() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [8.0, 0.0, 0.0]);
+    cube(&mut s, "C", 10.0, [16.0, 0.0, 0.0]);
+    cube(&mut s, "Far", 10.0, [100.0, 0.0, 0.0]);
+    let all = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(hit_pairs(&all), vec![pair_of("A", "B"), pair_of("B", "C")], "{all}");
+    for (p, want) in [
+        (json!({"bodies": ["A"], "against": ["B", "C"]}), vec![pair_of("A", "B")]),
+        (json!({"bodies": ["B"], "against": ["A", "C"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"bodies": ["A"], "against": ["C"]}), vec![]),
+        (json!({"bodies": ["A"], "against": "B"}), vec![pair_of("A", "B")]),
+        // Without `bodies`: every body but those in `against`.
+        (json!({"against": ["B"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"against": ["A"]}), vec![pair_of("A", "B")]),
+        // A body in both lists pairs with either, and the pair A-B is listed once.
+        (json!({"bodies": ["A", "B"], "against": ["B", "C"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"bodies": ["A", "B"], "against": ["A", "B"]}), vec![pair_of("A", "B")]),
+        // An empty `against` pairs nothing; `null` is left out.
+        (json!({"against": []}), vec![]),
+        (json!({"against": null}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+    ] {
+        let r = run(&mut s, "inspect.interference", p.clone());
+        assert_eq!(hit_pairs(&r), want, "{p}: {r}");
+        assert_eq!(r["count"].as_u64(), Some(want.len() as u64), "{p}: {r}");
+    }
+    // `checked` counts the bodies of `bodies` with `against`.
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["A", "B"], "against": ["C"]}));
+    assert_eq!(r["checked"], 2, "{r}");
+    // Only the pairs between the two lists are candidates: A-B is left out, B-C stays.
+    assert_eq!(r["pairs_candidate"], 1, "{r}");
+    // A name that is no body, in `against`, is refused as in `bodies`.
+    let e = s.execute("inspect.interference", &json!({"against": ["Nope"]})).unwrap_err().to_string();
+    assert!(e.contains("Nope"), "{e}");
+    assert!(s.execute("inspect.interference", &json!({"against": 5})).is_err());
+}
+
+/// Without `against` and `skip_within` (or with them `null`) the reply is what it was: the same
+/// hits in the same order and the same counts.
+#[test]
+fn without_against_and_skip_within_the_reply_is_unchanged() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [8.0, 0.0, 0.0]);
+    cube(&mut s, "C", 10.0, [16.0, 0.0, 0.0]);
+    let plain = run(&mut s, "inspect.interference", json!({}));
+    let nulls = run(&mut s, "inspect.interference", json!({"against": null, "skip_within": null}));
+    for k in [
+        "interferences",
+        "count",
+        "checked",
+        "unchecked",
+        "truncated",
+        "skipped_pairs",
+        "pairs_candidate",
+        "pairs_cleared",
+        "pairs_intersected",
+        "pairs_not_checked",
+        "pairs_excluded",
+        "budget_exceeded",
+    ] {
+        assert_eq!(plain[k], nulls[k], "{k}: {plain} against {nulls}");
+    }
+    assert_eq!(plain["checked"], 3, "{plain}");
+    assert_eq!(plain["pairs_candidate"], 2, "{plain}");
+}
+
+/// `skip_within` leaves out the pairs inside one component (two bodies made to touch, as the
+/// parts of a bought component do) and keeps those between components, as in `inspect.clearance`,
+/// also together with `against`.
+#[test]
+fn skip_within_leaves_out_a_components_own_pairs() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bought"}));
+    cube(&mut s, "Housing", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Insert", 4.0, [8.0, 3.0, 3.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    cube(&mut s, "Plate", 10.0, [-9.5, 0.0, 0.0]);
+    let all = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(hit_pairs(&all), vec![pair_of("Housing", "Insert"), pair_of("Housing", "Plate")], "{all}");
+    for mode in ["component", "occurrence"] {
+        let r = run(&mut s, "inspect.interference", json!({"skip_within": mode}));
+        assert_eq!(hit_pairs(&r), vec![pair_of("Housing", "Plate")], "{mode}: {r}");
+        assert!((f(&r["interferences"][0]["volume_mm3"]) - 50.0).abs() < 1e-6, "{r}");
+        let r = run(&mut s, "inspect.interference", json!({"skip_within": mode, "bodies": ["Housing"], "against": ["Insert", "Plate"]}));
+        assert_eq!(hit_pairs(&r), vec![pair_of("Housing", "Plate")], "{mode}: {r}");
+    }
+    let r = run(&mut s, "inspect.interference", json!({"skip_within": null}));
+    assert_eq!(hit_pairs(&r), hit_pairs(&all), "{r}");
+    for bad in [json!({"skip_within": "body"}), json!({"skip_within": 1})] {
+        assert!(s.execute("inspect.interference", &bad).is_err(), "{bad}");
+    }
+}
+
 /// Whole-body overlap verification also rejects a fabricated 100%-volume overlap when the smaller
 /// body lies inside the larger body's bounding box and partially overlaps it (e.g. a screw whose
 /// shank overlaps a tapped hole while its head sits in an empty counterbore pocket): some interior
@@ -773,4 +921,29 @@ fn whole_body_overlap_contradicted_rejects_partial_overlap_claiming_entire_body(
     let mut partial_mass = screw_mass.clone();
     partial_mass.volume = screw_mass.volume * 0.15;
     assert_eq!(super::impossible_overlap(&partial_mass, screw, plate), None);
+}
+
+/// A surface body cutting through a solid is never passed as clear: its pair is listed under
+/// `unchecked` as an open body. A closed pair beside it is still intersected.
+#[test]
+fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [3, -5, 5], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    // A closed pair: a second box sharing 5 x 10 x 5 mm with the block, away from the strip.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [18, -5, 5], "operation": "new", "body_name": "Cube"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && u["b"].is_string()),
+        "the strip through the block must be reported, not cleared: {i}"
+    );
+    assert_eq!(i["count"], 1, "{i}");
+    assert!(i["pairs_intersected"].as_u64().unwrap_or(0) >= 1, "{i}");
+    let got = f(&i["interferences"][0]["volume_mm3"]);
+    assert!((got - 250.0).abs() < 1e-3 * 250.0, "{got}: {i}");
 }

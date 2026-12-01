@@ -715,6 +715,53 @@ impl BSplineCurve {
         Ok(out)
     }
 
+    /// Whether the curve, a circle about `frame`, goes round it by more than one full turn
+    /// over `interval`: the turns of its steps between sample points, a quarter of the way
+    /// through each knot span (each step is far under half a turn, so none is read as its
+    /// supplement), added with their signs.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without a NURB; those of the knot and point queries.
+    fn turns_more_than_once(
+        &self,
+        k: &Kernel,
+        frame: &Axis2Placement,
+        interval: &Extent1d,
+    ) -> Result<bool> {
+        let (knots, _) = self.knots(None)?;
+        let mut breaks = vec![interval.min()];
+        breaks.extend(
+            knots
+                .iter()
+                .copied()
+                .filter(|&t| t > interval.min() && t < interval.max()),
+        );
+        breaks.push(interval.max());
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+
+        let z = frame.z_axis();
+        let mut previous: Option<Vec3> = None;
+        let mut turned = 0.0_f64;
+        for (i, w) in breaks.windows(2).enumerate() {
+            let &[lo, hi] = w else { continue };
+            // (the last span ends at its break, the others at the next span's start)
+            for step in 0..4 + usize::from(i + 2 == breaks.len()) {
+                crate::curve::curve::p3::charge_query_work(k, Some(64), OP_ANALYTIC)?;
+                self.charge_query_point(k, OP_ANALYTIC)?;
+                let at = lo + (hi - lo) * (step as f64) / 4.0;
+                let v = self.evaluate_point(at)? - frame.origin();
+                if let Some(before) = previous {
+                    // (a step that cannot be measured turns nothing)
+                    turned += z.ccw_angle_between(before, v).unwrap_or(0.0);
+                }
+                previous = Some(v);
+            }
+        }
+        Ok(turned.abs() > 2.0 * PI + 1e-6)
+    }
+
     /// An analytic (line or circle) equivalent of the curve over `interval` when the
     /// curve is one to the scaled zero of its point at `0.456789` of the interval
     /// (`CreateAnalyticCurve`; `USE_ANALYTICS` is defined in `SmConfig.h`): a degree 1
@@ -773,6 +820,16 @@ impl BSplineCurve {
             if let Some((frame, radius, mut start_angle, mut end_angle)) =
                 curve_is_arc(k, self, 20, scaled_zero)?
             {
+                // Not upstream: the arc's end angle is its end point's angle taken modulo
+                // a turn, so a curve that goes round more than once (a curve extended to ten
+                // times its length is ten turns of a circle) would be given the arc of its
+                // last partial turn, and a point on the circle off that arc would have no
+                // solution, where the curve passes through it every turn. That curve is no
+                // circular arc: it keeps its B-spline form, which solves for every turn.
+                if self.turns_more_than_once(k, &frame, interval)? {
+                    return Ok(None);
+                }
+
                 // whole curve is circular arc
                 let nurb_ivl = self.natural_interval();
 
@@ -2472,6 +2529,50 @@ mod tests {
             panic!("expected a line");
         };
         assert_eq!(a.evaluate_point(1.0), Point3::new(2.0, 0.0, 0.0));
+    }
+
+    /// A half circle taken ten lengths out each way goes round about ten and a half times. It
+    /// is no circular arc: the analytic arc of it would end where its last partial turn ends,
+    /// and a point of the circle off that arc would have no solution on a curve that passes
+    /// through it every turn (a thickened half disc lost the quarter at one end of its edge).
+    /// The half circle itself keeps its arc.
+    #[test]
+    fn a_curve_that_goes_round_more_than_once_is_no_analytic_arc() {
+        let k = Kernel::default();
+        let half = Ellipse::new(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Extent1d::from_min_max(0.0, 180.0),
+            5.0,
+            5.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap()
+        .base()
+        .clone();
+        let ivl = half.natural_interval();
+        assert!(matches!(
+            half.create_analytic_curve(&k, &ivl).unwrap(),
+            Some(AnalyticCurve::Circle(_))
+        ));
+
+        let out = half
+            .create_extended_curve(ivl.min() - 10.0 * ivl.length(), ContinuityType::G1G2, true)
+            .unwrap()
+            .unwrap()
+            .create_extended_curve(ivl.max() + 10.0 * ivl.length(), ContinuityType::G1G2, true)
+            .unwrap()
+            .unwrap();
+        let wide = out.natural_interval();
+        assert!(out.create_analytic_curve(&k, &wide).unwrap().is_none());
+        // a whole turn of it is still a circle
+        let turn = Extent1d::from_min_max(0.0, 2.0);
+        assert!(matches!(
+            out.create_analytic_curve(&k, &turn).unwrap(),
+            Some(AnalyticCurve::Circle(_))
+        ));
     }
 
     #[test]

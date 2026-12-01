@@ -30,6 +30,10 @@ pub struct ControlRequest {
     /// A reviewed edit may only land on the design and revision it was previewed on.
     /// This is set by the host after approval, never taken from wire parameters.
     pub design_guard: Option<DesignGuard>,
+    /// Sent for a model that reaches files only through the app (an endpoint's model in the agent
+    /// chat, not an agent program or an MCP client, which have the machine already): a design it
+    /// opens keeps its folder limits for the linked designs it reads again later by itself.
+    pub app_only: bool,
     /// Identity of the authenticated TCP connection, if any. The server holds the only strong
     /// reference. Compare with `ptr_eq` and check `strong_count` without upgrading it.
     pub connection: Option<std::sync::Weak<()>>,
@@ -53,6 +57,7 @@ impl ControlRequest {
                 started: Default::default(),
                 chat_turn: None,
                 design_guard: None,
+                app_only: false,
                 connection: None,
                 ticket: Default::default(),
                 serial,

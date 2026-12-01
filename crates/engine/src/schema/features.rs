@@ -16,23 +16,27 @@ use super::check::whole;
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, AxisLine, CombineOperation, ConventionParam, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRefs,
-    FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr,
-    NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam,
-    ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, AxisLine, CombineOperation, ConventionParam, Direction3, DirectionParam, EdgeRefs, ExtentKeyword, ExtrudeOperation,
+    FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName,
+    LengthExpr, NumberExpr, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3,
+    ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToPoint, ToolFacesParam, TouchingParam,
+    feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
 
-/// Add a box primitive.
+/// Add a box primitive. Its corner or centre and its sizes are in world coordinates, also while a
+/// moved component is active: the box goes into that component. In a component turned by other
+/// than quarter turns its sizes lie along the component's own axes; without `corner` or `center`
+/// it sits at the component's origin, along its axes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BoxParams {
-    /// Size along X.
+    /// Size along the world X axis.
     pub length: LengthExpr,
-    /// Size along Y.
+    /// Size along the world Y axis.
     pub width: LengthExpr,
-    /// Size along Z.
+    /// Size along the world Z axis.
     pub height: LengthExpr,
     /// The box's minimum corner. Default: the origin. When both `corner` and `center` are given,
     /// `corner` is used.
@@ -194,9 +198,10 @@ pub struct ExtrudeParams {
     /// How far past `to` to go.
     #[serde(default)]
     pub to_offset: Option<LengthExpr>,
-    /// On a Join To Object, leave the body the `to` pick is on as its own body, so the join
-    /// changes only the bodies in `targets`. Needs a Join with `to`. Default: a call that names
-    /// its targets leaves that body apart; a call that names none takes it too.
+    /// On a Join To Object, leave the bodies the `to` and `to2` picks are on as their own
+    /// bodies, so the join changes only the bodies in `targets`. Needs a Join with `to` or `to2`.
+    /// Default: a call that names its targets leaves those bodies apart; a call that names none
+    /// takes them too.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -356,7 +361,8 @@ pub struct NoticeAction {
     pub params: Value,
 }
 
-/// Add a cylinder primitive.
+/// Add a cylinder primitive. `base` and `axis` are in world coordinates, also while a moved
+/// component is active: the cylinder goes into that component.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CylinderParams {
@@ -381,7 +387,9 @@ pub struct CylinderParams {
     pub axis: Option<AxisDirExpr>,
     /// Up to two straight edges of the face it stands on, each `{edge: [x, y, z], distance: expr}`
     /// (as `solid.hole`'s): the base centre goes that far from each edge's line, in the face's
-    /// plane, and follows the edges. With a numeric `base` only.
+    /// plane, and follows the edges. Or one circle or arc edge square to the axis,
+    /// `{circle: [x, y, z], offset?: [x, y]}`: the base centre goes on its centre, moved by the
+    /// offset. With a numeric `base` only.
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub references: Option<serde_json::Value>,
@@ -965,9 +973,9 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
-    /// The plane to mirror across. The mirror follows a construction plane, and an explicit
-    /// plane's origin given as length expressions.
-    pub plane: PlaneParam,
+    /// The plane to mirror across. A picked planar face, construction plane or an explicit
+    /// plane's origin given as length expressions is followed on rebuild.
+    pub plane: PlaneOrFace,
     /// Join each copy to its original. Default: false.
     #[serde(default)]
     pub combine: Option<bool>,
@@ -1198,9 +1206,13 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1241,7 +1253,14 @@ pub struct PatternCircularParams {
 #[serde(untagged)]
 pub enum PatternResult {
     /// With `features` or `bodies`.
-    Feature(Box<FeatureResult>),
+    Feature {
+        #[serde(flatten)]
+        result: Box<FeatureResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_name_start: Option<u64>,
+    },
     /// With `components`.
     Components {
         /// The new occurrences' ids.
@@ -1286,8 +1305,8 @@ pub struct MoveParams {
     /// Non-zero rotation direction in world coordinates. Default: world Z when `origin` is given,
     /// else the moved body's component's Z, which is world Z for bodies at the root.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "Point3")]
-    pub axis: Option<Point3>,
+    #[schemars(with = "Direction3")]
+    pub axis: Option<Direction3>,
     /// The edge or round face of the model the turn was picked on, `{edge|face: [x,y,z], body?}`:
     /// the move keeps turning about it where it is, when an earlier step moves the body
     /// (#17974). `axis` gives the turn's sense, and with `origin` the line used when the edge
@@ -1390,9 +1409,13 @@ fn rectangular_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1616,9 +1639,13 @@ fn path_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = path_required)]
 pub struct PatternPathParams {
-    /// Copy name template, e.g. Block {i}; copies count from 1, original unchanged.
-    #[serde(default)]
+    /// Copy name template: {i} is the copy index, {j} the body within a feature copy.
+    /// Multiple new bodies per feature copy require {j}. Originals keep their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_template: Option<String>,
+    /// First copy index for {i}, default 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_name_start: Option<u64>,
     /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
     pub features: Option<NameList>,
@@ -1796,7 +1823,7 @@ pub struct DraftParams {
     pub neutral: Option<PlaneParam>,
     /// The pull direction, [x, y, z]. Default: the neutral plane's normal.
     #[serde(default)]
-    pub pull: Option<Point3>,
+    pub pull: Option<Direction3>,
     /// The body the faces are on, by name. Default: the body at each face.
     #[serde(default)]
     pub body: Option<String>,

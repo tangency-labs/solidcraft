@@ -8,9 +8,9 @@
 #![allow(clippy::print_stderr)]
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::view::{self, Guides, colors};
+use solidcraft_kernel_api::Vec3;
 use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
@@ -221,6 +221,7 @@ fn pictures_show_the_section_and_its_cap() {
             alpha: 1.0,
             width: 3.0,
             on_top: false,
+            motion_slot: 0,
         });
         let img = c.rgba(&sc, &cam, 300, 220).unwrap();
         let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -285,6 +286,7 @@ fn pictures_cut_with_two_planes() {
             alpha: 1.0,
             width: 3.0,
             on_top: false,
+            motion_slot: 0,
         });
         let img = c.rgba(&sc, &cam, 300, 220).unwrap();
         let marker = pixels(&img).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
@@ -588,6 +590,7 @@ fn pictures_blend_a_line_that_is_not_opaque() {
             alpha,
             width: 1.4,
             on_top: false,
+            motion_slot: 0,
         });
         let img = c.rgba(&sc, &cam, 64, 64).unwrap();
         pixels(&img).map(|p| i32::from(p[0])).min().unwrap_or(255)

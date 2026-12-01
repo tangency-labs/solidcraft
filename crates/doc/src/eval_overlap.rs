@@ -718,8 +718,9 @@ mod tests {
     /// edge off its face (the block already fails the check).
     fn refused_join() -> crate::Document {
         let mut doc = crate::Document::new("refused join");
-        let step: Arc<str> = include_str!("../../../tests/step-regressions/block_edge_off_its_face.step").into();
-        let kind = crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None };
+        let step: Arc<str> = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.into();
+        let kind =
+            crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
         doc.add_feature(kind, Some("Block")).unwrap();
         doc
     }
@@ -766,6 +767,7 @@ mod tests {
                     height: "8".into(),
                     operation: if i == 0 { crate::Operation::NewBody } else { crate::Operation::Join },
                     centred: false,
+                    turn: None,
                 };
                 doc.add_feature(kind, None).unwrap();
             }
@@ -781,6 +783,7 @@ mod tests {
                     height: "10".into(),
                     operation: crate::Operation::Join,
                     centred: false,
+                    turn: None,
                 },
                 Some("Join"),
             )

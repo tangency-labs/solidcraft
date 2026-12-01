@@ -1054,3 +1054,73 @@ fn marks_thicker_than_a_concave_face_curves_are_refused_with_a_diameter_that_bui
     let site = spot_site_curved(both, 0, face, p, fits).unwrap();
     assert_eq!(spot_weld_on(both, &site, fits, style).unwrap().len(), 6);
 }
+
+/// Every look on `site` builds with [`spot_weld_on`], each body passing the kernel's check.
+fn every_look_builds_on(sheets: &[&Body], site: &SpotSite, what: &str) {
+    for style in STYLES {
+        let got = spot_weld_on(sheets, site, D, style).unwrap_or_else(|e| panic!("{what}, {style:?}: {e:?}"));
+        assert!(!got.is_empty(), "{what}, {style:?}");
+        for piece in &got {
+            check(&piece.body, what);
+        }
+    }
+}
+
+/// A sheet whose top is a gentle bump along x (a B-spline profile extruded along y, the wall an
+/// extrusion of a B-spline curve) on a flat sheet, picked on the bump off its crest: the curved
+/// site takes it (#24081 proves the extrusion's normals), its line tilted off the vertical with
+/// the face, and every look builds on it.
+#[test]
+fn a_spot_on_an_extruded_spline_face_builds_every_look() {
+    let lower = block([-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]);
+    let top = solidcraft_kernel::profiles::ProfileCurve::Nurbs {
+        degree: 3,
+        points: [(-30.0, 1.0), (-15.0, 1.0), (-5.0, 2.0), (5.0, 2.0), (15.0, 1.0), (30.0, 1.0)].iter().map(|&(x, z)| [x, -20.0, z, 1.0]).collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        pline([30.0, -20.0, 0.0], [-30.0, -20.0, 0.0]),
+        pline([-30.0, -20.0, 0.0], [-30.0, -20.0, 1.0]),
+        top,
+        pline([30.0, -20.0, 1.0], [30.0, -20.0, 0.0]),
+    ];
+    let upper = solidcraft_kernel::profiles::extrude_curves(&profile, [0.0, 1.0, 0.0], 40.0, true).unwrap();
+    let both: &[&Body] = &[&lower, &upper];
+    let (face, p) = first_hit(&upper, [4.0, 3.0, 10.0], [0.0, 0.0, -1.0]);
+    let site = spot_site_curved(both, 1, face, p, D).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(site.normal[2] < -0.9 && site.normal[0].abs() > 1e-3, "{site:?}");
+    assert_eq!(site.sheets.iter().map(|s| s.sheet).collect::<Vec<_>>(), [1, 0]);
+    every_look_builds_on(both, &site, "an extruded spline face");
+}
+
+/// Two sheets cut from one slab by a bicubic B-spline sheet (one Bezier patch over x and y from
+/// -30 to 30, its middle control points 3 up: `z = 3 w(t) w(s)`, `w(t) = 3 t (1 - t)`), so their
+/// faying faces are B-spline faces; picked on the slab's flat top off the bump's middle: the
+/// curved site proves the B-spline faces single-valued over the footprint (#24081), each sheet's
+/// thickness along the vertical line is the bump's height there, and every look builds.
+#[test]
+fn a_spot_across_b_spline_faying_faces_builds_every_look() {
+    use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+    let xs = [-30.0, -10.0, 10.0, 30.0];
+    let ctrl = xs
+        .iter()
+        .flat_map(|&y| xs.iter().map(move |&x| HPoint::weighted(Vec3::new(x, y, if x.abs() < 20.0 && y.abs() < 20.0 { 3.0 } else { 0.0 }), 1.0)))
+        .collect();
+    let knots = || vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let surface = NurbsSurface::from_homogeneous([3, 3], [knots(), knots()], ctrl).unwrap();
+    let cutter = solidcraft_kernel::nurbs_sheet(&surface).unwrap();
+    let slab = block([-20.0, -20.0, -2.0], [40.0, 40.0, 6.0]);
+    let parts = split_body_by_sheet_where_it_cuts(&slab, &cutter, 0).unwrap().expect("the bump cuts the slab in two");
+    assert_eq!(parts.len(), 2);
+    let top_of = |b: &Body| b.exact_bounds().unwrap().max.z;
+    let (lower, upper) = if top_of(&parts[0]) < top_of(&parts[1]) { (&parts[0], &parts[1]) } else { (&parts[1], &parts[0]) };
+    let both: &[&Body] = &[lower, upper];
+    let (face, p) = first_hit(upper, [3.0, 2.0, 10.0], [0.0, 0.0, -1.0]);
+    let site = spot_site_curved(both, 1, face, p, D).unwrap_or_else(|e| panic!("{e:?}"));
+    let w = |t: f64| 3.0 * t * (1.0 - t);
+    let z = 3.0 * w(33.0 / 60.0) * w(32.0 / 60.0);
+    assert_eq!(site.sheets.iter().map(|s| s.sheet).collect::<Vec<_>>(), [1, 0]);
+    let (t_up, t_low) = (site.sheets[0].thickness, site.sheets[1].thickness);
+    assert!((t_up - (4.0 - z)).abs() < 1e-6 && (t_low - (z + 2.0)).abs() < 1e-6, "{t_up} {t_low}, bump {z}");
+    every_look_builds_on(both, &site, "B-spline faying faces");
+}

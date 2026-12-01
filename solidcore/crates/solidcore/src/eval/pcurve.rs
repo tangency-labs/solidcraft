@@ -1780,8 +1780,18 @@ impl On {
 
     /// Whether `uv` is at a pole along each direction, or within `reach` mm of one
     /// ([`SurfaceEval::pole_within`]): there the parameter is as free as at the pole itself.
+    /// A point a little past its patch whose pole certificate falls short of the reach is no
+    /// pole here ([`SurfaceEval::pole_if_certified`]): the offsets then follow from continuity
+    /// and a wrong loop is caught by the checks after. Nor is a point farther past its patch,
+    /// where the query has no answer within the reach ([`EvalError::OffRange`]): a use's pcurve
+    /// may run on the patch continued past its knot range (a face a little longer than the
+    /// patch its file wrote), and how far past it a pcurve may run is for whoever holds the
+    /// face to say, as it is on a patch that does not close, whose loops are never asked here.
     fn pole(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2]> {
-        Ok(self.surface.pole_within(uv, reach)?)
+        match self.surface.pole_if_certified(uv, reach) {
+            Err(EvalError::OffRange(_)) => Ok([false; 2]),
+            flags => Ok(flags?),
+        }
     }
 
     /// The loop's uses moved by whole periods so each starts where the one before it ends (in
