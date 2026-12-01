@@ -1029,12 +1029,28 @@ impl Body {
         self.held_body().and_then(ask)
     }
 
+    /// The canonical index of face `id` as a held body's kernel names it in a ray or a point it
+    /// answers: through the numbering of its topology when it gives one (its own ids), else the
+    /// id itself (a kernel with no topology numbers faces as its record does). `None` for an id
+    /// its topology does not have.
+    fn held_face_index(&self, id: usize) -> Option<usize> {
+        let RecordCell::Held(cell) = &self.record else { return Some(id) };
+        match cell.numbering() {
+            Some(numbering) => numbering.faces.get(&u64::try_from(id).ok()?).map(|&i| i as usize),
+            None => Some(id),
+        }
+    }
+
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
     /// any mesh from outside is, an error when they do not hold together.
     fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
         let made = self.held_answer(|h| h.tessellate(t.chord, t.angle))?;
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
-        Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces)))
+        let numbering = match &self.record {
+            RecordCell::Held(cell) => cell.numbering(),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+        };
+        Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
     }
 
     /// Faces of a held body with no triangles at `t`, when its kernel gives its triangles and
@@ -1865,7 +1881,7 @@ impl Body {
     pub fn raycast_face(&self, origin: Vec3, dir: Vec3) -> Option<(f64, usize)> {
         if let Some(hits) = self.held_answer(|h| h.ray([origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z])) {
             let first = hits.ok()?.into_iter().filter(|h| h.distance.is_finite()).min_by(|a, b| a.distance.total_cmp(&b.distance))?;
-            return Some((first.distance, first.face));
+            return Some((first.distance, self.held_face_index(first.face)?));
         }
         let form = self.ops_body()?;
         let (ops, order) = &*form;
@@ -3557,8 +3573,17 @@ impl Body {
         }
         if let Some(hits) = self.held_answer(|h| h.ray(origin, direction)) {
             // Nearest first, finite only, as solidcore's answer is.
-            let mut hits: Vec<_> =
-                hits.map_err(KernelError::from)?.into_iter().filter(|h| h.distance.is_finite() && h.point.iter().all(|v| v.is_finite())).collect();
+            let mut hits: Vec<_> = hits
+                .map_err(KernelError::from)?
+                .into_iter()
+                .filter(|h| h.distance.is_finite() && h.point.iter().all(|v| v.is_finite()))
+                .map(|h| {
+                    let face = self
+                        .held_face_index(h.face)
+                        .ok_or_else(|| KernelError::Invalid(format!("a ray met face {}, which the body does not have", h.face)))?;
+                    Ok(solidcraft_kernel_api::FaceHit { face, ..h })
+                })
+                .collect::<Result<_>>()?;
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
         }
@@ -3703,17 +3728,17 @@ impl Body {
     }
 
     /// The stretches of another body's contact `run` (from [`Body::edges_on_faces`] or
-    /// [`crate::flush_edges`]) that this body leaves open beside it, `air` that contact's own
-    /// ([`solidcore_ops::Body::open_stretches`]): where this body does not stand on it. This body
-    /// is only read.
+    /// [`crate::flush_edges`], or a stretch of one this gave) that this body leaves open beside
+    /// it, `gap` and `air` that contact's own ([`solidcore_ops::Body::open_stretches`]): where this
+    /// body does not stand on it, with the gap at each stretch's ends. This body is only read.
     ///
     /// # Errors
-    /// [`KernelError::Invalid`] for a `tol` that is not finite and positive or a coordinate that
-    /// is not finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
-    pub fn open_stretches(&self, run: [[f64; 3]; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
+    /// [`KernelError::Invalid`] for a `tol` that is not finite and positive or a coordinate or gap
+    /// that is not finite; [`KernelError::Failed`] for a mesh body and the kernel's failure.
+    pub fn open_stretches(&self, run: [[f64; 3]; 2], gap: [f64; 2], air: [f64; 3], tol: f64) -> Result<Vec<OpenStretch>> {
         let form = self.exact_form("open stretches")?;
         let (body, _) = &*form;
-        body.open_stretches(run, air, tol).map_err(|e| ops_failure("open stretches", e))
+        body.open_stretches(run, gap, air, tol).map_err(|e| ops_failure("open stretches", e))
     }
 
     /// The closest points of `p` and faces `faces` (as trimmed) and edges `edges` (over their
@@ -3932,12 +3957,19 @@ impl Body {
         if let Some((faces, _)) = self.held_answer(|h| h.counts()) {
             return faces;
         }
+        // A kernel that gives no counts is counted by the topology it gives.
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().face_count();
+        }
         if self.mesh.is_some() { 1 } else { self.record.topology().faces.len() }
     }
     /// B-rep edges (none for a mesh body).
     pub fn edge_count(&self) -> usize {
         if let Some((_, edges)) = self.held_answer(|h| h.counts()) {
             return edges;
+        }
+        if let RecordCell::Held(_) = &self.record {
+            return self.topology().edge_count();
         }
         self.record.topology().edges.len()
     }

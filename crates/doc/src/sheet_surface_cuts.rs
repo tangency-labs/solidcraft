@@ -1770,7 +1770,7 @@ fn onto_panels(
     let strict = walls.is_some();
     let dev = sk.develop().map_err(|e| e.to_string())?;
     let frames = frames(sk, &dev).map_err(|e| e.to_string())?;
-    let (qa, qb) = (Query::new(was.record()), Query::new(now.record()));
+    let (qa, qb) = (Query::of(was), Query::of(now));
     let t = sk.sheet.thickness;
     let tol = tolerance(was);
     let sag = (was.size() * 1e-4).max(1e-4);

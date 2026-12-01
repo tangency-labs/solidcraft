@@ -280,13 +280,17 @@ fn held_mesh(m: solidcraft_geom::Mesh) -> HeldMesh {
     // Copied as solidcore gave it: no geometry is worked out here.
     let solidcraft_geom::Mesh { positions, normals, triangles, tri_face, edges, edge_faces, seams, smooth_edges, sharp_edges, .. } = m;
     let p = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+    // Its ids are its record's indices (its topology is its record's), so its edges are listed
+    // by them.
+    let edge_ids = (0u64..).take(edges.len()).collect();
     HeldMesh {
         positions: positions.into_iter().map(p).collect(),
         normals: normals.into_iter().map(p).collect(),
         triangles,
-        tri_face,
+        tri_face: tri_face.into_iter().map(u64::from).collect(),
         edges: edges.into_iter().map(|e| e.into_iter().map(p).collect()).collect(),
-        edge_faces,
+        edge_faces: edge_faces.into_iter().map(|fs| fs.into_iter().map(u64::from).collect()).collect(),
+        edge_ids,
         seams,
         smooth: smooth_edges,
         sharp: sharp_edges,
@@ -496,6 +500,24 @@ mod tests {
             }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
+    }
+
+    /// Exact face and edge queries of a held body ([`crate::query::Query::of`]) read the loopback's
+    /// own form, as solidcore's: the same faces at a point and the same edge points, with no
+    /// record made.
+    #[test]
+    fn a_held_body_answers_exact_queries_on_its_own_form_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(Body::from_record_unheld(drilled.record().clone()).unwrap());
+        let (q, solid) = (crate::query::Query::of(&held), crate::query::Query::of(&drilled));
+        for p in [Vec3::new(8.0, 5.0, 10.0), Vec3::new(0.0, 10.0, 15.0), Vec3::new(10.0, 20.0, 30.0)] {
+            assert_eq!(q.faces_at(p, 1e-6), solid.faces_at(p, 1e-6), "at {p:?}");
+        }
+        for e in 0..drilled.edge_count() {
+            assert_eq!(q.edge_points(e, 1e-3), solid.edge_points(e, 1e-3), "edge {e}");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
     /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:
