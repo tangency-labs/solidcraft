@@ -102,7 +102,8 @@ pub(crate) fn smlib_edges_for_record(keep_record: &[usize], record_edge_count: u
 /// merged into it), over `[body]`.
 pub(crate) fn heal(body: &Body, keep: &[Vec<Vec3>]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "heal");
-    let record = crate::native::brep_record(body)?;
+    // SMLib's heal, on solidcore's own form of the body.
+    let record = crate::native::shared_brep_record(body)?;
     // Each edge along a split line, by its record edge index.
     let mut kept_edges: Vec<usize> = Vec::new();
     if !keep.is_empty() {
