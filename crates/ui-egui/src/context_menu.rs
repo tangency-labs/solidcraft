@@ -5731,6 +5731,7 @@ mod tests {
         assert_eq!(h.app.session.occurrence_placement(&path).unwrap().world, placement.world);
         assert!(h.app.body_visible(&bodies_a[0]), "the selected part remains visible");
         assert!(!h.app.body_visible(&bodies_b[0]), "other assembly placements are hidden in the part view");
+        let original_view_subject = h.app.docs.views.active().subject.clone();
 
         assert!(crate::documents::finish_embedded_part(&mut h.app));
         assert_eq!(h.app.docs.views.active().id, assembly_view);
@@ -5746,10 +5747,6 @@ mod tests {
         ).unwrap()["occurrence"].as_u64().unwrap();
         let copy_path = vec![copy];
         let copy_placement = h.app.session.occurrence_placement(&copy_path).unwrap();
-        let original_view_subject = h.app.docs.views.views().iter()
-            .find(|view| crate::documents::part_view_path(view).as_deref() == Some(path.as_slice()))
-            .and_then(|view| view.subject.clone());
-
         let menu = items(&h.app, &Target::Occurrence { path: copy_path.clone() });
         let open_copy = menu.iter().find(|item| item.id == "ui.openPartInPosition")
             .expect("the repeated instance also offers Open Part in Position")
