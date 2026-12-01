@@ -26,6 +26,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 mod build;
+pub mod cam;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -534,6 +535,7 @@ pub use route::hole_stacks;
 pub use route::loft;
 pub use route::loft_regions;
 pub use route::loft_to_point;
+pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::member_along;

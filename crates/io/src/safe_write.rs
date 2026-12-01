@@ -69,26 +69,29 @@ fn write_synced(path: &Path, bytes: &[u8], report: bool, like: Option<&fs::Permi
         });
         #[cfg(not(unix))]
         let kept = Ok(());
-        let mut done = 0usize;
-        kept.and_then(|_| {
-            bytes.chunks(CHUNK).try_for_each(|chunk| {
-                if watch.as_ref().is_some_and(|w| w.cancelled()) {
-                    return Err(cancelled_error());
-                }
-                f.write_all(chunk)?;
-                done = done.saturating_add(chunk.len());
-                if report && let Some(w) = &watch {
-                    w.progress("writing", done, bytes.len());
-                }
-                Ok(())
-            })
-        })
-        .and_then(|_| flush(&f))
+        kept.and_then(|_| write_chunks(&mut f, bytes, report, watch.as_deref())).and_then(|_| flush(&f))
     };
     if written.is_err() {
         let _ = fs::remove_file(path);
     }
     written
+}
+
+/// Write `bytes` to `f` a [`CHUNK`] at a time, stopping when `watch` is cancelled and, with
+/// `report`, telling it how far the write is.
+fn write_chunks(f: &mut fs::File, bytes: &[u8], report: bool, watch: Option<&dyn solidcraft_kernel::watch::Watch>) -> std::io::Result<()> {
+    let mut done = 0usize;
+    bytes.chunks(CHUNK).try_for_each(|chunk| {
+        if watch.is_some_and(|w| w.cancelled()) {
+            return Err(cancelled_error());
+        }
+        f.write_all(chunk)?;
+        done = done.saturating_add(chunk.len());
+        if report && let Some(w) = watch {
+            w.progress("writing", done, bytes.len());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(unix)]
@@ -321,18 +324,7 @@ fn is_document_portal(path: &Path) -> bool {
 fn write_in_place(path: &Path, bytes: &[u8], report: bool) -> std::io::Result<()> {
     let watch = solidcraft_kernel::watch::current();
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
-    let mut done = 0usize;
-    bytes.chunks(CHUNK).try_for_each(|chunk| {
-        if watch.as_ref().is_some_and(|w| w.cancelled()) {
-            return Err(cancelled_error());
-        }
-        f.write_all(chunk)?;
-        done = done.saturating_add(chunk.len());
-        if report && let Some(w) = &watch {
-            w.progress("writing", done, bytes.len());
-        }
-        Ok(())
-    })?;
+    write_chunks(&mut f, bytes, report, watch.as_deref())?;
     f.set_len(bytes.len() as u64)?;
     flush(&f)
 }

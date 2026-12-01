@@ -46,6 +46,7 @@ pub mod body;
 pub mod boolean;
 pub mod bore_copies;
 pub mod bspline;
+pub mod cam;
 pub mod cancel;
 pub mod cap;
 pub mod cell_grid;

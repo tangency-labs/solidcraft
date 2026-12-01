@@ -592,6 +592,7 @@ pub const SECTIONS: &[Section] = &[
             "sketch.arc3d",
             "sketch.spline3d",
             "sketch.spline3d.control_point",
+            "sketch.blend_curve3d",
             "sketch.point3d",
         ],
     },
