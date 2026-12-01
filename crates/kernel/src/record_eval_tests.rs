@@ -1208,3 +1208,172 @@ fn a_disc_written_as_a_flat_revolution_takes_its_sense_from_forward() {
     assert!(normals[0].dot(normals[1]) < -1. + 1e-9, "forward turns the normal over: {normals:?}");
     assert!(normals.iter().any(|n| n.dot(want) > 1. - 1e-9), "one sense is the plane's normal {want:?}: {normals:?}");
 }
+
+/// A clamped spline of `n` controls and degree `p` on a circle of radius 10 in z = 0, knots 0, 1,
+/// 2... to `n - p`, its domain `[0, n - p]`.
+fn big_circle_spline(n: usize, p: usize) -> Curve {
+    let mut knots = vec![0.0; p + 1];
+    knots.extend((1..n - p).map(|i| i as f64));
+    knots.extend(std::iter::repeat_n((n - p) as f64, p + 1));
+    let points = (0..n)
+        .map(|i| {
+            let t = TAU * (i as f64) / (n as f64);
+            [10.0 * t.cos(), 10.0 * t.sin(), 0.0]
+        })
+        .collect();
+    Curve::Spline { knots, points }
+}
+
+/// A record with no faces whose edges are the given curves over the given intervals, each with
+/// its own two vertices at the curve's ends: all the edge reading in a plane looks at.
+fn edges_only(edges: &[(Curve, [f64; 2])]) -> crate::Body {
+    let mut record = crate::body::empty_record();
+    for (curve, interval) in edges {
+        let at = |t: f64| eval::CurveEval::new(curve).unwrap().point(t).unwrap();
+        let first = record.vertices.len() as u32;
+        for t in interval {
+            let p = at(*t);
+            record.vertices.push(Vertex { point: [p.x, p.y, p.z], tolerance: 1e-6 });
+        }
+        record.edges.push(Edge {
+            curve: curve.clone(),
+            nurbs: None,
+            interval: *interval,
+            vertices: [first, first + 1],
+            tolerance: 1e-6,
+            uses: Vec::new(),
+        });
+    }
+    crate::Body::bare(record, None)
+}
+
+/// Many edges of one body that share one 131072-control curve, each on a part of it, spend one
+/// budget between them, in the order given: `Body::planar_edges` reads, for each, whether it
+/// is parallel to the view and then its pieces, two reads of the net, each costing `n (p + 1) 2`
+/// units to cut, from the `NET_WORK` units of the body. So `NET_WORK / unit` reads (16 at degree 3,
+/// 3 at degree 16: 17301504 / 1048576 and 17301504 / 4456448, rounded down) are made, `reads / 2`
+/// edges whole, and the rest (and the edge whose second read finds the budget spent) are `None`;
+/// ordinary edges of the body, a line and a spline of 50 controls, are read after them all the same,
+/// and read alone a single big edge is read.
+#[test]
+fn edges_sharing_one_big_spline_are_read_from_one_budget() {
+    let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let n = 131_072;
+    for (p, reads) in [(3usize, 16usize), (16, 3)] {
+        let unit = n * (p + 1) * 2;
+        assert_eq!(crate::projection::NET_WORK / unit, reads, "degree {p}");
+        let big = big_circle_spline(n, p);
+        let domain = (n - p) as f64;
+        let mut edges: Vec<(Curve, [f64; 2])> = (0..300u32)
+            .map(|i| {
+                let from = 0.3 * domain + f64::from(i % 7);
+                (big.clone(), [from, from + 0.4 * domain])
+            })
+            .collect();
+        let line = Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] };
+        edges.push((line, [0.0, 1.0]));
+        edges.push((big_circle_spline(50, 3), [10.0, 30.0]));
+        let body = edges_only(&edges);
+        let all: Vec<usize> = (0..edges.len()).collect();
+        let read = body.planar_edges(&plane, &all);
+        let big_read: Vec<bool> = read.iter().take(300).map(Option::is_some).collect();
+        assert_eq!(big_read.iter().filter(|r| **r).count(), reads / 2, "degree {p}: big edges read");
+        assert!(big_read.iter().take(reads / 2).all(|r| *r), "degree {p}: the first edges are the ones read");
+        assert!(read[300].is_some(), "degree {p}: the line is read");
+        assert!(read[301].is_some(), "degree {p}: the small spline is read");
+        // The same edge alone, from a budget of its own, is read.
+        assert!(body.planar_edges(&plane, &[0])[0].is_some(), "degree {p}: one big edge alone");
+        // A caller that has no budget to share reads no big net, and the rest as before.
+        let none = body.planar_edges_within(&plane, &all, &mut 0);
+        assert!(none.iter().take(300).all(Option::is_none), "degree {p}: no budget");
+        assert!(none[300].is_some() && none[301].is_some(), "degree {p}: ordinary edges need none");
+    }
+}
+
+/// The reading of whole edges and of parts of curves for a sketch, each stretch of an outline
+/// one of them, takes its big nets from the one budget it is given: a part costs one read of the
+/// net (`n (p + 1) 2` units), an edge two (is it parallel, then its pieces), and the plain forms,
+/// with no budget, read no big net. A budget spent leaves the rest `None` (or an edge refused),
+/// which the sketch's outline takes as an edge it cannot read exactly.
+#[test]
+fn parts_of_one_big_spline_draw_on_the_budget_they_are_given() {
+    let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let (n, p) = (131_072usize, 3usize);
+    let unit = n * (p + 1) * 2;
+    let reads = crate::projection::NET_WORK / unit;
+    assert_eq!(reads, 16);
+    let big = big_circle_spline(n, p);
+    let domain = (n - p) as f64;
+    let part = |i: u32| {
+        let from = 0.3 * domain + f64::from(i % 7);
+        [from, from + 0.4 * domain]
+    };
+    let at = |t: f64| eval::CurveEval::new(&big).unwrap().point(t).unwrap();
+    let tol = 1e-3;
+    let mut nets = crate::projection::NET_WORK;
+    let done = (0..300u32)
+        .filter(|i| {
+            let range = part(*i);
+            let ends = [at(range[0]), at(range[1])];
+            crate::projection::project_curve_within(&big, range, true, ends, &plane, tol, &mut 262_144, &mut nets).is_some()
+        })
+        .count();
+    assert_eq!(done, reads, "parts read");
+    assert_eq!(nets, crate::projection::NET_WORK - reads * unit, "the budget left");
+    let range = part(0);
+    let ends = [at(range[0]), at(range[1])];
+    assert!(crate::projection::project_curve(&big, range, true, ends, &plane, tol, &mut 262_144).is_none(), "no budget, no big net");
+}
+
+/// The whole edges of one big net: see [`parts_of_one_big_spline_draw_on_the_budget_they_are_given`].
+#[test]
+fn edges_of_one_big_spline_draw_on_the_budget_they_are_given() {
+    let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let (n, p) = (5_000usize, 3usize);
+    let unit = n * (p + 1) * 2;
+    let big = big_circle_spline(n, p);
+    let domain = (n - p) as f64;
+    let part = |i: u32| {
+        let from = 0.3 * domain + f64::from(i % 7);
+        [from, from + 0.4 * domain]
+    };
+    let edges: Vec<(Curve, [f64; 2])> = (0..12u32).map(|i| (big.clone(), part(i))).collect();
+    let body = edges_only(&edges);
+    // A budget of two reads of the net is one whole edge (is it parallel, then its pieces): the
+    // first edge is read, and the 11 after it find nothing left. (A budget of the whole
+    // `NET_WORK` would read many more, each fitted to a circle after: the same count, slower.)
+    let mut nets = 2 * unit;
+    let whole = (0..edges.len()).filter(|e| matches!(body.projected_edge_within(&plane, *e, 200_000, 1e6, &mut nets), Ok(Some(_)))).count();
+    assert_eq!(whole, 1, "edges read");
+    assert!(nets < unit, "the budget is spent: {nets}");
+    assert!(matches!(body.projected_edge(&plane, 0, 200_000, 1e6), Ok(None) | Err(_)), "an edge with no budget reads no big net");
+}
+
+/// One whole edge of a big net costs about `n^2` after it is read, so an edge past the bound
+/// (9500 controls, about 5 s) or past degree 9 is refused at once, by count, before any work.
+/// Nets of 4096 controls or fewer, all the reader took before, are untouched.
+#[test]
+fn a_whole_edge_of_a_huge_net_is_refused_before_the_work() {
+    let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let refused = |n: usize, p: usize| {
+        let big = big_circle_spline(n, p);
+        let domain = (n - p) as f64;
+        let body = edges_only(&[(big, [0.3 * domain, 0.7 * domain])]);
+        let start = std::time::Instant::now();
+        let mut nets = crate::projection::NET_WORK;
+        let r = body.projected_edge_within(&plane, 0, 200_000, 1e6, &mut nets);
+        (r, start.elapsed())
+    };
+    let (r, took) = refused(65_536, 16);
+    assert!(r.is_err(), "degree 16 over 4096 controls is refused");
+    assert!(took.as_secs_f64() < 1.0, "refused at once, took {took:?}");
+    let (r, took) = refused(131_072, 3);
+    assert!(r.is_err(), "131072 controls cost too much for one edge");
+    assert!(took.as_secs_f64() < 1.0, "refused at once, took {took:?}");
+    let (r, _) = refused(9_501, 3);
+    assert!(r.is_err(), "one control over the bound is refused");
+    let (r, _) = refused(9_500, 3);
+    assert!(matches!(r, Ok(Some(_))), "the bound itself is read: {r:?}");
+    let (r, _) = refused(4_096, 3);
+    assert!(matches!(r, Ok(Some(_))), "4096 controls, as the reader always took, is read: {r:?}");
+}

@@ -6,6 +6,7 @@ use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{OpKind, Projections};
 
+pub use solidcore_ops::spline_projection::NET_WORK;
 pub use solidcore_record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 pub use solidcraft_kernel_api::projection::ProjectionRefused;
 
@@ -101,6 +102,25 @@ pub fn project_curve(
     }
 }
 
+/// [`project_curve`] where a big net (more than 4096 controls) draws on `nets`, a budget the
+/// caller starts at [`NET_WORK`] and shares among every read of one body; the plain form reads no
+/// big net.
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_within(
+    curve: &Curve,
+    interval: [f64; 2],
+    forward: bool,
+    ends: [Vec3; 2],
+    plane: &Plane,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
+) -> Option<Vec<PlanarPiece>> {
+    match which(OpKind::Projection) {
+        Which::Solidcore => Solidcore.project_curve_within(curve, interval, forward, ends, plane, tol, work, nets),
+    }
+}
+
 /// The part `interval` of `curve` lying in `plane` as sketch geometry; `None` where it isn't
 /// read exactly.
 pub fn projected_part(
@@ -129,6 +149,22 @@ pub fn projected_edge(
 ) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
     match which(OpKind::Projection) {
         Which::Solidcore => Solidcore.projected_edge(body, plane, index, tol, limit, max_coord),
+    }
+}
+
+/// [`projected_edge`] where the edge's big net (more than 4096 controls) draws on `nets` (see
+/// [`project_curve_within`]).
+pub fn projected_edge_within(
+    body: &Brep,
+    plane: &Plane,
+    index: usize,
+    tol: f64,
+    limit: usize,
+    max_coord: f64,
+    nets: &mut usize,
+) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
+    match which(OpKind::Projection) {
+        Which::Solidcore => Solidcore.projected_edge_within(body, plane, index, tol, limit, max_coord, nets),
     }
 }
 

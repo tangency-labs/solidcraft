@@ -818,8 +818,10 @@ fn resolve_uncached(
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
             source = LinkSource::Edge { body: name, at: q };
             edge_index = Some(e);
+            // One edge per call: no budget to share, and a fresh one per link would reset per edge. `&mut 0`
+            // reads no net over 4096 controls, exactly as before the cap rose.
             let planar = || match st.bodies.get(bi) {
-                Some(b) => Ok(exact_edges(b, plane, &[e])?.pop().flatten()),
+                Some(b) => Ok(exact_edges_within(b, plane, &[e], &mut 0)?.pop().flatten()),
                 None => Ok(None),
             };
             let section = || match st.bodies.get(bi) {
@@ -1362,7 +1364,17 @@ fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<WireCurve> {
 
 /// Exact native edge projections. Only mesh bodies may use the polyline fallback;
 /// unsupported native curves report an error rather than silently changing shape.
+///
+/// The big spline nets (more than 4096 controls) of `edges` share one budget, so a body whose edges
+/// share one big curve costs no more than that budget; an edge past it is refused.
 fn exact_edges(body: &crate::ModelBody, plane: &Plane, edges: &[usize]) -> Result<Vec<Option<Vec<LinkGeom>>>> {
+    exact_edges_within(body, plane, edges, &mut { solidcraft_kernel::projection::NET_WORK })
+}
+
+/// [`exact_edges`] drawing the big nets on `nets`, the body's budget a caller that reads its edges
+/// in several calls starts at the kernel's `NET_WORK`. `&mut 0` reads no big net (one edge per
+/// call, nothing to share).
+fn exact_edges_within(body: &crate::ModelBody, plane: &Plane, edges: &[usize], nets: &mut usize) -> Result<Vec<Option<Vec<LinkGeom>>>> {
     if body.body.is_mesh() {
         return Ok(vec![None; edges.len()]);
     }
@@ -1371,7 +1383,7 @@ fn exact_edges(body: &crate::ModelBody, plane: &Plane, edges: &[usize]) -> Resul
         .map(|e| {
             let projected = body
                 .body
-                .projected_edge(plane, *e, solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD)
+                .projected_edge_within(plane, *e, solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD, nets)
                 .map_err(|e| DocError::Invalid(e.to_string()))?;
             match projected {
                 Some(geometry) => projection_links(geometry).map(Some),
@@ -1835,7 +1847,9 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
         .min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
         .ok_or_else(|| lost("named projection edge"))?;
     let (mut wires, mut exact) = (Vec::new(), Vec::new());
-    let planar = || Ok(exact_edges(target, plane, &[index])?.pop().flatten());
+    // One edge per call: no budget to share, and a fresh one per link would reset per edge. `&mut 0`
+    // reads no net over 4096 controls, exactly as before the cap rose.
+    let planar = || Ok(exact_edges_within(target, plane, &[index], &mut 0)?.pop().flatten());
     let section = || edge_section(target, index, plane);
     let geom = edge_geom(plane, kind, planar, section, (pts, || edge_curves(Some(target), index)), &mut wires, &mut exact)?;
     if geom.is_empty() && wires.is_empty() {
@@ -3927,16 +3941,25 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     let size = body.body.size().max(1e-9);
     let q = solidcraft_kernel::query::Query::new(rec);
     let mut edges = Vec::new();
+    let stretches = q.outline_stretches(n, size).ok()?;
+    // One budget for the big spline nets of the whole edges and of the partial stretches together,
+    // however many of them share one curve; a stretch past it is not read exactly (the mesh's
+    // outline is traced then).
+    let mut nets = solidcraft_kernel::projection::NET_WORK;
+    // The whole edges, read in one call in the stretches' order (an edge's result does not depend
+    // on the others but for the budget, spent in that order).
+    let whole: Vec<usize> = stretches.iter().filter(|s| s.whole).map(|s| s.edge).collect();
+    let mut whole_read = exact_edges_within(body, plane, &whole, &mut nets).ok()?.into_iter();
     // The stretches of the edges on the outline, each projected as an edge link projects it.
-    for stretch in q.outline_stretches(n, size).ok()? {
+    for stretch in stretches {
         let e = stretch.edge;
         let edge = rec.edges.get(e)?;
         let geom = if stretch.whole {
-            let mut g = exact_edges(body, plane, &[e]).ok()?.pop().flatten()?;
+            let mut g = whole_read.next()??;
             at_vertices(body, plane, e, &mut g);
             g
         } else {
-            let pieces = solidcraft_kernel::projection::project_curve(
+            let pieces = solidcraft_kernel::projection::project_curve_within(
                 edge.parameters(),
                 stretch.range,
                 true,
@@ -3944,6 +3967,7 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
                 plane,
                 body.body.planar_edges_tolerance(),
                 &mut 262_144,
+                &mut nets,
             )?;
             let classified =
                 solidcraft_kernel::projection::classify_pieces(plane, &pieces, solidcraft_sketch::MAX_SPLINE_POINTS, solidcraft_sketch::MAX_COORD)

@@ -919,7 +919,7 @@ impl Body {
     }
 
     /// A body with `record` and nothing else set.
-    fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
+    pub(crate) fn bare(record: Brep, mesh: Option<std::sync::Arc<crate::meshbody::TriMesh>>) -> Body {
         let size = span_of(&record);
         Body {
             record: std::sync::Arc::new(record).into(),
@@ -2902,19 +2902,28 @@ impl Body {
     /// in a plane parallel to `plane`, except a cylinder's rim read along its axis
     /// ([`Body::cylinder_edge_projection`]). Nonparallel curves, unreadable edges and mesh
     /// bodies return `None`; drawing measurements must not measure a flattened image.
+    ///
+    /// The big nets (more than 4096 controls) of all `indices` share one budget
+    /// ([`crate::projection::NET_WORK`]), spent in the order given; an edge past it is `None`.
     pub fn planar_edges(&self, plane: &solidcore_record::Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        self.planar_edges_within(plane, indices, &mut { crate::projection::NET_WORK })
+    }
+
+    /// [`Body::planar_edges`] where the big nets draw on `nets`, the body's budget a caller that
+    /// reads its edges in several calls starts at [`crate::projection::NET_WORK`] and passes to
+    /// each. `&mut 0` reads no big net (a caller with one edge per call, which has no budget to
+    /// share).
+    pub fn planar_edges_within(&self, plane: &solidcore_record::Plane, indices: &[usize], nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
         if self.is_mesh() {
             return vec![None; indices.len()];
         }
         let tol = self.planar_edges_tolerance();
-        // One budget for the big nets of all the edges (a body's edges often share one curve).
-        let mut nets = solidcore_ops::spline_projection::NET_WORK;
         indices
             .iter()
             .map(|&i| {
                 let (record, index) = self.projection_record(i);
-                if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, &mut nets) {
-                    solidcore_ops::spline_projection::project_edges_within(&record, plane, &[index], tol, &mut nets).pop().flatten()
+                if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, nets) {
+                    solidcore_ops::spline_projection::project_edges_within(&record, plane, &[index], tol, nets).pop().flatten()
                 } else {
                     self.cylinder_projection_in(&record, plane, index, tol)
                 }
@@ -2935,19 +2944,33 @@ impl Body {
         limit: usize,
         max_coord: f64,
     ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
+        self.projected_edge_within(plane, edge, limit, max_coord, &mut 0)
+    }
+
+    /// [`Body::projected_edge`] where the edge's big net (more than 4096 controls) draws on
+    /// `nets`, the budget a caller that reads many edges of one body starts at
+    /// [`crate::projection::NET_WORK`] and passes to each; `&mut 0` reads no big net.
+    pub fn projected_edge_within(
+        &self,
+        plane: &solidcore_record::Plane,
+        edge: usize,
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> std::result::Result<Option<Vec<crate::projection::Projection>>, crate::projection::ProjectionRefused> {
         if self.is_mesh() {
             return Ok(None);
         }
         let tol = self.planar_edges_tolerance();
         let (record, index) = self.projection_record(edge);
-        let cylinder = if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
+        let cylinder = if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, nets) {
             solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
         } else {
             self.cylinder_projection_in(&record, plane, index, tol)
         };
         match cylinder {
             Some(pieces) => crate::projection::classify_pieces(plane, &pieces, limit, max_coord).map(Some),
-            None => crate::projection::projected_edge(&record, plane, index, tol, limit, max_coord),
+            None => crate::projection::projected_edge_within(&record, plane, index, tol, limit, max_coord, nets),
         }
     }
 

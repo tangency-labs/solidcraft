@@ -852,6 +852,9 @@ fn free_form(
 /// curve of several Bézier spans as the one B-spline it is (its clamped segment over the run's
 /// interval, its knots and weights its own). Spline and ellipse control points project between
 /// nonparallel planes too. `None` when the curve is not read exactly.
+///
+/// A net of more than 4096 controls is not read here (no budget of its own, so a caller's loop
+/// cannot multiply the cost); [`planar_curves_within`] reads it from the body's budget.
 #[must_use]
 pub fn planar_curves(
     k: &Kernel,
@@ -860,7 +863,7 @@ pub fn planar_curves(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
-    planar_curves_within(k, run, frame, tol, work, &mut { NET_WORK })
+    planar_curves_within(k, run, frame, tol, work, &mut 0)
 }
 
 /// [`planar_curves`] with the body's net budget `nets` (see [`NET_WORK`]) shared with the other
@@ -878,7 +881,8 @@ pub fn planar_curves_within(
 }
 
 /// Read only curves in a plane parallel to `frame`, including their trimmed spline nets.
-/// This keeps the parallel reader's eligibility separate from general projection.
+/// This keeps the parallel reader's eligibility separate from general projection. As
+/// [`planar_curves`], a net of more than 4096 controls needs [`parallel_curves_within`].
 #[must_use]
 pub fn parallel_curves(
     k: &Kernel,
@@ -887,7 +891,7 @@ pub fn parallel_curves(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
-    parallel_curves_within(k, run, frame, tol, work, &mut { NET_WORK })
+    parallel_curves_within(k, run, frame, tol, work, &mut 0)
 }
 
 /// [`parallel_curves`] with the body's net budget `nets` (see [`NET_WORK`]).

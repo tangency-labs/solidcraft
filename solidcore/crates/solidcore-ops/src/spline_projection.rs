@@ -15,6 +15,44 @@ pub use crate::prism::{PlanarPiece, PlanarSpline};
 const EDGE_WORK: usize = 262_144;
 /// The budget of a body's big nets ([`solidcore::prism::read::NET_WORK`]).
 pub const NET_WORK: usize = solidcore::prism::read::NET_WORK;
+/// Nets with more controls than this were refused before the control cap rose; the whole-edge
+/// reading below charges and bounds the ones above it.
+const BIG_NET: usize = 4_096;
+/// Most controls a whole edge's net may carry for [`projected_edge_within`] to read it.
+///
+/// Reading one whole edge costs about `n^2` steps after the net is read (measured in release:
+/// 0.93 s at n = 4097, 18.6 s at n = 16384, so about 55 ns per `n^2`); 9500 controls is
+/// about 5 s. Every net of 4096 or fewer controls, which was all the reader took before, is
+/// far inside it.
+const MAX_EDGE_CONTROLS: usize = 9_500;
+/// Highest degree the whole-edge classification reads (as `classify_pieces`).
+const MAX_EDGE_DEGREE: usize = 9;
+
+/// Refuse a whole edge whose big net would cost more than the bound, before any work on it.
+fn edge_cost_bound(edge: &solidcore_record::brep::Edge) -> Result<()> {
+    let (knots, controls) = match edge.parameters() {
+        Curve::Spline { knots, points } => (knots.len(), points.len()),
+        Curve::RationalSpline { knots, homogeneous } => (knots.len(), homogeneous.len()),
+        _ => return Ok(()),
+    };
+    if controls <= BIG_NET {
+        return Ok(());
+    }
+    if knots.saturating_sub(controls + 1) > MAX_EDGE_DEGREE {
+        return Err(Error::Refused {
+            operation: "spline_projection::projected_edge",
+            reason: "a spline edge of more than 4096 controls has a degree above 9",
+        });
+    }
+    if controls > MAX_EDGE_CONTROLS {
+        return Err(Error::Refused {
+            operation: "spline_projection::projected_edge",
+            reason:
+                "a spline edge of more than 9500 controls costs more to project than one edge may",
+        });
+    }
+    Ok(())
+}
 
 fn kernel_spline(s: &PlanarSpline) -> solidcore::prism::read::PlanarSpline {
     solidcore::prism::read::PlanarSpline {
@@ -57,7 +95,8 @@ pub fn split_spline(s: &PlanarSpline, limit: usize) -> Result<Vec<PlanarSpline>>
 }
 
 /// Project a native interval in its selected direction, preserving its exact form.
-/// `None` means the geometry could not be certified inside the work budget.
+/// `None` means the geometry could not be certified inside the work budget. A net of more than
+/// 4096 controls is not read (see [`project_curve_within`]).
 pub fn project_curve(
     curve: &Curve,
     interval: [f64; 2],
@@ -67,8 +106,24 @@ pub fn project_curve(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
+    project_curve_within(curve, interval, forward, ends, plane, tol, work, &mut 0)
+}
+
+/// [`project_curve`] where a big net (more than 4096 controls) draws on `nets`, a budget the
+/// caller starts at [`NET_WORK`] and shares among every read of one body.
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_within(
+    curve: &Curve,
+    interval: [f64; 2],
+    forward: bool,
+    ends: [Vec3; 2],
+    plane: &Plane,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
+) -> Option<Vec<PlanarPiece>> {
     let curve = convert::curve(curve).ok()?;
-    kernel::project_curve(
+    kernel::project_curve_within(
         &curve,
         interval,
         forward,
@@ -76,6 +131,7 @@ pub fn project_curve(
         &convert::plane(plane),
         tol,
         work,
+        nets,
     )
     .map(record_pieces)
 }
@@ -145,7 +201,7 @@ pub fn project_edges(
     edges: &[usize],
     tol: f64,
 ) -> Vec<Option<Vec<PlanarPiece>>> {
-    project_edges_within(body, plane, edges, tol, &mut { NET_WORK })
+    project_edges_within(body, plane, edges, tol, &mut 0)
 }
 
 /// [`project_edges`] where the big nets of the edges draw on `nets`, a budget the caller starts
@@ -232,7 +288,7 @@ pub fn has_parallel_projection(
     index: usize,
     tol: f64,
 ) -> bool {
-    has_parallel_projection_within(body, plane, index, tol, &mut { NET_WORK })
+    has_parallel_projection_within(body, plane, index, tol, &mut 0)
 }
 
 /// [`has_parallel_projection`] where the edge's big net draws on `nets` (see
@@ -324,6 +380,26 @@ pub fn projected_edge(
     limit: usize,
     max_coord: f64,
 ) -> Result<Option<Vec<crate::conic_projection::Projection>>> {
+    projected_edge_within(body, plane, index, tol, limit, max_coord, &mut 0)
+}
+
+/// [`projected_edge`] where the edge's big net (more than 4096 controls) draws on `nets`, a
+/// budget the caller starts at [`NET_WORK`] and shares among every read of one body.
+///
+/// # Errors
+/// Those of [`projected_edge`].
+pub fn projected_edge_within(
+    body: &solidcore_record::brep::Brep,
+    plane: &Plane,
+    index: usize,
+    tol: f64,
+    limit: usize,
+    max_coord: f64,
+    nets: &mut usize,
+) -> Result<Option<Vec<crate::conic_projection::Projection>>> {
+    if let Some(edge) = body.edges.get(index) {
+        edge_cost_bound(edge)?;
+    }
     if let Some(edge) = body
         .edges
         .get(index)
@@ -353,7 +429,7 @@ pub fn projected_edge(
             ));
         }
     }
-    let Some(pieces) = project_edges(body, plane, &[index], tol)
+    let Some(pieces) = project_edges_within(body, plane, &[index], tol, nets)
         .into_iter()
         .next()
         .flatten()

@@ -70,6 +70,21 @@ pub trait Projections: Backend {
         tol: f64,
         work: &mut usize,
     ) -> Option<Vec<PlanarPiece>>;
+    /// [`Projections::project_curve`] where a big net (more than 4096 controls) draws on `nets`,
+    /// a budget the caller starts at `NET_WORK` and shares among every read of one body; the
+    /// plain form reads no big net.
+    #[allow(clippy::too_many_arguments)]
+    fn project_curve_within(
+        &self,
+        curve: &Curve,
+        interval: [f64; 2],
+        forward: bool,
+        ends: [Vec3; 2],
+        plane: &Plane,
+        tol: f64,
+        work: &mut usize,
+        nets: &mut usize,
+    ) -> Option<Vec<PlanarPiece>>;
     /// The part `interval` of `curve` lying in `plane` as sketch geometry; `None` where it isn't
     /// read exactly.
     fn projected_part(
@@ -92,6 +107,18 @@ pub trait Projections: Backend {
         tol: f64,
         limit: usize,
         max_coord: f64,
+    ) -> Result<Option<Vec<Projection>>, ProjectionRefused>;
+    /// [`Projections::projected_edge`] where the edge's big net (more than 4096 controls) draws
+    /// on `nets` (see [`Projections::project_curve_within`]).
+    fn projected_edge_within(
+        &self,
+        body: &Brep,
+        plane: &Plane,
+        index: usize,
+        tol: f64,
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
     ) -> Result<Option<Vec<Projection>>, ProjectionRefused>;
     /// The projected pieces of one stretch of an edge, tidied: a point (an edge seen end on)
     /// dropped, a conic spline as its conic spans, a conic seen edge on as its line, circular

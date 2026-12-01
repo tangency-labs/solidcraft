@@ -6073,5 +6073,7 @@ fn one_big_spline_edge_is_read_from_a_fresh_budget() {
         true,
     );
     let mut work = 262_144usize;
-    assert!(planar_curves(&k, &r, &xy(), 1e-7, &mut work).is_some());
+    assert!(planar_curves_within(&k, &r, &xy(), 1e-7, &mut work, &mut { NET_WORK }).is_some());
+    // Without a body budget the plain entry point reads no big net.
+    assert!(planar_curves(&k, &r, &xy(), 1e-7, &mut 262_144usize).is_none());
 }

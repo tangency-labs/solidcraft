@@ -81,6 +81,34 @@ impl Projections for Solidcore {
         spline::project_curve(curve, interval, forward, ends, plane, tol, work)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn project_curve_within(
+        &self,
+        curve: &Curve,
+        interval: [f64; 2],
+        forward: bool,
+        ends: [Vec3; 2],
+        plane: &Plane,
+        tol: f64,
+        work: &mut usize,
+        nets: &mut usize,
+    ) -> Option<Vec<PlanarPiece>> {
+        spline::project_curve_within(curve, interval, forward, ends, plane, tol, work, nets)
+    }
+
+    fn projected_edge_within(
+        &self,
+        body: &Brep,
+        plane: &Plane,
+        index: usize,
+        tol: f64,
+        limit: usize,
+        max_coord: f64,
+        nets: &mut usize,
+    ) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
+        spline::projected_edge_within(body, plane, index, tol, limit, max_coord, nets).map_err(refused)
+    }
+
     fn projected_part(
         &self,
         curve: &Curve,

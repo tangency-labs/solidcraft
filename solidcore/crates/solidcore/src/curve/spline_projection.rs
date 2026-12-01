@@ -507,7 +507,8 @@ pub fn split_planar_at(
 }
 
 /// Project one native curve interval, preserving its selected direction and exact form.
-/// The analytic decisions and their whole-span certificates are those of prism reading.
+/// The analytic decisions and their whole-span certificates are those of prism reading. A net of
+/// more than 4096 controls is not read (see [`project_curve_within`]).
 pub fn project_curve(
     curve: &Curve,
     interval: [f64; 2],
@@ -517,9 +518,7 @@ pub fn project_curve(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
-    project_curve_within(curve, interval, forward, ends, frame, tol, work, &mut {
-        crate::prism::read::NET_WORK
-    })
+    project_curve_within(curve, interval, forward, ends, frame, tol, work, &mut 0)
 }
 
 /// [`project_curve`] with the body's net budget `nets` ([`crate::prism::read::NET_WORK`]), shared
@@ -594,7 +593,8 @@ pub fn cylinder_projection(
 }
 
 /// Whether the selected native curve is readable in a plane parallel to `frame`.
-/// Uses the same trimmed-net and endpoint checks as projection, with the parallel guard.
+/// Uses the same trimmed-net and endpoint checks as projection, with the parallel guard. A net of
+/// more than 4096 controls is not read (see [`has_parallel_projection_within`]).
 pub fn has_parallel_projection(
     curve: &Curve,
     interval: [f64; 2],
@@ -603,9 +603,7 @@ pub fn has_parallel_projection(
     tol: f64,
     work: &mut usize,
 ) -> bool {
-    has_parallel_projection_within(curve, interval, ends, frame, tol, work, &mut {
-        crate::prism::read::NET_WORK
-    })
+    has_parallel_projection_within(curve, interval, ends, frame, tol, work, &mut 0)
 }
 
 /// [`has_parallel_projection`] with the body's net budget `nets`
