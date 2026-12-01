@@ -260,7 +260,9 @@ not checked.
 
 Mesh bodies (STL, 3MF and OBJ imports) are not checked by either command: each is listed in
 `unchecked` as `{a: name, b: null, reason: "mesh body: not checked"}`, so `count: 0` or an empty
-`overlaps` is not mistaken for "no overlap" when a mesh body was in the design.
+`overlaps` is not mistaken for "no overlap" when a mesh body was in the design. A pair with an
+open body (a surface body or an open shell) that touches or lies inside the other body is listed
+the same way, with the reason `open body: not checked`, since an open body encloses no volume.
 
 **Gear**, **Rack and Pinion** and **Screw** (on the **ASSEMBLE** panel) are motion links whose
 ratio comes from the parts rather than a typed number:
@@ -629,6 +631,17 @@ the assembly last read them (`changed`). When a file can't be reached it also gi
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
 table) stay in the part's own design.
+
+To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
+saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
+component with its own history, as **Break Link** brings it, the links are cut and the rebuild
+cache is left out (the file rebuilds when it opens), so the file is small. Imported bodies stay,
+since they are the source. The open design, its file and its linked files are not changed, and
+Package refuses to write over the design's own file or a file it links. A linked design that
+can't be read keeps the bodies it last read, without history, and the reply's `not_included`
+(the status line in the app) names it. With **Keep history** off (`keep_history: false`) the
+package holds the bodies only, with no timeline, each as exact B-rep or, named in `as_mesh`, as a
+mesh.
 
 When a part changes, the designs that link it, and the ones that link those, are out of date.
 `inspect.where_used` (`path`, `root`, `max_depth?`) lists them: it reads the link information of

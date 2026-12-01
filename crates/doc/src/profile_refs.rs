@@ -603,9 +603,10 @@ const SIDE_TOL: f64 = 1e-9;
 /// The side of each curve of `profile`'s outer loop that the profile lies on. The outer loop
 /// runs counter-clockwise, with the region on its left; each piece is matched to the one curve of
 /// the loop whose line or circle it lies on, and the kernel says which side of that curve the
-/// region is on (`planar::left_side_along_line`, `left_side_inside_circle`). `None` when a
-/// curve is not a line, an arc or a circle, a piece lies on no curve of the loop or on several, or
-/// the region lies on both sides of one curve.
+/// region is on (`planar::left_side_along_line`, `left_side_inside_circle`). A curve the
+/// region lies on both sides of (a line that cuts a ring open runs through its outline twice, once
+/// each way) is [`CurveSide::Both`]. `None` when a curve is not a line, an arc or a circle, or
+/// a piece lies on no curve of the loop or on several.
 fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::Profile) -> Option<std::collections::BTreeMap<String, CurveSide>> {
     use solidcore_record::Seg2;
     use solidcraft_kernel::planar;
@@ -661,8 +662,12 @@ fn curve_sides(sketch: &solidcraft_sketch::Sketch, profile: &solidcraft_sketch::
             Some((*id, side))
         });
         let (id, side) = on.next()?;
-        if on.next().is_some() || *sides.entry(id.clone()).or_insert(side) != side {
+        if on.next().is_some() {
             return None;
+        }
+        let found = sides.entry(id.clone()).or_insert(side);
+        if *found != side {
+            *found = CurveSide::Both;
         }
     }
     (sides.len() == ids.len()).then_some(sides)
@@ -732,6 +737,7 @@ fn sided_names(want: &std::collections::BTreeMap<&str, CurveSide>) -> String {
         CurveSide::Outside => "outside",
         CurveSide::Left => "left of",
         CurveSide::Right => "right of",
+        CurveSide::Both => "on both sides of",
     };
     want.iter().map(|(curve, s)| format!("{} `{curve}`", side(s))).collect::<Vec<_>>().join(", ")
 }
