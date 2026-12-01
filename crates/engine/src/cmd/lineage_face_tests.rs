@@ -4,7 +4,8 @@
 //! (`FaceCertificate::Lineage`), follow the face through parameter edits and survive a save.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::FaceAttachmentStatus;
 use solidcraft_doc::config::FaceCertificate;
 use solidcraft_geom::prelude::*;
@@ -80,6 +81,24 @@ fn a_cut_wall_and_floor_take_a_sketch_that_follows_the_cut() {
     let t = reopened(&s);
     assert!((healthy(&t, "Wall").0.origin.x - 20.).abs() < 1e-9);
     assert!((healthy(&t, "Floor").0.origin.z - 5.).abs() < 1e-9);
+}
+
+/// T-2073: a Move in place before a sketch leaves the sketch's frame where it was, its origin over
+/// the design origin. Composing the Move into the body's source frame put the frame of every
+/// sketch on a moved body's face that far off, so a design saved earlier rebuilt it there.
+#[test]
+fn a_move_before_a_sketch_leaves_its_frame_over_the_design_origin() {
+    let mut s = slotted_block();
+    let body = s.model.state().bodies[0].name.clone();
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [100, 50, 0]}));
+    no_errors(&s);
+    sketch_on(&mut s, [120., 65., 5.], "Floor");
+    let (floor, certificate) = healthy(&s, "Floor");
+    assert_eq!(certificate, Some(FaceCertificate::Lineage));
+    for floor in [floor, healthy(&reopened(&s), "Floor").0] {
+        let (o, n) = (floor.origin, floor.normal());
+        assert!((n.z - 1.).abs() < 1e-9 && o.x.abs() < 1e-9 && o.y.abs() < 1e-9 && (o.z - 5.).abs() < 1e-9, "{floor:?}");
+    }
 }
 
 #[test]

@@ -2289,6 +2289,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str) ->
         return Err(bad(cmd, e));
     }
     d.rename_body_keys(&old, name);
+    d.rename_canvas_body(&old, name, &st);
     // A sketch projecting the body in another placement of its component keeps it.
     super::sketch_project::follow_placed_renames(d, &st, &placed, Some((&old, name)));
     s.remember_body_rename(&previous, &old, name);

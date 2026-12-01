@@ -1,4 +1,4 @@
-//! The Appearance page of Preferences: the theme, the accent, the interface scale and font, and
+//! The Appearance page of Preferences: the theme, the interface scale and font, and
 //! colour vision. The page reads and writes the host's [`AppearanceSettings`] through
 //! [`AppearanceHost`]. The theme browser ([`crate::prefs_appearance_themes`]), the scale's live
 //! preview and the colour vision figures ([`crate::prefs_appearance_figures`]) are the kit's, over
@@ -16,7 +16,7 @@ use solidcraft_ui_registry as registry;
 
 /// What the Appearance page needs from its host: the settings, read and written as a whole, which
 /// rows the host can honour, which an organization's policy sets, and the parts of the page the
-/// host draws itself. Rows and policies are named by the keys of [`FIELDS`] (`theme`, `accent`,
+/// host draws itself. Rows and policies are named by the keys of [`FIELDS`] (`theme`,
 /// `ui_scale`, `ui_font`, `color_vision`).
 pub trait AppearanceHost {
     /// The settings as they are now.
@@ -102,20 +102,15 @@ pub trait AppearanceHost {
     fn has_theme_options(&self) -> bool {
         false
     }
-    /// Rows of the host's own at the top of the view section, above the accent: its view's
+    /// Rows of the host's own at the top of the view section, at the top: its view's
     /// background, its logo.
     fn view_rows(&mut self, _ui: &mut Ui) {}
     /// Whether the host has [`Self::view_rows`]: the section is then "Viewport and logo"; without
-    /// them it holds the accent under "Color".
+    /// them it holds the theme file rows under "Color".
     fn has_view_rows(&self) -> bool {
         false
     }
-    /// Whether the theme in use takes an accent; when it does not, the accent row is disabled
-    /// and says why.
-    fn accent_accepted(&self) -> bool {
-        true
-    }
-    /// Rows under the accent: a theme file the host follows, say.
+    /// Rows under the view rows: a theme file the host follows, say.
     fn theme_file_rows(&mut self, _ui: &mut Ui) {}
     /// The live preview beside the interface scale, at the scale being chosen: by default the
     /// kit's ([`crate::prefs_appearance_figures::scale_specimen`]).
@@ -158,7 +153,7 @@ pub fn appearance_page<H: AppearanceHost>(ui: &mut Ui, host: &mut H) {
             host.heading_tag(),
         );
         theme(host, ui);
-        view(&mut s, host, ui, &t);
+        view(host, ui, &t);
         scale(&mut s, host, ui);
         colour_vision(&mut s, host, ui, &t);
     });
@@ -182,9 +177,9 @@ fn theme(host: &mut impl AppearanceHost, ui: &mut Ui) {
     });
 }
 
-/// The view section: the host's own view rows, the accent, then the host's theme file rows. A host
-/// without view rows has the accent under a neutral heading.
-fn view(s: &mut AppearanceSettings, host: &mut impl AppearanceHost, ui: &mut Ui, t: &Tokens) {
+/// The view section: the host's own view rows, then the host's theme file rows. A host without
+/// view rows has the theme file rows under a neutral heading.
+fn view(host: &mut impl AppearanceHost, ui: &mut Ui, t: &Tokens) {
     let (key, heading) = if host.has_view_rows() {
         ("viewport_logo", solidcraft_ui_text::tr_by_id("prefs.appearance.viewport_logo"))
     } else {
@@ -193,50 +188,9 @@ fn view(s: &mut AppearanceSettings, host: &mut impl AppearanceHost, ui: &mut Ui,
     crate::settings_section(ui, key, heading, |ui| {
         crate::settings_form(ui, t.space_24 * 6.0 + t.space_6, |ui| {
             host.view_rows(ui);
-            if host.offers("accent") {
-                let accepted = host.accent_accepted();
-                let locked = host.locked("accent");
-                crate::settings_locked_below(ui, locked, |ui| accent_row(&mut s.accent, accepted, ui));
-            }
             host.theme_file_rows(ui);
         });
     });
-}
-
-/// Accent: the theme's own, a preset, or any colour; a theme that keeps its own shows the row
-/// disabled.
-fn accent_row(accent: &mut String, accepted: bool, ui: &mut Ui) {
-    ui.add_enabled_ui(accepted, |ui| {
-        crate::row(ui, solidcraft_ui_text::tr_by_id("prefs.accent"), |ui| {
-            let own = accent.is_empty();
-            let chip = crate::choice_chip(ui, "accent_theme", solidcraft_ui_text::tr_by_id("prefs.accent_theme"), own);
-            registry::publish_target("prefs:accent:theme", chip.rect);
-            if chip.clicked() {
-                accent.clear();
-            }
-            // Any other colour: the shared picker, starting from the accent on now.
-            let on = solidcraft_theme::parse_accent(accent.as_str()).unwrap_or(Tokens::get().accent);
-            let mut rgb = [on.r(), on.g(), on.b()];
-            if crate::color_field(ui, &mut rgb).changed() {
-                *accent = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-            }
-        });
-        // The presets wrap on their own lines: a row clips its controls to one line.
-        crate::swatch_grid(ui, &ACCENTS, |ui, hex| {
-            let Some(color) = solidcraft_theme::parse_accent(hex) else { return };
-            let chosen = accent.eq_ignore_ascii_case(hex);
-            // Search draws the page unseen first (#15902): that copy takes an id of its own place.
-            let id = if ui.is_visible() { egui::Id::unique(("sc_accent", hex)) } else { ui.scope_id().with(("sc_accent", hex)) };
-            let swatch = crate::color_swatch(ui, id, color, chosen, hex, ());
-            registry::publish_target(&format!("prefs:accent:{hex}"), swatch.rect);
-            if swatch.clicked() {
-                *accent = (*hex).to_string();
-            }
-        });
-    });
-    if !accepted {
-        ui.label(egui::RichText::new(solidcraft_ui_text::tr_by_id("prefs.accent_locked")).weak());
-    }
 }
 
 /// The Scale & text section: the interface scale with its presets and the host's live preview,

@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use schemars::Schema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::check::schema_keys;
 use super::features::{BoxParams, ExtrudeParams};
@@ -660,6 +661,7 @@ fn ui_prefs_theme_options_output_schema_matches_serialized_reply() {
         ]
         .into(),
         theme_option_notices: vec![ThemeOptionNotice { id: "removed".into(), kind: ThemeOptionNoticeKind::UnknownOption }],
+        theme_accent: None,
     };
     let reply = PrefsReply { options, settings: [("theme".into(), json!("a")), ("theme_options".into(), json!({"a":{"enabled":true}}))].into() };
     let value = serde_json::to_value(&reply).unwrap();

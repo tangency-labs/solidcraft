@@ -1,6 +1,7 @@
 //! Rounded Rectangle (#891): a 2-point rectangle whose corners are filleted alike, in one step.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
 
@@ -75,6 +76,34 @@ fn a_rounded_rectangle_is_one_undo_step() {
     run(&mut s, "edit.undo", json!({}));
     let sk = solved(&s);
     assert!(sk.curves.is_empty(), "undo removes the whole shape: {:?}", sk.curves.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn equal_rounded_rectangles_square_before_radius_validation_and_keep_one_size() {
+    let mut s = sketch();
+    // The raw 40 x 10 rectangle cannot take this radius; its square 40 x 40 can.
+    let r = run(&mut s, "sketch.rectangle.rounded", json!({"p0": [1, 2], "p1": [41, 12], "radius": 8, "equal": true, "connect": false}));
+    let area = |s: &mut Session| {
+        let si = run(s, "sketch.inspect", json!({}));
+        assert_ne!(si["status"], "conflict", "{si}");
+        assert_eq!(si["profiles"].as_array().unwrap().len(), 1, "{si}");
+        (si["profiles"][0]["area_mm2"].as_f64().unwrap(), si["dof"].as_i64().unwrap())
+    };
+    let (actual, dof) = area(&mut s);
+    let corner_loss = (4.0 - std::f64::consts::PI) * 64.0;
+    assert!((actual - (1600.0 - corner_loss)).abs() < 1e-6, "{actual}");
+    assert_eq!(dof, 3);
+    // One outer width dimension drives height, while the corner radius stays 8 mm.
+    run(&mut s, "sketch.dimension", json!({"entities": [r["sides"]["left"], r["sides"]["right"]], "value": 30}));
+    let (actual, dof) = area(&mut s);
+    assert!((actual - (900.0 - corner_loss)).abs() < 1e-6, "{actual}");
+    assert_eq!(dof, 2);
+    for radius in radii(&s, &ids(&r["arcs"])) {
+        assert!((radius - 8.0).abs() < 1e-6, "{radius}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(solved(&s).curves.is_empty(), "equal, fillets and centre undo together");
 }
 
 #[test]

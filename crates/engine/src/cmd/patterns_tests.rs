@@ -2,7 +2,8 @@ use solidcraft_geom::{MeshGeom, Vec3Geom};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

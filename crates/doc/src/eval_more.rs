@@ -847,6 +847,7 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.transferred = mb.transferred;
     next.source_name = mb.source_name.clone();
     next.source_transform = mb.source_transform;
+    next.support_frame = mb.support_frame;
     next.imported = mb.imported.clone();
     *mb = next;
 }
@@ -890,7 +891,9 @@ fn convert_to_sheet(
     let picks = edge_picks(f, &mb, bends, warning)?;
     let placement = doc.component_transform(doc.model_body_component(&mb));
     let to_world = doc.model_body_offset(&mb).map(|offset| crate::mat_mul(&placement, offset)).unwrap_or(placement);
-    let conversion = crate::convert_surfaces(&mb, &values, &picks, faces, engrave, direction == "outside", &to_world)?;
+    let plain = crate::sheet_plain_threads::plain_threads(&mb);
+    let source = plain.as_ref().map_or(&mb, |(p, _)| p);
+    let conversion = crate::convert_surfaces(source, &values, &picks, faces, engrave, direction == "outside", &to_world)?;
     for note in &conversion.notes {
         append_warning(warning, note.clone());
     }
@@ -903,11 +906,11 @@ fn convert_to_sheet(
     let as_ruled = |own: f64| same(own, sheet.thickness) && conversion.modelled_radii.iter().all(|(_, r)| same(*r, conversion.rule_radius));
     let (sheet, solid) = match conversion.own_thickness {
         None => (sheet, solid),
-        Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &mb.body)?,
+        Some(own) if as_ruled(own) => crate::sheet_surface_cuts::engraved(&sheet, &solid, &source.body)?,
         Some(own) => {
             let mut as_modelled = sheet.as_modelled(own, &conversion.modelled_radii);
             let built = as_modelled.build()?;
-            let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &mb.body)?;
+            let (read, _) = crate::sheet_surface_cuts::engraved(&as_modelled, &built, &source.body)?;
             let mut sheet = sheet;
             sheet.recesses = read.recesses;
             sheet.countersinks = read.countersinks;
@@ -916,8 +919,14 @@ fn convert_to_sheet(
         }
     };
     // Its faces named from the faces of the body its panels were (see `PanelMade::Converted`).
-    let none = vec![None; mb.body.face_count()];
-    let lineage = crate::lineage::sheet_lineage(Some(crate::lineage::SheetBefore::found(&mb, &none)), &sheet, &solid);
+    let none = vec![None; source.body.face_count()];
+    let before = match &plain {
+        Some((p, traced)) => {
+            crate::lineage::SheetBefore { name: &mb.name, body: &p.body, faces: p.body.face_count(), parts: &none, made: Some(traced) }
+        }
+        None => crate::lineage::SheetBefore::found(&mb, &none),
+    };
+    let lineage = crate::lineage::sheet_lineage(Some(before), &sheet, &solid);
     if let Some(b) = st.bodies.iter_mut().find(|b| b.name == *body) {
         replace_traced_sheet_body(b, solid, lineage, &sheet.frames);
     }

@@ -348,6 +348,7 @@ struct BodyKey {
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
+    support_frame: Option<[[u64; 4]; 4]>,
 }
 
 impl BodyKey {
@@ -370,6 +371,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
+            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -435,7 +437,7 @@ struct Writer {
     last_threads: Option<(Arc<ModelState>, Vec<usize>)>,
     states: Vec<Json>,
     state_index: HashMap<usize, usize>,
-    /// Each kernel body's place in `bodies`, by its record.
+    /// Each kernel body's place in `bodies`, by its solid (`Body::solid_id`: no record is read).
     body_index: HashMap<usize, usize>,
     /// The rounds that made bodies (`Body::rounds`): the body, the body they were made on (both
     /// places in `bodies`), and the edges they rounded there with their radii.
@@ -534,6 +536,9 @@ impl Writer {
         if b.source_transform != crate::IDENTITY {
             r["source_transform"] = json!(b.source_transform);
         }
+        if let Some(m) = b.support_frame {
+            r["support_frame"] = json!(m);
+        }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
         }
@@ -572,7 +577,7 @@ impl Writer {
     /// were made on, each written once though no state holds it: a later round at a corner where
     /// they meet blends them again, in a model opened from the file as in one evaluated anew.
     fn body(&mut self, body: &Body) -> usize {
-        let key = |b: &Body| std::ptr::from_ref(b.record()).addr();
+        let key = |b: &Body| b.solid_id();
         self.bodies.push(body.clone());
         let first = self.bodies.len() - 1;
         self.body_index.entry(key(body)).or_insert(first);
@@ -995,6 +1000,13 @@ impl SavedModel {
                     return Err(bad("saved model: transform"));
                 }
                 b.source_transform = m;
+            }
+            if let Some(m) = r.get("support_frame") {
+                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
+                if m.iter().flatten().any(|x| !x.is_finite()) {
+                    return Err(bad("saved model: support frame"));
+                }
+                b.support_frame = Some(m);
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
@@ -1712,7 +1724,7 @@ impl Model {
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
                 for body in &mut Arc::make_mut(current).bodies {
-                    let key = (std::ptr::from_ref(body.body.record()).addr(), body.names.id());
+                    let key = (body.body.solid_id(), body.names.id());
                     if original && body.feature == f.id && before.body(&body.name).is_none() {
                         construction.insert(key, f.id);
                     }

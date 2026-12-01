@@ -80,6 +80,25 @@ pub fn hold(body: Body) -> Body {
     held
 }
 
+/// solidcore's own body behind `body`, when the loopback kernel holds it ([`Body::own`]).
+pub(crate) fn own(body: &Body) -> Option<&Body> {
+    body.held_body()?.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
+}
+
+/// The loopback kernel's version, as it tags the bodies it stores
+/// ([`solidcraft_kernel_api::HeldBody::store`]).
+const VERSION: &str = concat!("loopback (solidcraft-kernel ", env!("CARGO_PKG_VERSION"), ")");
+
+/// The body the loopback kernel stored as `stored` ([`HeldBody::store`]: solidcore's native file
+/// of the body it holds), held by it again. `Err` for another version's.
+pub(crate) fn restore(stored: &solidcraft_kernel_api::StoredBody) -> crate::Result<Body> {
+    if stored.version != VERSION {
+        return Err(crate::KernelError::Invalid(format!("native B-rep: a body of {}, not {VERSION}", stored.version)));
+    }
+    let body = crate::native::decode_record_body(&stored.bytes, Body::from_record_unheld)?;
+    Ok(hold(body))
+}
+
 /// A body the loopback kernel holds: solidcore's body, which answers in the record's own
 /// numbering, so nothing is renumbered.
 #[derive(Debug)]
@@ -104,6 +123,11 @@ impl HeldBody for Loopback {
         Some(self.body.tolerance())
     }
 
+    fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+        let b = self.body.exact_bounds().ok()?;
+        Some([[b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]])
+    }
+
     fn counts(&self) -> Option<(usize, usize)> {
         Some((self.body.face_count(), self.body.edge_count()))
     }
@@ -122,7 +146,9 @@ impl HeldBody for Loopback {
     }
 
     fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
-        Some(Ok(crate::topology::of_record(self.body.record())))
+        // Its topology is its record's, read without moving a placed copy's record (as
+        // solidcore's own body reads it, [`Body::topology`]).
+        Some(Ok(crate::topology::of_record(self.body.record.topology())))
     }
 
     fn history(&self) -> Option<Result<solidcraft_kernel_api::HeldHistory, BackendError>> {
@@ -165,6 +191,24 @@ impl HeldBody for Loopback {
         )
     }
 
+    fn store(&self) -> Option<Result<solidcraft_kernel_api::StoredBody, BackendError>> {
+        // Only the kernel's part: the shape. What the app keeps on a body (colour, paint, face
+        // splits and sources, history, measured size) the router stores beside it from the body
+        // it holds; the copy made at hold time may carry other values of them.
+        let shape = Body {
+            color: None,
+            paint: None,
+            splits: None,
+            face_sources: None,
+            regularization_protected: false,
+            history: None,
+            size: 0.0,
+            ..self.body.clone()
+        };
+        let bytes = crate::native::encode_native_body(&shape).map_err(BackendError::from);
+        Some(bytes.map(|bytes| solidcraft_kernel_api::StoredBody { version: VERSION.to_owned(), bytes }))
+    }
+
     fn face_exact(&self, face: u64) -> Option<Result<solidcraft_kernel_api::FaceExact, BackendError>> {
         let exact = usize::try_from(face).ok().and_then(|f| self.body.face_exact(f));
         Some(exact.ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
@@ -178,6 +222,19 @@ impl HeldBody for Loopback {
     fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
         let t = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_tolerance(v));
         Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
+    fn moved(&self, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        // solidcore's own placed copy: its record moved when first read, and only when solidcore
+        // moves it exactly ([`Body::moved_lazily`]); else the router moves the record.
+        let motion = crate::placement::Rigid::of_matrix(&matrix)?;
+        let body = self.body.moved_lazily(motion, matrix)?;
+        Some(Ok(Arc::new(Loopback { body })))
+    }
+
+    fn check(&self) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
+        // solidcore's check of its own form of the body, as a feature's end checks a body it keeps.
+        Some(crate::validation::validity(&self.body).map_err(BackendError::from))
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
@@ -340,6 +397,147 @@ mod tests {
         let held = hold(drilled.clone());
         assert_eq!(held.retained_bytes(), drilled.retained_bytes());
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// The model cache stores a held body in its kernel's own form, with no record made, and
+    /// reads it back held by that kernel: the same record, colour and size. A body of a kernel
+    /// the build does not have, or of another version of it, is not read (the design replays).
+    #[test]
+    fn a_held_body_is_stored_in_its_kernels_form_and_read_back_held() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap().with_color(Some([0.25, 0.5, 0.75]));
+        let held = hold(drilled.clone());
+        let bytes = crate::encode_native_body(&held).unwrap();
+        assert!(bytes.starts_with(crate::native::HELD_MAGIC));
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        let back = crate::decode_native_body(&bytes).unwrap();
+        assert_eq!(back.held_body().map(|b| b.backend()), Some(BackendId(NAME)));
+        assert_eq!(back.record(), drilled.record());
+        assert_eq!((back.color, back.size), (drilled.color, drilled.size));
+        // A solidcore body's file is as it was.
+        assert_eq!(
+            crate::encode_native_body(&drilled).unwrap(),
+            crate::encode_native_body(&crate::decode_native_body(&crate::encode_native_body(&drilled).unwrap()).unwrap()).unwrap()
+        );
+        // Retagged in place, the same length, so the header still reads.
+        let retag = |from: &str, to: &str| {
+            assert_eq!(from.len(), to.len());
+            let at = bytes.windows(from.len()).position(|w| w == from.as_bytes()).unwrap();
+            let mut b = bytes.clone();
+            b.splice(at..at + from.len(), to.bytes());
+            b
+        };
+        assert!(crate::decode_native_body(&retag(NAME, "loopbacc")).is_err(), "another kernel's body");
+        assert!(crate::decode_native_body(&retag(VERSION, &VERSION.replace(')', "]"))).is_err(), "another version's body");
+        assert!(crate::decode_native_body(&retag(VERSION, VERSION)).is_ok());
+    }
+
+    /// Saving and opening a design frame it by its bodies' boxes, read their edges and find the hole a
+    /// point lies on: a held body answers each from its kernel (its tight box, its edges on the
+    /// exact curves it gives, the cylinder it gives with its side from the mesh) as solidcore
+    /// answers from the record, with no record made. Holes along z and along x (the axis turned
+    /// to point the way solidcore's reading points it).
+    #[test]
+    fn a_held_body_is_framed_edged_and_probed_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let across = crate::cylinder(Vec3::new(11.0, 12.0, 20.0), Vec3::new(-1.0, 0.0, 0.0), 2.5, 12.0).unwrap();
+        let cross_drilled = crate::boolean(&drilled, &across, crate::BoolOp::Cut).unwrap().unwrap();
+        let ball = crate::sphere(Vec3::new(1.0, 2.0, 3.0), 4.0).unwrap();
+        let probes = [Vec3::new(8.0, 5.0, 10.0), Vec3::new(5.0, 12.0, 17.5), Vec3::new(10.0, 10.0, 10.0), Vec3::new(5.0, 2.0, 3.0)];
+        for (what, solid) in [("box", boxed()), ("ball", ball), ("drilled box", drilled), ("cross-drilled box", cross_drilled)] {
+            // Held from a body of its own, so the solidcore body's kept box is not the held one's.
+            let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+            let exact = solid.exact_bounds().unwrap();
+            assert_eq!(held.outline_bounds(), exact, "{what}: a held body's box is its kernel's tight box");
+            assert_eq!(held.exact_bounds().unwrap(), exact, "{what}");
+            let tol = (solid.size() * 1e-3).max(1e-3);
+            let points = |b: &Body| b.edges(tol).unwrap().into_iter().map(|e| (e.index, e.points, e.mid, e.length.to_bits())).collect::<Vec<_>>();
+            assert_eq!(points(&held), points(&solid), "{what}");
+            assert_eq!(held.edge_faces_and_points(), solid.edge_faces_and_points(), "{what}");
+            for p in probes {
+                assert_eq!(crate::cylinder_face_at(&held, p), crate::cylinder_face_at(&solid, p), "{what}: at {p:?}");
+            }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:
+    /// the same box, edges and faces as the part's record moved by solidcore, no record read of
+    /// the part or the copy. Moved twice, it is the part moved by both motions.
+    #[test]
+    fn a_held_part_is_placed_by_its_kernel_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        // Columns: a quarter turn about z, then a shift.
+        let turn = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [30.0, -4.0, 2.5, 1.0]];
+        let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 100.0, 0.0, 1.0]];
+        for (what, solid) in [("box", boxed()), ("drilled box", drilled)] {
+            let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+            let placed = crate::transform_matrix(&held, turn).unwrap();
+            let placed_twice = crate::transform_matrix(&placed, shift).unwrap();
+            assert!(placed.held_body().is_some() && placed_twice.held_body().is_some(), "{what}: a placed copy stays held");
+            for (h, m) in [(&placed, turn), (&placed_twice, solidcore_ops::affine::then(&turn, &shift).unwrap())] {
+                let s = crate::transform_matrix(&solid, m).unwrap();
+                assert_eq!(h.exact_bounds().unwrap(), s.exact_bounds().unwrap(), "{what}");
+                assert_eq!(h.face_count(), s.face_count(), "{what}");
+                assert_eq!(h.edge_faces_and_points(), s.edge_faces_and_points(), "{what}");
+                assert_eq!(h.history().map(|x| x.faces.len()), s.history().map(|x| x.faces.len()), "{what}");
+            }
+            for b in [&held, &placed, &placed_twice] {
+                assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+            }
+        }
+    }
+
+    /// The check at the end of a feature asks the kernel holding the body: a step's result left
+    /// unchecked passes or is refused, naming the step, as solidcore's own body is, with no record
+    /// of the result or of its operands read (the operands' only when the result fails). A box
+    /// with an edge stored as a cubic that stops half way fails the check (Bad SpeedPt).
+    #[test]
+    fn a_held_body_is_checked_by_its_kernel_with_no_record() {
+        use solidcore_record::brep::Curve;
+        let good = boxed();
+        let mut record = good.record().clone();
+        let edge = &mut record.edges[0];
+        let Curve::Line { start, end } = edge.curve else { panic!("a box edge is a line: {:?}", edge.curve) };
+        let at = |t: f64| std::array::from_fn::<f64, 3, _>(|i| start[i] + t * (end[i] - start[i]));
+        let [t0, t1] = edge.interval;
+        let (a, b) = (at(t0), at(t1));
+        edge.curve = Curve::Spline { knots: vec![t0, t0, t0, t0, t1, t1, t1, t1], points: vec![a, b, a, b] };
+        let bad = Body::from_record_unheld(record).unwrap();
+        let operand = hold(Body::from_record_unheld(good.record().clone()).unwrap());
+        let held_good = hold(Body::from_record_unheld(good.record().clone()).unwrap()).left_unchecked("SMLib chamfer", &[&operand]);
+        assert!(crate::validation::check_kept(&held_good).is_ok());
+        assert!(crate::validation::detach_kept(&held_good).run().is_ok());
+        let plain = hold(Body::from_record_unheld(good.record().clone()).unwrap());
+        assert!(crate::validation::check_kept(&plain).is_ok() && crate::validation::detach_kept(&plain).run().is_ok());
+        for b in [&held_good, &operand, &plain] {
+            assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+        let solid_bad = bad.clone().left_unchecked("SMLib chamfer", &[&good]);
+        let held_bad = hold(bad.clone()).left_unchecked("SMLib chamfer", &[&operand]);
+        let want = crate::validation::check_kept(&solid_bad).unwrap_err().to_string();
+        assert!(want.contains("SMLib chamfer") && want.contains("Bad SpeedPt"), "{want}");
+        assert_eq!(crate::validation::check_kept(&held_bad).unwrap_err().to_string(), want);
+        let held_bad = hold(bad).left_unchecked("SMLib chamfer", &[&operand]);
+        assert_eq!(crate::validation::detach_kept(&held_bad).run().unwrap_err().to_string(), want);
+    }
+
+    /// An operation on bodies the loopback kernel holds runs on its own form of them (as a kernel
+    /// operates on the bodies it holds): the same result as on solidcore's bodies, and no record
+    /// of an operand made for it.
+    #[test]
+    fn an_operation_on_held_bodies_reads_no_record_of_them() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let held_box = hold(Body::from_record_unheld(boxed().record().clone()).unwrap());
+        let held_rod = hold(Body::from_record_unheld(rod.record().clone()).unwrap());
+        let made = crate::boolean(&held_box, &held_rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let want = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(made.record(), want.record());
+        for b in [&held_box, &held_rod] {
+            assert!(!b.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
     }
 
     #[test]

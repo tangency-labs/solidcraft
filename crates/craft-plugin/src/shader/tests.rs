@@ -557,3 +557,45 @@ fn a_state_grid_needs_shaders_0_2_and_a_background() {
     let tint = Shader { kind: ShaderKind::Tint, ..stateful(64, 64) };
     assert!(validate(&[tint]).is_err(), "only a background keeps a state grid");
 }
+
+fn screen_shader() -> Shader {
+    Shader { id: "crt".into(), name: "CRT".into(), kind: ShaderKind::Screen, source: "crt.wgsl".into(), animated: true, ..background(&[]) }
+}
+
+/// A screen shader reads the frame through the host's sc_frame and sc_frame_texel, which spend no
+/// budget, and binds the frame after the textures.
+#[test]
+fn a_screen_shader_samples_the_frame_and_binds_it_after_the_textures() {
+    let source = "fn screen(px: ScScreen) -> vec4<f32> {
+    let rows = px.frame_size.y;
+    let band = 0.5 + 0.5 * cos(px.uv.y * rows * 6.2831853);
+    var glow = vec3<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        glow = glow + sc_frame(px.uv + vec2<f32>(f32(i) / sc.size.x, 0.0)).rgb;
+    }
+    let raw = sc_frame_texel(vec2<i32>(px.uv * px.frame_size));
+    return vec4<f32>(mix(raw.rgb, glow * 0.25, sc.settings.x) * band, 1.0);
+}
+";
+    let compiled = compile(&screen_shader(), source).unwrap();
+    assert!(compiled.bindings.contains(&(SCREEN_FRAME_BINDING, Resource::Texture)));
+    assert!(compiled.wgsl.contains("fn sc_fragment"));
+    let reason = |source: &str| reason(compile(&screen_shader(), source).unwrap_err());
+    assert!(reason("fn other() {}").contains("needs fn screen(px: ScScreen)"));
+    assert!(
+        reason("@group(0) @binding(9) var mine: texture_2d<f32>;\nfn screen(px: ScScreen) -> vec4<f32> { return vec4<f32>(1.0); }")
+            .contains("declares the resource")
+    );
+    assert!(reason("fn sc_frame_at(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }\nfn screen(px: ScScreen) -> vec4<f32> { return sc_frame_at(px.uv); }").contains("belong to the host"));
+}
+
+/// A shader drawn alone reads its time and settings and no frame.
+#[test]
+fn a_screen_shader_may_draw_without_a_frame() {
+    let source = "fn screen(px: ScScreen) -> vec4<f32> {
+    let t = sc.time;
+    return vec4<f32>(0.5 + 0.5 * sin(px.position.x * 0.05 + t), 0.5 + 0.5 * sin(px.position.y * 0.05 - t), sc.settings.x, 1.0);
+}
+";
+    assert!(compile(&screen_shader(), source).is_ok());
+}
