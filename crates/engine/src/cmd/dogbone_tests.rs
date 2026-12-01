@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use solidcore_record::Vec3;

@@ -1205,6 +1205,7 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     let untimed = |mut v: serde_json::Value| {
         if let Some(o) = v.as_object_mut() {
             o.remove("ms");
+            o.remove("elapsed_ms");
         }
         v
     };
