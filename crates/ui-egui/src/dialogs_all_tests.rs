@@ -1198,6 +1198,34 @@ fn move_face_translate_and_rotate_use_the_selected_planar_face() {
     assert!((body.mesh().bounds().max.z - (12.0 + 5.0 * 5.0_f64.to_radians().tan())).abs() < 1e-5);
 }
 
+#[test]
+fn move_face_refuses_translation_parallel_to_face_and_rotation_about_its_normal() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Box"})).unwrap();
+    let model = h.app.session.world_state().unwrap();
+    let body = model.body("Box").unwrap();
+    let index = (0..body.body.record().faces.len())
+        .find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.999))
+        .unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Box".into(), index, point: Vec3::new(5.0,5.0,10.0) }];
+
+    let mut dlg = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    dlg.face_move_mode = 1;
+    dlg.face_move_axis = 0;
+    assert!(
+        apply_commands(&h.app, &dlg).is_err(),
+        "translating along X cannot move a horizontal support plane"
+    );
+
+    let mut dlg = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    dlg.face_move_mode = 2;
+    dlg.face_move_axis = 2;
+    assert!(
+        apply_commands(&h.app, &dlg).is_err(),
+        "rotating about Z cannot tilt a horizontal face about its in-plane hinge"
+    );
+}
+
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
 form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth"]);
