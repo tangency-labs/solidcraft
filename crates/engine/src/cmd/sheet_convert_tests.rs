@@ -2540,4 +2540,81 @@ mod threads {
         assert!(near(threaded.0, plain.0) && near(threaded.1, plain.1) && threaded.2 == plain.2, "{threaded:?} vs {plain:?}");
         assert!(threaded.1 > threaded.0 + 500.0, "{threaded:?}");
     }
+
+    /// Bodies whose free-form faces are no thread through a plate are read as they are.
+    #[test]
+    fn only_a_thread_through_a_plate_is_made_plain() {
+        let plain_of = |s: &Session, name: &str| {
+            let body = s.model.state().bodies.iter().find(|b| b.name == name).map(|b| b.body.clone()).unwrap();
+            solidcraft_doc::plain_threaded_holes(&body).is_some()
+        };
+        let mut s = Session::default();
+        threaded_plate(&mut s);
+        assert!(plain_of(&s, "Plate"));
+
+        // A cut-out whose wall is a spline and an arc about one centre.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [30, 8.5], "end": [30, 16.5], "through": [34, 12.5]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, 16.5], [27, 15.5], [26, 12.5], [27.5, 9.5], [30, 8.5]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 10, "operation": "cut", "direction": "symmetric"}));
+        assert!(!plain_of(&s, "Plate"), "spline and arc cut-out");
+
+        // A flat-bottomed blind hole, threaded.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": 6, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 12.5, 2], "radius": 1.65, "height": 5, "operation": "cut", "targets": ["Plate"]}));
+        run(&mut s, "solid.thread", json!({"face": [31.65, 12.5, 4], "designation": "M4", "modeled": true}));
+        assert!(!plain_of(&s, "Plate"), "blind hole");
+
+        // A tube threaded outside.
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": T, "operation": "new", "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 3, "height": 5, "operation": "cut", "targets": ["Tube"]}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 1.5], "designation": "M10", "modeled": true}));
+        assert!(!plain_of(&s, "Tube"), "threaded tube");
+
+        // A pin threaded outside, standing on a plate.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 12.5, T], "radius": 4, "height": 10, "operation": "join", "targets": ["Plate"]}));
+        run(&mut s, "solid.thread", json!({"face": [34, 12.5, 8], "designation": "M8", "modeled": true}));
+        assert!(!plain_of(&s, "Plate"), "threaded pin");
+
+        // A spline outline with a short arc about a centre inside it (a rounded corner): its wall
+        // winds round that centre, but is square to the plate.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [32.819, 11.474], "end": [32.819, 13.526], "through": [33, 12.5]}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [[32.819, 13.526], [31, 15], [28, 15.5], [26.5, 12.5], [28, 9.5], [31, 10], [32.819, 11.474]]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 10, "operation": "cut", "direction": "symmetric"}));
+        assert!(!plain_of(&s, "Plate"), "spline cut-out with a short arc");
+        // The same with its top edge deburred: the chamfer along the spline leans, its wall does not.
+        run(&mut s, "solid.chamfer", json!({"edges": [[26.5, 12.5, T], [33, 12.5, T]], "distance": 0.3, "body": "Plate"}));
+        assert!(!plain_of(&s, "Plate"), "deburred spline cut-out with a short arc");
+
+        // A tapped hole with its mouth chamfered: the chamfer is no part of the thread, and a plain
+        // hole would drop it, so the hole is left as it is.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [30, 12.5, T], "diameter": 3.3}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[31.65, 12.5, T]], "distance": 0.5, "body": "Plate"}));
+        run(&mut s, "solid.thread", json!({"face": [31.65, 12.5, 1.5], "designation": "M4", "modeled": true}));
+        assert!(!plain_of(&s, "Plate"), "chamfered tapped hole");
+
+        // A thin tube threaded outside.
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": T, "operation": "new", "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 4, "height": 5, "operation": "cut", "targets": ["Tube"]}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 1.5], "designation": "M10", "modeled": true}));
+        assert!(!plain_of(&s, "Tube"), "thin threaded tube");
+    }
 }
