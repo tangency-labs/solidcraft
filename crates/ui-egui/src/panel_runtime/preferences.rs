@@ -22,12 +22,14 @@ pub struct PanelLayoutPreferences {
     notice_reported: bool,
 }
 
+/// Fields a newer build adds are ignored, never a reason to set every saved layout aside.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct PreferenceRecord {
     pub version: u32,
     pub selected: WorkspaceId,
-    #[serde(with = "catalogue_bytes")]
+    /// The catalogue snapshot; stored as plain JSON by [`PreferenceRecord::value`] and read by
+    /// [`PreferenceRecord::read`], never through this field's own serde.
+    #[serde(skip_serializing, default)]
     pub catalogue: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<Value>,
@@ -46,15 +48,15 @@ pub(super) struct UnreadEntry {
     /// `builtin`, `user`, `remembered` or `native`.
     pub kind: String,
     pub name: String,
-    #[serde(with = "catalogue_bytes")]
+    #[serde(with = "stored_bytes")]
     pub record: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "stored_bytes::optional")]
+    pub recovery: Option<Vec<u8>>,
 }
 
 impl UnreadEntry {
     fn new(kind: &str, name: &str, record: &[u8], recovery: Option<&[u8]>) -> Self {
-        Self { kind: kind.into(), name: name.into(), record: record.to_vec(), recovery: recovery.map(solidcraft_engine::doc::canvas::base64_encode) }
+        Self { kind: kind.into(), name: name.into(), record: record.to_vec(), recovery: recovery.map(<[u8]>::to_vec) }
     }
     pub(super) fn from_raw(kind: &str, name: &str, raw: &commands::RawRecord) -> Self {
         Self::new(kind, name, &raw.bytes, raw.rejected.as_deref())
@@ -63,7 +65,8 @@ impl UnreadEntry {
         Self::new("native", &workspace.0, bytes, None)
     }
     pub(super) fn size(&self) -> usize {
-        self.kind.len() + self.name.len() + self.record.len().div_ceil(3) * 4 + self.recovery.as_ref().map_or(0, String::len)
+        // As stored: the entry written out, so the cap bounds the preferences it is kept in.
+        serde_json::to_vec(self).map_or(usize::MAX, |written| written.len())
     }
 }
 
@@ -87,26 +90,70 @@ pub(super) fn merge_unread(kept: &mut Vec<UnreadEntry>, incoming: Vec<UnreadEntr
     Some(added)
 }
 
-mod catalogue_bytes {
-    use serde::Deserialize as _;
-    use serde::de::Error as _;
+/// Bytes an older build packed as base64 text: read once, canonical and within `max`; nothing
+/// writes them so again.
+fn legacy_packed(packed: &str, max: usize) -> Option<Vec<u8>> {
     use solidcraft_engine::doc::canvas::{base64_decode, base64_encode};
+    if packed.len() > max.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = base64_decode(packed)?;
+    (bytes.len() <= max && base64_encode(&bytes) == packed).then_some(bytes)
+}
 
-    pub(super) const MAX_PACKED_BYTES: usize = super::commands::MAX_CATALOGUE_SNAPSHOT_BYTES.div_ceil(3) * 4;
+/// The panel catalogue as preferences store it: plain JSON ([`commands::snapshot_value`]); an older
+/// build's base64 text still reads.
+fn catalogue_from_value(value: &Value) -> PanelResult<Vec<u8>> {
+    match value {
+        Value::String(packed) => legacy_packed(packed, commands::MAX_CATALOGUE_SNAPSHOT_BYTES)
+            .ok_or_else(|| error(Rule::Schema, "invalid or oversized packed panel catalogue")),
+        Value::Object(object) if object.contains_key("text") || object.contains_key("bytes") => {
+            commands::bytes_from_plain(value, commands::MAX_CATALOGUE_SNAPSHOT_BYTES)
+        }
+        Value::Object(_) => commands::snapshot_from_value(value),
+        _ => Err(error(Rule::Schema, "panel catalogue required")),
+    }
+}
+
+/// A kept layout's bytes: plain JSON (`{"text": ...}` or `{"bytes": [...]}`), or an older build's
+/// base64 text, which still reads.
+mod stored_bytes {
+    use serde::Deserialize as _;
+    use serde::Serialize as _;
+    use serde::de::Error as _;
+    use serde_json::Value;
+
+    const MAX: usize = super::commands::MAX_CATALOGUE_SNAPSHOT_BYTES;
 
     pub fn serialize<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&base64_encode(bytes))
+        super::commands::plain_bytes(bytes).serialize(serializer)
     }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let packed = String::deserialize(deserializer)?;
-        if packed.len() > MAX_PACKED_BYTES {
-            return Err(D::Error::custom("panel catalogue packed byte cap"));
+        read(&Value::deserialize(deserializer)?).ok_or_else(|| D::Error::custom("invalid kept panel layout bytes"))
+    }
+    fn read(value: &Value) -> Option<Vec<u8>> {
+        match value {
+            Value::String(packed) => super::legacy_packed(packed, MAX),
+            other => super::commands::bytes_from_plain(other, MAX).ok(),
         }
-        let bytes = base64_decode(&packed).ok_or_else(|| D::Error::custom("invalid packed panel catalogue"))?;
-        if bytes.len() > super::commands::MAX_CATALOGUE_SNAPSHOT_BYTES || base64_encode(&bytes) != packed {
-            return Err(D::Error::custom("invalid or oversized packed panel catalogue"));
+    }
+    pub mod optional {
+        use serde::Deserialize as _;
+        use serde::de::Error as _;
+        use serde_json::Value;
+
+        pub fn serialize<S: serde::Serializer>(bytes: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error> {
+            match bytes {
+                Some(bytes) => super::serialize(bytes, serializer),
+                None => serializer.serialize_none(),
+            }
         }
-        Ok(bytes)
+        pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error> {
+            match Option::<Value>::deserialize(deserializer)? {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => super::read(&value).map(Some).ok_or_else(|| D::Error::custom("invalid kept panel layout bytes")),
+            }
+        }
     }
 }
 
@@ -298,6 +345,29 @@ impl Write for CountBytes {
 fn bounded_record(value: &Value) -> PanelResult<()> {
     serde_json::to_writer(CountBytes(0), value).map_err(|_| error(Rule::CollectionLimit, "panel preference record byte cap"))
 }
+/// Restore-time repair of the record's own fields, so one that does not read costs only itself:
+/// an invalid legacy import snapshot is dropped (it only seeds a first layout), kept entries that
+/// do not read are left out, and an invalid selection becomes a registered workspace.
+fn lenient_fields(object: &mut serde_json::Map<String, Value>, defaults: &commands::CatalogueState) {
+    if object.get("legacy").is_some_and(|legacy| {
+        !legacy.is_null() && !serde_json::from_value::<LegacyPanelPlacements>(legacy.clone()).is_ok_and(|legacy| legacy.validate().is_ok())
+    }) {
+        log::warn!("saved panel layouts: the legacy placement snapshot does not read and is left out");
+        object.remove("legacy");
+    }
+    if let Some(unread) = object.get_mut("unread") {
+        match unread.as_array_mut() {
+            Some(entries) => entries.retain(|entry| serde_json::from_value::<UnreadEntry>(entry.clone()).is_ok()),
+            None => *unread = Value::Array(Vec::new()),
+        }
+    }
+    if object.get("selected").and_then(Value::as_str).is_none_or(|selected| WorkspaceId::new(selected).is_err())
+        && let Some(first) = defaults.summaries().into_iter().next()
+    {
+        object.insert("selected".into(), serde_json::json!(first.id));
+    }
+}
+
 impl PreferenceRecord {
     pub(super) fn read(value: &Value, registry: &PanelRegistry) -> PanelResult<Self> {
         Ok(Self::read_with(value, registry, None)?.0)
@@ -325,11 +395,16 @@ impl PreferenceRecord {
         if value.get("version").and_then(Value::as_u64) != Some(u64::from(RECORD_VERSION)) {
             return Err(error(Rule::Version, "unsupported application panel preferences"));
         }
-        let packed = value.get("catalogue").and_then(Value::as_str).ok_or_else(|| error(Rule::Schema, "packed panel catalogue required"))?;
-        if packed.len() > catalogue_bytes::MAX_PACKED_BYTES {
-            return Err(error(Rule::CollectionLimit, "panel catalogue snapshot byte cap"));
+        let catalogue = catalogue_from_value(value.get("catalogue").ok_or_else(|| error(Rule::Schema, "panel catalogue required"))?)?;
+        let mut fields = value.clone();
+        if let Some(object) = fields.as_object_mut() {
+            object.remove("catalogue");
+            if let Some(defaults) = defaults {
+                lenient_fields(object, defaults);
+            }
         }
-        let mut record: Self = serde_json::from_value(value.clone()).map_err(|_| error(Rule::Schema, "invalid application panel preferences"))?;
+        let mut record: Self = serde_json::from_value(fields).map_err(|_| error(Rule::Schema, "invalid application panel preferences"))?;
+        record.catalogue = catalogue;
         // Explicit JSON null is rejected source data, not an absent sidecar.
         record.rejected = value.get("rejected").cloned();
         if let Some(legacy) = &record.legacy {
@@ -368,6 +443,16 @@ impl PreferenceRecord {
             }
             None => commands::CatalogueState::hydrate(&record.catalogue, registry)?,
         };
+        if let Some(defaults) = defaults
+            && !state.summaries().iter().any(|item| item.id == record.selected)
+            && let Some(fallback) =
+                defaults.summaries().into_iter().map(|item| item.id).find(|id| state.summaries().iter().any(|item| item.id == *id))
+        {
+            // The saved selection is not a workspace this build has: a registered one is shown
+            // instead, and every saved layout is kept.
+            reset.push(record.selected.0.clone());
+            record.selected = fallback;
+        }
         if defaults.is_some() && state.remembered(&record.selected).is_none() && state.summaries().iter().any(|item| item.id == record.selected) {
             // The selected workspace's saved layout was unreadable: its registered default stands in.
             state.reset_remembered_to_default(&record.selected, registry)?;
@@ -387,8 +472,10 @@ impl PreferenceRecord {
         commands::CatalogueState::hydrate(&self.catalogue, registry)
     }
     pub(super) fn value(&self) -> Value {
-        let packed = solidcraft_engine::doc::canvas::base64_encode(&self.catalogue);
-        let mut value = serde_json::json!({"version":self.version,"selected":self.selected,"catalogue":packed,"legacy":self.legacy});
+        // A catalogue this build exported always reads as a snapshot; one that somehow doesn't is
+        // kept as its bytes, as plain numbers, rather than lost.
+        let catalogue = commands::snapshot_value(&self.catalogue).unwrap_or_else(|_| commands::plain_bytes(&self.catalogue));
+        let mut value = serde_json::json!({"version":self.version,"selected":self.selected,"catalogue":catalogue,"legacy":self.legacy});
         if !self.unread.is_empty()
             && let Some(object) = value.as_object_mut()
         {
@@ -416,10 +503,46 @@ pub fn preferences_value(app: &crate::SolveApp) -> Option<Value> {
 
 /// Disk storage is portable; the exact in-process value remains the Cancel baseline.
 pub fn persistent_preferences_value(app: &crate::SolveApp) -> PanelResult<Option<Value>> {
-    portable_preferences_value(app, preferences_value(app))
+    let mut value = preferences_value(app);
+    // Startup restores host UI before asynchronous plugin discovery. Keep the plugin's
+    // live arrangement, but select the workspace the user came from on disk.
+    if let Some(previous) = crate::plugin_workspaces::previous_layout_id(app)
+        && let Some(integration) = &app.panel_runtime
+        && let Some(raw) = &value
+    {
+        use commands::LayoutCatalogue as _;
+        let registry = integration.runtime().layout().registry();
+        let mut record = PreferenceRecord::read(raw, registry)?;
+        let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&record.catalogue, registry)?;
+        let current = integration.current_preference_envelope()?;
+        let rejected = catalogue.state().remembered(&current.layout.workspace).and_then(|stored| stored.rejected()).map(<[u8]>::to_vec);
+        catalogue.remember(&current, rejected.as_deref(), registry)?;
+        record.catalogue = catalogue.state().export()?;
+        record.selected = previous.clone();
+        value = Some(record.value());
+    }
+    portable_preferences_value(app, value)
 }
 
 /// Also used for the held Preferences baseline. Unreadable recovery stays exact.
+/// Everything [`portable_preferences_value`] reads besides the layout it converts: the saved
+/// record recovery keeps as it is, and the panels registered now. A conversion cached with these
+/// and the layout is the one a fresh conversion would make.
+#[derive(Clone, PartialEq)]
+pub struct PortableInputs {
+    preserve: Option<Value>,
+    registry: PanelRegistry,
+}
+
+/// The inputs of [`portable_preferences_value`] for `app`, other than the layout.
+pub fn portable_inputs(app: &crate::SolveApp) -> PortableInputs {
+    let runtime = app.panel_runtime.as_ref();
+    PortableInputs {
+        preserve: runtime.and_then(|runtime| runtime.preferences.as_ref()).and_then(|state| state.preserve.clone()),
+        registry: runtime.map(|runtime| runtime.runtime().layout().registry().clone()).unwrap_or_default(),
+    }
+}
+
 pub fn portable_preferences_value(app: &crate::SolveApp, value: Option<Value>) -> PanelResult<Option<Value>> {
     let Some(value) = value else { return Ok(None) };
     bounded_record(&value)?;
@@ -505,7 +628,7 @@ pub(super) fn report_notice(app: &mut crate::SolveApp) {
         let preserved = app.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|state| state.preserve.is_some());
         let text =
             if reset.is_empty() || app.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|state| state.failed) {
-                app.tr("prefs.panel_layout.recovery").to_string()
+                tr!(app, "prefs.panel_layout.recovery").to_string()
             } else {
                 reset_notice(&reset, preserved)
             };
@@ -585,14 +708,15 @@ pub(super) fn configure_preferences(
     let mut unread = Vec::new();
     let mut preserve = None;
     if let Some(raw) = &preferences.record {
-        match PreferenceRecord::read_repairing(raw, registry, defaults.state()) {
+        match PreferenceRecord::read_repairing(raw, registry, defaults.state()).map(|read| retry_retained(read, registry, defaults.state())) {
             Ok((record, names, keep)) => {
                 reset = names;
                 preserve = keep;
                 unread = record.unread.clone();
                 pending = Some(record);
             }
-            Err(_) => {
+            Err(reason) => {
+                log::warn!("saved panel layouts could not be read ({:?}: {}); they are kept as they were", reason.rule, reason.detail);
                 let mut counter = CountBytes(0);
                 if serde_json::to_writer(&mut counter, raw).is_ok() && counter.0 <= MAX_REJECTED_RECORD_BYTES {
                     rejected = Some(raw.clone());
@@ -607,6 +731,30 @@ pub(super) fn configure_preferences(
         PreferenceSession { pending, initial, rejected, failed: false, legacy, failed_environment: None, reset, unread, preserve },
     )?;
     Ok(integration.preferences.as_ref().is_some_and(|state| state.rejected.is_some() || !state.reset.is_empty()))
+}
+
+/// A record an earlier start could not restore is kept whole in `rejected`, and every start
+/// after it showed the fallback layouts. When this build reads that kept record, it is
+/// restored instead, so the saved layouts come back without anyone redoing them. A kept record
+/// that still does not read (a newer build's, say) stays kept.
+fn retry_retained(
+    read: (PreferenceRecord, Vec<String>, Option<Value>),
+    registry: &PanelRegistry,
+    defaults: &commands::CatalogueState,
+) -> (PreferenceRecord, Vec<String>, Option<Value>) {
+    let Some(kept) = read.0.rejected.as_ref().filter(|kept| kept.get("version").and_then(Value::as_u64) == Some(u64::from(RECORD_VERSION))) else {
+        return read;
+    };
+    match PreferenceRecord::read_repairing(kept, registry, defaults) {
+        Ok(retained) => {
+            log::info!("saved panel layouts set aside at an earlier start read again and are restored");
+            retained
+        }
+        Err(reason) => {
+            log::warn!("saved panel layouts set aside at an earlier start still do not read ({:?}: {})", reason.rule, reason.detail);
+            read
+        }
+    }
 }
 
 /// Preferences Cancel uses the same admitted retained-controller transaction as

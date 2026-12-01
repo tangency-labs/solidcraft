@@ -55,6 +55,7 @@
 //!   [`BLEND_MAX_DEPTH`] deep (the fork's cap, checked at [`ProceduralBlend::create`]),
 //!   so every walk over the supports is bounded by 3.
 
+pub mod bead;
 pub mod chamfer;
 pub mod convert;
 pub mod corner;
@@ -62,12 +63,14 @@ pub mod exact;
 pub mod offset;
 pub mod record;
 
+use crate::math::det;
 use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{Result, SolidError};
+use crate::error::surface::SurfaceFailure;
+use crate::error::{Failure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::are_same;
@@ -84,6 +87,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
 use chamfer::{ChamferDefinition, ChamferSize};
+use record::{ChamferKindRecord, ChamferRecord, ChamferSizeRecord};
 
 const OP_CREATE: &str = "surface::procedural_blend::ProceduralBlend::create";
 const OP_EVAL: &str = "surface::procedural_blend::ProceduralBlend::evaluate";
@@ -239,8 +243,54 @@ impl Drop for NetScope<'_> {
 /// definition made, copied or moved takes a new one, and two are the same only when they
 /// are one allocation ([`Arc::ptr_eq`]). The memo holds one while it keeps a station, so
 /// an identity is never reused while a station is kept for it.
-#[derive(Debug, Default)]
-pub struct DefinitionIdentity;
+///
+/// Not upstream: it also keeps what a station reads of the definition's leader and law that
+/// is the same at every station, their distinct knots, multiplicities and degree
+/// ([`DefinitionIdentity::knots`]): a definition whose leader or law changes is made anew or
+/// renewed, which gives it a new identity, as the memo's stations need.
+#[derive(Default)]
+pub struct DefinitionIdentity {
+    /// The leader's knots, multiplicities and degree, once read.
+    leader_knots: std::sync::OnceLock<CurveKnots>,
+    /// The law's, once read.
+    law_knots: std::sync::OnceLock<CurveKnots>,
+}
+
+/// A curve's distinct knots, their multiplicities and its degree
+/// ([`BSplineCurve::knots`], [`BSplineCurve::degree`]).
+pub(crate) type CurveKnots = (Vec<f64>, Vec<usize>, usize);
+
+/// Written as the identity alone, as before it kept the knots: what it keeps is read from the
+/// definition, not part of it, and a definition's debug text (which tests compare) stays the
+/// same whether a station has read the knots yet or not.
+impl std::fmt::Debug for DefinitionIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DefinitionIdentity")
+    }
+}
+
+impl DefinitionIdentity {
+    /// The knots, multiplicities and degree of the definition's leader (`law` false) or its
+    /// law, read from `curve` (that curve) the first time and kept. A read that fails is not
+    /// kept: the next asks again.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineCurve::knots`] and [`BSplineCurve::degree`].
+    pub(crate) fn knots(&self, curve: &BSplineCurve, law: bool) -> Result<&CurveKnots> {
+        let cell = if law {
+            &self.law_knots
+        } else {
+            &self.leader_knots
+        };
+        if let Some(kept) = cell.get() {
+            return Ok(kept);
+        }
+        let (knots, mult) = curve.knots(None)?;
+        let deg = curve.degree()?;
+        Ok(cell.get_or_init(|| (knots, mult, deg)))
+    }
+}
 
 /// A blend's definition (the members of `SmProceduralBlend` past its net). A clone
 /// keeps the identity: it is the same definition (the fork's copy constructor renews it,
@@ -315,6 +365,64 @@ pub struct ProceduralBlend {
     pub(crate) def: BlendDefinition,
 }
 
+impl ProceduralBlend {
+    /// Not upstream (#20158): writes this blend's net and non-support definition fields into
+    /// `d` (its two support surfaces are pushed onto the caller's iterative stack so digesting
+    /// nested blends uses no recursion). `identity` is a station-memo key only and is omitted.
+    pub(crate) fn eval_content_head(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
+        use crate::geom::content::Content;
+        let Self { net, def } = self;
+        let BlendDefinition {
+            supports: _,
+            sides,
+            offsets,
+            law,
+            order,
+            thumbweight,
+            leader,
+            seeds,
+            bound,
+            chamfer,
+            map_a,
+            map_b,
+            swapped,
+            identity: _,
+        } = def;
+        d.tag(0xB1E4);
+        net.content(d)?;
+        d.f64(sides[0]);
+        d.f64(sides[1]);
+        d.f64(offsets[0]);
+        d.f64(offsets[1]);
+        match law {
+            Some(c) => {
+                d.bool(true);
+                c.content(d)?;
+            }
+            None => d.bool(false),
+        }
+        d.u64(u64::from(*order));
+        d.f64(*thumbweight);
+        leader.content(d)?;
+        seeds[0].content(d)?;
+        seeds[1].content(d)?;
+        d.f64(*bound);
+        match chamfer {
+            Some(ch) => {
+                d.bool(true);
+                ch.content(d);
+            }
+            None => d.bool(false),
+        }
+        d.f64(map_a[0]);
+        d.f64(map_a[1]);
+        d.f64(map_b[0]);
+        d.f64(map_b[1]);
+        d.bool(*swapped);
+        Some(())
+    }
+}
+
 /// `sm_ReadCurve`: a curve of a definition (its type header with its dimension, then its
 /// record), which must be a B-spline; it evaluates past its ends.
 fn read_curve(k: &Kernel, db: &mut DatabaseReader, version: u64) -> Result<BSplineCurve> {
@@ -329,9 +437,9 @@ fn read_curve(k: &Kernel, db: &mut DatabaseReader, version: u64) -> Result<BSpli
             Ok(b)
         }
         // "a curve of its definition is not a B-spline"
-        _ => Err(SolidError::surface_failed(
+        _ => Err(SolidError::surface(
             OP_READ,
-            "a curve of the definition is not a B-spline",
+            SurfaceFailure::BlendCurveNotBSpline,
         )),
     }
 }
@@ -343,17 +451,66 @@ fn copy_curve(curve: &BSplineCurve) -> BSplineCurve {
     copy
 }
 
-/// A chamfer's sizes as the database holds them (#2486): kind 0 two distances, 1 a
-/// distance and an angle, 2 a chord (its one size the first), then the wedge.
-fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
+/// A chamfer's sizes as the database holds them (#2486): its code, then three numbers.
+///
+/// | code | kind | numbers |
+/// |---|---|---|
+/// | 0 | offsets, two distances | `d_1`, `d_2`, the wedge |
+/// | 1 | offsets, a distance and an angle | the distance, the angle, the wedge |
+/// | 2 | offsets, a chord | the chord, 0, the wedge |
+/// | 3 | offsets, an equal setback in the local wedge at every station | `d`, 0, the wedge |
+/// | 4 | setbacks held at every station, two distances | `d_1`, `d_2`, 0 |
+/// | 5 | setbacks, a distance and an angle: reserved, refused (not defined yet) | |
+/// | 6 | setbacks, a chord | the chord, 0, 0 |
+///
+/// Code 3's record is a chamfer of offsets `[d, d]`: that it follows the local wedge is its
+/// definition's radius ([`record::RadiusRecord::EqualSetback`]), so [`chamfer_record_to_db`]
+/// writes such a record as code 0 and [`chamfer_to_db`] writes the definition as 3. A chamfer
+/// of setbacks (codes 4 and 6) has no ball: the row's two offsets are written 0 and it has no
+/// law; its leader is the edge, extended past its ends, and its seeds the feet. A reader that
+/// knows only codes 0 to 3 refuses 4 to 6. Nothing builds a chamfer of setbacks yet, so
+/// reading one is refused ([`convert::chamfer_of`]).
+///
+/// # Errors
+///
+/// `InvalidInput` for an unknown code, code 5, or a chamfer of setbacks whose wedge or
+/// unused size is not 0.
+pub fn chamfer_record_of_db(code: i64, sizes: [f64; 3]) -> Result<ChamferRecord> {
     let [a, b, wedge] = sizes;
-    let size = match kind {
-        0 => ChamferSize::Distances([a, b]),
-        1 => ChamferSize::DistanceAngle {
-            distance: a,
-            angle: b,
-        },
-        2 => ChamferSize::Chord(a),
+    let (size, kind) = match code {
+        0 => (
+            ChamferSizeRecord::Distances([a, b]),
+            ChamferKindRecord::Offsets,
+        ),
+        1 => (
+            ChamferSizeRecord::DistanceAngle {
+                distance: a,
+                angle: b,
+            },
+            ChamferKindRecord::Offsets,
+        ),
+        2 => (ChamferSizeRecord::Chord(a), ChamferKindRecord::Offsets),
+        3 => (
+            ChamferSizeRecord::Distances([a; 2]),
+            ChamferKindRecord::Offsets,
+        ),
+        4 => (
+            ChamferSizeRecord::Distances([a, b]),
+            ChamferKindRecord::Setbacks,
+        ),
+        6 if b == 0.0 => (ChamferSizeRecord::Chord(a), ChamferKindRecord::Setbacks),
+        6 => {
+            return Err(SolidError::invalid_input(
+                OP_READ,
+                "a chamfer of setbacks by a chord has one size",
+            ))
+        }
+        5 => {
+            return Err(SolidError::invalid_input(
+                OP_READ,
+                "a chamfer of setbacks by a distance and an angle is not defined yet",
+            ))
+        }
         _ => {
             return Err(SolidError::invalid_input(
                 OP_READ,
@@ -361,12 +518,48 @@ fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
             ))
         }
     };
-    ChamferDefinition::new(size, wedge)
+    let record = ChamferRecord { size, wedge, kind };
+    // (a chamfer of offsets is checked by `ChamferDefinition::new`, as before the kind)
+    if record.is_setbacks() {
+        record
+            .validate("chamfer")
+            .map_err(|e| SolidError::invalid_input(OP_READ, e.reason))?;
+    }
+    Ok(record)
+}
+
+/// The database's code and numbers of a chamfer's record ([`chamfer_record_of_db`]'s
+/// inverse).
+#[must_use]
+pub fn chamfer_record_to_db(c: &ChamferRecord) -> (i64, [f64; 3]) {
+    let shift = if c.is_setbacks() { 4 } else { 0 };
+    match c.size {
+        ChamferSizeRecord::Distances([a, b]) => (shift, [a, b, c.wedge]),
+        ChamferSizeRecord::DistanceAngle { distance, angle } => {
+            (1 + shift, [distance, angle, c.wedge])
+        }
+        ChamferSizeRecord::Chord(l) => (2 + shift, [l, 0.0, c.wedge]),
+    }
+}
+
+/// A chamfer's sizes as the database holds them ([`chamfer_record_of_db`]), checked: a
+/// chamfer of setbacks is refused as not built yet, and code 3's equal setback is held in the
+/// local wedge at every station.
+fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
+    let c = convert::chamfer_of(&chamfer_record_of_db(kind, sizes)?)?;
+    if kind == 3 {
+        c.at_every_station()
+    } else {
+        Ok(c)
+    }
 }
 
 /// The database's numbers of a chamfer's sizes ([`chamfer_of_db`]'s inverse).
 #[must_use]
 pub fn chamfer_to_db(c: &ChamferDefinition) -> (i64, [f64; 3]) {
+    if let Some(d) = c.constant_setback() {
+        return (3, [d, 0.0, c.wedge]);
+    }
     match c.size {
         ChamferSize::Distances([a, b]) => (0, [a, b, c.wedge]),
         ChamferSize::DistanceAngle { distance, angle } => (1, [distance, angle, c.wedge]),
@@ -427,7 +620,7 @@ pub(crate) fn count_area_root(k: &Kernel) {
 
 /// `++s_lLastSerial`: a new identity.
 fn new_identity() -> Arc<DefinitionIdentity> {
-    Arc::new(DefinitionIdentity)
+    Arc::new(DefinitionIdentity::default())
 }
 
 impl ProceduralBlend {
@@ -437,9 +630,10 @@ impl ProceduralBlend {
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] (`SM_ERR_INVALID_INPUT`, named) for an order out of
-    /// 1 to 4, n >= 2 with a law or an invalid thumbweight, sides other than +-1,
-    /// offsets or a bound not finite and positive, a circle's offsets that differ, and
-    /// supports nested deeper than [`BLEND_MAX_DEPTH`]; those of copying a support.
+    /// 0 to 4, inconsistent chamfer sizes or reference offsets, n >= 2 with a law or
+    /// an invalid thumbweight, sides other than +-1, offsets or a bound not finite
+    /// and positive, a circle's offsets that differ, and supports nested deeper than
+    /// [`BLEND_MAX_DEPTH`]; those of copying a support.
     pub fn create(
         k: &Kernel,
         net: &BSplineSurface,
@@ -453,9 +647,12 @@ impl ProceduralBlend {
                 "a section's order is 0 to 4",
             ));
         }
-        // the chord is a chamfer: its sizes, of a constant pair of offsets (#2486)
+        // The chord's sizes and reference wedge must agree with its offsets.
         let chamfer_held = match (&input.chamfer, order, input.law) {
-            (Some(c), 0, None) => c.holds(input.offsets),
+            (Some(c), 0, None) => {
+                c.validate()?;
+                c.holds(input.offsets)
+            }
             (None, 1..=MAX_ORDER, _) => true,
             _ => false,
         };
@@ -718,13 +915,14 @@ impl ProceduralBlend {
         &self.def.leader
     }
 
-    /// `GetLaw`: the radius law r(s), or none (a ball of one radius).
+    /// `GetLaw`: the radius law r(s) when prescribed as a curve on the leader.
     #[must_use]
     pub const fn law(&self) -> Option<&BSplineCurve> {
         self.def.law.as_ref()
     }
 
-    /// `GetOffset(i)`: the ball's offset from support `i` (0 with a law).
+    /// `GetOffset(i)`: the ball's offset from support `i` at the reference wedge
+    /// (0 when the radius is prescribed as a curve on the leader).
     #[must_use]
     pub fn offset(&self, i: usize) -> Option<f64> {
         self.def.offsets.get(i).copied()
@@ -966,7 +1164,7 @@ impl ProceduralBlend {
         let (order, swapped, has_law, values) = if ascii {
             let st = db
                 .in_stream_mut()
-                .ok_or_else(|| SolidError::surface_missing(OP_READ, "the input stream"))?;
+                .ok_or_else(|| SolidError::surface(OP_READ, SurfaceFailure::NoInputStream))?;
             let order = st.extract_ulong();
             let swapped = st.extract_int();
             let has_law = st.extract_int();
@@ -974,7 +1172,7 @@ impl ProceduralBlend {
             let mut values = [0.0_f64; 10];
             let st = db
                 .in_stream_mut()
-                .ok_or_else(|| SolidError::surface_missing(OP_READ, "the input stream"))?;
+                .ok_or_else(|| SolidError::surface(OP_READ, SurfaceFailure::NoInputStream))?;
             let mut read = true;
             for v in &mut values {
                 match st.extract_double() {
@@ -988,9 +1186,9 @@ impl ProceduralBlend {
                 (Some(o), Some(s), Some(h)) if read && !failed => (o, s != 0, h != 0, values),
                 // "its definition could not be read"
                 _ => {
-                    return Err(SolidError::surface_failed(
+                    return Err(SolidError::surface(
                         OP_READ,
-                        "the definition could not be read",
+                        SurfaceFailure::BlendDefinitionUnreadable,
                     ))
                 }
             }
@@ -1016,7 +1214,7 @@ impl ProceduralBlend {
             let (kind, sizes) = if ascii {
                 let st = db
                     .in_stream_mut()
-                    .ok_or_else(|| SolidError::surface_missing(OP_READ, "the input stream"))?;
+                    .ok_or_else(|| SolidError::surface(OP_READ, SurfaceFailure::NoInputStream))?;
                 let kind = st.extract_int();
                 let mut sizes = [0.0_f64; 3];
                 let mut read = true;
@@ -1032,9 +1230,9 @@ impl ProceduralBlend {
                     Some(kd) if read && !failed => (i64::from(kd), sizes),
                     // "its definition could not be read"
                     _ => {
-                        return Err(SolidError::surface_failed(
+                        return Err(SolidError::surface(
                             OP_READ,
-                            "the definition could not be read",
+                            SurfaceFailure::BlendDefinitionUnreadable,
                         ))
                     }
                 }
@@ -1051,8 +1249,8 @@ impl ProceduralBlend {
         } else {
             None
         };
-        let mut supports = Vec::new();
-        for _ in 0..2 {
+        // the two supports, then the leader and the two seeds, in the file's order
+        let read_support = |db: &mut DatabaseReader| -> Result<Surface> {
             if ascii {
                 db.go_to_next_line();
             }
@@ -1060,19 +1258,22 @@ impl ProceduralBlend {
                 .read_type(false)?
                 .type_code
                 .ok_or_else(|| SolidError::invalid_input(OP_READ, "surface type not read"))?;
-            supports.push(Surface::read_from_db(k, ty, db, version)?);
-        }
+            Surface::read_from_db(k, ty, db, version)
+        };
+        let s0 = read_support(db)?;
+        let s1 = read_support(db)?;
         if ascii {
             db.go_to_next_line();
         }
         let leader = read_curve(k, db, version)?;
-        let mut seeds = Vec::new();
-        for _ in 0..2 {
+        let read_seed = |db: &mut DatabaseReader| -> Result<BSplineCurve> {
             if ascii {
                 db.go_to_next_line();
             }
-            seeds.push(read_curve(k, db, version)?);
-        }
+            read_curve(k, db, version)
+        };
+        let seed0 = read_seed(db)?;
+        let seed1 = read_seed(db)?;
         let law = if has_law {
             if ascii {
                 db.go_to_next_line();
@@ -1095,19 +1296,8 @@ impl ProceduralBlend {
                 "its parametrization is singular",
             ));
         }
-        let (Some(s0), Some(s1), Some(seed0), Some(seed1)) = (
-            supports.first(),
-            supports.get(1),
-            seeds.first(),
-            seeds.get(1),
-        ) else {
-            return Err(SolidError::surface_failed(
-                OP_READ,
-                "the definition has fewer than two supports or seeds",
-            ));
-        };
         let input = BlendDefinitionInput {
-            supports: [s0, s1],
+            supports: [&s0, &s1],
             sides: [side0, side1],
             offsets: [r0, r1],
             law: law.as_ref(),
@@ -1115,7 +1305,7 @@ impl ProceduralBlend {
             order: u32::try_from(order).unwrap_or(u32::MAX),
             thumbweight,
             leader: &leader,
-            seeds: [seed0, seed1],
+            seeds: [&seed0, &seed1],
             bound,
             chamfer,
         };
@@ -1498,9 +1688,9 @@ impl ProceduralBlend {
         if let Some(sc) = scale {
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // the fork's NaN-refusing test
             if !are_same(sc.x, sc.y) || !are_same(sc.x, sc.z) || !(sc.x > EFF_ZERO) {
-                return Err(SolidError::surface_failed(
+                return Err(SolidError::surface(
                     OP_TRANSFORM,
-                    "the scale is not uniform and positive",
+                    SurfaceFailure::ScaleNotUniform,
                 ));
             }
             factor = sc.x;
@@ -1547,13 +1737,10 @@ pub fn recertify_faces(k: &Kernel, b: &crate::topology::Brep) -> Result<()> {
                 if e.is_cancelled() {
                     return e;
                 }
-                SolidError::surface_at(
-                    OP_RECERTIFY,
-                    crate::error::surface::SurfaceFailure::Failed(
-                        "the face's net is not proved within its bound of its definition",
-                    ),
-                    crate::error::EntityRef::Face(f),
-                )
+                Failure::new(OP_RECERTIFY, SurfaceFailure::NetNotCertified)
+                    .at(crate::error::EntityRef::Face(f))
+                    .caused_by(e)
+                    .into_error()
             })?;
         }
     }
@@ -1607,6 +1794,14 @@ pub enum BlendRef<'a> {
         /// The surface, its net.
         net: &'a Surface,
     },
+    /// A foot blend's section face ([`crate::blend::foot_blend`], a weld bead's, #15129) and
+    /// its definition.
+    FootBlend {
+        /// The definition.
+        blend: &'a crate::blend::foot_blend::FootBlendDefinition,
+        /// The surface, its net.
+        net: &'a Surface,
+    },
 }
 
 /// The definition a surface keeps beside its kind ([`Surface::procedural_blend`],
@@ -1624,6 +1819,10 @@ pub enum KeptDefinition {
     Draft(crate::offset::draft::DraftDefinition),
     /// A multi-section blend's ([`crate::sweep::section_blend`], #3140).
     SectionBlend(crate::sweep::section_blend::SectionBlendDefinition),
+    /// A foot blend's section face's ([`crate::blend::foot_blend`], a weld bead's, #15129).
+    FootBlend(Box<crate::blend::foot_blend::FootBlendDefinition>),
+    /// A certified offset sheet's definition `S + d n` ([`crate::surface::offset_definition`]).
+    Offset(crate::surface::offset_definition::OffsetDefinition),
 }
 
 impl KeptDefinition {
@@ -1631,11 +1830,16 @@ impl KeptDefinition {
     /// under a uniform one ([`crate::surface::procedural_sweep::ProceduralSweep::follows`]);
     /// a round's, a corner's and a drafted face's always (their own transforms refuse what
     /// they cannot follow: a draft, a scale that is not uniform); a section blend's always (it
-    /// keeps the motion).
+    /// keeps the motion); a foot blend's only under a rigid one (no scale, or 1 on every
+    /// axis within rounding, [`crate::blend::foot_blend::FootBlendDefinition::follows`]): its
+    /// legs, sagitta and bound are lengths it does not scale, and a mirror turns
+    /// its sides, so a mirrored or scaled bead face is left behind as a sweep's is.
     #[must_use]
     pub fn follows(&self, scale: Option<Vec3>) -> bool {
         match self {
             Self::Sweep(_) => crate::surface::procedural_sweep::ProceduralSweep::follows(scale),
+            Self::FootBlend(_) => crate::blend::foot_blend::FootBlendDefinition::follows(scale),
+            Self::Offset(_) => crate::surface::offset_definition::OffsetDefinition::follows(scale),
             Self::Round(_) | Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => true,
         }
     }
@@ -1665,6 +1869,8 @@ impl KeptDefinition {
                 b.transform(rotate_n_move, scale);
                 Ok(())
             }
+            Self::FootBlend(b) => b.transform(rotate_n_move, scale),
+            Self::Offset(o) => o.transform(k, rotate_n_move, scale, depth),
         }
     }
 
@@ -1675,7 +1881,7 @@ impl KeptDefinition {
     /// its net's own parametrisation, compared in any orientation: it has none.
     #[must_use]
     pub const fn has_parameter_map(&self) -> bool {
-        matches!(self, Self::Round(_) | Self::Sweep(_))
+        matches!(self, Self::Round(_) | Self::Sweep(_) | Self::Offset(_))
     }
 
     /// The net's parameter in `u` (or v) became `w'` with `w = alpha + beta w'`: the map
@@ -1684,7 +1890,8 @@ impl KeptDefinition {
         match self {
             Self::Round(r) => r.reparametrize_map(u, alpha, beta),
             Self::Sweep(s) => s.reparametrize_map(u, alpha, beta),
-            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => {}
+            Self::Offset(o) => o.reparametrize_map(u, alpha, beta),
+            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) | Self::FootBlend(_) => {}
         }
     }
 
@@ -1693,7 +1900,8 @@ impl KeptDefinition {
         match self {
             Self::Round(r) => r.swap_map(),
             Self::Sweep(s) => s.swap_map(),
-            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) => {}
+            Self::Offset(o) => o.swap_map(),
+            Self::Corner(_) | Self::Draft(_) | Self::SectionBlend(_) | Self::FootBlend(_) => {}
         }
     }
 }
@@ -1711,6 +1919,10 @@ impl<'a> BlendRef<'a> {
                 (false, SurfaceKind::BSpline(b)) => BlendNet::Approx(b),
                 _ => BlendNet::Exact(net),
             },
+            Self::FootBlend { net, .. } => match net.kind() {
+                SurfaceKind::BSpline(b) => BlendNet::Approx(b),
+                _ => BlendNet::Exact(net),
+            },
         }
     }
 
@@ -1723,6 +1935,7 @@ impl<'a> BlendRef<'a> {
             Self::Corner { corner, .. } => corner.bound(),
             Self::Draft { draft, .. } => draft.bound(),
             Self::SectionBlend { blend, .. } => blend.bound(),
+            Self::FootBlend { blend, .. } => blend.bound(),
         }
     }
 
@@ -1733,8 +1946,9 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(p) => p.def.order,
             Self::Exact { round, .. } => round.order(),
             Self::Corner { corner, .. } => corner.order(),
-            // (a drafted face meets its neighbours where they are cut to it)
-            Self::Draft { .. } => 0,
+            // (a drafted face meets its neighbours where they are cut to it; a foot blend's
+            // section is the chord or its arc at a sagitta, order 0)
+            Self::Draft { .. } | Self::FootBlend { .. } => 0,
             // the least of the orders its two ends hold their frames to
             Self::SectionBlend { blend, .. } => {
                 let [a, b] = blend.orders();
@@ -1752,8 +1966,10 @@ impl<'a> BlendRef<'a> {
             Self::Exact { round, .. } => round.support(i),
             Self::Corner { corner, .. } => corner.support(i),
             Self::Draft { draft, .. } => (i == 0).then(|| draft.source()),
-            // (a section blend runs through its sections; it rolls on no surface)
-            Self::SectionBlend { .. } => None,
+            // (a section blend runs through its sections; it rolls on no surface. A foot
+            // blend's supports stay where the bead was made, before its motions: not the moved
+            // face's)
+            Self::SectionBlend { .. } | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1765,7 +1981,8 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(_)
             | Self::Corner { .. }
             | Self::Draft { .. }
-            | Self::SectionBlend { .. } => None,
+            | Self::SectionBlend { .. }
+            | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1777,7 +1994,8 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(_)
             | Self::Exact { .. }
             | Self::Draft { .. }
-            | Self::SectionBlend { .. } => None,
+            | Self::SectionBlend { .. }
+            | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1789,7 +2007,8 @@ impl<'a> BlendRef<'a> {
             Self::Procedural(_)
             | Self::Exact { .. }
             | Self::Corner { .. }
-            | Self::SectionBlend { .. } => None,
+            | Self::SectionBlend { .. }
+            | Self::FootBlend { .. } => None,
         }
     }
 
@@ -1800,9 +2019,24 @@ impl<'a> BlendRef<'a> {
     ) -> Option<&'a crate::sweep::section_blend::SectionBlendDefinition> {
         match *self {
             Self::SectionBlend { blend, .. } => Some(blend),
-            Self::Procedural(_) | Self::Exact { .. } | Self::Corner { .. } | Self::Draft { .. } => {
-                None
-            }
+            Self::Procedural(_)
+            | Self::Exact { .. }
+            | Self::Corner { .. }
+            | Self::Draft { .. }
+            | Self::FootBlend { .. } => None,
+        }
+    }
+
+    /// The foot blend's definition, for a foot blend's section face (a weld bead's, #15129).
+    #[must_use]
+    pub const fn foot_blend(&self) -> Option<&'a crate::blend::foot_blend::FootBlendDefinition> {
+        match *self {
+            Self::FootBlend { blend, .. } => Some(blend),
+            Self::Procedural(_)
+            | Self::Exact { .. }
+            | Self::Corner { .. }
+            | Self::Draft { .. }
+            | Self::SectionBlend { .. } => None,
         }
     }
 
@@ -1819,6 +2053,7 @@ impl<'a> BlendRef<'a> {
             Self::Corner { corner, net } => corner.recertify(k, net),
             Self::Draft { draft, net } => draft.recertify(k, net),
             Self::SectionBlend { blend, net } => blend.recertify(net),
+            Self::FootBlend { blend, net } => blend.recertify(k, net),
         }
     }
 }
@@ -1865,7 +2100,7 @@ fn set_entry(d: &mut [Vec<Vec3>], i: usize, j: usize, v: Vec3) {
 fn pow_index(x: f64, n: usize) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let e = n as f64;
-    x.powf(e)
+    det::powf(x, e)
 }
 
 // Rounding in the chord's crease test (PROVEN). `u` is `UNIT` (2^-53), `γ_n` is
@@ -2157,6 +2392,79 @@ mod tests {
         assert!(chord(&k, 2, [2.0, 1.0], c).is_err());
     }
 
+    /// The database's chamfer codes: 0 to 3 read as before; a chamfer of setbacks (4, 6) is
+    /// refused by name as not built yet (the ASCII and binary readers both decode through
+    /// `chamfer_of_db`); the reserved 5 and an unknown code are refused.
+    #[test]
+    fn the_database_refuses_a_chamfer_of_setbacks() {
+        let right = 0.5 * crate::math::PI;
+        let c = chamfer_of_db(0, [1.0, 2.0, right]).unwrap();
+        assert_eq!(c.size, ChamferSize::Distances([1.0, 2.0]));
+        assert_eq!(chamfer_to_db(&c), (0, [1.0, 2.0, right]));
+        for (code, sizes) in [(4, [1.0, 2.0, 0.0]), (6, [1.5, 0.0, 0.0])] {
+            let r = chamfer_of_db(code, sizes);
+            assert!(
+                matches!(r, Err(SolidError::Unsupported { .. })),
+                "{code}: {r:?}"
+            );
+        }
+        for code in [5, 7, -1] {
+            let r = chamfer_of_db(code, [1.0, 0.5, 0.0]);
+            assert!(
+                matches!(r, Err(SolidError::InvalidInput { .. })),
+                "{code}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_database_preserves_which_chamfer_dimension_is_constant() {
+        let wedge = 0.4 * crate::math::PI;
+        let size = ChamferDefinition::new(ChamferSize::Distances([0.2; 2]), wedge).unwrap();
+        let local = size.at_every_station().unwrap();
+        for (c, tag) in [(size, 0), (local, 3)] {
+            let (kind, sizes) = chamfer_to_db(&c);
+            assert_eq!(kind, tag);
+            assert_eq!(chamfer_of_db(kind, sizes).unwrap(), c);
+        }
+        assert_eq!(local.scaled(3.0).constant_setback(), Some(3.0 * 0.2));
+        assert!(
+            ChamferDefinition::new(ChamferSize::Distances([0.2, 0.3]), wedge)
+                .unwrap()
+                .at_every_station()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn create_rechecks_the_size_of_a_stationwise_chamfer() {
+        let k = Kernel::default();
+        let wedge = 0.5 * crate::math::PI;
+        let local = ChamferDefinition::new(ChamferSize::Distances([0.2; 2]), wedge)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        let blend = chord(&k, 0, local.offsets().unwrap(), Some(local)).unwrap();
+        for size in [
+            ChamferSize::Distances([0.2, 0.3]),
+            ChamferSize::Chord(0.2),
+            ChamferSize::DistanceAngle {
+                distance: 0.2,
+                angle: 0.25 * crate::math::PI,
+            },
+        ] {
+            let ordinary = ChamferDefinition::new(size, wedge).unwrap();
+            let offsets = ordinary.offsets().unwrap();
+            assert!(chord(&k, 0, offsets, Some(ordinary)).is_ok());
+            let mut changed = *blend.chamfer().unwrap();
+            changed.size = size;
+            assert!(matches!(
+                chord(&k, 0, offsets, Some(changed)),
+                Err(SolidError::InvalidInput { .. })
+            ));
+        }
+    }
+
     #[test]
     fn supports_nest_at_most_three_deep() {
         let k = Kernel::default();
@@ -2320,7 +2628,7 @@ mod tests {
 
     #[test]
     fn the_crease_threshold_is_a_lower_bound_on_the_g1_sine() {
-        let library = (crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0)).sin();
+        let library = det::sin(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
         let lower = sin_turn_lower();
         assert!(lower < library, "{lower} {library}");
         assert!(lower > library * (1.0 - 1e-10), "{lower} {library}");
@@ -2337,9 +2645,9 @@ mod tests {
         // normals (0, 0, 1) before and (x, 0, 1) after: the largest x whose uncounted
         // bound was at most the library sine of the G1 angle skipped the split; the counted
         // bound must list it
-        let library = (crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0)).sin();
+        let library = det::sin(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
         let a = Vec3::new(0.0, 0.0, 1.0);
-        let mut x = (crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0)).tan();
+        let mut x = det::tan(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
         for _ in 0..200 {
             x = down(x);
         }

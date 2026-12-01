@@ -11,6 +11,10 @@ pub(crate) struct State {
     /// Per-window Render view state; neither preferences nor document data.
     pub render_focus: bool,
     pub cards: Vec<Rect>,
+    /// Pop-out ribbon pixels shield input but never take space from the views or controls.
+    pub ribbon_overlay: Option<Rect>,
+    /// The pop-out bar, grip and caption controls also shield input independently of layout.
+    pub top_bar_overlays: [Option<Rect>; 3],
     /// Actual workspace overlays above the panel host.
     pub workspace_panels: std::collections::BTreeMap<&'static str, Rect>,
     pub browser: Option<Rect>,
@@ -93,6 +97,10 @@ fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: 
     rects.extend(app.shell.workspace_panels.iter().filter(|(id, _)| !fitting || **id != "render:selection").map(|(_, rect)| *rect));
     rects.extend(crate::drawing_workspace::covered_rects(app));
     rects.extend(app.shell.cards.iter().copied());
+    if !fitting {
+        rects.extend(app.shell.ribbon_overlay);
+        rects.extend(app.shell.top_bar_overlays.into_iter().flatten());
+    }
     rects.extend(app.viewport.palette_rect);
     // Persistent feature windows come from the host's window ledger. This cache also
     // receives transient warnings, so include it only when checking input shields.
@@ -138,11 +146,16 @@ pub(crate) fn workspace_content(app: &SolveApp, content: Rect) -> Rect {
     content
 }
 
-/// Keep bottom readouts above the current shared-host bottom panels.
+/// Keep bottom readouts above the current shared-host bottom panels and the status bar.
 pub(crate) fn bottom_readout_rect(app: &SolveApp, mut viewport: Rect) -> Rect {
     use solidcraft_engine::panels::Zone;
-    let Some(frame) = app.universal_panel_frame() else { return viewport };
     let gap = Tokens::get().space_8;
+    // The status bar is window chrome along the bottom edge, so a readout pinned to the view's
+    // bottom ends up behind it (#22911); it ends above the bar like above a bottom panel.
+    if let Some(bar) = app.shell.status_bar.filter(|_| crate::status_bar::shown(app)) {
+        viewport.max.y = within(bar.top() - gap, viewport.top(), viewport.bottom());
+    }
+    let Some(frame) = app.universal_panel_frame() else { return viewport };
     for section in &frame.layout.sections {
         let bounds = crate::panel_runtime::egui_rect(section.outer);
         let is_bottom_history = section.zone == Zone::Floating && section.instance.0 == "history" && bounds.center().y >= viewport.center().y;

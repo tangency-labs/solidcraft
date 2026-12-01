@@ -1,4 +1,8 @@
 {
+  "policy.set_by_organization": "組織によって設定されています",
+  "prefs.accent": "アクセント",
+  "prefs.accent_locked": "このテーマは独自のアクセント色を保ちます",
+  "prefs.accent_theme": "テーマの色",
   "prefs.anti_aliasing_amd_dx12": "起動時のチェックでマルチサンプリングでは何も描画されず、1×では正常に描画されたため、アンチエイリアシングを1×に設定しました。上で別の設定を選択できます。再起動後のチェックに合格すると、その設定が適用されます。",
   "prefs.appearance.colour_vision_help": "意味を持つ色を変更します：スケッチ状態、軸、曲げ、解析、アイコン。",
   "prefs.appearance.interface_scale": "インターフェースの倍率",
@@ -252,5 +256,12 @@
   "prefs.windows_smooth_window_drag_help": "タイトル バーでウィンドウをドラッグしている間、SolidCraft は何も描画せず、ウィンドウはポインターに滑らかに追従します。アニメーションや進行状況は、離すまで一時停止します。オフ: ドラッグ中も SolidCraft は描画を続け、ウィンドウの動きが不規則になることがあります。",
   "prefs.zoom_stop_at_model": "モデルでズームを止める",
   "prefs.zoom_stop_at_model_tip": "3Dマウスとデバイスアプリはビュー中央の表面に向かってズームします。ドラッグズームはドラッグ開始点を固定します。オフの場合はモデルを通り抜けられます。ホイールとピンチは別の「カーソルへズーム」設定を使います",
-  "prefs.zoom_toward_cursor": "カーソルに向かってズーム"
+  "prefs.zoom_toward_cursor": "カーソルに向かってズーム",
+  "ui.colour_vision": "色覚",
+  "ui.colour_vision_deutan": "2型色覚（D型）",
+  "ui.colour_vision_mode": "モード",
+  "ui.colour_vision_off": "オフ",
+  "ui.colour_vision_protan": "1型色覚（P型）",
+  "ui.colour_vision_tritan": "3型色覚（T型）",
+  "ui.theme": "テーマ"
 }

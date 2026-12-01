@@ -85,6 +85,8 @@ use crate::blend::fillet_standard_solver::p1::CONSTANT_RADIUS_ASSISTED_FS_TYPE;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p5::is_arc_base;
 use crate::curve::curve::Curve;
+use crate::error::blend::trace::defect;
+use crate::error::blend::{SolverFailure, TraceFailure};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::{Extent1d, ExtentNd};
@@ -95,6 +97,7 @@ use crate::geom::matrix::Matrix;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -117,6 +120,10 @@ const OP_SECANT_INIT: &str =
     "blend::fillet_custom_solver::SecantConstantRadiusFs::load_initial_values";
 const OP_SECANT_JAC: &str = "blend::fillet_custom_solver::SecantConstantRadiusFs::load_jacobian";
 const OP_CREATE: &str = "blend::fillet_custom_solver::EiffelTowerCrossSectionFsg::create_surface";
+/// Why an evaluation asked for one derivative has it: it returns the point and the
+/// derivative.
+const ONE_DERIVATIVE: &str =
+    "an evaluation asked for one derivative returns the point and the derivative";
 
 /// `dAnalyticTol` of `CreateSurface`.
 const ANALYTIC_TOL: f64 = 1.0e-8;
@@ -671,19 +678,13 @@ fn initial_setup(
             SolutionRequested::Single,
             &GlobalPointSolveOptions::<ObjectHandle>::default(),
         )?;
-        if sols.len() != 1 {
-            return Err(SolidError::blend_failed(
+        let [sol] = sols.as_slice() else {
+            return Err(SolidError::blend_solver(
                 op,
-                "the point does not drop onto the other edge once",
+                SolverFailure::NoSingleCurveFoot { count: sols.len() },
             ));
-        }
-        let mut t = sols
-            .get(0)
-            .ok_or_else(|| {
-                SolidError::blend_failed(op, "the point does not drop onto the other edge once")
-            })?
-            .start
-            .param(0)?;
+        };
+        let mut t = sol.start.param(0)?;
 
         // If the curve is closed, and the solution is within tol of an
         // end point, snap the solution to whichever end (start or finish)
@@ -732,15 +733,13 @@ fn initial_setup(
             pnt,
             EFF_ZERO_SQ,
         )?;
-        if sols.len() != 1 {
-            return Err(SolidError::blend_failed(
+        let [sol] = *sols.as_slice() else {
+            return Err(SolidError::blend_trace(
                 op,
-                "the point does not drop onto the second surface once",
+                TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
             ));
-        }
-        uv2 = sols.first().copied().ok_or_else(|| {
-            SolidError::blend_failed(op, "the point does not drop onto the second surface once")
-        })?;
+        };
+        uv2 = sol;
     }
 
     let base1 = surface1.base_surface();
@@ -753,13 +752,9 @@ fn initial_setup(
 
     let (plane_orig, plane_normal) = if let Some((curve, t)) = fillet_edge {
         let pv = curve.evaluate(k, t, 1, true, true)?;
-        let p = pv
-            .first()
-            .copied()
-            .ok_or_else(|| SolidError::blend_failed(op, "the filleted edge has no point"))?;
-        let d = pv.get(1).copied().ok_or_else(|| {
-            SolidError::blend_failed(op, "the filleted edge has no first derivative")
-        })?;
+        let [p, d, ..] = *pv.as_slice() else {
+            return Err(defect(op, ONE_DERIVATIVE));
+        };
         (p, d)
     } else {
         (pnt, normal1.cross(normal2))
@@ -838,7 +833,7 @@ fn drop_vector(k: &Kernel, base: &Surface, uv: Point2, v: Vec3, op: &'static str
     drop_vectors_at(k, base, uv, Side::Left, Side::Left, &[v])?
         .first()
         .copied()
-        .ok_or_else(|| SolidError::blend_failed(op, "the vector does not drop onto the surface"))
+        .ok_or_else(|| defect(op, "drop_vectors returns one step for each vector it drops"))
 }
 
 // ---- SmEiffelTowerFS ------------------------------------------------------------------
@@ -938,9 +933,9 @@ impl EiffelTowerFs {
             )?
         };
         if !found {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend_solver(
                 OP,
-                "the fillet cross section has no solution",
+                SolverFailure::CrossSectionNotFound,
             ));
         }
         let fs = &self.base;
@@ -953,11 +948,11 @@ impl EiffelTowerFs {
             // of (R1-R2)*sin(m_dTowerAngle) as our final guess sUV1
             // Similarily, move sUV2 along -sNormal1 for a distance of
             // (R1-R2)*cos(m_dTowerAngle) as our final guess sUV2
-            let len1 = fs.orientation(1)? * scale_factor * rad_diff * self.tower_angle.sin();
+            let len1 = fs.orientation(1)? * scale_factor * rad_diff * det::sin(self.tower_angle);
             let v1 = len1 * s.normal2;
             let delta1 = drop_vector(k, base1, uv1, v1, OP)?;
             uv1 += delta1;
-            let len2 = -fs.orientation(0)? * rad_diff * self.tower_angle.cos();
+            let len2 = -fs.orientation(0)? * rad_diff * det::cos(self.tower_angle);
             let v2 = len2 * s.normal1;
             let delta2 = drop_vector(k, base2, uv2, v2, OP)?;
             uv2 += delta2;
@@ -968,11 +963,11 @@ impl EiffelTowerFs {
             // of (R1-R2)*sin(m_dTowerAngle) as our final guess sUV2
             // Similarily, move sUV2 along -sNormal1 for a distance of
             // (R1-R2)*cos(m_dTowerAngle) as our final guess sUV2
-            let len2 = fs.orientation(1)? * scale_factor * rad_diff * self.tower_angle.sin();
+            let len2 = fs.orientation(1)? * scale_factor * rad_diff * det::sin(self.tower_angle);
             let v2 = len2 * s.normal1;
             let delta2 = drop_vector(k, base2, uv2, v2, OP)?;
             uv2 += delta2;
-            let len1 = -fs.orientation(0)? * rad_diff * self.tower_angle.cos();
+            let len1 = -fs.orientation(0)? * rad_diff * det::cos(self.tower_angle);
             let v1 = len1 * s.normal2;
             let delta1 = drop_vector(k, base1, uv1, v1, OP)?;
             uv1 += delta1;
@@ -1063,9 +1058,9 @@ impl EiffelTowerFs {
             || dug_len_sq < EFF_ZERO_SQ
             || dvg_len_sq < EFF_ZERO_SQ
         {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend_trace(
                 OP,
-                "a base surface has a zero derivative",
+                TraceFailure::BaseDerivativeZero,
             ));
         }
 
@@ -1075,9 +1070,9 @@ impl EiffelTowerFs {
 
         // failure: zero length SurfaceNormal
         if nf.length_squared() < EFF_ZERO_SQ || ng.length_squared() < EFF_ZERO_SQ {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend_trace(
                 OP,
-                "a base surface normal is zero",
+                TraceFailure::BaseNormalZero { side: None },
             ));
         }
 
@@ -1156,7 +1151,7 @@ impl EiffelTowerFs {
         set_f(
             f,
             *num_equations,
-            unit_nf.dot(unit_v) - self.tower_angle.cos(),
+            unit_nf.dot(unit_v) - det::cos(self.tower_angle),
             OP,
         )?;
         *num_equations += 1;
@@ -1227,15 +1222,14 @@ fn cross_section(
 
     let points =
         segment_segment_intersect(p3, p1, mid_p3s2, mid_p3s2 + bisector * radius, ANALYTIC_TOL)?;
-    if points.len() != 1 {
-        return Err(SolidError::blend_failed(
+    let [p2] = *points.as_slice() else {
+        return Err(SolidError::blend_trace(
             OP,
-            "the bisector does not meet the segment once",
+            TraceFailure::BisectorMissesSegment {
+                solutions: points.len(),
+            },
         ));
-    }
-    let p2 = points.first().copied().ok_or_else(|| {
-        SolidError::blend_failed(OP, "the bisector does not meet the segment once")
-    })?;
+    };
     let v2 = s2 - p2;
     let v3 = p3 - p2;
     // Compute center of the arc #2
@@ -1299,10 +1293,15 @@ impl EiffelTowerCrossSectionFsg {
         let knots2 = rail2.knots(None)?.0;
         let totals_cross_sections = knots.len();
         if totals_cross_sections != knots2.len() || totals_cross_sections != fillet_points.len() {
-            return Err(SolidError::blend_failed(
+            // Curves not compatible: the caller's rails and points
+            return Err(SolidError::blend_trace(
                 OP,
-                "the rails and cross sections are not compatible",
-            )); // Curves not compatible
+                TraceFailure::CrossSectionsIncompatible {
+                    rail1_knots: totals_cross_sections,
+                    rail2_knots: knots2.len(),
+                    sections: fillet_points.len(),
+                },
+            ));
         }
 
         let mut cross_sections: Vec<BSplineCurve> = Vec::new();
@@ -1327,12 +1326,12 @@ impl EiffelTowerCrossSectionFsg {
             }
         }
 
-        let first = cross_sections
-            .first()
-            .ok_or_else(|| SolidError::blend_failed(OP, "there are no cross sections"))?;
-        let last = cross_sections
-            .last()
-            .ok_or_else(|| SolidError::blend_failed(OP, "there are no cross sections"))?;
+        let (Some(first), Some(last)) = (cross_sections.first(), cross_sections.last()) else {
+            return Err(defect(
+                OP,
+                "a B-spline rail has at least one knot, and one cross section is built at each",
+            ));
+        };
 
         if sweep {
             // Create linear sweep surface
@@ -1391,9 +1390,10 @@ impl EiffelTowerCrossSectionFsg {
                     (first, ivl.min())
                 };
                 let pv = rail1.evaluate(t, 1, true, false)?;
-                let tangent = pv.get(1).copied().ok_or_else(|| {
-                    SolidError::blend_failed(OP, "the rail has no first derivative")
-                })?;
+                let tangent = pv
+                    .get(1)
+                    .copied()
+                    .ok_or_else(|| defect(OP, ONE_DERIVATIVE))?;
                 let gen_curve = gen_curve.copy();
                 let crv_ivl = gen_curve.natural_interval();
                 let mut surf =
@@ -1537,9 +1537,9 @@ impl SecantConstantRadiusFs {
             )?
         };
         if !found {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend_solver(
                 OP,
-                "the fillet cross section has no solution",
+                SolverFailure::CrossSectionNotFound,
             ));
         }
         let fs = &self.base;
@@ -1551,7 +1551,7 @@ impl SecantConstantRadiusFs {
             // Now we have a point corresponding to sUV2 where the ball touches
             // surface2 tangentially. Then we want to move sUV2 along -sNormal1 for
             // a (3-d)distance of 2*Radius*sin(theta) as our final guess point
-            let len = -fs.orientation(1)? * fs.radius(1)? * self.secant_angle.sin();
+            let len = -fs.orientation(1)? * fs.radius(1)? * det::sin(self.secant_angle);
             let v = len * s.normal1;
             let delta = drop_vector(k, base2, uv2, v, OP)?;
             uv2 += delta * 2.0;
@@ -1561,7 +1561,7 @@ impl SecantConstantRadiusFs {
             // Now we have a point corresponding to sUV1 where the ball touches
             // surface1 tangentially. Then we want to move sUV1 along -sNormal2 for
             // a (3-d)distance of 2*Radius*sin(theta) as our final guess point
-            let len = -fs.orientation(0)? * fs.radius(0)? * self.secant_angle.sin();
+            let len = -fs.orientation(0)? * fs.radius(0)? * det::sin(self.secant_angle);
             let v = len * s.normal2;
             let delta = drop_vector(k, base1, uv1, v, OP)?;
             uv1 += delta * 2.0;
@@ -1626,9 +1626,9 @@ impl SecantConstantRadiusFs {
         // get baseSurface1 surface normal and check its size
         let n = duf2.cross(dvf2);
         if n.length_squared() < EFF_ZERO_SQ {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend_trace(
                 OP,
-                "the first base surface's normal is zero",
+                TraceFailure::BaseNormalZero { side: Some(0) },
             ));
         }
         let orient0 = fs.orientation(0)?;
@@ -1654,9 +1654,9 @@ impl SecantConstantRadiusFs {
         // get baseSurface surface normal value
         let n2 = dug2.cross(dvg2);
         if n2.length_squared() < EFF_ZERO_SQ {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend_trace(
                 OP,
-                "the second base surface's normal is zero",
+                TraceFailure::BaseNormalZero { side: Some(1) },
             ));
         }
         let orient1 = fs.orientation(1)?;
@@ -1679,9 +1679,9 @@ impl SecantConstantRadiusFs {
             || dug2_len_sq < EFF_ZERO_SQ
             || dvg2_len_sq < EFF_ZERO_SQ
         {
-            return Err(SolidError::blend_failed(
+            return Err(SolidError::blend_trace(
                 OP,
-                "a base surface has a zero derivative",
+                TraceFailure::BaseDerivativeZero,
             ));
         }
 
@@ -1721,7 +1721,7 @@ impl SecantConstantRadiusFs {
         set_f(
             f,
             *num_equations,
-            diff.dot(n2) - r1 * self.secant_angle.cos(),
+            diff.dot(n2) - r1 * det::cos(self.secant_angle),
             OP,
         )?;
         *num_equations += 1;

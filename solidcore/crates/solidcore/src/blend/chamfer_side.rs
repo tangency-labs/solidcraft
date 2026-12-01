@@ -15,6 +15,7 @@
 //! trim curves, branch and bound over the edge's parameter. No recursion: the pieces are a
 //! list, at most [`MAX_WEDGE_PIECES`].
 
+use crate::math::det;
 use std::collections::BinaryHeap;
 
 use crate::blend::fillet_section::certificate::{
@@ -99,7 +100,7 @@ pub fn wedge_at_middle(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
     let t = b.edge(e)?.interval.evaluate(0.5);
     let (_, n0) = outward(k, b, u0, t)?;
     let (_, n1) = outward(k, b, u1, t)?;
-    Ok(n0.dot(n1).clamp(-1.0, 1.0).acos())
+    Ok(det::acos(n0.dot(n1).clamp(-1.0, 1.0)))
 }
 
 /// An upper bound on the widest wedge along an edge ([`widest_wedge_bound`]).
@@ -169,12 +170,14 @@ impl Ord for Piece {
 }
 
 /// One face of an edge as [`widest_wedge_bound`] encloses it: its trim curve, its surface's
-/// net, the range its uv is clamped to, and the sign that turns `S_u x S_v` outward.
+/// net, the range its uv is clamped to, the centre of the sphere its surface is (if it is
+/// one) and the sign that turns its normal outward.
 struct Side {
     trim: NurbsCurve,
     net: Nurbs,
     u: Ivl,
     v: Ivl,
+    centre: Option<Vec3>,
     sign: f64,
 }
 
@@ -197,7 +200,11 @@ fn clamped(x: Ivl, r: Ivl) -> Ivl {
 }
 
 impl Side {
-    /// `S_u x S_v` over the trim curve's points for every parameter in `t`, enclosed.
+    /// A normal of the face over the trim curve's points for every parameter in `t`,
+    /// enclosed: `S - c` on a sphere of centre `c`, else `S_u x S_v`. A sphere's net is its
+    /// definition exactly (a quadric's rational form), so `S - c` is its normal at every
+    /// point, of length its radius; `S_u x S_v` vanishes at its poles, where a piece's
+    /// cosine would be the whole line however far it is halved.
     fn normal_over(&self, t: Ivl) -> Result<V3<Ivl>> {
         let at = curve_derivs_over(&self.trim, t, 0, None)?;
         let p = at
@@ -205,8 +212,18 @@ impl Side {
             .copied()
             .ok_or_else(|| invalid("a trim curve has no point"))?;
         let (u, v) = (clamped(p.x, self.u), clamped(p.y, self.v));
-        let partials = nurbs_partials_over_box(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0)?;
-        let n = cross(partials.at(1, 0), partials.at(0, 1));
+        let n = if let Some(c) = self.centre {
+            let partials = nurbs_partials_over_box(&self.net, u.lo, u.hi, v.lo, v.hi, 0, 0)?;
+            let s = partials.at(0, 0);
+            V3 {
+                x: s.x - Ivl::from(c.x),
+                y: s.y - Ivl::from(c.y),
+                z: s.z - Ivl::from(c.z),
+            }
+        } else {
+            let partials = nurbs_partials_over_box(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0)?;
+            cross(partials.at(1, 0), partials.at(0, 1))
+        };
         let s = Ivl::from(self.sign);
         Ok(V3 {
             x: n.x * s,
@@ -240,6 +257,10 @@ fn side(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Side> {
             _ => break,
         }
     }
+    let centre = match surface.kind() {
+        crate::surface::surface::SurfaceKind::Sphere(s) => Some(s.base().position().origin()),
+        _ => None,
+    };
     let net = as_b_spline(k, surface)?.ok_or_else(|| invalid("a face of the edge has no net"))?;
     let net = Nurbs::of(&net)?;
     let domain = rec.uv_domain;
@@ -265,6 +286,7 @@ fn side(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Side> {
         net,
         u,
         v,
+        centre,
         sign: 1.0,
     };
     let n = probe.normal_over(Ivl::from(t))?;
@@ -357,7 +379,7 @@ pub fn widest_wedge_bound(k: &Kernel, b: &mut Brep, e: EdgeId, gap: f64) -> Resu
     // the wedge is pi less the normals' angle: acos(-c), rounded up; a cosine enclosed at 1 or
     // above (or not at all) is clamped to -1, a wedge of pi
     Ok(WedgeBound {
-        wedge: round_up((-top).max(-1.0).acos()).min(crate::math::PI),
+        wedge: round_up(det::acos((-top).max(-1.0))).min(crate::math::PI),
         pieces: pieces.len(),
     })
 }

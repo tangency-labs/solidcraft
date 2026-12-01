@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names]; materials?: [body names]; appearances?: [body names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
     CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show))
         .at("SOLID", "CONFIGURE")
@@ -39,12 +39,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&TABLE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
-        .params("→ columns (param:<name> or suppress:<feature>), rows (each with its fixed id), the active row's name and whether the design still matches it"),
+        .params("→ columns (param:<name>, suppress:<feature>, suppress_joint:<joint>, suppress_folder:<folder>, …), rows (each with its fixed id), the active row's name and whether the design still matches it"),
     CommandSpec::new("config.column", "Configuration Column", crate::checked!("config.column", column))
         .icon("configuration_table")
         .contract(&COLUMN_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
-        .params("param? | feature? | material? | appearance? (target name); delete?: bool"),
+        .params("param? | feature? | joint? | material? | appearance? | folder? (target name or id); delete?: bool"),
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
@@ -85,10 +85,42 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("ordered typed rules, rows and active state"),
 ];
 
+fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<u64> {
+    if let Some(id) = value.as_u64() {
+        return s.doc.timeline_group(id).map(|_| id).ok_or_else(|| bad(cmd, format!("no timeline folder {id}")));
+    }
+    let Some(name) = value.as_str().filter(|n| !n.is_empty()) else {
+        return Err(bad(cmd, "folder name or ID required"));
+    };
+    let matches: Vec<u64> = s.doc.timeline_groups.iter().filter(|g| g.name == name).map(|g| g.id).collect();
+    match matches.as_slice() {
+        [] => Err(bad(cmd, format!("no timeline folder `{name}`"))),
+        [id] => Ok(*id),
+        many => {
+            let ids = many.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("several timeline folders are named `{name}` (ids: {ids}); give the folder id")))
+        }
+    }
+}
+
 fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
-    if ["param", "feature", "material", "appearance", "component_appearance", "face_appearance"].iter().filter(|k| p.get(**k).is_some()).count() != 1
-    {
-        return Err(bad(cmd, "give exactly one configuration target"));
+    const TARGETS: &[&str] = &["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder"];
+    if TARGETS.iter().filter(|k| p.get(**k).is_some()).count() != 1 {
+        let named = TARGETS.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>();
+        let mut message = format!("give exactly one configuration target: {} or {}", named[..named.len() - 1].join(", "), named[named.len() - 1]);
+        // A key that is no target and no other parameter is likely a misspelt one: name it.
+        let unknown: Vec<String> = p
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys())
+            .filter(|k| !TARGETS.contains(&k.as_str()) && *k != "delete")
+            .map(|k| format!("`{k}`"))
+            .collect();
+        if !unknown.is_empty() {
+            let are = if unknown.len() == 1 { "is not a parameter" } else { "are not parameters" };
+            message.push_str(&format!(" ({} {are} of {cmd})", unknown.join(", ")));
+        }
+        return Err(bad(cmd, message));
     }
     if let Some(value) = p.get("component_appearance") {
         let key = value
@@ -155,11 +187,37 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
             return Ok(if appearance { Column::Appearance(body) } else { Column::Material(body) });
         }
     }
+    if let Some(value) = p.get("joint") {
+        let key = value
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| value.as_u64().map(|id| id.to_string()))
+            .ok_or_else(|| bad(cmd, "`joint` must be an id or a name"))?;
+        if bool_(p, "delete") == Some(true)
+            && let Some(column) = s.doc.configs.columns.iter().find(|column| {
+                matches!(
+                    column,
+                    Column::SuppressJoint(id)
+                        if id.to_string() == key
+                            || (!value.is_number()
+                                && (s.doc.config_key(column) == key || s.doc.joint(*id).is_some_and(|j| j.name == key)))
+                )
+            })
+        {
+            return Ok(column.clone());
+        }
+        let id = super::joints::joint_id(s, Some(value), cmd)?;
+        return Ok(Column::SuppressJoint(id));
+    }
     if let Some(n) = str_(p, "param") {
         if !s.doc.all_param_exprs().iter().any(|(m, _, _)| m == n) && s.doc.text_param(n).is_none() {
             return Err(bad(cmd, format!("no parameter `{n}`")));
         }
         return Ok(Column::Param(n.to_string()));
+    }
+    if let Some(value) = p.get("folder") {
+        let id = folder_id(s, value, cmd)?;
+        return Ok(Column::SuppressFolder(id));
     }
     let f = str_(p, "feature").ok_or_else(|| bad(cmd, "give `param` or `feature`"))?;
     let id = s.doc.find_feature(f).map(|x| x.id).ok_or_else(|| bad(cmd, format!("no feature `{f}`")))?;
@@ -202,7 +260,9 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
             add_column(s, c, cmd)?;
         }
     }
-    for (plural, singular) in [("component_appearances", "component_appearance"), ("face_appearances", "face_appearance")] {
+    for (plural, singular) in
+        [("joints", "joint"), ("component_appearances", "component_appearance"), ("face_appearances", "face_appearance"), ("folders", "folder")]
+    {
         if let Some(values) = p.get(plural) {
             let values = values
                 .as_array()
@@ -246,6 +306,9 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
         .iter()
         .map(|column| {
             let label = match column {
+                Column::SuppressJoint(id) => {
+                    format!("Suppress Joint: {}", s.doc.joint(*id).map(|j| j.name.clone()).unwrap_or_else(|| id.to_string()))
+                }
                 Column::ComponentAppearance(id) => {
                     format!("Component: {}", s.doc.components.iter().find(|c| c.id == *id).map(|c| c.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
@@ -255,6 +318,9 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
                         target.body,
                         solidcraft_doc::persistent_name::split_feature(&target.name).map(|(_, role)| role).unwrap_or(&target.name)
                     )
+                }
+                Column::SuppressFolder(id) => {
+                    format!("Suppress Folder: {}", s.doc.timeline_group(*id).map(|g| g.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
                 _ => s.doc.config_key(column),
             };
@@ -367,13 +433,18 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 .configs
                 .columns
                 .iter()
-                .position(|c| {
-                    s.doc.config_key(c) == *k
-                        || match c {
-                            Column::Param(n) => n == k,
-                            Column::Suppress(id) => s.doc.feature(*id).is_some_and(|f| f.name == *k),
-                            Column::Material(_) | Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_) => false,
-                        }
+                .position(|c| s.doc.config_key(c) == *k)
+                .or_else(|| {
+                    s.doc.configs.columns.iter().position(|c| match c {
+                        Column::Param(n) => n == k,
+                        Column::Suppress(id) => s.doc.feature(*id).is_some_and(|f| f.name == *k),
+                        Column::SuppressJoint(id) => *k == format!("suppress_joint:{id}") || s.doc.joint(*id).is_some_and(|j| j.name == *k),
+                        Column::SuppressFolder(id) => s
+                            .doc
+                            .timeline_group(*id)
+                            .is_some_and(|g| g.name == *k && s.doc.timeline_groups.iter().filter(|other| other.name == g.name).count() == 1),
+                        Column::Material(_) | Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_) => false,
+                    })
                 })
                 .ok_or_else(|| bad(cmd, format!("`{k}` is not a column (config.column adds one)")))?;
             match s.doc.configs.columns.get(col) {
@@ -401,7 +472,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "configuration name already exists"));
     }
     for (column, value) in s.doc.configs.columns.iter().zip(&cells) {
-        if matches!(column, Column::Suppress(_)) {
+        if matches!(column, Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressFolder(_)) {
             solidcraft_doc::config::suppression_cell(value).map_err(|e| bad(cmd, e.to_string()))?;
         }
     }
@@ -571,7 +642,7 @@ fn activation(s: &mut Session, p: &Value) -> Result<ConfigActivation> {
         s.row_models.insert(0, left);
         s.row_models.truncate(2);
     }
-    let errors: Vec<String> = s.model.results.iter().filter_map(|x| x.error.clone()).collect();
+    let errors: Vec<String> = s.model.results.iter().filter_map(crate::schema::parameters::FailedFeature::message).collect();
     let trace = put.trace.iter().map(|t| serde_json::to_value(t).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(ConfigActivation { table: table(s, cmd)?, errors, trace, styles, preview: None, parameters: None, param_warnings: Vec::new() })
 }
@@ -590,15 +661,51 @@ pub(crate) struct PutRow {
 /// `config.activate` and `config.preview` refuse a row whose features fail to build, and a drawing
 /// view draws what it builds, so the failures are returned, not refused.
 pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str) -> Result<PutRow> {
-    let failing: BTreeMap<u64, String> = s.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
+    let failing: BTreeMap<u64, String> =
+        s.model.results.iter().filter_map(|r| Some((r.id, crate::schema::parameters::FailedFeature::message(r)?))).collect();
     let solved_before = s.solved_sketches();
+    let before_doc = s.doc.clone();
+    let before_state = s.model.state();
     let trace = s.doc_mut().apply_configuration_with_trace(key).map_err(|e| bad(cmd, e.to_string()))?;
-    s.settle_value_edit(&solved_before)?;
+    let joint_solution = s.settle_value_edit_with_joints(&solved_before)?;
+    if let Some(sol) = joint_solution
+        && (!sol.errors.is_empty() || !sol.conflicts.is_empty())
+    {
+        let prior = solidcraft_doc::joints::solve(&before_doc, &before_state);
+        let mut before_problems: BTreeMap<(bool, u64), String> = BTreeMap::new();
+        for (id, _, why) in prior.errors {
+            before_problems.insert((false, id), why);
+        }
+        for (id, _, why) in prior.conflicts {
+            before_problems.insert((true, id), why);
+        }
+        let new_joint_problems: Vec<String> = sol
+            .errors
+            .iter()
+            .filter(|(id, _, why)| before_problems.get(&(false, *id)) != Some(why))
+            .map(|(_, name, why)| format!("{name}: {why}"))
+            .chain(
+                sol.conflicts
+                    .iter()
+                    .filter(|(id, _, why)| before_problems.get(&(true, *id)) != Some(why))
+                    .map(|(_, name, why)| format!("{name} conflict: {why}")),
+            )
+            .collect();
+        if !new_joint_problems.is_empty() {
+            s.doc = before_doc;
+            s.refresh();
+            let row = s.doc.configs.row(key).map(|r| r.name.as_str()).unwrap_or("");
+            return Err(bad(cmd, format!("configuration `{row}` would break assembly joints: {}", new_joint_problems.join("; "))));
+        }
+    }
     let new_errors = s
         .model
         .results
         .iter()
-        .filter_map(|r| r.error.as_ref().filter(|error| failing.get(&r.id) != Some(*error)).map(|error| format!("{}: {error}", r.name)))
+        .filter_map(|r| {
+            let error = crate::schema::parameters::FailedFeature::message(r)?;
+            (failing.get(&r.id) != Some(&error)).then(|| format!("{}: {error}", r.name))
+        })
         .collect();
     Ok(PutRow { trace, new_errors })
 }
@@ -680,12 +787,51 @@ fn not_captured(s: &Session) -> Vec<String> {
         _ => &s.saved,
     };
     let columns = &s.doc.configs.columns;
+    let mut captured_feature_state = BTreeMap::new();
+    let mut captured_joint_state = BTreeMap::new();
+    for column in columns {
+        match column {
+            Column::Suppress(id) => {
+                if let Some(f) = s.doc.feature(*id) {
+                    captured_feature_state.insert(*id, f.suppressed);
+                }
+            }
+            Column::SuppressJoint(id) => {
+                if let Some(j) = s.doc.joint(*id) {
+                    captured_joint_state.insert(*id, j.suppressed);
+                }
+            }
+            Column::SuppressFolder(gid) => {
+                let (features, joints) = s.doc.timeline_group_contents(*gid);
+                if let Some(on) = s.doc.config_current(column).and_then(|v| v.parse::<bool>().ok()) {
+                    for fid in features {
+                        captured_feature_state.insert(fid, on);
+                    }
+                    for jid in joints {
+                        captured_joint_state.insert(jid, on);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let mut out = Vec::new();
     for feature in &s.doc.features {
-        if !columns.contains(&Column::Suppress(feature.id))
-            && baseline.feature(feature.id).is_some_and(|before| before.suppressed != feature.suppressed)
-        {
+        let uncaptured = match captured_feature_state.get(&feature.id) {
+            Some(&captured) => captured != feature.suppressed,
+            None => baseline.feature(feature.id).is_some_and(|before| before.suppressed != feature.suppressed),
+        };
+        if uncaptured {
             out.push(format!("suppress:{}", feature.name));
+        }
+    }
+    for joint in &s.doc.assembly.joints {
+        let uncaptured = match captured_joint_state.get(&joint.id) {
+            Some(&captured) => captured != joint.suppressed,
+            None => baseline.joint(joint.id).is_some_and(|before| before.suppressed != joint.suppressed),
+        };
+        if uncaptured {
+            out.push(s.doc.config_key(&Column::SuppressJoint(joint.id)));
         }
     }
     // Parameters, numeric and text: a changed one, and a user parameter added since. A new
@@ -740,6 +886,242 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
+
+    // Exercise the command sequence, including the temporary overlap when switching back
+    // to the first alternative before suppressing the last one.
+    fn check_alternative_body_names(count: usize) {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Repro"}));
+        for i in 0..count {
+            let height = 4.0 + 0.5 * i as f64;
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": format!("Profile {i}")}));
+            run(&mut s, "sketch.line", json!({"points": [[-5, 0], [5, 0], [5, height], [-5, height]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 10, "name": format!("Nut {i}"), "body_name": "Nut"}));
+            if i + 1 < count {
+                for feature in [format!("Profile {i}"), format!("Nut {i}")] {
+                    run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+                }
+            }
+        }
+        for feature in ["Profile 0", "Nut 0"] {
+            run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+        }
+        for feature in [format!("Profile {}", count - 1), format!("Nut {}", count - 1)] {
+            run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+        }
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 3, "height": 8, "base": [5, 0, -1], "axis": "Z", "operation": "cut", "targets": ["Nut"], "name": "Pilot bore"}),
+        );
+        let features: Vec<String> = (0..count).flat_map(|i| [format!("Profile {i}"), format!("Nut {i}")]).collect();
+        run(&mut s, "config.configure", json!({"params": [], "features": features}));
+        for i in 0..count {
+            let mut values = serde_json::Map::new();
+            for j in 0..count {
+                values.insert(format!("suppress:Profile {j}"), json!(i != j));
+                values.insert(format!("suppress:Nut {j}"), json!(i != j));
+            }
+            run(&mut s, "config.row", json!({"name": format!("row{i}"), "values": values}));
+        }
+        for i in 0..count {
+            run(&mut s, "config.activate", json!({"row": format!("row{i}")}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+            assert_eq!(s.model.state().bodies.len(), 1);
+            let state = s.model.state();
+            let body = state.body("Nut").expect("active alternative keeps Nut");
+            // YZ rectangle: x=0..10, y=-5..5, z=0..h. Bore radius 1.5,
+            // centered at (5,0), spans z=-1..7, hence removes pi*1.5^2*h.
+            // For h=4,4.5,5: 400-9pi, 450-10.125pi, 500-11.25pi mm^3.
+            let height = 4.0 + 0.5 * i as f64;
+            let expected = (100.0 - std::f64::consts::PI * 2.25) * height;
+            let actual = solidcraft_kernel::measure(&body.body).unwrap().volume;
+            assert!((actual - expected).abs() < 1e-5, "row{i}: {actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn configuration_alternative_body_names_two() {
+        check_alternative_body_names(2);
+    }
+
+    #[test]
+    fn configuration_alternative_body_names_three() {
+        check_alternative_body_names(3);
+    }
+
+    fn check_coexisting_body_names(configured: bool) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+        if configured {
+            run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        }
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+        );
+        if configured {
+            run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+            run(&mut s, "config.row", json!({"name": "Both", "values": {"suppress:First": false, "suppress:Second": false}}));
+            run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
+            run(&mut s, "config.activate", json!({"row": "Both"}));
+        }
+        // new_name cannot use the held Nut slot (k=0 < body_names.len()), so it
+        // numbers a Body instead. Nut did not advance the counter; Body1 is free
+        // and unreserved, hence the second coexisting box gets Body1.
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Body1"]);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"name": "Bore", "diameter": 2, "height": 12, "base": [25, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Body1"]}),
+        );
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert!(s.model.state().body("Body1").is_some());
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Body1"]);
+        let bore = s.doc.features.iter().find(|f| f.name == "Bore").unwrap();
+        let result = s.model.result(bore.id).unwrap();
+        assert!(!result.skipped && result.error.is_none());
+    }
+
+    #[test]
+    fn coexisting_body_names_stay_pinned_after_plain_suppression() {
+        check_coexisting_body_names(false);
+    }
+
+    #[test]
+    fn configuration_coexisting_body_names_stay_pinned() {
+        check_coexisting_body_names(true);
+    }
+
+    #[test]
+    fn editing_rows_to_prove_alternatives_restores_an_existing_pin_immediately() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+        );
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+        run(&mut s, "config.row", json!({"name": "Variant", "values": {"suppress:First": false, "suppress:Second": false}}));
+        assert!(s.model.state().body("Nut").is_some());
+        run(&mut s, "config.row", json!({"name": "Variant", "values": {"suppress:First": true, "suppress:Second": false}}));
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut"]);
+        assert!(s.model.state().body("Nut").is_some());
+        assert!(s.model.state().body("Body1").is_none());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    #[test]
+    fn explicitly_numbered_body_name_without_alternative_stays_unchanged() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Second", "body_name": "Nut (2)", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+        );
+        run(&mut s, "config.configure", json!({"params": [], "features": ["First"]}));
+        run(&mut s, "config.row", json!({"name": "Without first", "values": {"suppress:First": true}}));
+        run(&mut s, "config.activate", json!({"row": "Without first"}));
+        assert!(s.model.state().body("Nut (2)").is_some());
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().body_names, vec!["Nut (2)"]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    #[test]
+    fn explicitly_numbered_configuration_alternative_keeps_its_cut_target() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Second", "body_name": "Nut (2)", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"name": "Bore", "diameter": 2, "height": 12, "base": [25, 5, -1], "axis": "Z", "operation": "cut", "targets": ["Nut (2)"]}),
+        );
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+        run(&mut s, "config.row", json!({"name": "First only", "values": {"suppress:First": false, "suppress:Second": true}}));
+        run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
+        run(&mut s, "config.activate", json!({"row": "Second only"}));
+        let second = s.doc.features.iter().find(|f| f.name == "Second").unwrap();
+        assert_eq!(second.body_names, vec!["Nut (2)"]);
+        assert_eq!(second.requested_body_names, vec!["Nut (2)"]);
+        assert!(s.model.state().body("Nut (2)").is_some());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let bore = s.doc.features.iter().find(|f| f.name == "Bore").unwrap();
+        let result = s.model.result(bore.id).unwrap();
+        assert!(!result.skipped && result.error.is_none());
+    }
+
+    #[test]
+    fn recorded_body_name_request_survives_save_before_configuration_authoring() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+        );
+        let second = s.doc.features.iter().find(|f| f.name == "Second").unwrap();
+        assert_eq!(second.body_names, vec!["Body1"]);
+        assert_eq!(second.requested_body_names, vec!["Nut"]);
+        let saved = s.doc.to_json();
+        let mut s = Session::new(solidcraft_doc::format::read(&saved).unwrap());
+        assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().requested_body_names, vec!["Nut"]);
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+        run(&mut s, "config.row", json!({"name": "First only", "values": {"suppress:First": false, "suppress:Second": true}}));
+        run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
+        run(&mut s, "config.activate", json!({"row": "Second only"}));
+        let second = s.doc.features.iter().find(|f| f.name == "Second").unwrap();
+        assert_eq!(second.body_names, vec!["Nut"]);
+        assert_eq!(second.requested_body_names, vec!["Nut"]);
+        assert!(s.model.state().body("Nut").is_some());
+        assert!(s.model.state().body("Body1").is_none());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    #[test]
+    fn explicit_body_name_changes_update_a_recorded_request() {
+        for (command, params) in [
+            ("body.rename", json!({"body": "Body1", "name": "Chosen"})),
+            ("timeline.edit", json!({"feature": "Second", "set": {"body_names": ["Nut (2)"]}})),
+            (
+                "timeline.redefine",
+                json!({"feature": "Second", "command": "solid.box", "params": {"body_name": "Nut (2)", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}}),
+            ),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"name": "First", "body_name": "Nut", "length": 10, "width": 10, "height": 10, "operation": "new"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"name": "Second", "body_name": "Nut", "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}),
+            );
+            assert_eq!(s.doc.features.iter().find(|f| f.name == "Second").unwrap().requested_body_names, vec!["Nut"]);
+            run(&mut s, command, params);
+            assert_eq!(
+                s.doc.features.iter().find(|f| f.name == "Second").unwrap().requested_body_names,
+                vec![if command == "body.rename" { "Chosen" } else { "Nut (2)" }],
+                "{command}"
+            );
+            run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+            run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+            run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
+            let name = if command == "body.rename" { "Chosen" } else { "Nut (2)" };
+            assert!(s.model.state().body(name).is_some(), "{command}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        }
+    }
 
     /// A placed copy's body name (`KB (K:2)`, as inspect.measure lists it) means the body it
     /// shows: the column is keyed by that body's own name, for every placement.
@@ -1643,5 +2025,410 @@ mod tests {
         let mut empty = Session::default();
         let err = empty.execute("config.update_from_design", &json!({})).unwrap_err().to_string();
         assert!(err.contains("no configuration is active"), "{err}");
+    }
+
+    fn hinged_arm_session() -> (Session, u64) {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "theta", "expression": "30 deg"}));
+        run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 10]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let arm_occ = s.doc.occurrence_of(s.doc.find_component("Arm").unwrap()).unwrap().id;
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "a": "Base",
+                "b": "Arm",
+                "at": {"occurrence": "Base", "point": [0, 0, 10], "z": [0, 0, 1]},
+                "limits": [[0, 180]]
+            }),
+        );
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "angle",
+                "name": "FixedAngle",
+                "a": {"occurrence": "Base", "face": [10, 0, 5]},
+                "b": {"occurrence": "Arm", "face": [20, 0, 15]},
+                "angle": "theta"
+            }),
+        );
+        (s, arm_occ)
+    }
+
+    fn arm_angle_deg(s: &Session, arm_occ: u64) -> f64 {
+        let m = solidcraft_doc::joints::occurrence_world(&s.doc, arm_occ);
+        m[0][1].atan2(m[0][0]).to_degrees().rem_euclid(360.0)
+    }
+
+    #[test]
+    fn suppress_joint_switches_between_fixed_angles_and_free_revolute() {
+        let (mut s, arm_occ) = hinged_arm_session();
+        run(&mut s, "config.configure", json!({"params": ["theta"], "joints": ["FixedAngle"]}));
+        run(&mut s, "config.row", json!({"name": "Fixed 90", "values": {"param:theta": "90 deg", "suppress_joint:FixedAngle": false}}));
+        run(&mut s, "config.row", json!({"name": "Free", "values": {"suppress_joint:FixedAngle": true}}));
+
+        let r = run(&mut s, "config.activate", json!({"row": "Free"}));
+        assert_eq!(r["active"], "Free");
+        assert!(s.doc.joint(s.doc.assembly.joints[1].id).unwrap().suppressed);
+        let list = run(&mut s, "joint.list", json!({}));
+        let arm_dof = list["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == json!(arm_occ)).unwrap()["dof"].as_u64();
+        assert_eq!(arm_dof, Some(1), "{list}");
+        let driven = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+        assert_eq!(driven["moved"], json!(true), "{driven}");
+        assert!((arm_angle_deg(&s, arm_occ) - 120.0).abs() < 1e-4);
+
+        run(&mut s, "config.activate", json!({"row": "Fixed 90"}));
+        assert!(!s.doc.joint(s.doc.assembly.joints[1].id).unwrap().suppressed);
+        let list = run(&mut s, "joint.list", json!({}));
+        let arm_dof = list["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == json!(arm_occ)).unwrap()["dof"].as_u64();
+        assert_eq!(arm_dof, Some(0), "{list}");
+        let angle90 = arm_angle_deg(&s, arm_occ);
+        assert!((angle90 - 90.0).abs() < 1e-4 || (angle90 - 270.0).abs() < 1e-4, "angle90={angle90}");
+
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        let angle30 = arm_angle_deg(&s, arm_occ);
+        assert!((angle30 - 150.0).abs() < 1e-4 || (angle30 - 210.0).abs() < 1e-4, "angle30={angle30}");
+        assert!(s.doc.configuration_matches());
+    }
+
+    #[test]
+    fn suppress_joint_refuses_new_conflicts_and_errors_but_allows_existing_conflicts() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "theta", "expression": "30 deg"}));
+        run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 10]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "a": "Base",
+                "b": "Arm",
+                "at": {"occurrence": "Base", "point": [0, 0, 10], "z": [0, 0, 1]},
+                "limits": [[0, 180]]
+            }),
+        );
+        // Create ConflictRigid at 0 deg before FixedAngle rotates Arm to 150 deg.
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "rigid",
+                "name": "ConflictRigid",
+                "a": {"occurrence": "Base", "point": [0, 0, 10], "x": [1, 0, 0]},
+                "b": {"occurrence": "Arm", "point": [0, 0, 10], "x": [1, 0, 0]}
+            }),
+        );
+        run(&mut s, "joint.edit", json!({"joint": "ConflictRigid", "suppressed": true}));
+        run(
+            &mut s,
+            "assembly.constraint.create",
+            json!({
+                "type": "angle",
+                "name": "FixedAngle",
+                "a": {"occurrence": "Base", "face": [10, 0, 5]},
+                "b": {"occurrence": "Arm", "face": [20, 0, 15]},
+                "angle": "theta"
+            }),
+        );
+        run(&mut s, "config.configure", json!({"params": ["theta"], "joints": ["ConflictRigid"]}));
+        run(&mut s, "config.row", json!({"name": "Conflicting", "values": {"suppress_joint:ConflictRigid": false}}));
+
+        let before = s.doc.clone();
+        let preview_err = s.execute("config.preview", &json!({"row": "Conflicting"})).unwrap_err().to_string();
+        assert!(preview_err.contains("ConflictRigid") && preview_err.contains("conflict"), "{preview_err}");
+        assert_eq!(s.doc, before);
+
+        let activate_err = s.execute("config.activate", &json!({"row": "Conflicting"})).unwrap_err().to_string();
+        assert!(activate_err.contains("ConflictRigid") && activate_err.contains("conflict"), "{activate_err}");
+        assert_eq!(s.doc, before);
+
+        // Lost origin error when a feature referenced by an unsuppressed joint is suppressed.
+        run(&mut s, "component.activate", json!({"component": "Base"}));
+        let extra = run(
+            &mut s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 20], "operation": "new", "name": "Extra"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({
+                "type": "rigid",
+                "name": "ExtraRigid",
+                "a": "Base",
+                "b": "Arm",
+                "at": {"occurrence": "Base", "face": [32, 0, 22]}
+            }),
+        );
+        run(&mut s, "config.column", json!({"feature": "Extra"}));
+        run(&mut s, "config.column", json!({"joint": "ExtraRigid"}));
+        run(&mut s, "config.row", json!({"name": "MissingOrigin", "values": {"suppress:Extra": true, "suppress_joint:ExtraRigid": false}}));
+        run(&mut s, "config.row", json!({"name": "CleanHidden", "values": {"suppress:Extra": true, "suppress_joint:ExtraRigid": true}}));
+
+        let before_missing = s.doc.clone();
+        let missing_err = s.execute("config.preview", &json!({"row": "MissingOrigin"})).unwrap_err().to_string();
+        assert!(missing_err.contains("ExtraRigid"), "{missing_err}");
+        assert!(s.execute("config.activate", &json!({"row": "MissingOrigin"})).is_err());
+        assert_eq!(s.doc, before_missing);
+        run(&mut s, "config.activate", json!({"row": "CleanHidden"}));
+        assert!(s.doc.feature(extra).unwrap().suppressed);
+
+        // An unchanged pre-existing conflict does not block switching another row.
+        run(&mut s, "joint.delete", json!({"joint": "ExtraRigid"}));
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "20 mm"}));
+        run(&mut s, "config.column", json!({"param": "W"}));
+        run(&mut s, "joint.edit", json!({"joint": "ConflictRigid", "suppressed": false}));
+        run(&mut s, "config.column", json!({"joint": "ConflictRigid", "delete": true}));
+        run(&mut s, "config.row", json!({"name": "Wide", "values": {"param:W": "30 mm"}}));
+        run(&mut s, "config.activate", json!({"row": "Wide"}));
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Wide"));
+    }
+
+    #[test]
+    fn suppress_joint_update_cleanup_and_script_export() {
+        let (mut s, _) = hinged_arm_session();
+        let hinge_id = s.doc.assembly.joints[0].id;
+        let angle_id = s.doc.assembly.joints[1].id;
+        run(&mut s, "config.configure", json!({"joints": [angle_id]}));
+        run(&mut s, "config.row", json!({"name": "Free", "values": {"suppress_joint:FixedAngle": true}}));
+
+        // Capture changed joint suppression and flag unconfigured joint suppression in not_captured.
+        run(&mut s, "joint.edit", json!({"joint": angle_id, "suppressed": true}));
+        run(&mut s, "joint.edit", json!({"joint": hinge_id, "suppressed": true}));
+        let updated = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(updated["updated"], json!(["suppress_joint:FixedAngle"]));
+        assert_eq!(updated["not_captured"], json!(["suppress_joint:Hinge"]));
+        assert_eq!(s.doc.configs.rows[0].cells, ["true"]);
+
+        // Deleting a joint removes its configuration column and preserves row cell alignment.
+        run(&mut s, "joint.delete", json!({"joint": angle_id}));
+        assert!(s.doc.configs.columns.is_empty());
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.is_empty()));
+
+        // Script export with a plain joint column (`Hinge`) emits config.column {"joint": "Hinge"}.
+        run(&mut s, "config.column", json!({"joint": "Hinge"}));
+        let script = run(&mut s, "timeline.export_script", json!({}));
+        let commands = script["script"]["commands"].as_array().unwrap();
+        assert!(commands.iter().any(|step| step["command"] == "config.column" && step["params"] == json!({"joint": "Hinge"})), "{script}");
+
+        // Deleting a component removes columns for joints referencing its occurrences.
+        run(&mut s, "component.delete", json!({"component": "Arm"}));
+        assert!(s.doc.configs.columns.is_empty());
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.is_empty()));
+    }
+
+    #[test]
+    fn suppress_joint_numeric_name_column_delete_row_edit_and_script_export() {
+        let (mut s, _) = hinged_arm_session();
+        let hinge_id = s.doc.assembly.joints[0].id;
+        let angle_id = s.doc.assembly.joints[1].id;
+        run(&mut s, "joint.edit", json!({"joint": hinge_id, "name": angle_id.to_string()}));
+        run(&mut s, "config.configure", json!({"joints": [hinge_id, angle_id]}));
+
+        // `hinge_id` has numeric name `angle_id.to_string()`, so `config_key` falls back to its id (`suppress_joint:{hinge_id}`).
+        assert_eq!(s.doc.config_key(&s.doc.configs.columns[0]), format!("suppress_joint:{hinge_id}"));
+        assert_eq!(s.doc.config_key(&s.doc.configs.columns[1]), "suppress_joint:FixedAngle");
+
+        // Numeric `{"joint": angle_id, "delete": true}` must delete `angle_id`, not `hinge_id` named `"{angle_id}"`.
+        run(&mut s, "config.column", json!({"joint": angle_id, "delete": true}));
+        assert_eq!(s.doc.configs.columns, vec![solidcraft_doc::config::Column::SuppressJoint(hinge_id)]);
+
+        // Script export must refuse `hinge_id` because its name equals another joint's id / is numeric.
+        let err = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("joint"), "{err}");
+
+        // Canonical key still resolves `hinge_id` when another joint's column follows.
+        run(&mut s, "joint.edit", json!({"joint": hinge_id, "name": "Clamp"}));
+        run(&mut s, "config.column", json!({"joint": angle_id}));
+        run(
+            &mut s,
+            "config.row",
+            json!({"name": "Check", "values": {format!("suppress_joint:{hinge_id}"): true, "suppress_joint:FixedAngle": false}}),
+        );
+        let row = s.doc.configs.rows.iter().find(|r| r.name == "Check").unwrap();
+        assert_eq!(row.cells, vec!["true", "false"]);
+    }
+
+    #[test]
+    fn suppress_folder_toggles_nested_features_and_joints_per_row() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base", "name": "Base"}));
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Addon", "name": "Addon"}));
+        run(&mut s, "solid.box", json!({"corner": [40, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Extra", "name": "Extra"}));
+        run(&mut s, "component.create", json!({"name": "Arm"}));
+        let joint = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Arm", "name": "Hinge"}))["joint"].as_u64().unwrap();
+        let chain = run(&mut s, "timeline.group", json!({"name": "Chain", "features": ["Addon"], "joints": [joint]}))["group"].as_u64().unwrap();
+        let details = run(&mut s, "timeline.group", json!({"name": "Details", "features": ["Extra"], "parent": chain}))["group"].as_u64().unwrap();
+        let _ = details;
+
+        let table = run(&mut s, "config.configure", json!({"folders": ["Chain"]}));
+        assert_eq!(table["columns"], json!(["suppress_folder:Chain"]));
+        assert_eq!(table["targets"][0]["label"], "Suppress Folder: Chain");
+        assert_eq!(table["rows"][0]["values"], json!({"suppress_folder:Chain": "false"}));
+
+        // Partially suppressing features inside the configured folder leaves a mixed state
+        // that is reported alongside unconfigured Base; suppressing the entire folder captures it.
+        let base_id = s.doc.find_feature("Base").unwrap().id;
+        let addon_id = s.doc.find_feature("Addon").unwrap().id;
+        let extra_id = s.doc.find_feature("Extra").unwrap().id;
+        run(&mut s, "timeline.suppress", json!({"feature": addon_id, "suppressed": true}));
+        assert!(!s.doc.configuration_matches());
+        run(&mut s, "timeline.suppress", json!({"feature": base_id, "suppressed": true}));
+        let updated = run(&mut s, "config.update_from_design", json!({"row": "Default"}));
+        assert_eq!(updated["not_captured"], json!(["suppress:Base", "suppress:Addon"]));
+        run(&mut s, "timeline.suppress", json!({"feature": extra_id, "suppressed": true}));
+        run(&mut s, "joint.edit", json!({"joint": joint, "suppressed": true}));
+        run(&mut s, "timeline.suppress", json!({"feature": base_id, "suppressed": false}));
+        let updated = run(&mut s, "config.update_from_design", json!({"row": "Default"}));
+        assert_eq!(updated["not_captured"], json!(["suppress:Base"]));
+        run(&mut s, "timeline.suppress", json!({"feature": addon_id, "suppressed": false}));
+        run(&mut s, "timeline.suppress", json!({"feature": extra_id, "suppressed": false}));
+        run(&mut s, "joint.edit", json!({"joint": joint, "suppressed": false}));
+        run(&mut s, "config.update_from_design", json!({"row": "Default"}));
+        assert!(s.doc.configuration_matches());
+
+        // Switching rows toggles every nested feature and joint together.
+        run(&mut s, "config.row", json!({"name": "NoChain", "values": {"Chain": true}}));
+        run(&mut s, "config.activate", json!({"row": "NoChain"}));
+        assert!(s.doc.feature(addon_id).unwrap().suppressed);
+        assert!(s.doc.feature(extra_id).unwrap().suppressed);
+        assert!(s.doc.assembly.joints.iter().find(|j| j.id == joint).unwrap().suppressed);
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert!(!s.doc.feature(addon_id).unwrap().suppressed);
+        assert!(!s.doc.feature(extra_id).unwrap().suppressed);
+        assert!(!s.doc.assembly.joints.iter().find(|j| j.id == joint).unwrap().suppressed);
+
+        // Duplicate folder names require numeric id and key by id.
+        let dup = run(&mut s, "timeline.group", json!({"name": "Chain"}))["group"].as_u64().unwrap();
+        let err = s.execute("config.column", &json!({"folder": "Chain"})).unwrap_err().to_string();
+        assert!(err.contains("several timeline folders are named `Chain`"), "{err}");
+        let table = run(&mut s, "config.column", json!({"folder": dup}));
+        assert_eq!(table["columns"], json!([format!("suppress_folder:{chain}"), format!("suppress_folder:{dup}")]));
+    }
+
+    #[test]
+    fn suppress_folder_refuses_new_joint_conflicts_but_allows_existing_conflicts() {
+        use solidcraft_doc::joints::{Joint, JointExprs, JointKind, JointOrigin, Snap};
+        let make_joint = |id: u64, name: &str, a_occ: u64, b_occ: u64, b_origin: [f64; 3], suppressed: bool| Joint {
+            id,
+            name: name.into(),
+            kind: JointKind::Rigid,
+            a: JointOrigin::new(a_occ, Snap::Frame { origin: [0.0, 0.0, 0.0].into(), z: [0.0, 0.0, 1.0].into(), x: None }),
+            b: JointOrigin::new(b_occ, Snap::Frame { origin: b_origin.into(), z: [0.0, 0.0, 1.0].into(), x: None }),
+            values: Vec::new(),
+            limits: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            offset_xy: [0.0, 0.0],
+            angle: 0.0,
+            suppressed,
+            exprs: JointExprs::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            constraint: None,
+            dynamics: Vec::new(),
+        };
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "ExtraBox"}));
+        let occ_arm = run(&mut s, "component.create", json!({"name": "Arm"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": 0, "b": "Arm", "name": "OkJoint"}));
+
+        let conflict_id = s.doc_mut().allocate_id().unwrap();
+        let existing_id = s.doc_mut().allocate_id().unwrap();
+        {
+            let doc = s.doc_mut();
+            // Suppressed by default; unsuppressing it conflicts rigidly with OkJoint.
+            doc.assembly.joints.push(make_joint(conflict_id, "ConflictJoint", 0, occ_arm, [25.0, 0.0, 0.0], true));
+            // Already broken in the baseline design (outside any folder).
+            doc.assembly.joints.push(make_joint(existing_id, "ExistingBroken", 999_999, occ_arm, [0.0, 0.0, 0.0], false));
+        }
+        s.refresh();
+
+        let broken = run(&mut s, "timeline.group", json!({"name": "Broken", "joints": [conflict_id]}))["group"].as_u64().unwrap();
+        let extra = run(&mut s, "timeline.group", json!({"name": "Extra", "features": ["ExtraBox"]}))["group"].as_u64().unwrap();
+        run(&mut s, "config.configure", json!({"folders": [broken, extra]}));
+        run(&mut s, "config.row", json!({"name": "EnableConflict", "values": {"Broken": false}}));
+        run(&mut s, "config.row", json!({"name": "ToggleExtra", "values": {"Extra": true}}));
+
+        let err = s.execute("config.activate", &json!({"row": "EnableConflict"})).unwrap_err().to_string();
+        assert!(err.contains("would break assembly joints"), "{err}");
+        assert!(err.contains("ConflictJoint"), "{err}");
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Default"));
+
+        // Existing baseline joint errors do not block switching another folder's row.
+        run(&mut s, "config.activate", json!({"row": "ToggleExtra"}));
+        assert!(s.doc.find_feature("ExtraBox").unwrap().suppressed);
+    }
+
+    #[test]
+    fn suppress_folder_cleans_up_on_ungroup_delete_and_script_omits() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "B1"}));
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "B2"}));
+        let f1 = run(&mut s, "timeline.group", json!({"name": "F1", "features": ["B1"]}))["group"].as_u64().unwrap();
+        let f2 = run(&mut s, "timeline.group", json!({"name": "F2", "features": ["B2"]}))["group"].as_u64().unwrap();
+        run(&mut s, "config.configure", json!({"folders": [f1, f2]}));
+        run(&mut s, "config.row", json!({"name": "R2", "values": {"F1": true, "F2": false}}));
+
+        let script = run(&mut s, "timeline.export_script", json!({}));
+        let omitted: Vec<&str> = script["omitted"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(omitted.iter().any(|item| item.contains("folder")), "{omitted:?}");
+
+        run(&mut s, "timeline.ungroup", json!({"group": f1}));
+        assert_eq!(s.doc.configs.columns, vec![super::Column::SuppressFolder(f2)]);
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.len() == 1));
+
+        run(&mut s, "timeline.delete", json!({"groups": [f2]}));
+        assert!(s.doc.configs.columns.is_empty());
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.is_empty()));
+    }
+
+    #[test]
+    fn suppress_folder_not_captured_reports_mixed_folder_members_and_respects_overrides() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Addon"}));
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "Extra"}));
+        let group = run(&mut s, "timeline.group", json!({"name": "Bundle", "features": ["Addon", "Extra"]}))["group"].as_u64().unwrap();
+        run(&mut s, "config.configure", json!({"folders": [group]}));
+
+        // Suppressing only Addon creates a mixed state that the `false` folder cell cannot reproduce.
+        run(&mut s, "timeline.suppress", json!({"feature": "Addon", "suppressed": true}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!(["suppress:Addon"]));
+
+        // Uniform suppressed state omits both members.
+        run(&mut s, "timeline.suppress", json!({"feature": "Extra", "suppressed": true}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]));
+
+        // Unsuppressing Addon leaves Extra suppressed, so Extra cannot be reproduced by `false`.
+        run(&mut s, "timeline.suppress", json!({"feature": "Addon", "suppressed": false}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!(["suppress:Extra"]));
+
+        // Adding a trailing Suppress(Extra) override captures Extra alongside the folder column.
+        run(&mut s, "config.column", json!({"feature": "Extra"}));
+        let res = run(&mut s, "config.update_from_design", json!({}));
+        assert_eq!(res["not_captured"], json!([]));
     }
 }

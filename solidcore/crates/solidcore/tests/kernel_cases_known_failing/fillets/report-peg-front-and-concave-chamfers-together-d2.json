@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcraft#13755",
+  "reason": "the rig's result is the one-step corner, where the front bevel and the concave bevel met in a Mixed chamfer face of their own (11 faces). Since tangency-labs/solidcraft#24060 a chamfer whose convex edge and concave edge meet tangentially, folding back, is built convex first: 9 faces (the 7 of the base and one bevel per edge), the front bevel running on into the cylinder carried on below the rim and the concave bevel cut by it, 9374.1428326882 mm^3 by hand, as 24060-chamfer-slot-rim-running-into-post-foot derives it (R = 8, d = 2, one convex edge, the concave bevel cut by the back face y = 16 too); the entry's rig values stand until it is exported again",
+  "fails": "faces 9 (rig 11), edges 21 (rig 26), vertices 14 (rig 17), volume 9374.142832688152 (rig 9383.4506602363)"
+}

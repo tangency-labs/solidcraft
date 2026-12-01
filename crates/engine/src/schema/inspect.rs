@@ -59,6 +59,66 @@ pub struct BodyListParams {
     pub body: String,
 }
 
+/// Maximum points in one exact classification request.
+pub const MAX_CLASSIFY_POINTS: usize = 256;
+
+/// Classify world-space points against an exact body at its modelling tolerance.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ClassifyPointsParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// One to 256 world-space points in mm. Coordinates must be finite and below 1e9 in size.
+    #[serde(deserialize_with = "classification_points")]
+    #[schemars(length(min = 1, max = 256))]
+    pub points: Vec<super::types::Point3>,
+    /// A face name from model.faces or a point on the face, in world coordinates.
+    /// Default: the first face in model.faces order containing each boundary point.
+    /// Selects the normal's face for every `on` point; inside/outside classes remain body-wide.
+    #[serde(default, deserialize_with = "super::types::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::types::FaceRef")]
+    pub face: Option<super::types::FaceRef>,
+}
+
+fn classification_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
+    let value = Value::deserialize(d)?;
+    let points = value.as_array().ok_or_else(|| D::Error::custom("must be a list of points"))?;
+    if points.is_empty() || points.len() > MAX_CLASSIFY_POINTS {
+        return Err(D::Error::custom("must contain 1 to 256 points"));
+    }
+    points.iter().map(|p| serde_json::from_value(p.clone()).map_err(D::Error::custom)).collect()
+}
+
+/// Exact point classes, in input order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ClassifyPointsResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// One answer per input point. A cavity is outside the material.
+    pub results: Vec<ClassifiedPoint>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A point's relation to material, with the named face and outward unit normal on its boundary.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "class", rename_all = "snake_case")]
+pub enum ClassifiedPoint {
+    /// In the body's material.
+    Inside,
+    /// Outside the body or in a hole or cavity.
+    Outside,
+    /// On a trimmed boundary face within the body's modelling tolerance.
+    On {
+        /// Persistent face name, as model.faces lists it.
+        face: String,
+        /// Outward unit normal in world coordinates, away from material (into a hole).
+        normal: [f64; 3],
+    },
+}
+
 /// List the design's cosmetic threads.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -189,13 +249,104 @@ pub struct ModelFace {
     pub area: f64,
     /// Its centroid, which isn't always on the face.
     pub centroid: [f64; 3],
-    /// Its outward unit normal if it is planar, else `null`.
+    /// Its outward unit normal if it is planar (measured on its display triangles; see
+    /// `surface_type`), else `null`.
     pub plane_normal: Option<[f64; 3]>,
     /// A point on the face that picks it; `null` when none was found.
     pub point: Option<[f64; 3]>,
     /// For a cylindrical face: its axis and radius.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cylinder: Option<FaceCylinder>,
+    /// The kind of surface the face lies on, as the kernel recognises it. The analytic kinds
+    /// carry their data in a field of their own: `cylinder` in `cylinder`, `cone` in `cone`,
+    /// `sphere` in `sphere`, `torus` in `torus`; each of these is always present on a face of
+    /// its kind and absent on every other face. A rounded edge or corner reports the surface it
+    /// is (a constant round between two planes is a `cylinder`, the corner where three equal
+    /// rounds meet a `sphere`, a round along a circular edge a `torus`). `surface_type` and
+    /// `plane_normal` come from different sources: `plane_normal` is measured on the face's
+    /// display triangles, so a flat face held as a B-spline (`spline`) or a flat mesh body
+    /// (`other`; a mesh body is listed as one face) can have one, and a `plane` face with no
+    /// display triangles has `null`.
+    /// To find flat faces, read `plane_normal`; to find what the kernel holds, read
+    /// `surface_type`.
+    pub surface_type: SurfaceType,
+    /// For a conical face: its apex, axis and half-angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cone: Option<FaceCone>,
+    /// For a spherical face (a whole sphere, a part of one, or the corner patch where three
+    /// equal rounds meet): its centre and radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sphere: Option<FaceSphere>,
+    /// For a toroidal face (a torus, or a constant round along a circular edge): its centre,
+    /// axis and radii.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torus: Option<FaceTorus>,
+}
+
+/// The kind of surface a face lies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceType {
+    /// A face on a plane; `plane_normal` is its outward normal (`null` when the face has no
+    /// display triangles).
+    Plane,
+    /// A face on a cylinder; `cylinder` gives its axis and radius.
+    Cylinder,
+    /// A face on a cone; `cone` gives its apex, axis and half-angle.
+    Cone,
+    /// A face on a sphere; `sphere` gives its centre and radius.
+    Sphere,
+    /// A face on a torus; `torus` gives its centre, axis and radii.
+    Torus,
+    /// A face the kernel holds as a B-spline or NURBS surface (a loft, a fitted or imported
+    /// surface) and does not recognise as one of the kinds above; no data of its own. The
+    /// kernel's label is read, not the face's shape: a flat face held as a B-spline is a
+    /// `spline` (its `plane_normal` says it is flat).
+    Spline,
+    /// Anything else, with no data of its own: a variable or curvature-continuous round or a
+    /// sweep held by its definition; a face held as a revolved profile, even one whose profile
+    /// is a line or an arc (such a face, as a STEP file's surface of revolution often is, is
+    /// not read as a cone, cylinder, sphere or torus); a plane, cylinder, cone, sphere or torus
+    /// face whose outward side or numbers the kernel could not read; a face of a mesh body.
+    Other,
+}
+
+/// A conical face's apex, axis and half-angle, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceCone {
+    /// The apex, where the cone narrows to a point (mm, world coordinates). It may lie off the
+    /// face, as a frustum's does.
+    pub apex: [f64; 3],
+    /// The axis direction, a unit vector from the apex into the cone (towards its wide end).
+    /// Its sign is defined: two cones that open the same way have the same axis.
+    pub axis: [f64; 3],
+    /// The half-angle between the axis and the cone's side (degrees, more than 0 and less
+    /// than 90).
+    pub half_angle_deg: f64,
+}
+
+/// A spherical face's centre and radius, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceSphere {
+    /// The sphere's centre (mm, world coordinates).
+    pub center: [f64; 3],
+    /// The radius (mm, more than 0).
+    pub radius: f64,
+}
+
+/// A toroidal face's centre, axis and radii, in the design's world coordinates.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceTorus {
+    /// The centre of the ring (mm, world coordinates).
+    pub center: [f64; 3],
+    /// The axis the ring turns about, a unit vector. Its sign is not defined: compare two
+    /// tori's axes up to sign (`|a · b|` near 1).
+    pub axis: [f64; 3],
+    /// The major radius: from the axis to the centre of the tube (mm, more than 0).
+    pub major: f64,
+    /// The minor radius: the tube's (mm, more than 0). Usually less than `major`; a face held
+    /// as a tube that reaches the axis can have it larger.
+    pub minor: f64,
 }
 
 /// A cylindrical face's axis and radius.
@@ -226,7 +377,7 @@ pub struct ModelThread {
     pub feature: u64,
     /// The body it is on.
     pub body: String,
-    /// Its size, such as `M6x1`.
+    /// Its size and any tolerance class, such as `M6x1`, `M8-6g` or `1/4-20 UNC-2A`.
     pub designation: String,
     /// Its major diameter (mm).
     pub major_diameter: f64,
@@ -262,12 +413,14 @@ pub enum ThreadHand {
     Both,
 }
 
-/// A thread form: ISO metric 60°, metric trapezoidal 30°, Acme 29°, metric buttress 3°/30°,
-/// buttress inch 7°/45°, square, and the 55° and 60° pipe threads.
+/// A thread form: ISO metric and Unified inch 60°, metric trapezoidal 30°, Acme 29°, metric buttress 3°/30°,
+/// buttress inch 7°/45°, square, the 55° and 60° pipe threads, and a custom profile (the ISO 68-1
+/// basic profile at the included angle its designation gives).
 #[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadForm {
     Metric,
+    Unified,
     Trapezoidal,
     Acme,
     Buttress,
@@ -277,6 +430,7 @@ pub enum ThreadForm {
     Rp,
     Bspt,
     Npt,
+    Custom,
 }
 
 impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
@@ -292,6 +446,7 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
             internal: t.internal,
             form: match t.form {
                 Form::Metric => ThreadForm::Metric,
+                Form::Unified => ThreadForm::Unified,
                 Form::Trapezoidal => ThreadForm::Trapezoidal,
                 Form::Acme => ThreadForm::Acme,
                 Form::Buttress => ThreadForm::Buttress,
@@ -301,6 +456,7 @@ impl From<&solidcraft_doc::ThreadInfo> for ModelThread {
                 Form::Rp => ThreadForm::Rp,
                 Form::Bspt => ThreadForm::Bspt,
                 Form::Npt => ThreadForm::Npt,
+                Form::Custom => ThreadForm::Custom,
             },
             hand: match t.hand {
                 Hand::Right => ThreadHand::Right,
@@ -555,11 +711,15 @@ pub struct ErrorCodeReply {
     /// The kernel routine that failed (a module path), or for kind 0 the library's name of the
     /// error.
     pub operation: String,
+    /// The kernel's class of the error: `refusal` (a fact of the geometry: change the input),
+    /// `defect` (the kernel's fault), `port_failure` (a part of the kernel not ported, or a
+    /// preparation it needs), or `unclassed` (none of them, and every failure of kind 0).
+    pub class: String,
 }
 
 impl From<&solidcraft_kernel::ErrorCode> for ErrorCodeReply {
     fn from(c: &solidcraft_kernel::ErrorCode) -> Self {
-        ErrorCodeReply { call: c.call.clone(), kind: c.kind, operation: c.operation.clone() }
+        ErrorCodeReply { call: c.call.clone(), kind: c.kind, operation: c.operation.clone(), class: c.class.clone() }
     }
 }
 
@@ -781,7 +941,7 @@ pub struct DocumentRevisionParams {}
 /// What `document.revision` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RevisionResult {
-    /// This open design's id: kept while it stays open, another for each design started or opened.
+    /// The design's persistent identity, kept through saving and reopening.
     pub document_id: String,
     /// What the design was last seen under: a new number whenever the design, what is hidden or a
     /// component's uncaptured position changes, never on a selection or a view; from one counter
@@ -792,7 +952,58 @@ pub struct RevisionResult {
     pub param_warnings: Vec<String>,
 }
 
-/// How `inspect.measure` selects: bodies, or one or two picked items. With `items`, `bodies` and
+/// `doc.info` reads no keys.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DocInfoParams {}
+
+/// A design file's size and time when the design was opened from it or last saved to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DiskStamp {
+    /// The file's size in bytes.
+    pub len: u64,
+    /// Its modification time in nanoseconds since the Unix epoch, as a decimal string (larger than a
+    /// JSON number holds exactly); null where the file system keeps no time.
+    pub modified_ns: Option<String>,
+}
+
+/// What `doc.info` returns. In a plugin run: the design the run started on, as it was before the run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DocInfoResult {
+    /// The design's file; null until it is first saved.
+    pub path: Option<String>,
+    /// Opened read-only: a save to its own file is refused.
+    pub read_only: bool,
+    /// It has changes its file does not hold (as `document.inspect`'s `dirty`).
+    pub unsaved: bool,
+    /// The file's size and time when the design was opened or last saved; null without a file, in
+    /// the browser, or when they could not be read then.
+    pub disk: Option<DiskStamp>,
+    /// This open design's id, as `document.revision` gives it.
+    pub document_id: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The world-coordinate box used to filter measured bodies.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasureRegion {
+    pub min: super::types::Point3,
+    pub max: super::types::Point3,
+}
+
+/// How a body's bounding box must meet the query region.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureRegionMode {
+    Intersects,
+    Inside,
+}
+
+/// How `inspect.measure` selects: bodies, or picked items (one or two, or three or more round
+/// ones for their spacing). With `items`, `bodies` and
 /// `names_only` are not read, so the check leaves them alone.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -805,16 +1016,32 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
+    /// Limit the bodies to a world-coordinate box (mm), inclusive of its boundary.
+    #[serde(default, deserialize_with = "super::types::present")]
+    #[schemars(with = "MeasureRegion")]
+    pub within: Option<MeasureRegion>,
+    /// Intersects (default) includes touching boxes; inside requires full containment.
+    #[serde(default, deserialize_with = "super::types::present")]
+    #[schemars(with = "MeasureRegionMode")]
+    pub mode: Option<MeasureRegionMode>,
     /// One or two selections to measure, instead of bodies: a face or edge `{type, body, point}`,
     /// `{type, body, index}` (as `model.faces` and `model.edges` list it) or both, or a body,
-    /// vertex, sketch curve or profile as `Sel` has it.
+    /// vertex, sketch curve or profile as `Sel` has it. Or 3 to 64 round edges or cylinder faces
+    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "items_schema")]
     pub items: Option<Vec<Value>>,
 }
 
+/// The most items `inspect.measure` takes.
+pub(crate) const MEASURE_MAX_ITEMS: usize = 64;
+/// What `inspect.measure` says of a number of items it cannot measure together.
+pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, or three or more round edges or holes";
+/// What `inspect.measure` says of more than [`MEASURE_MAX_ITEMS`] items.
+pub(crate) const MEASURE_TOO_MANY: &str = "measure at most 64 items";
+
 fn items_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 1000})
+    json_schema!({"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 64})
 }
 
 /// `inspect.measure`'s parameters: [`MeasureKeys`], read as the handler reads them: with `items`
@@ -827,10 +1054,16 @@ impl<'de> Deserialize<'de> for MeasureParams {
         let value = Value::deserialize(d)?;
         if let Some(items) = value.get("items") {
             let list = items.as_array().ok_or_else(|| D::Error::custom(whole("`items` must be a list of selections")))?;
-            if list.is_empty() || list.len() > 1000 {
-                return Err(D::Error::custom(whole("measure one or two items")));
+            if list.is_empty() {
+                return Err(D::Error::custom(whole(MEASURE_ITEM_COUNT)));
             }
-            return Ok(MeasureParams(MeasureKeys { bodies: None, names_only: None, items: Some(list.clone()) }));
+            if list.len() > MEASURE_MAX_ITEMS {
+                return Err(D::Error::custom(whole(MEASURE_TOO_MANY)));
+            }
+            if value.get("within").is_some() || value.get("mode").is_some() {
+                return Err(D::Error::custom(whole("`within` and `mode` cannot be combined with `items`")));
+            }
+            return Ok(MeasureParams(MeasureKeys { bodies: None, names_only: None, within: None, mode: None, items: Some(list.clone()) }));
         }
         serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
@@ -887,6 +1120,23 @@ pub struct MeasuredBodies {
     pub body_count: usize,
     pub bodies: Vec<MeasuredBody>,
     pub total: MeasureTotal,
+    /// The bodies that could not be measured at all, with why. They are in none of the totals
+    /// (not in `open_bodies_skipped` either, which counts bodies that enclose no volume).
+    /// Omitted when every body measured.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unmeasured_bodies: Vec<UnmeasuredBody>,
+    /// What the reply says of itself, such as bodies left out of the totals. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// A body `inspect.measure` could not measure.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnmeasuredBody {
+    /// Its name.
+    pub body: String,
+    /// Why it has no measurement.
+    pub reason: String,
 }
 
 /// A body measured, with its material and mass.
@@ -921,8 +1171,8 @@ pub struct MeasureTotal {
     pub vertices: u64,
 }
 
-/// One or two picked items measured: each item, then what its shape gives (for one item) or what
-/// lies between the two.
+/// The picked items measured: each item, then what its shape gives (for one item), what lies
+/// between the two, or the spacing of three or more round ones.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct MeasuredItems {
     /// Each item described: its kind, what it is and its own figures.
@@ -1008,6 +1258,59 @@ pub struct MeasuredItems {
     /// Two items: which distance is the one to read, `center` or `min`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureKind>,
+    /// Three or more round items: their spacing, centre to centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<Spacing>,
+}
+
+/// What the centres of three or more round items lie on, seen along their axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpacingPattern {
+    /// One straight line: a row of holes.
+    Line,
+    /// One circle: a bolt circle.
+    Circle,
+    /// Neither: the gaps are in the order the items were given.
+    None,
+}
+
+/// The spacing of three or more round items with parallel axes (holes along a row or round a
+/// bolt circle): the centre-to-centre gaps of neighbours, measured in the plane through the
+/// first item's centre square to its axis.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Spacing {
+    pub pattern: SpacingPattern,
+    /// The items (indices into `items`) in order along the row or round the circle (about the
+    /// first item's axis, from the first item); for `none`, as given.
+    pub order: Vec<usize>,
+    /// The centre-to-centre distance (mm) of each neighbouring pair in `order`. A circle has
+    /// one more: from the last item back to the first.
+    pub gaps: Vec<f64>,
+    /// The two centres each gap lies between.
+    pub gap_points: Vec<[[f64; 3]; 2]>,
+    /// The distance (mm) from the first centre in `order` to the last.
+    pub span: f64,
+    /// Whether every gap is the same.
+    pub even: bool,
+    /// The gap (mm) when they are even; otherwise the gap most of the others share, absent when
+    /// no two gaps are the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<f64>,
+    /// The gaps (indices into `gaps`) that differ from `pitch`.
+    pub odd_gaps: Vec<usize>,
+    /// A circle: the pitch-circle diameter (mm).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcd: Option<f64>,
+    /// A circle: the pitch circle's centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcd_center: Option<[f64; 3]>,
+    /// A circle: the angle at its centre between neighbours, in degrees, one for each gap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<Vec<f64>>,
+    /// A circle with even gaps: the angle between neighbouring holes, in degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle_pitch_deg: Option<f64>,
 }
 
 /// Which of two items' distances is the one to read.
@@ -1399,10 +1702,29 @@ pub struct SketchWire {
     pub points: usize,
     pub start: Option<[f64; 3]>,
     pub end: Option<[f64; 3]>,
+    /// Brush stroke diameter in millimetres, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ink_diameter: Option<f64>,
+    /// Custom brush stroke sRGB color, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ink_color: Option<[u8; 3]>,
     /// For a linked curve: the link that owns it; `null` otherwise.
     pub link: Option<String>,
     /// For an exact circular arc: its geometry; `null` otherwise.
     pub arc: Option<WireArcInfo>,
+    /// For a control point spline: its degree and control points; left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<WireControlInfo>,
+}
+
+/// A control point spline of a 3D sketch: the B-spline over its control points.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WireControlInfo {
+    /// The degree of the curve (3: cubic). With fewer control points than the degree plus one,
+    /// the curve has one less than their count.
+    pub degree: u8,
+    /// The control points, in order. The curve passes through the first and the last only.
+    pub points: Vec<[f64; 3]>,
 }
 
 /// An exact circular arc of a 3D curve.
