@@ -436,6 +436,20 @@ pub enum TrimTarget {
     },
     /// A plane: an origin or construction plane, or a planar face of a body.
     Plane { plane: crate::PlaneRef },
+    /// A point (a vertex, a sketch point, a construction point, the origin): the end is cut
+    /// square to the member's line, through the point, found again on each evaluation.
+    Point { point: crate::ObjectRef },
+    /// A straight line (a model edge, a sketch line, an axis): the end is cut in the plane
+    /// through the line that comes nearest square to the member's line, found again on each
+    /// evaluation. A line square to the member gives a square end; a slanted line, a slanted end
+    /// through it. A line along the member gives no end.
+    Line { line: crate::ObjectRef },
+    /// A face of a body, flat or curved: the end is run on past it and cut by the face's
+    /// surface, extended; the piece holding the member's middle is kept.
+    Surface { surface: crate::ObjectRef },
+    /// A body that is not a member: the end is run on past it and coped to it (a solid cut out
+    /// of the member, a surface body cutting it); the piece holding the member's middle is kept.
+    Body { body: crate::BodyName },
 }
 
 /// Which end of a member a trim moves.

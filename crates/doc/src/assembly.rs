@@ -66,11 +66,12 @@ pub fn is_identity(m: &Mat) -> bool {
     m.iter().flatten().zip(IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-12)
 }
 
+pub(crate) use solidcraft_kernel::affine::linear_determinant;
+
 /// Inverse of an affine transform.
 pub fn mat_inverse(m: &Mat) -> Option<Mat> {
     let a = |r: usize, c: usize| m[c][r];
-    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1)) - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
-        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+    let det = linear_determinant(m);
     if det.abs() < 1e-14 || !det.is_finite() {
         return None;
     }
@@ -102,21 +103,133 @@ pub fn mat_inverse(m: &Mat) -> Option<Mat> {
     Some(out)
 }
 
-/// Whether `m` is a placement an occurrence may have: finite, a rotation (orthonormal axes, not
-/// mirrored) and a translation within 1e9 mm, its last column `0, 0, 0, 1`. Every placement is
-/// checked against this where it enters the document (a design file, a command, an import).
+/// How far the three axes of `m` are from orthonormal: the largest of each axis length's distance
+/// from 1 and each pair's cosine. Infinite when anything is not finite or an axis has no length.
+/// The one measure behind [`is_placement`] and [`is_turn`].
+pub fn rotation_deviation(m: &Mat) -> f64 {
+    // The rows' first three entries are the axes; plain sums over the entries, checking numbers.
+    let times = |i: usize, j: usize| m[i][0] * m[j][0] + m[i][1] * m[j][1] + m[i][2] * m[j][2];
+    if !m.iter().flatten().all(|v| v.is_finite()) {
+        return f64::INFINITY;
+    }
+    let lengths = [times(0, 0).sqrt(), times(1, 1).sqrt(), times(2, 2).sqrt()];
+    if lengths.iter().any(|l| !l.is_finite() || *l <= 0.0) {
+        return f64::INFINITY;
+    }
+    let mut worst = lengths.iter().map(|l| (l - 1.0).abs()).fold(0.0, f64::max);
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        worst = worst.max((times(i, j) / (lengths[i] * lengths[j])).abs());
+    }
+    worst
+}
+
+/// The most [`rotation_deviation`] a rotation may have and still be taken: float noise a saved
+/// design or a composed frame carries. Placements and box turns share it.
+pub const ROTATION_TOLERANCE: f64 = 1e-5;
+
+/// Below this deviation a rotation is exact for every purpose and is left as it is.
+const ROTATION_EXACT: f64 = 1e-13;
+
+/// Whether `m` is a placement an occurrence may have: finite, a rotation (orthonormal axes within
+/// [`ROTATION_TOLERANCE`], not mirrored) and a translation within 1e9 mm, its last column
+/// `0, 0, 0, 1`. Every placement is checked against this where it enters the document (a design
+/// file, a command, an import).
 pub fn is_placement(m: &Mat) -> bool {
     let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
-    let (x, y, z) = (axis(0), axis(1), axis(2));
     m.iter().flatten().all(|v| v.is_finite())
         && m[3][..3].iter().all(|v| v.abs() <= 1e9)
-        && [x, y, z].iter().all(|v| (v.dot(*v) - 1.0).abs() < 1e-6)
-        && x.dot(y).abs() < 1e-6
-        && x.dot(z).abs() < 1e-6
-        && y.dot(z).abs() < 1e-6
-        && x.cross(y).dot(z) > 0.0
+        && rotation_deviation(m) < ROTATION_TOLERANCE
+        && axis(0).cross(axis(1)).dot(axis(2)) > 0.0
         && [m[0][3], m[1][3], m[2][3]].iter().all(|v| v.abs() < 1e-9)
         && (m[3][3] - 1.0).abs() < 1e-9
+}
+
+/// Whether `m` can be a box's `turn`: a placement with no translation, so a proper rotation
+/// (orthonormal axes, determinant +1, finite) within [`ROTATION_TOLERANCE`].
+pub fn is_turn(m: &Mat) -> bool {
+    is_placement(m) && m[3][..3].iter().all(|v| v.abs() < 1e-9)
+}
+
+/// The rotation nearest to the linear part of `m` (its polar factor, by the Newton iteration
+/// `R <- (R + R^-T) / 2`), with no translation. A matrix within [`ROTATION_EXACT`] of one is
+/// returned as it is. `None` when `m` is singular or not finite. The result is orthogonal; its
+/// determinant has `m`'s sign, so a mirror stays one.
+pub fn nearest_rotation(m: &Mat) -> Option<Mat> {
+    if rotation_deviation(m) < ROTATION_EXACT && m[3][..3].iter().all(|v| v.abs() < 1e-9) {
+        let mut out = *m;
+        out[3] = [0.0, 0.0, 0.0, 1.0];
+        return Some(out);
+    }
+    let mut r = [[0.0; 3]; 3];
+    for (i, row) in r.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = m[i][j];
+        }
+    }
+    for _ in 0..100 {
+        let inverse = inverse3(&r)?;
+        let mut change = 0.0_f64;
+        let mut next = r;
+        for (i, row) in next.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                // Element (i, j) of the inverse transpose is `inverse[j][i]`.
+                *v = 0.5 * (r[i][j] + inverse[j][i]);
+                change = change.max((*v - r[i][j]).abs());
+            }
+        }
+        r = next;
+        if !r.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        if change < 1e-15 {
+            break;
+        }
+    }
+    let mut out = IDENTITY;
+    for (i, row) in r.iter().enumerate() {
+        out[i] = [row[0], row[1], row[2], 0.0];
+    }
+    Some(out)
+}
+
+/// The inverse of a 3 x 3 matrix; `None` when it is singular or not finite.
+fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let cofactor = |r: usize, c: usize| {
+        let (r0, r1) = ((r + 1) % 3, (r + 2) % 3);
+        let (c0, c1) = ((c + 1) % 3, (c + 2) % 3);
+        a[r0][c0] * a[r1][c1] - a[r0][c1] * a[r1][c0]
+    };
+    let det = a[0][0] * cofactor(0, 0) + a[0][1] * cofactor(0, 1) + a[0][2] * cofactor(0, 2);
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    let mut out = [[0.0; 3]; 3];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = cofactor(j, i) / det;
+        }
+    }
+    Some(out)
+}
+
+const TURN_MESSAGE: &str =
+    "a box's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+
+/// Takes a box's `turn` where a feature enters the document: a rotation within the tolerance is
+/// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
+/// translation) is refused in words that name `turn`.
+pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
+    let FeatureKind::Box { turn: Some(t), .. } = kind else { return Ok(()) };
+    if !is_turn(t) {
+        return Err(DocError::Invalid(TURN_MESSAGE.into()));
+    }
+    *t = nearest_rotation(t).filter(is_turn).ok_or_else(|| DocError::Invalid(TURN_MESSAGE.into()))?;
+    Ok(())
+}
+
+/// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
+pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
+    normalise_box_turn(&mut kind.clone())
 }
 
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
@@ -579,6 +692,54 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A box has no axis to turn: its own rotation carries the turn of the frame it moves
+        // to, about its moved corner.
+        if let FeatureKind::Box { corner, length, centred, turn, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            let mut rotation = *m;
+            rotation[3] = [0.0, 0.0, 0.0, 1.0];
+            // The product is stored as the nearest exact rotation (or reflection), so noise in
+            // the frames a box is moved by never builds up in its turn.
+            let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            let turned = nearest_rotation(&product).unwrap_or(product);
+            if linear_determinant(m) > 0.0 {
+                *turn = if is_identity(&turned) { None } else { Some(turned) };
+            } else {
+                // A reflection maps the box (its corner `P`, edges `R·u` for `u` in `[0, s]`) to the
+                // set `M(P) + A·R·u`. `A·R` has determinant -1, which a turn cannot store. Flip the
+                // box's own x axis: `R' = A·R·diag(-1, 1, 1)` is a proper rotation, and the same
+                // set is `Q + R'·u'` for `u'` in `[0, s]` with `Q = M(P) + s_x·(A·R)·e_x`.
+                // A centred box is symmetric about its centre `M(P)`, so `Q = M(P)`.
+                if !*centred {
+                    let along = turned[0];
+                    for (axis, e) in corner.iter_mut().enumerate() {
+                        let c = along[axis];
+                        if c.abs() < 1e-12 {
+                            continue;
+                        }
+                        let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                        *e = match (num(e), num(length)) {
+                            (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
+                            _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                        };
+                    }
+                }
+                let mut flipped = turned;
+                flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
+                *turn = if is_identity(&flipped) { None } else { Some(flipped) };
+            }
+        }
+        // A transform copied or transferred with its body carries its displacement as a
+        // vector, not a position. Reflecting its rotation reverses the sense of its axis.
+        if let FeatureKind::TransformFace { translate, rotate_axis, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
+            if linear_determinant(m) < 0.0 {
+                rotate_axis.0 = -rotate_axis.0;
+            }
+        }
     }
 }
 
@@ -734,7 +895,8 @@ impl Document {
     }
 
     /// One placement: the component the occurrence `path` from the root leads to (the root for
-    /// an empty path) and its world transform. `None` when the path does not currently place it.
+    /// an empty path) and its world transform, as the world shows it ([`Self::placements`]).
+    /// `None` when the path does not currently place it.
     pub fn path_placement(&self, path: &[u64]) -> Option<(u64, Mat)> {
         if !path.is_empty() {
             let inactive = self.inactive_pattern_occurrences();
@@ -751,10 +913,11 @@ impl Document {
         if path.len() > MAX_PLACEMENT_DEPTH + 1 {
             return None;
         }
+        let poses = crate::joints::placed::Poses::of(self);
         let (mut m, mut c) = (IDENTITY, 0);
-        for id in path {
+        for (i, id) in path.iter().enumerate() {
             let o = self.occurrences.iter().find(|o| o.id == *id && o.parent == c)?;
-            m = mat_mul(&m, &o.transform);
+            m = mat_mul(&m, &poses.as_ref().map_or(o.transform, |p| p.local(path.get(..=i).unwrap_or_default(), o)));
             c = o.component;
         }
         Some((c, m))
@@ -766,29 +929,43 @@ impl Document {
         self.path_placement(path).and_then(|(c, m)| (c == component).then_some(m))
     }
 
-    /// Every placement of each component: (component, occurrence path ids, world transform).
+    /// Every placement of each component: (component, occurrence path ids, world transform),
+    /// as the world shows it. An occurrence inside a flexible occurrence of a linked subassembly
+    /// is where that occurrence has its own copy of it (`Assembly::poses`), which can differ
+    /// from one such occurrence to the next. Evaluation does not follow those poses: a feature
+    /// that reads another component reads it where its design has it.
     /// A branch stops past [`MAX_PLACEMENT_DEPTH`] levels, the walk past [`MAX_PLACEMENTS`] placements.
     pub fn placements(&self) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|o| o.transform)
+        let poses = crate::joints::placed::Poses::of(self);
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|path, o| poses.as_ref().map_or(o.transform, |p| p.local(path, o)))
+    }
+
+    /// [`Self::placements`] with every occurrence where the design has it: without the poses
+    /// flexible occurrences of linked subassemblies have. What evaluation places bodies by, so
+    /// that what a feature builds does not depend on where a joint stands.
+    pub fn placements_as_designed(&self) -> Vec<(u64, Vec<u64>, Mat)> {
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|_, o| o.transform)
     }
 
     /// [`Document::placements`] with some occurrences' transforms (in their parents) replaced:
     /// moves not captured yet, or a joint drag's frame, drawn without copying the design.
     pub fn placements_moved(&self, moves: &std::collections::BTreeMap<u64, Mat>) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|o| moves.get(&o.id).copied().unwrap_or(o.transform))
+        let poses = crate::joints::placed::Poses::of(self);
+        crate::occurrence_tree::OccurrenceTree::new(self)
+            .placements_with(|path, o| moves.get(&o.id).copied().unwrap_or_else(|| poses.as_ref().map_or(o.transform, |p| p.local(path, o))))
     }
 
     /// Every placement inside `component`, `component` itself first: (component, occurrence
     /// path ids from `component`, transform into `component`'s frame). Limited as
     /// [`Document::placements`] is.
     pub fn placements_within(&self, component: u64) -> Vec<(u64, Vec<u64>, Mat)> {
-        crate::occurrence_tree::OccurrenceTree::new(self).placements_from(component, |o| o.transform)
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_from(component, |_, o| o.transform)
     }
 
     /// [`Document::placements_within`], or `None` when the walk stopped at a limit before it
     /// reached every placement.
     pub fn all_placements_within(&self, component: u64) -> Option<Vec<(u64, Vec<u64>, Mat)>> {
-        let (placements, complete) = crate::occurrence_tree::OccurrenceTree::new(self).walk_from(component, |o| o.transform);
+        let (placements, complete) = crate::occurrence_tree::OccurrenceTree::new(self).walk_from(component, |_, o| o.transform);
         complete.then_some(placements)
     }
 
@@ -823,7 +1000,9 @@ impl Document {
                 }
                 let mut child = path.clone();
                 child.push(o.id);
-                let w = mat_mul(&world, &o.transform);
+                // As the world shows it: a flexible occurrence of a linked subassembly has its own
+                // copy of where the occurrences inside it are.
+                let w = mat_mul(&world, &self.posed_local(&child, o));
                 out.push((o.component, child.clone(), w));
                 stack.push((o.component, child, w));
             }
@@ -1108,7 +1287,7 @@ impl Document {
 }
 
 /// The most occurrences a design holds.
-const MAX_OCCURRENCES: usize = 100_000;
+pub(crate) const MAX_OCCURRENCES: usize = 100_000;
 
 /// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
 /// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000

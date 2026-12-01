@@ -84,6 +84,7 @@
 //! - `SM_ASSERT_BREAK` checks and `sm_*`'s `ERR(SM_ERR)` logging are compiled out
 //!   upstream (release build) and omitted.
 
+use crate::math::det;
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use crate::error::geom::GeomFailure;
@@ -109,7 +110,7 @@ pub fn sqrt(x: f64) -> f64 {
 /// `sm_cbrt` (`smos_CubeRoot`): cube root.
 #[must_use]
 pub fn cbrt(x: f64) -> f64 {
-    x.cbrt()
+    det::cbrt(x)
 }
 
 /// `sm_acos` (`smos_ArcCosine`): arc cosine clamped to `0` / `PI` for arguments
@@ -122,7 +123,7 @@ pub fn acos(x: f64) -> f64 {
     if x <= -1.0 {
         return PI;
     }
-    x.acos()
+    det::acos(x)
 }
 
 /// `sm_asin` (`smos_ArcSine`): arc sine clamped to `±PI/2` for arguments outside
@@ -135,7 +136,7 @@ pub fn asin(x: f64) -> f64 {
     if x <= -1.0 {
         return -PI / 2.0;
     }
-    x.asin()
+    det::asin(x)
 }
 
 /// `SM_DEG2RAD(a)` = `a * (SM_PI / 180.0)`.
@@ -365,6 +366,23 @@ impl Vec3 {
         let scaled = self / scale;
         let len_sq = scaled.length_squared();
         Some((scale * sqrt(len_sq), scaled.unitize_nonzero(len_sq)))
+    }
+
+    /// Cosine between two directions, with a caller-supplied minimum length.
+    /// Returns `None` for non-finite lengths, lengths at or below the minimum,
+    /// or an invalid minimum (negative or not finite).
+    #[must_use]
+    pub fn direction_cosine(self, other: Self, min_length: f64) -> Option<f64> {
+        if !min_length.is_finite() || min_length < 0.0 {
+            return None;
+        }
+        let (la, a) = self.length_and_unit()?;
+        let (lb, b) = other.length_and_unit()?;
+        if !la.is_finite() || !lb.is_finite() || la <= min_length || lb <= min_length {
+            return None;
+        }
+        let cosine = a.dot(b);
+        cosine.is_finite().then_some(cosine)
     }
 
     fn unitize_nonzero(self, len_sq: f64) -> Self {
@@ -769,8 +787,8 @@ impl Vec3 {
     /// unit length) (`RotateVecAboutAxis`).
     #[must_use]
     pub fn rotate_vec_about_axis(self, axis: Self, ang_rad: f64) -> Self {
-        let cos = ang_rad.cos();
-        let sin = ang_rad.sin();
+        let cos = det::cos(ang_rad);
+        let sin = det::sin(ang_rad);
 
         // avoid errors - unitize the input (status ignored)
         let z = axis.unitize_or_z();
@@ -930,7 +948,7 @@ impl Vec3 {
         Ok(if cos < 0.0 && sin.abs() < 1e-12 {
             PI
         } else {
-            sin.atan2(cos)
+            det::atan2(sin, cos)
         })
     }
 
@@ -1147,7 +1165,7 @@ mod tests {
                 Vec3::Z
                     .signed_unit_angle(Vec3::X, Vec3::new(-1.0, tiny, 0.0))
                     .unwrap(),
-                tiny.atan2(-1.0)
+                det::atan2(tiny, -1.0)
             );
         }
     }
@@ -1178,6 +1196,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn direction_cosine_checks_lengths_and_normalizes() {
+        let x = Vec3::new(2.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 3.0, 0.0);
+        let min = 1e-9;
+        assert_eq!(x.direction_cosine(y, min), Some(0.0));
+        assert_eq!(x.direction_cosine(-x, min), Some(-1.0));
+        assert_eq!(x.direction_cosine(x, min), Some(1.0));
+        assert_eq!(x.direction_cosine(Vec3::new(min, 0.0, 0.0), min), None);
+        assert_eq!(Vec3::new(0.0, 0.0, 0.0).direction_cosine(x, min), None);
+        assert_eq!(Vec3::new(f64::NAN, 0.0, 0.0).direction_cosine(x, min), None);
+        assert_eq!(x.direction_cosine(y, f64::NAN), None);
+        assert_eq!(x.direction_cosine(y, -1.0), None);
+    }
 
     /// A side with normal X, turned about Z to square with a line.
     #[test]

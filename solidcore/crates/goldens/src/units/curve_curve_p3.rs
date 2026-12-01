@@ -53,6 +53,7 @@ use crate::case::CaseContext;
 use crate::cases::contract::{self as contract, Limits};
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 3000;
@@ -721,7 +722,11 @@ fn rust(op: &OpIn) -> Result<Output, HarnessError> {
         OpIn::ArcLength { curve, start, len } => {
             let c = build(curve)?;
             let r = tri!(o, c.find_parameter_at_arc_length(&k, *start, *len));
-            o.extend([f64::from(crate::output::arc_length_status(&r)), r.end_param, b(r.past_end)]);
+            o.extend([
+                f64::from(crate::output::arc_length_status(&r)),
+                r.end_param,
+                b(r.past_end),
+            ]);
         }
         OpIn::PcExtrema {
             curve,
@@ -1259,7 +1264,7 @@ fn gen_polygon(rng: &mut Rng, k: usize) -> Vec<[f64; 3]> {
                 a = -a;
             }
             let rr = r * rng.uniform(0.7, 1.3);
-            add(c, add(scale3(x, rr * a.cos()), scale3(y, rr * a.sin())))
+            add(c, add(scale3(x, rr * det::cos(a)), scale3(y, rr * det::sin(a))))
         })
         .collect()
 }
@@ -1757,7 +1762,7 @@ mod tests {
 
     /// One bound hit cannot establish a minimum while another parameter remains free.
     #[test]
-    fn review_projected_minimum_requires_stationarity_or_a_known_failure() {
+    fn review_projected_minimum_requires_stationarity_or_refusal() {
         let case = crate::case::regression_case(&Runner, "gen0607");
         let input: OpIn = case.parse().unwrap();
         let OpIn::CurveSolve {
@@ -1820,12 +1825,9 @@ mod tests {
         };
         let stationary = meets_bound_condition(u, *ivl1, project(direction))
             && meets_bound_condition(v, *ivl2, -project(derivative));
-        let known =
-            crate::golden::known_failing(&crate::golden::default_dir(), Runner.id()).unwrap();
         assert!(
-            stationary || known.contains_key(&case.name),
-            "accepted projected pair ({u}, {v}) violates constrained stationarity; \
-             it must be repaired or recorded as known wrong, never blessed"
+            stationary,
+            "accepted projected pair ({u}, {v}) violates constrained stationarity"
         );
     }
 

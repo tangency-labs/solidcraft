@@ -3,8 +3,9 @@
 //! lies on (to keep coincident faces out of the boolean), but only where what it gains is empty
 //! (a cut) or material (a join) on the bodies' faces, not just at a few sample points.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use crate::Session;
 

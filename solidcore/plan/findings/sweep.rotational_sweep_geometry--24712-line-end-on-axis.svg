@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="420" viewBox="0 0 900 420">
+  <title>24712-apex</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="background" x="0" y="0" width="900" height="420" fill="#ffffff"/>
+    <polygon id="profile_before" data-name="profile before" points="110,330 220,185 330,330" fill="#f0f0f0"/>
+    <polygon id="profile_after" data-name="profile after" points="560,330 670,200 780,330" fill="#f0f0f0"/>
+    <line id="axis_before" data-name="axis before" x1="30" y1="200" x2="420" y2="200" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <line id="axis_after" data-name="axis after" x1="480" y1="200" x2="870" y2="200" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <polyline id="sides_before" data-name="sides before" points="110,330 220,185 330,330" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <polyline id="sides_after" data-name="sides after" points="560,330 670,200 780,330" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <line id="move" x1="670" y1="185" x2="670" y2="200" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="3 2"/>
+    <circle id="Q_before" data-name="Q before" cx="220" cy="185" r="4" fill="#555555"/>
+    <circle id="Q_after" data-name="Q after" cx="670" cy="185" r="4" fill="#555555"/>
+    <circle id="apex_1" data-name="apex 1" cx="208.5" cy="200" r="3.5" fill="#000000"/>
+    <circle id="apex_2" data-name="apex 2" cx="231.5" cy="200" r="3.5" fill="#000000"/>
+    <circle id="foot" cx="670" cy="200" r="3.5" fill="#000000"/>
+    <line id="leader_apex" data-name="leader apex" x1="150" y1="168" x2="205" y2="196" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <line id="leader_Q_before" data-name="leader Q before" x1="245" y1="160" x2="223" y2="183" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <line id="leader_Q_after" data-name="leader Q after" x1="700" y1="160" x2="673" y2="183" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <line id="leader_foot" data-name="leader foot" x1="600" y1="168" x2="667" y2="198" fill="none" stroke="#555555" stroke-width="0.75" stroke-miterlimit="10"/>
+    <polyline id="sides_as_drawn" data-name="sides as drawn" points="560,330 670,185 780,330" fill="none" stroke="#555555" stroke-miterlimit="10" stroke-dasharray="2 3"/>
+    <text transform="matrix(1 0 0 1 30 36)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A profile corner a hair past the axis of a turn</tspan></text>
+    <text transform="matrix(1 0 0 1 30 76)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Before: each side revolved as it is</tspan></text>
+    <text transform="matrix(1 0 0 1 480 76)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">After: each side revolved from Q&apos;s foot</tspan></text>
+    <text transform="matrix(1 0 0 1 30 164)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">cone apices, off Q</tspan></text>
+    <text transform="matrix(1 0 0 1 248 156)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">corner Q, past the axis</tspan></text>
+    <text transform="matrix(1 0 0 1 703 156)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">corner Q (vertex)</tspan></text>
+    <text transform="matrix(1 0 0 1 480 164)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">both apices at the foot</tspan></text>
+    <text transform="matrix(1 0 0 1 345 222)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">turn&apos;s axis</tspan></text>
+    <text transform="matrix(1 0 0 1 795 222)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">turn&apos;s axis</tspan></text>
+    <text transform="matrix(1 0 0 1 30 362)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Each cone is singular a hair inside the face, not on its boundary;</tspan></text>
+    <text transform="matrix(1 0 0 1 30 378)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the section edge&apos;s drop runs past the apex and folds back.</tspan></text>
+    <text transform="matrix(1 0 0 1 480 362)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Each cone closes to a point on the face&apos;s boundary;</tspan></text>
+    <text transform="matrix(1 0 0 1 480 378)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">the sides move by Q&apos;s distance from the axis, within tolerance.</tspan></text>
+    <text transform="matrix(1 0 0 1 30 406)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#555555"><tspan x="0" y="0">Q&apos;s distance from the axis is 1.3e-10 mm in the reported sketch, drawn much larger here.</tspan></text>
+  </g>
+</svg>

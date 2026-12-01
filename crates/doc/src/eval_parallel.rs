@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 use solidcraft_kernel as kernel;
 
 use super::{
-    CachedEval, Change, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies, IMPORT_HEALS,
-    ImportDigests, ModelState, Primed, Value, absorb_sheet_cuts, append_warning, check_kept, copy_instances, eval_feature, fingerprint,
-    naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs, param_names, track_altered_sheets,
-    with_named_face_points,
+    CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
+    IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
+    copy_instances, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs, param_names,
+    track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -116,7 +116,7 @@ fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
 
 enum ImportPayload {
     Step { step: Arc<str>, digest: u64 },
-    Records { records: Arc<kernel::ImportRecords>, digest: u64 },
+    Records { records: kernel::SharedRecords, digest: u64 },
 }
 
 impl ImportPayload {
@@ -125,7 +125,7 @@ impl ImportPayload {
             (Self::Step { step: a, digest: da }, Self::Step { step: b, digest: db }) => {
                 da == db && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
             }
-            (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && (Arc::ptr_eq(a, b) || a == b),
+            (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
         }
     }
@@ -147,11 +147,12 @@ pub(super) fn prefetch_imports(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     prev_results: &[FeatureResult],
+    subset_imports: &BTreeSet<u64>,
     prev_import_digests: &ImportDigests,
     import_digests: &ImportDigests,
     cache: &Mutex<EvalCache>,
     primed: &[Primed],
-    rolled_results: &HashMap<u64, (u64, FeatureResult)>,
+    rolled_results: &HashMap<u64, (u64, Option<u64>, FeatureResult)>,
     ctx: u64,
     previous_context: u64,
     shared_ctx: u64,
@@ -171,13 +172,14 @@ pub(super) fn prefetch_imports(
     let mut by_digest: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
     let cache_guard = cache.lock().ok();
     for (i, f) in doc.features.iter().enumerate().take(limit) {
-        if f.suppressed {
+        if f.suppressed || subset_imports.contains(&f.id) {
             continue;
         }
-        let FeatureKind::Import { step, records, .. } = &f.kind else {
+        let FeatureKind::Import { step, records, body_index, .. } = &f.kind else {
             continue;
         };
-        if records.is_none() && step.is_empty() {
+        // A selected read is made by the main loop, which knows the selection.
+        if body_index.is_some() || (records.is_none() && step.is_empty()) {
             continue;
         }
         // Skip imports that are already reusable from the previous evaluation, primed results,
@@ -191,7 +193,7 @@ pub(super) fn prefetch_imports(
         if prev_reusable {
             continue;
         }
-        if primed.iter().any(|p| p.results.contains_key(&f.id)) || rolled_results.get(&f.id).is_some_and(|(c, _)| *c == ctx) {
+        if primed.iter().any(|p| p.results.contains_key(&f.id)) || rolled_results.get(&f.id).is_some_and(|(c, _, _)| *c == ctx) {
             continue;
         }
         let reads_key = import_reads_key(doc, vals, f, shared_ctx, import_digests);
@@ -244,8 +246,7 @@ pub(super) fn prefetch_imports(
                 if kernel::watch::cancelled() {
                     return None;
                 }
-                let text = kernel::records_text(records).ok()?;
-                let digest = crate::config::payload_digest(&text);
+                let digest = records.digest().ok()?.sha256.clone();
                 Some((imp, digest))
             }
         }
@@ -305,11 +306,13 @@ pub(super) fn prefetch_components(
     vals: &BTreeMap<String, Value>,
     param_errors: &BTreeMap<String, String>,
     prev_results: &[FeatureResult],
+    subset_imports: &BTreeSet<u64>,
     empty: &Arc<ModelState>,
     frame_bodies: &Arc<Mutex<FrameBodies>>,
     cache: &Mutex<EvalCache>,
     import_digests: &ImportDigests,
-    feature_component: &HashMap<u64, u64>,
+    constructions: &[usize],
+    component_digests: &ComponentDigests,
     envelopes: &HashSet<u64>,
     carried: Option<&overlap::Carried>,
     prepared_imports: &PreparedImports,
@@ -352,7 +355,7 @@ pub(super) fn prefetch_components(
     if first_cold >= limit {
         return PrefetchedComponents::default();
     }
-    let carried_component = carried.and_then(|c| feature_component.get(&c.id).copied());
+    let carried_component = carried.and_then(|c| component_digests.feature_component.get(&c.id).copied());
     let mut blocked_components: HashSet<u64> = HashSet::new();
     if let Some(c) = carried_component {
         blocked_components.insert(c);
@@ -364,9 +367,19 @@ pub(super) fn prefetch_components(
             reserved.extend(f.body_names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).map(str::to_string));
             continue;
         }
+        if subset_imports.contains(&f.id) {
+            blocked_components.insert(f.component);
+            continue;
+        }
         if i < first_cold {
             // Components that already have prefix state before `first_cold` are excluded so every
             // worker chain starts cleanly from an empty component state.
+            blocked_components.insert(f.component);
+            continue;
+        }
+        if same_ctx && prev_results.get(i).is_some_and(|old| old.id == f.id && !old.skipped && !old.stale && !old.unkept && old.error.is_none()) {
+            // Components whose results are already cached from the previous evaluation (such as
+            // valid components after a failing feature in a partial model cache) are skipped.
             blocked_components.insert(f.component);
             continue;
         }
@@ -405,7 +418,8 @@ pub(super) fn prefetch_components(
                     frame_bodies,
                     cache,
                     import_digests,
-                    feature_component,
+                    constructions,
+                    component_digests,
                     envelopes,
                     prepared_imports,
                     validation,
@@ -435,7 +449,8 @@ fn eval_component_chain(
     frame_bodies: &Arc<Mutex<FrameBodies>>,
     cache: &Mutex<EvalCache>,
     import_digests: &ImportDigests,
-    feature_component: &HashMap<u64, u64>,
+    constructions: &[usize],
+    component_digests: &ComponentDigests,
     envelopes: &HashSet<u64>,
     prepared_imports: &PreparedImports,
     validation: kernel::Validation,
@@ -445,7 +460,12 @@ fn eval_component_chain(
     chain: &ComponentChain<'_>,
 ) -> Vec<((u64, u64), PrefetchedChange)> {
     let mut emitted = Vec::new();
+    let feature_component = &component_digests.feature_component;
     let mut state = Arc::new(ModelState { reserved_body_names: doc.reserved_body_names.clone(), ..(**empty).clone() });
+    // The model as it was before each feature ran (by feature id), for the features a pattern
+    // copies: a copy of a source whose own result changed the model it is built against is built
+    // where the source was built (see `replay`).
+    let mut before_states: SourceStates = SourceStates::new();
     for step in &chain.steps {
         if kernel::watch::cancelled() || crate::progress::cancelled() {
             break;
@@ -457,7 +477,11 @@ fn eval_component_chain(
         if state.reserved_body_names != step.reserved {
             Arc::make_mut(&mut state).reserved_body_names.clone_from(&step.reserved);
         }
-        let key = EvalKey::new(doc, vals, f, 0, ctx, shared_ctx, &state, import_digests);
+        // The model as it was before this feature ran: a pattern that copies this feature builds
+        // the copy where the feature was built, when the model it is built against no longer
+        // holds what the feature was built from (see `replay`).
+        before_states.insert(f.id, state.clone());
+        let key = EvalKey::new(doc, vals, f, 0, ctx, shared_ctx, &state, import_digests, constructions, component_digests);
         let Some((reads_key, read)) = key.reads.as_ref() else {
             break;
         };
@@ -498,8 +522,24 @@ fn eval_component_chain(
                 let _val_guard = EvalValidationGuard::new(validation);
                 let (r, deferred) = kernel::validating(validation, || {
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = import_digests.heals(f.id).cloned());
-                    let r =
-                        eval_feature(doc, vals, f, &mut next, &mut warning, &mut import_report, &mut repair, heal, None, prepared_imports.get(f.id));
+                    // Only relative-key features reach this path. Replays that read an
+                    // object-relative seed have no relative key and use the full timeline.
+                    let history = ReplayHistory { doc, results: &[], empty };
+                    let r = eval_feature(
+                        doc,
+                        vals,
+                        f,
+                        &mut next,
+                        &mut warning,
+                        &mut import_report,
+                        &mut repair,
+                        heal,
+                        None,
+                        prepared_imports.get(f.id),
+                        None,
+                        &history,
+                        Some(&before_states),
+                    );
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
                     r
                 });
@@ -629,11 +669,11 @@ mod tests {
         kernel::step_export(&[&solid], name).unwrap().into()
     }
 
-    fn records_box(origin: Vec3, size: Vec3, name: &str) -> Arc<kernel::ImportRecords> {
+    fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
         let brep = kernel::box_solid(origin, origin + size).unwrap().record().clone();
         let face_origin = (0..brep.faces.len() as u64).collect();
-        Arc::new(kernel::ImportRecords {
-            bodies: vec![kernel::RecordBody {
+        kernel::SharedRecords::new(kernel::ImportRecords::new(
+            vec![kernel::RecordBody {
                 name: name.into(),
                 path: Vec::new(),
                 instance: None,
@@ -647,7 +687,7 @@ mod tests {
                 copy_of: None,
                 mesh: None,
             }],
-            tree: vec![kernel::StepNode {
+            vec![kernel::StepNode {
                 name: name.into(),
                 transform: crate::IDENTITY,
                 bodies: vec![0],
@@ -655,9 +695,9 @@ mod tests {
                 left_out: Vec::new(),
                 children: Vec::new(),
             }],
-            warnings: Vec::new(),
-            system: "test".into(),
-        })
+            Vec::new(),
+            "test".into(),
+        ))
     }
 
     /// Cold multi-component assembly combining STEP imports (including duplicate payloads, name
@@ -678,7 +718,14 @@ mod tests {
             } else {
                 step_box(Vec3::new(k as f64 * 25.0, 0.0, 0.0), Vec3::new(10.0 + k as f64, 12.0, 8.0), &format!("Imp{k}"))
             };
-            let kind = FeatureKind::Import { file: format!("imp_{k}.step"), step, components: Vec::new(), skip: Vec::new(), records: None };
+            let kind = FeatureKind::Import {
+                file: format!("imp_{k}.step"),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
             let fid = doc.add_feature(kind, Some(&format!("Import{k}"))).unwrap();
             let f = doc.feature_mut(fid).unwrap();
             f.component = comp;
@@ -714,6 +761,7 @@ mod tests {
                 components: Vec::new(),
                 skip: Vec::new(),
                 records: Some(rec),
+                body_index: None,
             };
             let fid = doc.add_feature(kind, Some(&format!("RecImport{k}"))).unwrap();
             let f = doc.feature_mut(fid).unwrap();
@@ -735,6 +783,7 @@ mod tests {
                         height: format!("{}", 10 + k * 2).into(),
                         operation: Operation::NewBody,
                         centred: false,
+                        turn: None,
                     },
                     Some(&format!("Box{k}")),
                 )
@@ -835,7 +884,17 @@ mod tests {
             let comp = doc.add_component(Some(&format!("C{k}")), 0).unwrap();
             let step = step_box(Vec3::new(k as f64 * 20.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0), &format!("P{k}"));
             let fid = doc
-                .add_feature(FeatureKind::Import { file: format!("p{k}.step"), step, components: Vec::new(), skip: Vec::new(), records: None }, None)
+                .add_feature(
+                    FeatureKind::Import {
+                        file: format!("p{k}.step"),
+                        step,
+                        components: Vec::new(),
+                        skip: Vec::new(),
+                        records: None,
+                        body_index: None,
+                    },
+                    None,
+                )
                 .unwrap();
             let f = doc.feature_mut(fid).unwrap();
             f.component = comp;

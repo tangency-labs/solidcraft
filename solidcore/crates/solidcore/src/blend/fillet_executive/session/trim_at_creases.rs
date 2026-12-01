@@ -54,6 +54,11 @@
 //!   edges `MergeCurvesOnSurface` names; a later imprint that splits one of them keeps only
 //!   one piece named. Here every piece of a face's edges along one of its imprint curves is
 //!   the imprint, whichever way the edge runs.
+//! - **A shallow crossing ends on the meet.** A crease that meets a boundary edge at a
+//!   shallow angle is classified short of that meet, by more than the trim's tolerance,
+//!   and the two edges there do not sew. Each curve lies in a tube of that tolerance, so
+//!   the meet can sit `2 tol / sin(theta)` past the classified end. The end moves onto
+//!   the crossing the edge's curve makes with the face.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,6 +84,7 @@ use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::ids;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE};
@@ -1054,6 +1060,120 @@ fn pieces_in_face_to_ends(
     Ok(events)
 }
 
+/// #19696: the material class of sheet piece `p` (`in_material`'s `(in, on_boundary)`)
+/// from a probe at least `clearance` from every edge of the piece, when its first probe
+/// `inner` (classified on the target's boundary) lies within `clearance` of one; `None`
+/// when `inner` is clear of them (its class stands) or no probe of the piece is, and the
+/// farthest lies on the boundary.
+///
+/// The piece's edges are its creases and rails: each lies on a face of the target, within
+/// the trim's tolerance. A probe within the target's zone tolerance and the trim's `on_tol`
+/// of one of them can classify on the target's boundary because it is beside that edge,
+/// whatever the piece does away from it. `CalculateAnInternalPoint` puts its point at a
+/// fixed fraction of the piece's first interior UV interval, so how far it lies from the
+/// piece's edges scales with the part, while `clearance` does not: on a small enough part
+/// the same piece's probe came within it of a crease (a sliver of a round past a 1.2 mm
+/// slab, at 1.7e-5 from its crease with the wall at half the size it built at). The probe
+/// taken instead is the sample of `face::p2::interior_line_samples` (at the middle of each
+/// interior interval of the same UV lines) farthest from the piece's edges, by the exact
+/// closest point on each edge's curve: a sample that far from every edge and still on the
+/// boundary is the piece itself lying on it, away from its creases. A piece with no sample
+/// that far takes its farthest sample's class when that sample is off the boundary
+/// (solidcore#3496), and `None` otherwise.
+fn classify_clear_of_piece_edges(
+    k: &Kernel,
+    sheet: &mut Brep,
+    p: FaceId,
+    target: &mut Brep,
+    inner: Point3,
+    clearance: f64,
+) -> Result<Option<(bool, bool)>> {
+    let edges = face::p4::edges(sheet, p, None, false, None)?;
+    // the distance from `q` to the nearest edge of the piece; none when an edge gives no
+    // closest point (unmeasured: taken as no clearance)
+    let gap = |q: Point3, sheet: &Brep| -> Result<Option<f64>> {
+        let mut nearest = f64::INFINITY;
+        for &e in &edges {
+            match crate::query::edge::closest_point(k, sheet, e, q)? {
+                Some(c) => nearest = nearest.min(c.distance),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(nearest))
+    };
+    if gap(inner, sheet)?.is_some_and(|d| d > clearance) {
+        return Ok(None);
+    }
+    let mut best: Option<(f64, Point3)> = None;
+    for q in face::p2::interior_line_samples(k, sheet, p, 0.5)? {
+        if let Some(d) = gap(q, sheet)? {
+            if best.is_none_or(|(b, _)| d > b) {
+                best = Some((d, q));
+            }
+        }
+    }
+    let Some((d, q)) = best else {
+        return Ok(None);
+    };
+    let class = in_material(k, target, q)?;
+    // solidcore#3496: a piece too small for any sample to clear `clearance` (on an imported
+    // part's 0.01 tolerance it is 0.2: a 0.39 x 0.55 corner of a chamfer past a bevel) is
+    // still classified by its sample farthest from its edges when that lies off the
+    // boundary: a piece lying on the boundary lies on it everywhere, not only beside its
+    // edges. One on the boundary there is no evidence either way.
+    if d > clearance || !class.1 {
+        Ok(Some(class))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether `q`, the crossing of `edge_curve` with the face, is the meet this crease stops
+/// short of. The classification ends the piece where it is still `tol` from the edge, and
+/// a shallow crossing (angle `theta` between the two tangents) is up to `2 tol / sin(theta)`
+/// further on: each curve lies in a tube of radius `tol`, and those tubes meet that far
+/// along the edge. The closest point of the crease to `q` is this end, so the curve does
+/// not already pass the crossing, and the gap is shorter than the piece, so the meet is
+/// not the crossing at the piece's other end.
+#[allow(clippy::too_many_arguments)]
+fn short_of_shallow_crossing(
+    k: &Kernel,
+    crease: &Curve,
+    edge_curve: &Curve,
+    t: f64,
+    end: Point3,
+    q: Point3,
+    tq: f64,
+    tol: f64,
+    other: Point3,
+) -> Result<bool> {
+    let foot = crease.evaluate_point(k, tq)?;
+    if foot.distance(end) > tol {
+        return Ok(false);
+    }
+    let gap = q.distance(end);
+    if gap <= tol || gap >= end.distance(other) {
+        return Ok(false);
+    }
+    let c_der = crease.evaluate(k, t, 1, false, false)?;
+    let Some(c_tan) = c_der.get(1).copied() else {
+        return Ok(false);
+    };
+    let Some((et, _)) = drop_on(k, edge_curve, &edge_curve.natural_interval(), end)? else {
+        return Ok(false);
+    };
+    let e_der = edge_curve.evaluate(k, et, 1, false, false)?;
+    let Some(e_tan) = e_der.get(1).copied() else {
+        return Ok(false);
+    };
+    let (c_len, e_len) = (c_tan.length(), e_tan.length());
+    if c_len <= 0.0 || e_len <= 0.0 {
+        return Ok(false);
+    }
+    let sin_theta = c_tan.cross(e_tan).length() / (c_len * e_len);
+    Ok(sin_theta > 0.0 && gap * sin_theta <= 2.0 * tol)
+}
+
 /// #17673: the pieces of the crease `crease` (on face `f` of `target`) that lie inside the
 /// sheet face `s` (its runs classified in the face, as [`crate::blend::fillet_overflow::pieces_in_face`]), each end that
 /// the classification puts on a boundary edge of the sheet face (one no other sheet face
@@ -1152,6 +1272,20 @@ fn pieces_ending_at_meets(
             };
             if on_crease && within {
                 *slot = (tq, Some(q));
+            } else if short_of_shallow_crossing(
+                k,
+                crease,
+                &edge_curve,
+                t,
+                end,
+                q,
+                tq,
+                tol,
+                crease.evaluate_point(k, if side == 0 { ivl.max() } else { ivl.min() })?,
+            )? {
+                // the classified parameter: the curve's domain stops at this end, and
+                // moving that control point lands it on the crossing
+                *slot = (t, Some(q));
             }
         }
         let [start, end] = ends;
@@ -1979,6 +2113,7 @@ impl FilletSession<'_> {
             );
         }
         let mut note = None;
+        let mut site = None;
 
         // the target is trimmed in place; a failed trim puts it back as it was, from a
         // snapshot that keeps its geometry's owners (#2715: a clone's surfaces have none)
@@ -1994,9 +2129,17 @@ impl FilletSession<'_> {
             face_tangency,
             &section_ends,
             &mut note,
+            &mut site,
         );
         if let Some(refused) = note.take() {
             self.note_refusal(refused);
+            if let Some((edge, at)) = site {
+                self.executive.error.edge = Some(FilletObject::Topology(
+                    FilletBody::Target,
+                    EntityRef::Edge(edge),
+                ));
+                self.executive.error.location = Some(at);
+            }
         }
         if trimmed.is_err() {
             self.objects.target.restore(kept);
@@ -2078,6 +2221,7 @@ impl FilletSession<'_> {
         face_tangency: f64,
         section_ends: &[SectionEnd],
         note: &mut Option<Refusal>,
+        site: &mut Option<(EdgeId, Point3)>,
     ) -> Result<()> {
         // a refusal for a blend too large, noted with its reason and failing with it
         let refuse_no_room =
@@ -2368,8 +2512,35 @@ impl FilletSession<'_> {
                 .domain;
                 face::p2::set_uv_domain(&mut sheet, p, &domain)?;
                 let inner = face::p2::calculate_an_internal_point(k, &mut sheet, p)?;
-                let (inside, on_boundary) = in_material(k, self.objects.target, inner)?;
+                let (mut inside, mut on_boundary) = in_material(k, self.objects.target, inner)?;
                 if on_boundary {
+                    // #19696: a probe next to the piece's own edges is no evidence
+                    let clearance =
+                        brep_zone_tol_3d(k, self.objects.target, SmallTopoType::NormalSize)
+                            + on_tol;
+                    if let Some(class) = classify_clear_of_piece_edges(
+                        k,
+                        &mut sheet,
+                        p,
+                        self.objects.target,
+                        inner,
+                        clearance,
+                    )? {
+                        (inside, on_boundary) = class;
+                    }
+                }
+                if on_boundary {
+                    if let Some(&i) = round_of.get(&s) {
+                        if let (Some(&edge_id), Some(curve)) =
+                            (blended_edges.get(i), blended_curves.get(i))
+                        {
+                            if let Ok(mid) =
+                                curve.evaluate_point(k, curve.natural_interval().evaluate(0.5))
+                            {
+                                *site = Some((edge_id, mid));
+                            }
+                        }
+                    }
                     return refuse(
                         note,
                         FilletErrorType::BadMerge,
@@ -2904,6 +3075,7 @@ impl FilletSession<'_> {
         // the sheet sewn in, and the body oriented. The sheet is merged in as the fillet's
         // normal path merges it (SmBrep::MergeBrep, surfaces kept as they are): its edges
         // keep their own tolerances and the body its own.
+        let roll_over_pass = self.executive.roll_over_pass;
         self.with_target_env(k, |k, b, env, identity| {
             let before: BTreeSet<FaceId> =
                 crate::topology::brep::p1::faces(b, None)?.into_iter().collect();
@@ -2924,15 +3096,32 @@ impl FilletSession<'_> {
                         &crate::topology::brep::p9::issue_curve_identity,
                     ),
                 };
-                crate::topology::brep::p4::stitch_faces_with_context(
-                    k,
-                    b,
-                    sew_tol,
-                    Some(&listed),
-                    false,
-                    Some(identity),
-                    Some(&mut edits),
-                )?
+                // A Roll-over second pass whose End cap spans two cliff faces across their
+                // tangent seam without a seam-cap split (`rollover::seam_end`) must not have
+                // its single cap edge split across the seam vertex during stitching; keep
+                // upstream candidate-list semantics there while enabling per-entity candidate
+                // splitting for ordinary crease trims.
+                if roll_over_pass {
+                    crate::topology::brep::p4::stitch_faces_with_context(
+                        k,
+                        b,
+                        sew_tol,
+                        Some(&listed),
+                        false,
+                        Some(identity),
+                        Some(&mut edits),
+                    )?
+                } else {
+                    crate::topology::brep::p4::stitch_faces_splitting_candidates_with_context(
+                        k,
+                        b,
+                        sew_tol,
+                        Some(&listed),
+                        false,
+                        Some(identity),
+                        Some(&mut edits),
+                    )?
+                }
             };
             // the edges the sheet is sewn along hold it to its own accuracy
             let sewn_tol = smos_max(
@@ -2960,6 +3149,11 @@ impl FilletSession<'_> {
                 || (open_free == 0
                     && (maybe_open || !crate::topology::brep::p2::is_manifold_solid(b)?))
             {
+                if let Ok(found) =
+                    failing_blended_edge(k, b, &copies, blended_edges, &blended_curves)
+                {
+                    *site = found;
+                }
                 return refuse(
                     note,
                     FilletErrorType::BadMerge,
@@ -3003,6 +3197,58 @@ impl FilletSession<'_> {
             )
         })
     }
+}
+
+/// Nearest blended edge to an unstitched lamina edge after a failed crease-trim stitch,
+/// preferring lamina edges on `copies` (the merged sheet and extension faces). Returns the
+/// target edge id and its curve midpoint so the caller can report which edge failed to sew.
+fn failing_blended_edge(
+    k: &Kernel,
+    b: &Brep,
+    copies: &[FaceId],
+    blended_edges: &[EdgeId],
+    blended_curves: &[Curve],
+) -> Result<Option<(EdgeId, Point3)>> {
+    let mut probe: Option<Point3> = None;
+    'copies: for &f in copies {
+        if b.face(f).is_err() {
+            continue;
+        }
+        for e in face::p4::edges(b, f, None, false, None)? {
+            if !edge::is_lamina(b, e)? {
+                continue;
+            }
+            if let Some(curve) = edge::curve(b, e)? {
+                probe = Some(curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?);
+                break 'copies;
+            }
+        }
+    }
+    if probe.is_none() {
+        for e in crate::topology::brep::p1::edges(b, None)? {
+            if !edge::is_lamina(b, e)? {
+                continue;
+            }
+            if let Some(curve) = edge::curve(b, e)? {
+                probe = Some(curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?);
+                break;
+            }
+        }
+    }
+    let Some(p) = probe else {
+        return Ok(None);
+    };
+    let mut best: Option<(f64, EdgeId, Point3)> = None;
+    for (&edge_id, curve) in blended_edges.iter().zip(blended_curves) {
+        let ivl = curve.natural_interval();
+        if let Some((_, dist)) = drop_on(k, curve, &ivl, p)? {
+            if best.is_none_or(|(d, _, _)| dist < d) {
+                let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+                best = Some((dist, edge_id, mid));
+            }
+        }
+    }
+    Ok(best.map(|(_, edge_id, mid)| (edge_id, mid)))
 }
 
 /// [`FilletSession`]'s target edit through its notifications, on its objects alone (for

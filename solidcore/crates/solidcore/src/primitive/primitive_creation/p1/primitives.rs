@@ -44,6 +44,10 @@
 //! tangency-labs/smlib fd59111): [`PrimitiveCreation::create_linear_sweep`] tests a profile curve for an arc
 //! to the zero an `SmCylinder`'s own check holds its generating curve to (`arc_zero`),
 //! not to the B-rep's tolerance.
+//! Not upstream (SolidCraft #11394): [`PrimitiveCreation::create_linear_sweep`] takes no
+//! polynomial B-spline for an arc (`profile_arc`). Such a curve lies on no circle, and the
+//! arc test's samples cannot tell a piece that turns little from the circle through three
+//! of its points, so its wall is its own surface of extrusion.
 //! Not upstream (SolidCraft #17462): a cylinder [`PrimitiveCreation::create_linear_sweep`]
 //! makes from an arc within the B-rep's tolerance of square to the sweep has the sweep
 //! direction as its axis and its origin in the profile's plane (`square_to_sweep`), not
@@ -66,6 +70,7 @@ use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::Vec3;
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG};
 use crate::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
@@ -156,6 +161,26 @@ fn with_face_env<T>(
 
 fn create_face(k: &mut Kernel, b: &mut Brep, surface: Surface, domain: Extent2d) -> Result<()> {
     create_face_id(k, b, surface, domain).map(|_| ())
+}
+
+fn create_face_strict(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    domain: Extent2d,
+) -> Result<()> {
+    with_face_env(k, b, |k, b, fenv| {
+        crate::topology::brep::p8::create_face_in_region_from_surface_strict(
+            k,
+            b,
+            None,
+            Some(surface),
+            &domain,
+            fenv,
+        )
+        .map(|made| made.face)
+    })
+    .map(|_| ())
 }
 
 fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
@@ -334,6 +359,22 @@ fn stitch_faces_of(
         Some(outside) => stitch_and_orient_one_solid(k, b, &options, identity, outside),
         None => stitch_and_orient_with_identity(k, b, &options, identity),
     }
+}
+
+/// Stitches a capped linear sweep whose walls and caps share identical profile curves strictly
+/// within `b.tolerance()`, without squeezing short profile edges or splitting edges at nearby
+/// vertices.
+fn stitch_exact_sweep(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    use crate::query::brep::BrepIdentity;
+    use crate::topology::brep::p5::stitch_and_orient_exact_sweep;
+    let keys = |object| {
+        crate::topology::brep::p2::caller_cache_key(&crate::topology::loopuse::notify_ref, object)
+    };
+    let identity = Some(BrepIdentity {
+        keys: &keys,
+        ..BrepIdentity::default()
+    });
+    stitch_and_orient_exact_sweep(k, b, identity)
 }
 
 /// Stitches the walls of an uncapped sweep, whose lamina edges are the profile's two
@@ -742,12 +783,12 @@ impl PrimitiveCreation {
         brep.set_editing_enabled(true);
         let radians = core::f64::consts::PI / 180.0;
         let start_vec =
-            frame.x_axis() * (start * radians).cos() + frame.y_axis() * (start * radians).sin();
+            frame.x_axis() * det::cos(start * radians) + frame.y_axis() * det::sin(start * radians);
         let mid = (start + end) / 2.0;
         let mid_vec =
-            frame.x_axis() * (mid * radians).cos() + frame.y_axis() * (mid * radians).sin();
+            frame.x_axis() * det::cos(mid * radians) + frame.y_axis() * det::sin(mid * radians);
         let end_vec =
-            frame.x_axis() * (end * radians).cos() + frame.y_axis() * (end * radians).sin();
+            frame.x_axis() * det::cos(end * radians) + frame.y_axis() * det::sin(end * radians);
         let delta = frame.z_axis() * length;
         let inner_points = [
             frame.origin() + start_vec * inner,
@@ -1025,6 +1066,7 @@ impl PrimitiveCreation {
         notifications: &mut NotifyEnv<'_>,
         other_key_of: Option<&dyn Fn(crate::error::EntityRef) -> crate::geom::object::ObjectRef>,
     ) -> Result<()> {
+        crate::profile::profile_scope!(k, "primitive::boolean_2d");
         // fork c8f6a31 (WR-662): Boolean2D's smgu_PlanePointDistance is SER.
         let previous = k.context.doing_boolean();
         let edit_a = a.editing_enabled();
@@ -1420,6 +1462,29 @@ fn arc_zero(k: &Kernel, curve: &Curve) -> Result<f64> {
     Ok(EFF_ZERO * 1000.0 * (1.0 + start.max_dimension().max(end.max_dimension())))
 }
 
+/// The circular arc a linear sweep's profile curve is (its frame, radius, and start and end
+/// angles in degrees, as [`Curve::is_arc`] gives them), tested to [`arc_zero`]; `None` for a
+/// curve that is no arc.
+///
+/// Not upstream (SolidCraft #11394): a polynomial B-spline is never one
+/// ([`BSplineCurve::is_polynomial`]: such a curve lies on no circle), so its wall is its own
+/// surface of extrusion. The arc test cannot say so. It fits a circle through three of the
+/// curve's points and holds seven more to it, and a piece that turns little lies closer to
+/// that circle than to its own chord, whatever its shape: once its bulge is of the order of
+/// the arc zero, any curve passes. The issue's cubic, 0.89 long and 4.3e-7 off its chord, is
+/// 4.7e-8 off the circle of radius 216 985 through its points at 0, 0.45 and 0.9, under its
+/// zero of 7.1e-8; drawn the other way round the same cubic fits a circle of radius 252 423.
+fn profile_arc(k: &Kernel, curve: &Curve) -> Result<Option<(Axis2Placement, f64, f64, f64)>> {
+    let polynomial = match curve.kind() {
+        crate::curve::curve::CurveKind::BSpline(spline) => spline.is_polynomial()?,
+        _ => false,
+    };
+    if polynomial {
+        return Ok(None);
+    }
+    curve.is_arc(k, 8, arc_zero(k, curve)?)
+}
+
 impl PrimitiveCreation {
     /// The curve overload of `CreateLinearSweep`. It consumes the curves, chooses
     /// a rectangular plane for an orthogonal line, a cylinder for a full circle
@@ -1427,7 +1492,8 @@ impl PrimitiveCreation {
     /// With `k.fixes.linear_sweep_arc_is_cylinder` (not upstream, WR-565) an arc
     /// short of a full circle swept along its axis is a cylinder too.
     /// The arc test is to the cylinder check's zero (`arc_zero`, not upstream, WR-576),
-    /// not the B-rep's tolerance.
+    /// not the B-rep's tolerance, and a polynomial B-spline is no arc (`profile_arc`, not
+    /// upstream).
     pub fn create_linear_sweep(
         &mut self,
         k: &mut Kernel,
@@ -1469,23 +1535,35 @@ impl PrimitiveCreation {
                     let ends = curve.ends(k)?;
                     let tangent = (ends.end - ends.start).unitize_or_z();
                     if tangent.dot(sweep_dir).abs() < EFF_ZERO {
-                        Some(Surface::from(Plane::new(
-                            ends.start,
-                            tangent,
-                            sweep_dir,
-                            Vec2::new((ends.end - ends.start).length(), distance),
-                            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
-                        )))
+                        let len = (ends.end - ends.start).length();
+                        let tol = brep.tolerance();
+                        // Keep the underlying plane's natural UV patch wider than 2 * tol so
+                        // `assert_valid` does not reject a narrow wall in `(tol, 2 * tol]` as
+                        // having coincident opposite iso-boundaries; trim the face to `[0, u_max]`.
+                        let (scale_x, u_max) = if tol > 0.0 && len > 0.0 && len <= 2.0 * tol {
+                            let sx = 10.0 * tol;
+                            (sx, len / sx)
+                        } else {
+                            (len, 1.0)
+                        };
+                        Some((
+                            Surface::from(Plane::new(
+                                ends.start,
+                                tangent,
+                                sweep_dir,
+                                Vec2::new(scale_x, distance),
+                                &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                            )),
+                            Extent2d::from_bounds(0.0, 0.0, u_max, 1.0),
+                        ))
                     } else {
                         None
                     }
-                } else if let Some((mut frame, radius, start, end)) = curve.is_arc(
-                    k,
-                    8,
+                } else if let Some((mut frame, radius, start, end)) =
                     // Not upstream (WR-576, #1507): an arc only to the zero the
-                    // cylinder's own check holds it to.
-                    arc_zero(k, curve)?,
-                )? {
+                    // cylinder's own check holds it to, and never a polynomial curve.
+                    profile_arc(k, curve)?
+                {
                     let angle = end - start;
                     // A right cylinder only fits if the cap, translated along the
                     // sweep direction, is within tolerance of its far edge.
@@ -1538,7 +1616,7 @@ impl PrimitiveCreation {
                 } else {
                     None
                 };
-                let Some(surface) = surface else {
+                let Some((surface, domain)) = surface else {
                     let copy = curve.copy(k)?;
                     let mut extrusion = SurfOfExtrusion::create_canonical(k, copy, sweep_dir)?;
                     extrusion.adjust_step_uv_domain(k, &analytic_domain)?;
@@ -1546,8 +1624,7 @@ impl PrimitiveCreation {
                     extrusion_face(k, brep, &extrusion, domain)?;
                     continue;
                 };
-                let domain = surface.natural_uv_domain_with_nurb(k)?;
-                create_face(k, brep, surface, domain)?;
+                create_face_strict(k, brep, surface, domain)?;
             }
             if cap_ends {
                 planar_faces(k, brep, self.region(), &curves, brep.tolerance())?;
@@ -1567,7 +1644,11 @@ impl PrimitiveCreation {
                 } else {
                     None
                 };
-                stitch_solid(k, brep, outside)?;
+                if outside.is_some() {
+                    stitch_solid(k, brep, outside)?;
+                } else {
+                    stitch_exact_sweep(k, brep)?;
+                }
             } else {
                 // the profile's two copies stay open: the walls are a sheet
                 stitch_open(k, brep)?;
@@ -1598,7 +1679,7 @@ impl PrimitiveCreation {
         use crate::topology::face::p2::FaceCurves;
         let op = "primitive::primitive_creation::p1::create_sphere_no_pole";
         // fork c8f6a31 (WR-662): DropCurve, MakeFaceWithCurves and Transform are SER.
-        let start = -((0.8_f64 / 0.6).atan() * (180.0 / core::f64::consts::PI));
+        let start = -(det::atan(0.8_f64 / 0.6) * (180.0 / core::f64::consts::PI));
         let mut arc = circ_arc(
             &Arc {
                 center: Vec3::ZERO,
@@ -2017,6 +2098,78 @@ mod tests {
     use crate::topology::topology_traverser::Marks;
     use crate::topology::{Face, ShellId};
 
+    /// SolidCraft #11394's cubic, `shift` along x, as drawn or the other way round.
+    fn near_straight_cubic(shift: f64, reversed: bool) -> Curve {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let mut points = [
+            (-69.446366, 2.808157),
+            (-69.743002617, 2.828967043),
+            (-70.039639304, 2.849776091),
+            (-70.336276, 2.870585),
+        ];
+        if reversed {
+            points.reverse();
+        }
+        let pw = points
+            .into_iter()
+            .map(|(x, y)| CPoint::from_point(Vec3::new(x + shift, y, 0.0)))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 3, knots).unwrap(),
+            3,
+            false,
+        ))
+    }
+
+    /// SolidCraft #11394: the arc test takes the issue's cubic for an arc where it lies; the
+    /// sweep's own test does not, there or anywhere. Worked in exact arithmetic from the
+    /// control points: the circle through the cubic's points at 0, 0.45 and 0.9 has radius
+    /// 216985.5604 (drawn the other way round, 252422.8046), under the test's limit of the
+    /// arc's length over `SM_EFF_ZERO_SQRT` (802887); the cubic's seven tested points are at
+    /// most 4.72e-8 off it; and the zero there is `1e-9 (1 + 70.336276)`, 7.13e-8. 44 nearer
+    /// the origin the zero is `1e-9 (1 + 26.336276)`, 2.73e-8, and the same cubic is no arc
+    /// to the arc test either. The fitted radius carries the rounding of the points, a few
+    /// ulps of 70 (6e-14), times `8 r² / chord²` (4.7e11 for the chord 0.892), so it is held
+    /// to 0.05.
+    #[test]
+    fn a_polynomial_profile_curve_is_no_arc() {
+        let k = Kernel::default();
+        for (reversed, radius) in [(false, 216_985.560_4), (true, 252_422.804_6)] {
+            let cubic = near_straight_cubic(0.0, reversed);
+            let zero = arc_zero(&k, &cubic).unwrap();
+            assert!((zero - 7.133_627_6e-8).abs() < 1e-20, "{zero:e}");
+            let (_, fitted, start, end) = cubic.is_arc(&k, 8, zero).unwrap().expect("an arc");
+            assert!((fitted - radius).abs() < 0.05, "{fitted} against {radius}");
+            // the sweep it turns through, chord over radius: 4.1e-6 or 3.5e-6 rad
+            let turn = (end - start).to_radians();
+            assert!((turn - 0.892_097_003 / radius).abs() < 1e-9, "{turn:e} rad");
+            assert!(profile_arc(&k, &cubic).unwrap().is_none());
+
+            let nearer = near_straight_cubic(44.0, reversed);
+            let zero = arc_zero(&k, &nearer).unwrap();
+            assert!((zero - 2.733_627_6e-8).abs() < 1e-20, "{zero:e}");
+            assert!(nearer.is_arc(&k, 8, zero).unwrap().is_none());
+            assert!(profile_arc(&k, &nearer).unwrap().is_none());
+        }
+        // a circle's own rational quadratic is still its arc
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let quarter = Curve::from(
+            BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                5.0,
+                0.0,
+                90.0,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap(),
+        );
+        let (_, radius, start, end) = profile_arc(&k, &quarter).unwrap().expect("an arc");
+        assert!((radius - 5.0).abs() < 1e-12 && (end - start - 90.0).abs() < 1e-9);
+    }
+
     /// #18415 review: a circle's stored frame may be skewed (`set_canonical` keeps
     /// `|X·Y|` up to `SM_EFF_ZERO`), which moves the circle by about `r |X·Y|`. That skew
     /// is counted in the in-plane bound: a frame skewed by 1e-12 at radius 1000 (a move
@@ -2052,7 +2205,7 @@ mod tests {
         let frame = Axis2Placement::new(
             Vec3::ZERO,
             Vec3::X,
-            Vec3::new(0.0, angle.cos(), angle.sin()),
+            Vec3::new(0.0, det::cos(angle), det::sin(angle)),
         );
         let mut b = Brep::new();
         let mut face = Face::new(ShellId::from_index(0));

@@ -1422,13 +1422,36 @@ pub enum Side {
     Bottom,
 }
 
-/// A member, its profile side, or a plane/planar face.
+/// A member, its profile side, a plane/planar face, a point, a straight line, a face or a body.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Target {
-    Side { member: Member, side: Option<Side> },
-    Plane { plane: Value },
-    SavedPlane { plane_ref: Value },
+    Side {
+        member: Member,
+        side: Option<Side>,
+    },
+    Plane {
+        plane: Value,
+    },
+    SavedPlane {
+        plane_ref: Value,
+    },
+    /// A point reference: the end is cut square to the member through it.
+    Point {
+        point: Value,
+    },
+    /// A straight line reference: the end is cut in the plane through it nearest square to the member.
+    Line {
+        line: Value,
+    },
+    /// A face reference: the end is run on past it and cut by its surface, extended.
+    Surface {
+        surface: Value,
+    },
+    /// A body's name (not a member's): the end is run on past it and coped to it.
+    Body {
+        body: String,
+    },
     Member(Member),
 }
 
@@ -1449,13 +1472,13 @@ pub enum End {
     End,
 }
 
-/// Trim or extend frame members to member sides, planes or planar faces.
+/// Trim or extend frame members to member sides, planes, planar faces, points, straight lines, faces or bodies.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TrimParams {
     /// Members to rebuild, by body name or {feature, line}. Between 1 and 1000 members.
     pub members: Members,
-    /// One or more member sides, {plane} picks or persisted {plane_ref} attachments.
+    /// One or more member sides, {plane} picks, persisted {plane_ref} attachments, {point}, {line} or {surface} references, or {body} names.
     pub to: Targets,
     /// Which end moves. Default: auto, the end nearer each target.
     #[serde(default)]

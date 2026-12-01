@@ -62,6 +62,9 @@ fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q
         .map(|(i, l)| JointLink { index: i, role: if l.b == j.id { LinkRole::Driven } else { LinkRole::Driver }, link: link_info(s, st, l) })
         .collect();
     let why = |list: &[(u64, String, String)]| list.iter().filter(|(id, ..)| *id == j.id).map(|(.., why)| why.clone()).collect::<Vec<_>>();
+    let a = side_json(s, st, &j.a, Some(j));
+    // `offset` is measured along a's frame z, which the lateral offsets leave as it is.
+    let offset_axis_world = a.frame.as_ref().map(|f| f.z);
     InspectedJoint {
         id: j.id,
         name: j.name.clone(),
@@ -71,14 +74,16 @@ fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q
         flip: j.flip,
         offset: j.offset,
         offset_xy: j.offset_xy,
+        offset_axis_world,
         angle: j.angle.to_degrees(),
         values: named_value_list(j, q),
         dofs: j.kind.dofs().iter().map(|d| (*d).to_string()).collect(),
-        a: side_json(s, st, &j.a, Some(j)),
+        a,
         b: side_json(s, st, &j.b, None),
         links,
         errors: why(&sol.errors),
         conflicts: why(&sol.conflicts),
+        conflict_details: super::conflict_problems_of(sol, j.id),
         expressions: (!j.exprs.is_empty()).then(|| j.exprs.clone()),
         constraint: j.constraint,
     }
@@ -135,23 +140,23 @@ fn occurrence_path(doc: &Document, occurrence: u64) -> String {
 /// Every persistent name the snap holds, with what it refers to.
 fn references(doc: &Document, snap: &Snap) -> Vec<Reference> {
     let mut out = Vec::new();
-    let mut face = |role: ReferenceRole, name: &Option<String>| {
+    let mut face = |role: ReferenceRole, name: Option<&str>| {
         if let Some(n) = name {
             out.push(Reference { role, to: Referent::Face(face_ref(doc, n)) });
         }
     };
     match snap {
         Snap::FaceCenter { face: f, x, .. } => {
-            face(ReferenceRole::Face, f);
+            face(ReferenceRole::Face, f.as_deref());
             if let Some(XRef::Face { face: n, .. }) = x {
-                face(ReferenceRole::X, &Some(n.clone()));
+                face(ReferenceRole::X, Some(n));
             }
         }
         Snap::CircleCenter { face: f, end, x, .. } => {
-            face(ReferenceRole::Face, f);
-            face(ReferenceRole::End, end);
+            face(ReferenceRole::Face, f.as_deref());
+            face(ReferenceRole::End, end.as_deref());
             if let Some(XRef::Face { face: n, .. }) = x {
-                face(ReferenceRole::X, &Some(n.clone()));
+                face(ReferenceRole::X, Some(n));
             }
         }
         Snap::Edge { edge, face: f, corner, .. } => {
@@ -165,9 +170,16 @@ fn references(doc: &Document, snap: &Snap) -> Vec<Reference> {
                 out.push(Reference { role: ReferenceRole::Corner, to: Referent::Edge(edge_ref(doc, e)) });
             }
         }
+        Snap::BetweenFaces { a, b, snap } => {
+            face(ReferenceRole::Face, Some(&a.face));
+            face(ReferenceRole::Face, Some(&b.face));
+            if let Some(inner) = snap {
+                out.extend(references(doc, inner));
+            }
+        }
         Snap::Plane { x, .. } | Snap::Axis { x, .. } => {
             if let Some(XRef::Face { face: n, .. }) = x {
-                face(ReferenceRole::X, &Some(n.clone()));
+                face(ReferenceRole::X, Some(n));
             }
         }
         Snap::SketchPoint { sketch, point, x } => {
@@ -176,7 +188,7 @@ fn references(doc: &Document, snap: &Snap) -> Vec<Reference> {
                 None => (String::new(), Some(format!("sketch {sketch} is gone"))),
             };
             if let Some(XRef::Face { face: n, .. }) = x {
-                face(ReferenceRole::X, &Some(n.clone()));
+                face(ReferenceRole::X, Some(n));
             }
             out.push(Reference {
                 role: ReferenceRole::SketchPoint,

@@ -70,6 +70,10 @@ pub struct Colors {
     /// Whether bodies the preview creates are drawn see-through, in `new_body` and its alpha
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
+    /// The view style is wireframe: what a Move moves is drawn by its edges alone (`move_preview`),
+    /// with no faces (where it has edges) and no ghost, so what is behind it stays in sight to align
+    /// with.
+    pub wireframe: bool,
 }
 
 impl Colors {
@@ -95,6 +99,7 @@ impl Colors {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
+            wireframe: false,
         }
     }
 
@@ -116,6 +121,14 @@ pub struct SketchPreview {
     pub points: Vec<usize>,
     /// The drawn 3D curves that are new or changed (a Fillet on two 3D lines, #21319).
     pub wires: Vec<usize>,
+}
+
+/// The two flange panels of a corner in the actual computed preview mesh.
+pub struct FlangeCornerFaces {
+    pub sources: [solidcraft_engine::doc::SheetEdgeName; 2],
+    pub body: String,
+    pub mesh: Arc<Mesh>,
+    pub faces: [Vec<usize>; 2],
 }
 
 /// A computed preview: the scene to draw and the bodies it stands in for.
@@ -150,8 +163,16 @@ pub struct Built {
     /// to the view like the model's construction points (#17154).
     pub points: Vec<Vec3>,
     /// The reply of a previewed assembly constraint (`dof`, `conflicts`): the Constrain dialog says
-    /// how free the part is with the constraint it shows.
+    /// how free the part is with the constraint it shows. For a Combine with a placement, how free
+    /// it leaves the tool (`{"dof": n}` or `{"error"}`), for the Combine dialog's line.
     pub placed: Option<serde_json::Value>,
+    /// Source-rim pairs offered by the evaluated flange command.
+    pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
+    /// Current mesh faces for those source-rim pairs.
+    pub flange_faces: Vec<FlangeCornerFaces>,
+    /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
+    /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
+    pub report: Option<serde_json::Value>,
     /// Bodies the preview only moves, drawn moved on the GPU instead of built where they land
     /// (a Move). `scene` is not read then.
     pub layer: Option<Layer>,
@@ -280,6 +301,9 @@ pub struct PreviewState {
     pub stopped: Option<serde_json::Value>,
     /// The reply of a previewed assembly constraint (see [`Built::placed`]).
     pub placed: Option<serde_json::Value>,
+    /// The reply of a previewed feature that reports on itself (see [`Built::report`]); the last
+    /// good one stays while the next computes.
+    pub report: Option<serde_json::Value>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
     /// Whether the previewed Mirror's copy meets its body (see [`Built::mirror_meets`]).
@@ -291,6 +315,10 @@ pub struct PreviewState {
     pub mirror_decided: Option<u64>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Flange corners from the successful preview of the current inputs only.
+    pub flange_corners: Vec<[solidcraft_engine::doc::SheetEdgeName; 2]>,
+    pub flange_faces: Vec<FlangeCornerFaces>,
+    pub hovered_corner: Option<usize>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -339,6 +367,13 @@ impl PreviewState {
     /// Bodies the model scene should hide for the preview (empty while rolled back).
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
+    }
+
+    pub(crate) fn corner_hover(&self) -> Option<&FlangeCornerFaces> {
+        if !self.active || self.rolled_back || self.error.is_some() {
+            return None;
+        }
+        self.flange_faces.get(self.hovered_corner?)
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -405,6 +440,9 @@ impl PreviewState {
     fn hide_scene(&mut self) {
         self.drop_layer();
         self.interaction = None;
+        self.flange_corners.clear();
+        self.flange_faces.clear();
+        self.hovered_corner = None;
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -429,11 +467,13 @@ impl PreviewState {
         self.applied = None;
         self.stopped = None;
         self.placed = None;
+        self.report = None;
         self.tapered.clear();
         self.mirror_meets = None;
         self.mirror_decided = None;
         self.points.clear();
         self.centrelines.clear();
+        self.flange_corners.clear();
         self.sketches.clear();
         self.busy = false;
         self.rolled_back = false;
@@ -521,11 +561,15 @@ impl PreviewState {
                 self.applied = b.applied;
                 self.stopped = b.stopped;
                 self.placed = b.placed;
+                self.report = b.report;
                 self.tapered = b.tapered;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
+                self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
+                self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
+                self.hovered_corner = None;
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -563,6 +607,7 @@ impl PreviewState {
                 self.applied = None;
                 self.stopped = None;
                 self.placed = None;
+                self.report = None;
                 self.tapered.clear();
                 self.mirror_meets = None;
                 self.mirror_decided = None;
@@ -587,6 +632,12 @@ impl PreviewState {
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
             self.placed = None;
+            if !self.flange_corners.is_empty() || !self.flange_faces.is_empty() {
+                self.shown_key = None;
+            }
+            self.flange_corners.clear();
+            self.flange_faces.clear();
+            self.hovered_corner = None;
         }
         if let Some((k, rx)) = &self.running {
             let k = *k;
@@ -609,6 +660,14 @@ impl PreviewState {
                 // key.
                 if k == key || intermediate {
                     self.apply(k, job);
+                    if k != key {
+                        if !self.flange_corners.is_empty() || !self.flange_faces.is_empty() {
+                            self.shown_key = None;
+                        }
+                        self.flange_corners.clear();
+                        self.flange_faces.clear();
+                        self.hovered_corner = None;
+                    }
                 }
             }
         }
@@ -728,6 +787,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
         let fields: &[&str] = match command.as_str() {
             "solid.extrude" => &["distance", "distance2", "to_offset", "to_offset2"],
             "solid.offset_face" => &["distance"],
+            "solid.transform_face" => &["translate", "angle"],
             // A radius dragged or typed: each result shows while the next computes, rather than
             // the preview holding still until the input stops changing.
             "solid.fillet" => &["radius", "radius2", "mid"],
@@ -757,6 +817,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     }
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
+    colors.wireframe = app.ui.visual_style == 2;
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -776,6 +837,11 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
 pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     crate::control_joint_drive::expire(app);
     crate::dialogs_frame::save_requested(app);
+    if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
+        // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
+        app.preview.clear();
+        return;
+    }
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
         return;
     }
@@ -817,7 +883,12 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     };
-    let colors = colors(app);
+    let mut colors = colors(app);
+    // Both skins remain in a refined weld. Neither needs a cut or new-face tint.
+    if cmds.iter().any(|(command, _)| command == "form.refined_weld") {
+        colors.tint_new = false;
+        colors.cut_tint = false;
+    }
     // A hover is transient: evaluate it off the UI thread and use authored commands as
     // its fallback. Neither rejection nor leaving the candidate can author a reference.
     let candidate = app.dialog.as_ref().and_then(|d| crate::dialogs_assembly::alignment_hover_commands(app, d));
@@ -976,6 +1047,24 @@ fn compute_candidate(scratch: &Session, cmds: &[(String, Value)], colors: Colors
     result
 }
 
+fn flange_faces(after: &ModelState, sources: &[[solidcraft_engine::doc::SheetEdgeName; 2]]) -> Vec<FlangeCornerFaces> {
+    sources
+        .iter()
+        .filter_map(|sources| {
+            let mut candidates = after.surface_sheets.iter().filter_map(|sheet| {
+                let body = after.body(&sheet.body)?;
+                let faces = sources.each_ref().map(|source| sheet.bend_face_indices(body, source));
+                if faces.iter().any(Vec::is_empty) {
+                    return None;
+                }
+                Some(FlangeCornerFaces { sources: sources.clone(), body: body.name.clone(), mesh: body.mesh(), faces })
+            });
+            let corner = candidates.next()?;
+            candidates.next().is_none().then_some(corner)
+        })
+        .collect()
+}
+
 /// Evaluate the commands on the scratch session and build the preview scene.
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
@@ -998,8 +1087,10 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
                 | "sketch.chamfer.distance_angle"
                 | "sketch.insert_svg"
                 | "sketch.insert_dxf"
-        ) || command == "construct.plane.along_path"
-            || params.get("command").and_then(Value::as_str) == Some("construct.plane.along_path")
+        ) || matches!(
+            if command == "timeline.redefine" { params.get("command").and_then(Value::as_str) } else { Some(command.as_str()) },
+            Some("construct.plane.along_path" | "solid.transform_face")
+        )
     }) {
         let preview = s.preview_visible_world(cmds).map_err(|error| error.to_string())?;
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1026,7 +1117,12 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             let p = s.preview(cmds).map_err(|e| e.to_string())?;
             let guard =
                 |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
-            let combine = combine_of(cmds);
+            let mut combine = combine_of(cmds);
+            // A placed tool's ghost is drawn where the placement puts its copy, not where the
+            // tool body is (#23542).
+            if let Some(k) = combine.as_mut() {
+                k.placed = combine_feature(cmds, &p).and_then(|id| p.model.combine_tool_move(&p.doc, id));
+            }
             // A plugin run's new bodies in the colours Run gives them (#19707).
             let plugin = cmds.iter().all(|(command, _)| command == "plugin.run");
             let looks = if plugin { new_body_looks(&p) } else { HashMap::new() };
@@ -1041,10 +1137,24 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
             b.centrelines = crate::dialogs_frame::centrelines(&p);
+            b.placed = combine_freedom(cmds, &p);
+            if let Some((command, params)) = cmds.first() {
+                let editing = if command == "timeline.redefine" { params.get("feature").and_then(Value::as_u64) } else { None };
+                if command == "sheet.flange"
+                    || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange")
+                {
+                    b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
+                    b.flange_faces = flange_faces(&p.after, &b.flange_corners);
+                }
+            }
+            b.report = cmds.iter().zip(&p.replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone());
             Ok(b)
         }
     }
 }
+
+/// The commands whose preview reply a dialog reports on ([`Built::report`]).
+const REPORTS: &[&str] = &["solid.tab_slot"];
 
 /// The tool body of a feature that adds or removes one, built on its own (as a new body): what
 /// its live preview shows, without the boolean. When even the tool fails, the feature's own
@@ -1232,6 +1342,9 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         mirror_meets: None,
         points: Vec::new(),
         placed: None,
+        flange_corners: Vec::new(),
+        flange_faces: Vec::new(),
+        report: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
@@ -1289,6 +1402,9 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         mirror_meets: None,
         points: Vec::new(),
         placed: None,
+        flange_corners: Vec::new(),
+        flange_faces: Vec::new(),
+        report: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
@@ -1319,11 +1435,50 @@ fn as_new_body(cmds: &[(String, Value)]) -> Option<(Vec<(String, Value)>, String
     changed.map(|op| (out, op))
 }
 
-/// A combine being previewed: its operation, its target and its tools.
+/// How free a previewed Combine's placement leaves its tool (#23542): `{"dof": n}`, or `{"error"}`
+/// when its rules can't be met. The Combine is the one the commands make, or the feature they
+/// redefine. `None` without a placement.
+fn combine_freedom(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<Value> {
+    let id = combine_feature(cmds, p)?;
+    Some(match p.model.combine_placement(&p.doc, id)? {
+        Ok(placed) => serde_json::json!({"dof": placed.dof}),
+        Err(e) => serde_json::json!({"error": e.to_string()}),
+    })
+}
+
+/// The Combine feature the previewed commands make, or the one they redefine.
+fn combine_feature(cmds: &[(String, Value)], p: &solidcraft_engine::Preview) -> Option<u64> {
+    cmds.iter().zip(&p.replies).find_map(|((command, params), reply)| match command.as_str() {
+        "solid.combine" => reply.get("feature").and_then(Value::as_u64),
+        "timeline.redefine" => params.get("feature").and_then(Value::as_u64),
+        _ => None,
+    })
+}
+
+/// A combine being previewed: its operation, its target and its tools, and where its placement
+/// moves the tool's copy (a transform of the tool's own coordinates, #23542).
 struct Combine {
     op: String,
     target: String,
     tools: Vec<String>,
+    placed: Option<solidcraft_engine::doc::Mat>,
+}
+
+/// `m` moved by `place`: a placed tool's copy, drawn where it cuts.
+fn placed_mesh(m: &Mesh, place: &solidcraft_engine::doc::Mat) -> Mesh {
+    let mut out = m.clone();
+    for p in &mut out.positions {
+        *p = solidcraft_engine::doc::apply_point(place, *p);
+    }
+    for n in &mut out.normals {
+        *n = solidcraft_engine::doc::apply_vector(place, *n);
+    }
+    for line in &mut out.edges {
+        for p in line.iter_mut() {
+            *p = solidcraft_engine::doc::apply_point(place, *p);
+        }
+    }
+    out
 }
 
 /// The combine the commands make or redefine, if they do.
@@ -1338,6 +1493,7 @@ fn combine_of(cmds: &[(String, Value)]) -> Option<Combine> {
             op: p.get("operation").and_then(Value::as_str).unwrap_or("join").to_string(),
             target: p.get("target").and_then(Value::as_str)?.to_string(),
             tools: solidcraft_engine::params::string_list_or_default(p, "tools"),
+            placed: None,
         })
     })
 }
@@ -1538,7 +1694,10 @@ fn build_scene(
         if !gone && !replaced.contains(&b.name) && !kept_cutter {
             continue;
         }
-        let m = b.mesh();
+        let m = match combine.and_then(|k| k.placed.as_ref()) {
+            Some(place) if tool => std::sync::Arc::new(placed_mesh(&b.mesh(), place)),
+            _ => b.mesh(),
+        };
         // A join's target and tools stay apart under the pointer, as they are picked: hovered,
         // each is outlined by its own shape, not the whole joined body.
         if combine.is_some_and(|k| k.op == "join" && (tool || k.target == b.name)) {
@@ -1611,6 +1770,9 @@ fn build_scene(
         mirror_meets: None,
         points,
         placed: None,
+        flange_corners: Vec::new(),
+        flange_faces: Vec::new(),
+        report: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
@@ -1923,6 +2085,7 @@ mod tests {
             cut_tint: true,
             replaced_ghost: true,
             glass_new: false,
+            wireframe: false,
         }
     }
 
@@ -2090,6 +2253,9 @@ mod tests {
             mirror_meets: None,
             points: Vec::new(),
             placed: None,
+            flange_corners: Vec::new(),
+            flange_faces: Vec::new(),
+            report: None,
             layer: None,
             joints: Vec::new(),
             plugin_view: None,
@@ -2215,6 +2381,71 @@ mod tests {
             pv.apply(1, Ok(layered(7, true, 10.0)));
             assert!(seen.insert(pv.moving_layer().expect("a layer").key));
         }
+    }
+
+    #[test]
+    fn flange_corner_preview_metadata_is_current_only() {
+        let sources = vec![[
+            solidcraft_engine::doc::SheetEdgeName::parse("F7:top(F1:side:l1)|F7:bend.inner(F1:side:l1)").unwrap(),
+            solidcraft_engine::doc::SheetEdgeName::parse("F7:top(F1:side:l2)|F7:bend.inner(F1:side:l2)").unwrap(),
+        ]];
+        let built = || Built { flange_corners: sources.clone(), ..pose() };
+        let mut preview = PreviewState::default();
+        preview.apply(1, Ok(built()));
+        assert_eq!(preview.flange_corners, sources);
+        let (pending, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((2, receiver));
+        preview.poll(2, None);
+        assert!(preview.flange_corners.is_empty(), "changed inputs must not offer old corners");
+        assert!(preview.active, "the last good geometry can stay visible");
+        preview.poll(1, None);
+        assert!(preview.running.is_some(), "the stale worker is still allowed to finish");
+        assert_ne!(preview.shown_key, Some(1), "returning to A must rebuild its discarded metadata");
+        pending.send(Ok(built())).unwrap();
+        preview.poll(1, None);
+        assert!(preview.running.is_none() && preview.flange_corners.is_empty());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((1, receiver));
+        sender.send(Ok(built())).unwrap();
+        preview.poll(1, None);
+        assert_eq!(preview.flange_corners, sources, "the rebuilt A offers its metadata again");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((1, receiver));
+        sender.send(Ok(built())).unwrap();
+        preview.poll(2, None);
+        assert!(preview.flange_corners.is_empty(), "an obsolete result must be discarded");
+        assert_eq!(preview.shown_key, None);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((2, receiver));
+        sender.send(Ok(built())).unwrap();
+        preview.poll(2, None);
+        assert_eq!(preview.flange_corners, sources, "the current successful result offers its corners");
+
+        for (tool, stream) in [(true, None), (false, Some(42))] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            preview.running = Some((1, receiver));
+            preview.running_tool = tool;
+            preview.running_stream_key = stream;
+            sender.send(Ok(built())).unwrap();
+            preview.poll(2, stream);
+            assert!(preview.active, "successful intermediate geometry may still be shown");
+            assert!(preview.flange_corners.is_empty(), "intermediate geometry cannot offer obsolete corners");
+            assert_eq!(preview.shown_key, None, "returning to the intermediate key also needs a rebuild");
+        }
+
+        for failure in [Err("invalid expression".into()), Ok(Built { error: Some("invalid tool".into()), ..built() })] {
+            preview.apply(2, Ok(built()));
+            preview.apply(2, failure);
+            assert!(preview.flange_corners.is_empty(), "a failed preview offers no corners");
+        }
+        preview.apply(2, Ok(built()));
+        preview.clear();
+        assert!(preview.flange_corners.is_empty(), "closing the preview clears its corners");
+        preview.apply(2, Ok(built()));
+        preview.reset();
+        assert!(preview.flange_corners.is_empty(), "another design cannot inherit these corners");
     }
 
     /// The worker completes while the slider is still held or Play keeps advancing.

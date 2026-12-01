@@ -42,6 +42,24 @@ fn out_of_memory_is_reported_before_secondary_validation_errors() {
     assert_eq!(buffer.map(|b| b.size()).map_err(|e| e.to_string()), Ok(wgpu::COPY_BUFFER_ALIGNMENT));
 }
 
+/// Error scopes an early return drops pop last-pushed first, as wgpu requires: a buffer the
+/// device refused between the push and the pop (the GPU cull's `?`) panicked wgpu with
+/// "Mismatched pop_error_scope" and failed a save (#24983).
+#[test]
+fn error_scopes_dropped_by_an_early_return_pop_in_order() {
+    let Ok((_, device, _)) = open_headless(test_env::policy()) else { return };
+    let caller = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let refused = || -> Option<wgpu::Buffer> {
+        let _scopes = error_scopes(&device);
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE;
+        drop(device.create_buffer(&wgpu::BufferDescriptor { label: Some("refused"), size: 16, usage, mapped_at_creation: false }));
+        None
+    };
+    assert!(refused().is_none());
+    let error = popped(caller.pop());
+    assert!(error.is_none(), "the dropped scopes keep the error from the caller's: {error:?}");
+}
+
 /// [`buffer_write`]'s buffer holds what it was given, padded with zeros to whole words as
 /// [`buffer_init`]'s is, in the command buffers submitted after it.
 #[test]
@@ -155,6 +173,53 @@ fn tessellation_without_surfaces_does_not_dispatch() {
 }
 
 #[test]
+fn a_regular_nurbs_patch_keeps_its_normal_with_nearly_parallel_tangents() {
+    let Some(gpu) = gpu() else { return };
+    let mut plan = TessPlan::default();
+    for rise in [5e-7, 1e-24] {
+        let surface = plan.surfaces.len() as u32;
+        plan.surfaces.push(EvalSurface::nurbs(
+            [1, 1],
+            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            [2, 2],
+            vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, rise, 1.0], [2.0, 0.0, rise, 1.0]],
+        ));
+        plan.faces.push(solidcore_tess::FacePlan {
+            face: surface,
+            surface: Some(surface),
+            uv: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
+            ..Default::default()
+        });
+    }
+    let mesh = ok(gpu.evaluate(&plan));
+    assert_eq!(mesh.normals.len(), 6);
+    for normal in mesh.normals {
+        assert!(normal.x.abs() < 1e-5 && (normal.y + 1.0).abs() < 1e-5 && normal.z.abs() < 1e-5, "{normal:?}");
+    }
+}
+
+#[test]
+fn a_regular_boundary_normal_survives_large_inward_spacing() {
+    let Some(gpu) = gpu() else { return };
+    let mut plan = TessPlan::default();
+    for offset in [0.0, 1e6] {
+        let id = plan.surfaces.len() as u32;
+        plan.surfaces.push(EvalSurface::nurbs(
+            [1, 1],
+            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            [2, 2],
+            vec![[offset, 0.0, 0.0, 1.0], [offset + 1.0, 0.0, 0.0, 1.0], [offset, 1.0, 0.0, 1.0], [offset + 1.0, 1.0, 1e6, 1.0]],
+        ));
+        plan.faces.push(solidcore_tess::FacePlan { face: id, surface: Some(id), uv: vec![[0.0, 0.0]], ..Default::default() });
+    }
+    let mesh = ok(gpu.evaluate(&plan));
+    assert_eq!(mesh.normals.len(), 2);
+    for normal in mesh.normals {
+        assert!(normal.x.abs() < 1e-6 && normal.y.abs() < 1e-6 && (normal.z - 1.0).abs() < 1e-6, "{normal:?}");
+    }
+}
+
+#[test]
 fn plan_validation_matches_the_packing_refusals() {
     let plan = TessPlan {
         surfaces: vec![EvalSurface::Plane {
@@ -183,5 +248,35 @@ fn plan_validation_matches_the_packing_refusals() {
             "fixed" => assert!(matches!(check, GpuError::Unsupported(_))),
             _ => assert!(matches!(check, GpuError::Failed(_))),
         }
+    }
+}
+
+/// The window device's request (`window_device_request`) on top of egui-wgpu's stock one: an
+/// adapter that meets the stock limits gets them unchanged, the request never asks for more than
+/// the adapter offers, and the device opens with it.
+#[test]
+fn the_window_device_request_fits_the_adapter_and_opens() {
+    let Ok((adapter, _, _)) = open_headless(test_env::policy()) else { return };
+    let offered = adapter.limits();
+    // egui-wgpu 0.37's own default request for this adapter.
+    let base_limits =
+        if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
+    let stock = wgpu::Limits { max_texture_dimension_2d: 8192, ..base_limits };
+    let base = wgpu::DeviceDescriptor { label: Some("egui wgpu device"), required_limits: stock.clone(), ..Default::default() };
+    let request = window_device_request(&adapter, base);
+    assert!(request.required_limits.check_limits(&offered), "asks for no more than the adapter offers");
+    if stock.check_limits(&offered) {
+        assert_eq!(request.required_limits, stock, "an adapter that meets the stock limits gets them as they are");
+    }
+    assert_eq!(
+        request.required_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES),
+        adapter.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    );
+    assert_eq!(request.required_features.contains(FLOAT_DEPTH_STENCIL), adapter.features().contains(FLOAT_DEPTH_STENCIL));
+    let (device, _) = ok(pollster::block_on(adapter.request_device(&request)));
+    if adapter.features().contains(FLOAT_DEPTH_STENCIL) {
+        let depth = depth_format(&device, true);
+        assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
+        assert!(view::reversed_depth(Some(depth)));
     }
 }

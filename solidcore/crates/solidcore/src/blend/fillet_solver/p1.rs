@@ -115,6 +115,7 @@
 //! tangency-labs/smlib 66b02de passes on (`SER`) are returned (WR-661); upstream drops them.
 //!
 
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_custom_solver::{InitialValues, JacobianLoad, OffsetSurface, SurfaceId};
@@ -143,6 +144,7 @@ use crate::intersect::point_class::ClassGeometry;
 use crate::intersect::point_class::{ClassObject, PointClassType};
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -630,6 +632,16 @@ impl Default for FilletSolverOffsetsData {
 
 // ---- the solver ------------------------------------------------------------------------
 
+/// A sharp edge a rail rolled onto: its support is the edge's pipe, over the fan the parameter
+/// `fan` runs along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolledEdge {
+    /// The edge.
+    pub edge: EdgeId,
+    /// The parameter of the support that runs over the fan between the edge's faces.
+    pub fan: FanParameter,
+}
+
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
 pub struct FilletSolver {
@@ -724,6 +736,9 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
+    /// then names the face beyond it).
+    pub rolled_edges: [Option<RolledEdge>; 2],
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -732,6 +747,26 @@ pub struct FilletSolver {
     /// (`ball_section_at`) is solved, extended past it (as upstream) for every other solve, the
     /// trace's included.
     pub seam_domain: SeamDomain,
+    /// Not upstream (tangency-labs/solidcraft#21940): how the rail ends' feet on a closed base
+    /// are named before the trace ([`RailEndNames`]).
+    pub rail_end_names: RailEndNames,
+}
+
+/// Not upstream (tangency-labs/solidcraft#21940): how [`FilletSolver`]'s rail ends' feet on a
+/// closed base are named before the trace (`c1_collect_points`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RailEndNames {
+    /// On their edge use's trim curve's side of the seam where some lie across it and some do
+    /// not: the ball's contact crosses the seam between the rail's ends.
+    #[default]
+    TrimCurveSide,
+    /// On the base of rail `rail` (0 or 1), in its natural domain: the rails never cross its
+    /// seam, which ends short of them (a closed blend's Join whose side seam ends inside the
+    /// band, `FilletCorner::seam_short_of_rails`); the other base as [`Self::TrimCurveSide`].
+    InDomain {
+        /// The rail whose base's seam ends short of the rails.
+        rail: usize,
+    },
 }
 
 impl FilletSolver {
@@ -769,6 +804,7 @@ impl FilletSolver {
     #[must_use]
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
+            rolled_edges: [None, None],
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
@@ -801,6 +837,7 @@ impl FilletSolver {
             rolled_faces: [None, None],
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
+            rail_end_names: RailEndNames::TrimCurveSide,
             chamfer: None,
             law_corner_pieces: Vec::new(),
         }
@@ -3715,7 +3752,7 @@ pub(crate) fn test_manifold_tangent_rollover_at(
 
     // Test tangency. Note, we're comparing vectors that would be perpendicular when
     // the Faces are tangent.
-    let dot_limit = (PI / 2.0 - tangency_tol_rad).cos(); // [B683]
+    let dot_limit = det::cos(PI / 2.0 - tangency_tol_rad); // [B683]
     if bin_vec2.dot(faceuse_normal).abs() > dot_limit {
         return Ok((false, opposite_normals));
     }
