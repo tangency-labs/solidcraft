@@ -293,7 +293,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         let widest = pairs.iter().map(|p| p.gap).fold(0.0, f64::max);
         // SMLib glues the lamina pairs within the stitch tolerance: just past the widest pair, so
         // each of them glues and nothing farther apart does.
-        let tol = (widest * 1.05).max(current.record().tolerance * 2.0);
+        let tol = (widest * 1.05).max(current.tolerance() * 2.0);
         current = crate::surfaces::stitch_no_worse(&[&current], tol, &TOLERANCE_BOUND_TESTS)?;
     }
     if opts.patch_holes && !report.holes.is_empty() {
@@ -665,7 +665,7 @@ fn plane_of(s: &b::Surface) -> Option<(Vec3, Vec3)> {
 /// along the hole's own edges; a hole whose patch fails keeps why.
 fn patch_holes(body: Body, holes: &mut [Hole]) -> Result<Body> {
     let mut patches = Vec::new();
-    let mut tol = body.record().tolerance;
+    let mut tol = body.tolerance();
     for h in holes.iter_mut() {
         let spec = crate::PatchSpec { continuity: h.continuity, ..crate::PatchSpec::default() };
         match crate::patch_edges_with(&body, &h.edges, &spec) {
@@ -725,7 +725,7 @@ mod tests {
         // Only the four sewn edges carry the gap; the body's tolerance and every other edge's
         // stay SMLib's own.
         let r = fixed.record();
-        assert_eq!(r.tolerance, part.record().tolerance);
+        assert_eq!(r.tolerance, part.tolerance());
         let loose: Vec<f64> = r.edges.iter().map(|e| e.tolerance).filter(|t| *t > 0.01).collect();
         assert_eq!(loose.len(), 4, "{loose:?}");
         assert!(loose.iter().all(|t| *t >= 0.05 && *t <= 0.25), "{loose:?}");

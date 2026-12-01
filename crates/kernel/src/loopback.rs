@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldMesh};
+use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
 use crate::body::Body;
 
@@ -53,19 +53,31 @@ pub fn hold(body: Body) -> Body {
     if body.is_mesh() || body.held_body().is_some() || body.record.lazy().is_some() || body.record().faces.is_empty() {
         return body;
     }
-    // Its size, history, face sources and measured values stay the body's own, so the held body
-    // measures and names as the body does. Its forms and meshes do not: they are made of its
-    // record, so the held body makes its own from its record once read, counted.
+    // Its size, face sources and measured values stay the body's own, so the held body measures
+    // and names as the body does. Its forms and meshes do not: they are made of its record, so
+    // the held body makes its own from its record once read, counted. Its history is the one the
+    // kernel gives in its own ids, renumbered by the router as another kernel's would be.
     let form = Loopback { body: body.clone() };
-    Body {
+    let mut held = Body {
         record: crate::body::RecordCell::Held(Arc::new(crate::held::HeldCell::new(Arc::new(form)))),
         smlib: Arc::default(),
         ops: Arc::default(),
         outline: Arc::default(),
         meshes: None,
         display_of: None,
+        history: None,
         ..body
-    }
+    };
+    // The operands were solidcore's or the loopback's, numbered by their record indices.
+    held.history = match held.kernel_history(None) {
+        None => None,
+        Some(Ok(h)) => Some(Arc::new(h)),
+        Some(Err(e)) => {
+            log::error!("loopback: the history of a held body does not renumber ({e}); it has none");
+            None
+        }
+    };
+    held
 }
 
 /// A body the loopback kernel holds: solidcore's body, which answers in the record's own
@@ -86,6 +98,10 @@ impl HeldBody for Loopback {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn tolerance(&self) -> Option<f64> {
+        Some(self.body.tolerance())
     }
 
     fn counts(&self) -> Option<(usize, usize)> {
@@ -109,10 +125,82 @@ impl HeldBody for Loopback {
         Some(Ok(crate::topology::of_record(self.body.record())))
     }
 
+    fn history(&self) -> Option<Result<solidcraft_kernel_api::HeldHistory, BackendError>> {
+        let h = self.body.history()?;
+        Some(Ok(solidcraft_kernel_api::HeldHistory {
+            operands: h.operands,
+            faces: h.faces.iter().cloned().zip(0u64..).map(|(f, id)| (id, f)).collect(),
+            edges: h.edges.iter().zip(0u64..).map(|(e, id)| (id, e.origins.clone())).collect(),
+        }))
+    }
+
+    fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
+        // Its ids are its record's indices (its topology is its record's).
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        Some(Ok(match crate::surface_kind::face_surface(&self.body, face) {
+            Some(s) => crate::surface_kind::to_held(s),
+            None => crate::surface_kind::held_label(&self.body, face),
+        }))
+    }
+
+    fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
+        let point = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_point(v));
+        Some(point.map(|p| [p.x, p.y, p.z]).ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
+    fn face_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let arr = |v: solidcore_record::Vec3| [v.x, v.y, v.z];
+        Some(Ok(self.body.planar_face(face).map(|p| HeldPlane { origin: arr(p.origin), x: arr(p.x), y: arr(p.y) })))
+    }
+
+    fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        let curve = usize::try_from(edge).ok().and_then(|e| self.body.edge_curve(e));
+        Some(
+            curve.map(|c| Box::new(LoopbackCurve(c)) as Box<dyn HeldCurve>).ok_or_else(|| BackendError::Invalid(format!("no curve for edge {edge}"))),
+        )
+    }
+
+    fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(edge).ok().and_then(|e| self.body.edge_tolerance(e));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no edge {edge}"))))
+    }
+
+    fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
+        let t = usize::try_from(vertex).ok().and_then(|v| self.body.vertex_tolerance(v));
+        Some(t.ok_or_else(|| BackendError::Invalid(format!("no vertex {vertex}"))))
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
         None
+    }
+}
+
+/// An edge curve of the loopback's body: solidcore's, in the record's own parameter.
+#[derive(Debug)]
+struct LoopbackCurve(crate::EdgeCurve);
+
+impl HeldCurve for LoopbackCurve {
+    fn interval(&self) -> [f64; 2] {
+        self.0.interval()
+    }
+
+    fn point(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.point(t).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+        self.0.tangent(t).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
+        self.0.kind().to_held()
     }
 }
 

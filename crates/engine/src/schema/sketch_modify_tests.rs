@@ -69,19 +69,27 @@ fn schemas_and_the_key_check_agree() {
         &[
             "alignment",
             "alignment2",
+            "copy_at_end1",
+            "copy_at_end2",
             "count",
             "count2",
             "dir",
             "dir2",
             "direction",
             "direction2",
+            "distance1",
+            "distance2",
             "entities",
+            "extent1",
+            "extent2",
             "pattern",
             "reversed",
             "reversed2",
             "sketch",
             "spacing",
             "spacing2",
+            "spacing_list1",
+            "spacing_list2",
         ],
     );
 }
@@ -517,6 +525,14 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"entities": ["c1"], "count": 3, "spacing": 5, "dir": [1, 0], "dir2": [0, 1], "count2": 2}), true),
             (json!({"pattern": "pat1"}), true),
             (json!({"entities": ["c1"], "count": 3}), false),
+            // #23878: a direction set by its extent or a spacing list needs no spacing.
+            (json!({"entities": ["c1"], "count": 5, "distance1": "count_extent", "extent1": 80}), true),
+            (json!({"entities": ["c1"], "spacing": "30 mm", "distance1": "spacing_extent", "extent1": "w", "copy_at_end1": true}), true),
+            (json!({"entities": ["c1"], "count": 5, "distance1": "count_list", "spacing_list1": [10, "20 mm"]}), true),
+            (json!({"entities": ["c1"], "count": 3, "spacing": 5, "count2": 2, "distance2": "count_extent", "extent2": "40 mm"}), true),
+            (json!({"entities": ["c1"], "count": 5, "distance1": "count_extent"}), false),
+            (json!({"entities": ["c1"], "count": 5, "spacing": 5, "distance2": "bogus"}), false),
+            (json!({"entities": ["c1"], "count": 5, "spacing": 5, "extent1": [80]}), false),
         ],
     );
 }
