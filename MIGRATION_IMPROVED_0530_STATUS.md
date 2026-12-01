@@ -234,11 +234,13 @@ For this fixture the parser must receive the matching `sch_100040.sch_txt` catal
 
 Changed files for this step:
 - `Cargo.toml` — pinned parser dependency
+- `deny.toml` — allowlist only the pinned parser Git source
 - `Cargo.lock` — locked exact Git revision
 - `crates/io/Cargo.toml` — IO dependency
 - `crates/io/src/lib.rs` — public module
 - `crates/io/src/parasolid.rs` — source inspection, parsing, summary API and optional real-fixture test
 - `scripts/parasolid-preflight.ps1` — Windows local-fixture preflight
+- `.github/workflows/parasolid-preflight.yml` — branch-scoped IO compile/test workflow
 
 ### Remaining direct-import work
 
@@ -248,6 +250,14 @@ Changed files for this step:
 4. Validate every generated `Brep` using the native record validator and kernel admission checks; fail closed on unsupported surfaces/curves.
 5. Add GUI open → Measure cylinder → Save `.sc` → close → reopen → Measure tests on Windows x64.
 6. Enable `.x_t` / `.x_b` in the File → Open filter only after those tests pass.
+
+To run the opt-in local test from the repository root on Windows, use:
+```powershell
+.\scripts\parasolid-preflight.ps1 -XtPath "D:\CAD\TOOLS TEST-1.x_t"
+```
+The script searches common SOLIDWORKS installation folders for `sch_100040.sch_txt`; pass `-SchemaCatalogPath` when the catalog is in a custom location. It does not upload the X_T or catalog.
+
+The branch-scoped workflow file has been added, but GitHub currently reports no workflow run for this branch. No compiler/test result is claimed.
 
 The previous OCCT/CADIR experiment remains reference material only. Its real fixture was not fully imported (38/38 body coverage was not reached), and the 224 MiB / 20-second target is still unverified.
 
