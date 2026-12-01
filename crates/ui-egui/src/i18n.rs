@@ -154,18 +154,133 @@ pub trait LocaleNames {
     fn dynamic(self, text: &str) -> String;
 }
 
+/// Auto-generated feature name prefixes (`FeatureKind::base_name`) mapped to their catalog message id.
+const FEATURE_NAME_KEYS: &[(&str, &str)] = &[
+    ("Extrude", "ui.extrude"),
+    ("Revolve", "ui.revolve"),
+    ("Fillet", "ui.fillet"),
+    ("Chamfer", "ui.chamfer"),
+    ("Dogbone", "cmd.solid_dogbone"),
+    ("Box", "ui.box"),
+    ("Cylinder", "ui.cylinder"),
+    ("Sphere", "ui.sphere"),
+    ("Torus", "ui.torus"),
+    ("Cone", "ui.cone"),
+    ("Combine", "ui.combine"),
+    ("FingerJoint", "cmd.solid.finger_joint"),
+    ("RectangularPattern", "ui.rectangular_pattern"),
+    ("PathPattern", "ui.pattern_on_path"),
+    ("CircularPattern", "ui.circular_pattern"),
+    ("Mirror", "ui.mirror"),
+    ("Plane", "ui.plane"),
+    ("Hole", "ui.hole"),
+    ("Thread", "ui.thread"),
+    ("Loft", "ui.loft"),
+    ("Sweep", "ui.sweep"),
+    ("Shell", "ui.shell"),
+    ("Dome", "cmd.solid_dome"),
+    ("Split", "ui.split_body"),
+    ("SplitFace", "cmd.solid_split_face"),
+    ("Axis", "ui.axis"),
+    ("Point", "ui.point"),
+    ("Move", "ui.move"),
+    ("Scale", "ui.scale"),
+    ("OffsetFace", "cmd.solid_offset_face"),
+    ("TransformFace", "cmd.solid_transform_face"),
+    ("DeleteFace", "cmd.face_delete"),
+    ("OffsetSurface", "cmd.surface_offset"),
+    ("Midsurface", "cmd.surface_midsurface"),
+    ("BoundingSolid", "cmd.solid_bounding_solid"),
+    ("Pipe", "ui.pipe"),
+    ("EndCap", "cmd.frame_end_cap"),
+    ("Rotate", "cmd.frame_rotate_member"),
+    ("Gusset", "cmd.frame.gusset"),
+    ("Member", "ui.rotate_member.member"),
+    ("Cope", "cmd.frame_cope"),
+    ("MountingPlate", "cmd.frame.plate"),
+    ("Emboss", "cmd.solid_emboss"),
+    ("Boss", "cmd.plastic_boss"),
+    ("Lip", "cmd.plastic_lip"),
+    ("Groove", "Groove"),
+    ("SnapFit", "cmd.plastic_snap_fit"),
+    ("Rest", "cmd.plastic_rest"),
+    ("BoundaryFill", "cmd.solid_boundary_fill"),
+    ("CornerJoin", "cmd.sheet.corner_join"),
+    ("Hem", "cmd.sheet_hem"),
+    ("Perforate", "cmd.sheet_perforate"),
+    ("Fold", "cmd.sheet_fold"),
+    ("PathFlange", "cmd.sheet_path_flange"),
+    ("Tab", "cmd.sheet_tab"),
+    ("Bead", "cmd.sheet_bead"),
+    ("Unfold", "cmd.sheet_unfold"),
+    ("Refold", "cmd.sheet_refold"),
+    ("ConvertToSheetMetal", "cmd.sheet_convert"),
+    ("RecognizeSheetMetal", "cmd.sheet_recognize"),
+    ("Coil", "ui.coil"),
+    ("CellGrid", "cmd.solid_cell_grid"),
+    ("TabSlot", "cmd.solid_tab_slot"),
+    ("Shaft Spline", "cmd.shaft_spline_insert"),
+    ("Rib", "cmd.solid_rib"),
+    ("Web", "cmd.solid_web"),
+    ("ReplaceFace", "cmd.solid_replace_face"),
+    ("Align", "ui.feature_kind.align"),
+    ("Remove", "cmd.solid_remove"),
+    ("Patch", "cmd.surface_patch"),
+    ("SurfaceExtrude", "cmd.surface_extrude"),
+    ("SurfaceRevolve", "cmd.surface_revolve"),
+    ("SurfaceSweep", "cmd.surface_sweep"),
+    ("SurfaceLoft", "cmd.surface_loft"),
+    ("Blend", "cmd.surface_blend"),
+    ("Boundary", "Boundary"),
+    ("Match", "cmd.surface_match"),
+    ("Fair", "cmd.surface_fair"),
+    ("Morph", "cmd.surface.morph"),
+    ("Stitch", "cmd.surface_stitch"),
+    ("Thicken", "cmd.surface_thicken"),
+    ("Trim", "ui.trim"),
+    ("SurfaceFillet", "cmd.surface_fillet"),
+    ("SurfaceChamfer", "cmd.surface_chamfer"),
+    ("Extend", "ui.extend"),
+    ("RuledSurface", "cmd.surface_ruled"),
+    ("Unstitch", "cmd.surface_unstitch"),
+    ("ReverseNormal", "cmd.surface_reverse_normal"),
+    ("Untrim", "cmd.surface_untrim"),
+    ("Import", "ui.feature_kind.import"),
+    ("Mesh", "ui.feature_kind.mesh_import"),
+    ("ConvertMesh", "cmd.mesh_convert"),
+    ("ReduceMesh", "cmd.mesh_reduce"),
+    ("Repair", "ui.feature_kind.repair"),
+    ("CapturePosition", "cmd.component_capture_position"),
+    ("BodyTransfer", "ui.feature_kind.body_transfer"),
+    ("Unknown", "ui.material_review.unknown"),
+];
+
+/// Split an auto-generated `<Prefix><digits>` name into its English prefix and trailing number.
+fn split_numbered_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let number = text.strip_prefix(prefix)?;
+    (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(number)
+}
+
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
-/// `Component3`), translated.
+/// `Component3`, `Extrude1`, `Chamfer1`, …), translated.
 fn default_name(locale: Locale, text: &str) -> Option<String> {
     if text == "Untitled" {
         return Some(tr!(locale, "ui.untitled").to_string());
     }
     for (prefix, id) in [("Sketch", "browser.sketch_name"), ("Body", "browser.body_name"), ("Component", "browser.component_name")] {
-        if let Some(number) = text.strip_prefix(prefix)
-            && !number.is_empty()
-            && number.chars().all(|c| c.is_ascii_digit())
-        {
+        if let Some(number) = split_numbered_prefix(text, prefix) {
             return Some(locale.format(id, &[("number", number)]));
+        }
+    }
+    if matches!(locale.catalog().id, "en" | "en-GB") {
+        return None;
+    }
+    for (prefix, id) in FEATURE_NAME_KEYS {
+        if let Some(number) = split_numbered_prefix(text, prefix)
+            && let Some(translated) = locale.reading(id)
+        {
+            let sep = if locale.reading("browser.sketch_name").is_some_and(|template| template.contains(" {number}")) { " " } else { "" };
+            return Some(solidcraft_ui_text::bidi::visual(&format!("{translated}{sep}{number}")).into_owned());
         }
     }
     None
@@ -1706,6 +1821,60 @@ mod tests {
         assert_eq!(fr.dynamic("Parameters (5)"), "Paramètres (5)");
         assert_eq!(fr.dynamic("4 degrees of freedom"), "4 degrés de liberté");
         assert_eq!(fr.dynamic("Sketch of bracket"), "Sketch of bracket");
+    }
+
+    #[test]
+    fn default_feature_names_localize_across_locales_while_custom_names_stay_verbatim() {
+        install();
+        let fr = Locale::for_language("fr");
+        for (raw, want) in [
+            ("Sketch1", "Esquisse1"),
+            ("Extrude1", "Extrusion1"),
+            ("Chamfer1", "Chanfrein1"),
+            ("Chamfer2", "Chanfrein2"),
+            ("Fillet1", "Congé1"),
+            ("Revolve1", "Révolution1"),
+            ("Hole1", "Perçage1"),
+            ("Box1", "Boîte1"),
+            ("Cylinder1", "Cylindre1"),
+            ("Sphere1", "Sphère1"),
+            ("RectangularPattern1", "Répétition rectangulaire1"),
+            ("Mirror1", "Symétrie1"),
+            ("Plane1", "Plan1"),
+        ] {
+            assert_eq!(fr.given_name(raw), want, "fr: {raw}");
+        }
+        // User-renamed features (without the auto-generated `<Prefix><digits>` pattern) stay verbatim.
+        for custom in ["CustomBox", "Boss", "Fillet", "Extrude 1", "Chamfer_top", "Sketch of bracket"] {
+            assert_eq!(fr.given_name(custom), custom, "fr custom: {custom}");
+        }
+        // German separates default numbers with a space, matching `browser.sketch_name`.
+        let de = Locale::for_language("de");
+        assert_eq!(de.given_name("Extrude1"), "Extrudieren 1");
+        assert_eq!(de.given_name("Chamfer2"), "Abschrägung 2");
+        // Japanese and RTL locales format default feature names cleanly.
+        assert_eq!(Locale::for_language("ja").given_name("Extrude1"), "押し出し1");
+        assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1 بثق");
+        assert_eq!(Locale::for_language("he").given_name("Extrude1"), "1שליפה");
+        // English preserves raw default names verbatim.
+        for en_id in ["en", "en-GB"] {
+            let en = Locale::for_language(en_id);
+            for raw in ["Sketch1", "Extrude1", "Chamfer1", "CapturePosition1"] {
+                assert_eq!(en.given_name(raw), raw, "{en_id}: {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn feature_name_keys_exist_in_english_and_french_without_placeholders() {
+        install();
+        let english = ENGLISH.messages();
+        let french = FRENCH.messages();
+        for (prefix, id) in FEATURE_NAME_KEYS {
+            let text = english.get(*id).unwrap_or_else(|| panic!("missing English key {id} for {prefix}"));
+            assert!(!text.contains('{'), "unexpected placeholder in {id}: {text}");
+            assert!(french.contains_key(*id), "missing French key {id} for {prefix}");
+        }
     }
 
     #[test]
