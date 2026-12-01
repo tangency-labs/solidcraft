@@ -1,12 +1,21 @@
 //! Coordinate frames and borrowed profile geometry for interchange.
 
-use super::mesh::Mesh;
-use super::triangulate::triangulate;
+use super::mesh::{Mesh, Refusal};
 use crate::geom::extent3d::Extent3d;
 use crate::math::det;
 use crate::{Transform, Vec3};
 
-pub use crate::eval::agreement::signed_area;
+/// Signed polygon area, computed about a source corner to avoid cancelling world-scale products.
+pub fn signed_area(points: &[[f64; 2]]) -> f64 {
+    let Some(&origin) = points.first() else {
+        return 0.;
+    };
+    let local: Vec<_> = points
+        .iter()
+        .map(|p| [p[0] - origin[0], p[1] - origin[1]])
+        .collect();
+    crate::eval::agreement::signed_area(&local)
+}
 
 /// Opposite corners of the axis-aligned bounding box, in source coordinates.
 pub type Bounds = ([f64; 3], [f64; 3]);
@@ -160,10 +169,38 @@ impl ProfileExtrusion<'_> {
     }
 
     /// The solid as a closed triangle mesh in parent coordinates, its faces looking outwards.
-    pub fn to_mesh(&self) -> Mesh {
-        let (points, caps) = triangulate(self.profile, self.holes);
+    /// Refuses invalid rings, placements or sweeps instead of returning walls without their caps.
+    pub fn to_mesh(&self) -> Result<Mesh, Refusal> {
+        let mut rings = Vec::new();
+        for source in std::iter::once(self.profile).chain(self.holes.iter().map(Vec::as_slice)) {
+            if !source.iter().flatten().all(|x| x.is_finite()) {
+                return Err(Refusal::Invalid);
+            }
+            let mut ring = source.to_vec();
+            ring.dedup();
+            if ring.len() > 1 && ring.first() == ring.last() {
+                ring.pop();
+            }
+            if ring.len() < 3 {
+                return Err(Refusal::Invalid);
+            }
+            rings.push(ring);
+        }
+        let mut points = Vec::new();
+        let mut loops = Vec::new();
+        for ring in &rings {
+            let start = points.len();
+            points.extend_from_slice(ring);
+            loops.push(start..points.len());
+        }
+        let caps = crate::mesh_reconstruction::cap::triangulate(&points, &loops)
+            .ok_or(Refusal::Invalid)?;
         let [dx, dy, dz] = self.sweep_vector();
-        let n = points.len() as u32;
+        if !self.depth_mm.is_finite() || self.depth_mm <= 0. || !dz.is_finite() || dz == 0. {
+            return Err(Refusal::Invalid);
+        }
+        let n = u32::try_from(points.len()).map_err(|_| Refusal::Limit)?;
+        n.checked_mul(2).ok_or(Refusal::Limit)?;
         let matrix = self.placement.transform();
         let place = |p: [f64; 3]| matrix.transform_point(p.into()).to_array();
         let mut positions: Vec<[f64; 3]> = points.iter().map(|&[x, y]| place([x, y, 0.])).collect();
@@ -184,9 +221,7 @@ impl ProfileExtrusion<'_> {
         // Walls: the outer ring runs counter-clockwise, holes clockwise, so one rule turns every
         // wall outwards.
         let mut start = 0u32;
-        let holes = self.holes.iter().filter(|h| h.len() >= 3);
-        let rings = std::iter::once(self.profile).chain(holes.map(Vec::as_slice));
-        for (index, ring) in rings.enumerate() {
+        for (index, ring) in rings.iter().enumerate() {
             let count = ring.len() as u32;
             let outward = (index == 0) == (signed_area(ring) > 0.0);
             for k in 0..count {
@@ -200,13 +235,66 @@ impl ProfileExtrusion<'_> {
             }
             start += count;
         }
-        Mesh::new(positions, triangles)
+        let mesh = Mesh::new(positions, triangles);
+        if !mesh.positions().iter().flatten().all(|x| x.is_finite())
+            || !super::mend::shown_closed(&mesh)
+        {
+            return Err(Refusal::Invalid);
+        }
+        Ok(mesh)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translated_profiles_keep_their_area_and_outward_caps() {
+        let placement = Placement::default();
+        for offset in [0., 100_000_000., 1_073_741_824.] {
+            let profile = [
+                [offset, offset],
+                [offset, offset + 1.],
+                [offset + 1., offset + 1.],
+                [offset + 1., offset],
+            ];
+            assert_eq!(signed_area(&profile), -1.);
+            let extrusion = ProfileExtrusion {
+                profile: &profile,
+                holes: &[],
+                analytic_rings: &[],
+                depth_mm: 2.,
+                direction: [0., 0., 1.],
+                placement: &placement,
+            };
+            assert_eq!(extrusion.volume_mm3(), 2.);
+            let mesh = extrusion.to_mesh().unwrap();
+            assert!(super::super::mend::shown_closed(&mesh));
+            assert!((mesh.volume_mm3() - 2.).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn sweep_caps_keep_long_thin_and_collinear_boundaries() {
+        let placement = Placement::default();
+        for profile in [
+            vec![[0., 0.], [20_000_000., 0.], [20_000_000., 0.01], [0., 0.01]],
+            vec![[0., 0.], [0.005, 0.], [10., 0.], [10., 1.], [0., 1.]],
+        ] {
+            let extrusion = ProfileExtrusion {
+                profile: &profile,
+                holes: &[],
+                analytic_rings: &[],
+                depth_mm: 1.,
+                direction: [0., 0., 1.],
+                placement: &placement,
+            };
+            let mesh = extrusion.to_mesh().unwrap();
+            assert!(super::super::mend::shown_closed(&mesh), "{profile:?}");
+            assert!((mesh.volume_mm3() - extrusion.volume_mm3()).abs() < 1e-8);
+        }
+    }
 
     #[test]
     fn placement_composes_and_transforms() {
@@ -282,7 +370,7 @@ mod tests {
             };
             let expected = (400.0 * 100.0 + 100.0 * 200.0 - 40.0 * 40.0) * 50.0;
             assert!((extrusion.volume_mm3() - expected).abs() < 1e-6);
-            let mesh = extrusion.to_mesh();
+            let mesh = extrusion.to_mesh().unwrap();
             assert!(mesh.is_closed());
             assert!(
                 (mesh.volume_mm3() - expected).abs() < 1e-6,

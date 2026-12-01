@@ -16,7 +16,7 @@ use self::geometry::{
     ring_at_sharpest_corner, segment_length, MeshPlane, PlanarVector,
 };
 
-mod cap;
+pub(crate) mod cap;
 mod crossed;
 mod curves;
 mod faceted;

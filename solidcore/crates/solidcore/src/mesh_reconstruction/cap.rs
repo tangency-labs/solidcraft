@@ -10,7 +10,7 @@ use std::collections::HashMap;
 type Cdt = ConstrainedDelaunayTriangulation<Point2<f64>>;
 
 /// Fill closed loops without adding boundary or interior vertices; crossing constraints are refused.
-pub(super) fn triangulate(
+pub(crate) fn triangulate(
     boundary: &[[f64; 2]],
     loops: &[std::ops::Range<usize>],
 ) -> Option<Vec<[u32; 3]>> {

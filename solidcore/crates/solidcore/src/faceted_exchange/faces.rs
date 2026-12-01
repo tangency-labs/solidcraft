@@ -126,11 +126,11 @@ fn outline(
         if ring.len() < 3 {
             return None;
         }
-        let turn = area_vector(points, &ring)?.dot(normal);
-        let own = ring
+        let own: Vec<u32> = ring
             .into_iter()
             .map(|k| source.get(&k).copied())
             .collect::<Option<_>>()?;
+        let turn = area_vector(points, &own)?.dot(normal);
         if turn > 0. {
             if outer.replace(own).is_some() {
                 return None;
@@ -209,7 +209,7 @@ pub fn flat_faces(positions: &[[f64; 3]], triangles: &[Tri], precision: f64) -> 
         }
         let to_id = |k| u32::try_from(k).map_err(|_| FaceRefusal::Capacity);
         let joined = [to_id(a)?, to_id(b)?, to_id(c)?];
-        let xyz = corners(&points, joined)
+        let xyz = corners(&points, source)
             .ok_or(FaceRefusal::Topology)?
             .map(Vec3::from);
         let [a, b, c] = xyz;
@@ -289,6 +289,22 @@ pub fn flat_faces(positions: &[[f64; 3]], triangles: &[Tri], precision: f64) -> 
             continue;
         };
         let merge = |group: &[(usize, &Facet)]| {
+            let (_, first) = group.first()?;
+            let mut plane = Plane {
+                origin: first.points[0],
+                way: Vec3::ZERO,
+                area: 0.,
+                middle: Vec3::ZERO,
+            };
+            for (_, face) in group {
+                plane.add(face);
+            }
+            if !group
+                .iter()
+                .all(|(_, face)| face.points.iter().all(|&p| plane.off(p).abs() <= flat))
+            {
+                return None;
+            }
             let ids: HashSet<_> = group.iter().map(|(i, _)| *i).collect();
             let faces: Vec<_> = group.iter().map(|(_, f)| *f).collect();
             let p = outline(
@@ -343,4 +359,21 @@ pub fn flat_faces(positions: &[[f64; 3]], triangles: &[Tri], precision: f64) -> 
         points: kept,
         polygons,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_corners_not_connectivity_representatives_define_planarity() {
+        let mut points: Vec<_> = (0..=13).map(|k| [0., 0., f64::from(k) * 0.08]).collect();
+        points.extend([[10., 0., 0.], [10., 10., 0.], [0., 10., 0.]]);
+        let mut triangles: Vec<_> = (0..13).map(|k| [k; 3]).collect();
+        triangles.extend([[13, 14, 15], [13, 15, 16]]);
+        let faces = flat_faces(&points, &triangles, 1.).unwrap();
+        assert_eq!(faces.polygons.len(), 2, "{faces:?}");
+        assert!(faces.all_triangles());
+        assert!(faces.points.contains(&[0., 0., 1.04]));
+    }
 }

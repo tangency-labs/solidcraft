@@ -30,9 +30,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::difference;
-use super::geometry::Bounds;
+use super::geometry::{bounds_of, Bounds};
 use super::mesh::{Mesh, Refusal};
-use crate::geom::certified::next_up;
+use crate::geom::certified::{next_down, next_up};
 use crate::math::det;
 use crate::mesh_reduce::volume::winding_number;
 use crate::Vec3;
@@ -70,15 +70,6 @@ fn cross(u: V3, v: V3) -> V3 {
 /// `f` of the matching coordinates of `a` and `b`.
 fn zip_with<A: Copy, B: Copy, T>(a: [A; 3], b: [B; 3], f: impl Fn(A, B) -> T) -> [T; 3] {
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
-}
-
-/// The triangle's corners, starting at its corner `k`.
-fn rotated(t: [u32; 3], k: usize) -> [u32; 3] {
-    match k {
-        0 => t,
-        1 => [t[1], t[2], t[0]],
-        _ => [t[2], t[0], t[1]],
-    }
 }
 
 /// The item at `at` taken out, the last one put in its place.
@@ -582,8 +573,15 @@ fn apart(points: &[V3], triangles: &[[u32; 3]], of: impl Fn(usize) -> u32) -> Me
             *slot = *new
                 .entry(root(&mut group, index * 3 + at))
                 .or_insert_with(|| {
+                    let mut upwards = true;
                     while !taken.insert(p.map(|x| (x + 0.0).to_bits())) {
-                        p[0] = next_up(p[0]);
+                        let next = next_up(p[0]);
+                        if upwards && next.is_finite() {
+                            p[0] = next;
+                        } else {
+                            upwards = false;
+                            p[0] = next_down(p[0]);
+                        }
                     }
                     out.positions.push(p);
                     out.positions.len() as u32 - 1
@@ -618,11 +616,11 @@ fn unite(group: &mut [usize], a: usize, b: usize) {
     }
 }
 
-/// Split the triangles whose open edge another open corner lies on, so that faces meeting
-/// part way along an edge share whole edges. Returns whether anything was split.
+/// Split triangles where an open corner lies part way along an unpaired edge. A contact
+/// edge can have three uses until its fourth use is split into matching segments.
 fn split_at_corners(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) -> bool {
     let uses = uses(triangles);
-    let open = |a: u32, b: u32| uses.get(&key(a, b)).is_some_and(|n| *n == 1);
+    let unpaired = |a: u32, b: u32| uses.get(&key(a, b)).is_some_and(|n| *n % 2 == 1);
     let mut corners: Vec<u32> = uses
         .iter()
         .filter(|(_, n)| **n == 1)
@@ -658,7 +656,7 @@ fn split_at_corners(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec
             continue;
         };
         for (a, b, c) in [(t0, t1, t2), (t1, t2, t0), (t2, t0, t1)] {
-            if !open(a, b) {
+            if !unpaired(a, b) {
                 continue;
             }
             let (Some(&pa), Some(&pb)) = (points.get(a as usize), points.get(b as usize)) else {
@@ -747,12 +745,12 @@ fn split_at_corners(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec
 /// round three corners. A shell written as closed with one facet left out is closed again.
 /// Returns whether any was filled.
 fn fill_triangles(triangles: &mut Vec<[u32; 3]>) -> bool {
-    let uses = uses(triangles);
+    let edge_uses = uses(triangles);
     // Each open edge as the face that is missing would run along it: against the one there.
     let mut onward: HashMap<u32, Vec<u32>> = HashMap::new();
     for t in &*triangles {
         for (a, b) in sides(*t) {
-            if uses.get(&key(a, b)) == Some(&1) {
+            if edge_uses.get(&key(a, b)) == Some(&1) {
                 onward.entry(b).or_default().push(a);
             }
         }
@@ -763,7 +761,8 @@ fn fill_triangles(triangles: &mut Vec<[u32; 3]>) -> bool {
     let runs = |from: u32, to: u32| onward.get(&from).is_some_and(|ends| ends.contains(&to));
     let mut starts: Vec<u32> = onward.keys().copied().collect();
     starts.sort_unstable();
-    let mut filled = false;
+    let known: HashSet<_> = triangles.iter().copied().map(sorted).collect();
+    let mut candidates = Vec::new();
     for u in starts {
         for v in onward
             .get(&u)
@@ -779,20 +778,74 @@ fn fill_triangles(triangles: &mut Vec<[u32; 3]>) -> bool {
                 .copied()
                 .filter(|w| *w > u && *w != v)
             {
-                if runs(w, u) {
-                    triangles.push([u, v, w]);
-                    filled = true;
+                if runs(w, u) && !known.contains(&sorted([u, v, w])) {
+                    candidates.push([u, v, w]);
                 }
             }
         }
     }
-    filled
+    let demand = uses(&candidates);
+    let before = triangles.len();
+    triangles.extend(candidates.into_iter().filter(|t| {
+        sides(*t)
+            .iter()
+            .all(|&(a, b)| demand.get(&key(a, b)) == Some(&1))
+    }));
+    triangles.len() != before
 }
 
-/// Corners of open edges that lie within [`ON_EDGE`] of each other made one corner, and the
-/// triangles that leaves without area taken out. Returns whether any were.
+/// Join nearby ends of opposed open edges, without collapsing an existing edge.
+/// Returns whether any corners were joined.
 fn weld_open(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) -> bool {
     let uses = uses(triangles);
+    let mut adjacent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(a, b) in uses.keys() {
+        adjacent.entry(a).or_default().push(b);
+        adjacent.entry(b).or_default().push(a);
+    }
+    let mut boundary: HashMap<u32, Vec<(u32, bool)>> = HashMap::new();
+    for &t in &*triangles {
+        for (a, b) in sides(t) {
+            if uses.get(&key(a, b)) == Some(&1) {
+                boundary.entry(a).or_default().push((b, true));
+                boundary.entry(b).or_default().push((a, false));
+            }
+        }
+    }
+    let seam = |a: u32, b: u32| {
+        let (Some(&p), Some(&q)) = (points.get(a as usize), points.get(b as usize)) else {
+            return false;
+        };
+        boundary
+            .get(&a)
+            .into_iter()
+            .flatten()
+            .any(|&(end_a, forward)| {
+                boundary
+                    .get(&b)
+                    .into_iter()
+                    .flatten()
+                    .any(|&(end_b, other_way)| {
+                        let (Some(&end_a), Some(&end_b)) =
+                            (points.get(end_a as usize), points.get(end_b as usize))
+                        else {
+                            return false;
+                        };
+                        let (u, v) = (Vec3::from(end_a) - p.into(), Vec3::from(end_b) - q.into());
+                        let (a, b) = (u.length(), v.length());
+                        if forward == other_way
+                            || !a.is_finite()
+                            || !b.is_finite()
+                            || a <= ON_EDGE
+                            || b <= ON_EDGE
+                        {
+                            return false;
+                        }
+                        let (u, v) = (u / a, v / b);
+                        u.dot(v) > 0. && u.cross(v).length() * a.min(b) <= ON_EDGE
+                    })
+            })
+    };
     let mut open: Vec<u32> = uses
         .iter()
         .filter(|(_, n)| **n == 1)
@@ -817,6 +870,14 @@ fn weld_open(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) 
                         cell[2].saturating_add(dz),
                     ];
                     for other in cells.get(&near).into_iter().flatten() {
+                        let collapses = adjacent
+                            .get(&corner)
+                            .into_iter()
+                            .flatten()
+                            .any(|next| one.get(next).unwrap_or(next) == other);
+                        if collapses || !seam(corner, *other) {
+                            continue;
+                        }
                         let Some(&q) = points.get(*other as usize) else {
                             continue;
                         };
@@ -868,22 +929,9 @@ fn mend(points: &[V3], triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) {
             break;
         }
     }
-    let before = triangles.len();
     if fill_triangles(triangles) {
         let owner = part.last().copied().unwrap_or(0);
         part.resize(triangles.len(), owner);
-        // A facet that would lie on another closes nothing.
-        let mut seen: HashSet<[u32; 3]> =
-            triangles.iter().take(before).map(|t| sorted(*t)).collect();
-        let mut at = before;
-        while let Some(&t) = triangles.get(at) {
-            if seen.insert(sorted(t)) {
-                at += 1;
-            } else {
-                swap_out(triangles, at);
-                swap_out(part, at);
-            }
-        }
     }
 }
 
@@ -1035,7 +1083,12 @@ fn minus(piece: Vec<Corner>, triangle: &[[f64; 2]; 3]) -> Vec<Vec<Corner>> {
 /// What [`settle`] does for faces with the same outline, for any that overlap. The pieces
 /// meet their neighbours part way along edges, which [`mend`] puts right after. Returns
 /// whether anything was cut.
-fn flatten(points: &mut Vec<V3>, triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u32>) -> bool {
+fn flatten(
+    points: &mut Vec<V3>,
+    triangles: &mut Vec<[u32; 3]>,
+    part: &mut Vec<u32>,
+    tolerance: f64,
+) -> bool {
     struct Flat {
         index: usize,
         /// Whether it looks the way its plane's normal does.
@@ -1064,7 +1117,7 @@ fn flatten(points: &mut Vec<V3>, triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u
             buckets
                 .entry((
                     n.map(|x| (x * 1e4).round() as i32),
-                    (level / ON_EDGE).floor() as i64,
+                    (level / tolerance).floor() as i64,
                 ))
                 .or_default()
                 .push(index);
@@ -1125,7 +1178,7 @@ fn flatten(points: &mut Vec<V3>, triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u
             });
             if corners
                 .iter()
-                .any(|(_, p)| dot(sub(*p, origin), n).abs() > ON_EDGE)
+                .any(|(_, p)| dot(sub(*p, origin), n).abs() > tolerance)
             {
                 continue;
             }
@@ -1149,38 +1202,22 @@ fn flatten(points: &mut Vec<V3>, triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u
                 high,
             });
         }
-        // Those that overlap, found along one axis.
+        // Visit possible takers lazily: retaining every overlapping pair is quadratic storage.
         flats.sort_by(|a, b| a.low[0].total_cmp(&b.low[0]));
-        let mut over: Vec<Vec<usize>> = vec![Vec::new(); flats.len()];
-        for (i, first) in flats.iter().enumerate() {
-            for (j, second) in flats.iter().enumerate().skip(i + 1) {
-                if second.low[0] >= first.high[0] {
-                    break;
-                }
-                if second.low[1] < first.high[1]
-                    && first.low[1] < second.high[1]
-                    && overlap(&first.corners.map(|c| c.0), &second.corners.map(|c| c.0))
-                {
-                    if let Some(list) = over.get_mut(i) {
-                        list.push(j);
-                    }
-                    if let Some(list) = over.get_mut(j) {
-                        list.push(i);
-                    }
-                }
-            }
-        }
-        for (flat, over) in flats.iter().zip(&over) {
-            let takers: Vec<&Flat> = over
-                .iter()
-                .filter_map(|j| flats.get(*j))
-                .filter(|other| other.up != flat.up || other.index < flat.index)
-                .collect();
-            if takers.is_empty() {
-                continue;
-            }
+        for flat in &flats {
             let mut pieces = vec![flat.corners.to_vec()];
-            for taker in takers {
+            let mut changed = false;
+            for taker in flats.iter().take_while(|other| other.low[0] < flat.high[0]) {
+                if taker.index == flat.index
+                    || (taker.up == flat.up && taker.index > flat.index)
+                    || taker.high[0] <= flat.low[0]
+                    || taker.low[1] >= flat.high[1]
+                    || taker.high[1] <= flat.low[1]
+                    || !overlap(&flat.corners.map(|c| c.0), &taker.corners.map(|c| c.0))
+                {
+                    continue;
+                }
+                changed = true;
                 let triangle = taker.corners.map(|c| c.0);
                 pieces = pieces
                     .into_iter()
@@ -1189,8 +1226,13 @@ fn flatten(points: &mut Vec<V3>, triangles: &mut Vec<[u32; 3]>, part: &mut Vec<u
                 if pieces.len() > MOST_PIECES {
                     return false;
                 }
+                if pieces.is_empty() {
+                    break;
+                }
             }
-            cut.insert(flat.index, (flat.up, pieces));
+            if changed {
+                cut.insert(flat.index, (flat.up, pieces));
+            }
         }
     }
     if cut.is_empty() {
@@ -1460,6 +1502,16 @@ fn shells(mesh: &Mesh) -> Vec<Mesh> {
 /// faces made one solid; what is given twice kept once; and solids that only touch along an
 /// edge told apart (see [`apart`]).
 pub fn join(parts: &[Mesh]) -> Mesh {
+    join_parts(parts, false)
+}
+
+/// Fragments of one cut solid joined without retaining their artificial partial interfaces.
+/// Independent source solids should use [`join`] instead.
+pub fn join_cut_parts(parts: &[Mesh]) -> Mesh {
+    join_parts(parts, true)
+}
+
+fn join_parts(parts: &[Mesh], cut_parts: bool) -> Mesh {
     let parts: Vec<Mesh> = parts.iter().flat_map(shells).collect();
     let tidied: Vec<(Mesh, bool)> = parts
         .iter()
@@ -1477,12 +1529,8 @@ pub fn join(parts: &[Mesh]) -> Mesh {
         // A part given twice is there once.
         let mut own: Vec<Vec<[u32; 3]>> = vec![Vec::new(); tidied.len()];
         for (t, part) in joined.triangles.iter().zip(&joined.part) {
-            let least = (0..3)
-                .zip(*t)
-                .min_by_key(|(_, corner)| *corner)
-                .map_or(0, |(at, _)| at);
             if let Some(own) = own.get_mut(*part as usize) {
-                own.push(rotated(*t, least));
+                own.push(sorted(*t));
             }
         }
         let mut known: HashSet<Vec<[u32; 3]>> = HashSet::new();
@@ -1563,26 +1611,36 @@ pub fn join(parts: &[Mesh]) -> Mesh {
                 .unwrap_or(u32::MAX)
         })
     };
-    let made = told(&joined.points, &joined.triangles, &joined.part);
-    if shown_closed(&made) {
+    let mut made = told(&joined.points, &joined.triangles, &joined.part);
+    let mut made_closed = shown_closed(&made);
+    if made_closed && !cut_parts {
         return made.outwards();
     }
     // What has no open edge and still is not closed may have faces that look the wrong way.
-    let mut turned = joined.triangles.clone();
-    if turn_outward(&joined.points, &mut turned) {
-        let again = told(&joined.points, &turned, &joined.part);
-        if shown_closed(&again) {
-            return again.outwards();
+    if !made_closed {
+        let mut turned = joined.triangles.clone();
+        if turn_outward(&joined.points, &mut turned) {
+            let again = told(&joined.points, &turned, &joined.part);
+            if shown_closed(&again) {
+                if !cut_parts {
+                    return again.outwards();
+                }
+                made = again;
+                made_closed = true;
+                joined.triangles = turned;
+            }
         }
     }
-    // Or faces that lie on each other in part.
+    // Closed cut fragments can still share partial faces. Contact uses the corner precision,
+    // not the looser repair distance that could bridge a real gap between them.
+    let tolerance = if made_closed { SAME } else { ON_EDGE };
     let Joined {
         mut points,
         mut triangles,
         mut part,
         ..
     } = joined;
-    if flatten(&mut points, &mut triangles, &mut part) {
+    if flatten(&mut points, &mut triangles, &mut part, tolerance) {
         mend(&points, &mut triangles, &mut part);
         let again = told(&points, &triangles, &part);
         if shown_closed(&again) {
@@ -1595,7 +1653,11 @@ pub fn join(parts: &[Mesh]) -> Mesh {
             }
         }
     }
-    made
+    if made_closed {
+        made.outwards()
+    } else {
+        made
+    }
 }
 
 /// Whether a mesh is closed as whoever shows it sees it: corners the same when exactly equal,
@@ -1678,7 +1740,18 @@ pub fn cavity_owners(shells: &[Mesh]) -> Result<Vec<Option<usize>>, Refusal> {
     if !volumes.iter().any(|v| *v < 0.0) {
         return Ok(owners);
     }
-    let bounds: Vec<Option<Bounds>> = shells.iter().map(Mesh::bounds).collect();
+    let bounds: Vec<Option<Bounds>> = shells
+        .iter()
+        .map(|shell| {
+            bounds_of(
+                shell
+                    .triangles
+                    .iter()
+                    .flatten()
+                    .filter_map(|&i| shell.positions.get(i as usize).copied()),
+            )
+        })
+        .collect();
     // The outward shells, smallest first.
     let mut positive: Vec<(f64, usize)> = volumes
         .iter()
@@ -1696,7 +1769,12 @@ pub fn cavity_owners(shells: &[Mesh]) -> Result<Vec<Option<usize>>, Refusal> {
     for ((hole, &volume), owner) in holes {
         let (Some(Some((a, b))), Some(corner)) = (
             bounds.get(hole),
-            shells.get(hole).and_then(|shell| shell.positions.first()),
+            shells.get(hole).and_then(|shell| {
+                shell
+                    .triangles
+                    .first()
+                    .and_then(|t| shell.positions.get(t[0] as usize))
+            }),
         ) else {
             continue;
         };
@@ -1776,14 +1854,16 @@ pub fn outward(mesh: &Mesh) -> Result<Mesh, Refusal> {
 /// that lie against each other over a face taken together (a wall cut into the blocks round
 /// its window is one solid; the two halves a doorway leaves are two). A mesh that is open, or
 /// that has a sheet of no volume among its pieces, comes back whole.
-pub fn solids(mesh: &Mesh) -> Vec<Mesh> {
+/// Refuses with [`Refusal::Limit`] when contact cannot be established within the pair budget.
+pub fn solids(mesh: &Mesh) -> Result<Vec<Mesh>, Refusal> {
     let pieces = islands(mesh);
     if pieces.len() < 2 || pieces.iter().any(|piece| piece.volume_mm3().abs() < 1e-6) {
-        return vec![mesh.clone()];
+        return Ok(vec![mesh.clone()]);
     }
     let faces: Vec<Vec<Flat>> = pieces.iter().map(flats).collect();
     let boxes: Vec<Option<Bounds>> = pieces.iter().map(Mesh::bounds).collect();
     let mut group: Vec<usize> = (0..pieces.len()).collect();
+    let mut remaining = MOST_PAIRS;
     for (first, (first_box, first_faces)) in boxes.iter().zip(&faces).enumerate() {
         for (second, (second_box, second_faces)) in
             boxes.iter().zip(&faces).enumerate().skip(first + 1)
@@ -1794,7 +1874,7 @@ pub fn solids(mesh: &Mesh) -> Vec<Mesh> {
             };
             if near
                 && root(&mut group, first) != root(&mut group, second)
-                && lie_against(first_faces, second_faces)
+                && lie_against(first_faces, second_faces, &mut remaining)?
             {
                 unite(&mut group, first, second);
             }
@@ -1807,7 +1887,7 @@ pub fn solids(mesh: &Mesh) -> Vec<Mesh> {
             .or_default()
             .append(piece);
     }
-    solids.into_values().collect()
+    Ok(solids.into_values().collect())
 }
 
 /// Whether two boxes come within [`ON_EDGE`] of each other on every axis.
@@ -1827,7 +1907,8 @@ struct Flat {
 }
 
 fn flats(mesh: &Mesh) -> Vec<Flat> {
-    mesh.triangles
+    let mut faces: Vec<_> = mesh
+        .triangles
         .iter()
         .filter_map(|t| {
             let corners = [
@@ -1844,20 +1925,18 @@ fn flats(mesh: &Mesh) -> Vec<Flat> {
                 corners,
             })
         })
-        .collect()
+        .collect();
+    faces.sort_by(|a, b| a.level.total_cmp(&b.level));
+    faces
 }
 
-/// Most pairs of triangles two pieces are compared over; heavier pieces are taken for one
-/// solid unlooked at.
+/// Most candidate pairs examined while grouping a boundary's shells.
 const MOST_PAIRS: usize = 4_000_000;
 
 /// Whether two closed pieces lie against each other over some area: a triangle of each in
 /// one plane, facing opposite ways, that overlap.
-fn lie_against(first: &[Flat], second: &[Flat]) -> bool {
-    if first.len().saturating_mul(second.len()) > MOST_PAIRS {
-        return true;
-    }
-    first.iter().any(|a| {
+fn lie_against(first: &[Flat], second: &[Flat], remaining: &mut usize) -> Result<bool, Refusal> {
+    for a in first {
         // The two coordinates the plane is seen in most squarely.
         let drop = (0..3)
             .zip(a.normal)
@@ -1869,12 +1948,23 @@ fn lie_against(first: &[Flat], second: &[Flat]) -> bool {
             _ => [p[0], p[1]],
         };
         let mine = a.corners.map(seen);
-        second.iter().any(|b| {
-            dot(a.normal, b.normal) < -1.0 + 1e-9
+        let start = second.partition_point(|b| b.level < -a.level - ON_EDGE);
+        for b in second
+            .get(start..)
+            .ok_or(Refusal::Invalid)?
+            .iter()
+            .take_while(|b| b.level <= -a.level + ON_EDGE)
+        {
+            *remaining = remaining.checked_sub(1).ok_or(Refusal::Limit)?;
+            if dot(a.normal, b.normal) < -1.0 + 1e-9
                 && (a.level + b.level).abs() < ON_EDGE
                 && overlap(&mine, &b.corners.map(seen))
-        })
-    })
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether two triangles in a plane overlap over some area: no edge of either has them on
@@ -1930,6 +2020,167 @@ mod tests {
     use super::*;
     use crate::faceted_exchange::geometry::{Placement, ProfileExtrusion};
 
+    #[test]
+    fn reversed_duplicate_solids_are_kept_once() {
+        let first = block(0., 0., 0., [10., 10., 10.]);
+        let mut reverse = first.clone();
+        reverse.turn_inside_out();
+        let joined = join(&[first, reverse]);
+        assert!(shown_closed(&joined));
+        assert!((joined.volume_mm3() - 1000.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn open_edge_welding_does_not_erase_a_narrow_sheet() {
+        let pane = Mesh::new(
+            vec![[0., 0., 0.], [10., 0., 0.], [10., 0.01, 0.], [0., 0.01, 0.]],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let joined = join(&[pane]);
+        assert_eq!(joined.triangles.len(), 2);
+        assert!((joined.area_mm2() - 0.1).abs() < 1e-12);
+        assert!(!shown_closed(&joined));
+    }
+
+    #[test]
+    fn paired_open_edges_still_close_a_single_precision_seam() {
+        let box_mesh = block(0., 0., 0., [100., 100., 100.]);
+        let mut cracked = Mesh::default();
+        for t in &box_mesh.triangles {
+            let mut points = t.map(|i| box_mesh.positions[i as usize]);
+            if points.iter().all(|p| p[2] == 100.) {
+                for p in &mut points {
+                    p[2] += 0.005;
+                }
+            }
+            cracked.push_face(&points, &[[0, 1, 2]]);
+        }
+        assert!(!shown_closed(&cracked));
+        let joined = join(&[cracked]);
+        assert!(shown_closed(&joined));
+        assert_eq!(joined.triangles.len(), 12);
+    }
+
+    #[test]
+    fn an_open_seam_splits_the_shared_edge_of_touching_solids() {
+        let mesh = Mesh::new(
+            vec![
+                [0., 0., 0.],
+                [10., 0., 0.],
+                [0., 10., 0.],
+                [0., 0., 10.],
+                [-10., 0., 0.],
+                [0., -10., 0.],
+                [0., 0., 4.],
+            ],
+            vec![
+                [0, 2, 1],
+                [0, 1, 3],
+                [0, 3, 2],
+                [1, 2, 3],
+                [0, 5, 4],
+                [0, 4, 6],
+                [6, 4, 3],
+                [0, 3, 5],
+                [4, 5, 3],
+            ],
+        );
+        let joined = join(&[mesh]);
+        assert!(shown_closed(&joined));
+        assert_eq!(islands(&joined).len(), 2);
+        assert!((joined.volume_mm3() - 1000. / 3.).abs() < 1e-9);
+        assert!((joined.area_mm2() - (300. + 100. * 3_f64.sqrt())).abs() < 1e-9);
+    }
+
+    #[test]
+    fn contact_budget_exhaustion_is_not_a_contact() {
+        let first = flats(&block(0., 0., 0., [10., 10., 10.]));
+        let second = flats(&block(10., 0., 0., [10., 10., 10.]));
+        assert_eq!(lie_against(&first, &second, &mut 0), Err(Refusal::Limit));
+        assert_eq!(lie_against(&first, &second, &mut 100), Ok(true));
+    }
+
+    #[test]
+    fn many_overlapping_facets_do_not_need_a_pair_table() {
+        let mut points = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..20_000 {
+            let side = 1000. - f64::from(i) * 0.01;
+            let base = points.len() as u32;
+            points.extend([[0., 0., 0.], [side, 0., 0.], [0., side, 0.]]);
+            triangles.push([base, base + 1, base + 2]);
+        }
+        let mut part = vec![0; triangles.len()];
+        assert!(flatten(&mut points, &mut triangles, &mut part, ON_EDGE));
+        assert_eq!(triangles.len(), 1);
+        assert_eq!(part.len(), 1);
+        assert_eq!(Mesh::new(points, triangles).area_mm2(), 500_000.);
+    }
+
+    #[test]
+    fn competing_triangle_fillers_leave_the_boundary_open() {
+        let mut triangles = vec![[1, 0, 4], [2, 1, 5], [0, 2, 6], [3, 1, 7], [0, 3, 8]];
+        let before = triangles.clone();
+        assert!(!fill_triangles(&mut triangles));
+        assert_eq!(triangles, before);
+    }
+
+    #[test]
+    fn separating_corner_groups_at_the_largest_coordinate_terminates() {
+        let points = [
+            [f64::MAX, 0., 0.],
+            [f64::MAX, 1., 0.],
+            [f64::MAX, 0., 1.],
+            [f64::MAX, -1., 0.],
+            [f64::MAX, 0., -1.],
+            [f64::MAX, 2., 2.],
+            [f64::MAX, 3., 2.],
+        ];
+        let separated = apart(&points, &[[0, 1, 2], [0, 3, 4], [0, 5, 6]], |i| i as u32);
+        assert_eq!(separated.triangles.len(), 3);
+        assert!(separated.positions.iter().flatten().all(|x| x.is_finite()));
+        assert_eq!(
+            separated
+                .positions
+                .iter()
+                .map(|p| p.map(f64::to_bits))
+                .collect::<HashSet<_>>()
+                .len(),
+            9
+        );
+    }
+
+    #[test]
+    fn dense_nested_shells_are_not_contacting_solids() {
+        let subdivide = |mut mesh: Mesh, steps: usize| {
+            for _ in 0..steps {
+                let faces = std::mem::take(&mut mesh.triangles);
+                for [a, b, c] in faces {
+                    let middle = [a, b, c]
+                        .map(|i| Vec3::from(mesh.positions[i as usize]))
+                        .into_iter()
+                        .fold(Vec3::ZERO, |sum, p| sum + p)
+                        / 3.;
+                    let at = mesh.positions.len() as u32;
+                    mesh.positions.push(middle.to_array());
+                    mesh.triangles.extend([[a, b, at], [b, c, at], [c, a, at]]);
+                }
+            }
+            mesh
+        };
+        let mut mesh = subdivide(block(0., 0., 0., [10., 10., 10.]), 5);
+        mesh.append(&subdivide(block(2., 2., 2., [2., 2., 2.]), 5));
+        assert!(shown_closed(&mesh));
+        let separate = solids(&mesh).unwrap();
+        assert_eq!(separate.len(), 2);
+        assert!(separate.iter().all(shown_closed));
+
+        let mut mesh = subdivide(block(0., 0., 0., [10., 10., 10.]), 6);
+        mesh.append(&subdivide(block(2., 2., 0., [2., 2., 2.]), 6));
+        assert!(shown_closed(&mesh));
+        assert_eq!(solids(&mesh), Err(Refusal::Limit));
+    }
+
     fn block(x: f64, y: f64, z: f64, size: [f64; 3]) -> Mesh {
         ProfileExtrusion {
             profile: &[
@@ -1948,6 +2199,46 @@ mod tests {
             },
         }
         .to_mesh()
+        .unwrap()
+    }
+
+    #[test]
+    fn only_cut_parts_lose_their_partial_contact_faces() {
+        let parts = [
+            block(0., 0., 0., [10., 10., 10.]),
+            block(10., 2., 2., [5., 6., 6.]),
+        ];
+        let source = join(&parts);
+        assert!(shown_closed(&source));
+        assert_eq!(islands(&source).len(), 2);
+        assert!((source.area_mm2() - 792.).abs() < 1e-9);
+        let joined = join_cut_parts(&parts);
+        assert!(shown_closed(&joined));
+        assert_eq!(islands(&joined).len(), 1);
+        assert!((joined.volume_mm3() - 1180.).abs() < 1e-9);
+        assert!((joined.area_mm2() - 720.).abs() < 1e-9);
+
+        let mut hollow = parts[0].clone();
+        let mut void = block(2., 2., 2., [6., 6., 6.]);
+        void.turn_inside_out();
+        hollow.append(&void);
+        let joined = join_cut_parts(&[hollow, parts[1].clone()]);
+        assert!(shown_closed(&joined));
+        assert_eq!(islands(&joined).len(), 2);
+        assert!((joined.volume_mm3() - 964.).abs() < 1e-9);
+        assert!((joined.area_mm2() - 936.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn closed_solids_with_a_resolved_gap_keep_their_faces() {
+        let joined = join_cut_parts(&[
+            block(0., 0., 0., [10., 10., 10.]),
+            block(10. + ON_EDGE / 4., 2., 2., [5., 6., 6.]),
+        ]);
+        assert!(shown_closed(&joined));
+        assert_eq!(islands(&joined).len(), 2);
+        assert!((joined.volume_mm3() - 1180.).abs() < 1e-9);
+        assert!((joined.area_mm2() - 792.).abs() < 1e-9);
     }
 
     #[test]
@@ -2091,13 +2382,13 @@ mod tests {
         // One shell given as both boxes comes apart the same way.
         assert!(shown_closed(&join(&[side_by_side])));
         // And each is a solid of its own for whoever wants them apart.
-        let apart = solids(&joined);
+        let apart = solids(&joined).unwrap();
         assert_eq!(apart.len(), 2);
         assert!(apart.iter().all(|one| shown_closed(one)
             && (one.volume_mm3() - 1e6).abs() < 1e-3
             && one.positions.len() == 8));
         // A box alone is one, and an open sheet is no solids to take apart.
-        assert_eq!(solids(&parts[0]).len(), 1);
+        assert_eq!(solids(&parts[0]).unwrap().len(), 1);
     }
 
     #[test]
@@ -2112,7 +2403,7 @@ mod tests {
         let joined = join(&parts);
         assert!(shown_closed(&joined));
         assert_eq!(islands(&joined).len(), 3);
-        let mut apart = solids(&joined);
+        let mut apart = solids(&joined).unwrap();
         apart.sort_by(|a, b| a.volume_mm3().total_cmp(&b.volume_mm3()));
         assert_eq!(apart.len(), 2);
         assert!(
@@ -2252,7 +2543,7 @@ mod tests {
         let mut points: Vec<V3> = square.iter().chain(&small).copied().collect();
         let mut triangles = vec![[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]];
         let mut part = vec![0; 4];
-        assert!(flatten(&mut points, &mut triangles, &mut part));
+        assert!(flatten(&mut points, &mut triangles, &mut part, ON_EDGE));
         // What is left is the square less the small one, all looking up.
         assert!(
             (area(&points, &triangles) - (10_000.0 - 2_000.0)).abs() < 1e-6,
@@ -2268,7 +2559,7 @@ mod tests {
         let mut points: Vec<V3> = square.iter().chain(&small).copied().collect();
         let mut triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
         let mut part = vec![0; 4];
-        assert!(flatten(&mut points, &mut triangles, &mut part));
+        assert!(flatten(&mut points, &mut triangles, &mut part, ON_EDGE));
         assert!(
             (area(&points, &triangles) - 10_000.0).abs() < 1e-6,
             "{}",
@@ -2276,7 +2567,12 @@ mod tests {
         );
         // And faces that only meet along an edge are left alone.
         let mut triangles = vec![[0, 1, 2], [0, 2, 3]];
-        assert!(!flatten(&mut points, &mut triangles, &mut vec![0; 2]));
+        assert!(!flatten(
+            &mut points,
+            &mut triangles,
+            &mut vec![0; 2],
+            ON_EDGE
+        ));
     }
 
     #[test]
@@ -2308,7 +2604,8 @@ mod tests {
             direction: [0.0, 0.0, 1.0],
             placement: &Placement::default(),
         }
-        .to_mesh();
+        .to_mesh()
+        .unwrap();
         let inside_out = |mut mesh: Mesh| {
             mesh.turn_inside_out();
             mesh
@@ -2318,6 +2615,17 @@ mod tests {
         let away = inside_out(block(300.0, 0.0, 0.0, [10.0, 10.0, 10.0]));
         let shells = [host.clone(), cavity.clone(), in_notch, away.clone()];
         assert_eq!(cavity_owners(&shells), Ok(vec![None, Some(0), None, None]));
+        for unused in [[60., 60., 20.], [1e100; 3]] {
+            let mut with_unused = cavity.clone();
+            with_unused.positions.insert(0, unused);
+            for t in &mut with_unused.triangles {
+                *t = t.map(|i| i + 1);
+            }
+            assert_eq!(
+                cavity_owners(&[host.clone(), with_unused]),
+                Ok(vec![None, Some(0)])
+            );
+        }
         // An owner that names a corner it does not have is refused.
         let mut broken = host.clone();
         broken.triangles.push([0, 1, 999]);

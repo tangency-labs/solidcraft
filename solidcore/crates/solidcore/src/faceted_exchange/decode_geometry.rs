@@ -142,20 +142,29 @@ impl<const N: usize> CurvePlane<N> {
         &self,
         radius: f64,
         from: f64,
-        mut to: f64,
+        to: f64,
         forward: bool,
         circle_sides: u16,
     ) -> Vec<[f64; N]> {
-        if forward && to <= from {
-            to += TAU;
-        } else if !forward && to >= from {
-            to -= TAU;
-        }
-        let span = to - from;
-        if !from.is_finite() || !span.is_finite() || circle_sides < 3 {
+        if !from.is_finite() || !to.is_finite() || circle_sides < 3 {
             return Vec::new();
         }
-        let to = from + span.abs().min(TAU).copysign(span);
+        let (from, to) = (from.rem_euclid(TAU), to.rem_euclid(TAU));
+        let span = if forward {
+            (to - from).rem_euclid(TAU)
+        } else {
+            -(from - to).rem_euclid(TAU)
+        };
+        let span = if span == 0. {
+            if forward {
+                TAU
+            } else {
+                -TAU
+            }
+        } else {
+            span
+        };
+        let to = from + span;
         let step = TAU / f64::from(circle_sides);
         let steps = (((to - from).abs() / step - 1e-9).ceil() as u16)
             .min(circle_sides)
@@ -775,6 +784,19 @@ impl HalfSpacePlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arc_trims_wrap_in_the_requested_direction() {
+        let plane = CurvePlane::planar([0., 0.], [1., 0.]);
+        for forward in [true, false] {
+            let sign = if forward { 1. } else { -1. };
+            let arc = plane.arc(1., 2. * TAU, sign * TAU / 4., forward, 36);
+            assert_eq!(arc.len(), 10);
+            assert!(arc.iter().all(|p| p[0] >= -1e-12 && sign * p[1] >= -1e-12));
+            assert!((arc[9][1] - sign).abs() < 1e-12);
+            assert_eq!(plane.arc(1., 2. * TAU, 0., forward, 36).len(), 37);
+        }
+    }
 
     #[test]
     fn a_spatial_arc_keeps_its_plane_and_chooses_the_side_through_the_middle_point() {

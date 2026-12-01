@@ -62,6 +62,9 @@ pub fn orient(points: &[P], triangles: &mut [Tri]) -> Result<()> {
                 };
                 let next = if one == at { other } else { one };
                 if std::mem::replace(seen.get_mut(next).ok_or(Refusal::Invalid)?, true) {
+                    if edges(*triangles.get(next).ok_or(Refusal::Invalid)?).contains(&edge) {
+                        return Err(Refusal::Invalid);
+                    }
                     continue;
                 }
                 let n = triangles.get_mut(next).ok_or(Refusal::Invalid)?;
@@ -136,7 +139,7 @@ fn pieces(points: &[P], triangles: &[Tri], origin: Vec3) -> Result<Vec<Piece>> {
         if !size.is_finite() {
             return Err(Refusal::Invalid);
         }
-        if size < 1e-9 {
+        if size == 0. {
             continue;
         }
         let normal = normal / size;
@@ -359,6 +362,9 @@ pub fn subtract(
             return Err(Refusal::Invalid);
         }
     }
+    if left.1.is_empty() || right.1.is_empty() {
+        return Ok(Difference::Unchanged);
+    }
     let (Some((lo, hi)), Some(other)) = (
         bounds_of(left.0.iter().copied()),
         bounds_of(right.0.iter().copied()),
@@ -400,6 +406,67 @@ pub fn subtract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
+
+    #[test]
+    fn an_empty_operand_has_no_boundary_to_subtract() {
+        let points = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        assert!(matches!(
+            subtract((&points, &[]), (&points, &faces), 1e-8, 10000),
+            Ok(Difference::Unchanged)
+        ));
+        assert!(matches!(
+            subtract((&points, &faces), (&points, &[]), 1e-8, 10000),
+            Ok(Difference::Unchanged)
+        ));
+    }
+
+    #[test]
+    fn a_resolved_small_cutter_keeps_all_its_planes() {
+        let points = [[0., 0., 0.], [1e-3, 0., 0.], [0., 1e-3, 0.], [0., 0., 1e-3]];
+        let cutter = [
+            [1e-4, 1e-4, 1e-4],
+            [1.1e-4, 1e-4, 1e-4],
+            [1e-4, 1.1e-4, 1e-4],
+            [1e-4, 1e-4, 1.1e-4],
+        ];
+        let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        let Difference::Facets {
+            positions,
+            triangles,
+        } = subtract((&points, &faces), (&cutter, &faces), 1e-8, 100000).unwrap()
+        else {
+            panic!("the interior cutter must leave a cavity");
+        };
+        let mesh = super::super::mesh::Mesh::new(positions, triangles);
+        let expected = (1e-9 - 1e-15) / 6.;
+        assert!(
+            (mesh.volume_mm3() - expected).abs() < 1e-24,
+            "{}",
+            mesh.volume_mm3()
+        );
+    }
+
+    #[test]
+    fn contradictory_sheet_orientation_is_refused() {
+        let mut points = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..3 {
+            let a = f64::from(i) * std::f64::consts::TAU / 3.;
+            for width in [-1., 1.] {
+                points.push([
+                    (3. + width * det::cos(a / 2.)) * det::cos(a),
+                    (3. + width * det::cos(a / 2.)) * det::sin(a),
+                    width * det::sin(a / 2.),
+                ]);
+            }
+            let (a, b) = (2 * i, 2 * i + 1);
+            let (c, d) = if i == 2 { (1, 0) } else { (a + 2, b + 2) };
+            triangles.extend([[a, b, d], [a, d, c]]);
+        }
+        assert_eq!(orient(&points, &mut triangles), Err(Refusal::Invalid));
+    }
 
     #[test]
     fn a_budget_refusal_is_not_an_empty_solid() {
