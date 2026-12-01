@@ -13,7 +13,7 @@
 //! | `radius_reaching_side_edge_end`, `max_ball_over_side_edge` (private) | `SmBlendCorner::RadiusReachingSideEdgeEnd`; interior peak when the side edge's far end lies back on G (#21938; not the fork's) |
 //! | `refuse_end_past_side_edge` (private) | `SmBlendCorner::RefuseEndPastSideEdge` |
 //! | `cap_end_whose_rail_misses_side_edge`, `MissedEnd`, `SweptEdgeContext`, `rail_edge_at` (private) | none (a rail that never reaches its side edge, which turns back short of it, ends the round run on past the vertex square to its centre line where the side edge is nearest the rail, with the smooth End's cap; at the vertex where the edge does not dip) |
-//! | `end_rail_on_rolled_edge_end` (private) | none (#24374: a rail rolled onto a sharp edge ends where that edge ends on the end face) |
+//! | `end_rail_on_rolled_edge_end` (private) | none (#24374: a rail rolled onto a sharp edge ends where that edge ends on the end face; asked before `RefuseEndOverflowingSideEdge` too) |
 //! | `blend_runs_out_past_vertex` (private) | none (a round run on past a smooth vertex keeps going past its side edge's end) |
 //! | [`describe_end_past_side_edge`]   | `SmBlendCorner::DescribeEndPastSideEdge`  |
 //! | `refuse_end_overflowing_side_edge` (private), [`describe_end_overflowing_side_edge`] | `SmBlendCorner::RefuseEndOverflowingSideEdge` (54a4ee7, 63c7962) |
@@ -3283,12 +3283,12 @@ pub fn calc_end_edge_geom(
             {
                 continue;
             }
-            let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+            let Some(EntityRef::Edgeuse(looked_on)) = record.point_class_object() else {
                 return Err(not_on_side_edge_use(fv));
             };
             // the side edge from the vertex, continued across seams' vertices up to where
             // the rail's end was last looked for (CalcRailIntEdgeuse; 63c7962)
-            let chain = side_edge_chain_to(k, target, corner, side_eu)?;
+            let chain = side_edge_chain_to(k, target, corner, looked_on)?;
             let side_eu = *chain.first().ok_or_else(|| {
                 missing_defect(
                     OP,
@@ -3296,6 +3296,17 @@ pub fn calc_end_edge_geom(
                 )
             })?;
             if same_convexity_edges(k, target, fil_eu, side_eu, vertex)? {
+                continue;
+            }
+            // Not the fork's (#24374): a rail rolled onto a sharp edge R of its face (#24403's
+            // edge contact) does not pass over its side edge: it runs on R to R's end P, the
+            // side edge's far end, and misses the side edge there by its fit only
+            // (`end_rail_on_rolled_edge_end`), where it is ended. The refusal below would
+            // judge it with F's offset surface, R's pipe, and name the round's own radius less
+            // the part's tolerance (2.99999 for a 3 round, 7.99999 for an 8).
+            if end_rail_on_rolled_edge_end(
+                k, target, pseudo, corner, solvers, fil_eu, fv, looked_on,
+            )? {
                 continue;
             }
             let side_faces = [face_of(target, side_eu)?, radial_face(target, side_eu)?];
@@ -3690,7 +3701,11 @@ fn other_rail_end(
 /// judge the rail from that support, whose point is R's at every angle of its fan, so a ball
 /// dropped at P takes whichever normal of the fan the drop gives: the rail was taken as
 /// running past P (the fan's normal F's) or as grazing the side edge (the round through P, a
-/// cap of no depth), and refused both ways.
+/// cap of no depth), and refused both ways. A concave round's End of mixed convexity (its end
+/// rib and the cap's two edges: the round on the L wall, the strip, the lobes) asks it first,
+/// before the refusal of a rail passing over its side edge of the other convexity, which judges
+/// the ball by F's offset surface (R's pipe) and names the round's own radius less the part's
+/// tolerance; the End is then built as one whose rail reaches its side edge.
 ///
 /// Placed only where the traced rail comes to P within the bound the roll-over proves a rail
 /// on the edge it rolled onto by (the solver's tolerance and twice R's zone, as its

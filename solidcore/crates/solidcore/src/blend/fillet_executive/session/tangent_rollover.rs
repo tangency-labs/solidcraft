@@ -51,6 +51,7 @@ use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ANG_TOL_RAD;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
@@ -868,6 +869,9 @@ struct Sides {
     candidates: [Vec<Rollover>; 2],
     /// Whether each side's contact lies off its face at every section.
     wholly_off: [bool; 2],
+    /// Whether only rolls onto an edge were looked for: a lone round the closed form leaves
+    /// unrolled, with a sharp far edge ([`sharp_far_edge`]).
+    onto_edge_only: bool,
 }
 
 /// Whether the non-tangent edge `e` is convex on its material side, so the round may roll onto it.
@@ -1076,6 +1080,7 @@ fn sides_wholly_off(
         ts,
         candidates,
         wholly_off,
+        onto_edge_only,
     }))
 }
 
@@ -1259,6 +1264,19 @@ fn carried_rolled(
         return Ok(false);
     };
     let tolerance = target.tolerance();
+    // How far inside the fan the ball must lie (#24374). For a lone round the closed form
+    // leaves unrolled, one side rolled onto a sharp edge and the other on its own face, that
+    // side's contact lies off its face at every section: the ball rolls on the edge at any
+    // direction of the fan. The tangency tolerance (10 degrees by default) as the margin only
+    // refused a ball a few degrees past the face (the L wall's 6.4 degrees, the lobes' 1.0 at
+    // r 6.1), which nothing else builds; there it is the kernel's angle tolerance
+    // (`SM_ANG_TOL_RAD`, 0.5 degrees), as the solver's angle tests take. A ball rolled onto two
+    // edges at once, and a round of several, keep the tangency tolerance, as before.
+    let fan_margin = if sides.onto_edge_only && rollovers.iter().flatten().count() == 1 {
+        inputs.tangency.min(ANG_TOL_RAD)
+    } else {
+        inputs.tangency
+    };
     for section in &rolled {
         for (rail, rollover) in rollovers.iter().enumerate() {
             let Some(rollover) = rollover else {
@@ -1267,7 +1285,7 @@ fn carried_rolled(
             let uv = section.uv_pos(side_of(rail));
             if rollover.onto_edge {
                 // the ball lies in the fan: its direction from the contact is between the
-                // fan's end normals, each at least the tangency tolerance from it
+                // fan's end normals, each at least `fan_margin` from it
                 let Some((fan_surface, axis, lo, hi)) = fans.get(rail).and_then(Option::as_ref)
                 else {
                     return Ok(false);
@@ -1293,7 +1311,7 @@ fn carried_rolled(
                 let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
                 let centre =
                     crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
-                if !in_fan(centre - contact, n0, n1, inputs.tangency)? {
+                if !in_fan(centre - contact, n0, n1, fan_margin)? {
                     return Ok(false);
                 }
                 continue;

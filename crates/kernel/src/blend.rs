@@ -2391,8 +2391,11 @@ mod tests {
         for c in [10.01, 10.02, 12.0] {
             let r = c * half.tan();
             let plain = fillet(&body, &[WALL_EDGE], r);
-            // in the 60° wedge the ball 12 from the edge reaches the top's sharp end and rolls on it
-            let onto_edge = wedge == 60.0 && c == 12.0;
+            // the ball 12 from the edge reaches the top's sharp end and rolls on it (#24374: its
+            // direction from that end is 15.5°, 9.6° and 5.7° off the top's normal in the 60°,
+            // 90° and 120° wedges); 10.01 and 10.02 from it, it lies within the kernel's angle
+            // tolerance (0.5°) of that normal and SMLib refuses it
+            let onto_edge = c == 12.0;
             match &plain {
                 Ok(_) if onto_edge => {}
                 Err(KernelError::TooLarge(_)) if !onto_edge => {}
@@ -2449,7 +2452,8 @@ mod tests {
 
     /// With the wall's side leaning back 30° (a wedge of 120°) a blend stands over the wall's
     /// foot, behind the line of the edge, and is whole there: where it runs past the top's end
-    /// it continues the blend SMLib builds below it.
+    /// it continues the blend SMLib builds below it; the round 12 from the edge rolls on the
+    /// top's sharp end ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_wider_than_square_is_whole_over_the_other_face() {
         wall_blends_run_on_past_the_tops_end(120.0);
@@ -2457,8 +2461,8 @@ mod tests {
 
     /// With the wall's side upright, or leaning 30° over the top (wedges of 90° and 60°), no
     /// blend stands behind the line of the edge, and the blends run on past the top's end as
-    /// they did, but for the 60° round 12 from the edge, whose ball rolls on the top's sharp
-    /// end ([`wall_round_on_the_tops_end`]).
+    /// they did, but for the round 12 from the edge, whose ball rolls on the top's sharp end
+    /// ([`wall_round_on_the_tops_end`]).
     #[test]
     fn a_blend_in_a_wedge_up_to_square_runs_on_past_its_face() {
         for wedge in [90.0, 60.0] {
