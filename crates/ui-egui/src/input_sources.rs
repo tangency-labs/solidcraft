@@ -15,7 +15,7 @@
 
 use egui::{Event, PointerButton, Pos2, Vec2};
 
-use crate::pencil::{PEN_RELEASE_SLOP, PlatformTaps};
+use crate::pencil::PlatformTaps;
 
 /// The most events one frame keeps. Moves past it are dropped (and counted); downs, ups and
 /// cancels have [`MAX_STATE_EVENTS`] more room, so a contact's start and end survive a flood.
@@ -356,7 +356,7 @@ fn matched_release(at: Pos2, events: &[Event]) -> Option<Pos2> {
             Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => Some(*pos),
             _ => None,
         })
-        .filter(|pos| pos.is_finite() && at.is_finite() && pos.distance(at) <= PEN_RELEASE_SLOP)
+        .filter(|pos| crate::pencil::is_pen_release(Some(at), *pos))
 }
 
 #[cfg(test)]
