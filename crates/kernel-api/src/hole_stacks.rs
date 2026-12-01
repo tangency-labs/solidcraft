@@ -3,8 +3,8 @@
 //! record's (`solidcore_record::hole_stacks`).
 
 use solidcore_record::brep::Brep;
-pub use solidcore_record::print_bridges::{Finding, Kind};
 pub use solidcore_record::hole_stacks::{Options, Stacks};
+pub use solidcore_record::print_bridges::{Finding, Kind};
 
 use crate::Backend;
 

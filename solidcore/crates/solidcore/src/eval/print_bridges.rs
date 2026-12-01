@@ -210,7 +210,11 @@ fn circle_of(record: &Record, l: &Loop) -> Option<(Vec3, f64, usize)> {
 
 /// A unit pair `(x, y)` square to `d` with `x` cross `y` equal to `d`.
 fn basis(d: Vec3) -> Option<(Vec3, Vec3)> {
-    let helper = if d.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let helper = if d.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
     let x = d.cross(helper).normalized()?;
     let y = d.cross(x).normalized()?;
     Some((x, y))
@@ -218,7 +222,9 @@ fn basis(d: Vec3) -> Option<(Vec3, Vec3)> {
 
 /// The step findings of planar face `index`.
 fn step(record: &Record, index: usize, face: &Face, d: Vec3, low: f64, out: &mut Vec<Finding>) {
-    let Some((origin, n)) = outward(face) else { return };
+    let Some((origin, n)) = outward(face) else {
+        return;
+    };
     if n.dot(d) > -PARALLEL {
         return;
     }
@@ -228,28 +234,35 @@ fn step(record: &Record, index: usize, face: &Face, d: Vec3, low: f64, out: &mut
     }
     let Some((x, y)) = basis(d) else { return };
     for l in &face.loops {
-        let Some((centre, radius, edge)) = circle_of(record, l) else { continue };
-        let Some(e) = record.edges.get(edge) else { continue };
+        let Some((centre, radius, edge)) = circle_of(record, l) else {
+            continue;
+        };
+        let Some(e) = record.edges.get(edge) else {
+            continue;
+        };
         for &g in &e.faces {
             if g == index {
                 continue;
             }
-            let Some(wall) = record.faces.get(g) else { continue };
+            let Some(wall) = record.faces.get(g) else {
+                continue;
+            };
             let Some(Surface::Cylinder { frame, radius: wr }) = wall.surface.as_ref() else {
                 continue;
             };
             if !material_outside(wall.forward) || (*wr - radius).abs() > ROUND * (1.0 + radius) {
                 continue;
             }
-            let Some((point, axis)) = frame_axis(frame) else { continue };
+            let Some((point, axis)) = frame_axis(frame) else {
+                continue;
+            };
             if axis.dot(d).abs() < PARALLEL {
                 continue;
             }
-            let Some(t) = frame_extent(wall) else { continue };
-            let (h0, h1) = (
-                (point + axis * t[0]).dot(d),
-                (point + axis * t[1]).dot(d),
-            );
+            let Some(t) = frame_extent(wall) else {
+                continue;
+            };
+            let (h0, h1) = ((point + axis * t[0]).dot(d), (point + axis * t[1]).dot(d));
             let (lo, hi) = (h0.min(h1), h0.max(h1));
             if (lo - h).abs() <= LEVEL && hi > h + LEVEL {
                 out.push(Finding {

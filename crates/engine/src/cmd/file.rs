@@ -3882,7 +3882,10 @@ fn print_bridges_option(p: &Value, cmd: &str, format: Format, lay: bool) -> Resu
     match p.get("print_bridges") {
         None | Some(Value::Null) => Ok(lay.then_some(false)),
         Some(Value::Bool(false)) => Ok(Some(false)),
-        Some(Value::Bool(true)) if lay => Err(bad(cmd, "`print_bridges` can't be combined with `lay_on_print_faces`: a body laid on its print face no longer stacks along the design's print direction")),
+        Some(Value::Bool(true)) if lay => Err(bad(
+            cmd,
+            "`print_bridges` can't be combined with `lay_on_print_faces`: a body laid on its print face no longer stacks along the design's print direction",
+        )),
         Some(Value::Bool(true)) if is_printed_mesh(format) => Ok(Some(true)),
         Some(Value::Bool(true)) => Err(bad(cmd, "`print_bridges` is for STL and 3MF: other formats are not printed")),
         Some(_) => Err(bad(cmd, "`print_bridges` must be true or false")),

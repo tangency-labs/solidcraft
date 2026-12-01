@@ -130,7 +130,13 @@ fn the_settings_are_saved_checked_and_undoable() {
     assert!(s.doc.print_intent.is_default());
     let r = run(&mut s, "intent.print_settings.set", json!({"layer_height": 0.3}));
     assert!(near(r["layer_height"].as_f64().unwrap_or(0.), 0.3) && r["direction"] == json!([0.0, 0.0, 1.0]), "{r}");
-    for bad in [json!({"layer_height": 0}), json!({"layer_height": 50}), json!({"direction": [0, 0, 0]}), json!({"direction": "up"}), json!({"layer_height": "x"})] {
+    for bad in [
+        json!({"layer_height": 0}),
+        json!({"layer_height": 50}),
+        json!({"direction": [0, 0, 0]}),
+        json!({"direction": "up"}),
+        json!({"layer_height": "x"}),
+    ] {
         assert!(s.execute("intent.print_settings.set", &bad).is_err(), "{bad}");
     }
     assert!(near(s.doc.print_intent.layer_height, 0.3));

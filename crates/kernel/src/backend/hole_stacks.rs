@@ -14,6 +14,7 @@ impl HoleStacks for Solidcore {
     }
 
     fn print_bridges(&self, record: &Brep, direction: [f64; 3]) -> Result<Vec<Finding>, HoleStacksRefused> {
-        solidcore_ops::print_bridges::print_bridges(record, Vec3::new(direction[0], direction[1], direction[2])).map_err(|e| HoleStacksRefused(e.to_string()))
+        solidcore_ops::print_bridges::print_bridges(record, Vec3::new(direction[0], direction[1], direction[2]))
+            .map_err(|e| HoleStacksRefused(e.to_string()))
     }
 }

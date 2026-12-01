@@ -90,13 +90,7 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut PrintBridges) -> bool {
 
 /// The commands OK runs: the settings, then one `intent.print_bridges.set` for each pick.
 pub fn commands(app: &SolveApp, c: &PrintBridges, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
-    let layer = c
-        .layer_height
-        .trim()
-        .trim_end_matches("mm")
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| tr!(app, "error.print_bridges_layer").to_string())?;
+    let layer = c.layer_height.trim().trim_end_matches("mm").trim().parse::<f64>().map_err(|_| tr!(app, "error.print_bridges_layer").to_string())?;
     let direction = AXES.get(c.direction).copied().unwrap_or(app.session.doc.print_intent.direction);
     let mut out = vec![("intent.print_settings.set".to_string(), json!({"direction": direction, "layer_height": layer}))];
     let state = ["toggle", "auto", "on", "off"].get(c.state).copied().unwrap_or("toggle");

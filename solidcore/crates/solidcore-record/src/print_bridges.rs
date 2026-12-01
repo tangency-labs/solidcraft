@@ -3,8 +3,8 @@
 //! solidcore-ops' `print_bridges`.
 use serde::{Deserialize, Serialize};
 
-use crate::profile::Region2;
 use crate::Plane;
+use crate::profile::Region2;
 
 /// What kind of overhang a finding is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

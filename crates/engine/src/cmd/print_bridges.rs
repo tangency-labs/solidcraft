@@ -225,7 +225,6 @@ pub(super) fn with_bridges(s: &Session, state: &mut ModelState, bodies: &[String
     Ok(added)
 }
 
-
 #[cfg(test)]
 #[path = "print_bridges_tests.rs"]
 mod tests;
