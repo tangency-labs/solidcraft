@@ -935,6 +935,52 @@ fn the_split_underside_of_an_extrude_from_an_offset_start_takes_a_sketch() {
     }
 }
 
+/// A sketch on the floor of a pocket cut from an offset start, attached while the floor was the
+/// pocket's only cap (`top`, by its height), stays on the floor when a wider pocket reaches under
+/// a boss: the pocket's start cap then shows there as a small ceiling, also named `top` (both caps
+/// lie above the sketch plane). The floor faces up and the ceiling down, so the sketch, its
+/// projection of the floor's outline and the cut it makes keep to the floor.
+#[test]
+fn a_sketch_on_a_pocket_floor_stays_there_when_the_pocket_reaches_under_a_boss() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "4 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [5, -2, 10], "length": 4, "width": 4, "height": 10, "operation": "join", "targets": ["Block"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "PocketSketch", "operation": "cut", "direction": "negative", "distance": "1 mm", "from": [0, -15, 10], "targets": ["Block"], "name": "Pocket"}),
+    );
+    sketch_on(&mut s, [-1., -1., 9.], "OnFloor");
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"faces": [[-1, -1, 9]], "operation": "cut", "direction": "negative", "distance": "0.5 mm", "targets": ["Block"], "name": "FloorCut"}),
+    );
+    no_errors(&s);
+    let pocket = s.doc.find_feature("Pocket").map(|f| f.id).unwrap();
+    let FaceAttachmentStatus::Healthy { target, .. } = status(&s, "OnFloor") else { panic!("{:?}", status(&s, "OnFloor")) };
+    assert_eq!(target.name, format!("F{pocket}:top"), "attached while the floor was the only cap");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "5.5 mm"}));
+    no_errors(&s);
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Block").unwrap());
+    // The floor cut took the floor's name with it; the ceiling under the boss keeps the shared one.
+    assert!(names.iter().any(|n| n.starts_with(&format!("F{pocket}:top#["))), "the ceiling under the boss: {names:?}");
+    for t in [&s, &reopened(&s)] {
+        let (plane, _) = healthy(t, "OnFloor");
+        assert!((plane.normal().z - 1.).abs() < 1e-9 && (plane.origin.z - 9.).abs() < 1e-9, "{plane:?}");
+    }
+    // The block and boss, less the pocket and the floor cut under the whole floor (1.5 mm deep).
+    let volume = run(&mut s, "inspect.measure", json!({"bodies": ["Block"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let want = 40. * 40. * 10. + 4. * 4. * 10. - 1.5 * std::f64::consts::PI * 5.5 * 5.5;
+    assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, want {want}");
+}
+
 /// A sketch attached to a piece of the low cap of an extrude from an offset start still finds that
 /// cap when the offset moves across the sketch plane, so the caps lie on both sides of it and are
 /// named `bottom` and `top` by their height: the cap answers to the end it closes wherever its

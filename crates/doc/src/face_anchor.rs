@@ -433,7 +433,7 @@ impl Document {
             }
             match plane {
                 PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved } => {
-                    let found = match doc.resolve_face_anchor_noted(anchor, author, state) {
+                    let found = match doc.resolve_face_anchor_noted(anchor, author, state, Some(saved)) {
                         Ok(found) => found,
                         Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
@@ -667,17 +667,36 @@ impl Document {
     }
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
-        self.resolve_face_anchor_noted(anchor, author, state).map(|(plane, _)| plane)
+        self.resolve_face_anchor_noted(anchor, author, state, None).map(|(plane, _)| plane)
     }
 
     /// [`Document::resolve_face_anchor`] with the note of an attachment found by fallback
-    /// ([`Document::anchored_face_indices`]).
-    pub fn resolve_face_anchor_noted(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<(Plane, Option<String>)> {
+    /// ([`Document::anchored_face_indices`]). With `facing`, the sketch's saved plane in the
+    /// author's frame, a history name that now finds pieces of both caps of an offset extrude
+    /// keeps the cap that faces the way the sketch does ([`Document::lineage_cap_end_at`]).
+    pub fn resolve_face_anchor_noted(
+        &self,
+        anchor: &FaceAnchor,
+        author: u64,
+        state: &ModelState,
+        facing: Option<&Plane>,
+    ) -> Result<(Plane, Option<String>)> {
         anchor.validate()?;
         let body = self
             .anchored_body(state, &anchor.target)
             .ok_or_else(|| DocError::Unknown(format!("attached body `{}` no longer exists", anchor.target.body)))?;
-        let (indices, note) = self.anchored_face_indices(state, body, &anchor.target)?;
+        let (indices, note) = match (self.anchored_face_indices(state, body, &anchor.target), facing) {
+            (Ok(found), _) => found,
+            (Err(error), Some(saved)) => {
+                let in_body = || {
+                    self.certify_config_face(&anchor.target).ok()?;
+                    let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
+                    self.lineage_cap_end_at(body, &anchor.target, &crate::map_plane(&to_body, saved)?)
+                };
+                (in_body().ok_or(error)?, None)
+            }
+            (Err(error), None) => return Err(error),
+        };
         let first = indices.first().copied().ok_or_else(|| DocError::Unknown("attached face no longer exists".into()))?;
         let certificate = anchor.target.certificate.as_ref();
         let plane = self
@@ -697,6 +716,90 @@ impl Document {
         let plane =
             Plane::new(origin, x, canonical.normal().cross(x)).ok_or_else(|| DocError::Invalid("attached sketch basis is degenerate".into()))?;
         Ok((plane, note))
+    }
+
+    /// [`Document::anchored_face_indices`] for the face a sketch in `plane` (in `state`'s frame) is
+    /// attached to: when its history name now finds pieces of both caps of an offset extrude, the
+    /// cap that faces the way the sketch does ([`Document::lineage_cap_end_at`]).
+    pub(crate) fn anchored_face_indices_in(
+        &self,
+        state: &ModelState,
+        body: &ModelBody,
+        target: &ConfigFaceTarget,
+        plane: &Plane,
+    ) -> Result<(Vec<usize>, Option<String>)> {
+        match self.anchored_face_indices(state, body, target) {
+            Ok(found) => Ok(found),
+            Err(error) => self.lineage_cap_end_at(body, target, plane).map(|indices| (indices, None)).ok_or(error),
+        }
+    }
+
+    /// The pieces of a face attached by a history name (`Lineage`) on `body` (as built) when the
+    /// name finds pieces of both caps of one extrude: the cap that faces the way `facing` does.
+    /// An extrude whose start is offset off its sketch plane names both caps by one height role
+    /// (`top`, or `bottom`), so once an edit leaves a piece of the other cap too (a cut from that
+    /// offset now reaches under a boss, and its start cap shows there as a ceiling), the name finds
+    /// faces on two planes. Each cap also answers to the end it closes (`cap:low`, `cap:high`),
+    /// and the two ends face opposite ways along the extrusion: the pieces of the one end that faces
+    /// along `facing` are the face that was picked, wherever an edit has moved its level. Any other
+    /// name or attachment, no end or both ends facing that way, or an end whose pieces are not on
+    /// one plane finds nothing.
+    pub(crate) fn lineage_cap_end_at(&self, body: &ModelBody, target: &ConfigFaceTarget, facing: &Plane) -> Option<Vec<usize>> {
+        if !matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage))
+            || body.body.is_mesh()
+            || body.definition_name() != target.body
+        {
+            return None;
+        }
+        let name = &*crate::persistent_name::written_now(&target.name);
+        let (core, _) = crate::history_names::instance_suffix(name);
+        let origin = crate::persistent_name::made_by(core)?;
+        let role = core.strip_prefix(&format!("F{origin}:"))?;
+        if role != "top" && role != "bottom" {
+            return None;
+        }
+        let names = crate::naming::names(body);
+        let pieces: Vec<usize> = (0..names.faces.len())
+            .filter(|&i| {
+                matches!(
+                    crate::history_names::matches(&names, i, name),
+                    Some(crate::history_names::Match::Exact | crate::history_names::Match::Piece)
+                )
+            })
+            .collect();
+        if pieces.len() < 2 {
+            return None;
+        }
+        let end_of = |i: usize| {
+            names.info.get(i).and_then(|info| {
+                info.synonyms
+                    .iter()
+                    .find(|s| {
+                        // A copy's faces carry their instance after the name (`F7:cap:low@F9.1`).
+                        let (end, _) = crate::history_names::instance_suffix(s);
+                        crate::persistent_name::made_by(end) == Some(origin) && (end.ends_with(":cap:low") || end.ends_with(":cap:high"))
+                    })
+                    .cloned()
+            })
+        };
+        // The face faces along `facing` when it lies in one oriented plane with `facing`'s axes
+        // laid through its own origin.
+        let along = |i: usize| {
+            body.body.planar_face(i).is_some_and(|face| {
+                Plane::new(face.origin, facing.x, facing.y).is_some_and(|turned| crate::config::same_oriented_plane(&face, &turned, 0.))
+            })
+        };
+        let mut ends: Vec<String> = pieces.iter().filter_map(|&i| end_of(i)).collect();
+        ends.sort();
+        ends.dedup();
+        let mut wanted = ends.into_iter().filter(|end| {
+            let mut of_end = pieces.iter().copied().filter(|&i| end_of(i).as_deref() == Some(end.as_str())).peekable();
+            of_end.peek().is_some() && of_end.all(along)
+        });
+        let (Some(end), None) = (wanted.next(), wanted.next()) else { return None };
+        let kept: Vec<usize> = pieces.into_iter().filter(|&i| end_of(i).as_deref() == Some(end.as_str())).collect();
+        self.coplanar_pieces(body, &kept, |i| names.verified(i)).ok()?;
+        Some(kept)
     }
 
     pub fn sketch_face_attachment(&self, feature: u64, model: &Model) -> FaceAttachmentStatus {

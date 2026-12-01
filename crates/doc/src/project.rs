@@ -1869,7 +1869,7 @@ fn resolve_anchored_face_omitting(
 ) -> Result<Resolved> {
     let body = doc.anchored_body(st, &anchor.target).ok_or_else(|| lost("anchored projection body"))?;
     // The sketch's plane says when the face was found by fallback; its projection follows it.
-    let (indices, _) = doc.anchored_face_indices(st, body, &anchor.target)?;
+    let (indices, _) = doc.anchored_face_indices_in(st, body, &anchor.target, plane)?;
     let mut resolved = resolve_face_indices(st, plane, kind, &body.name, &indices, skip, None)?;
     // The link keeps the body it was attached on: a face a join split off with a piece of it is
     // found there again, and back on that body once the piece rejoins it.
@@ -2450,7 +2450,7 @@ pub fn face_link_edges(
         return Err(DocError::Invalid("a mesh body's edges have no names to keep deleted members by".into()));
     }
     let indices = match anchor.filter(|_| link.auto_face) {
-        Some(anchor) => doc.anchored_face_indices(st, target, &anchor.target)?.0,
+        Some(anchor) => doc.anchored_face_indices_in(st, target, &anchor.target, &plane)?.0,
         None => vec![
             match &link.face_name {
                 Some(name) => crate::naming::face_on_body(target, name, *at).map(|(i, ..)| i),
