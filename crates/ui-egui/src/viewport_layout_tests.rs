@@ -1284,6 +1284,7 @@ fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
     use crate::prefs::{NAV_PRESETS, NavButton};
     use egui::{Event, Modifiers, PointerButton};
     use solidcraft_engine::Sel;
+    let mut failed = Vec::new();
     for preset in NAV_PRESETS {
         let mut drags: Vec<(PointerButton, Modifiers)> = preset
             .bindings
@@ -1319,19 +1320,32 @@ fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
             let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
             assert!(crate::viewport::pick(&h.app, &proj, from).is_empty() && !crate::shell::covered(&h.app, from), "{case}: empty space");
             let before = h.app.cam;
+            let shown = |h: &Harness| h.app.preview.active && !h.app.preview.rolled_back;
             h.app.synthetic.extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button, pressed: true, modifiers }]);
             h.app.synthetic.extend((1..=6).map(|k| Event::PointerMoved(from + egui::vec2(6.0, 4.0) * k as f32)));
             h.frames_after_preview(8);
-            assert!(h.app.dialog.is_some(), "{case}: the drag keeps Extrude open");
-            assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview stays shown while the view moves");
+            let shown_while_moving = shown(&h);
             let to = from + egui::vec2(36.0, 24.0);
             h.app.synthetic.push(Event::PointerButton { pos: to, button, pressed: false, modifiers });
             h.frames_after_preview(4);
-            assert_ne!(h.app.cam, before, "{case}: the drag moves the view");
-            assert_eq!(h.app.dialog.as_ref().map(|d| d.items()), picked, "{case}: Extrude keeps its profile");
-            assert!(h.app.preview.active && !h.app.preview.rolled_back, "{case}: the preview shows after the drag");
+            // Ctrl still held with the button let go hides the preview to pick what it covers, as before.
+            let held_after = shown(&h);
+            h.app.synthetic.extend([Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(to)]);
+            h.frames_after_preview(4);
+            for (ok, what) in [
+                (shown_while_moving, "the preview hides while the view moves"),
+                (h.app.cam != before, "the drag does not move the view"),
+                (h.app.dialog.as_ref().map(|d| d.items()) == picked, "Extrude loses its profile"),
+                (held_after != modifiers.ctrl, "Ctrl held after the drag does not hide the preview for picking"),
+                (shown(&h), "the preview is gone after the drag"),
+            ] {
+                if !ok {
+                    failed.push(format!("{case}: {what}"));
+                }
+            }
         }
     }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 #[test]
