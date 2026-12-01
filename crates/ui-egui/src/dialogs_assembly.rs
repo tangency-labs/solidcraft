@@ -461,13 +461,15 @@ pub(crate) fn mate_workspace(app: &SolveApp, ui: &mut egui::Ui, dialog: &mut Dia
     let tr = solidcraft_ui_text::tr;
     let mut selected = group;
     ui.horizontal_wrapped(|ui| {
-        for (tab, label) in [
-            (MateGroup::Standard, "ui.mate_standard"),
-            (MateGroup::Advanced, "ui.mate_advanced"),
-            (MateGroup::Mechanical, "ui.mate_mechanical"),
-            (MateGroup::Analysis, "ui.mate_analysis"),
+        for (tab, label, handle) in [
+            (MateGroup::Standard, "ui.mate_standard", "dialog:mate_standard"),
+            (MateGroup::Advanced, "ui.mate_advanced", "dialog:mate_advanced"),
+            (MateGroup::Mechanical, "ui.mate_mechanical", "dialog:mate_mechanical"),
+            (MateGroup::Analysis, "ui.mate_analysis", "dialog:mate_analysis"),
         ] {
-            if ui.selectable_label(selected == tab, tr(label)).clicked() {
+            let response = ui.selectable_label(selected == tab, tr(label));
+            crate::scenario::publish_handle(handle, response.rect.center());
+            if response.clicked() {
                 selected = tab;
             }
         }
@@ -484,45 +486,67 @@ pub(crate) fn mate_workspace(app: &SolveApp, ui: &mut egui::Ui, dialog: &mut Dia
     }
     match selected {
         MateGroup::Standard => {
-            if ui.button(tr("ui.mate_lock_in_place")).clicked() {
+            let lock = ui.button(tr("ui.mate_lock_in_place"));
+            crate::scenario::publish_handle("dialog:mate_lock_in_place", lock.rect.center());
+            if lock.clicked() {
                 command = Some("joint.as_built");
                 kind = TYPES.iter().position(|value| *value == "rigid");
-            } else if !matches!(&dialog.kind, Kind::Assembly(Asm::Constrain(_)))
-                && ui.button(tr("ui.mate_geometry")).clicked()
-            {
-                command = Some("assembly.constraint.create");
+            } else if !matches!(&dialog.kind, Kind::Assembly(Asm::Constrain(_))) {
+                let geometry = ui.button(tr("ui.mate_geometry"));
+                crate::scenario::publish_handle("dialog:mate_geometry", geometry.rect.center());
+                if geometry.clicked() {
+                    command = Some("assembly.constraint.create");
+                }
             }
         }
         MateGroup::Advanced => {
-            if ui.button(tr("ui.mate_limit_angle")).clicked() {
+            let angle = ui.button(tr("ui.mate_limit_angle"));
+            crate::scenario::publish_handle("dialog:mate_limit_angle", angle.rect.center());
+            if angle.clicked() {
                 command = Some("joint.create");
                 kind = TYPES.iter().position(|value| *value == "revolute");
                 limits = true;
-            } else if ui.button(tr("ui.mate_limit_distance")).clicked() {
-                command = Some("joint.create");
-                kind = TYPES.iter().position(|value| *value == "slider");
-                limits = true;
-            } else if ui.button(solidcraft_ui_text::tr_label("Motion Link")).clicked() {
-                command = Some("joint.motion_link");
+            } else {
+                let distance = ui.button(tr("ui.mate_limit_distance"));
+                crate::scenario::publish_handle("dialog:mate_limit_distance", distance.rect.center());
+                if distance.clicked() {
+                    command = Some("joint.create");
+                    kind = TYPES.iter().position(|value| *value == "slider");
+                    limits = true;
+                } else {
+                    let link = ui.button(solidcraft_ui_text::tr_label("Motion Link"));
+                    crate::scenario::publish_handle("dialog:mate_motion_link", link.rect.center());
+                    if link.clicked() {
+                        command = Some("joint.motion_link");
+                    }
+                }
             }
         }
         MateGroup::Mechanical => {
-            if ui.button(tr("ui.mate_hinge")).clicked() {
+            let hinge = ui.button(tr("ui.mate_hinge"));
+            crate::scenario::publish_handle("dialog:mate_hinge", hinge.rect.center());
+            if hinge.clicked() {
                 command = Some("joint.create");
                 kind = TYPES.iter().position(|value| *value == "revolute");
-            } else if ui.button(tr("ui.mate_pin_slot")).clicked() {
-                command = Some("joint.create");
-                kind = TYPES.iter().position(|value| *value == "pin_slot");
             } else {
-                for (id, label) in [
-                    ("joint.gear", "Gear"),
-                    ("joint.rack_pinion", "Rack and Pinion"),
-                    ("joint.screw", "Screw"),
-                    ("joint.cam", "Cam"),
-                ] {
-                    if ui.button(solidcraft_ui_text::tr_label(label)).clicked() {
-                        command = Some(id);
-                        break;
+                let pin_slot = ui.button(tr("ui.mate_pin_slot"));
+                crate::scenario::publish_handle("dialog:mate_pin_slot", pin_slot.rect.center());
+                if pin_slot.clicked() {
+                    command = Some("joint.create");
+                    kind = TYPES.iter().position(|value| *value == "pin_slot");
+                } else {
+                    for (id, label, handle) in [
+                        ("joint.gear", "Gear", "dialog:mate_gear"),
+                        ("joint.rack_pinion", "Rack and Pinion", "dialog:mate_rack_pinion"),
+                        ("joint.screw", "Screw", "dialog:mate_screw"),
+                        ("joint.cam", "Cam", "dialog:mate_cam"),
+                    ] {
+                        let response = ui.button(solidcraft_ui_text::tr_label(label));
+                        crate::scenario::publish_handle(handle, response.rect.center());
+                        if response.clicked() {
+                            command = Some(id);
+                            break;
+                        }
                     }
                 }
             }
@@ -543,7 +567,8 @@ pub(crate) fn mate_workspace(app: &SolveApp, ui: &mut egui::Ui, dialog: &mut Dia
 
     if let Kind::Assembly(Asm::Constrain(form)) = &mut dialog.kind {
         form.analyze_saved = selected == MateGroup::Analysis;
-        ui.checkbox(&mut dialog.preview_enabled, tr("ui.mate_preview"));
+        let preview = ui.checkbox(&mut dialog.preview_enabled, tr("ui.mate_preview"));
+        crate::scenario::publish_handle("dialog:mate_preview", preview.rect.center());
     }
 
     egui::CollapsingHeader::new(tr("ui.mate_list")).show(ui, |ui| {
@@ -557,7 +582,9 @@ pub(crate) fn mate_workspace(app: &SolveApp, ui: &mut egui::Ui, dialog: &mut Dia
             .filter(|joint| crate::timeline_scope::joint_in_edit_scope(app, joint))
         {
             let (_, label) = joint_look(joint.kind, joint.constraint);
-            if ui.button(&joint.name).on_hover_text(label).clicked() {
+            let response = ui.button(&joint.name).on_hover_text(label);
+            crate::scenario::publish_handle(&format!("dialog:mate_joint:{}", joint.id), response.rect.center());
+            if response.clicked() {
                 edit = Some(joint.id);
             }
         }
