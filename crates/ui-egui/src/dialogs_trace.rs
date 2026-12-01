@@ -64,6 +64,14 @@ fn path(s: &Session, sel: &Sel) -> Option<Vec<u64>> {
 pub(super) fn placement(s: &Session, inputs: &[SelInput]) -> Option<(Vec<u64>, Vec3, Mat, Mat)> {
     let pick = sel_items(inputs, 0).first()?;
     let (snap, path) = (snap_of(s, pick)?, path(s, pick)?);
+    // A previewed motion study shows the parts of a flexible subassembly occurrence in poses that
+    // are not the design's own: there the part's frame as shown and as placed differ by the pose
+    // too, and the documents say both.
+    if s.pending_poses.is_some() {
+        let (_, shown) = s.placed_document().path_placement(&path)?;
+        let (_, placed) = s.doc.path_placement(&path)?;
+        return Some((path, snap.at, shown, placed));
+    }
     let world = |shown: bool| {
         path.iter().try_fold(IDENTITY, |m, id| {
             let o = s.doc.occurrences.iter().find(|o| o.id == *id)?;
@@ -136,10 +144,10 @@ pub(crate) fn stop_text(v: &Value) -> Option<String> {
     // The values come from the engine: a missing key is an empty name, never a panic.
     let name = |m: &serde_json::Map<String, Value>, key: &str| m.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     if let Some(l) = v["stopped_by_loop"].as_object() {
-        return Some(solidcraft_ui_text::format("trace.stopped_by_loop", &[("sample", &at), ("joint", &name(l, "joint"))]));
+        return Some(tr!("trace.stopped_by_loop", sample = &at, joint = &name(l, "joint")));
     }
     let c = v["stopped_by_contact"].as_object()?;
-    Some(solidcraft_ui_text::format("trace.stopped_by_contact", &[("sample", &at), ("a", &name(c, "a")), ("b", &name(c, "b"))]))
+    Some(tr!("trace.stopped_by_contact", sample = &at, a = &name(c, "a"), b = &name(c, "b")))
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
@@ -200,7 +208,7 @@ pub fn rows(app: &mut crate::SolveApp, ui: &mut egui::Ui, f: &mut TraceForm, inp
         let (text, tone) = match r {
             Ok(v) => match stop_text(v) {
                 Some(why) => (why, crate::ui_kit::StatusTone::Warning),
-                None => (solidcraft_ui_text::format("trace.points", &[("count", &v["samples"].to_string())]), crate::ui_kit::StatusTone::Dim),
+                None => (tr!("trace.points", count = &v["samples"].to_string()), crate::ui_kit::StatusTone::Dim),
             },
             Err(e) => (solidcraft_ui_text::tr_label(e).to_string(), crate::ui_kit::StatusTone::Dim),
         };
@@ -244,15 +252,15 @@ mod shared_status_baseline_tests {
         }
         assert_eq!(
             stop_text(&json!({"stopped_at":3,"stopped_by_loop":{"joint":"Hinge"},"stopped_by_contact":{"a":"A","b":"B"}})),
-            Some(solidcraft_ui_text::format("trace.stopped_by_loop", &[("sample", "3"), ("joint", "Hinge")]))
+            Some(tr!("trace.stopped_by_loop", sample = "3", joint = "Hinge"))
         );
         assert_eq!(
             stop_text(&json!({"stopped_at":4,"stopped_by_contact":{"a":"A","b":"B"}})),
-            Some(solidcraft_ui_text::format("trace.stopped_by_contact", &[("sample", "4"), ("a", "A"), ("b", "B")]))
+            Some(tr!("trace.stopped_by_contact", sample = "4", a = "A", b = "B"))
         );
         assert_eq!(
             stop_text(&json!({"stopped_at":0,"stopped_by_contact":{"a":1,"b":null}})),
-            Some(solidcraft_ui_text::format("trace.stopped_by_contact", &[("sample", "0"), ("a", ""), ("b", "")]))
+            Some(tr!("trace.stopped_by_contact", sample = "0", a = "", b = ""))
         );
     }
 }

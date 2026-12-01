@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "cmd.sketch_constraint_pierce": "نقطة اختراق",
+    "help.sketch.constraint.pierce": "يثبت نقطة حيث يعبر منحنى من رسم سابق مستوى هذا الرسم. تتبع النقطة المنحنى عندما يتغير ذلك الرسم."
+  },
+  "de": {
+    "cmd.sketch_constraint_pierce": "Durchstoßpunkt",
+    "help.sketch.constraint.pierce": "Hält einen Punkt dort, wo eine Kurve einer früheren Skizze die Ebene dieser Skizze durchstößt. Der Punkt folgt der Kurve, wenn sich diese Skizze ändert."
+  },
+  "en": {
+    "cmd.sketch_constraint_pierce": "Pierce",
+    "help.sketch.constraint.pierce": "Holds a point where a curve of an earlier sketch crosses this sketch's plane. The point follows the curve when that sketch changes."
+  },
+  "he": {
+    "cmd.sketch_constraint_pierce": "נקודת חדירה",
+    "help.sketch.constraint.pierce": "מחזיק נקודה במקום שבו עקומה של סקיצה קודמת חוצה את מישור הסקיצה הזו. הנקודה עוקבת אחרי העקומה כשהסקיצה ההיא משתנה."
+  },
+  "ja": {
+    "cmd.sketch_constraint_pierce": "貫通点",
+    "help.sketch.constraint.pierce": "前のスケッチの曲線がこのスケッチの平面と交わる位置に点を固定します。そのスケッチが変わると、点は曲線に追従します。"
+  },
+  "ko": {
+    "cmd.sketch_constraint_pierce": "관통점",
+    "help.sketch.constraint.pierce": "이전 스케치의 곡선이 이 스케치 평면을 지나는 위치에 점을 고정합니다. 그 스케치가 바뀌면 점이 곡선을 따라갑니다."
+  },
+  "vi": {
+    "cmd.sketch_constraint_pierce": "Điểm xuyên",
+    "help.sketch.constraint.pierce": "Giữ một điểm tại nơi một đường cong của bản phác thảo trước cắt qua mặt phẳng của bản phác thảo này. Điểm đi theo đường cong khi bản phác thảo đó thay đổi."
+  },
+  "zh": {
+    "cmd.sketch_constraint_pierce": "穿透点",
+    "help.sketch.constraint.pierce": "将点保持在先前草图的曲线穿过本草图平面的位置。该草图改变时，点随曲线移动。"
+  }
+}

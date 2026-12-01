@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::{FeatureKind, ProfileSel};
 use solidcraft_geom::MeshGeom;
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -27,7 +28,7 @@ fn breaking_offset_preserves_downstream_material_history_and_source_independence
         assert_eq!(session.undo.len(), history + 1);
         assert!(session.model.results.iter().all(|result| result.error.is_none()));
         assert!(
-            matches!(&session.doc.features.last().unwrap().kind, FeatureKind::Extrude { profiles: ProfileSel::Curves { loops }, .. } if loops == &vec![curves.clone()])
+            matches!(&session.doc.features.last().unwrap().kind, FeatureKind::Extrude { profiles: ProfileSel::Curves { loops, .. }, .. } if loops == &vec![curves.clone()])
         );
         let frozen = session.doc.to_json();
         assert!((session.world_state().unwrap().bodies.last().unwrap().mesh().measure().volume.abs() - before_volume).abs() < 1e-6);
@@ -148,4 +149,127 @@ fn an_outline_outside_a_dog_bone_meets_outside_both_notches() {
     let outside = 20.0 + 44f64.sqrt();
     assert_eq!(notches.len(), 4, "{notches:?}");
     assert!(notches.iter().zip([-outside, -outside, outside, outside]).all(|(x, want)| (x - want).abs() < 1e-6), "{notches:?}");
+}
+
+/// #8107: the same dog bone drawn 2 mm inside. The ends' copies shrink away from each other at
+/// each notch and no longer meet; the outline closes round the notch with an arc of the offset
+/// distance about the point where the ends touch, inside the bone.
+#[test]
+fn an_outline_inside_a_dog_bone_rounds_each_notch() {
+    use solidcraft_geom::prelude::*;
+    let mut session = Session::default();
+    run(&mut session, "sketch.create", json!({"plane":"XY","name":"Bone"}));
+    let sketch = session.active_sketch.unwrap();
+    run(&mut session, "sketch.line", json!({"points":[[-10,-10],[10,-10]]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[20,-10],"start":[10,-10],"end":[20,0]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"end":[10,10]}));
+    run(&mut session, "sketch.line", json!({"points":[[10,10],[-10,10]]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[-20,10],"start":[-10,10],"end":[-20,0]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[-20,-10],"start":[-20,0],"end":[-10,-10]}));
+    run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":2,"side":[0,0]}));
+    let check = |session: &Session| {
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let record = sk.offsets.last().unwrap();
+        assert_eq!(record.outputs.len(), 8, "six copies and a round at each notch");
+        let mut ends: Vec<solidcore_record::Vec2> = Vec::new();
+        let mut rounds = Vec::new();
+        for id in &record.outputs {
+            match sk.curves[sk.curve_index(id).unwrap()].kind {
+                solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([sk.points[a].pos, sk.points[b].pos]),
+                solidcraft_sketch::CurveKind::Arc { c, a, b } => {
+                    let (c, a, b) = (sk.points[c].pos, sk.points[a].pos, sk.points[b].pos);
+                    ends.extend([a, b]);
+                    if c.y.abs() < 1e-9 {
+                        let start = (a - c).angle();
+                        let sweep = ((b - c).angle() - start).rem_euclid(std::f64::consts::TAU);
+                        let middle = c + solidcore_record::Vec2::from_angle(start + sweep * 0.5) * c.dist(a);
+                        rounds.push((c.x, c.dist(a), c.dist(b), middle));
+                    }
+                }
+                _ => panic!("{id} is no line or arc"),
+            }
+        }
+        // A closed outline: every end is shared by exactly two curves.
+        assert!(ends.iter().all(|p| ends.iter().filter(|q| q.dist(*p) < 1e-9).count() == 2), "{ends:?}");
+        rounds.sort_by(|x, y| x.0.total_cmp(&y.0));
+        assert_eq!(rounds.len(), 2, "{rounds:?}");
+        for ((x, ra, rb, middle), notch) in rounds.into_iter().zip([-20.0, 20.0]) {
+            assert!((x - notch).abs() < 1e-9 && (ra - 2.0).abs() < 1e-9 && (rb - 2.0).abs() < 1e-9, "{x} {ra} {rb}");
+            // Half a circle into the bone, not out into the notch.
+            assert!(middle.dist(solidcore_record::Vec2::new(notch - 2.0f64.copysign(notch), 0.0)) < 1e-9, "{middle:?}");
+        }
+    };
+    check(&session);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+    check(&reopened);
+}
+
+/// A curve drawn from a corner of an offset of lines and arcs gets a point of its own there,
+/// coincident with the corner, which stays the offset's alone (#24687).
+#[test]
+fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
+    let (mut session, sketch, _) = rounded_source();
+    let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":"3 mm","side":[0,-50]}));
+    let first = offset["curves"][0].as_str().unwrap().to_string();
+    let param = offset["param"].as_str().unwrap().to_string();
+    let corner = |session: &Session| {
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let (solidcraft_sketch::CurveKind::Line { b, .. } | solidcraft_sketch::CurveKind::Arc { b, .. }) =
+            sk.curves[sk.curve_index(&first).unwrap()].kind
+        else {
+            panic!("a line or an arc")
+        };
+        (b, sk.points[b].id.clone(), sk.points[b].pos)
+    };
+    let (_, id, at) = corner(&session);
+    let curve_ids = |session: &Session| session.model.state().sketch(sketch).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    let before = curve_ids(&session);
+    let line = run(&mut session, "sketch.line", json!({"points":[format!("{first}.end"),[60,-60]]}))["curves"][0].as_str().unwrap().to_string();
+    // By the point's id, as a centre too, and as a second curve at the same corner.
+    run(&mut session, "sketch.circle.center", json!({"center":id,"radius":2}));
+    run(&mut session, "sketch.line", json!({"points":[[60,-70],id],"connect":false}));
+    // The commands that do not connect the points they add.
+    run(&mut session, "sketch.spline.fit_point", json!({"points":[id,[70,-60],[80,-75]]}));
+    run(&mut session, "sketch.spline.control_point", json!({"points":[id,[50,-80],[60,-90],[75,-90]]}));
+    run(&mut session, "sketch.conic", json!({"start":id,"end":[90,-60],"apex":[70,-40]}));
+    run(&mut session, "sketch.arc.tangent", json!({"start":id,"end":[-20,-60]}));
+    let other = format!("{}.start", offset["curves"][2].as_str().unwrap());
+    run(&mut session, "sketch.blend_curve", json!({"a":id,"b":other}));
+    run(&mut session, "sketch.construction_line", json!({"at":id,"through":[100,-90]}));
+    run(&mut session, "sketch.construction_line.horizontal", json!({"at":id}));
+    let drawn: Vec<String> = curve_ids(&session).into_iter().filter(|id| !before.contains(id)).collect();
+    assert!(drawn.len() >= 10 && drawn.contains(&line), "{drawn:?}");
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "sketch.edit", json!({"sketch":sketch}));
+    run(&mut session, "sketch.line", json!({"points":[[80,80],[90,90]]}));
+    let tied = |session: &Session| {
+        let (n, _, at) = corner(session);
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        sk.validate_offset_topologies().unwrap();
+        // The points coincident with the corner are at it, and every curve drawn there has one.
+        let own: Vec<usize> = sk
+            .constraints
+            .iter()
+            .filter_map(|c| match c.kind {
+                solidcraft_sketch::ConstraintKind::Coincident { p, q } if p == n => Some(q),
+                solidcraft_sketch::ConstraintKind::Coincident { p, q } if q == n => Some(p),
+                _ => None,
+            })
+            .collect();
+        for &q in &own {
+            assert!(sk.points[q].pos.dist(at) < 1e-7, "{:?} is not at the corner {at:?}", sk.points[q].pos);
+        }
+        for id in &drawn {
+            let curve = &sk.curves[sk.curve_index(id).unwrap()];
+            assert!(own.iter().any(|&q| curve.kind.uses(q)), "{id} ({:?}) does not follow the corner", curve.kind);
+        }
+        assert!(sk.curves.iter().filter(|c| c.kind.uses(n)).all(|c| offset["curves"].as_array().unwrap().iter().any(|id| id == c.id.as_str())));
+    };
+    tied(&session);
+    run(&mut session, "parameters.change", json!({"name":param,"expression":"5 mm"}));
+    assert!(corner(&session).2.dist(at) > 1.0, "the offset moved");
+    tied(&session);
 }

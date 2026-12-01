@@ -38,11 +38,19 @@ later pull requests, one topic at a time, each pointing at its entry here.
 A view of the timeline that draws each feature in the row of the component it changes, with one
 column for each step.
 
-- **In SolidCraft:** the 2D Timeline button in the History's header (`timeline_2d`) and the options
+- **In SolidCraft:** the chevron in the bottom History's header (`timeline_2d`) and the options
   behind its settings button (`timeline_2d_*`); its two parts are the *modeling track* and the *assembly track*.
 - **Don't use:** 2D history, matrix timeline.
 - **Elsewhere:** multi-track timeline.
 - **For translators:** not a 2D sketch. Keep "2D" as written.
+
+### 3D Brush
+
+A tool for drawing and erasing freehand strokes in the 3D view.
+
+- **In SolidCraft:** `sketch.brush_3d` starts the tool or adds a stroke by command.
+  `sketch.erase_ink` erases strokes by command.
+- **For translators:** a sketching tool for ideas and annotations.
 
 ### abbe number
 
@@ -73,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material*.
+*material* and *display opacity*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -129,6 +137,19 @@ chart often gives it for a 90° bend. Compare *bend allowance*.
   Rules › Unfold › Bend Deduction), with the 90° value in `unfold_value`.
 - **Elsewhere:** BD.
 - **For translators:** a length taken off the flat blank, not a tax or a logical deduction.
+
+### bend offset
+
+The distance an edge flange's bend is moved out past where its bend position starts it.
+
+The panel the flange stands on grows by the strip between, and so does the flat. A negative bend
+offset moves the bend in.
+
+- **In SolidCraft:** the Flange dialog's Bend Offset; `sheet.flange`'s `offset` and the edge
+  flange feature's `offset` key.
+- **Don't use:** flange offset, bend shift.
+- **Elsewhere:** offset (of a flange position).
+- **For translators:** not an offset plane, not the Combine offset, and not a sketch offset.
 
 ### bill of materials
 
@@ -243,7 +264,8 @@ of it.
 
 - **In SolidCraft:** `component.create`, `component.activate`, and the other `component.*`
   commands; the `components` design-file key.
-- **Don't use:** part, assembly, sub-assembly (for the component itself).
+- **Don't use:** part, assembly, sub-assembly (for the component itself; see *subassembly* and
+  *linked subassembly* for a component that holds components).
 - **Elsewhere:** component, part, sub-assembly.
 - **For translators:** not an occurrence.
 
@@ -359,6 +381,17 @@ A dimension can drive the sketch, or be driven by it and only show the value.
 - **Elsewhere:** dimension, dimensional constraint, driving dimension.
 - **For translators:** not a drawing dimension and not a measured value.
 
+### display opacity
+
+How opaque a body or component is drawn in the modelling view, in percent of what its appearance
+says. It changes no appearance, and renders and exports do not use it. Compare *appearance*, whose
+own opacity is part of how the body looks everywhere.
+
+- **In SolidCraft:** **Opacity** in the menus of bodies and components; `browser.opacity`.
+- **Don't use:** transparency (the opposite scale), visibility (that is Show/Hide).
+- **Elsewhere:** opacity.
+- **For translators:** in the menus the word is only *Opacity*.
+
 ### dogbone
 
 A round relief, of a router bit's diameter, cut into an inside corner so that a square part seats
@@ -428,6 +461,19 @@ A connection made by alternating rectangular projections on two parts.
 - **Elsewhere:** box joint, finger joint.
 - **For translators:** a woodworking connection, not an anatomical joint.
 
+### flexible occurrence
+
+An occurrence of a linked subassembly that has the joints of the linked design, so that its components move.
+
+Each occurrence of a linked subassembly is flexible or rigid on its own. A flexible occurrence
+has its own *pose*.
+
+- **In SolidCraft:** `flexible` on `component.insert_design`, `component.relink` and
+  `component.link_mode` (with `occurrence`); **Make Flexible** in the occurrence's menu; the
+  `flexible` key of a link's `tree` in the design file.
+- **Don't use:** adaptive, unlocked.
+- **Elsewhere:** flexible sub-assembly.
+- **For translators:** the occurrence is flexible, not the bodies in it.
 ### folder
 
 One of the browser's fixed sections of a component: Bodies, Sketches, Construction, Joints.
@@ -477,6 +523,14 @@ a new row takes the next number at its level. A row listed under another reads a
 - **Don't use:** position, balloon number, find number; index.
 - **Elsewhere:** item number, item, find number, balloon number.
 - **For translators:** a label, not a quantity or a count; not a part number.
+
+### key parameter
+
+A named value marked with a star for frequent changes.
+
+- **In SolidCraft:** `parameters.favorite`; the Key parameters band and its compact fields and sliders.
+- **Don't use:** favourites as the name of a separate, duplicated list.
+- **For translators:** a frequently changed input, not a keyboard key or a database key.
 
 ### keyboard profile
 
@@ -538,6 +592,19 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### linked subassembly
+
+A linked component whose link keeps the components of the linked design as components inside it.
+
+Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible occurrence*.
+
+- **In SolidCraft:** `structure` on `component.insert_design`, `component.relink` and
+  `component.link_mode`; `subcomponents` in their replies; **Keep Its Components** in a linked
+  component's menu; the `tree` key of a link in the design file.
+- **Don't use:** nested assembly, child assembly, linked assembly.
+- **Elsewhere:** sub-assembly, nested assembly.
+- **For translators:** see *subassembly*; this entry is the linked kind.
+
 ### master spline
 
 One tooth left out, or one space filled, in a shaft spline, so that the hub goes on in one position only.
@@ -547,7 +614,6 @@ One tooth left out, or one space filled, in a shaft spline, so that the hub goes
 - **Don't use:** key, keyway (for the odd tooth).
 - **Elsewhere:** master spline, indexing spline.
 - **For translators:** not a sketch spline, which is a curve through points.
-
 ### material
 
 The physical substance of a body, which sets its density and mechanical properties.
@@ -744,6 +810,18 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
 
+### pose (of a flexible occurrence)
+
+The arrangement of the components inside one flexible occurrence of a linked subassembly.
+
+Two flexible occurrences of one linked subassembly can have different poses. A rigid occurrence
+shows the *saved pose*: the arrangement that the linked design was saved with.
+
+- **In SolidCraft:** the `assembly.poses` key of the design file.
+- **Don't use:** position, configuration, state.
+- **Elsewhere:** position, positional representation.
+- **For translators:** not the position of the occurrence itself.
+
 ### press-in hardware
 
 A nut, stud or standoff that is pressed into a punched hole in sheet metal and holds there without welding or a loose nut.
@@ -751,7 +829,6 @@ A nut, stud or standoff that is pressed into a punched hole in sheet metal and h
 - **In SolidCraft:** `sheet.hardware` cuts its mounting hole and records it in a Hole's `hardware` (`kind`: `nut`, `flush_nut`, `stud`, `standoff`; `thread`; `length`; `part`); sizes in `docs/hardware-catalogue.md`.
 - **Don't use:** insert, and a maker's product names.
 - **For translators:** a fastener fixed in the sheet itself, not a loose screw or a standard part inserted as a component (`parts.fastener`).
-
 ### print face
 
 The flat face of a body that lies on the print bed when the body is sent to a slicer.
@@ -806,6 +883,20 @@ dependents that were suppressed separately there in the same session.
 - **Elsewhere:** keep suppression state.
 - **For translators:** not Undo and not opening a saved version of a design.
 
+### rigid occurrence
+
+An occurrence of a linked subassembly that moves as one body and shows the saved pose.
+
+A new occurrence is rigid. The joints of the linked design are not joints of the design that
+uses a rigid occurrence. See *flexible occurrence*.
+
+- **In SolidCraft:** `flexible: false` on `component.link_mode` (with `occurrence`); **Make
+  Rigid** in the occurrence's menu.
+- **Don't use:** fixed (`joint.list` gives the occurrences that are held still as `fixed`),
+  locked.
+- **Elsewhere:** rigid sub-assembly.
+- **For translators:** see *Words with more than one meaning*, "rigid".
+
 ### rollback marker
 
 The marker in the timeline after which no feature is computed.
@@ -833,6 +924,22 @@ to each other keep a quarter, three an eighth. A section has at most six.
 - **Elsewhere:** section plane, cutting plane, clipping plane.
 - **For translators:** a view-only cut that changes no geometry, not a Split Body or a Plane
   feature.
+
+### section stack
+
+A row of parallel planes through a mesh body, each with a sketch of the curves fitted to the
+mesh's section there, and optionally the slabs extruded between them.
+
+The planes run along one plane's normal at a set spacing; a plane that misses the mesh gets no
+sketch. The sketches and slabs are ordinary features in one timeline folder.
+
+- **In SolidCraft:** `mesh.section_stack` (`body`, `plane`, `from`, `to`, `spacing`,
+  `max_sections`, `extrude`, `name`); the Section Stack button under SURFACE › Convert.
+- **Don't use:** slice stack, X-ray (for the command), section sketch.
+- **Elsewhere:** mesh slicing, cross-section stack.
+- **For translators:** "section" is a cut through a mesh body that makes sketch geometry, not
+  a section plane of Section Analysis, which only changes the view; "slabs" are the solid layers
+  extruded between the planes.
 
 ### settings profile
 
@@ -911,6 +1018,34 @@ flange slope.
 - **Elsewhere:** standard section, section size, section designation.
 - **For translators:** a steel section's size by name, not a dimension and not a standard part.
 
+### star point
+
+A point of a Form where more or fewer than four patches meet, or more than three on its open
+boundary.
+
+- **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`).
+- **Don't use:** pole, singular point.
+- **Elsewhere:** extraordinary vertex, irregular vertex.
+- **For translators:** not a star shape or a rating star.
+
+### stroke
+
+A freehand curve in a sketch with its own color and diameter.
+
+- **In SolidCraft:** **Edit Stroke**, the `strokes` command input, and the saved `ink_color` and `ink_diameter` fields.
+
+### subassembly
+
+A component that holds components.
+
+The bill of materials counts the parts of a subassembly through it. A *linked subassembly* is
+a subassembly whose components come from a linked design.
+
+- **In SolidCraft:** `assembly.bom` (`levels: "top"` lists a subassembly as one row).
+- **Don't use:** sub-assembly, nested assembly.
+- **Elsewhere:** sub-assembly.
+- **For translators:** one word, without a hyphen.
 ### surface texture indication
 
 A drawing requirement for the small-scale shape of a manufactured surface, expressed by
@@ -921,6 +1056,22 @@ parameters and a production-process symbol.
 - **Don't use:** appearance, render material.
 - **For translators:** describes manufactured geometry and acceptance requirements.
 
+### tab and slot
+
+A joint between two flat plates that meet at a right angle, made of tongues on one plate's edge
+(tabs) that pass through matching openings in the other plate's face (slots), with a clearance on
+each side of every tab.
+
+The tab plate gets the tabs, the slot plate gets the slots; a plate joint is one place where a tab
+plate's end meets a slot plate's face, and one feature can make several.
+
+- **In SolidCraft:** the `solid.tab_slot` command ("Tab and Slot") and its `tab_slot` feature
+  type; its `tab_plates`, `slot_plates`, `count`, `spacing`, `tab_width`, `end_distance`,
+  `clearance` (on each side) and `protrusion` parameters and design-file keys.
+- **Don't use:** slot and tab, tabbed joint, finger joint (a corner joint), mortise and tenon.
+- **Elsewhere:** tab and slot, slot and tab joint, tab-and-slot construction.
+- **For translators:** a tab is a tongue of a plate, not a tab of the window or the ribbon; see
+  *Words with more than one meaning*, "Tab" and "Clearance".
 ### thin-film interference
 
 Interference between coherent optical waves reflected at the interfaces of a thin layer.
@@ -936,6 +1087,21 @@ The ordered list of a design's features, which SolidCraft computes from first to
 - **Don't use:** feature history, history (for the timeline).
 - **Elsewhere:** timeline, history, feature tree.
 - **For translators:** not the undo history.
+
+### tip (of a loft)
+
+How a loft closes at a sketch point that ends it: in a point, its walls straight from the
+profile, or in a dome that reaches the sketch point tangent to the plane through it parallel to
+the profile's sketch plane.
+
+- **In SolidCraft:** the `tip` key of a point section of `solid.loft` (`{sketch, point, tip}`)
+  and of the design file: `pointed` (the default, and a loft saved without the key) or
+  `tangent`; the Loft dialog's Tip row, shown when a sketch point is among the profiles.
+- **Don't use:** end condition (that is how a loft leaves a profile or a face), cap, apex (for
+  the choice; the apex is the sketch point itself).
+- **Elsewhere:** point end condition, sharp or tangent point, domed end.
+- **For translators:** the end of the solid, not a hint or a piece of advice; "Tangent" is the
+  geometric relation, as in a tangent constraint.
 
 ### turn (of two rounds)
 
@@ -1050,12 +1216,14 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a minimum distance field | clearance | the Interference and plastic rules dialogs; `solid.finger_joint` |
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
+| | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |
 | | a hem that lies flat on the sheet | flat hem | the Hem dialog's type |
 | Tab | flat material a sheet metal Tab adds to a panel | tab (sheet metal) | `sheet.tab`, `cmd.sheet_tab` |
 | | a page of the ribbon or of a document strip | tab (ribbon, document) | the ribbon tabs, the document tabs |
+| | a tongue on a plate's edge that goes through a slot | tab (joint) | `solid.tab_slot`, `ui.tab_slot.*` |
 | Round | a round relief or corner shape | round (shape) | relief shapes, plastic rests, ruled surface corners |
 | | a fillet | *fillet* | `solid.fillet` |
 | Normal | a sketch entity that isn't a construction entity | normal (line type) | the sketch palette's line type |
@@ -1083,6 +1251,15 @@ solid bead or change mass properties.
 A separate, constant-thickness plate attached to a structural member's planar face,
 used as a base plate or bolted end plate. A bolt pattern describes the through holes
 in the plate; creating one does not drill or join the supporting member.
+
+**rigid** is used for four things:
+
+- a *rigid joint*, which holds two occurrences together;
+- a *rigid group*, the Rigid Group command, which joins several occurrences with rigid joints;
+- an imported assembly, whose components are held together by rigid joints until Unlock
+  Contents;
+- a *rigid occurrence* of a linked subassembly, which has no joints at all and moves as one
+  body because the linked design places its components.
 
 ## Two commands, one label
 

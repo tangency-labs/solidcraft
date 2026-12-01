@@ -124,6 +124,7 @@
 //!   too: `SmOffsetSurface::GetSingularities()` (no arguments, returning the stored
 //!   flags) hides the virtual rather than overriding it.
 
+use crate::math::det;
 use core::f64::consts::PI;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -561,6 +562,24 @@ impl OffsetSurface {
     /// `f` must not evaluate this offset (it would not see the pending extension).
     pub fn with_extended_base_surface<T>(&self, f: impl FnOnce(Option<&Surface>) -> T) -> T {
         self.with_current_extension(f)
+    }
+
+    /// Not upstream (SolidCraft #19679): the point at which [`OffsetSurface::evaluate_point`]
+    /// reads its base (or the extension in its place) for `uv`: `uv` wrapped across a
+    /// periodic seam, clamped to a singular side or to the domain, as that evaluation picks
+    /// it. The offset point's foot is there: past a periodic seam, the base read at `uv`
+    /// itself clamps to the seam where the offset wraps `uv` across it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetSurface::evaluate_point`]'s choice of surface (an offset nested
+    /// twice, a base that must be extended and is no B-spline, the extension).
+    pub fn evaluated_uv(&self, k: &Kernel, uv: Point2) -> Result<Point2> {
+        self.with_extension(|ext| {
+            let (base, _) = self.nested_base(OP_POINT)?;
+            let (_use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
+            Ok(uv)
+        })
     }
 
     /// Runs `f` on the surface upstream's `m_pExtendedSurface` holds now: the pending
@@ -1133,6 +1152,24 @@ impl OffsetSurface {
         self.with_extension(|ext| self.point_with(k, ext, uv))
     }
 
+    /// The base surface's point at `uv`, extended past its domain as the offset is, with no
+    /// offset applied; an extension made serves this call only, as
+    /// [`OffsetSurface::evaluate_point`] evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Those of the base surface's evaluation and of its extension.
+    pub fn base_point_extending_for_call(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
+        // a base that is itself an offset is evaluated as itself, with the offset it carries
+        if matches!(self.surface.kind(), SurfaceKind::OffsetSurface(_)) {
+            return self.surface.evaluate_point(k, uv);
+        }
+        self.with_extension(|ext| {
+            let (surface, uv) = self.surface_in_use(k, ext, &self.surface, uv)?;
+            surface.evaluate_point(k, uv)
+        })
+    }
+
     /// [`OffsetSurface::evaluate_point`], storing an extension it makes in
     /// `m_pExtendedSurface` (upstream's `const` cast).
     ///
@@ -1459,8 +1496,15 @@ impl OffsetSurface {
     }
 
     /// The body of [`OffsetSurface::evaluate_point`] with the extension of the call.
-    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
-        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+    /// The surface `uv` is evaluated on, with `uv` on it: the base or its extension, as
+    /// [`OffsetSurface::select_surface`] picks it.
+    fn surface_in_use<'s>(
+        &self,
+        k: &Kernel,
+        ext: &'s mut Extension<'_>,
+        base: &'s Surface,
+        uv: Point2,
+    ) -> Result<(&'s Surface, Point2)> {
         let (use_ext, uv, _domain) = self.select_surface(k, ext, base, uv)?;
         let surface = if use_ext {
             ext.current().ok_or_else(|| {
@@ -1476,6 +1520,12 @@ impl OffsetSurface {
         } else {
             base
         };
+        Ok((surface, uv))
+    }
+
+    fn point_with(&self, k: &Kernel, ext: &mut Extension<'_>, uv: Point2) -> Result<Point3> {
+        let (base, offset_distance) = self.nested_base(OP_POINT)?;
+        let (surface, uv) = self.surface_in_use(k, ext, base, uv)?;
 
         // Optimization for zero offset distance
         if offset_distance == 0.0 {
@@ -1637,6 +1687,131 @@ impl OffsetSurface {
         let cond_uv = (only_upper_half && hod >= 2) || (!only_upper_half && hu >= 1 && hv >= 1);
         let cond_uuv = (only_upper_half && hod >= 3) || (!only_upper_half && hu >= 2 && hv >= 1);
         let cond_uvv = (only_upper_half && hod >= 3) || (!only_upper_half && hu >= 1 && hv >= 2);
+
+        // Exact order-1 L'Hôpital limit for Simple evaluation at a verified smooth collapsed
+        // boundary pole where:
+        // 1. the actual tangents' cross product is below upstream's degeneracy threshold
+        //    (`|bu x bv| < tol`) and negligible compared to the first-order cross-limit
+        //    (`|bu x bv| <= 10 * EFF_ZERO * |N1| * inward_span`), so regular points always
+        //    keep the normal from their actual tangents;
+        // 2. `uv` lies on a boundary verified as collapsed by `base_singularities(k, surface)`
+        //    (fresh even after `reverse`, `swap_uv`, `trim_with_domain`, or extension),
+        //    supplying the exact inward parameter sign `s` (+1 at min, -1 at max);
+        // 3. the collapsed direction satisfies `S_t == S_tt == 0` with non-zero first-order
+        //    cross-limit `N1`; and
+        // 4. the limiting unit normal is constant along the collapsed boundary
+        //    (`||dn/dt|| * span <= 10 * EFF_ZERO`), restricting this path to smooth common-tangent-
+        //    plane poles and leaving sharp cones / non-planar apexes on upstream's path.
+        // Without this, falling through to `evaluate_1st_derivatives` on a smooth pole replaces
+        // `m_len = |bu x bv|` with an arbitrary ~tol step-off norm and amplifies floating-point
+        // noise in `cu`/`cv` into ~1e-5 garbage tangents, hiding the offset surface's pole from
+        // `get_singularities` and `is_singularity`.
+        let n0_len = bu.cross(bv).length();
+        if do_eval_simple
+            && hod <= 1
+            && !cond_uv
+            && ((bu_len < tol) ^ (bv_len < tol))
+            && n0_len < tol
+        {
+            let u_degen = bu_len < tol;
+            let eval_domain = if use_ext {
+                surface.natural_uv_domain_with_nurb(k)?
+            } else {
+                domain
+            };
+            let u_tol = 10.0 * EFF_ZERO * (1.0 + eval_domain.x_length());
+            let v_tol = 10.0 * EFF_ZERO * (1.0 + eval_domain.y_length());
+            let boundary = if u_degen {
+                if eval_domain.y_length() > 0.0 && (uv.y - eval_domain.v_min()).abs() <= v_tol {
+                    Some((SS_VMIN, 1.0_f64, eval_domain.y_length()))
+                } else if eval_domain.y_length() > 0.0
+                    && (uv.y - eval_domain.v_max()).abs() <= v_tol
+                {
+                    Some((SS_VMAX, -1.0_f64, eval_domain.y_length()))
+                } else {
+                    None
+                }
+            } else if eval_domain.x_length() > 0.0 && (uv.x - eval_domain.u_min()).abs() <= u_tol {
+                Some((SS_UMIN, 1.0_f64, eval_domain.x_length()))
+            } else if eval_domain.x_length() > 0.0 && (uv.x - eval_domain.u_max()).abs() <= u_tol {
+                Some((SS_UMAX, -1.0_f64, eval_domain.x_length()))
+            } else {
+                None
+            };
+            if let Some((side_bit, s, inward_span)) = boundary {
+                if let Some(base_sing) = ignored(base_singularities(k, surface))? {
+                    if (base_sing & side_bit) != 0 {
+                        if let Some(m3) = ignored(surface.evaluate_simple(
+                            k,
+                            uv,
+                            3,
+                            3,
+                            EvaluateFlags {
+                                u_side: base_u_side,
+                                v_side: base_v_side,
+                                only_upper_half: true,
+                                non_zero_tangents: false,
+                            },
+                        ))? {
+                            let second_zero = if u_degen {
+                                at(&m3, 2, 0)?.length() < tol
+                            } else {
+                                at(&m3, 0, 2)?.length() < tol
+                            };
+                            let buv = at(&m3, 1, 1)?;
+                            let n1 = if u_degen {
+                                buv.cross(bv)
+                            } else {
+                                bu.cross(buv)
+                            };
+                            let n1_len = n1.length();
+                            if second_zero
+                                && n1_len >= tol
+                                && n0_len <= 10.0 * EFF_ZERO * n1_len * inward_span
+                            {
+                                let n = (s * n1) / n1_len;
+                                let (collapsed_dn, collapsed_span) = if u_degen {
+                                    let buuv = at(&m3, 2, 1)?;
+                                    let sn1_u = s * buuv.cross(bv);
+                                    ((sn1_u - n.dot(sn1_u) * n) / n1_len, eval_domain.x_length())
+                                } else {
+                                    let buvv = at(&m3, 1, 2)?;
+                                    let sn1_v = s * bu.cross(buvv);
+                                    ((sn1_v - n.dot(sn1_v) * n) / n1_len, eval_domain.y_length())
+                                };
+                                if collapsed_dn.length() * collapsed_span <= 10.0 * EFF_ZERO {
+                                    put(out, 0, b + offset_distance * n)?;
+                                    if u_degen {
+                                        if hu >= 1 {
+                                            put(out, hv + 1, offset_distance * collapsed_dn)?;
+                                        }
+                                        if hv >= 1 {
+                                            let bvv = at(&m3, 0, 2)?;
+                                            let buvv = at(&m3, 1, 2)?;
+                                            let n2 = buvv.cross(bv) + 2.0 * buv.cross(bvv);
+                                            let nv = (0.5 * s) * (n2 - n.dot(n2) * n) / n1_len;
+                                            put(out, 1, bv + offset_distance * nv)?;
+                                        }
+                                    } else {
+                                        if hv >= 1 {
+                                            put(out, 1, offset_distance * collapsed_dn)?;
+                                        }
+                                        if hu >= 1 {
+                                            let buu = at(&m3, 2, 0)?;
+                                            let buuv = at(&m3, 2, 1)?;
+                                            let n2 = bu.cross(buuv) + 2.0 * buu.cross(buv);
+                                            let nu = (0.5 * s) * (n2 - n.dot(n2) * n) / n1_len;
+                                            put(out, hv + 1, bu + offset_distance * nu)?;
+                                        }
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // only use approx values at poles when not doing a Simple evaluation
         if !do_eval_simple && (bu_len < tol || bv_len < tol) {
@@ -2436,7 +2611,7 @@ struct WeightedPoint {
 /// `sm_TurnAbout`).
 fn turn_about(x: Point3, o: Point3, a: Vec3, t: f64) -> Point3 {
     let v = x - o;
-    o + v * t.cos() + a.cross(v) * t.sin() + a * (a.dot(v) * (1.0 - t.cos()))
+    o + v * det::cos(t) + a.cross(v) * det::sin(t) + a * (a.dot(v) * (1.0 - det::cos(t)))
 }
 
 /// The control points of `n` spans of `angle` (a quarter turn at most) carrying on, about
@@ -2444,7 +2619,7 @@ fn turn_about(x: Point3, o: Point3, a: Vec3, t: f64) -> Point3 {
 /// end, ... (the fork's `sm_ArcSpans`; the rational quadratic arc, its middle point where
 /// the end tangents meet at weight `cos(angle / 2)` times the end's).
 fn arc_spans(e: WeightedPoint, o: Point3, a: Vec3, n: usize, angle: f64) -> Vec<WeightedPoint> {
-    let c = (0.5 * angle).cos();
+    let c = det::cos(0.5 * angle);
     let foot = o + a * a.dot(e.p - o);
     let mut out = Vec::new();
     for k in 1..=n {
@@ -2643,7 +2818,7 @@ pub(crate) fn closed_turn(
 /// the ends' geometric mean the cosine of half the span's angle, which is also half the
 /// turn at `P1`. Every span on one circle: one centre and radius. (A round's cross section
 /// revolved round a boss's axis, the surface SMLib's concave round of an arc is.)
-fn generator_is_circle(rev: &SurfOfRevolution) -> Option<(Point3, f64)> {
+pub(crate) fn generator_is_circle(rev: &SurfOfRevolution) -> Option<(Point3, f64)> {
     let turn = rot_turn(rev).ok()?;
     let l_gen = 1 - turn.rot;
     let e_gen = if l_gen == 0 {
@@ -2710,13 +2885,13 @@ fn generator_is_circle(rev: &SurfOfRevolution) -> Option<(Point3, f64)> {
         let d = ta.dot(tb);
         let d = if 1.0 < d { 1.0 } else { d };
         let d = if -1.0 > d { -1.0 } else { d };
-        let half = 0.5 * d.acos();
-        if (half.cos() - cos).abs() > 1.0e-9 {
+        let half = 0.5 * det::acos(d);
+        if (det::cos(half) - cos).abs() > 1.0e-9 {
             return None;
         }
         // the centre: from P0 square to its tangent, toward P2, a radius |P0 P1| / tan(half) away
         let inward = ((b.p - a.p) - ta * ta.dot(b.p - a.p)).unitize().ok()?;
-        let r = la / half.tan();
+        let r = la / det::tan(half);
         let c = a.p + inward * r;
         if sp == 0 {
             centre = c;
@@ -2899,8 +3074,8 @@ fn angle_to_axis(end: Point3, centre: Point3, axis: Vec3, o: Point3, m: Vec3) ->
     if !gt(r, 0.0) || -a / r <= -1.0 || -a / r > 1.0 {
         return None;
     }
-    let phi = c.atan2(b);
-    let alpha = (-a / r).acos();
+    let phi = det::atan2(c, b);
+    let alpha = det::acos(-a / r);
     let turn = 2.0 * PI;
     let first = (phi + alpha)
         .rem_euclid(turn)
@@ -3168,7 +3343,7 @@ fn extend_as_itself(
                 let at = net_at(&g, r, i_ref)?;
                 let rho = radial(at.p, o, z);
                 let scale = rho.length() / d_ref;
-                let angle = rho0.cross(rho).dot(z).atan2(rho0.dot(rho));
+                let angle = det::atan2(rho0.cross(rho).dot(z), rho0.dot(rho));
                 let dw = at.w / ref0.w;
                 let column = new
                     .first()
@@ -3816,6 +3991,26 @@ mod tests {
         assert!(twice.evaluate_point(&k, Point2::new(0.5, 0.5)).is_err());
     }
 
+    /// A nested offset's base point is the inner offset's point, where its flattened distance
+    /// (here zero) would put the centre.
+    #[test]
+    fn a_nested_offsets_base_point_is_the_inner_offset_not_the_flattened_one() {
+        let k = Kernel::default();
+        let inner = OffsetSurface::new(&k, 2.0, plane(), true, SS_UNKNOWN).unwrap();
+        let outer = OffsetSurface::new(&k, -2.0, Surface::from(inner), true, SS_UNKNOWN).unwrap();
+        let uv = Point2::new(0.5, 0.5);
+        let centre = outer.evaluate_point(&k, uv).unwrap();
+        assert!(
+            (centre - Vec3::new(0.5, 0.5, 0.0)).length() < 1e-12,
+            "{centre:?}"
+        );
+        let base = outer.base_point_extending_for_call(&k, uv).unwrap();
+        assert!(
+            (base - Vec3::new(0.5, 0.5, 2.0)).length() < 1e-12,
+            "{base:?}"
+        );
+    }
+
     #[test]
     fn constructor_bounds_nesting_before_domain_queries() {
         let k = Kernel::default();
@@ -4246,10 +4441,10 @@ mod tests {
         let luv = 6.0 + 36.0 * u * v;
         let luuv = 36.0 * v;
         let luvv = 36.0 * u;
-        let w = l.powf(-0.5);
-        let a = -0.5 * l.powf(-1.5);
-        let b = 0.75 * l.powf(-2.5);
-        let c = -1.875 * l.powf(-3.5);
+        let w = det::powf(l, -0.5);
+        let a = -0.5 * det::powf(l, -1.5);
+        let b = 0.75 * det::powf(l, -2.5);
+        let c = -1.875 * det::powf(l, -3.5);
         let w_u = a * lu;
         let w_v = a * lv;
         let w_uu = b * lu * lu + a * luu;
@@ -4820,7 +5015,7 @@ mod tests {
 
     /// The angle of `p` about the z axis, in degrees.
     fn wr650_deg(p: Point3) -> f64 {
-        p.y.atan2(p.x).to_degrees()
+        det::atan2(p.y, p.x).to_degrees()
     }
 
     /// The half cylinder r 5 offset 4 of the fork's tangency-labs/smlib@93db777 (WR-650):
@@ -5202,7 +5397,10 @@ mod tests {
         // uniform in angle, so the parameter of 180 deg lies near, not at, 180 deg)
         let deg = wr650_deg(p).rem_euclid(360.0);
         assert!(150.0 < deg && deg < 220.0, "the point lies at {deg} deg");
-        assert!((p.x.hypot(p.y) - 9.0).abs() < 1e-9 * 9.0, "{p:?} off r 9");
+        assert!(
+            (det::hypot(p.x, p.y) - 9.0).abs() < 1e-9 * 9.0,
+            "{p:?} off r 9"
+        );
     }
 
     /// The fork's tangency-labs/smlib@43fd6b6 (WR-633): a surface of revolution whose
@@ -5332,5 +5530,136 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The offset of a smooth order-1 polar cap (a rational biquadratic cap whose `v = 0` pole row
+    /// has non-uniform weights `[1, cos(pi/4), 1]`) evaluates its exact limit point and first
+    /// derivatives in `evaluate_simple` and preserves the `SS_V_MIN` pole singularity in
+    /// `get_singularities` and `is_singularity`.
+    #[test]
+    fn an_offset_of_a_smooth_order1_pole_preserves_the_pole_singularity() {
+        use crate::geom::extent2d::SS_VMIN;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::offset_surface::SurfParamType;
+
+        let k = Kernel::default();
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        // Smooth order-1 3x3 rational biquadratic polar cap: v = 0 collapses to P = (5, 5, 0)
+        // with base tangent plane z = 0 (outward normal -z) and upper arc radius r = 2 on z = 5.
+        let net = vec![
+            vec![
+                pt(5.0, 5.0, 0.0, 1.0),
+                pt(0.0, 2.0, 0.0, c),
+                pt(0.0, 2.0, 5.0, 1.0),
+            ],
+            vec![
+                pt(5.0, 5.0, 0.0, c),
+                pt(0.0, 0.0, 0.0, c * c),
+                pt(0.0, 0.0, 5.0, c),
+            ],
+            vec![
+                pt(5.0, 5.0, 0.0, 1.0),
+                pt(2.0, 0.0, 0.0, c),
+                pt(2.0, 0.0, 5.0, 1.0),
+            ],
+        ];
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let base = Surface::from(
+            BSplineSurface::from_data(2, 2, 2, 2, 5, 5, &net, &knots, &knots).unwrap(),
+        );
+        for d in [-0.5_f64, 0.5_f64] {
+            let off =
+                Surface::from(OffsetSurface::new(&k, d, base.clone(), true, SS_UNKNOWN).unwrap());
+            let sing = off.get_singularities(&k, true, false).unwrap();
+            assert_eq!(sing.singular & SS_VMIN, SS_VMIN, "d={d}: {sing:?}");
+            let pole_uv = Point2::new(0.5, 0.0);
+            let is_s = off.is_singularity(&k, pole_uv, 1e-6, false).unwrap();
+            assert!(
+                is_s.singular && is_s.direction == SurfParamType::U,
+                "d={d}: pole not flagged by is_singularity: {is_s:?}"
+            );
+            let flags = EvaluateFlags {
+                only_upper_half: true,
+                ..EvaluateFlags::default()
+            };
+            let ev = off.evaluate_simple(&k, pole_uv, 1, 1, flags).unwrap();
+            // Limit point is (5, 5, -d) (normal is -z), O_u vanishes, and O_v agrees with
+            // a finite difference along v.
+            assert!(
+                (ev[0][0] - Vec3::new(5.0, 5.0, -d)).length() < 1e-12,
+                "d={d}: point {:?}",
+                ev[0][0]
+            );
+            assert!(ev[1][0].length() < 1e-12, "d={d}: O_u {:?}", ev[1][0]);
+            let h = 1e-6;
+            let p_step = off
+                .evaluate_simple(&k, Point2::new(0.5, h), 0, 0, EvaluateFlags::default())
+                .unwrap()[0][0];
+            let fd_v = (p_step - ev[0][0]) / h;
+            assert!(
+                (ev[0][1] - fd_v).length() < 1e-4,
+                "d={d}: O_v {:?} vs fd {:?}",
+                ev[0][1],
+                fd_v
+            );
+        }
+    }
+
+    /// Regression test (PR #24407 review): a regular parameter `(u, v) = (0, 3/4)` on
+    /// `S(u, v) = (a (1/4 + v) u, 100 (v - 3/4), 0)` with `a = EFF_ZERO` has `|S_u| < tol` and
+    /// `S_uu = 0`, yet is regular with normal `+Z` (`S_u x S_v = (0, 0, 100 a)`). `evaluate_simple`
+    /// must NOT invoke the pole limit or flip the normal to `-Z`.
+    #[test]
+    fn regular_small_tangent_point_does_not_trigger_pole_limit() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let a = EFF_ZERO;
+        // Bilinear surface S(u, v) = (a (1/4 + v) u, 100 (v - 3/4), 0) on [0, 1] x [0, 1].
+        let p = |u: f64, v: f64| CPoint::new(a * (0.25 + v) * u, 100.0 * (v - 0.75), 0.0, NOW);
+        let net = vec![
+            vec![p(0.0, 0.0), p(0.0, 1.0)],
+            vec![p(1.0, 0.0), p(1.0, 1.0)],
+        ];
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let base = Surface::from(
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net, &knots, &knots).unwrap(),
+        );
+        let d = 2.0;
+        let off = Surface::from(OffsetSurface::new(&k, d, base, true, SS_UNKNOWN).unwrap());
+        let uv = Point2::new(0.0, 0.75);
+        let ev = off
+            .evaluate_simple(&k, uv, 0, 0, EvaluateFlags::default())
+            .unwrap();
+        assert!(
+            (ev[0][0] - Vec3::new(0.0, 0.0, d)).length() < 1e-12,
+            "regular point must offset along +Z to (0, 0, {d}), got {:?}",
+            ev[0][0]
+        );
+
+        // Even on a boundary where `S_u` is tiny enough for `get_singularities` to flag `SS_VMIN`,
+        // `S(u, v) = (a (1 - 2 v) u, 100 v, 0)` at `v = 0` has regular normal `+Z` (`|S_u x S_v| =
+        // 100 a >= tol`) while `S_uv x S_v` points along `-Z`. Retain `+Z` from actual tangents.
+        let p_bdy = |u: f64, v: f64| CPoint::new(a * (1.0 - 2.0 * v) * u, 100.0 * v, 0.0, NOW);
+        let net_bdy = vec![
+            vec![p_bdy(0.0, 0.0), p_bdy(0.0, 1.0)],
+            vec![p_bdy(1.0, 0.0), p_bdy(1.0, 1.0)],
+        ];
+        let base_bdy = Surface::from(
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net_bdy, &knots, &knots).unwrap(),
+        );
+        let off_bdy = Surface::from(OffsetSurface::new(&k, d, base_bdy, true, SS_UNKNOWN).unwrap());
+        let ev_bdy = off_bdy
+            .evaluate_simple(&k, Point2::new(0.5, 0.0), 0, 0, EvaluateFlags::default())
+            .unwrap();
+        assert!(
+            (ev_bdy[0][0] - Vec3::new(0.5 * a, 0.0, d)).length() < 1e-12,
+            "regular boundary point must keep +Z normal to ({}, 0, {d}), got {:?}",
+            0.5 * a,
+            ev_bdy[0][0]
+        );
     }
 }
