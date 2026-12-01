@@ -23,6 +23,7 @@ mod occurrence_gizmo_tests;
 mod model;
 
 mod features;
+mod manufacturing_intent;
 mod point_clouds;
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
@@ -2175,6 +2176,7 @@ fn component_rows_inner(
         origin_rows(app, rows, d, acts);
         canvas_rows(app, rows, d, acts);
         point_clouds::rows(app, rows, d, acts);
+        manufacturing_intent::rows(app, rows, d, acts);
         analysis_rows(app, rows, d, acts);
     }
     let render = crate::render_workspace::active(app);

@@ -639,6 +639,11 @@ fn display_menu(app: &SolveApp) -> Menu {
     let mut browser = row("browser_tree", tr!(app, "cmd.view_browser"), "list", "view:browser_tree", crate::browser::panel_open(app));
     browser.tip = Some(tr!(app, "help.view.browser").to_owned());
     entries.push(browser);
+    // Manufacturing intent (#21070): every visible item that applies in the design's mode, drawn
+    // over the model whatever tool is open.
+    let mut intent = row("intent_shown", tr!(app, "ui.intent.show"), "select", "view:intent_shown", app.intent_shown.get());
+    intent.tip = Some(tr!(app, "ui.intent.show_help").to_owned());
+    entries.push(intent);
     entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.projection_heading"))]);
     for (perspective, key) in [(false, "navbar.orthographic"), (true, "navbar.perspective")] {
         let mut item = row(
@@ -696,6 +701,7 @@ fn display_pick(app: &mut SolveApp, item: &str) {
         "browser_tree" => {
             let _ = app.run("view.browser", json!({}));
         }
+        "intent_shown" => app.intent_shown.set(!app.intent_shown.get()),
         "agent_cursor" => app.ui.agent_cursor.show = !app.ui.agent_cursor.show,
         "agent_chat" => {
             app.agent_chat.open = !app.agent_chat.open;

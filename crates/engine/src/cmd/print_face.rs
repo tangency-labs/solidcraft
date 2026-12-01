@@ -138,6 +138,19 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
 /// A body that is one of several parts of a 3MF object (`parts`, `objects: component`) stays as it
 /// lies, so the object keeps its shape: turning one part on its own would pull it out of the rest.
 pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)]) -> Laid {
+    lay_on_print_faces_with(s, state, bodies, parts, &[])
+}
+
+/// [`lay_on_print_faces`] where some bodies of `state` were added to the export's copy for another
+/// body (`followers`: each added body with its host, as `intent::Added::hosts` has them): an added
+/// body is turned with its host, so a floor stays where it was added.
+pub(super) fn lay_on_print_faces_with(
+    s: &Session,
+    state: &mut ModelState,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    followers: &[(String, String)],
+) -> Laid {
     let mut laid = Laid::default();
     let mut moves = Vec::new();
     for (i, b) in state.bodies.iter().enumerate() {
@@ -165,14 +178,22 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
                 continue;
             }
         };
-        moves.push((i, bed_matrix(face, centre)));
+        let m = bed_matrix(face, centre);
+        moves.push((i, m, false));
+        for (follower, _) in followers.iter().filter(|(_, host)| *host == b.name) {
+            if let Some(j) = state.bodies.iter().position(|x| x.name == *follower) {
+                moves.push((j, m, true));
+            }
+        }
     }
-    for (i, m) in moves {
+    for (i, m, follows) in moves {
         let Some(b) = state.bodies.get_mut(i) else { continue };
         match solidcraft_kernel::transform_matrix(&b.body, m) {
             Ok(body) => {
                 b.body = body;
-                laid.bodies.push(b.name.clone());
+                if !follows {
+                    laid.bodies.push(b.name.clone());
+                }
             }
             Err(e) => laid.warnings.push(format!("`{}` was exported as it lies: {e}", b.name)),
         }

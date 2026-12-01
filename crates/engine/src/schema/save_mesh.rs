@@ -79,14 +79,14 @@ pub struct SaveMeshKeys {
     /// this says. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
-    /// STL and 3MF only: true adds a one-layer disc (or strip) of the design's layer height inside
-    /// each hole that would print unsupported and is switched on for a print bridge
-    /// (`intent.print_bridges.set`), at the step or roof it bridges, to the file's own copy of the
-    /// bodies. The design and STEP never hold them. Default: true when the design has any active
-    /// print bridge, else nothing is added. Not combined with `lay_on_print_faces`: bodies laid on a
-    /// print face no longer stack along the design's print direction, and the file says so.
+    /// Applies the design's manufacturing intent to the file's own copy of the bodies: print
+    /// bridges (a one-layer disc, or strip, of the FDM layer height in each hole that would print
+    /// unsupported, at the step or roof it bridges) in FDM mode, in STL and 3MF files. false
+    /// leaves it out. Default: true when the design's fabrication mode is not none
+    /// (`intent.mode.set`), so a design without intent exports as it always did. The design and
+    /// STEP never hold what is added.
     #[serde(default)]
-    pub print_bridges: Option<bool>,
+    pub apply_intent: Option<bool>,
 }
 
 /// Leaves out the keys the handler never reads for this call: `ascii` unless `format` is `stl`,

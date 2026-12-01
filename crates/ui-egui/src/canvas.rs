@@ -500,7 +500,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
-    crate::dialogs_print_bridges::overlay(app, painter, proj);
+    crate::dialogs_intent::overlay(app, painter, proj);
     let Some(mut d) = app.dialog.take() else { return };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {

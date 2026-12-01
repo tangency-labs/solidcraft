@@ -68,9 +68,10 @@ pub struct SaveMesh {
     copy_folder: String,
     /// With `copy`: one file replaced each time, not a new version each time.
     copy_overwrite: bool,
-    /// Save As Mesh: the design's print bridges are left out of the file (the box Add print
-    /// bridges is cleared). Off by default: the file has them when the design has any active.
-    no_bridges: bool,
+    /// Save As Mesh: the design's manufacturing intent is left out of the file (the box Apply
+    /// manufacturing intent is cleared). Off by default: the file has it when the design's mode
+    /// is not none and something applies.
+    no_intent: bool,
 }
 
 impl SaveMesh {
@@ -176,7 +177,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         copy,
         copy_folder,
         copy_overwrite: p.slicer_copy_overwrite,
-        no_bridges: false,
+        no_intent: false,
     });
     let mut inputs = vec![SelInput::new("Bodies", BODIES, true)];
     // The design's only body is the one to export (#13098); with more, nothing says which.
@@ -519,11 +520,11 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
         if !quality_locked {
             k.quality = quality;
         }
-        // Print bridges (#21070): offered when the design has any floor to add.
-        if crate::dialogs_print_bridges::active(app) > 0 {
-            let mut add = !k.no_bridges;
-            form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, tr!("ui.save_mesh_print_bridges"), &mut add));
-            k.no_bridges = !add;
+        // Manufacturing intent (#21070): offered, on, when the design's mode has something to apply.
+        if crate::dialogs_intent::active(app) > 0 {
+            let mut add = !k.no_intent;
+            form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, tr!("ui.save_mesh_apply_intent"), &mut add));
+            k.no_intent = !add;
         }
         return false;
     }
@@ -771,8 +772,8 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         }
         return Ok(vec![("file.send_to_slicer".into(), p)]);
     }
-    if k.no_bridges {
-        p["print_bridges"] = json!(false);
+    if k.no_intent {
+        p["apply_intent"] = json!(false);
     }
     Ok(vec![("file.save_mesh".into(), p)])
 }
@@ -1247,7 +1248,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
-            no_bridges: false,
+            no_intent: false,
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
         assert!(commands(&k, std::slice::from_ref(&input)).is_err());

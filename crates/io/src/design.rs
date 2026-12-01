@@ -5907,26 +5907,42 @@ mod tests {
     }
 
     #[test]
-    fn print_intent_round_trips_and_an_old_design_has_none() {
-        use solidcraft_doc::BridgeState;
+    fn manufacturing_intent_round_trips_and_an_old_design_has_none() {
+        use solidcraft_doc::{FabricationMode, IntentState, IntentValue, ValueChange};
         let mut doc = Document::new("Intent");
-        assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("print_intent"), "none set, nothing written");
-        doc.print_intent.direction = [0.0, 1.0, 0.0];
-        doc.print_intent.layer_height = 0.3;
-        doc.set_print_bridge("Body1", "F2:cylinder", "F2:base", BridgeState::Off).unwrap();
-        doc.set_print_bridge("Body1", "F3:cylinder", "", BridgeState::On).unwrap();
+        assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("manufacturing_intent"), "none set, nothing written");
+        doc.set_fabrication_mode(FabricationMode::Fdm);
+        doc.manufacturing_intent.fdm.direction = [0.0, 1.0, 0.0];
+        doc.manufacturing_intent.fdm.layer_height = 0.3;
+        let faces = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        doc.set_intent_item("print_bridge", "Body1", &faces("F2:cylinder", "F2:base"), IntentState::Off, ValueChange::Keep, None).unwrap();
+        doc.set_intent_item("print_bridge", "Body1", &["F3:cylinder".to_string()], IntentState::On, ValueChange::Keep, Some(false)).unwrap();
+        doc.set_intent_item(
+            "insert",
+            "Body1",
+            &["F4:cylinder".to_string()],
+            IntentState::Auto,
+            ValueChange::Set(FabricationMode::Cnc, IntentValue::Text { value: "M3x0.5".into() }),
+            None,
+        )
+        .unwrap();
         let back = crate::read_design(&crate::write_design(&doc).unwrap()).unwrap();
-        assert_eq!(back.print_intent, doc.print_intent);
-        assert_eq!(crate::read_design(&write_design_container(&doc).unwrap()).unwrap().print_intent, doc.print_intent);
-        // A design written before print intent existed opens with the defaults: +Z, 0.2 mm, no bridges.
+        assert_eq!(back.manufacturing_intent, doc.manufacturing_intent);
+        assert_eq!(crate::read_design(&write_design_container(&doc).unwrap()).unwrap().manufacturing_intent, doc.manufacturing_intent);
+        assert_eq!(back.manufacturing_intent.items.len(), 3);
+        // A design written before manufacturing intent existed opens with mode none, the FDM defaults and no items.
         let old = crate::read_design(&crate::write_design(&Document::new("Old")).unwrap()).unwrap();
-        assert!(old.print_intent.is_default());
-        assert_eq!(old.print_intent.direction, [0.0, 0.0, 1.0]);
-        assert!((old.print_intent.layer_height - 0.2).abs() < 1e-12);
-        // A choice goes back to auto by being forgotten, not by being saved as auto.
+        assert!(old.manufacturing_intent.is_default());
+        assert_eq!(old.manufacturing_intent.mode, FabricationMode::None);
+        assert!(old.manufacturing_intent.items.is_empty());
+        assert_eq!(old.manufacturing_intent.fdm.direction, [0.0, 0.0, 1.0]);
+        assert!((old.manufacturing_intent.fdm.layer_height - 0.2).abs() < 1e-12);
+        // A choice goes back to auto by being forgotten, not by being saved as auto; a hidden or valued item stays.
         let mut again = back;
-        again.set_print_bridge("Body1", "F2:cylinder", "", BridgeState::Auto).unwrap();
-        assert_eq!(again.print_intent.bridges.len(), 1);
+        again.set_intent_item("print_bridge", "Body1", &["F2:cylinder".to_string()], IntentState::Auto, ValueChange::Keep, None).unwrap();
+        assert_eq!(again.manufacturing_intent.items.len(), 2);
+        again.set_intent_item("print_bridge", "Body1", &["F3:cylinder".to_string()], IntentState::Auto, ValueChange::Keep, None).unwrap();
+        assert_eq!(again.manufacturing_intent.items.len(), 2, "still hidden, so still saved");
     }
 
     #[test]

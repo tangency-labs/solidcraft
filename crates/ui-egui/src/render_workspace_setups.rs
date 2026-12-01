@@ -520,7 +520,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         named_views,
         home_view,
         saved_sections,
-        print_intent,
+        manufacturing_intent,
         plane_extents,
         notes,
         welds,

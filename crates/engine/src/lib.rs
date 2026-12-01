@@ -38,6 +38,7 @@ pub mod frames;
 pub mod fuzz;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
+pub mod intent;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
@@ -5593,10 +5594,10 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         plugin_data,
         linked_bodies_left_out,
         container_generator,
-        print_intent,
+        manufacturing_intent,
     } = a;
     *plugin_data == b.plugin_data
-        && *print_intent == b.print_intent
+        && *manufacturing_intent == b.manufacturing_intent
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
         && *render == b.render

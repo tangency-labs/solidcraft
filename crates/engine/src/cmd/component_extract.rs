@@ -570,7 +570,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.named_views.clear();
     part.home_view = None;
     part.saved_sections.clear();
-    part.print_intent = Default::default();
+    part.manufacturing_intent = Default::default();
     part.configs = Default::default();
     part.assembly = Default::default();
     let features: BTreeMap<u64, u64> = sc.inside.iter().chain(&sc.carried).map(|f| (*f, *f)).collect();

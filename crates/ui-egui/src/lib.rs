@@ -84,13 +84,13 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+pub mod dialogs_intent;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
 pub mod dialogs_plastic;
-pub mod dialogs_print_bridges;
 pub mod dialogs_pulley;
 pub mod dialogs_rotate_member;
 pub mod dialogs_save_mesh;
@@ -988,9 +988,10 @@ pub struct SolveApp {
     pub preview: preview::PreviewState,
     /// OK pressed on a feature that takes a while: its evaluation runs off the window thread.
     pub applying: Option<dialogs::Applying>,
-    /// Whether the view shows the print bridges' floors as translucent discs (the Print Bridges
-    /// tool shows them while it is open). View state only: nothing is saved.
-    pub print_intent_shown: std::cell::Cell<bool>,
+    /// Whether the view shows the manufacturing intent (View menu, Show manufacturing intent):
+    /// every visible item that applies in the design's mode, drawn over the model. The tool shows
+    /// it while it is open. View state only: nothing is saved.
+    pub intent_shown: std::cell::Cell<bool>,
     pub(crate) editing_state: Option<dialogs::EditingState>,
     /// A linked component's design edited in place, with its assembly around it.
     pub edit_in_place: edit_in_place::EditInPlace,
@@ -1426,7 +1427,7 @@ impl SolveApp {
             slicer_menu: dialogs_save_mesh::SlicerMenu::default(),
             preview: preview::PreviewState::default(),
             applying: None,
-            print_intent_shown: std::cell::Cell::new(false),
+            intent_shown: std::cell::Cell::new(false),
             editing_state: None,
             edit_in_place: Default::default(),
             pending_feature_edit: None,
