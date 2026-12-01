@@ -1161,6 +1161,7 @@ fn a_smooth_closed_section_against_a_square_has_edges_at_the_corners_only() {
     let square = Loop2::polygon(&[Vec2::new(-15.0, 5.0), Vec2::new(15.0, 5.0), Vec2::new(15.0, 35.0), Vec2::new(-15.0, 35.0)]);
     let plane = Plane { origin: Vec3::new(-30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
     // Either way round: a smooth section first is started where the square's corner puts it.
+    let mut volumes = Vec::new();
     let square = (plane, region(square));
     let oval = spline_section(30.0, &OVAL, 3);
     for (sections, joins) in [
@@ -1170,7 +1171,10 @@ fn a_smooth_closed_section_against_a_square_has_edges_at_the_corners_only() {
         let b = crate::loft_regions_joined(&sections, &joins).unwrap();
         assert_eq!(b.face_count(), 6, "four sides and the caps");
         assert!(b.validity().is_empty(), "{:?}", b.validity());
+        volumes.push(volume(&b));
     }
+    // The two are mirror images in x = 0, the oval started at the square's corner either way.
+    close(volumes[0], volumes[1], 1e-9, "the mirrored loft's volume");
 }
 
 /// A circle drawn as a closed fit point spline, an ellipse (four rational quarters of one
@@ -1195,6 +1199,18 @@ fn a_loft_through_a_spline_an_ellipse_and_a_spline_is_one_smooth_face() {
     let sections = [spline_section(-30.0, &ROUND, 0), mid, spline_section(30.0, &OVAL, 0)];
     let b = crate::loft_regions_joined(&sections, &all_joined(&sections)).unwrap();
     assert_eq!(b.face_count(), 3, "one side face and the caps");
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    // Its seam included.
     let crease = crate::loft_rails_tests::knot_crease(&b);
     assert!(crease < 1e-3, "the side creases by {crease}°");
+    // Each section is still its own curve: the wall passes through its points.
+    for (plane, r) in &sections {
+        for seg in &r.outer.segs {
+            for j in 0..=8 {
+                let p = plane.to_world(seg.point_at(f64::from(j) / 8.0));
+                let d = crate::loft_rails_tests::off(&b, p);
+                assert!(d < 1e-6, "{d} mm off at {p:?}");
+            }
+        }
+    }
 }

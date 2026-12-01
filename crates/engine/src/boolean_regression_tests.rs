@@ -3090,8 +3090,8 @@ fn offset_arch(name: &str, x: f64, arch: Value, inside: Value, divisions: usize)
 /// loft. Each section is four drawn curves (the arch, a short line, the offset arch, a short
 /// line) meeting at corners, each one curve for the loft (#17014): four walls and two caps, 12
 /// edges and 8 vertices, whatever the arches' spans (it was a wall per matched span: 182 faces
-/// for three sections, 104 for two). The volumes are checked by their own relation (cut plus
-/// legs is the loft), and the box's cut by the box's top, z = -10.
+/// for three sections, 104 for two). The volumes are checked by their own relations (cut plus
+/// legs is the loft, the two legs are equal), and the box's cut by the box's top, z = -10.
 #[test]
 fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_legs() {
     use solidcore_record::Vec3;
@@ -3192,6 +3192,8 @@ fn a_loft_of_arches_offset_to_97_and_193_points_runs_foot_to_foot_and_cuts_its_l
         for (validity, leg) in &kept {
             assert!(validity.is_empty() && leg.shells == 1, "{case}: {validity:?}");
         }
+        // The arches are symmetric in y = 0: so are the two legs.
+        assert!((kept[0].1.volume - kept[1].1.volume).abs() < 1e-6 * kept[0].1.volume, "{case}: legs {} and {}", kept[0].1.volume, kept[1].1.volume);
         let legs: f64 = kept.iter().map(|(_, k)| k.volume).sum();
         assert!((left.volume + legs - m.volume).abs() < 1e-6 * m.volume, "{case}: {} + {legs} vs {}", left.volume, m.volume);
     }

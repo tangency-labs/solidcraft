@@ -48,7 +48,8 @@ fn a_sketch_on_either_end_of_a_rounded_loft_takes_the_whole_face() {
 /// in scope. The loft's wall used to be twelve faces, one per span, meeting in creases, and the
 /// round crossed two of their joints; each spline is now one curve for the loft (#17014), so the
 /// wall is one face: 1 wall, 2 caps, the cylinder's side and its top are 5 faces (16 before:
-/// twelve walls in place of one).
+/// twelve walls in place of one). A round crossing joints between narrow wall faces is no longer
+/// tested here: this loft has none.
 #[test]
 fn a_cylinder_foot_round_on_the_reported_six_section_loft_builds() {
     let mut s = Session::default();

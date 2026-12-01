@@ -50,7 +50,7 @@ fn volume(b: &crate::Body) -> f64 {
 }
 
 /// How far `p` is from the nearest face's surface of the body.
-fn off(b: &crate::Body, p: Vec3) -> f64 {
+pub(crate) fn off(b: &crate::Body, p: Vec3) -> f64 {
     b.record()
         .faces
         .iter()
@@ -886,6 +886,24 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_geom::brep::eval::Surfa
                 }
             }
         }
+        // A closed wall's seam: where its two ends in one direction are one curve, the normals at
+        // the two ends.
+        for (lo, hi, across, along_u) in [(u0, u1, (v0, v1), true), (v0, v1, (u0, u1), false)] {
+            let at = |x: f64, t: f64| if along_u { (x, t) } else { (t, x) };
+            let ts: Vec<f64> = (1..32).map(|j| across.0 + (across.1 - across.0) * f64::from(j) / 32.0).collect();
+            let closed = ts.iter().all(|&t| {
+                let (a, b) = (at(lo, t), at(hi, t));
+                matches!((e.point([a.0, a.1]), e.point([b.0, b.1])), (Some(p), Some(q)) if p.dist(q) < 1e-6)
+            });
+            if closed {
+                for &t in &ts {
+                    let (a, b) = (at(lo, t), at(hi, t));
+                    if let (Some(na), Some(nb)) = (normal(&e, a.0, a.1), normal(&e, b.0, b.1)) {
+                        worst = worst.max(angle(na, nb));
+                    }
+                }
+            }
+        }
         evals.push(e);
     }
     (worst, evals)
@@ -1123,15 +1141,26 @@ fn tangent_joints_between_drawn_curves_do_not_crease() {
     let station = |k: f64| Plane { origin: Vec3::new(60.0 * k, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
     let cubics = [(0.0, 30.0, 20.0, 0.3), (0.5, 15.0, 40.0, 0.2), (-0.4, 25.0, 10.0, 0.4)];
     let lal = [(0.0, 30.0, 5.0, 20.0), (0.4, 20.0, 15.0, 25.0), (-0.3, 40.0, 2.0, 10.0)];
-    let cases: [Vec<(Plane, Vec<Seg2>)>; 2] = [
-        cubics.iter().enumerate().map(|(k, c)| (station(k as f64), tangent_cubics(c.0, c.1, c.2, c.3))).collect(),
-        lal.iter().enumerate().map(|(k, c)| (station(k as f64), line_arc_line(c.0, c.1, c.2, c.3))).collect(),
-    ];
-    for sections in cases {
-        let joins: Vec<Vec<bool>> = sections.iter().map(|(_, s)| vec![false; s.len()]).collect();
+    let cubic_sections: Vec<(Plane, Vec<Seg2>)> = cubics.iter().enumerate().map(|(k, c)| (station(k as f64), tangent_cubics(c.0, c.1, c.2, c.3))).collect();
+    // The second section's arc drawn as one arc held in two halves: a run of two spans.
+    let lal_sections: Vec<(Plane, Vec<Seg2>)> = lal
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            let mut segs = line_arc_line(c.0, c.1, c.2, c.3);
+            if k == 1 {
+                let (a, b) = segs[1].split_half();
+                segs.splice(1..2, [a, b]);
+            }
+            (station(k as f64), segs)
+        })
+        .collect();
+    let lal_joins: Vec<Vec<bool>> = lal_sections.iter().map(|(_, s)| (0..s.len()).map(|i| s.len() == 4 && i == 2).collect()).collect();
+    let cubic_joins: Vec<Vec<bool>> = cubic_sections.iter().map(|(_, s)| vec![false; s.len()]).collect();
+    for (sections, joins, walls) in [(cubic_sections, cubic_joins, 2), (lal_sections, lal_joins, 3)] {
         let b = crate::loft_sheet_with_rails_joined(&sections, &joins, &[], RailFit::Scale).unwrap();
         // A wall per drawn curve: the joints stay edges.
-        assert_eq!(b.face_count(), sections[0].1.len());
+        assert_eq!(b.face_count(), walls);
         // The crease measure's own floor is some 1e-5° (normals a breath either side of a knot
         // line, or at a projected point, on a curved wall).
         let crease = worst_crease(&b);
