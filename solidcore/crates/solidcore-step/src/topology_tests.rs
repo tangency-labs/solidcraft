@@ -2609,30 +2609,6 @@ fn a_cylinder_with_edges_across_closed_spline_seams_is_solid() {
     assert!((mass.area - 6.0 * PI).abs() < 1e-3, "{mass:?}");
 }
 
-/// A ring, a torus of radii 20 and 5 about z cut flat by the plane x = 23 (#25090): two faces
-/// sharing one closed spline edge, the flat inside it and the rest of the torus outside it. The
-/// torus face's one loop runs clockwise about the torus, so it bounds all of the torus but the
-/// cap the flat cuts off; it was read as that cap turned over, and the solid came in with no
-/// volume. Its volume is the torus's, 2π²·20·5², less the cap's, ∫ from ρ = 23 to 25 of the
-/// tube's height 2·√(25 − (ρ − 20)²) times the arc ρ·2·acos(23/ρ) of the circle of radius ρ past
-/// the plane, by Gauss–Legendre quadrature of 200 points: 131.036371561. The file's spline lies
-/// within 1.26e-4 mm of the torus along its 45.69 mm, so the solid differs from the exact ring
-/// only within that of the flat's edge: by at most 45.69 × 1.26e-4 × 10 (the tube's diameter)
-/// < 0.06 mm³.
-#[test]
-fn a_ring_cut_flat_has_the_torus_less_the_cap_its_one_loop_bounds() {
-    let ex = p21::parse(include_str!("../tests/fixtures/torus-ring-flat-one-loop.step")).unwrap();
-    let s = one_solid(&ex);
-    assert!(!s.notes.iter().any(|n| n.contains("turned over")), "{:?}", s.notes);
-    assert_eq!(counts(&s.brep), [2, 1, 2, 3, 2]);
-    assert!(!s.sheet);
-    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
-    assert!(body.is_manifold_solid().unwrap());
-    let volume = 2.0 * PI * PI * 20.0 * 25.0 - 131.036_371_561;
-    let mass = body.mass_properties(1e-6).unwrap();
-    assert!((mass.volume - volume).abs() < 0.06, "{mass:?}, {volume} expected");
-}
-
 /// A ball of radius 5 cut flat by the plane z = 3, the sphere less the cap above it, written as
 /// the flat disc of radius 4 and the rest of the sphere sharing the disc's circle (#25090). With
 /// the sphere's axis across the flat the circle winds round neither its axis nor a pole, so the

@@ -468,6 +468,31 @@ fn a_ball_written_as_a_cap_and_the_rest_round_it_imports_whole() {
     }
 }
 
+/// A ring, a torus of radii 20 and 5 about z cut flat by the plane x = 23 (#25090): two faces
+/// sharing one closed spline edge, the flat inside it and the rest of the torus outside it. The
+/// torus face's one loop runs clockwise about the torus, so it bounds all of the torus but the
+/// cap the flat cuts off; beside a plane rather than a torus, it was read as that cap turned
+/// over and the solid came in with no volume. It reads as one closed body of two faces; the
+/// spline edge and the torus face's two seams (round the axis and round the tube, through one
+/// new vertex) as its edges; that vertex and the spline's. Its volume is the torus's,
+/// 2π²·20·5², less the cap's, ∫ from ρ = 23 to 25 of the tube's height 2·√(25 − (ρ − 20)²) times
+/// the arc ρ·2·acos(23/ρ) of the circle of radius ρ past the plane, by Gauss–Legendre quadrature
+/// of 200 points: 131.036371561. The file's spline lies within 1.26e-4 mm of the torus along its
+/// 45.69 mm, so the body differs from the exact ring only within that of the flat's edge: by at
+/// most 45.69 × 1.26e-4 × 10 (the tube's diameter) < 0.06 mm³.
+#[test]
+fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/torus_ring_flat_one_loop.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out")), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 3, 2, 1));
+    let volume = 2.0 * PI * PI * 20.0 * 25.0 - 131.036_371_561;
+    assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
+}
+
 /// Two rings (tori about z: R 20 at the origin and R 30 at x = 52, both r 5) written as one
 /// body or as their overlap, each of the two faces a torus less or within a disc cut out of it
 /// by the curve the surfaces meet in: two cubic B-spline edges between (21, 0, ±4.899), built
