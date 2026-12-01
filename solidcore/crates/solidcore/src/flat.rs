@@ -112,6 +112,24 @@ pub enum FlatError {
         /// How far apart the open outline's ends are (mm).
         gap: f64,
     },
+    /// The mesh is open where the plane `axis = at` (the position asked for) crosses it: an
+    /// open end of its section is `gap` mm from the nearest other one, more than the `limit` mm
+    /// the `mesh_gap` setting bridges.
+    #[error(
+        "the mesh is open where the slice at {axis} = {at:.3} mm crosses it: a {gap:.3} mm gap, \
+         wider than the {limit:.3} mm the mesh_gap setting closes; raise mesh_gap or repair the \
+         mesh"
+    )]
+    MeshOpen {
+        /// The axis the plane is square to.
+        axis: slice::Axis,
+        /// Where the plane crosses that axis (mm).
+        at: f64,
+        /// How far the open end is from the nearest other open end (mm).
+        gap: f64,
+        /// The widest gap the `mesh_gap` setting bridges (mm).
+        limit: f64,
+    },
     /// The kernel failed reading the body (its vertices or its bounding box), or refused a
     /// part's corner reliefs ([`finish::relieve_corners`]).
     #[error(transparent)]

@@ -11,13 +11,21 @@
 //! per-axis buckets ([`Buckets`]), built on the first query along that axis.
 //! [`MeshSection::cut`] cuts those triangles into [`Segment`]s between [`Node`]s, a node being
 //! the crossed edge (its welded ids in ascending order), by a sign rule that never leaves a
-//! vertex on the plane.
+//! vertex on the plane. As a [`Sectioner`], the segments are chained into closed rings through
+//! their shared nodes and filled even-odd, like the B-rep sectioner's outlines; an open end
+//! refuses the section ([`FlatError::MeshOpen`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use crate::flat::section::{nudge, sorted_coords};
-use crate::flat::slice::Axis;
-use crate::flat::{FlatError, FlatResult};
+use crate::flat::region;
+use crate::flat::section::{drop_repeats, near, nudge, sorted_coords};
+use crate::flat::slice::{Axis, Sectioner};
+use crate::flat::{FlatError, FlatResult, Region, Ring, P2};
+use crate::math::det;
+
+/// How close (mm) two points of a ring must be to repeat each other (the B-rep sectioner's):
+/// the zero-length segments of a plane through a vertex.
+const REPEAT: f64 = 1e-9;
 
 /// The vertex weld grid (mm): points rounding to the same grid point are one vertex.
 pub const WELD: f64 = 1e-6;
@@ -354,6 +362,144 @@ impl MeshSection {
         }
         out
     }
+}
+
+impl Sectioner for MeshSection {
+    fn bounds(&self) -> [f64; 6] {
+        self.bounds
+    }
+
+    /// The section at the nudged position ([`MeshSection::nudged`]): the cut segments chained
+    /// into rings and filled even-odd. Its errors name the position asked for.
+    ///
+    /// # Errors
+    /// [`FlatError::Setting`] for `at` not finite or a million mm or more from the origin;
+    /// [`FlatError::MeshOpen`] when an open end is left (no gap is bridged yet).
+    fn section(&mut self, axis: Axis, at: f64) -> FlatResult<Region> {
+        if !(at.is_finite() && at.abs() < region::KM) {
+            return Err(FlatError::Setting {
+                name: "section position",
+                limit: "finite and less than 1000000 mm from the origin",
+            });
+        }
+        let plane = self.nudged(axis, at);
+        let segments = self.cut(axis, plane);
+        let rings = chain(&segments).map_err(|gap| FlatError::MeshOpen {
+            axis,
+            at,
+            gap,
+            limit: self.mesh_gap,
+        })?;
+        Ok(region::from_rings(&rings, true))
+    }
+}
+
+/// A node of the section: its point and the segments ending there.
+type Joint = (P2, Vec<usize>);
+
+/// `segments` chained into closed rings through their shared nodes (found by sorting the ends
+/// by edge, no hashing). The pairing at a node with more than two segments (a non-manifold
+/// edge) is arbitrary: the even-odd region of closed rings depends only on the segments, not on
+/// how they are chained. Repeated points (zero-length segments) are dropped after the walk, and
+/// rings left with fewer than 3 points.
+///
+/// # Errors
+/// The distance from the first open end (a node with an odd number of segments) to the nearest
+/// other one; infinite when it is the only one.
+fn chain(segments: &[Segment]) -> Result<Vec<Ring>, f64> {
+    let mut ends: Vec<(Node, usize, usize)> = segments
+        .iter()
+        .enumerate()
+        .flat_map(|(s, g)| {
+            let [a, b] = g.ends;
+            [(a, s, 0), (b, s, 1)]
+        })
+        .collect();
+    ends.sort_by_key(|(n, _, _)| n.edge);
+    let mut nodes: Vec<Joint> = Vec::new();
+    // each segment's two nodes (indices into `nodes`)
+    let mut node_of = vec![[usize::MAX; 2]; segments.len()];
+    let mut last: Option<[usize; 2]> = None;
+    for (n, s, k) in ends {
+        if last != Some(n.edge) {
+            nodes.push((n.at, Vec::new()));
+            last = Some(n.edge);
+        }
+        let id = nodes.len().saturating_sub(1);
+        if let Some((_, segs)) = nodes.last_mut() {
+            segs.push(s);
+        }
+        if let Some(slot) = node_of.get_mut(s).and_then(|e| e.get_mut(k)) {
+            *slot = id;
+        }
+    }
+    let odd: Vec<P2> = nodes
+        .iter()
+        .filter(|(_, segs)| segs.len() & 1 == 1)
+        .map(|(p, _)| *p)
+        .collect();
+    if let Some((&[x, y], rest)) = odd.split_first() {
+        let gap = rest
+            .iter()
+            .map(|&[qx, qy]| det::hypot(qx - x, qy - y))
+            .fold(f64::INFINITY, f64::min);
+        return Err(gap);
+    }
+    let point = |id: usize| nodes.get(id).map(|(p, _)| *p);
+    let mut used = vec![false; segments.len()];
+    let mut cursor = vec![0usize; nodes.len()];
+    let mut rings = Vec::new();
+    for (s0, &[start, first]) in node_of.iter().enumerate() {
+        match used.get_mut(s0) {
+            Some(u) if !*u => *u = true,
+            _ => continue,
+        }
+        let mut at = first;
+        let mut ring: Ring = [start, at].into_iter().filter_map(point).collect();
+        // every node has an even number of segments, so the walk ends back at `start`
+        while at != start {
+            let Some(s) = take_unused(&nodes, &mut cursor, &mut used, at) else {
+                break;
+            };
+            let [a, b] = node_of.get(s).copied().unwrap_or([at, at]);
+            at = if a == at { b } else { a };
+            ring.extend(point(at));
+        }
+        let mut ring = drop_repeats(ring);
+        while ring.len() > 1
+            && ring
+                .first()
+                .zip(ring.last())
+                .is_some_and(|(f, l)| near(*f, *l, REPEAT))
+        {
+            ring.pop();
+        }
+        if ring.len() >= 3 {
+            rings.push(ring);
+        }
+    }
+    Ok(rings)
+}
+
+/// The next unused segment at node `at`, marked used; `None` when all are used.
+fn take_unused(
+    nodes: &[Joint],
+    cursor: &mut [usize],
+    used: &mut [bool],
+    at: usize,
+) -> Option<usize> {
+    let segs = &nodes.get(at)?.1;
+    let c = cursor.get_mut(at)?;
+    while let Some(&s) = segs.get(*c) {
+        *c += 1;
+        if let Some(u) = used.get_mut(s) {
+            if !*u {
+                *u = true;
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 /// One end of a section segment: the mesh edge the plane crosses there and where.
@@ -909,5 +1055,170 @@ mod tests {
             corners,
             vec![[-10.0, 0.0], [0.0, -10.0], [0.0, 10.0], [10.0, 0.0]]
         );
+    }
+
+    /// The area and bounds of two sections agree within `tol`, and both are empty or neither.
+    fn same_section(got: &Region, want: &Region, tol: f64, what: &str) {
+        assert_eq!(
+            got.is_empty(),
+            want.is_empty(),
+            "{what}: {got:?} vs {want:?}"
+        );
+        let (a, b) = (region::area(got), region::area(want));
+        assert!((a - b).abs() <= tol, "{what}: area {a} vs {b}");
+        if let (Some(g), Some(w)) = (region::bounds(got), region::bounds(want)) {
+            for (x, y) in g.iter().zip(w) {
+                assert!((x - y).abs() <= tol, "{what}: bounds {g:?} vs {w:?}");
+            }
+        }
+    }
+
+    const PLANES: [f64; 6] = [-10.0, -9.999, -3.0, 0.0, 7.5, 10.0];
+
+    fn settings(style: crate::flat::slice::Style) -> crate::flat::slice::FabSettings {
+        crate::flat::slice::FabSettings {
+            style,
+            axis: Axis::Z,
+            thickness: 3.0,
+            spacing: 0.0,
+            count: 3,
+            play: 0.2,
+            rod_diameter: 8.0,
+            rod_at: None,
+            dowels: 0,
+            dowel_diameter: 6.0,
+            wall: 4.0,
+            plate_margin: 10.0,
+            guide_outline: false,
+            min_area: 4.0,
+            chord: 0.01,
+        }
+    }
+
+    #[test]
+    fn mesh_section_cube_equals_brep_cube() {
+        use crate::flat::section::BrepSection;
+        use crate::flat::slice::{make, Style};
+        use crate::geom::vector3d::Point3;
+        use crate::kernel::Kernel;
+        use crate::primitive::api_primitives::create_box;
+        let (p, t) = cube(20.0);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(-10.0, -10.0, -10.0), 20.0, 20.0, 20.0).unwrap();
+        let mut brep = BrepSection::new(&k, &mut b, 0.01).unwrap();
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            for at in PLANES {
+                let got = m.section(axis, at).unwrap();
+                let want = brep.section(axis, at).unwrap();
+                same_section(&got, &want, 1e-9, &format!("{axis} = {at}"));
+            }
+        }
+        // on the top face the plane is nudged out: nothing; on the bottom face, in: the square
+        assert!(m.section(Axis::Z, 10.0).unwrap().is_empty());
+        assert!((region::area(&m.section(Axis::Z, -10.0).unwrap()) - 400.0).abs() < 1e-9);
+        assert!(m.section(Axis::Z, 50.0).unwrap().is_empty());
+        assert!(matches!(
+            m.section(Axis::Z, f64::NAN),
+            Err(FlatError::Setting { .. })
+        ));
+        for style in [Style::Stacked, Style::Waffle] {
+            let s = settings(style);
+            let got = make(&mut m, &s).unwrap();
+            let want = make(&mut brep, &s).unwrap();
+            assert_eq!(got.parts.len(), want.parts.len(), "{style:?}");
+            for (g, w) in got.parts.iter().zip(&want.parts) {
+                assert_eq!(g.name, w.name);
+                let (a, b) = (region::shape_area(&g.shape), region::shape_area(&w.shape));
+                assert!((a - b).abs() < 1e-6, "{style:?} {}: {a} vs {b}", g.name);
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_section_inconsistent_winding_changes_nothing() {
+        let (p, t) = cube(20.0);
+        let flipped: Vec<[u32; 3]> = t
+            .iter()
+            .enumerate()
+            .map(|(i, &[a, b, c])| if i % 2 == 0 { [a, c, b] } else { [a, b, c] })
+            .collect();
+        let mut plain = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        let mut m = MeshSection::new(&p, &flipped, 0.01, None).unwrap();
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            for at in PLANES {
+                let got = m.section(axis, at).unwrap();
+                let want = plain.section(axis, at).unwrap();
+                same_section(&got, &want, 1e-12, &format!("{axis} = {at}"));
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_section_vertex_on_plane_is_nudged_never_refused() {
+        let (p, t) = octahedron(10.0);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        // the equator holds 4 vertices: nudged up by 0.01 mm, the square |u| + |v| = 9.99
+        let square = 2.0 * 9.99 * 9.99;
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            let r = m.section(axis, 0.0).unwrap();
+            assert_eq!(r.len(), 1, "{axis}");
+            // within the overlay's integer grid rounding
+            assert!(
+                (region::area(&r) - square).abs() < 1e-6,
+                "{axis}: {}",
+                region::area(&r)
+            );
+        }
+        // at the top tip the plane is nudged out: nothing
+        assert!(m.section(Axis::Z, 10.0).unwrap().is_empty());
+        // at the bottom tip it is nudged in by 0.01 mm: a square of 2e-4 mm², nothing to cut
+        assert!(region::area(&m.section(Axis::Z, -10.0).unwrap()) < 1e-3);
+    }
+
+    /// `b` moved by `d`, its triangles after `a`'s points.
+    fn joined(
+        (mut p, mut t): (Vec<[f64; 3]>, Vec<[u32; 3]>),
+        (q, u): (Vec<[f64; 3]>, Vec<[u32; 3]>),
+        d: [f64; 3],
+    ) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let n = p.len() as u32;
+        p.extend(q.iter().map(|&[x, y, z]| [x + d[0], y + d[1], z + d[2]]));
+        t.extend(u.iter().map(|tri| tri.map(|i| i + n)));
+        (p, t)
+    }
+
+    #[test]
+    fn mesh_section_non_manifold_edge_any_pairing() {
+        // two cubes sharing the edge x = y = 10: its node has 4 segments
+        let (p, t) = joined(cube(20.0), cube(20.0), [20.0, 20.0, 0.0]);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        assert_eq!(m.report().non_manifold_edges, 1);
+        for at in [-3.0, 0.0, 7.5] {
+            let r = m.section(Axis::Z, at).unwrap();
+            assert!((region::area(&r) - 800.0).abs() < 1e-9, "{at}: {r:?}");
+            assert_eq!(region::bounds(&r), Some([-10.0, -10.0, 30.0, 30.0]));
+        }
+    }
+
+    #[test]
+    fn mesh_section_fin_is_refused_until_gaps_close() {
+        // an outward fin on the edge x = y = 10: its section is a dangling segment from that
+        // edge's node (3 segments) to (12.5, 12.5) (1 segment); without gap closing (T6) the
+        // layer is refused with the distance between the two open ends
+        let (mut p, mut t) = cube(20.0);
+        p.push([15.0, 15.0, 0.0]);
+        t.push([2, 6, 8]);
+        let mut m = MeshSection::new(&p, &t, 0.01, None).unwrap();
+        assert_eq!(m.report().non_manifold_edges, 1);
+        match m.section(Axis::Z, 5.0) {
+            Err(FlatError::MeshOpen { axis, at, gap, .. }) => {
+                assert_eq!((axis, at), (Axis::Z, 5.0));
+                assert!((gap - det::hypot(2.5, 2.5)).abs() < 1e-12, "{gap}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // a plane that misses the fin is the plain square
+        assert!((region::area(&m.section(Axis::X, -5.0).unwrap()) - 400.0).abs() < 1e-9);
     }
 }

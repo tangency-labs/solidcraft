@@ -421,7 +421,7 @@ fn take(budget: &mut usize, n: usize) -> FlatResult<()> {
 const REPEAT: f64 = 1e-9;
 
 /// The polyline without points that repeat their predecessor (within [`REPEAT`]).
-fn drop_repeats(r: Ring) -> Ring {
+pub(crate) fn drop_repeats(r: Ring) -> Ring {
     let mut out: Ring = Vec::new();
     for p in r {
         if out.last().is_none_or(|q| !near(*q, p, REPEAT)) {
@@ -431,7 +431,7 @@ fn drop_repeats(r: Ring) -> Ring {
     out
 }
 
-fn near(a: P2, b: P2, tol: f64) -> bool {
+pub(crate) fn near(a: P2, b: P2, tol: f64) -> bool {
     det::hypot(a[0] - b[0], a[1] - b[1]) <= tol
 }
 

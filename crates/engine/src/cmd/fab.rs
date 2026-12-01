@@ -185,7 +185,7 @@ fn refusal(cmd: &str, e: &FlatError, res: Option<&FabResult>, ss: &SheetSettings
                 ),
             )
         }
-        FlatError::Kernel(_) | FlatError::Section { .. } | FlatError::OpenSection { .. } => {
+        FlatError::Kernel(_) | FlatError::Section { .. } | FlatError::OpenSection { .. } | FlatError::MeshOpen { .. } => {
             EngineError::Other(format!("{cmd}: slicing the body failed: {e}"))
         }
     }
