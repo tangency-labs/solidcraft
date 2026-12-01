@@ -8,7 +8,7 @@ use crate::scenario::Harness;
 use crate::viewport::Hit;
 use serde_json::json;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{FeatureKind, RailFit, SketchId, SweepRail};
+use solidcraft_engine::doc::{FeatureKind, PathEntry, RailFit, SketchId, SweepRail};
 
 /// Circles `Base` (z = 0) and `Top` (z = 40) and in `R` on XZ a rail `out` from (10, 0, 0) out to
 /// x = 15 halfway and back to (10, 0, 40); the circles' and the rail's sketch ids.
@@ -98,7 +98,8 @@ fn curves_that_share_an_id_are_picked_from_their_own_sketches() {
     h.app.run("sketch.arc.three_point", json!({"start": [-10, 0], "end": [-10, -40], "through": [-15, -20], "id": "out"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let left = h.app.session.doc.find_feature("L").unwrap().id;
-    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: solidcore_record::Vec3::ZERO };
+    let hit =
+        |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: solidcore_record::Vec3::ZERO, ink_frame: None };
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();
@@ -503,4 +504,103 @@ fn loft_rail_row_labels_are_translated() {
     crate::i18n::install();
     let _de = solidcraft_ui_text::scope("de");
     assert_eq!(solidcraft_ui_text::tr_label("Rail 3"), "Leitkurve 3");
+}
+
+/// One rail picked as two pieces from two sketches (#15267): the arc's lower half in `Lo` and its
+/// upper half in `Up`, picked one after the other in the first rail row, reach solid.loft as one
+/// rail in the first piece's sketch, the other piece with its own sketch; the loft is built, and
+/// editing it brings both pieces back into the row and keeps the rail.
+#[test]
+fn a_rail_picked_from_two_sketches_is_one_rail_kept_through_an_edit() {
+    let mut h = Harness::new();
+    let (base, top, _) = setup(&mut h);
+    let x = -27.5 + (42.5_f64 * 42.5 - 100.0).sqrt();
+    for (name, id, start, end, through) in
+        [("Lo", "lo", [10.0, 0.0], [15.0, -20.0], [x, -10.0]), ("Up", "up", [15.0, -20.0], [10.0, -40.0], [x, -30.0])]
+    {
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": name})).unwrap();
+        h.app.run("sketch.arc.three_point", json!({"start": start, "end": end, "through": through, "id": id})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = |h: &Harness, n: &str| h.app.session.doc.find_feature(n).unwrap().id;
+    let (lo, up) = (id(&h, "Lo"), id(&h, "Up"));
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: Default::default(), ink_frame: None };
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }];
+    d.active = 1;
+    for (sketch, curve) in [(lo, "lo"), (up, "up")] {
+        let pick = d.candidate_on(&h.app.session, &hit(sketch, curve), None).unwrap();
+        d.pick(&h.app.session, pick);
+    }
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["rails"], json!([{"sketch": lo, "curves": ["lo", {"sketch": up, "curve": "up"}]}]));
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let rails = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { rails, .. } => rails.clone(),
+        k => panic!("{k:?}"),
+    };
+    let stored = rails(&h);
+    let pieces = vec![PathEntry::OfPathSketch("lo".into()), PathEntry::OfSketch { sketch: SketchId(up), curve: "up".into() }];
+    assert_eq!(stored, vec![SweepRail { sketch: SketchId(lo), curves: pieces }]);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    let picked = vec![Sel::SketchCurve { id: "lo".into(), sketch: Some(lo) }, Sel::SketchCurve { id: "up".into(), sketch: Some(up) }];
+    assert_eq!(d.inputs[1].items, picked);
+    ok(&mut h);
+    assert_eq!(rails(&h), stored);
+}
+
+/// #21216: the Loft dialog's sections take flat faces of bodies, as Extrude's profile does: the
+/// 20 mm square top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30), a frustum
+/// 20/3 · (400 + 100 + 200). Editing the loft brings its sections back and keeps the result.
+#[test]
+fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Low"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 30], "body_name": "High"})).unwrap();
+    let face = |h: &Harness, body: &str, up: bool| {
+        let st = h.app.session.model.state();
+        let b = &st.body(body).unwrap().body;
+        let f = b
+            .faces((b.size() * 2e-3).max(1e-3))
+            .unwrap()
+            .into_iter()
+            .find(|f| f.plane_normal.is_some_and(|n| (n.z > 0.99) == up && n.z.abs() > 0.99))
+            .unwrap();
+        Sel::Face { body: body.into(), index: f.index, point: [1.0, 2.0, if up { 10.0 } else { 30.0 }].into() }
+    };
+    let picks = vec![face(&h, "Low", true), face(&h, "High", false)];
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(picks.iter().all(|p| crate::dialogs::fits(d.inputs[0].accept, p)), "the sections input takes faces");
+    assert!(!crate::dialogs::snaps_to_points(d.inputs[0].accept), "a click on a face picks the face, not a hole's place on it");
+    d.inputs[0].items = picks;
+    let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = 0;
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let frustum = 20.0 / 3.0 * 700.0;
+    let loft_volume = |h: &Harness| {
+        let st = h.app.session.model.state();
+        let b = st.bodies.iter().find(|b| b.name != "Low" && b.name != "High").unwrap();
+        solidcraft_kernel::measure(&b.body).unwrap().volume
+    };
+    assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum, "{}", loft_volume(&h));
+    let sections = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { sections, .. } => sections.clone(),
+        k => panic!("{k:?}"),
+    };
+    let stored = sections(&h);
+    assert_eq!(stored.len(), 2);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2);
+    ok(&mut h);
+    assert_eq!(sections(&h), stored);
+    assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
 }

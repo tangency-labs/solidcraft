@@ -29,6 +29,7 @@ pub mod curve_query;
 // each type says what it is, and its fields are the names it says.
 #[allow(missing_docs)]
 pub mod develop;
+pub mod facets;
 pub mod frame;
 pub mod hole_stacks;
 pub mod native;
@@ -46,10 +47,13 @@ pub mod vec;
 
 pub use accuracy::CurveAccuracy;
 pub use plane::Plane;
+pub use profile::BoundaryLoop;
+pub use profile::InputBoundary;
 pub use profile::Loop2;
 pub use profile::MAX_BEZIER_CTRL;
 pub use profile::MAX_BEZIER_DEGREE;
 pub use profile::Region2;
+pub use profile::RegionWithHistory;
 pub use profile::Seg2;
 pub use vec::Vec2;
 pub use vec::Vec3;

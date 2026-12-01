@@ -57,6 +57,12 @@ fn expect_schema() -> Value {
     })
 }
 
+/// The tools `solidcraft-cli mcp` lists by default ([`Options::core_tools`]): the command search
+/// and call pair, which reach every command, and the session tools an agent uses on most calls.
+/// The others still answer when called by name, and `--all-tools` lists them.
+pub const CORE_TOOLS: &[&str] =
+    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "pending", "skill_reference"];
+
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
 pub fn tool_definitions() -> Vec<Value> {
@@ -114,6 +120,41 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             Effect::ReadOnly,
         ),
         tool(
+            "find_commands",
+            "Find commands",
+            "Search SolidCraft's commands (sketch, solid, surface, sheet metal, assembly joints, parameters, file, view…) by \
+             words. Returns the best matches, each {id, label, input, types, doc}: `input` is its parameters as a short \
+             signature (`name?` optional, `a|b` the choices, `T[]` a list), `types` spells out each named type once, and \
+             `doc` is the start of its parameter notes (`detail: true` for all of them). Run one with call_command or as a \
+             batch step.",
+            object(
+                json!({
+                    "query": string("Words to look for in command ids, labels and notes, e.g. \"fillet\", \"sketch circle\", \"revolute joint\""),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": crate::find::MAX_LIMIT, "description": "At most this many matches (default 5)"},
+                    "detail": {"type": "boolean", "description": "Each match's full parameter notes (default false)"},
+                }),
+                &["query"],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "call_command",
+            "Call a command",
+            "Run any SolidCraft command by id (find_commands finds it) with JSON params, exactly as the toolbar does; never \
+             opens a dialog. The params are checked against the command's schema first: a mismatch is refused, naming the \
+             field, and nothing runs. Lengths are mm; numbers may be expressions (\"w / 2\", \"30 deg\"). Feature commands \
+             return the feature's id and the bodies it created, changed and removed; sketch commands return the ids they \
+             created, usable right away. A failure leaves the design unchanged.",
+            object(
+                json!({
+                    "id": string("Command id, e.g. \"solid.box\""),
+                    "params": {"type": "object", "description": "The command's parameters"},
+                }),
+                &["id"],
+            ),
+            Effect::Files,
+        ),
+        tool(
             "execute",
             "Execute a command",
             "Run one command with JSON parameters, exactly as the toolbar, palette and scripts do. Never opens a dialog. \
@@ -127,7 +168,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              in sketch.dimension, sketch.constraint.* and sketch.delete. Feature commands return the feature's id \
              and name, every body (bodies) and the bodies the feature created, changed and removed (created_bodies, changed_bodies, removed_bodies). \
              view.pick {rays: [{origin, dir}…]} answers, for each world ray, the body, face, exact world point, outward normal and depth where it first meets \
-             the design (null where it meets nothing), headless too. Connected to the running SolidCraft app, view.pick {pixels: [[x,y]…]} answers the same \
+             the design (null where it meets nothing), headless too; all: true lists every body it meets, nearest first, and bodies: [names] picks among those bodies only. \
+             Connected to the running SolidCraft app, view.pick {pixels: [[x,y]…]} answers the same \
              under pixels of a screenshot; pixels are unavailable in headless MCP, including with frame: \"model\" (read-only; docs/control-protocol.md). \
              `expect` {volume_mm3, tol, bodies, bbox} checks the design after the command (as `batch` does) and flags a mismatch.",
             object(
@@ -155,7 +197,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \
              every result before it, whether the design really went back (rolled_back), the steps whose changes are in the \
-             design (applied) and those never sent (not_run). The usual way to build a part: sketch, draw, dimension, \
+             design (applied) and those never sent (not_run). Steps that all go through but leave a feature failing \
+             that did not fail before the batch (a parameter change can) make an error that names it first (failing); \
+             the design stays as built (a dry run is still rolled back). The usual way to build a part: sketch, draw, dimension, \
              finish, extrude, fillet… in one call. A long one (a polyline of hundreds of points) can be written to a JSON \
              file and passed as `path` instead of `commands`. Give `expect` {volume_mm3, tol, bodies, bbox} with the numbers \
              you computed beforehand: after the last step the design is measured and compared, so no separate measure call is \
@@ -176,6 +220,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                      agent may use; the steps run as if they had been sent here"),
                     "rollback": {"type": "boolean", "description": "Undo completed steps when one fails (default true)"},
                     "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
+                    "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
                     "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false)"},
                     "profile": {"type": "boolean", "description": "Like timings, and each step's `profile`: {boolean_ms, tessellate_ms, other_ms}, its time in kernel booleans, in tessellation and the rest (default false)"},
@@ -201,7 +246,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "body": string("Body name (default: all bodies)"),
                     "names_only": {"type": "boolean", "description": "Only each body's name (assembly occurrences included) and its definition's, without measuring (default false)"},
-                    "items": {"type": "array", "items": {"type": "object"}, "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}"},
+                    "items": {"type": "array", "items": {"type": "object"}, "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}; or 3 to 64 round edges or hole faces with parallel axes, for the spacing along a row or round a bolt circle (gaps, span, pitch, pitch-circle diameter)"},
                     "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, and total.volume_mm3 (default false: the full reply)"},
                     "within": {"type": "object", "properties": {
                         "min": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
@@ -217,7 +262,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "body_topology",
             "List edges and faces",
             "The edges (index, midpoint, length, endpoints) and faces (index, name, area, centroid, plane normal, a `point` that lies \
-             on the face, and for a cylindrical face its `cylinder`: origin, axis, radius) of a body. Use an edge midpoint as the \
+             on the face, and for a cylindrical face its `cylinder`: origin, axis, radius; `surface_type`: plane, cylinder, cone, \
+             sphere, torus, spline or other; for a cone, sphere or torus face its `cone` {apex, axis, half_angle_deg}, `sphere` \
+             {center, radius} or `torus` {center, axis, major, minor}) of a body. Use an edge midpoint as the \
              [x,y,z] point that picks the edge for fillet and chamfer; a face's point or its name picks the face for the face commands. \
              `faces: \"cylinders\"` lists only the cylindrical faces, as `cylinders`, with the halves the kernel splits one cylinder \
              into merged: {radius, origin, axis, extent, names}, `extent` the [min, max] distance along `axis` from `origin` that \
@@ -365,6 +412,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "writer": {"type": "string", "enum": ["solidcraft", "cadmpeg"], "description": "STEP and IGES only: SolidCraft's own writer (default), or cadmpeg's, which writes STEP AP242 with the components and colours but no solid names, and IGES 5.3 with each body where the design shows it; refused for other formats"},
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
                     "chord": {"type": "number", "minimum": 0.001, "maximum": 1000, "description": "Instead of quality, for the same formats: one chord tolerance for every body, in mm; coarser gives fewer triangles (a simulator's limit on triangles per mesh file). Refused with quality"},
+                    "lay_on_print_faces": {"type": "boolean", "description": "stl, stla and 3mf: write each body that has a print face (body.print_face) laid on it, as a slicer export lays it; the reply's print_faces names the bodies laid (default false: as they lie in the design)"},
                     "mesh_prefix": string("urdf: put before each mesh file name (default: none, so relative to the .urdf)"),
                     "place_meshes": {"type": "boolean", "description": "urdf: write the meshes where mesh_prefix points, making its folder (default false: next to the .urdf)"},
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
@@ -458,6 +506,129 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 &[],
             ),
             Effect::Edits,
+        ),
+        tool(
+            "assistant_list",
+            "List the Assistant tabs",
+            "The desktop app's design tabs this client may use, each with the state of its built-in Assistant (a per-tab AI chat that does \
+             small local CAD work in that design): `document` (id), `tab_id`, `title`, `path`, `active`, `connected`, `running` (a turn is in \
+             progress), `queued` (messages waiting), `waiting_approvals_count` (questions waiting for the person), `revision` and \
+             `shared_session`. Tabs whose design lies outside this server's folders are not listed. Use it to pick the `document` for \
+             `assistant_read`, `assistant_wait`, `assistant_send`, `assistant_stop` and `assistant_reset`. External MCP clients only; not \
+             available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "assistant_read",
+            "Read an Assistant's conversation",
+            "What the built-in Assistant of a design tab said and did: the tab's state (as `assistant_list`), a page of its transcript \
+             (`items`, each with its `index`; `next` is the `since` of the following page; `truncated` is true when items ahead of `since` \
+             were evicted from the transcript ring buffer), `changes` (a summary of the changes each turn made: `summary` lines, `steps`, \
+             `features`, `undone`), `waiting_approvals` (questions the person still has to answer in the window; this client cannot answer \
+             them), `failures` (failed tool calls and error notices, each with `command`, `params`, `error`, `document_id` and the design's \
+             `revision` now) and `feature_errors` (the features of the design that fail to build now, with their `error`). Set \
+             `summary_only: true` to keep only the latest assistant reply, error notices and pending approvals in `items` (skipping \
+             intermediate tool-call noise). Set `include_model_summary: true` to include a compact `model` snapshot (`document_revision`, \
+             `bodies_count`, `features_count`, `failed_features`). Without `since` it returns the newest `limit` items. Read it after \
+             `assistant_send` (or use `assistant_wait` to block until done) to see what the Assistant did and whether the design builds. \
+             External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "since": {"type": "integer", "minimum": 0, "description": "The first transcript item to return, by `index` (default: the newest `limit` items); also limits `changes` and `failures` to the newer ones"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Most items to return (default 100)"},
+                    "summary_only": {"type": "boolean", "description": "true: keep only the latest assistant reply, error notices and pending approvals in `items`, skipping intermediate tool calls and thoughts (default false)"},
+                    "include_model_summary": {"type": "boolean", "description": "true: include compact `model` summary ({document_revision, bodies_count, features_count, failed_features}) (default false)"},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "assistant_send",
+            "Send a prompt to an Assistant",
+            "Give a small local CAD task to the built-in Assistant of a design tab, as if the person had typed it there: its turn starts \
+             now when it is ready, the prompt queues behind a turn that is running, and an Assistant that is not running is started \
+             first. Returns at once with `status` (`started`, `queued`, `waiting_for_agent` or `connecting`); wait for the outcome with \
+             `assistant_wait` or read it with `assistant_read`. The person's approvals stay in force: what the Assistant's permission mode \
+             asks about waits for them in the window, and this client cannot answer. The person's message box and attachments are left \
+             alone. Refused for a tab that is not the active one when Preferences > Keep one chat across design tabs is on, while the \
+             person has messages waiting in that Assistant, and while it needs a sign-in. A lost reply is never sent again by this server: \
+             read the conversation before sending twice. External MCP clients only; not available in the in-app Assistant. Needs the desktop \
+             app: headless returns an error.",
+            object(
+                json!({
+                    "prompt": {"type": "string", "minLength": 1, "description": "The task, in plain words"},
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                }),
+                &["prompt"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_stop",
+            "Stop an Assistant's turn",
+            "Stop the turn the built-in Assistant of a design tab is working on, as its Stop button does: questions waiting for the \
+             person are declined, and messages queued meanwhile stay queued. A prompt still waiting for the agent to start is taken \
+             back. Nothing happens when it is idle. A lost reply is never sent again by this server so a stale stop cannot cancel a later \
+             turn. External MCP clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_reset",
+            "Reset an Assistant conversation",
+            "Reset the built-in Assistant of a design tab to a fresh zero-context conversation: stops any running turn, declines pending \
+             approvals and clears the conversation history, evicted cursor and queued prompts, while leaving the person's unsent composer \
+             draft and the design's geometry and undo history untouched. When `agent` is given (an agent id or display name from the \
+             configured agents), switches that tab's selected agent profile to it (refusing unknown names with the available list). \
+             Returns `{document, reset: true, agent, ...}`. A lost reply is never sent again by this server. External MCP clients only; \
+             not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                    "agent": {"type": "string", "minLength": 1, "description": "Optional agent id or display name to switch this tab to"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_wait",
+            "Wait for an Assistant",
+            "Wait without polling until one or more design tabs' built-in Assistants settle (idle, failed, exited, sign-in required, or \
+             paused awaiting the person's approval), close, emit transcript items past `since`, or `timeout_ms` elapses (default 30000, \
+             at most 120000 ms). Single-tab (`document`, or the active tab when neither `document` nor `documents` is given) returns the \
+             same snapshot as `assistant_read` plus `timed_out`, `closed`, `awaiting_approval`, and a compact `model` summary when the \
+             turn settles (or whenever `include_model_summary: true`); `summary_only: true` trims intermediate tool-call noise from \
+             `items`. Multi-tab (`documents`, 1 to 64 tabs, mutually exclusive with `document` and `since`) returns `{timed_out, \
+             shared_session, tabs}` as soon as any watched tab settles, asks for approval or closes. External MCP clients only; not \
+             available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Single tab to watch: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab; mutually exclusive with `documents`)"},
+                    "documents": {
+                        "type": "array",
+                        "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "description": "Tabs to watch at once (1 to 64; mutually exclusive with `document` and `since`): wakes as soon as any tab settles, asks for approval or closes",
+                    },
+                    "since": {"type": "integer", "minimum": 0, "description": "Single-tab only: wake early if transcript items past this index exist or arrive while the turn is running (mutually exclusive with `documents`)"},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "description": "Maximum wait time in milliseconds (0 to 120000; default 30000)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Single-tab only: most transcript items to return (default 100)"},
+                    "summary_only": {"type": "boolean", "description": "Single-tab only: keep only the latest assistant reply, error notices and pending approvals in `items` (default false)"},
+                    "include_model_summary": {"type": "boolean", "description": "true: include compact `model` summary ({document_revision, bodies_count, features_count, failed_features}) on single-tab and multi-tab rows (automatically included on settled single-tab waits)"},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
         ),
         tool(
             "running",
@@ -744,6 +915,8 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         "batch" => return batch(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => return execute(b, a, opts),
+        "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
+        "call_command" => return call_command(b, a, opts),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -763,6 +936,23 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value 
         Ok(v) => with_expectation(b, v, expect, opts),
         Err(e) => text_result(&Value::String(e), true, opts),
     }
+}
+
+/// `call_command {id, params}`: the params checked against the command's schema, then the
+/// command run as `execute` runs it, with a compact reply.
+fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+    let Some(id) = str_arg(a, "id") else {
+        return text_result(&Value::String("`id` is required: a command id from find_commands".into()), true, opts);
+    };
+    let params = a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({}));
+    if let Some(why) = crate::find::refusal(id, &params) {
+        return text_result(&Value::String(why), true, opts);
+    }
+    let mut call = Map::new();
+    call.insert("command".into(), json!(id));
+    call.insert("params".into(), params);
+    call.insert("verbose".into(), json!(false));
+    execute(b, &call, opts)
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
@@ -1199,6 +1389,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "writer",
                     "quality",
                     "chord",
+                    "lay_on_print_faces",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -1282,6 +1473,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             }
             b.call("ui.agent_cursor", params)
         }
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" => assistant(b, name, a),
         "undo" => exec(b, "edit.undo", json!({})),
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
@@ -1289,6 +1481,43 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite"])),
         other => Err(format!("unknown tool `{other}`")),
     }
+}
+
+/// `assistant_list`, `assistant_read`, `assistant_send`, `assistant_stop`, `assistant_reset` and
+/// `assistant_wait` (#23624, #24085): the desktop app's per-tab Assistant, over the `assistant.*`
+/// control methods. They are the app's own, so a headless session says so at once;
+/// `assistant_send`, `assistant_stop` and `assistant_reset` are never sent twice (see `Remote`).
+fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<Value, String> {
+    if !b.has_ui() {
+        return Err(format!("{tool}: needs the desktop app (headless has no design tabs, so no per-tab Assistant)"));
+    }
+    let (method, keys): (&str, &[&str]) = match tool {
+        "assistant_list" => ("assistant.list", &[]),
+        "assistant_read" => ("assistant.read", &["document", "since", "limit", "summary_only", "include_model_summary"]),
+        "assistant_send" => ("assistant.send", &["prompt", "document"]),
+        "assistant_reset" => ("assistant.reset", &["document", "agent"]),
+        "assistant_wait" => ("assistant.wait", &["document", "documents", "since", "timeout_ms", "limit", "summary_only", "include_model_summary"]),
+        _ => ("assistant.stop", &["document"]),
+    };
+    if tool == "assistant_send" && str_arg(a, "prompt").is_none_or(|p| p.trim().is_empty()) {
+        return Err("assistant_send: `prompt` must be a non-empty string".into());
+    }
+    if tool == "assistant_reset" && a.get("agent").is_some_and(|v| !v.is_null()) && str_arg(a, "agent").is_none_or(|s| s.trim().is_empty()) {
+        return Err("assistant_reset: `agent` must be a non-empty string".into());
+    }
+    if tool == "assistant_wait" {
+        let has = |k: &str| a.get(k).is_some_and(|v| !v.is_null());
+        if has("document") && has("documents") {
+            return Err("assistant_wait: give either `document` or `documents`, not both".into());
+        }
+        if has("documents") && has("since") {
+            return Err("assistant_wait: `since` cannot be combined with `documents`".into());
+        }
+        if a.get("timeout_ms").and_then(Value::as_u64).is_some_and(|ms| ms > 120_000) {
+            return Err("assistant_wait: `timeout_ms` must be at most 120000".into());
+        }
+    }
+    b.call(method, pick(a, keys))
 }
 
 /// The command catalog filtered by a case-insensitive substring of id, label, panel or tab
@@ -1471,6 +1700,14 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             }
             mapped(inner, a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({})))
         }
+        "call_command" => {
+            let inner = str_arg(a, "id").ok_or("a `call_command` step needs params {id, params}")?;
+            if !inner.contains('.') && TOOL_STEPS.contains(&inner) {
+                return Err(format!("a `call_command` step runs an engine command, not the `{inner}` tool"));
+            }
+            mapped(inner, a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({})))
+        }
+        "find_commands" => Err("`find_commands` is a tool, not a command: call it on its own".into()),
         "measure" => match a.get("items") {
             Some(items) => {
                 let mut p = measure_region_params(a);
@@ -1501,6 +1738,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "writer",
                     "quality",
                     "chord",
+                    "lay_on_print_faces",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -1537,6 +1775,9 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "quit_app" => Err("`quit_app` is a tool, not a command: call it on its own".into()),
         "preferences" => Err("`preferences` is a tool, not a command: call it on its own".into()),
         "agent_cursor" => Err("`agent_cursor` is a tool, not a command: call it on its own".into()),
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" => {
+            Err(format!("`{command}` is a tool, not a command: call it on its own"))
+        }
         "version" => Err("`version` is a tool, not a command: call it on its own".into()),
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
@@ -1546,8 +1787,15 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
 const TOOL_STEPS: &[&str] = &[
     "agent_cursor",
+    "assistant_list",
+    "assistant_read",
+    "assistant_reset",
+    "assistant_send",
+    "assistant_stop",
+    "assistant_wait",
     "batch",
     "body_topology",
+    "call_command",
     "cancel",
     "check_parameters",
     "compare_picture",
@@ -1556,6 +1804,7 @@ const TOOL_STEPS: &[&str] = &[
     "documents",
     "execute",
     "export",
+    "find_commands",
     "inspect_design",
     "list_commands",
     "measure",
@@ -1924,8 +2173,23 @@ fn forget_checkpoint(b: &mut dyn Backend, checkpoint_id: Option<u64>) {
 /// Unconditionally restore `checkpoint_id` at the end of a `dry_run: true` batch.
 /// When all steps succeeded and `expect` was given, `expect` is evaluated on the simulated
 /// design before restoring the checkpoint.
-fn finish_dry_run(b: &mut dyn Backend, checkpoint_id: u64, mut reply: Value, step_failed: bool, expect: Option<&Expect>) -> BatchOutcome {
+fn finish_dry_run(
+    b: &mut dyn Backend,
+    checkpoint_id: u64,
+    mut reply: Value,
+    step_failed: bool,
+    expect: Option<&Expect>,
+    before: Option<&crate::batch_report::Snapshot>,
+    failures: Option<&crate::batch_report::Failures>,
+) -> BatchOutcome {
     let expectation = expect.filter(|_| !step_failed).map(|e| evaluate_expect(b, e));
+    // The report and the failing features read the simulated design, so they come before the restore.
+    if !step_failed {
+        if let Some(failures) = failures {
+            note_failing(b, failures, &mut reply);
+        }
+        crate::batch_report::attach(b, before, &mut reply);
+    }
     match exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id})) {
         Ok(_) => {
             if let Some(o) = reply.as_object_mut() {
@@ -1979,20 +2243,93 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
             None => return text_result(&Value::String("batch: `dry_run` must be true or false".into()), true, opts),
         },
     };
+    let report = match a.get("report").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(flag) => flag,
+            None => return text_result(&Value::String("batch: `report` must be true or false".into()), true, opts),
+        },
+    };
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
-    let outcome = batch_run(b, a, dry_run, expect.as_ref(), ctx);
+    let outcome = batch_run(b, a, dry_run, report, expect.as_ref(), ctx);
     if outcome.is_error {
         return text_result(&outcome.reply, true, opts);
     }
-    if dry_run {
-        return match outcome.expectation {
+    let failing = outcome.reply.get("failing").cloned();
+    let result = if dry_run {
+        match outcome.expectation {
             Some(expectation) => attach_expectation(outcome.reply, expectation, true, opts),
             None => text_result(&outcome.reply, false, opts),
-        };
+        }
+    } else {
+        with_expectation(b, outcome.reply, expect, opts)
+    };
+    flag_failing(result, failing.as_ref(), dry_run)
+}
+
+/// Whether `step` opens, starts or switches to another design, so the design after the batch may
+/// not be the one it started on. A command this server does not know may do so in a newer app.
+fn changes_design(step: &Value) -> bool {
+    let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or_default();
+    solidcraft_engine::find_command(id).is_none_or(|spec| {
+        matches!(
+            spec.id,
+            "doc.open"
+                | "doc.recover"
+                | "file.import"
+                | "file.new"
+                | "document.activate"
+                | "document.close"
+                | "view.next_tab"
+                | "view.previous_tab"
+                | "component.edit_in_place"
+                | "component.finish_edit"
+        )
+    })
+}
+
+/// Add `failing` to the reply of a batch whose steps all went through: the features that fail now
+/// and did not fail before the batch (`before`), when there are any (#24349).
+fn note_failing(b: &mut dyn Backend, before: &crate::batch_report::Failures, reply: &mut Value) {
+    let failing = before.newly_failing(&crate::batch_report::Failures::read(b));
+    if failing.is_empty() {
+        return;
     }
-    with_expectation(b, outcome.reply, expect, opts)
+    if !reply.is_object() {
+        *reply = json!({"result": reply.take()});
+    }
+    if let Some(o) = reply.as_object_mut() {
+        o.insert("failing".into(), Value::Array(failing));
+    }
+}
+
+/// A batch that left features failing (`failing`) is a tool error whose first block names them, as
+/// an unmet `expect` is (#24349): a step such as `parameters.change` goes through when it makes an
+/// earlier feature fail. The design stays as built, as it does for `expect`.
+fn flag_failing(mut result: Value, failing: Option<&Value>, dry_run: bool) -> Value {
+    let Some(list) = failing.and_then(Value::as_array).filter(|list| !list.is_empty()) else { return result };
+    let named: Vec<String> = list
+        .iter()
+        .map(|f| {
+            let name = f["name"].as_str().filter(|n| !n.is_empty()).map_or_else(|| format!("feature {}", f["id"]), str::to_string);
+            format!("{name} ({})", f["error"].as_str().unwrap_or_default())
+        })
+        .collect();
+    let tail = if dry_run {
+        "The dry run was rolled back, so the design is unchanged."
+    } else {
+        "The design is kept as built: inspect it, then fix it (timeline.edit, undo) or carry on."
+    };
+    let note = format!("features fail after this batch that did not fail before it: {}. {tail}", named.join("; "));
+    if let Some(o) = result.as_object_mut() {
+        o.insert("isError".into(), Value::Bool(true));
+        if let Some(content) = o.get_mut("content").and_then(Value::as_array_mut) {
+            content.insert(0, json!({"type": "text", "text": note}));
+        }
+    }
+    result
 }
 
 fn layout_step(step: &Value) -> bool {
@@ -2033,7 +2370,7 @@ fn preflight_refusal(refusal: solidcraft_engine::batch_preflight::Refusal, count
 }
 
 /// The batch itself: its reply and whether it failed.
-fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect: Option<&Expect>, ctx: &CallContext) -> BatchOutcome {
+fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report: bool, expect: Option<&Expect>, ctx: &CallContext) -> BatchOutcome {
     let from_file = match script_file(a) {
         Ok(f) => f,
         Err(e) => return BatchOutcome::err(json!(e)),
@@ -2077,8 +2414,10 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
                 Some(c)
                     if rollback
                         && b.has_ui()
-                        && (matches!(c, "view.next_tab" | "view.previous_tab" | "document.activate" | "doc.open" | "file.import")
-                            || (c == "file.new" && command_params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))) =>
+                        && (matches!(
+                            c,
+                            "view.next_tab" | "view.previous_tab" | "document.activate" | "document.close" | "doc.open" | "file.import"
+                        ) || (c == "file.new" && command_params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))) =>
                 {
                     Err(format!("`{c}` can change the active design tab: run it separately or use `rollback: false`"))
                 }
@@ -2179,6 +2518,9 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
     } else {
         None
     };
+    // `report: true`: the design as it is before the first step, to set against what the batch
+    // leaves (taken after the checkpoint, so a dry run's rollback covers nothing it changed).
+    let before = report.then(|| crate::batch_report::Snapshot::take(b));
     if fits_transport {
         match b.call("engine.batch", params) {
             Ok(mut r) => {
@@ -2200,8 +2542,15 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
                     reporter.report(done as f64, Some(total as f64), Some(&message));
                 }
                 return match dry_checkpoint {
-                    Some(id) => finish_dry_run(b, id, reply, is_err, expect),
-                    None => BatchOutcome { reply, is_error: is_err, expectation: None },
+                    // The app names the features its batch left failing (`failing`) itself.
+                    Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref(), None),
+                    None => {
+                        let mut reply = reply;
+                        if !is_err {
+                            crate::batch_report::attach(b, before.as_ref(), &mut reply);
+                        }
+                        BatchOutcome { reply, is_error: is_err, expectation: None }
+                    }
                 };
             }
             // A newer app may know about tab-switching commands this server cannot preflight.
@@ -2267,6 +2616,10 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
         return preflight_refusal(refusal, steps.len(), rollback, dry_run);
     }
     let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
+    // Every feature's error before the first step, to name the features the batch leaves failing.
+    // (An app that runs the whole batch names them itself.) Not when a step opens, starts or
+    // switches to another design: feature ids say nothing across designs.
+    let failures = (!steps.iter().any(changes_design)).then(|| crate::batch_report::Failures::read(b));
     let mut results = Vec::with_capacity(steps.len());
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
@@ -2341,7 +2694,7 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
                             "not_run": (i + 1..steps.len()).collect::<Vec<_>>(),
                             "results": results,
                         });
-                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None);
+                        return finish_dry_run(b, id, with_timings(reply, timed, rows, clock.ms()), true, None, None, None);
                     }
                     let (went_back, undone) = start.rollback(b, i);
                     // Only a rollback asked for is reported as one.
@@ -2369,10 +2722,14 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, expect:
             }
         }
     }
-    let reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
+    let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
-        return finish_dry_run(b, id, reply, false, expect);
+        return finish_dry_run(b, id, reply, false, expect, before.as_ref(), failures.as_ref());
     }
+    if let Some(failures) = &failures {
+        note_failing(b, failures, &mut reply);
+    }
+    crate::batch_report::attach(b, before.as_ref(), &mut reply);
     start.finish(b);
     BatchOutcome::ok(reply)
 }
@@ -2406,7 +2763,7 @@ fn cancel_batch(
             "not_run": (at..steps.len()).collect::<Vec<_>>(),
             "results": results,
         });
-        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None);
+        return finish_dry_run(b, id, with_timings(reply, timed, rows, total_ms), true, None, None, None);
     }
     let (went_back, undone) = start.rollback(b, completed);
     let rolled_back = rollback && went_back;
@@ -2471,12 +2828,15 @@ fn batch_reply(r: &Value, len: usize, rollback: bool, verbose: bool, narrow: &dy
             )
         }
     };
-    // The app timed the steps where they ran.
+    // The app timed the steps where they ran, and names the features its batch left failing.
     if let Some(o) = reply.as_object_mut() {
         for k in ["timings", "total_ms"] {
             if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
                 o.insert(k.into(), v.clone());
             }
+        }
+        if !error && let Some(v) = r.get("failing").filter(|v| v.as_array().is_some_and(|list| !list.is_empty())) {
+            o.insert("failing".into(), v.clone());
         }
     }
     (reply, error)

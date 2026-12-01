@@ -21,7 +21,7 @@ use crate::{DocError, Document, Result};
 #[path = "sheet_face_names.rs"]
 mod face_names;
 pub use crate::sheet_surface_convert::bend_edge_names;
-pub(crate) use face_names::{FaceNamer, FaceRole, carried, carried_from, ranked};
+pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, fold_cap_roles, ranked};
 
 /// The most work one sheet's flat may take (see [`FlatWork`]).
 const MAX_FLAT_WORK: usize = 500_000_000;
@@ -51,15 +51,32 @@ fn flat_budget_error() -> DocError {
 /// The work left to a sheet's flat: each planar boolean its flat is cut and joined by charges what
 /// it may cost, and a flat that would take more than [`MAX_FLAT_WORK`] returns an error rather than
 /// running on. A limit on work, never on the geometry.
-pub(crate) struct FlatWork(usize);
+pub(crate) struct FlatWork {
+    geometry: usize,
+    history: usize,
+}
 
 impl FlatWork {
     pub(crate) fn new() -> Self {
-        Self(MAX_FLAT_WORK)
+        Self { geometry: MAX_FLAT_WORK, history: MAX_FLAT_WORK }
     }
     pub(crate) fn charge(&mut self, work: usize) -> Result<()> {
-        self.0 = self.0.checked_sub(work).ok_or_else(flat_budget_error)?;
+        self.geometry = self.geometry.checked_sub(work).ok_or_else(flat_budget_error)?;
         Ok(())
+    }
+
+    /// Independent optional observer work: exhausting history never refuses valid geometry.
+    pub(crate) fn charge_history(&mut self, bytes_and_work: Option<usize>) -> bool {
+        match bytes_and_work.and_then(|cost| self.history.checked_sub(cost)) {
+            Some(left) => {
+                self.history = left;
+                true
+            }
+            None => {
+                self.history = 0;
+                false
+            }
+        }
     }
 }
 
@@ -681,6 +698,10 @@ pub struct SheetPerforation {
     /// edges, on a grid that starts from their bounding box. None: the whole flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<Region2>>,
+    /// The holes are cut into the solid too (`cut: model`), each that lies on a flat panel clear of
+    /// every bend's zone; the others stay in the flat pattern and the measured mass only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model: bool,
 }
 
 /// The mounting hole of press-in hardware (a self-clinching nut, stud or standoff) in the flat
@@ -1298,6 +1319,7 @@ mod tests {
                 square,
                 from_right,
                 outline: with_outline.then(|| outline.clone()),
+                model: false,
             };
             let got = perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
             let want = ref_perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
