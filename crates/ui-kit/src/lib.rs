@@ -20,7 +20,9 @@ pub mod navigation_bar;
 pub mod panel_runtime;
 pub mod plugin_ui;
 pub mod prefs_appearance;
+pub mod prefs_appearance_figures;
 pub mod prefs_appearance_page;
+pub mod prefs_appearance_themes;
 pub mod prefs_window;
 pub mod ribbon;
 pub mod start_page;
@@ -300,6 +302,8 @@ mod blur_plan_tests;
 pub mod gallery;
 #[cfg(test)]
 mod prefs_appearance_tests;
+#[cfg(test)]
+mod prefs_appearance_themes_tests;
 #[cfg(test)]
 mod slider_tests;
 #[cfg(any(test, feature = "test-support"))]
