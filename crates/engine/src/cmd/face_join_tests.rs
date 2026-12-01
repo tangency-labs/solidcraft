@@ -369,6 +369,69 @@ fn join_extrude_with_all_bodies_touched_takes_hidden_bodies_too() {
     }
 }
 
+/// A redefine that asks for All (`all_bodies_touched`, no targets) takes every body the tool
+/// touches: participants stored before, the shown bodies when a body was hidden (#2464), are no
+/// scope of it. A redefine that doesn't ask for All keeps them.
+#[test]
+fn redefining_an_extrude_as_all_drops_its_old_participants() {
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
+    run(&mut s, "browser.visibility", json!({"items":["Target"],"visible":false}));
+    let params = json!({"sketch":sketch,"distance":5,"direction":"negative","operation":"cut"});
+    let extrude = run(&mut s, "solid.extrude", params.clone())["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(extrude).unwrap().participants, ["Base"], "the shown bodies, while one is hidden");
+    run(&mut s, "timeline.redefine", json!({"feature":extrude,"command":"solid.extrude","params":params.clone()}));
+    assert_eq!(s.doc.feature(extrude).unwrap().participants, ["Base"], "an edit that doesn't ask for All keeps them");
+    let mut all = params;
+    all["all_bodies_touched"] = json!(true);
+    run(&mut s, "timeline.redefine", json!({"feature":extrude,"command":"solid.extrude","params":all}));
+    assert!(s.doc.feature(extrude).unwrap().participants.is_empty(), "{:?}", s.doc.feature(extrude).unwrap().participants);
+}
+
+/// To Object on a construction plane has no face, so no body to join (#8527): its point, the
+/// plane's origin, sits on a corner of the target here, and the target is still no default target.
+#[test]
+fn a_join_to_a_construction_plane_adds_no_body_to_its_targets() {
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
+    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":40,"name":"Lid"}));
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":"Lid","operation":"join"}))["feature"].clone();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(join_scope(&s, &extrude).0, ["Base"]);
+    assert_eq!(s.model.state().bodies.len(), 2, "the target, which the extrusion meets face to face, stays its own body");
+}
+
+/// The body an edit finds the extrude runs to is the one the extrude joins: at a point two bodies'
+/// faces share, the extrude's stored face name decides. An older Join To Object joins that body
+/// whatever its targets say, hidden or not, so its edit names a hidden one too; a Join made since
+/// leaves a hidden body to be picked.
+#[test]
+fn the_body_an_edit_finds_a_join_to_object_runs_to_is_the_one_it_joins() {
+    for (apart, hidden) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = Session::default();
+        let sketch = base_and_target(&mut s);
+        // A block whose top meets the target's bottom corner at the picked point.
+        run(&mut s, "solid.box", json!({"corner":[40,0,30],"length":10,"width":10,"height":10,"body_name":"Block"}));
+        if hidden {
+            run(&mut s, "browser.visibility", json!({"items":["Target"],"visible":false}));
+        }
+        let extrude = run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch":sketch,"to":[40,0,40],"operation":"join","targets":["Base"],"to_body_apart":apart}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let found = crate::feature_to_object_target(&s, extrude, false);
+        let expected = (!apart || !hidden).then(|| "Target".to_string());
+        assert_eq!(found, expected, "to_body_apart: {apart}, hidden: {hidden}");
+        if !apart {
+            let state = s.model.state();
+            assert!(state.body("Target").is_none() && state.body("Block").is_some(), "the target is the body it joins");
+        }
+    }
+}
+
 /// A Join To Object made before the body it runs to became one of its targets (format 40 up to
 /// this change: no `to_body_apart`) still joins that body whatever its targets say: on opening,
 /// and through an edit that doesn't say otherwise. The Extrude window's edit, which says

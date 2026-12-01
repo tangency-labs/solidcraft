@@ -14209,13 +14209,28 @@ pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, th
 /// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
 /// the body of the face that side's end is found on, as the extrude finds it
 /// ([`object_face_at_level`]). The first side's pick is `extent.to`, the second side's (Two
-/// Sides) `extent.to2` when `second`. A command offers it as one of a Join's targets. The picks
-/// are in `component`'s frame. None without that side's pick, or where it lies on no body's face.
-pub fn to_object_body(doc: &Document, st: &ModelState, component: u64, sketch: u64, extent: &crate::Extent, second: bool) -> Option<String> {
-    let p = if second { extent.to2 } else { extent.to }?;
+/// Sides) `extent.to2` when `second`. `face_names` are a made feature's (empty for a new pick),
+/// so a point two bodies' faces share finds the face the extrude ends on. A command offers it as
+/// one of a Join's targets. The picks are in `component`'s frame. None without that side's pick,
+/// for a construction plane or point (no face, #8527), or where it lies on no body's face.
+pub fn to_object_body(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    sketch: u64,
+    extent: &crate::Extent,
+    face_names: &[String],
+    second: bool,
+) -> Option<String> {
+    // The face names follow the picks as the extrude reads them: To, From, then the second side's To.
+    let (p, at) = if second {
+        (extent.to2?, usize::from(extent.to.is_some()) + usize::from(extent.from.is_some()))
+    } else {
+        (extent.to.filter(|_| extent.to_ref.is_none())?, 0)
+    };
     let ss = sketch_in_feature_frame(doc, st.sketch(sketch)?, component).ok()?;
     let tst = state_in_frame_pinned_to(doc, st, component, &extent.picked_placements).ok()?;
-    let (body, _) = object_face_at_level(&tst, None, p.0, &ss.plane)?;
+    let (body, _) = object_face_at_level(&tst, face_names.get(at).map(String::as_str), p.0, &ss.plane)?;
     tst.bodies.get(body).map(|b| b.name.clone())
 }
 

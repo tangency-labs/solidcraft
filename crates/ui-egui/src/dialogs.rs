@@ -6259,6 +6259,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
         d.picked_edges.clear();
+        // Extrude's Target Bodies follow the next feature's picks afresh: the box emptied here
+        // was not cleared by hand.
+        d.auto_targets = AutoTargets::default();
         d.active = 0;
         d.error = None;
         d.refused = None;

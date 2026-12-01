@@ -1679,7 +1679,7 @@ pub(crate) fn to_object_targets(s: &Session, sketch: u64, extent: &Extent) -> Ve
     let st = s.model.state();
     let mut out: Vec<String> = Vec::new();
     for second in [false, true] {
-        if let Some(name) = solidcraft_doc::to_object_body(&s.doc, &st, s.active_component, sketch, extent, second)
+        if let Some(name) = solidcraft_doc::to_object_body(&s.doc, &st, s.active_component, sketch, extent, &[], second)
             && joinable_in(s, &st, &name)
             && !out.contains(&name)
         {
@@ -1697,18 +1697,26 @@ pub fn joinable_body(s: &Session, name: &str) -> bool {
 
 /// [`joinable_body`] among the bodies of `st`.
 fn joinable_in(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> bool {
-    active_scope(s, st).into_iter().any(|b| b.name == name && !b.is_surface() && s.body_visible(&b.name))
+    solid_in(s, st, name) && s.body_visible(name)
+}
+
+/// Whether `name` is one of the active component's solid bodies in `st`, shown or not.
+fn solid_in(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> bool {
+    active_scope(s, st).into_iter().any(|b| b.name == name && !b.is_surface())
 }
 
 /// The body one side of the extrude `feature` runs To Object to (the second side's when
 /// `second`), as its evaluation finds it in the model before it, when that body could be a
-/// Join's default target ([`joinable_body`]).
+/// Join's default target ([`joinable_body`]). An older Join To Object (`to_body_apart` unset)
+/// joins that body whatever its targets say, hidden or not: a hidden one is named too, so its
+/// edit keeps joining it.
 pub fn feature_to_object_target(s: &Session, feature: u64, second: bool) -> Option<String> {
     let f = s.doc.feature(feature)?;
     let FeatureKind::Extrude { sketch, extent, .. } = &f.kind else { return None };
     let st = s.model.state_before(feature);
-    let name = solidcraft_doc::to_object_body(&s.doc, &st, f.component, sketch.0, extent, second)?;
-    joinable_in(s, &st, &name).then_some(name)
+    let name = solidcraft_doc::to_object_body(&s.doc, &st, f.component, sketch.0, extent, &f.face_names, second)?;
+    let joined = if extent.to_body_apart { joinable_in(s, &st, &name) } else { solid_in(s, &st, &name) };
+    joined.then_some(name)
 }
 
 /// The target a Join from a profile of `sketch` takes when it names none: the body whose face

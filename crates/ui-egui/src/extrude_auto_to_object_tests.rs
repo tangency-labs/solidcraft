@@ -722,3 +722,51 @@ fn target_bodies_take_the_body_the_second_side_runs_to() {
     assert_eq!(params["targets"], json!(["Base", "Under"]));
     assert_eq!(params["to_body_apart"], json!(true));
 }
+
+/// After Apply, the window's next extrude starts Target Bodies afresh: the box Apply emptied was
+/// not cleared by hand, so the next profile's body fills it, not All.
+#[test]
+fn after_apply_target_bodies_follow_the_next_profile() {
+    let mut h = join_to_scene();
+    assert_eq!(target_bodies(dialog(&h)), ["Base"]);
+    h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+    for _ in 0..500 {
+        h.frames(1);
+        if h.app.applying.is_none() {
+            break;
+        }
+    }
+    h.frames(3);
+    assert!(h.app.dialog.is_some(), "Apply keeps the window open");
+    assert!(target_bodies(dialog(&h)).is_empty(), "nothing picked yet");
+    let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    h.frames(3);
+    assert_eq!(target_bodies(dialog(&h)), ["Base"], "the next profile's body, not All");
+}
+
+/// Editing an older Join To Object whose To body is hidden shows that body in Target Bodies, as it
+/// does a shown one: the extrude joins it whatever its targets say, and OK unchanged keeps it
+/// joined.
+#[test]
+fn editing_an_older_join_to_object_keeps_its_hidden_to_body_joined() {
+    let mut h = join_to_scene();
+    h.app.dialog = None;
+    h.app.run("browser.visibility", json!({"items": ["Target"], "visible": false})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
+    h.app
+        .run(
+            "solid.extrude",
+            json!({"sketch": sketch, "to": [20, 20, 40], "operation": "join", "targets": ["Base"], "to_body_apart": false, "name": "Post"}),
+        )
+        .unwrap();
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "the hidden target joins");
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Post"}})).unwrap();
+    h.frames(8);
+    assert_eq!(target_bodies(dialog(&h)), ["Base", "Target"]);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base", "Target"]));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none(), "OK closed it");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1, "the hidden target stays joined");
+}
