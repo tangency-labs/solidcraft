@@ -126,6 +126,29 @@ fn navigator_layout_fixture(measured: bool, render: bool) -> Harness {
 }
 
 #[test]
+fn a_floating_dialog_over_the_corner_covers_the_view_controls_instead_of_moving_them() {
+    // A dialog such as Parameters dragged over the axis view sits on top of it (#24928).
+    let mut h = navigator_layout_fixture(true, false);
+    let ctx = h.ctx.clone();
+    h.app.viewport.host_windows = Some(Vec::new());
+    crate::viewport::refresh_layout(&mut h.app, &ctx);
+    let clear = h.app.viewport.layout.clone().unwrap();
+    assert!(clear.axis_view.is_positive(), "the axis view is shown");
+    let view = h.app.viewport.rect.unwrap();
+    let dialog = Rect::from_min_max(pos2(view.right() - 320.0, view.top()), pos2(view.right(), view.top() + 360.0));
+    assert!(dialog.intersects(clear.axis_view), "the dialog covers the corner");
+    h.app.viewport.host_windows = Some(vec![dialog]);
+    crate::viewport::refresh_layout(&mut h.app, &ctx);
+    let covered = h.app.viewport.layout.clone().unwrap();
+    assert_eq!(covered.axis_view, clear.axis_view, "the axis view keeps its place under the dialog");
+    assert_eq!(covered.navigation, clear.navigation, "the navigation bar keeps its place");
+    assert_eq!(covered.confirm, clear.confirm);
+    let usable = covered.usable.unwrap();
+    assert!(usable.obstacles.contains(&crate::panel_runtime::logical_rect(dialog)), "fitting still avoids the dialog");
+    assert!(!covered.drawable.intersect(dialog).is_positive(), "the room for the model is beside the dialog: {:?}", covered.drawable);
+}
+
+#[test]
 fn navigator_front_probe_shares_zoom_in_measured_and_unmeasured_hosts() {
     for measured in [false, true] {
         let mut h = navigator_layout_fixture(measured, false);

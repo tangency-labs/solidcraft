@@ -3353,7 +3353,11 @@ impl FilletBrep {
         let mut rails: Vec<EdgeId> = vec![rail];
         rails.extend([geom.rail(0), geom.rail(1)].into_iter().flatten());
         rails.extend(geom.other_rails1.iter().chain(&geom.other_rails2));
-        let mut uses = geom.side_eus.clone();
+        let side = geom.side_eus.clone();
+        let mut uses = side.clone();
+        // (a side curve's pseudo edge use has no loop use, so no face: its UV curve is on the
+        // fillet surface, where its end move is judged, #21226)
+        let fillet_surface = geom.fillet_surface(None)?.map(exact_surface).transpose()?;
         for &eu in &geom.ref_eus {
             if !uses.contains(&eu) {
                 uses.push(eu);
@@ -3380,7 +3384,13 @@ impl FilletBrep {
                 _ => continue,
             };
             // (the move judged on the use's face's surface too, #21226)
-            let surface = crate::topology::face::p2::edgeuse_surface_copy(self.brep(), eu)?;
+            let surface = match crate::topology::face::p2::edgeuse_surface_copy(self.brep(), eu)? {
+                Some(s) => Some(s),
+                None if side.contains(&eu) => {
+                    fillet_surface.as_ref().map(exact_surface).transpose()?
+                }
+                None => None,
+            };
             let Some(curve) = self.brep_mut().edgeuse_mut(eu)?.uv_trim_curve.as_mut() else {
                 continue;
             };
@@ -4115,6 +4125,84 @@ mod tests {
             ids.push(v);
         }
         (fb, ids)
+    }
+
+    /// #21226 review: a side curve's pseudo edge use has no loop use, so no face to read a
+    /// surface from; its UV curve is on the fillet surface, and the end move that follows the
+    /// rail's end is judged there. On a fillet surface `(u, 100 v, 0)` a two-piece trim (end
+    /// legs 4e-5, then 0.0156) whose start moves by a 32nd of its end leg across it: in (u, v)
+    /// alone the start control point moves alone; judged on the fillet surface the move is
+    /// spread to the first control point past the short piece, as `spread_end_move` spreads
+    /// it on that surface.
+    #[test]
+    fn a_side_curves_end_move_is_judged_on_the_fillet_surface() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::topology::edge::primary_edgeuse;
+        let k = kernel();
+        let (mut fb, v) = fb_with_points(
+            &k,
+            &[
+                Point3::ZERO,
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            ],
+        );
+        let g = fb.add_geom(FilletGeom::new(&k, None, FilletGeomType::Default).unwrap());
+        fb.geom_mut(g)
+            .unwrap()
+            .set_fillet_surface(Some(Surface::from(Plane::new(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec2::new(1.0, 100.0),
+                &Extent2d::from_bounds(-1.0, -1.0, 1.0, 1.0),
+            ))));
+        let side = fb.make_fillet_edge(Some(v[0]), Some(v[1]), None).unwrap();
+        let rail = fb.make_fillet_edge(Some(v[2]), Some(v[3]), None).unwrap();
+        let eu = primary_edgeuse(fb.brep(), side).unwrap().unwrap();
+        assert!(
+            crate::topology::face::p2::edgeuse_surface_copy(fb.brep(), eu)
+                .unwrap()
+                .is_none()
+        );
+        let (s, l) = (4e-5, 0.0156);
+        let mut x = vec![0.0];
+        for leg in [s, s, s, l, l, l] {
+            x.push(x.last().unwrap() + leg);
+        }
+        let pw: Vec<CPoint> = x.iter().map(|&x| CPoint::new(x, 0.0, 0.0, NOW)).collect();
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 1.0, 1.0, 1.0, 1.0];
+        let trim = Curve::from(BSplineCurve::from_data(2, 6, 10, 3, &pw, &knots).unwrap());
+        fb.set_uv(eu, Some(trim)).unwrap();
+        fb.geom_mut(g).unwrap().side_eus.push(eu);
+        let start_at_v0 = eu_vertex(fb.brep(), eu, "test").unwrap() == v[0];
+        let same = fb.brep().edgeuse(eu).unwrap().orientation == OrientType::Same;
+        assert!(start_at_v0 && same, "the use runs from v0 along its trim");
+        let gap = s / 32.0;
+        fb.end_curves_follow_rail_end(&k, g, rail, v[0], Point2::new(0.0, gap))
+            .unwrap();
+        let curve = fb
+            .brep()
+            .edgeuse(eu)
+            .unwrap()
+            .uv_trim_curve
+            .clone()
+            .unwrap();
+        let CurveKind::BSpline(c) = curve.kind() else {
+            panic!()
+        };
+        let p = c.control_polygon().unwrap().0;
+        let d_j = 3.0 * s + l;
+        for (i, d) in [0.0, s, 2.0 * s, 3.0 * s].into_iter().enumerate() {
+            assert!(
+                (p[i].y - gap * (1.0 - d / d_j)).abs() < 1e-18,
+                "{i}: {:?}",
+                p[i]
+            );
+        }
+        assert!(p[4..].iter().all(|q| q.y == 0.0), "{p:?}");
     }
 
     /// The copies stand for upstream's pointers (`pFace->GetSurface()`,

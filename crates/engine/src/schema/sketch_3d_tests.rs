@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     AlongAxisParams, AlongAxisResult, Arc3dParams, ControlSpline3dParams, Create3dParams, Create3dResult, Curves3dResult, Line3dParams, Move3dParams,

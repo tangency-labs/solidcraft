@@ -5425,6 +5425,7 @@ mod projection_cache_tests {
             height: height.into(),
             operation: crate::Operation::NewBody,
             centred: false,
+            turn: None,
         }
     }
 

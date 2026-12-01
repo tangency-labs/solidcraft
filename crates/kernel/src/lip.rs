@@ -217,7 +217,8 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
     if !(width.is_finite() && width > 0.0 && free.is_finite() && free >= 0.0) {
         return Err(KernelError::Invalid("invalid rim band width".into()));
     }
-    let rec = crate::native::brep_record(body)?;
+    // Solidcore's operation, on its own form of the body.
+    let rec = crate::native::shared_brep_record(body)?;
     let (fi, n) = face_at(body, &rec, at)?;
     guard("rim band", || {
         let asm = Assembly::from_record(&rec)?;
@@ -354,7 +355,8 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
     if !(width > 1e-6 && height > 1e-6 && width.is_finite() && height.is_finite()) {
         return Err(KernelError::Invalid("the band's width and height must be positive".into()));
     }
-    let rec = crate::native::brep_record(body)?;
+    // Solidcore's operation, on its own form of the body.
+    let rec = crate::native::shared_brep_record(body)?;
     if rec.shells.len() != 1 {
         return Err(fail("a body in one piece"));
     }

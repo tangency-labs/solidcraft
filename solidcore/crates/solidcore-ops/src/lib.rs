@@ -158,6 +158,7 @@ pub mod tangent;
 pub mod trim;
 pub mod tube_cope;
 pub mod untrim;
+pub mod vertex_chamfer;
 pub mod vertex_meet;
 
 pub use blend::band_room;

@@ -2,8 +2,9 @@
 //! A:2 and nothing else, in the frame of the placement of the sketch's component it was made in.
 
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{CurveKind, LinkPlacement, LinkSource};
 

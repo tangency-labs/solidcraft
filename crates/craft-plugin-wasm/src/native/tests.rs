@@ -2326,6 +2326,60 @@ fn a_component_winch_refuses_is_compiled_with_cranelift_and_runs() {
     assert_eq!(cached_tier(&bytes), Some(Tier::Optimized));
     crate::check_component(&manifest(), &bytes).unwrap();
 }
+/// The hold reproduces a late interrupt thread. 50_000_000 fuel is more than 1 ms of work, so a
+/// running clock must report the deadline even when no epoch tick happened.
+#[test]
+fn fuel_exhausted_before_the_epoch_tick_reports_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    // An import the user starts has no limits, so the endless guest runs in an exporter, which keeps them.
+    let mut manifest = exporter_manifest();
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let component = exporter_component();
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::run_export(running, &manifest, &component, "loop", &json!({})).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::run_export(App::default(), &manifest, &component, "loop", &json!({})).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+}
+/// The same late interrupt thread as above, for the panel declarations a plugin makes on load.
+#[test]
+fn panel_declarations_out_of_fuel_after_the_deadline_report_the_time_limit_not_fuel() {
+    struct ResetHold;
+    impl Drop for ResetHold {
+        fn drop(&mut self) {
+            super::set_epoch_hold_for_test(Duration::ZERO);
+        }
+    }
+    let _reset = ResetHold;
+    super::set_epoch_hold_for_test(Duration::from_secs(30));
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let looping = wat::parse_str(source.replace("(result i32) i32.const 3000)", "(result i32) (loop $forever br $forever) i32.const 3000)")).unwrap();
+    let mut manifest = panel_manifest();
+    let limits = &mut manifest.runtime.as_mut().unwrap().limits;
+    limits.fuel = 50_000_000;
+    limits.deadline_ms = 1;
+    let running = App { real_clock: true, ..Default::default() };
+    let failure = crate::describe_ui(running, &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "deadline_ms".into(), allowed: 1 });
+    let failure = crate::describe_ui(App::default(), &manifest, &looping).1.unwrap_err();
+    assert_eq!(failure, HostError::Exhausted { limit: "fuel".into(), allowed: 50_000_000 });
+}
 #[test]
 fn an_importer_says_a_valid_file_is_not_supported() {
     let root = import_folder(&[("sketch.smp", b"U"), ("broken.smp", b"I")]);
@@ -3218,4 +3272,59 @@ fn precompile_writes_marker_and_fresh_compile_uses_cached_cranelift() {
     assert!(disk.cache_hits() > 0);
     assert!(precompile(&manifest, &component, RuntimeOptions::default()).unwrap());
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+use craft_plugin::screen::Input;
+
+fn screen_manifest(fuel: u64) -> Manifest {
+    craft_plugin::parse_manifest(
+        json!({"id":"screen","name":"Screen","version":"1","capabilities":["screen@0.1"],"runtime":{
+            "module":"screen.wasm","entries":[],"commands":[],
+            "screen":{"title":"Play","width":4,"height":4,"aspect":[4,3],"rate_hz":30},
+            "limits":{"fuel":fuel,"memory_mib":4,"deadline_ms":5000}
+        }})
+        .to_string()
+        .as_bytes(),
+        "screen",
+    )
+    .unwrap()
+}
+
+fn screen_component(tick: &str) -> Vec<u8> {
+    wat::parse_str(include_str!("../screen_fixture.wat").replace("__TICK__", tick)).unwrap()
+}
+
+#[test]
+fn a_screen_keeps_its_instance_between_ticks_and_gets_its_input_in_order() {
+    let manifest = screen_manifest(1_000_000);
+    let component = screen_component("");
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
+    let input = [Input::KeyDown("KeyW".into()), Input::Focus(true), Input::KeyUp("KeyW".into())];
+    let first = screen.tick(40, &input).unwrap().unwrap();
+    assert_eq!((first.width, first.height), (2, 2));
+    assert_eq!(&first.rgba[..4], &[3, 40, 1, 255], "three inputs, at 40 ms, the first tick");
+    let second = screen.tick(300, &[]).unwrap().unwrap();
+    assert_eq!(&second.rgba[..4], &[0, 44, 2, 255], "the same instance counts its second tick (300 = 0x12c)");
+}
+
+#[test]
+fn a_screen_tick_that_never_returns_is_stopped_at_its_deadline_and_not_called_again() {
+    let manifest = screen_manifest(u64::MAX / 2);
+    let component = screen_component("(loop $spin br $spin)");
+    let mut screen = crate::ScreenSession::start(&manifest, &component, None, RuntimeOptions::default()).unwrap();
+    let started = std::time::Instant::now();
+    let error = screen.tick(0, &[]).unwrap_err();
+    assert!(matches!(&error, HostError::Exhausted { limit, .. } if limit == "deadline_ms"), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "a tick ends at its own short deadline");
+    assert!(matches!(screen.tick(0, &[]), Err(HostError::Trap { .. })), "a stopped instance stays stopped");
+}
+
+#[test]
+fn a_screen_component_imports_nothing_but_log_and_source() {
+    let manifest = screen_manifest(1_000_000);
+    // The command fixture imports app commands: as a screen it is refused before it runs.
+    let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
+    assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
+    assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
 }
