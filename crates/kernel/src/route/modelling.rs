@@ -247,17 +247,30 @@ fn held_one(
         &dyn solidcraft_kernel_api::HeldBody,
     ) -> Option<std::result::Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
+    held_one_with(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
+}
+
+/// [`held_one`] for an operation that also gives back what it says of its inputs (`T`: the
+/// picks a fillet left out, say).
+fn held_one_with<T>(
+    body: &Body,
+    op: OpKind,
+    ask: impl FnOnce(
+        &dyn solidcraft_kernel_api::HeldKernel,
+        &dyn solidcraft_kernel_api::HeldBody,
+    ) -> Option<std::result::Result<(std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, T), solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<(Body, T)>> {
     let held = body.held_body()?;
     // Only the active kernel's own bodies are its to operate on.
     if super::held_kernel::active_backend()? != held.backend() {
         return None;
     }
-    let made = super::held_kernel::run(op.name(), |k| ask(k, held))?;
+    let (made, extra) = super::held_kernel::run(op.name(), |k| ask(k, held))?;
     let result = Body::held(made);
     Some(match result.kernel_history(Some(&[body])) {
-        Some(Ok(history)) => result.with_history(history, &[body]),
+        Some(Ok(history)) => result.with_history(history, &[body]).map(|b| (b, extra)),
         Some(Err(e)) => Err(e),
-        None => Ok(result),
+        None => Ok((result, extra)),
     })
 }
 
@@ -310,6 +323,9 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 /// them removes whole is not rounded; a single concave round running off the flat face it rolls
 /// on carries that face on.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if let Some(made) = held_one_with(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     {
         let mut gone = Vec::new();
@@ -330,6 +346,9 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 
 /// The fillet of each edge at its own radius (`radii` in `edges`' order), in one blend.
 pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn)) {
+        return made;
+    }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = super::foreign::run(&crate::backend::Occt, OpKind::Fillet, &[body], |k, f| match f {
         [fb] => k.fillet_each(fb, edges, radii, turn).map(Some),
@@ -392,6 +411,9 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
 /// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
 /// (the one facing up most, the other with `flip`), the second side by distance or angle.
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+    if let Some(made) = held_one(body, OpKind::Chamfer, |k, h| k.chamfer_sides(h, edges, d1, side, flip)) {
+        return made;
+    }
     match which(OpKind::Chamfer) {
         Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, flip),
     }
