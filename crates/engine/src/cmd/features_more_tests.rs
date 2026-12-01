@@ -2159,6 +2159,66 @@ fn coil_and_loft_to_a_point() {
     assert!(s.execute("solid.loft", &json!({"sections": [{"sketch": "Base"}, {"sketch": "Top", "point": "nope"}]})).is_err());
 }
 
+/// #12195: a loft that closes at a sketch point takes a `tip`. The 20 mm square to the point 30
+/// above its centre: pointed (the default) is the pyramid, 400 x 30 / 3 = 4000; tangent is a
+/// dome whose section at height z is the square scaled by sqrt(1 - (z / 30)^2), so
+/// 400 x 30 x 2/3 = 8000, and the same with the point off the centre. Only a tangent tip is
+/// saved. A tip that is neither, a tip on a profile section, and a tangent tip with guide rails
+/// are refused and leave the design as it was.
+#[test]
+fn a_loft_to_a_point_takes_a_tangent_tip() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Top"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+    run(&mut s, "sketch.point", json!({"point": [6, -4], "id": "aside"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [0, -30]], "ids": ["edge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let loft = |tip: Value, point: &str, name: &str| {
+        let mut top = json!({"sketch": "Top", "point": point});
+        if !tip.is_null() {
+            top["tip"] = tip;
+        }
+        json!({"sections": [{"sketch": "Base"}, top], "operation": "new", "body_name": name})
+    };
+    run(&mut s, "solid.loft", loft(Value::Null, "apex", "Pyramid"));
+    run(&mut s, "solid.loft", loft(json!("pointed"), "apex", "Pointed"));
+    run(&mut s, "solid.loft", loft(json!("Tangent"), "apex", "Dome"));
+    run(&mut s, "solid.loft", loft(json!("tangent"), "aside", "Leaning"));
+    assert!(rel(body_volume(&s, "Pyramid"), 4000.0) < 1e-9, "{}", body_volume(&s, "Pyramid"));
+    assert!(rel(body_volume(&s, "Pointed"), 4000.0) < 1e-9, "{}", body_volume(&s, "Pointed"));
+    assert!(rel(body_volume(&s, "Dome"), 8000.0) < 1e-7, "{}", body_volume(&s, "Dome"));
+    assert!(rel(body_volume(&s, "Leaning"), 8000.0) < 1e-7, "{}", body_volume(&s, "Leaning"));
+    // What each loft saves for its point section's tip: nothing when pointed, `tangent` otherwise.
+    let saved: Vec<Value> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Loft { sections, .. } => sections.last().map(|sec| serde_json::to_value(sec).unwrap()["tip"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [Value::Null, Value::Null, json!("tangent"), json!("tangent")]);
+    let before = s.doc.to_json();
+    for bad in [
+        loft(json!("round"), "apex", "X"),
+        loft(json!(1), "apex", "X"),
+        json!({"sections": [{"sketch": "Base", "tip": "tangent"}, {"sketch": "Top", "point": "apex"}]}),
+    ] {
+        assert!(s.execute("solid.loft", &bad).unwrap_err().to_string().contains("tip"), "{bad}");
+    }
+    let mut railed = loft(json!("tangent"), "apex", "X");
+    railed["rails"] = json!([{"sketch": "Rail", "curves": ["edge"]}]);
+    let refusal = s.execute("solid.loft", &railed).unwrap_err().to_string();
+    assert!(refusal.contains("not supported yet: a tangent `tip`"), "{refusal}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// #21216: a flat face of a body is a loft section, as it is Extrude's profile. The 20 mm square
 /// top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30): a frustum of square
 /// sections, h/3 · (A₁ + A₂ + √(A₁A₂)) = 20/3 · (400 + 100 + 200). The section follows its face:
@@ -5040,6 +5100,53 @@ fn chamfer_picked_at_a_box_corner_is_still_refused() {
     run(&mut s, "solid.extrude", json!({"distance":10.0}));
     let err = s.execute("solid.chamfer", &json!({"edges": [[20.0, 0.0, 10.0]], "distance": 0.2})).unwrap_err().to_string();
     assert!(err.contains("edges meet"), "{err}");
+}
+
+/// #24659: a pick where a seam splits a rim in two is on one edge (the pieces are one edge to
+/// the user), however coarsely the body's size lets its edges be drawn. A ball (radius 12.5,
+/// revolved, its seam in the +X half of the XZ plane) with a 10 mm slot down from z = 15: the
+/// slot's rim at x = +5 is split where the seam crosses it, at its top, (5, 0, 12.5 + √131.25).
+/// A 2 m bar joined to the ball makes each half of that rim one chord of the coarse polylines,
+/// whose end chords turn 103° apart, so the pick was refused as a point where 2 edges meet.
+#[test]
+fn a_pick_where_a_seam_splits_a_rim_is_on_that_rim_on_a_large_body() {
+    let joint = [5.0, 0.0, 12.5 + 131.25f64.sqrt()];
+    for bar in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 25]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [12.5, 12.5], "end": [0, 25]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Ball"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [5, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "cut"}));
+        if bar {
+            run(&mut s, "solid.box", json!({"length": 1995, "width": 4, "height": 4, "corner": [-2000, -2, 0], "operation": "join"}));
+        }
+        let pieces = s.model.state().body("Ball").map(|b| b.whole_edge(edge_at(&s, "Ball", joint)));
+        assert_eq!(pieces.map(|p| p.len()), Some(2), "the seam splits the rim in two");
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges": [joint], "distance": 0.5}));
+        assert!(volume(&mut s) < before, "bar {bar}: the rim is chamfered");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - before).abs() < 1e-9 * before, "bar {bar}: undo takes the chamfer back");
+        run(&mut s, "solid.fillet", json!({"edges": [joint], "radius": 0.5}));
+        assert!(volume(&mut s) < before, "bar {bar}: the rim is rounded");
+    }
+}
+
+/// The index of an edge of `body` that ends at `at`.
+fn edge_at(s: &Session, body: &str, at: [f64; 3]) -> usize {
+    let st = s.model.state();
+    let m = st.body(body).map(|b| b.mesh()).expect("the body");
+    m.edges
+        .iter()
+        .position(|e| {
+            [e.first(), e.last()].into_iter().flatten().any(|p| (p.x - at[0]).abs().max((p.y - at[1]).abs()).max((p.z - at[2]).abs()) < 1e-6)
+        })
+        .expect("an edge ends there")
 }
 
 /// #9969: a cut whose tool lies clear of the body reported "operation complete" and changed

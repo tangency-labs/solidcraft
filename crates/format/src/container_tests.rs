@@ -46,6 +46,36 @@ fn budgets_are_kept_when_writing() {
     assert!(!writer.room(1, 0, 1 << 20), "no room for an entry past the limit");
 }
 
+#[test]
+fn a_refused_part_does_not_consume_space_or_reserve_its_name() {
+    let limits = Limits { max_expanded: || 8, ..LIMITS };
+    let mut writer = Writer::new(limits);
+    writer.part("document.json", b"123456", false).unwrap();
+    assert!(writer.part("extra.bin", b"123", false).is_err());
+    assert_eq!(writer.expanded_space(1), 2);
+    writer.part("extra.bin", b"12", false).unwrap();
+    let mut reader = Reader::new(Cursor::new(writer.finish().unwrap()), limits).unwrap();
+    assert_eq!(reader.limited_part("extra.bin", 2).unwrap(), b"12");
+}
+
+#[test]
+fn a_refused_blob_copy_does_not_consume_the_writer_budgets() {
+    let mut source = Writer::new(LIMITS);
+    let reference = source.blob(b"123", "bin", false).unwrap();
+    let mut source = Reader::new(Cursor::new(source.finish().unwrap()), LIMITS).unwrap();
+
+    let limits = Limits { max_expanded: || 8, ..LIMITS };
+    let mut writer = Writer::new(limits);
+    writer.part("document.json", b"123456", false).unwrap();
+    assert!(writer.blob_reusing(b"123", "bin", false, Some(&mut source)).is_err());
+    assert_eq!(writer.expanded_space(1), 2);
+    assert_eq!(writer.resolved, 0);
+    let small = writer.blob(b"12", "bin", false).unwrap();
+    let mut reader = Reader::new(Cursor::new(writer.finish().unwrap()), limits).unwrap();
+    assert!(!reader.has_part(reference.as_str().unwrap()));
+    assert_eq!(reader.blob(&serde_json::json!({"blob": small}), "blob", "bin").unwrap(), b"12");
+}
+
 /// A thumbnail is kept only for the file it shows.
 #[test]
 fn a_thumbnail_is_keyed_to_its_file() {

@@ -3941,6 +3941,44 @@ fn a_floor_arc_split_by_a_balls_seam_is_one_whole_edge() {
     }
 }
 
+/// The vertices inside an edge are where its pieces run on into each other, as [`whole_edge`]
+/// joins them (#18508): for the slot along y, where the ball's seam ends on the x = +5 arc,
+/// at its top; for the slot along x, where it ends on the +x floor arc and the -x floor arc's
+/// middle, `(±√150, 0, 15)` (the ball's section at z = 15 has radius √(12.5² − 2.5²)). A box
+/// has none. Each piece of the split +5 arc runs on at the seam's end only, its other end the
+/// slot's corner: [`RunningOn`] marks that one end of each.
+#[test]
+fn the_vertices_inside_a_balls_split_arcs_are_where_the_pieces_meet() {
+    let points = |b: &Body| -> Vec<Vec3> {
+        let record = b.record();
+        let mut out: Vec<Vec3> = running_on_vertices(b).into_iter().map(|v| Vec3::from(record.vertices[v as usize].point)).collect();
+        out.sort_by(|p, q| p.x.total_cmp(&q.x));
+        out
+    };
+    let top = 12.5 + (12.5f64 * 12.5 - 25.0).sqrt();
+    let along_y = slotted_ball(true);
+    let got = points(&along_y);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].dist(Vec3::new(5.0, 0.0, top)) < 1e-6, "{got:?}");
+    let floor = 150f64.sqrt();
+    let got = points(&slotted_ball(false));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].dist(Vec3::new(-floor, 0.0, 15.0)) < 1e-6 && got[1].dist(Vec3::new(floor, 0.0, 15.0)) < 1e-6, "{got:?}");
+    assert!(running_on_vertices(&box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap()).is_empty());
+
+    let ends = RunningOn::of(&along_y);
+    let record = along_y.record();
+    for y in [7.0407, -7.0407] {
+        let piece = edge_near(&along_y, Vec3::new(5.0, y, 21.5376));
+        let at_seam = record.edges[piece].vertices.map(|v| Vec3::from(record.vertices[v as usize].point).dist(Vec3::new(5.0, 0.0, top)) < 1e-6);
+        assert_eq!(at_seam.iter().filter(|x| **x).count(), 1, "y = {y}");
+        assert_eq!([ends.at(piece, 0), ends.at(piece, 1)], at_seam, "y = {y}");
+    }
+    let minus = edge_near(&along_y, Vec3::new(-5.0, 0.0, top));
+    assert_eq!([ends.at(minus, 0), ends.at(minus, 1)], [false, false], "the x = -5 arc ends at the slot's corners");
+    assert!(!ends.at(record.edges.len(), 0));
+}
+
 /// A real corner, two tangent arcs of different radii, and an authored split keep their edges
 /// apart, each stopped by the edge that is not a seam at their vertex (the arcs' by the line
 /// between their two sides); a cylinder's rim, split by the side's seams, is gathered whole and
@@ -3969,6 +4007,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(small, large);
     assert_eq!(whole_edge(&cam, small), vec![small]);
     assert_eq!(whole_edge(&cam, large), vec![large]);
+    // Where they meet stays a vertex: nothing on the cam runs on (#18508).
+    assert_eq!(running_on_vertices(&cam), Vec::<u32>::new());
     // Split Face on the block's +x side along z = 5 divides its vertical edges there.
     let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
     let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
@@ -3976,6 +4016,8 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
     assert_ne!(low, high);
     assert_eq!(whole_edge(&split, low), vec![low]);
     assert_eq!(whole_edge(&split, high), vec![high]);
+    // The split's ends on the side's edges stay vertices.
+    assert_eq!(running_on_vertices(&split), Vec::<u32>::new());
     // Split Face across a cylinder's side, through its axis: its rim's pieces stay apart at the
     // authored line, though the side's pieces are one surface.
     let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
@@ -3998,6 +4040,11 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
         let pts: Vec<Vec3> = whole.iter().flat_map(|w| crate::heal::edge_points(cut_pin.record(), *w as u32)).collect();
         assert!(pts.iter().all(|p| p.x >= -1e-6) || pts.iter().all(|p| p.x <= 1e-6), "rim piece {e} gathers {whole:?} across the split at x = 0");
     }
+    // Where the split line crosses a rim stays a vertex; where a rim's pieces meet at the side's
+    // seam is none.
+    let r = cut_pin.record();
+    let joins: Vec<Vec3> = running_on_vertices(&cut_pin).into_iter().map(|v| Vec3::from(r.vertices[v as usize].point)).collect();
+    assert!(!joins.is_empty() && joins.iter().all(|p| p.x.abs() > 1e-6), "{joins:?}");
     // A whole rim is one closed edge, itself alone.
     let whole_rim = rim(&pin);
     assert_eq!(whole_rim.len(), 1);
@@ -4231,6 +4278,112 @@ fn ray_meets_exact_bounds_culls_misses_and_keeps_hits_for_solid_and_mesh() {
     let mesh = mesh_body(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)], &[[0, 1, 2]]).unwrap();
     assert!(mesh.ray_meets_exact_bounds(Vec3::new(2.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
     assert!(!mesh.ray_meets_exact_bounds(Vec3::new(25.0, 2.0, 10.0), Vec3::new(0.0, 0.0, -1.0)));
+}
+
+/// #24499: the box entry is the distance along the ray to the padded exact box, never beyond the
+/// ray's hit on the body, 0 from inside, and `None` exactly where the ray misses the box.
+#[test]
+fn ray_bounds_entry_is_never_beyond_the_hit() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let down = (Vec3::new(5.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -4.0));
+    let entry = solid.ray_bounds_entry(down.0, down.1).unwrap();
+    let hit = solid.fire_ray(down.0, down.1).unwrap().unwrap();
+    assert!(entry <= hit.depth && hit.depth - entry < 1e-2, "{entry} {}", hit.depth);
+    assert_eq!(solid.ray_bounds_entry(Vec3::new(5.0, 5.0, 5.0), Vec3::X), Some(0.0));
+    for (o, d) in [(Vec3::new(5.0, 5.0, 50.0), Vec3::Z), (Vec3::new(25.0, 5.0, 50.0), Vec3::new(0.0, 0.0, -1.0)), down] {
+        assert_eq!(solid.ray_bounds_entry(o, d).is_some(), solid.ray_meets_exact_bounds(o, d), "{o} {d}");
+    }
+}
+
+/// #24499: rays fired at a body together answer each as fired alone, in order: a face, an edge, a
+/// miss, a ray that is no ray (its own error, the others still answered), a ray from inside.
+#[test]
+fn rays_fired_together_at_a_body_answer_as_each_alone() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let rays = [
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -2.0)),
+        (Vec3::new(10.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(30.0, 5.0, 20.0), Vec3::new(0.0, 0.0, -1.0)),
+        (Vec3::new(3.0, 4.0, 20.0), Vec3::ZERO),
+        (Vec3::new(5.0, 5.0, 5.0), Vec3::X),
+    ];
+    let together = solid.fire_rays(&rays);
+    let alone: Vec<_> = rays.iter().map(|&(o, d)| solid.fire_ray(o, d)).collect();
+    assert_eq!(together, alone);
+    assert!(matches!(together[3], Err(KernelError::Invalid(_))), "{:?}", together[3]);
+    assert!(together[0].as_ref().is_ok_and(|h| h.is_some_and(|h| (h.depth - 10.0).abs() < 1e-9)), "{:?}", together[0]);
+    assert!(together[1].as_ref().is_ok_and(|h| h.is_some_and(|h| h.edge.is_some())), "{:?}", together[1]);
+    assert_eq!(together[2], Ok(None));
+    assert!(solid.fire_rays(&[]).is_empty());
+}
+
+/// #24499: the faces a ray's hit reads, kept with the body, share the body's record rather than
+/// copy it: the kept faces' record is the body's own, and a clone of the body (which shares the
+/// record) shares them too.
+#[test]
+fn the_faces_a_ray_reads_share_the_bodys_record() {
+    let solid = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    assert!(solid.fire_ray(Vec3::new(3.0, 4.0, 20.0), Vec3::new(0.0, 0.0, -1.0)).is_ok_and(|h| h.is_some()));
+    let kept = solid.ray_faces().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept.0.rec, solid.record.arc()), "the kept faces copied the record");
+    assert!(std::sync::Arc::ptr_eq(&kept, &solid.clone().ray_faces().unwrap()));
+}
+
+/// #24499: a grid of rays through boxes that overlap along the rays, two of them sharing a top
+/// face: every hit and every error of firing each ray at each body alone is what `fire_rays_at`
+/// lists without `nearest`, in the bodies' order. With `nearest`, its nearest hit (the lowest
+/// body at a tie) is the one of that whole list, and some rays are fired at fewer bodies.
+#[test]
+fn rays_at_many_bodies_give_the_brute_force_hits() {
+    let boxes = [
+        box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+        box_solid(Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(5.0, 0.0, 15.0), Vec3::new(15.0, 10.0, 25.0)).unwrap(),
+        // Its top is the second box's: a ray down meets both at one depth.
+        box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(10.0, 10.0, 30.0)).unwrap(),
+        box_solid(Vec3::new(40.0, 40.0, 0.0), Vec3::new(50.0, 50.0, 10.0)).unwrap(),
+    ];
+    let bodies: Vec<&Body> = boxes.iter().collect();
+    let mut rays = Vec::new();
+    for x in [2.5, 7.5, 12.5, 45.0, 60.0] {
+        for y in [2.5, 7.5, 45.0] {
+            rays.push((Vec3::new(x, y, 100.0), Vec3::new(0.0, 0.0, -3.0)));
+            rays.push((Vec3::new(x, y, -100.0), Vec3::new(0.0, 0.0, 1.0)));
+        }
+    }
+    rays.push((Vec3::new(-50.0, 5.0, 22.0), Vec3::X));
+    let every = fire_rays_at(&bodies, &rays, false);
+    let near = fire_rays_at(&bodies, &rays, true);
+    assert_eq!(every.len(), rays.len());
+    assert_eq!(near.len(), rays.len());
+    // The nearest hit of a list in the bodies' order, the first at a tie (as view.pick takes it).
+    let first = |list: &[BodyRayHit]| -> Option<(usize, f64)> {
+        list.iter().filter_map(|h| h.hit.as_ref().ok().map(|p| (h.body, p.depth))).fold(None, |best: Option<(usize, f64)>, (b, t)| match best {
+            Some((_, bt)) if bt <= t => best,
+            _ => Some((b, t)),
+        })
+    };
+    let mut fewer = false;
+    for (i, &(o, d)) in rays.iter().enumerate() {
+        let brute: Vec<BodyRayHit> = bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(b, body)| match body.fire_ray(o, d) {
+                Ok(None) => None,
+                Ok(Some(p)) => Some(BodyRayHit { body: b, hit: Ok(p) }),
+                Err(e) => Some(BodyRayHit { body: b, hit: Err(e) }),
+            })
+            .collect();
+        assert_eq!(every[i], brute, "ray {i}");
+        assert_eq!(first(&near[i]), first(&brute), "ray {i}");
+        assert!(near[i].iter().all(|h| brute.contains(h)), "ray {i}");
+        fewer |= near[i].len() < brute.len();
+    }
+    assert!(fewer, "a nearest hit leaves out the bodies behind it");
+    // Straight down at (2.5, 2.5): the second and fourth boxes' tops at depth 70, both listed.
+    let down: Vec<usize> = near[0].iter().map(|h| h.body).collect();
+    assert_eq!(down, [1, 3], "{:?}", near[0]);
+    assert!(first(&near[0]).is_some_and(|(b, t)| (b == 1 || b == 3) && (t - 70.0).abs() < 1e-9), "{:?}", near[0]);
 }
 
 /// #21519: a panic the mesher catches is one a crash report marks recovered. Two loops with

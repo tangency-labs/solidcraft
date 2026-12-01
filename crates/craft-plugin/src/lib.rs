@@ -17,12 +17,9 @@ pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// An importer's component may be larger: a real converter measured 28 to 42 MB (RFC 0002).
 pub const MAX_IMPORTER_COMPONENT_BYTES: usize = 64 * 1024 * 1024;
-/// The most one `source.read` or `design.write` call moves.
+/// The most one `source.read` or `design.write` call moves. An import as a whole has no byte
+/// limit: the file the user chose is read, and the design written, whatever their size.
 pub const MAX_IMPORT_CHUNK_BYTES: usize = 1024 * 1024;
-/// The most an importer reads in one call: the file being imported and the files beside it.
-pub const MAX_IMPORT_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
-/// The largest design an importer may write.
-pub const MAX_IMPORT_DESIGN_BYTES: usize = 256 * 1024 * 1024;
 /// The largest file an exporter may return (RFC 0015 §4: 256 MiB output).
 pub const MAX_EXPORT_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// Default host deadline ceilings; users may approve larger guest compute budgets.
@@ -170,8 +167,8 @@ pub enum HostError {
     #[error("{}", over_ceiling(limit, *requested, *allowed))]
     OverCeiling { limit: String, requested: u64, allowed: u64 },
     /// The plugin ran into one of its budgets and was stopped. `limit` is `fuel`, `memory_mib`,
-    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets) or `design_mib` (the most an
-    /// importer may hand over); `allowed` is that budget, in its unit.
+    /// `host_calls`, `deadline_ms` or `stack_kib` (the manifest's own budgets); `allowed` is that budget,
+    /// in its unit. An import the user started has only the memory budget, at the Wasm32 maximum.
     #[error("{}", exhausted(limit, *allowed))]
     Exhausted { limit: String, allowed: u64 },
 }
@@ -200,6 +197,9 @@ fn over_ceiling(limit: &str, requested: u64, allowed: u64) -> String {
 fn exhausted(limit: &str, allowed: u64) -> String {
     match limit {
         "fuel" => format!("used all {allowed} fuel it asks for and was stopped"),
+        "memory_mib" if allowed >= MAX_MEMORY_MIB as u64 => {
+            format!("needed more than {} GiB of memory, the most a 32-bit WebAssembly plugin can address, and was stopped", allowed / 1024)
+        }
         "memory_mib" => format!("needed more than the {allowed} MiB of memory it asks for and was stopped"),
         "deadline_ms" if allowed == 0 => "ran longer than its time limit and was stopped".into(),
         "deadline_ms" => format!(
@@ -209,7 +209,6 @@ fn exhausted(limit: &str, allowed: u64) -> String {
             "used all {allowed} host calls it asks for and was stopped; raise runtime.limits.host_calls and, if needed, Max plugin host calls in Preferences > Plugins (max_host_calls in --plugin-limits)"
         ),
         "stack_kib" => format!("ran out of its {allowed} KiB stack and was stopped"),
-        "design_mib" => format!("made a design larger than {allowed} MiB, the most an importer may hand over"),
         _ => format!("went over its {limit} limit of {allowed} and was stopped"),
     }
 }
