@@ -2530,6 +2530,10 @@ pub(super) fn surface_sheet_join(
         // every other piece in the flat.
         let mut out = sk.clone();
         let mut placed = 0usize;
+        // What the joins added to the panels' outlines: a footprint over material the panel
+        // has already (filling a hole back, say) adds only what it covers of the panel's holes
+        // and beyond its outline.
+        let mut added = 0.0;
         for region in &regions {
             let mut found = None;
             for (p, frame, own) in &panels {
@@ -2586,6 +2590,7 @@ pub(super) fn surface_sheet_join(
             else {
                 return Ok(Vec::new());
             };
+            added += one.area() - panel.region.area();
             out.set_panel_region(p, one, origins)?;
             placed += 1;
         }
@@ -2595,12 +2600,11 @@ pub(super) fn surface_sheet_join(
         if placed < regions.len() {
             return Ok(Vec::new());
         }
-        // The flat grows by what was joined, or the sheet can't hold it (a tab beside a bend
-        // that its zone's trim would take back).
+        // The flat grows by what the joins added to the panels, or the sheet can't hold it (a tab
+        // beside a bend that its zone's trim would take back).
         let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
         let mut built = out.clone();
         built.build()?;
-        let added = regions.iter().map(Region2::area).sum::<f64>();
         if ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
             return Ok(Vec::new());
         }

@@ -3671,6 +3671,46 @@ fn a_flange_lays_its_sheet_out_once() {
     }
 }
 
+/// A join one sheet thick over a panel's material, that fills back part of a hole cut in it (a
+/// ring round a drain hole), becomes part of the panel's outline in the flat: the panel grows by
+/// what the ring covers of the hole, not by the ring's whole area, and no union of bodies runs. It
+/// went through the union and the reading of the body back onto the sheet, 42 s of a drain tray's
+/// 75 s rebuild with 210 slots in the panel.
+#[test]
+fn a_join_over_a_panels_material_fills_its_hole_back_without_a_union() {
+    let mut doc = Document::new("ring");
+    flat_sheet(&mut doc, Vec2::new(0.0, 0.0), 100.0, 80.0);
+    let centre = Vec2::new(50.0, 40.0);
+    let sketch = |doc: &mut Document, circles: &[(f64, &str)]| {
+        let mut sk = Sketch::new();
+        for (r, name) in circles {
+            sk.add_circle(centre, *r, None, Some(name)).unwrap();
+        }
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap()
+    };
+    let extrude = |sketch: u64, curve: &str, operation: &str| -> FeatureKind {
+        serde_json::from_value(serde_json::json!({
+            "type": "extrude", "sketch": sketch, "operation": operation,
+            "profiles": {"type": "curves", "loops": [[curve]]},
+            "extent": {"convention": "total_distance", "distance": "2.5 mm"},
+        }))
+        .unwrap()
+    };
+    // A 30 mm hole through the sheet, then a ring from radius 10 to 20 round its centre.
+    let drill = sketch(&mut doc, &[(15.0, "c")]);
+    doc.add_feature(extrude(drill, "c", "cut"), None).unwrap();
+    let ring = sketch(&mut doc, &[(10.0, "c"), (20.0, "d")]);
+    let join = doc.add_feature(extrude(ring, "d", "join"), None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.result(join).unwrap().warning, None, "the flat keeps the ring");
+    let body = sheet_bodies(&model).first().cloned().expect("the sheet");
+    let expected = (100.0 * 80.0 - std::f64::consts::PI * 10.0 * 10.0) * 2.5;
+    assert!((volume(&model, &body) - expected).abs() < 1e-6 * expected, "{} vs {expected}", volume(&model, &body));
+    assert_eq!(work.join_unions, 0, "the ring is joined in the flat: {work:?}");
+}
+
 /// A 1.5 mm disc of 50 mm radius with a 3.5 mm through hole at `radius` on X, patterned `count`
 /// times around Z (#9007). The pattern's id.
 fn disc_with_hole_pattern(doc: &mut Document, radius: f64, count: usize) -> u64 {
