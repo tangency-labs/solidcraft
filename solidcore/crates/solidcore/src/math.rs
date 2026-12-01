@@ -1409,8 +1409,13 @@ pub fn left_side_inside_circle_2d(
 /// is not finite or not unit length (within 1e-12).
 #[must_use]
 pub fn normals_are_parallel(a: Vec3, b: Vec3) -> bool {
-    if !a.x.is_finite() || !a.y.is_finite() || !a.z.is_finite()
-        || !b.x.is_finite() || !b.y.is_finite() || !b.z.is_finite() {
+    if !a.x.is_finite()
+        || !a.y.is_finite()
+        || !a.z.is_finite()
+        || !b.x.is_finite()
+        || !b.y.is_finite()
+        || !b.z.is_finite()
+    {
         return false;
     }
     // Check they are unit vectors (upstream expects this for plane normals).

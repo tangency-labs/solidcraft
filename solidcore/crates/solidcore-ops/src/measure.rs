@@ -2130,37 +2130,6 @@ impl Body {
         }
     }
 
-    /// Construct plane axes (X, Y) from a unit normal vector.
-    /// Returns (x_axis, y_axis) where both are unit vectors orthogonal to normal and each other.
-    fn plane_axes_from_normal(normal: [f64; 3]) -> ([f64; 3], [f64; 3]) {
-        let nx = normal[0];
-        let ny = normal[1];
-        let nz = normal[2];
-        // Pick an arbitrary vector not parallel to normal
-        let (ax, ay, az) = if nx.abs() > 0.9 {
-            (0.0, 1.0, 0.0)
-        } else {
-            (1.0, 0.0, 0.0)
-        };
-        // X = normalize(arbitrary x normal)
-        let cx = ny * az - nz * ay;
-        let cy = nz * ax - nx * az;
-        let cz = nx * ay - ny * ax;
-        let len = (cx * cx + cy * cy + cz * cz).sqrt();
-        let x_axis = if len > 1e-12 {
-            [cx / len, cy / len, cz / len]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        // Y = normal x X
-        let y_axis = [
-            nz * x_axis[2] - x_axis[1] * ny,
-            x_axis[0] * nx - nz * x_axis[2],
-            ny * x_axis[2] - x_axis[0] * nz,
-        ];
-        (x_axis, y_axis)
-    }
-
     /// Whether record face `face` is the output of an `OffsetFace` feature, by verifying that
     /// the recorded pick point (which was on the original face before offset) lies at the
     /// expected signed distance from the face's current plane, projects inside the face's 2D
@@ -2180,44 +2149,28 @@ impl Body {
         let Some(plane_normal) = self.face_plane_normal(order, face)? else {
             return Ok(false);
         };
-        let normal = [plane_normal.value[0], plane_normal.value[1], plane_normal.value[2]];
+        let normal = Vec3::new(
+            plane_normal.value[0],
+            plane_normal.value[1],
+            plane_normal.value[2],
+        );
 
         // Use face centroid as plane origin
         let centroid_data = self.face_centroid(order, face, 1e-8)?;
-        let centroid = centroid_data.centroid;
+        let centroid = Point3::new(
+            centroid_data.centroid[0],
+            centroid_data.centroid[1],
+            centroid_data.centroid[2],
+        );
 
-        // Signed distance from pick point to face plane
-        let signed_dist = (pick_point[0] - centroid[0]) * normal[0]
-            + (pick_point[1] - centroid[1]) * normal[1]
-            + (pick_point[2] - centroid[2]) * normal[2];
-
-        // Check signed distance matches -distance (offset moves face along its normal;
-        // pick point was on original face, so distance from pick to new plane is -distance).
-        // This catches a normal flip: if normal flipped, signed_dist would be +distance.
-        if (signed_dist + distance).abs() > tolerance {
-            return Ok(false);
-        }
-
-        // Project pick point onto face plane and check it lies inside face's 2D bounds
-        // (bounding circle from area/centroid).
-        let local_x = pick_point[0] - centroid[0] - normal[0] * signed_dist;
-        let local_y = pick_point[1] - centroid[1] - normal[1] * signed_dist;
-        let local_z = pick_point[2] - centroid[2] - normal[2] * signed_dist;
-
-        // Construct plane X/Y axes from normal
-        let (x_axis, y_axis) = Self::plane_axes_from_normal(normal);
-        let local_2d_x = local_x * x_axis[0] + local_y * x_axis[1] + local_z * x_axis[2];
-        let local_2d_y = local_x * y_axis[0] + local_y * y_axis[1] + local_z * y_axis[2];
-
-        // Get face area for bounding circle (centroid projects to (0,0) in local coords)
+        // Get face area for bounding circle
         let area = self.face_area(order, face, 1e-8)?;
 
-        let radius = (area / std::f64::consts::PI).sqrt();
-        if (local_2d_x * local_2d_x + local_2d_y * local_2d_y).sqrt() > radius + tolerance {
-            return Ok(false);
-        }
-
-        Ok(true)
+        // Delegate geometry computation to solidcore
+        let pick = Point3::new(pick_point[0], pick_point[1], pick_point[2]);
+        Ok(solidcore::prism::measure::is_offset_face_output(
+            normal, centroid, area, pick, distance, tolerance,
+        ))
     }
 
     /// Outward normals and estimated areas of this body's planar faces, in record-face order.

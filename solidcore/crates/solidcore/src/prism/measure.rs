@@ -1788,6 +1788,75 @@ fn frame_from_normal(origin: Point3, n: Vec3) -> Option<Frame> {
     })
 }
 
+/// Whether the recorded pick point (which was on the original face before offset) lies at
+/// the expected signed distance from the face's current plane, projects inside the face's 2D
+/// bounds (bounding circle from area/centroid), and the face's normal is consistent with
+/// the offset direction (the signed distance equals `-distance`, catching a normal flip).
+///
+/// - `normal`: the face's unit normal (outward).
+/// - `centroid`: the face's centroid (plane origin).
+/// - `area`: the face's area (for bounding circle radius = sqrt(area/π)).
+/// - `pick_point`: the point that was on the original face before offset.
+/// - `distance`: the offset distance (positive along the face's normal).
+/// - `tolerance`: the tolerance for comparisons.
+///
+/// Returns `true` when all checks pass, `false` otherwise.
+#[must_use]
+pub fn is_offset_face_output(
+    normal: Vec3,
+    centroid: Point3,
+    area: f64,
+    pick_point: Point3,
+    distance: f64,
+    tolerance: f64,
+) -> bool {
+    // Signed distance from pick point to face plane
+    let d = pick_point - centroid;
+    let signed_dist = d.dot(normal);
+
+    // Check signed distance matches -distance (offset moves face along its normal;
+    // pick point was on original face, so distance from pick to new plane is -distance).
+    // This catches a normal flip: if normal flipped, signed_dist would be +distance.
+    if (signed_dist + distance).abs() > tolerance {
+        return false;
+    }
+
+    // Project pick point onto face plane and check it lies inside face's 2D bounds
+    // (bounding circle from area/centroid).
+    let projected = pick_point - normal * signed_dist;
+    let local = projected - centroid;
+
+    // Construct plane X/Y axes from normal
+    let (x_axis, y_axis) = plane_axes_from_normal(normal);
+    let local_2d_x = local.dot(x_axis);
+    let local_2d_y = local.dot(y_axis);
+
+    // Get face area for bounding circle (centroid projects to (0,0) in local coords)
+    let radius = (area / PI).sqrt();
+    if (local_2d_x * local_2d_x + local_2d_y * local_2d_y).sqrt() > radius + tolerance {
+        return false;
+    }
+
+    true
+}
+
+/// Construct plane axes (X, Y) from a unit normal vector.
+/// Returns (x_axis, y_axis) where both are unit vectors orthogonal to normal and each other.
+fn plane_axes_from_normal(normal: Vec3) -> (Vec3, Vec3) {
+    // Pick an arbitrary vector not parallel to normal
+    let (ax, ay, az) = if normal.x.abs() > 0.9 {
+        (0.0, 1.0, 0.0)
+    } else {
+        (1.0, 0.0, 0.0)
+    };
+    let arbitrary = Vec3::new(ax, ay, az);
+    // X = normalize(arbitrary x normal)
+    let x_axis = arbitrary.cross(normal).unitize().unwrap_or(Vec3::X);
+    // Y = normal x X
+    let y_axis = normal.cross(x_axis);
+    (x_axis, y_axis)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
