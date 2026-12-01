@@ -3689,16 +3689,16 @@ fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
 
 /// A tangent chain chamfered 1 and 2 is one chamfer: the tilted cylinder's elliptical rim, in
 /// two arcs whose middles have different wedges (the kernel case
-/// `2893-chamfer-two-distances-elliptical-rim`), measured at the narrowest wedge at which no
-/// station folds: the wedge opens to 90 degrees plus the tilt at the rim's far tip, inside an
-/// arc, and the smallest setback there keeps 1000 edge tolerances. Its one pair of offsets
-/// puts the ball's centre on the cylinder of radius 5 less the wall's offset, at the
-/// top's offset under the plane z = 10, so the top's rail is that cylinder's ellipse there,
-/// lifted to the plane: semi-axes `R` along y and `R sqrt(5) / 2` along x, centred at
-/// x = 10 less half the top's offset (the axis runs 1 along x to 2 along z).
+/// `2893-chamfer-two-distances-elliptical-rim`), its setbacks held at every station (#13710).
+/// The rim is the ellipse in the plane z = 10 with semi-axes 5 along y and 5 sqrt(5) / 2 along
+/// x, centred at x = 10 (the cylinder of radius 5, its axis running 1 along x to 2 along z).
+/// The top's foot lies 1 from the rim in the plane square to it, so along the top's normal to
+/// the rim: the top's rail is the ellipse's inner parallel curve at 1, which does not fold, as
+/// the least radius of curvature, 5^2 / (5 sqrt(5) / 2) = 2 sqrt 5, exceeds 1. A parallel
+/// curve's extent in each direction is the curve's less its distance, so the top face spans
+/// y in [-4, 4] and x in [10 - (5 sqrt(5) / 2 - 1), 10 + (5 sqrt(5) / 2 - 1)].
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
+fn a_tangent_chain_is_one_chamfer_of_its_setbacks_at_every_station() {
     const SQRT_5: f64 = 2.236_067_977_499_79;
     all_fixes();
     let case = concat!(
@@ -3733,27 +3733,6 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
         assert!(rel(t.1, 1.0) < 1e-12);
         top = t.0;
     }
-    let (_k, before) = kernel_copy(&b);
-    let tolerance = rim
-        .iter()
-        .map(|&e| edge::tolerance(&before, before.edge_list()[e]).unwrap())
-        .fold(0.0, f64::max);
-    // At the widest wedge cos w = -1 / sqrt 5, sin w = 2 / sqrt 5. The kernel encloses it from
-    // above, its normals' cosine within a gap of `tolerance / (1 + 2)`, so the cos w it uses lies
-    // in [cos w - gap, cos w]; `unfolded_wedge`'s bound at each end of that range gives the rail's
-    // ellipse at each end, and the built one lies between.
-    let gap = tolerance / 3.0;
-    let ellipse = |cos_w: f64| {
-        let sin_w = (1.0 - cos_w * cos_w).sqrt();
-        let c = (1.0 + 2.0 * cos_w - 1000.0 * tolerance * sin_w) / (2.0 + cos_w);
-        let s = det::sin(det::acos(c));
-        let (r_top, r_wall) = ((2.0 - c) / s, (1.0 - 2.0 * c) / s);
-        let radius = 5.0 - r_wall;
-        let half_x = radius * SQRT_5 / 2.0;
-        let middle = 10.0 - r_top / 2.0;
-        [radius, middle + half_x, middle - half_x]
-    };
-    let ends = [ellipse(-1.0 / SQRT_5), ellipse(-1.0 / SQRT_5 - gap)];
     chamfer_sides(&b, &rim, &[top, top], 1.0, ChamferSecond::Distance(2.0)).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report:?}");
@@ -3766,15 +3745,25 @@ fn a_tangent_chain_is_one_chamfer_measured_where_no_station_folds() {
             ((bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9).then_some(bx)
         })
         .unwrap();
-    // each measure between its values at the two ends, to 1e-8 of it
-    let between = |got: f64, i: usize| {
-        let (a, b) = (ends[0][i], ends[1][i]);
-        got >= a.min(b) - 1e-8 * a.abs() && got <= a.max(b) + 1e-8 * a.abs()
-    };
-    assert!(between(bx.max().y, 0), "{} {ends:?}", bx.max().y);
-    assert!(between(-bx.min().y, 0), "{} {ends:?}", bx.min().y);
-    assert!(between(bx.max().x, 1), "{} {ends:?}", bx.max().x);
-    assert!(between(bx.min().x, 2), "{} {ends:?}", bx.min().x);
+    // each extent to within the made body's largest edge tolerance (the top's rail lies within
+    // its tolerance of its curve)
+    let bound = made
+        .edge_list()
+        .iter()
+        .map(|&e| edge::tolerance(&made, e).unwrap())
+        .fold(0.0, f64::max);
+    let half_x = 5.0 * SQRT_5 / 2.0 - 1.0;
+    for (got, want) in [
+        (bx.max().y, 4.0),
+        (-bx.min().y, 4.0),
+        (bx.max().x, 10.0 + half_x),
+        (bx.min().x, 10.0 - half_x),
+    ] {
+        assert!(
+            (got - want).abs() <= bound,
+            "{got} against {want}, bound {bound}"
+        );
+    }
 }
 
 /// The kernel case `14283-chamfer-tangent-bore-edges` (#13710): a chamfer of 1 by 1 on the two
@@ -6625,16 +6614,35 @@ fn both_flat_face_loops_of_a_notched_half_torus_round() {
 /// The volume a round of radius `r` (`chamfer: false`) or a chamfer of distance `r` takes off
 /// one rim of the upper half of a torus (ring radius `a`, tube radius `b`) cut by the plane
 /// through its axis' middle: the outer rim for `side` 1, the inner for -1. The blend is the
-/// revolved meridian blend of the tube's circle and the cut line, which meet square. Both are
-/// fixed by where the circle's and the line's offsets by `r` meet, the centre (x, r) with
-/// |x - a| = sqrt((b - r)^2 - r^2): the round is the circle about it, and the chamfer joins its
-/// feet, (x, 0) on the line and the point of the tube's circle along the centre's direction from
-/// the tube's centre. By Pappus, the volume is 2 pi times the first moment about the axis of the
+/// revolved meridian blend of the tube's circle and the cut line, which meet square. The round
+/// is fixed by where the circle's and the line's offsets by `r` meet, the centre (x, r) with
+/// |x - a| = sqrt((b - r)^2 - r^2): the round is the circle about it, from (x, 0) on the line to
+/// the point of the tube's circle along the centre's direction from the tube's centre. The
+/// chamfer holds its setbacks at every station (#13710): each foot a straight `r` from the rim
+/// (a + side b, 0) in the meridian plane, (a + side (b - r), 0) on the line and, a chord `r` up
+/// the tube's circle, the angle phi = 2 asin(r / 2b) from the rim, (a + side b cos phi,
+/// b sin phi); it joins the two. With `setbacks` false the chamfer is today's chamfer of offsets
+/// instead, joining the round's two contacts. By Pappus, the volume is 2 pi times the first moment about the axis of the
 /// region between the blend and the corner, integrated over z (the substitution
 /// z = h (1 - cos t) / 2 takes the square roots' ends smoothly).
-fn half_torus_rim_blend_takes(a: f64, b: f64, r: f64, side: f64, chamfer: bool) -> f64 {
-    let x = a + side * (det::powi(b - r, 2) - r * r).sqrt();
-    let foot = [a + (x - a) * b / (b - r), r * b / (b - r)];
+fn half_torus_rim_blend_takes(
+    a: f64,
+    b: f64,
+    r: f64,
+    side: f64,
+    chamfer: bool,
+    setbacks: bool,
+) -> f64 {
+    let (x, foot) = if chamfer && setbacks {
+        let phi = 2.0 * det::asin(r / (2.0 * b));
+        (
+            a + side * (b - r),
+            [a + side * b * det::cos(phi), b * det::sin(phi)],
+        )
+    } else {
+        let x = a + side * (det::powi(b - r, 2) - r * r).sqrt();
+        (x, [a + (x - a) * b / (b - r), r * b / (b - r)])
+    };
     let n = 20_000;
     let mut moment = 0.0;
     for i in 0..n {
@@ -6702,9 +6710,21 @@ fn both_flat_face_rims_of_a_large_half_torus_blend_to_their_closed_forms() {
             assert!(report.is_valid(), "{}", report.text);
             assert_eq!(body.solid_count().unwrap(), 1);
             let chamfer = kind == Blend::Chamfer;
+            // (#13710) the chamfer holds its setbacks at every station, except on the Ø1000 /
+            // Ø1 ring, whose setback path refuses both rims (`OutsideDomain`): they are built as
+            // today's chamfer of offsets, and the result says so
+            let kept = chamfer && b < 1.0;
+            let warned: Vec<_> = result.setbacks_kept.iter().map(|&(_, why)| why).collect();
+            if kept {
+                let outside =
+                    SetbacksKept::Refused(Some(solidcore::error::ErrorKind::OutsideDomain));
+                assert_eq!(warned, [outside; 2], "{kind:?} a {a} b {b}");
+            } else {
+                assert!(warned.is_empty(), "{kind:?} a {a} b {b}: {warned:?}");
+            }
             let expected = PI * PI * a * b * b
-                - half_torus_rim_blend_takes(a, b, r, 1.0, chamfer)
-                - half_torus_rim_blend_takes(a, b, r, -1.0, chamfer);
+                - half_torus_rim_blend_takes(a, b, r, 1.0, chamfer, !kept)
+                - half_torus_rim_blend_takes(a, b, r, -1.0, chamfer, !kept);
             let actual = volume(&body);
             assert!(
                 rel(actual, expected) < 1e-6,

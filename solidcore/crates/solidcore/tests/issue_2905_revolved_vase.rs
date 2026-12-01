@@ -1,8 +1,9 @@
 //! The reported revolved vase chamfer (solidcore#2905), captured before its operation.
 //!
 //! The meridian's circle has centre (-16,33), radius sqrt(1690), between z=30 and
-//! z=60. The upper line is r=15+0.15*(z-60). Equal setbacks 2.995 determine the
-//! ball offsets; the chamfer joins the two contact points by a straight segment.
+//! z=60. The upper line is r=15+0.15*(z-60). Equal setbacks 2.995 are held at every
+//! station (#13710): each contact a straight 2.995 from the edge in the meridian plane, a
+//! chord of the circle and a stretch of the line; the chamfer joins the two by a segment.
 //! Its revolution is a cone. Volume below is an independent meridian integral.
 #![allow(
     clippy::unwrap_used,
@@ -68,25 +69,20 @@ fn base_volume() -> f64 {
 }
 
 fn chamfer_contacts() -> [[f64; 2]; 2] {
-    // Independently solve the offset circle/cone meridians, selecting the contact
-    // on both finite faces. Neither a kernel result nor the old cached volume.
+    // A chamfer of setbacks held at every station (#13710): each foot a straight line of the
+    // asked 2.995 from the edge, in the meridian plane (square to the edge). The edge is
+    // E = (15, 60), on the meridian circle (centre (-16, 33), radius sqrt 1690: 31^2 + 27^2 =
+    // 1690) and on the cone's line x - 0.15 z = 6. Along the cone's ruling the foot is d up
+    // the unit direction (0.15, 1) / sqrt 1.0225; on the circle it is a chord d below E, the
+    // angle 2 asin(d / (2 rho)) round from E's. Neither a kernel result nor a cached value.
     let d = 2.995;
     let rho = 1690.0_f64.sqrt();
-    let alpha =
-        det::acos((27.0 / rho) * (0.15 / 1.0225_f64.sqrt()) - (31.0 / rho) / 1.0225_f64.sqrt());
-    let r = d * (1.0 - det::cos(alpha)) / det::sin(alpha);
     let n = 1.0225_f64.sqrt();
-    // Offset upper line: x - 0.15*z = 6 + r*sqrt(1.0225).
-    let c = 6.0 + r * n;
-    let aa = 1.0225;
-    let bb = 0.3 * (c + 16.0) - 66.0;
-    let cc = (c + 16.0) * (c + 16.0) + 1089.0 - (rho + r) * (rho + r);
-    let z = (-bb + (bb * bb - 4.0 * aa * cc).sqrt()) / (2.0 * aa);
-    let x = c + 0.15 * z;
-    let ra = -16.0 + (x + 16.0) * rho / (rho + r);
-    let za = 33.0 + (z - 33.0) * rho / (rho + r);
-    let rb = x - r / n;
-    let zb = z + 0.15 * r / n;
+    let turn = det::atan2(27.0, 31.0) - 2.0 * det::asin(d / (2.0 * rho));
+    let ra = -16.0 + rho * det::cos(turn);
+    let za = 33.0 + rho * det::sin(turn);
+    let rb = 15.0 + 0.15 * d / n;
+    let zb = 60.0 + d / n;
     [[ra, za], [rb, zb]]
 }
 

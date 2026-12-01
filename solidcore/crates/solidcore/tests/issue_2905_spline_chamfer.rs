@@ -20,6 +20,7 @@ use solidcore::curve::arc::ArcDefinition;
 use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
 use solidcore::curve::path::PathPiece;
+use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
@@ -28,7 +29,7 @@ use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::surface::procedural_blend::convert::{rebuild, to_record};
-use solidcore::surface::procedural_blend::record::RadiusRecord;
+use solidcore::surface::procedural_blend::record::{ChamferKindRecord, RadiusRecord};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::brep::is_outward_solid;
@@ -245,6 +246,28 @@ fn assert_on_rail(k: &Kernel, body: &Brep, point: Point3, tolerance: f64) {
     assert!(distance < tolerance, "rail at {point:?}: gap {distance}");
 }
 
+/// The foot `width` from `edge` in the plane square to `t` on the R1 cylinder about the line
+/// x = side 19, z = 5 (along y), past the cap (y above `edge.y`): the point
+/// Q(psi, y) = (side (19 + cos psi), y, 5 + sin psi) with (Q - edge) . t = 0 and
+/// |Q - edge| = width, by Newton from psi0 and y = edge.y + width.
+fn cylinder_foot(edge: Point3, t: Vec3, side: f64, width: f64, psi0: f64) -> Point3 {
+    let (mut psi, mut y) = (psi0, edge.y + width);
+    for _ in 0..50 {
+        let (s, c) = (det::sin(psi), det::cos(psi));
+        let q = Vec3::new(side * (19.0 + c), y, 5.0 + s) - Vec3::new(edge.x, edge.y, edge.z);
+        let dq = Vec3::new(-side * s, 0.0, c);
+        let f = [t.dot(q), q.dot(q) - width * width];
+        let j = [[t.dot(dq), t.y], [2.0 * q.dot(dq), 2.0 * q.y]];
+        let det_j = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+        psi -= (f[0] * j[1][1] - f[1] * j[0][1]) / det_j;
+        y -= (j[0][0] * f[1] - j[1][0] * f[0]) / det_j;
+    }
+    let foot = Point3::new(side * (19.0 + det::cos(psi)), y, 5.0 + det::sin(psi));
+    assert!(((foot - edge).length() - width).abs() < 1e-12);
+    assert!((foot - edge).dot(t).abs() < 1e-12 && y > edge.y);
+    foot
+}
+
 #[test]
 fn a_chamfer_on_a_cut_rounded_bar_keeps_its_setbacks() {
     for (slope, width) in [(0.0_f64, 0.2), (SLANTED_END, 0.2), (SLANTED_END, 0.0123)] {
@@ -252,6 +275,8 @@ fn a_chamfer_on_a_cut_rounded_bar_keeps_its_setbacks() {
         let mut body = bar_with_cut_end(&mut k, slope);
         let before = volume(&k, &mut body);
         assert!((before - 20.0 * (236.0 + PI)).abs() < 1e-6);
+        let body_tolerance = body.tolerance();
+        let normal_scale = det::hypot(1.0_f64, slope);
 
         let chain = end_rim(&k, &mut body);
         let mut session = FilletSession::new(&mut k, &mut body).unwrap();
@@ -271,11 +296,40 @@ fn a_chamfer_on_a_cut_rounded_bar_keeps_its_setbacks() {
             .lines();
         assert!(findings.is_empty(), "{findings:?}");
         assert!(is_outward_solid(&mut k, &mut body).unwrap());
-        assert_eq!(body.face_list().len(), 18);
+        // The bar's 10 faces and one chamfer face per rim edge, and a roll-over piece at each
+        // seam whose Join is deferred (fillet_corner/topology/join.rs). At the 4 seams beside
+        // x = +/-20 the rim runs along z, square to the seams (along y): they lie in the station
+        // plane, and the two edges' feet at the vertex coincide. At the 4 where the top and
+        // bottom runs meet their arcs (x = +/-19, z = 6 or 0) the rim's tangent there,
+        // t = (1, slope, 0) / |..|, has a y part, so the lateral foot at the vertex V lies on the
+        // run's plane past the seam: the run's foot is V + width (-slope, 1, 0) / |..|, and the
+        // arc's, on its cylinder continued, sags off it. A side is deferred where those feet are
+        // farther apart than the tolerance. Solved at x = 19, z = 6 (the four are alike by
+        // symmetry), the gap is 1.13e-4 at width 0.2 (about the sag, (0.2 slope)^2 / 2) and
+        // 4.29e-7 at 0.0123.
+        let pieces = if slope != 0.0 {
+            let vertex = Point3::new(19.0, 20.0 + 19.0 * slope, 6.0);
+            let t = Vec3::new(1.0, slope, 0.0) / normal_scale;
+            let on_run = vertex + width * Vec3::new(-slope, 1.0, 0.0) / normal_scale;
+            let on_arc = cylinder_foot(vertex, t, 1.0, width, 0.5 * PI + width);
+            let gap = (on_arc - on_run).length();
+            let tolerance = body_tolerance;
+            assert!(
+                gap > 2.0 * tolerance || gap < 0.5 * tolerance,
+                "gap {gap} near the tolerance {tolerance}"
+            );
+            if gap > tolerance {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        assert_eq!(body.face_list().len(), 18 + pieces);
         assert!(volume(&k, &mut body) < before);
 
         // In each plane, the rail is the requested width from the original straight rim.
-        let normal_scale = det::hypot(1.0_f64, slope);
         let mut rails = vec![
             Point3::new(0.0, 20.0 + width * normal_scale, 6.0),
             Point3::new(0.0, 20.0, 6.0 - width),
@@ -290,19 +344,24 @@ fn a_chamfer_on_a_cut_rounded_bar_keeps_its_setbacks() {
             assert_on_rail(&k, &body, point, 1e-6);
         }
 
-        // At each upper arc's 45-degree station, shift the two tangent planes by
-        // the radius for the requested width in their wedge. The cylinder's radial normal has
-        // zero Y component, so its contact lies at the original X and Z.
-        let cap_inward = Vec3::new(-slope, 1.0, 0.0) / normal_scale;
+        // At each upper arc's 45-degree station, the setbacks held there (#13710): the rim is
+        // p(phi) = (side (19 + cos phi), 20 + slope x, 5 + sin phi), its tangent t = p'(phi).
+        // In the plane square to t through E = p(pi / 4), the cap's foot is `width` along the
+        // cap's line there, (n_cap x t) turned into the bar, and the lateral foot is the point
+        // of the R1 cylinder ([`cylinder_foot`]; for slope 0 it is E + width y exactly).
         let across = std::f64::consts::FRAC_1_SQRT_2;
+        let cap_normal = Vec3::new(-slope, 1.0, 0.0) / normal_scale;
         for side in [-1.0, 1.0] {
-            let lateral_inward = Vec3::new(-side * across, 0.0, -across);
-            let wedge = det::acos(-lateral_inward.dot(cap_inward));
-            let radius = width * det::tan(0.5 * wedge);
             let x = side * (19.0 + across);
-            let y = 20.0 + slope * (x + radius * lateral_inward.x) + radius * normal_scale;
-            let lateral = Point3::new(x, y, 5.0 + across);
-            let cap = lateral + radius * (lateral_inward - cap_inward);
+            let edge = Point3::new(x, 20.0 + slope * x, 5.0 + across);
+            let t = Vec3::new(-side * across, -side * slope * across, across);
+            let mut along_cap = cap_normal.cross(t);
+            along_cap = along_cap / along_cap.length();
+            if along_cap.dot(Vec3::new(-side, 0.0, -1.0)) < 0.0 {
+                along_cap = -along_cap;
+            }
+            let cap = edge + width * along_cap;
+            let lateral = cylinder_foot(edge, t, side, width, 0.25 * PI);
             assert_on_rail(&k, &body, lateral, 1e-5);
             assert_on_rail(&k, &body, cap, 1e-5);
         }
@@ -317,9 +376,14 @@ fn a_chamfer_on_a_cut_rounded_bar_keeps_its_setbacks() {
                     }
                     _ => None,
                 })
-                .filter(|record| matches!(record.definition.radius, RadiusRecord::EqualSetback))
                 .collect();
-            assert_eq!(definitions.len(), 4);
+            // every chamfer face, the 8 edges' and the 4 pieces', holds its setbacks
+            assert_eq!(definitions.len(), 8 + pieces);
+            assert!(definitions.iter().all(|record| record
+                .definition
+                .chamfer
+                .as_ref()
+                .is_some_and(|c| c.kind == ChamferKindRecord::Setbacks)));
             let restored = rebuild(&k, &definitions[0]).unwrap();
             assert!(restored.recertify(&k).unwrap() <= restored.bound());
         }
@@ -337,11 +401,23 @@ fn a_cut_bar_chamfer_with_mismatched_setbacks_is_refused_at_the_join() {
     session
         .prepare_chamfers_along(&k, &chain, &sizes, &[])
         .unwrap();
-    session.do_fillet(&mut k).unwrap_err();
-    assert_eq!(
-        session.error_info().no_room_reason(),
-        Some(NoRoomReason::JoinOffsetsDiffer)
-    );
+    // The rim is one tangent chain, routed whole through setbacks held at every station
+    // (#13710): the top run's 0.4 and its arcs' 0.2 meet at the smooth Joins, whose sections
+    // then lie apart, and the Join refuses them by name with both blends' setbacks.
+    let err = session.do_fillet(&mut k).unwrap_err();
+    let mut at = Some(&err);
+    let mut found = None;
+    while let Some(e) = at {
+        if let Some(&BlendFailure::DeferredJoinSetbacksDiffer { native, other }) = e.blend_failure()
+        {
+            found = Some((native, other));
+        }
+        at = e.cause();
+    }
+    let found = found.unwrap_or_else(|| panic!("{err:?}"));
+    let mut pair = [found.0, found.1];
+    pair.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(pair, [[0.2, 0.2], [0.4, 0.4]], "{err:?}");
 }
 
 #[test]
