@@ -2332,6 +2332,7 @@
   "constrain.dof_one": "{part}: 1 degree of freedom",
   "constrain.fixed": "{part}: fully constrained",
   "constrain.flip": "Flip",
+  "constrain.lock_rotation": "Lock rotation",
   "constrain.none_fit": "No rule fits these references",
   "constrain.offset": "Offset",
   "constrain.pick_hint": "Pick a face, a round edge or a point on each part",
