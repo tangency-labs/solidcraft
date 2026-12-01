@@ -38,7 +38,13 @@
 //! the span, and its middle put back on the plane lies outside the span: every pass split the
 //! same spans again until the passes ran out. A span with no such point is left as it is; a pass
 //! that splits no span while one still misses ends the fit as one past its cap
-//! ([`BlendFailure::PlaneCurveFitCap`]), as every later pass would repeat it.
+//! ([`BlendFailure::PlaneCurveFitCap`]), as every later pass would repeat it. Not the
+//! fork's (tangency-labs/solidcore#3441): the plane's frame is read at the point of its domain
+//! nearest uv (0, 0), where the fork read it at (0, 0) itself, and the curve's uv on the plane
+//! is counted from that point. A plane is evaluated with its uv clamped to its domain, so on
+//! a plane whose domain misses (0, 0) every uv came out short by the clamped point's (a
+//! chamfer's plane over u in [40, 120] gave uv 40 short, and an End's rib on it 40 mm off its
+//! curve).
 //!
 //! Failures (#15034): three reviewed defects report a successful evaluation missing its
 //! promised first derivatives, a non-positive plane Gram determinant after its axes' cross
@@ -342,8 +348,14 @@ pub fn surface_plane_curve(
     // the curve is held to a tenth of `tol` of the exact one: a blend by its definition
     // whose net's bound is within that evaluates as its net (#2510)
     let _scope = NetScope::within(k, 0.1 * tol);
-    // the plane: O + u Pu + v Pv
-    let (origin, plane_u, plane_v) = first_derivs(k, plane, Point2::new(0.0, 0.0))?;
+    // the plane: O + (u - u0) Pu + (v - v0) Pv, read at (u0, v0), the point of its STEP domain
+    // nearest (0, 0) ((0, 0) itself where the domain holds it): a plane is evaluated with its
+    // uv clamped to that domain, so O is the point the plane gives there, and a uv on the
+    // plane is (u0, v0) plus its offset from O
+    let base = plane
+        .step_uv_domain_with_nurb(k)?
+        .clamp_point(Point2::new(0.0, 0.0));
+    let (origin, plane_u, plane_v) = first_derivs(k, plane, base)?;
     let normal = plane_u.cross(plane_v).unitize()?;
     let (g11, g12, g22) = (
         plane_u.dot(plane_u),
@@ -576,7 +588,11 @@ pub fn surface_plane_curve(
                 Vec3::new(a.uv.x, a.uv.y, 0.0),
                 Vec3::new(b.uv.x, b.uv.y, 0.0),
             );
-            let (pa, pb) = (tr.plane_uv(a.x - origin), tr.plane_uv(b.x - origin));
+            let corner = Vec3::new(base.x, base.y, 0.0);
+            let (pa, pb) = (
+                corner + tr.plane_uv(a.x - origin),
+                corner + tr.plane_uv(b.x - origin),
+            );
             if j == 0 {
                 cp3.push(a.x);
                 cp_uv.push(ua);
@@ -991,6 +1007,97 @@ mod tests {
         // an end off the plane is still off it
         let off = [ends[0], Point3::new(0.0, 3.0, 1.0e-3)];
         assert!(!ends_on_both(&k, [&floor, &wall], off, 4.0e-5).unwrap());
+    }
+
+    /// The curve's uv on a plane whose domain does not hold (0, 0) (tangency-labs/solidcore#3441:
+    /// a chamfer's plane over [40, 120] x [0, 42]). The plane `z = 0` is `P(u, v) = (u, v, 0)`
+    /// over [40, 120] x [0, 40], cut by the wall `x = 60` from (60, 10, 0) to (60, 30, 0): the
+    /// crossing is the line `u = 60` on it, so its uv there runs from (60, 10) to (60, 30), and
+    /// every point of it is the curve's point on the plane.
+    #[test]
+    fn a_crossing_s_uv_on_a_plane_whose_domain_misses_the_origin_is_its_own() {
+        let k = Kernel::new(&KernelOptions::default());
+        let floor = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(40.0, 0.0, 120.0, 40.0),
+        ));
+        let wall = Surface::from(Plane::new(
+            Point3::new(60.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0),
+        ));
+        let (start, end) = (Point3::new(60.0, 10.0, 0.0), Point3::new(60.0, 30.0, 0.0));
+        let tol = 1.0e-6;
+        let c = surface_plane_curve(&k, &wall, &floor, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.uv_plane.natural_interval();
+        for (t, want) in [(ivl.min(), (60.0, 10.0)), (ivl.max(), (60.0, 30.0))] {
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            assert!((uv.x - want.0).abs() <= 0.1 * tol, "{uv:?}");
+            assert!((uv.y - want.1).abs() <= 0.1 * tol, "{uv:?}");
+        }
+        for i in 0..=10 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 10.0;
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            let on = floor.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+            let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+            assert!(on.distance(p) <= 0.1 * tol, "{i}: {on:?} {p:?}");
+        }
+    }
+
+    /// The same on a curved crossing and a plane with uneven scales: the unit cylinder about
+    /// the line x = 100, y = 50 (0 to 270 degrees) cut by the plane z = 10 with
+    /// `P(u, v) = (2 u, v / 2, 10)` over [40, 60] x [90, 110], which holds the crossing but not
+    /// (0, 0). The curve from (101, 50, 10) to (100, 49, 10) has its uv on the plane at
+    /// (50.5, 100) and (50, 98), and the plane at the curve's uv is the curve's point all along
+    /// (both are the same stations' cubics, and the plane is affine).
+    #[test]
+    fn a_curved_crossing_s_uv_on_a_scaled_plane_away_from_the_origin_is_its_own() {
+        let k = Kernel::new(&KernelOptions::default());
+        let mut cyl = crate::surface::cone::Cone::new_cylinder_bounded(
+            Point3::new(100.0, 50.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            0.0,
+            270.0,
+            20.0,
+            false,
+            false,
+            false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let surf = Surface::from(cyl);
+        let cutter = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(2.0, 0.5),
+            &Extent2d::from_bounds(40.0, 90.0, 60.0, 110.0),
+        ));
+        let (start, end) = (
+            Point3::new(101.0, 50.0, 10.0),
+            Point3::new(100.0, 49.0, 10.0),
+        );
+        let tol = 1.0e-6;
+        let c = surface_plane_curve(&k, &surf, &cutter, start, end, None, tol, 0.1).unwrap();
+        let ivl = c.uv_plane.natural_interval();
+        for (t, want) in [(ivl.min(), (50.5, 100.0)), (ivl.max(), (50.0, 98.0))] {
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            assert!((uv.x - want.0).abs() <= 0.1 * tol, "{uv:?}");
+            assert!((uv.y - want.1).abs() <= 0.1 * tol, "{uv:?}");
+        }
+        for i in 0..=40 {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 40.0;
+            let uv = c.uv_plane.evaluate_point(&k, t).unwrap();
+            let on = cutter.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+            let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+            assert!(on.distance(p) <= 0.1 * tol, "{i}: {on:?} {p:?}");
+        }
     }
 
     /// An end off the plane: a typed blend failure that keeps the bare `Upstream`'s status

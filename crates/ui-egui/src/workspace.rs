@@ -1703,6 +1703,7 @@ mod tests {
         h.app.home.open = false;
         let mut plugin = workspace_plugin();
         plugin.entries[0].slots.push(solidcraft_engine::plugin::UiSlot::Menu { name: "Pocket Milling".into(), label: None });
+        plugin.entries[0].input_schema = json!({"type":"object","title":"Usinage"});
         h.app.plugin_menu.listed = vec![plugin.clone()];
         h.app.plugin_menu.loaded = true;
         crate::plugin_workspaces::discovered(&mut h.app, &[plugin]);
@@ -1721,8 +1722,8 @@ mod tests {
         );
         output.textures_delta.clear();
         let shown: Vec<String> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect();
-        assert!(shown.iter().any(|text| text.contains("Pocket")), "the button carries the entry's title, not its raw name: {shown:?}");
-        assert!(!shown.iter().any(|text| text == "pocket"), "{shown:?}");
+        assert!(shown.iter().any(|text| text.contains("Usinage")), "the schema title takes precedence over the slot name: {shown:?}");
+        assert!(!shown.iter().any(|text| text == "pocket" || text.contains("Pocket")), "{shown:?}");
         let point = crate::scenario::handle_at("button:plugin_entry:manufacture:pocket").unwrap();
         let frame = |h: &mut crate::scenario::Harness, events: Vec<egui::Event>| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
@@ -2600,6 +2601,33 @@ mod tests {
         assert!(h.widget("Add configuration").is_some());
     }
 
+    #[test]
+    fn reference_and_surface_edit_command_metadata_matches_the_ribbon() {
+        for (tab, panel, commands) in [
+            (
+                "SKETCH",
+                "REFERENCE",
+                &[
+                    "sketch.project",
+                    "sketch.intersect",
+                    "sketch.include_3d",
+                    "sketch.project_to_surface",
+                    "sketch.intersection_curve",
+                    "sketch.spun_profile",
+                    "sketch.isoparametric_curve",
+                    "sketch.fit_curves_to_section",
+                ][..],
+            ),
+            ("SURFACE", "EDIT", &["surface.trim", "surface.untrim", "surface.extend", "surface.stitch"][..]),
+        ] {
+            for id in commands {
+                let command = solidcraft_engine::find_command(id).unwrap();
+                assert_eq!(destination(command), Some((tab, panel)), "{id}");
+                assert_eq!((command.tab, command.panel), (tab, panel), "{id}");
+            }
+        }
+    }
+
     /// Weld graphics are available beside the frame members they describe.
     #[test]
     fn weld_create_is_next_to_frame_member_in_the_create_section() {
@@ -2668,6 +2696,14 @@ mod tests {
         s.execute("file.export", &json!({"path": h.dir.join("part2.step")})).unwrap();
         h.step(&json!({"choose_file": "part1.solidcraft"})).unwrap();
         h.step(&json!({"start": "component.insert_design"})).unwrap();
+        // The picked design waits in Insert Design's options panel; OK inserts it.
+        for _ in 0..600 {
+            if h.app.dialog.is_some() {
+                break;
+            }
+            h.frames(1);
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         // The file pick and the insert finish on later frames; wait for them like the STEP case below
         // instead of assuming three frames is enough on a loaded machine.
         for _ in 0..600 {

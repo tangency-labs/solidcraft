@@ -88,8 +88,8 @@ impl StepEdgeInterval {
 /// invert in closed form ([`Curve::step_inversion`]); the other kinds drop the vertex
 /// on the curve's natural interval ([`Curve::drop_point`], on a closed curve the drop
 /// of [`crate::topology::brep_constructor::BrepConstructor::set_limits`]). A vertex
-/// off its curve is not refused: it takes that parameter (on a line and a circle the
-/// nearest curve point; on an ellipse, parabola or hyperbola the inversion of its
+/// off its curve is not refused: it takes that parameter (on a line, a circle and an
+/// ellipse the nearest curve point; on a parabola or hyperbola the inversion of its
 /// coordinates in the curve's frame, the nearest point only for points on the curve;
 /// on the other kinds the nearest point), and its distance to the curve point there
 /// is [`StepEdgeInterval::start_gap`] / [`StepEdgeInterval::end_gap`], for the caller

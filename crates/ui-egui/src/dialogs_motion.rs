@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use egui::{Pos2, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::joints::JointKind;
+use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, ModelState};
 use solidcraft_engine::{AutomaticExplode, Session};
 
@@ -377,9 +377,12 @@ fn display(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, moves: BT
     app.session.revision += 1;
 }
 
+/// Put back what was shown before the dialog showed anything. The poses a study's preview
+/// showed for the parts of flexible subassembly occurrences go with it.
 fn restore(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>) {
     if let Some(m) = saved.take() {
         app.session.pending_moves = m;
+        app.session.pending_poses = None;
         app.session.revision += 1;
     }
 }
@@ -409,24 +412,44 @@ fn moved(base: &BTreeMap<u64, Mat>, before: &Session, after: &Session) -> BTreeM
     out
 }
 
-/// The study's pose at `step`, computed on a scratch copy, over `base` ([`moved`]).
-fn study_pose(app: &SolveApp, params: &Value, step: u32, base: &BTreeMap<u64, Mat>) -> Result<BTreeMap<u64, Mat>, String> {
+/// What a study's preview shows: the occurrence moves, and the poses shown in place of the
+/// design's own (`None`: the design's).
+type StudyPose = (BTreeMap<u64, Mat>, Option<Vec<PlacedPose>>);
+
+/// The study's pose at `step`, computed on a scratch copy: the occurrence moves over `base`
+/// ([`moved`]), and the poses the copy ends with for the parts of flexible occurrences of linked
+/// subassemblies. Such a part is no occurrence of its own, so no move can show it; its pose can.
+/// No poses when they are the design's own, as in every design without a flexible occurrence.
+fn study_pose(app: &SolveApp, params: &Value, step: u32, base: &BTreeMap<u64, Mat>) -> Result<StudyPose, String> {
     let mut sc = app.session.scratch();
     let id = scratch_study(&mut sc, params)?;
     sc.execute("motion.play", &json!({"study": id, "step": step})).map_err(|e| e.to_string())?;
-    Ok(moved(base, &app.session, &sc))
+    let shown = &sc.doc.assembly.poses;
+    let poses = (shown != &app.session.doc.assembly.poses).then(|| shown.clone());
+    Ok((moved(base, &app.session, &sc), poses))
 }
 
-/// Save the study being edited as an animated GIF, seen from the viewport's camera. Drawn on a
-/// scratch copy, so the dialog's keys need not be saved first and the design is not changed.
+/// Save the study being edited as an animated GIF or APNG, seen from the viewport's camera and
+/// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
+/// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
-    // The view as the viewport shows it: its camera, and its grid and axes on or off.
+    // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
+    let bg = match app.preferences.viewport_background_colours() {
+        Some(b) if b.middle.is_none() && b.top == b.bottom => json!(b.top),
+        Some(b) => match b.middle {
+            Some(m) => json!({"top": b.top, "bottom": b.bottom, "middle": m}),
+            None => json!({"top": b.top, "bottom": b.bottom}),
+        },
+        None if app.viewport_dark() => json!("dark"),
+        None => json!("light"),
+    };
     let file = format!("{}.gif", Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or("Motion Study"));
-    app.pick_save(&file, &["gif"], move |app, path| {
+    app.pick_save(&file, &["gif", "apng"], move |app, path| {
         let Some(mut path) = path else { return };
-        // A name typed without the extension is still a GIF (not a folder of frames).
-        if !path.to_ascii_lowercase().ends_with(".gif") {
+        // A name typed without an animation extension is still a GIF (not a folder of frames).
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".gif") && !lower.ends_with(".apng") {
             path.push_str(".gif");
         }
         let mut sc = app.session.scratch();
@@ -435,12 +458,12 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         let made = sc.execute("motion.study", &params).and_then(|r| {
             sc.execute(
                 "motion.export_animation",
-                // At the rate the dialog plays it, so the GIF lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S}),
+                // At the rate the dialog plays it, so the animation lasts as long as playing does.
+                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
             )
         });
         match made {
-            Ok(_) => app.set_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
+            Ok(_) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
             Err(e) => app.set_status(e.to_string(), true),
         }
     });
@@ -792,8 +815,10 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         // The moves from before the dialog showed anything (it keeps them in `saved`).
         let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
         match params.and_then(|p| study_pose(app, &p, now, base)) {
-            Ok(m) => {
+            Ok((m, poses)) => {
                 display(app, saved, m);
+                // With the moves, under the one view revision `display` counts.
+                app.session.pending_poses = poses;
                 *error = None;
             }
             Err(e) => *error = Some(e),
@@ -1497,7 +1522,7 @@ mod tests {
         *tracks = vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (4, "90 deg".into())] }];
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
-            assert_eq!((name, extensions), ("Swing.gif", &["gif"][..]));
+            assert_eq!((name, extensions), ("Swing.gif", &["gif", "apng"][..]));
             Box::pin(std::future::ready(Some(dir.join("swing").to_string_lossy().into_owned())))
         }));
         h.frames(2);

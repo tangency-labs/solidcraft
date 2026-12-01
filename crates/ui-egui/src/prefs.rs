@@ -242,7 +242,7 @@ const fn bind(button: NavButton, keys: NavKeys, mode: NavMode) -> NavBinding {
 /// with all its keys held wins).
 pub struct NavPreset {
     pub id: &'static str,
-    pub label: &'static str,
+    pub label_id: &'static str,
     /// What the mouse does, for the Preferences page.
     pub help: &'static str,
     /// Choosing the preset turns the wheel the other way.
@@ -273,7 +273,7 @@ use NavMode::{Orbit, Pan, Zoom};
 pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
-        label: "Fusion",
+        label_id: "nav.preset.fusion",
         help: "Middle drag pans, Shift+middle orbits, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -286,7 +286,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
     NavPreset {
         id: "right-drag-orbit",
-        label: "Right-drag orbit",
+        label_id: "nav.right-drag-orbit.label",
         help: "Right drag orbits; middle drag or Ctrl/Cmd+right drag pans; wheel zooms",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -298,7 +298,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "solidworks",
-        label: "SolidWorks",
+        label_id: "nav.preset.solidworks",
         help: "Middle drag orbits, Ctrl+middle pans, Shift+middle zooms, right drag orbits",
         reverse_zoom: true,
         reverse_drag_zoom: false,
@@ -317,7 +317,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
     NavPreset {
         id: "creo",
-        label: "Creo",
+        label_id: "nav.preset.creo",
         help: "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",
         reverse_zoom: false,
         reverse_drag_zoom: true,
@@ -328,7 +328,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "nx",
-        label: "NX",
+        label_id: "nav.preset.nx",
         // NX's CAD1 scheme drags middle to rotate, middle + left to zoom and middle + right to
         // pan (the chords, #22063); Shift and Ctrl with the middle drag do the same.
         help: "Middle drag orbits, middle + right drag or Shift+middle pans, middle + left drag or Ctrl+middle zooms; right drag leaves the camera",
@@ -341,7 +341,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "inventor",
-        label: "Inventor",
+        label_id: "nav.preset.inventor",
         help: "Middle drag pans, Shift+middle orbits, Ctrl+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -357,7 +357,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "alias",
-        label: "Alias",
+        label_id: "nav.preset.alias",
         help: "Shift+Alt+left drag orbits, Shift+Alt+middle pans, Shift+Alt+right zooms; middle drag also pans and right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -375,7 +375,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "maya",
-        label: "Maya",
+        label_id: "nav.preset.maya",
         help: "Alt+left drag orbits, Alt+middle pans, Alt+right zooms; middle drag also pans",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -391,7 +391,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "blender",
-        label: "Blender",
+        label_id: "nav.preset.blender",
         help: "Middle drag orbits, Shift+middle pans, Ctrl+middle zooms; right drag leaves the camera alone",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -402,7 +402,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "tinkercad",
-        label: "Tinkercad",
+        label_id: "nav.preset.tinkercad",
         help: "Right drag orbits, middle or Shift+right drag pans",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -413,7 +413,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: OPENSCAD_NAV,
-        label: "OpenSCAD",
+        label_id: "nav.preset.openscad",
         help: "Left drag on empty space orbits, Shift+left drag box-selects, sketch geometry drags edit; right or middle drag pans, Shift+right or Shift+middle drag zooms",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -430,7 +430,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: "hfss",
-        label: "HFSS",
+        label_id: "nav.preset.hfss",
         help: "Alt+left drag pans, Shift+Alt+left zooms, Ctrl+left drag on empty space orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -443,7 +443,7 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     },
     NavPreset {
         id: TOUCHPAD_NAV,
-        label: "Touchpad",
+        label_id: "nav.touchpad.label",
         help: "Hold Shift and move the pointer to pan; hold Alt/Option and move it to orbit. No mouse button is needed. Vertical scroll zooms.",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -468,12 +468,7 @@ impl NavPreset {
     }
 
     pub(crate) fn translated_label(&self) -> &str {
-        match self.id {
-            "creo" => tr!("nav.creo.label"),
-            "right-drag-orbit" => tr!("nav.right-drag-orbit.label"),
-            TOUCHPAD_NAV => tr!("nav.touchpad.label"),
-            _ => solidcraft_ui_text::tr_label(self.label),
-        }
+        solidcraft_ui_text::tr_by_id(self.label_id)
     }
 
     pub(crate) fn translated_help(&self) -> &str {
@@ -781,11 +776,11 @@ impl NavigatorStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorTexture {
-    /// The navigator's colours. Also what a value this version doesn't know reads as
-    /// (`lenient`).
-    #[default]
+    /// The navigator's colours.
     Themed,
-    /// The body's own appearance, as the viewport shows it.
+    /// The body's own appearance, as the viewport shows it (the default). Also what a value this
+    /// version doesn't know reads as (`lenient`).
+    #[default]
     Modeled,
 }
 
@@ -1157,6 +1152,54 @@ impl LibrarySize {
             Self::Medium => "parts_library.size_medium",
             Self::Large => "parts_library.size_large",
             Self::List => "parts_library.size_list",
+        }
+    }
+}
+
+/// The order the parts library lists a folder's cards in (#23334): by name (A–Z or Z–A) or by
+/// the files' date modified (newest or oldest first). Folders come first in every order, and a
+/// saved value this version doesn't know reads as name A–Z.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySort {
+    #[default]
+    NameAscending,
+    NameDescending,
+    ModifiedDescending,
+    ModifiedAscending,
+}
+
+impl<'de> Deserialize<'de> for LibrarySort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(v.as_str().and_then(Self::from_id).unwrap_or_default())
+    }
+}
+
+impl LibrarySort {
+    pub const ALL: [Self; 4] = [Self::NameAscending, Self::NameDescending, Self::ModifiedDescending, Self::ModifiedAscending];
+
+    /// The sort as `ui.library` and the saved preferences spell it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NameAscending => "name_ascending",
+            Self::NameDescending => "name_descending",
+            Self::ModifiedDescending => "modified_descending",
+            Self::ModifiedAscending => "modified_ascending",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The message id of the order's label.
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::NameAscending => "parts_library.sort_name_ascending",
+            Self::NameDescending => "parts_library.sort_name_descending",
+            Self::ModifiedDescending => "parts_library.sort_modified_descending",
+            Self::ModifiedAscending => "parts_library.sort_modified_ascending",
         }
     }
 }
@@ -1944,14 +1987,6 @@ pub(crate) fn held_panel_layout(app: &SolveApp) -> Option<Option<serde_json::Val
     app.prefs_window.shell.snapshot().map(|snapshot| snapshot.panel_layout.clone())
 }
 
-/// The colour theme (#2255): Dark, Light, System, the built-in theme files and the imported
-/// ones, with Import…, Export… (the theme on now as a complete file, to start a new one from)
-/// and Remove (an imported theme). Like the other preferences, a choice applies at once.
-fn theme_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let locked = app.policy.locks("theme");
-    crate::policy::row(ui, locked, |ui| theme_picker::row(app, ui));
-}
-
 fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, action_theme: Option<String>) {
     match action {
         Some("import") => app.pick_open_for(&["json"], |app, path| {
@@ -2267,25 +2302,13 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
         app.styled = false;
     }
     // egui's end-of-frame shortcuts only change its context; the saved preference would
-    // overwrite that change next frame. Consume the desktop shortcuts into the preference.
-    if ctx.options(|o| o.zoom_with_keyboard) && !crate::keymap::capturing(app) {
-        use egui::gui_zoom::kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
-        if ctx.input_mut(|i| i.consume_shortcut(&ZOOM_RESET)) {
-            app.preferences.ui_scale = 1.0;
-        } else {
-            let zoom_in = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_IN) || i.consume_shortcut(&ZOOM_IN_SECONDARY));
-            let zoom_out = ctx.input_mut(|i| i.consume_shortcut(&ZOOM_OUT));
-            if zoom_in != zoom_out {
-                app.preferences.ui_scale = (app.preferences.ui_scale + if zoom_in { 0.1 } else { -0.1 }).clamp(0.5, 2.5);
-            }
-        }
+    // overwrite that change next frame. Consume the desktop shortcuts into the preference, but not
+    // while a shortcut is being recorded.
+    if !crate::keymap::capturing(app) {
+        ui_kit::prefs_appearance::zoom_shortcuts(ctx, &mut app.preferences.ui_scale);
     }
-    // Scaling while the pointer is held moves the slider under the pointer, feeding a
-    // different value back into it. Commit the layout change after the drag ends.
-    let z = app.preferences.ui_scale.clamp(0.5, 2.5);
-    if z.is_finite() && !ctx.input(|i| i.pointer.any_down()) && (ctx.zoom_factor() - z).abs() > 1e-3 {
-        ctx.set_zoom_factor(z);
-    }
+    // After a drag ends, as scaling under a held slider would move it.
+    ui_kit::prefs_appearance::apply_ui_scale(ctx, app.preferences.ui_scale);
 }
 
 /// The user's analysis policy applies immediately to every open design, without document edits.
@@ -2879,7 +2902,6 @@ impl prefs_window::Host for SolveApp {
     }
     fn page_left(&mut self) {
         crate::keymap::stop_capture(self);
-        self.keymap.read_only = false;
     }
     fn result_opened(&mut self, page: usize) {
         if page == PAGE_SHORTCUTS {
@@ -2894,7 +2916,6 @@ impl prefs_window::Host for SolveApp {
         self.prefs_window.plugin_remove = None;
         self.prefs_window.panel_restore_details = false;
         self.prefs_window.panel_popup_reset = true;
-        self.keymap.read_only = false;
         crate::keymap::stop_capture(self);
     }
 }
@@ -2957,8 +2978,7 @@ fn panel_restore_banner(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
 fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
     match index {
         PAGE_SHORTCUTS => {
-            let read_only = app.keymap.read_only;
-            let mut show = |ui: &mut egui::Ui| {
+            let show = |ui: &mut egui::Ui| {
                 ui_kit::settings_heading_with_tag(
                     ui,
                     tr!(app, "prefs.shortcuts"),
@@ -2967,16 +2987,12 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
                 );
                 crate::keymap::page(app, ui);
             };
-            if read_only {
-                show(ui);
-            } else {
-                ui_kit::settings_page(ui, show);
-            }
+            ui_kit::settings_page(ui, show);
         }
         PAGE_ASSISTANT => crate::agent_chat::settings::page(app, ui),
         PAGE_PLUGINS => crate::plugins::page(app, ui),
         PAGE_GENERAL => general::show(app, ui),
-        PAGE_APPEARANCE => interface::appearance(app, ui, t),
+        PAGE_APPEARANCE => interface::appearance(app, ui),
         PAGE_LAYOUT => interface::layout(app, ui),
         PAGE_TOOLS => tools::show(app, ui),
         PAGE_MOUSE3D => {
@@ -4189,6 +4205,13 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if p.agent_chat_turn_limit == crate::agent_chat::gate::OLD_DEFAULT_TURN_LIMIT {
         p.agent_chat_turn_limit = 0;
     }
+    // Every file saved while Themed was the custom navigator's default carries `themed`, chosen or
+    // not; it reads as the new default, Modeled, once. The next save says so, and Themed chosen
+    // from then on stays.
+    if !p.navigator_texture_migrated {
+        p.navigator_texture = NavigatorTexture::Modeled;
+        p.navigator_texture_migrated = true;
+    }
     let valid_resource = |(kind, id): &(String, String)| !kind.is_empty() && kind.len() <= 64 && !id.is_empty() && id.len() <= 4096;
     p.render_library_favorites = p.render_library_favorites.into_iter().filter(valid_resource).take(256).collect();
     p.render_library_recent = p.render_library_recent.into_iter().filter(valid_resource).take(32).collect();
@@ -4368,6 +4391,8 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     }
     let Ok(mut cur) = serde_json::to_value(Prefs::default()) else { return Prefs::default() };
     if let (Some(o), Some(src)) = (cur.as_object_mut(), saved.as_object()) {
+        // Saved before the key existed, as the strict read takes it.
+        o.insert("navigator_texture_migrated".into(), serde_json::Value::Bool(false));
         for (k, v) in src.iter().take(1000) {
             // Keys this version doesn't have are ignored anyway.
             if !o.contains_key(k) && !LEGACY_PANEL_FIELDS.contains(&k.as_str()) {
@@ -4464,6 +4489,11 @@ fn prepare_preferences(
         && v.as_str().and_then(LibrarySize::from_id).is_none()
     {
         return Err("`library_size` must be small, medium, large or list".into());
+    }
+    if let Some(v) = p.get("library_sort")
+        && v.as_str().and_then(LibrarySort::from_id).is_none()
+    {
+        return Err("`library_sort` must be name_ascending, name_descending, modified_descending or modified_ascending".into());
     }
     if let Some(v) = p.get("dimension_input")
         && !matches!(v.as_str(), Some("view" | "window"))
@@ -13444,7 +13474,7 @@ mod tests {
         }
         let output = draw();
         for label in [
-            "Creo",
+            "Creo (Zoom per Mitteltaste umkehren)",
             solidcraft_ui_text::tr_by_id("prefs.gesture_orbit"),
             solidcraft_ui_text::tr_by_id("prefs.gesture_pan"),
             solidcraft_ui_text::tr_by_id("prefs.gesture_zoom"),
@@ -14151,6 +14181,30 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    #[test]
+    fn the_custom_navigator_starts_modeled_and_keeps_themed_once_chosen() {
+        // A fresh profile, and a file with no texture.
+        assert_eq!(Prefs::default().navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(SolveApp::new(solidcraft_engine::Session::default(), Default::default()).preferences.navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({})).navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({"navigator_texture": "velvet"})).navigator_texture, NavigatorTexture::Modeled, "an unknown texture");
+        // Saved while Themed was the default: every such file says `themed`, so it reads as Modeled,
+        // on the strict read and on the one that drops a value it doesn't understand.
+        assert_eq!(lenient(&json!({"navigator_texture": "themed"})).navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({"navigator_texture": "themed", "msaa": "lots"})).navigator_texture, NavigatorTexture::Modeled);
+        // Themed chosen since is kept across a save and a restart.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        control(&mut app, &json!({"navigator_texture": "themed"})).unwrap();
+        assert_eq!(app.preferences.navigator_texture, NavigatorTexture::Themed);
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert_eq!(restored.preferences.navigator_texture, NavigatorTexture::Themed);
+        assert_eq!(
+            lenient(&json!({"navigator_texture": "themed", "navigator_texture_migrated": true, "msaa": "lots"})).navigator_texture,
+            NavigatorTexture::Themed
+        );
     }
 
     #[test]
@@ -16129,5 +16183,79 @@ mod kit_use_tests {
         assert!(set(&mut app, &serde_json::json!({"workspace_follows_view":"yes"})).is_err());
         defaults(&mut app, PAGE_LAYOUT);
         assert!(app.preferences.workspace_follows_view);
+    }
+}
+
+#[cfg(test)]
+mod appearance_kit_tests {
+    use super::*;
+    use crate::ui_kit::prefs_appearance::{AppearanceSettings, FIELDS};
+    use crate::ui_kit::prefs_appearance_page::AppearanceHost;
+    use solidcraft_theme::ColorVision;
+
+    /// The kit's Appearance settings are fields of the preferences' table on the Appearance page,
+    /// with SolidCraft's defaults, stored the same way: what the kit's page writes is what the saved
+    /// file and `ui.prefs` held before the page moved into the kit.
+    #[test]
+    fn the_kits_appearance_settings_are_stored_as_the_preferences_always_were() {
+        let saved = serde_json::to_value(Prefs::default()).expect("prefs serialise");
+        let kit = serde_json::to_value(AppearanceSettings::default()).expect("the kit's settings serialise");
+        for key in FIELDS {
+            let page = FIELD_PAGES.iter().find(|(field, _)| field == key).map(|(_, page)| *page);
+            assert_eq!(page, Some(Some(PAGE_APPEARANCE)), "{key} is a preference of the Appearance page");
+            assert_eq!(saved.get(*key), kit.get(*key), "{key}: the kit's default is SolidCraft's, stored the same way");
+        }
+        assert!(!saved.as_object().is_some_and(|o| o.contains_key("appearance")), "no nested key: the fields stay at the top level");
+    }
+
+    /// The page reads and writes exactly the shared fields; SolidCraft's own Appearance settings
+    /// are left as they were.
+    #[test]
+    fn the_host_reads_and_writes_the_shared_fields_only() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.logo_accent = true;
+        app.preferences.viewport_background = Some([1, 2, 3]);
+        let chosen = AppearanceSettings {
+            accent: "#ef4444".into(),
+            color_vision: ColorVision::Tritan,
+            theme: "system".into(),
+            theme_day: "light".into(),
+            theme_night: "gruvbox-dark".into(),
+            ui_font: "Test Sans".into(),
+            ui_scale: 1.25,
+        };
+        app.set_appearance(chosen.clone());
+        assert_eq!(app.appearance(), chosen);
+        let p = &app.preferences;
+        assert_eq!(
+            (p.accent.as_str(), p.theme.as_str(), p.theme_night.as_str(), p.ui_font.as_str()),
+            ("#ef4444", "system", "gruvbox-dark", "Test Sans")
+        );
+        assert_eq!((p.color_vision, p.ui_scale), (ColorVision::Tritan, 1.25));
+        assert!(p.logo_accent && p.viewport_background == Some([1, 2, 3]), "SolidCraft's own settings are kept");
+    }
+
+    /// One appearance value this version cannot read costs only that value: the other appearance
+    /// settings and every other preference load as saved (`lenient`, one field at a time).
+    #[test]
+    fn one_unreadable_appearance_value_drops_only_itself() {
+        let saved = json!({
+            "theme": "light",
+            "theme_day": "light",
+            "theme_night": "gruvbox-dark",
+            "accent": "#22c55e",
+            "color_vision": "deutan",
+            "ui_font": "Test Sans",
+            "ui_scale": "twice as large",
+            "logo_accent": true,
+            "default_units": "in"
+        });
+        assert!(serde_json::from_value::<Prefs>(saved.clone()).is_err(), "the file as a whole does not read");
+        let p = lenient(&saved);
+        assert_eq!(p.ui_scale, Prefs::default().ui_scale, "the unreadable scale reads as its default");
+        assert_eq!((p.theme.as_str(), p.theme_day.as_str(), p.theme_night.as_str()), ("light", "light", "gruvbox-dark"));
+        assert_eq!((p.accent.as_str(), p.ui_font.as_str(), p.color_vision), ("#22c55e", "Test Sans", ColorVision::Deutan));
+        assert!(p.logo_accent, "SolidCraft's own Appearance setting loads");
+        assert_eq!(p.default_units, "in", "a preference of another page loads");
     }
 }

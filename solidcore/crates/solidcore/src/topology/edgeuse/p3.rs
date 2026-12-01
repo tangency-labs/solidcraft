@@ -2001,7 +2001,7 @@ pub fn get_or_create_uv_trim_curve(
     // Not upstream (#21105): in a validate-only pass (`Kernel::with_held_trim_raise`, the
     // pass's `bValidateOnly`) the trim raises nothing, as `SetUVTrimCurve` raises nothing on
     // a B-rep marked validate-only; the raise distance is then not wanted, and not proved.
-    let raise_by = if k.caches.hold_trim_raise || b.validate_only() {
+    let raise_by = if k.caches.hold_trim_raise.get() || b.validate_only() {
         0.0
     } else {
         trim_raise_distance(k, b, eu, &created.curve, created.max_dist_to_surf)?
@@ -2042,7 +2042,7 @@ fn refit_raising_trim(
     want_deviation: bool,
     created: CreatedUvTrimCurve,
 ) -> Result<CreatedUvTrimCurve> {
-    if !k.caches.refit_raising_trims.get() || k.caches.hold_trim_raise || b.validate_only() {
+    if !k.caches.refit_raising_trims.get() || k.caches.hold_trim_raise.get() || b.validate_only() {
         return Ok(created);
     }
     let Some(e) = edge(b, eu)? else {

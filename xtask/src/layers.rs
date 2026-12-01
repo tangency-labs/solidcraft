@@ -497,7 +497,7 @@ pub fn read_public(root: &std::path::Path) -> Result<String, String> {
 
 /// Package names that are solidcore's, whichever way they come in. Anything else from
 /// tangency-labs/solidcore is caught by its source (`Dep::from_solidcore`).
-fn is_solidcore_name(name: &str) -> bool {
+pub fn is_solidcore_name(name: &str) -> bool {
     name == "solidcore" || name.starts_with("solidcore-") || name == "ssi" || name.starts_with("step-") || name == "nurbs-grid-mesh"
 }
 

@@ -36,7 +36,7 @@
 //! (CADIR's arcs run counter-clockwise) or whose arc its vertices do not give, is written as its
 //! form. A blend's form is its net: a procedural blend's is certified within its definition's
 //! bound ε of the definition, which is not written (CADIR has no form for it; the STEP writer
-//! writes the same net), so ε is written as the face's tolerance. What has no exact CADIR form
+//! writes the same net), so ε contributes to the face's tolerance. What has no exact CADIR form
 //! and no NURBS form refuses the record with the reason ([`WriteError`]); nothing else is
 //! approximated. An arc of a circle or ellipse starts within its first turn, as CADIR has it: its
 //! parameter is moved by whole turns; on a conic so large that the turn's rounding moves its ends
@@ -48,9 +48,10 @@
 //! form's); its range is its own interval there (the edge's, to a remap's rounding), in the
 //! direction the coedge runs.
 //!
-//! Tolerances: each vertex's and edge's is written. The reader holds a record to its document's
-//! linear tolerance (`cadmpeg_ir::document::CadIr::tolerances`), which the caller sets: a document of one record takes
-//! the record's `tolerance`.
+//! Tolerances: each vertex's and edge's is written. Every face carries at least its record's
+//! body tolerance, and a certified net also carries its deviation bound if larger.
+//! The reader takes a region's tolerance from its faces, so different bodies need not share
+//! the document's linear tolerance.
 //!
 //! Input is hostile: the record is checked first ([`solidcore_record::brep::Brep::validate_built`])
 //! and every index looked up; a refusal leaves the model as it was. The record is one in memory
@@ -742,7 +743,7 @@ impl Writer<'_> {
             loops,
             name: None,
             color: None,
-            tolerance: certified(face),
+            tolerance: face_tolerance(b.tolerance, certified(face)?),
         });
         if let Some(slot) = self.faces.get_mut(f as usize) {
             *slot = Some(id.clone());
@@ -821,16 +822,32 @@ impl Writer<'_> {
     }
 }
 
+/// Keep the body's zone tolerance in CADIR face metadata without losing a larger
+/// certified deviation bound. The reader uses the largest face tolerance in each region.
+fn face_tolerance(body_tolerance: f64, bound: Option<PositiveReal>) -> Option<PositiveReal> {
+    PositiveReal::new(body_tolerance.max(bound.map_or(0.0, |t| t.get())))
+}
+
 /// The deviation a face written as its NURBS form carries: a procedural blend's net is within
 /// its definition's certified bound ε of the definition, which CADIR cannot hold, so ε is the
-/// face's tolerance (CADIR's `Face::tolerance`, the most its geometry is off the face), and so is a
+/// contribution to the face's tolerance, and so is a
 /// screw sweep's bound. An exact round's net is its definition, and every other face is written
-/// exactly: `None`.
-fn certified(face: &solidcore_record::brep::Face) -> Option<PositiveReal> {
-    match &face.surface {
+/// exactly: `None`. An offset sheet states its own bound. An offset of a blend by its definition
+/// stores only the bound of its net against its own offset of the blend's net, not the bound from
+/// the offset surface the kernel derives on read, so CADIR cannot state its deviation and the
+/// write is refused.
+fn certified(face: &solidcore_record::brep::Face) -> Result<Option<PositiveReal>, WriteError> {
+    Ok(match &face.surface {
         solidcore_record::brep::Surface::Blend { definition } => match definition.as_ref() {
             solidcore_record::brep::blend::BlendDefinition::Procedural(d) => {
                 PositiveReal::new(d.bound)
+            }
+            solidcore_record::brep::blend::BlendDefinition::Offset(o) => PositiveReal::new(o.bound),
+            solidcore_record::brep::blend::BlendDefinition::BlendOffset(_) => {
+                return Err(WriteError::Unsupported(
+                    "an offset of a blend by its definition has no deviation CADIR can state"
+                        .to_string(),
+                ));
             }
             solidcore_record::brep::blend::BlendDefinition::ExactRound(_) => None,
         },
@@ -839,7 +856,7 @@ fn certified(face: &solidcore_record::brep::Face) -> Option<PositiveReal> {
             PositiveReal::new(definition.bound)
         }
         _ => None,
-    }
+    })
 }
 
 /// Record edge `edge`'s interval on its named curve (a line, circle or ellipse its NURBS form

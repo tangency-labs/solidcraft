@@ -248,7 +248,10 @@ pub(crate) async fn write_handle(h: &FileSystemFileHandle, bytes: &[u8]) -> Resu
     let w: FileSystemWritableFileStream =
         JsFuture::from(h.create_writable()).await.map_err(err)?.dyn_into().map_err(|_| "no writable stream".to_string())?;
     let result = async {
-        JsFuture::from(w.write_with_u8_array(bytes).map_err(err)?).await.map_err(err)?;
+        // A `&[u8]` reaches JavaScript as a view into wasm memory, and WebKit writes a view's
+        // whole buffer, whatever its offset and length. Hand it a copy that is exactly these bytes.
+        let own = Uint8Array::from(bytes);
+        JsFuture::from(w.write_with_js_u8_array(&own).map_err(err)?).await.map_err(err)?;
         JsFuture::from(w.close()).await.map_err(err)?;
         Ok(())
     }

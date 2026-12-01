@@ -75,8 +75,8 @@ crates/solidcore-step/src/write/topology.rs	BrepWriter::edge_geometry	with_capac
 crates/solidcore-step/src/write/topology.rs	BrepWriter::face	with_capacity	1	proven	Vec::with_capacity(face.loops.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	BrepWriter::face	with_capacity	2	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	BrepWriter::shell	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
-crates/solidcore-step/src/write/topology.rs	brep	with_capacity	1	proven	Vec::with_capacity(solid.voids.len())	the length of a collection already in memory
-crates/solidcore-step/src/write/topology.rs	brep	with_capacity	2	proven	Vec::with_capacity(layout.sheets.len())	the length of a collection already in memory
+crates/solidcore-step/src/write/topology.rs	brep_with_forms	with_capacity	1	proven	Vec::with_capacity(solid.voids.len())	the length of a collection already in memory
+crates/solidcore-step/src/write/topology.rs	brep_with_forms	with_capacity	2	proven	Vec::with_capacity(layout.sheets.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	pcurve	with_capacity	1	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	pcurve	with_capacity	2	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	signed_area	int-rem	1	proven	(i + 1) % n	inside a range 0..n, so n > 0
@@ -389,7 +389,6 @@ crates/solidcore/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg:
 crates/solidcore/src/blend/fillet_standard_solver/p2.rs	LinearCrossSectionFsg::definition_surface	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
 crates/solidcore/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	1	open	insert(index_of_insert, t)	
 crates/solidcore/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	2	open	insert(index_of_insert, vu)	
-crates/solidcore/src/blend/foot_blend.rs	FootBlend::add_span_capped	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore/src/blend/foot_blend.rs	FootBlend::check_stations	int-div	1	proven	div_ceil(breaks.len().saturating_sub(1).max(1))	divisor is max(.., 1) >= 1
 crates/solidcore/src/blend/foot_blend.rs	FootBlend::check_stations	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore/src/blend/foot_blend.rs	FootBlend::feet_series	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
@@ -399,13 +398,20 @@ crates/solidcore/src/blend/foot_blend.rs	FootBlend::segment	int-div	1	proven	div
 crates/solidcore/src/blend/foot_blend.rs	FootBlend::segment	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore/src/blend/foot_blend.rs	FootBlend::segment	windows	2	proven	windows(2)	constant non-zero size
 crates/solidcore/src/blend/foot_blend.rs	FootBlend::side_work	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
+crates/solidcore/src/blend/foot_blend.rs	FootBlend::span_segments	with_capacity	1	proven	Vec::with_capacity(3)	constant capacity
 crates/solidcore/src/blend/foot_blend.rs	FootBlend::strip_cover	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
+crates/solidcore/src/blend/foot_blend.rs	FootRamp::at_share	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
+crates/solidcore/src/blend/foot_blend.rs	FootRamp::station_of	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
+crates/solidcore/src/blend/foot_blend.rs	FootRamp::x	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore/src/blend/foot_blend.rs	strip_face	with_capacity	1	proven	Vec::with_capacity(9)	constant capacity
 crates/solidcore/src/blend/hcr.rs	-	int-div	1	proven	usize::MAX / 2	constant non-zero divisor
 crates/solidcore/src/blend/law_corners.rs	LawCornerPieces::classify	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore/src/blend/law_corners.rs	sphere_zone	with_capacity	1	proven	Vec::with_capacity(9)	constant capacity
 crates/solidcore/src/blend/law_corners.rs	sphere_zone	with_capacity	2	proven	Vec::with_capacity(9)	constant capacity
+crates/solidcore/src/blend/weld_bead.rs	corner_beads	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
 crates/solidcore/src/blend/weld_bead.rs	frame	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore/src/blend/weld_bead.rs	wall_block	int-rem	1	proven	(i + 1) % 4	constant non-zero divisor
+crates/solidcore/src/blend/weld_bead.rs	wall_block	with_capacity	1	proven	Vec::with_capacity(4)	constant capacity
 crates/solidcore/src/boolean/merge/p2.rs	MergeState::merge_added_body	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
 crates/solidcore/src/boolean/merge/p4.rs	classify_edge_faces	step_by	1	proven	step_by(2)	constant non-zero step
 crates/solidcore/src/boolean/topology_intersector/p1.rs	TopologyIntersector::face_face_intersect	Vec::insert	1	open	insert((jj + 1).min(faces2.len()), new_face)	
@@ -632,6 +638,7 @@ crates/solidcore/src/intersect/surface_drop_lib/p1.rs	fix_boundary_curves	int-di
 crates/solidcore/src/intersect/surface_drop_lib/p3.rs	Surface::drop_curve_base_in	Vec::drain	1	proven	drain(..)	full drain(..) has no invalid bounds
 crates/solidcore/src/intersect/surface_drop_lib/p3.rs	Surface::drop_curve_base_in	int-div	1	proven	stack.len() / 5	constant non-zero divisor
 crates/solidcore/src/intersect/surface_intersector/p1.rs	SurfaceIntersector::add_start_point	Vec::insert	1	proven	insert(0, id)	index 0 is never past the end
+crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::collapse_end_runs	with_capacity	1	proven	Vec::with_capacity(n)	n = pnts.len(), already in memory
 crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::flush_curve	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::walk_gap_side	int-rem	1	proven	((tgt + 3) - 1) % 3	constant non-zero divisor
 crates/solidcore/src/intersect/surface_intersector/p2.rs	SurfaceIntersector::walk_gap_side	int-rem	2	proven	((tgt + 3) - 2) % 3	constant non-zero divisor

@@ -783,6 +783,12 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// Where a face the shell opens is tangent to a closed face (a round's tangent edge on the
+    /// open face), the offset edges on the two sides of the step between them do not both end
+    /// on their curves within tolerance: a feature that crosses the tangent edge (a hole or a
+    /// boss) moves an end there, and that end, found where the open face and the round's offset
+    /// meet tangentially, lies off the edge's curve.
+    TangentGapUncertified,
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
@@ -878,6 +884,11 @@ impl std::fmt::Display for OffsetRefusal {
                     "a gap in its offset's loops cannot be bridged within tolerance"
                 )
             }
+            OffsetRefusal::TangentGapUncertified => write!(
+                f,
+                "where it is tangent to an open face, an end of its offset edge lies off the edge's \
+                 curve by more than tolerance"
+            ),
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"

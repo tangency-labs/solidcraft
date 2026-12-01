@@ -1,4 +1,8 @@
 {
+  "policy.set_by_organization": "Set by your organization",
+  "prefs.accent": "Accent",
+  "prefs.accent_locked": "This theme keeps its own accent",
+  "prefs.accent_theme": "Theme's own",
   "prefs.anti_aliasing_amd_dx12": "Anti-aliasing uses 1× because the startup check drew nothing with multisampling and passed at 1×. You can choose another setting above; restart to apply it if the check passes.",
   "prefs.appearance.colour_vision_help": "Changes the colors that carry a meaning: sketch states, axes, bends, analyses and icons.",
   "prefs.appearance.interface_scale": "Interface scale",
@@ -252,5 +256,12 @@
   "prefs.windows_smooth_window_drag_help": "While you drag the window by its title bar, SolidCraft draws nothing and the window follows the pointer smoothly. Animations and progress pause until you let go. Off: SolidCraft keeps drawing during the drag, and the window can move unevenly.",
   "prefs.zoom_stop_at_model": "Stop zoom at the model",
   "prefs.zoom_stop_at_model_tip": "The 3D mouse and device app zoom toward the surface in the middle of the view; drag-zoom holds the point where the drag began. Off: zoom can pass through the model. Wheel and pinch use Zoom to the cursor separately",
-  "prefs.zoom_toward_cursor": "Zoom, toward the cursor"
+  "prefs.zoom_toward_cursor": "Zoom, toward the cursor",
+  "ui.colour_vision": "Color vision",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Mode",
+  "ui.colour_vision_off": "Off",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Theme"
 }
