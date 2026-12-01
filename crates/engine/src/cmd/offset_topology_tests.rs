@@ -224,6 +224,8 @@ fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
         (b, sk.points[b].id.clone(), sk.points[b].pos)
     };
     let (_, id, at) = corner(&session);
+    let curve_ids = |session: &Session| session.model.state().sketch(sketch).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    let before = curve_ids(&session);
     let line = run(&mut session, "sketch.line", json!({"points":[format!("{first}.end"),[60,-60]]}))["curves"][0].as_str().unwrap().to_string();
     // By the point's id, as a centre too, and as a second curve at the same corner.
     run(&mut session, "sketch.circle.center", json!({"center":id,"radius":2}));
@@ -237,6 +239,8 @@ fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
     run(&mut session, "sketch.blend_curve", json!({"a":id,"b":other}));
     run(&mut session, "sketch.construction_line", json!({"at":id,"through":[100,-90]}));
     run(&mut session, "sketch.construction_line.horizontal", json!({"at":id}));
+    let drawn: Vec<String> = curve_ids(&session).into_iter().filter(|id| !before.contains(id)).collect();
+    assert!(drawn.len() >= 10 && drawn.contains(&line), "{drawn:?}");
     run(&mut session, "sketch.finish", json!({}));
     run(&mut session, "sketch.edit", json!({"sketch":sketch}));
     run(&mut session, "sketch.line", json!({"points":[[80,80],[90,90]]}));
@@ -245,9 +249,23 @@ fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
         let state = session.model.state();
         let sk = &state.sketch(sketch).unwrap().sketch;
         sk.validate_offset_topologies().unwrap();
-        let solidcraft_sketch::CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&line).unwrap()].kind else { panic!("a line") };
-        assert_ne!(a, n);
-        assert!(sk.points[a].pos.dist(at) < 1e-7, "{:?} is not at the corner {at:?}", sk.points[a].pos);
+        // The points coincident with the corner are at it, and every curve drawn there has one.
+        let own: Vec<usize> = sk
+            .constraints
+            .iter()
+            .filter_map(|c| match c.kind {
+                solidcraft_sketch::ConstraintKind::Coincident { p, q } if p == n => Some(q),
+                solidcraft_sketch::ConstraintKind::Coincident { p, q } if q == n => Some(p),
+                _ => None,
+            })
+            .collect();
+        for &q in &own {
+            assert!(sk.points[q].pos.dist(at) < 1e-7, "{:?} is not at the corner {at:?}", sk.points[q].pos);
+        }
+        for id in &drawn {
+            let curve = &sk.curves[sk.curve_index(id).unwrap()];
+            assert!(own.iter().any(|&q| curve.kind.uses(q)), "{id} ({:?}) does not follow the corner", curve.kind);
+        }
         assert!(sk.curves.iter().filter(|c| c.kind.uses(n)).all(|c| offset["curves"].as_array().unwrap().iter().any(|id| id == c.id.as_str())));
     };
     tied(&session);
