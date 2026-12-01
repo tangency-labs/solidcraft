@@ -3,6 +3,7 @@
 //! after the bead feature and its centreline (#7990).
 
 use solidcore_record::Vec2;
+use solidcraft_derive::json;
 
 use super::*;
 

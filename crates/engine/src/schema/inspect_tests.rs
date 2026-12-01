@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use super::{
@@ -712,6 +713,44 @@ fn document_inspect_gives_a_short_timeline_and_body_names_when_asked() {
         let e = off.execute("document.inspect", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains(want), "{p}: {e}");
     }
+}
+
+#[test]
+fn document_inspect_lists_timeline_folders_and_their_direct_members() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let initial = run(&mut s, "document.inspect", json!({"bodies": false}));
+    assert_eq!(initial["timeline_folders"], json!([]));
+
+    run(&mut s, "solid.box", json!({"name": "Box", "length": 10, "width": 10, "height": 10}));
+    let feature = s.doc.features[0].id;
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    let hinge = run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Hinge"}));
+    let joint = hinge["joint"].as_u64().unwrap();
+    let parent = run(&mut s, "timeline.group", json!({"name": "Parent"}))["group"].as_u64().unwrap();
+    let child = run(&mut s, "timeline.group", json!({"name": "Features", "features": [feature], "parent": parent}))["group"].as_u64().unwrap();
+    let empty = run(&mut s, "timeline.group", json!({"name": "Empty"}))["group"].as_u64().unwrap();
+    let joint_folder = run(&mut s, "timeline.group", json!({"name": "Joints", "joints": [joint]}))["group"].as_u64().unwrap();
+    let expected = [
+        json!({"id": parent, "name": "Parent", "parent": null, "features": [], "joints": []}),
+        json!({"id": child, "name": "Features", "parent": parent, "features": [feature], "joints": []}),
+        json!({"id": empty, "name": "Empty", "parent": null, "features": [], "joints": []}),
+        json!({"id": joint_folder, "name": "Joints", "parent": null, "features": [], "joints": [joint]}),
+    ];
+
+    for params in [json!({"bodies": false}), json!({"timeline": "summary", "bodies": false})] {
+        let reply = run(&mut s, "document.inspect", params);
+        matches::<DocumentInspectResult>("document.inspect", &reply, false);
+        let folders = reply["timeline_folders"].as_array().unwrap();
+        assert_eq!(folders.len(), expected.len(), "{reply}");
+        for folder in &expected {
+            assert!(folders.contains(folder), "{folder} missing from {reply}");
+        }
+        assert!(reply["timeline"].as_array().unwrap().iter().any(|row| row["id"] == feature), "{reply}");
+    }
+
+    let reply = run(&mut s, "document.inspect", json!({"timeline": false, "bodies": false}));
+    matches::<DocumentInspectResult>("document.inspect", &reply, false);
+    assert!(reply.get("timeline_folders").is_none(), "{reply}");
 }
 
 /// #16740: `document.revision` answers the design's id and the revision its contents were last

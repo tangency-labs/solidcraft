@@ -5,6 +5,13 @@ lists it) or modelled (the groove between the teeth cut into the body along a he
 screw sweep). A tapped `solid.hole` carries the same thread in its wall. This page says what a
 thread is, where its numbers come from, and how its extent, runout and tip are decided.
 
+Scaling a threaded body with `solid.scale` drops the thread records of the bodies it scales and
+warns whenever the scale moves or resizes the thread beyond the identity tolerance (a factor of 1,
+or one within about 1e-12 of 1 about a point on the thread, changes nothing and keeps the
+record), since a scaled thread is no longer a standard thread; bodies it does not scale keep
+theirs. A design saved before this change keeps the records through its
+Scale features, as it did when it was saved.
+
 ## One model: the thread service
 
 Every thread in a design is read by one service: the kernel's thread catalogue (solidcore's

@@ -492,7 +492,6 @@ impl Menu {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn show<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
         Self::show_frame(ui, Self::frame(), |ui| {
             ui.set_width((width - Tokens::get().space_6 * 2.0 - 2.0).max(0.0));

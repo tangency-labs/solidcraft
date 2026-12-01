@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, OffsetEdges, Operation, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide,
-    ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftTip, OffsetEdges, Operation, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail,
+    ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -135,7 +135,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "operation?, touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
-        "sections: [{sketch, profiles?} | {sketch, point: id} (an apex) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
+        "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
@@ -317,7 +317,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
-            "plane: XY|XZ|YZ|construction plane name or id|{origin, normal}|{origin, x_dir, y_dir} (origin coordinates may be length expressions; the mirror follows them, or a construction plane)",
+            "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin)",
         )),
     CommandSpec::new("solid.hole", "Hole", hole).begins_edit()
         .at("SOLID", "CREATE")
@@ -2431,7 +2431,7 @@ fn prim_box(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(c)) => (c, true),
         _ => (point_expr(Vec3::ZERO), false),
     };
-    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred })
+    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred, turn: None })
 }
 
 fn prim_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3859,7 +3859,14 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
 /// (the root, say) would otherwise build local geometry about a world plane or axis.
 /// `kind` is in the world, or in the active component's frame when `frames` mapped it. Features
 /// of two components are refused.
-fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, features: &[solidcraft_doc::FeatureId], cmd: &str) -> Result<Value> {
+fn add_copy_of_features(
+    s: &mut Session,
+    p: &Value,
+    mut kind: FeatureKind,
+    features: &[solidcraft_doc::FeatureId],
+    cmd: &str,
+    captured_plane: bool,
+) -> Result<Value> {
     let mut owners: Vec<u64> = features.iter().filter_map(|f| s.doc.feature(f.0)).map(|f| f.component).collect();
     owners.sort_unstable();
     owners.dedup();
@@ -3867,33 +3874,44 @@ fn add_copy_of_features(s: &mut Session, p: &Value, mut kind: FeatureKind, featu
         [] => s.active_component,
         [one] => *one,
         // Features of several components keep the replay's own mapping, as before.
-        _ => return add_feature(s, p, kind),
+        _ => return add_feature_in(s, p, kind, !captured_plane),
     };
     if !crate::frames::placed(s) {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     if owner == s.active_component {
         // Authored in the active component's frame, where `frames` leaves a named plane as it is.
         let target = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
         mirror_plane_into(s, &mut kind, &target);
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     // Only features that make bodies of their own are copied in their component's frame. A join,
     // cut or round acts on bodies that may belong to other components, which replay maps itself.
     let own_bodies = features.iter().all(|f| s.model.state().bodies.iter().any(|b| b.feature == f.0));
     if !own_bodies {
-        return add_feature(s, p, kind);
+        return add_feature_in(s, p, kind, !captured_plane);
     }
     let owner_frame = s.placed_document().component_transform(owner);
     let to_owner = solidcraft_doc::mat_inverse(&owner_frame)
         .ok_or_else(|| bad(cmd, "the component holding the features to copy is in a singular frame, so the copy cannot be placed"))?;
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
-    kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
-    mirror_plane_into(s, &mut kind, &owner_frame);
+    if !captured_plane {
+        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+        mirror_plane_into(s, &mut kind, &owner_frame);
+    }
     let saved = (s.active_component, s.active_occurrence_path.take());
     s.active_component = owner;
-    let reply = add_feature_in(s, p, kind, false);
+    // A face attachment carries its author occurrence path as well as its
+    // plane. Recapture in the new owner rather than just moving the plane.
+    let reply = (|| {
+        if captured_plane && let FeatureKind::Mirror { plane, .. } = &mut kind {
+            let pick = p.get("plane").ok_or_else(|| bad(cmd, "missing mirror face"))?;
+            *plane = super::sketch::face::capture(s, pick, cmd)?;
+            super::sketch::face::capture_positions(s, plane)?;
+        }
+        add_feature_in(s, p, kind, false)
+    })();
     (s.active_component, s.active_occurrence_path) = saved;
     reply
 }
@@ -3946,7 +3964,7 @@ fn finish_pattern(
             occurrences: Vec::new(),
             join,
         };
-        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern")?;
+        let mut reply = add_copy_of_features(s, p, kind, &sources, "pattern", false)?;
         if let Some(template) = body_name_template {
             reply["body_name_template"] = json!(template);
         }
@@ -4338,6 +4356,14 @@ fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {
     finish_pattern(s, p, features, pattern, bodies)
 }
 
+/// Read the same plane in Mirror execution and its read-only body-contact preview.
+fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
+    match p.get("plane").filter(|value| value.get("face").is_some()) {
+        Some(face) => super::sketch::face::capture(s, face, cmd),
+        None => plane_param(s, p.get("plane"), cmd),
+    }
+}
+
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.mirror";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -4346,16 +4372,20 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`placements` requires `bodies`"));
     }
     let features = if bodies.is_empty() { source_features(s, p, cmd)? } else { Vec::new() };
-    let plane = plane_param(s, p.get("plane"), cmd)?;
+    let picked_face = p.get("plane").filter(|value| value.get("face").is_some());
+    let plane = mirror_plane(s, p, cmd)?;
     let combine = bool_(p, "combine").unwrap_or(false);
     let ResolvedBodies { bodies, placements, warning } = if explicit_placements.is_empty() {
         placed_bodies(s, bodies, cmd)?
     } else {
         resolve_explicit_placements(s, bodies, explicit_placements, cmd)?
     };
+    if picked_face.is_some() {
+        super::sketch::face::capture_positions(s, &plane)?;
+    }
     let sources = features.clone();
     let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
-    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd)?;
+    let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
         copies_keep_looks(s, &reply, &bodies)?;
@@ -4457,7 +4487,7 @@ impl Session {
         if sources.is_empty() {
             return Ok(None);
         }
-        let plane = plane_param(self, p.get("plane"), cmd)?;
+        let plane = mirror_plane(self, p, cmd)?;
         let state = self.model.state();
         let (vals, _) = self.doc.param_values();
         let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
@@ -5014,7 +5044,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let direction = match p.get("direction").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => {
-                let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
+                let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
                 if !(d.len() > 1e-12) {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }
@@ -6417,6 +6447,16 @@ pub(crate) fn rail_fit_form(v: &Value) -> std::result::Result<RailFit, &'static 
     }
 }
 
+/// A point section's `tip` as given (not `null`): pointed or tangent, in any case. The error is
+/// the message without the command's name.
+fn loft_tip_form(v: &Value) -> std::result::Result<LoftTip, &'static str> {
+    match v {
+        Value::String(t) if t.eq_ignore_ascii_case("pointed") => Ok(LoftTip::Pointed),
+        Value::String(t) if t.eq_ignore_ascii_case("tangent") => Ok(LoftTip::Tangent),
+        _ => Err("`sections[].tip` must be pointed or tangent"),
+    }
+}
+
 fn loft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.loft";
     let list = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must be a list"))?;
@@ -6451,10 +6491,14 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             s.active_sketch = None;
             s.sketching_view = None;
+            if sec.get("tip").is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, "`tip` goes with a section's `point`"));
+            }
             sections.push(solidcraft_doc::LoftSection {
                 sketch: SketchId(sketch),
                 profiles: ProfileSel::Points { points: vec![inside] },
                 point: None,
+                tip: LoftTip::Pointed,
             });
             continue;
         }
@@ -6465,16 +6509,32 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             if !st.sketch(sketch).is_some_and(|ss| ss.sketch.points.iter().any(|q| q.id == pt)) {
                 return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
             }
+            let tip = match sec.get("tip") {
+                None | Some(Value::Null) => LoftTip::Pointed,
+                Some(v) => loft_tip_form(v).map_err(|e| bad(cmd, e))?,
+            };
             sections.push(solidcraft_doc::LoftSection {
                 sketch: SketchId(sketch),
                 profiles: solidcraft_doc::ProfileSel::All,
                 point: Some(pt.to_string()),
+                tip,
             });
             continue;
         }
-        sections.push(solidcraft_doc::LoftSection { sketch: SketchId(sketch), profiles: profiles_or_default(s, sec, sketch, cmd)?, point: None });
+        if sec.get("tip").is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, "`tip` goes with a section's `point`"));
+        }
+        sections.push(solidcraft_doc::LoftSection {
+            sketch: SketchId(sketch),
+            profiles: profiles_or_default(s, sec, sketch, cmd)?,
+            point: None,
+            tip: LoftTip::Pointed,
+        });
     }
     let (rails, rail_fit) = guide_rails(s, p, cmd, "loft", None)?;
+    if !rails.is_empty() && sections.iter().any(|sec| sec.tip == LoftTip::Tangent) {
+        return Err(bad(cmd, "not supported yet: a tangent `tip` on a loft that follows `rails`"));
+    }
     let operation = operation(p, cmd)?;
     let sketches: Vec<u64> = sections.iter().map(|sec| sec.sketch.0).collect();
     let mut targets = face_join_targets(s, p, operation, &sketches, cmd)?;
@@ -6867,7 +6927,18 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
         Some(v) => Some(solidcraft_doc::ScaleAbout::Pick { at: super::construct::geo(s, Some(v), cmd, "about")? }),
     };
-    add_feature(s, p, FeatureKind::Scale { bodies: bodies.into_iter().map(BodyName).collect(), origin: Position(origin), about, factor, factors })
+    add_feature(
+        s,
+        p,
+        FeatureKind::Scale {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            origin: Position(origin),
+            about,
+            factor,
+            factors,
+            keeps_thread_records: false,
+        },
+    )
 }
 
 fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {

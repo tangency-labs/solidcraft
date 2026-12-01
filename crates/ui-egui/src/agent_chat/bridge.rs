@@ -471,7 +471,7 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
 
 /// Put `text` in the conversation as `plan` says, as the person's own message would go, but with
 /// nothing of the message box: no picks, no selection, no files. The place of its item.
-fn place(chat: &mut AgentChat, session: &Session, plan: &Plan, text: String) -> Option<usize> {
+fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan: &Plan, text: String) -> Option<usize> {
     if matches!(plan, Plan::Pending) {
         chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new() });
         return None;
@@ -480,7 +480,7 @@ fn place(chat: &mut AgentChat, session: &Session, plan: &Plan, text: String) -> 
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
     if matches!(plan, Plan::Start) {
-        start_turn_with_on(chat, session, text, false, at, Vec::new(), None, None);
+        start_turn_with_on(chat, session, target_tab, text, false, at, Vec::new(), None, None);
     } else {
         chat.queued = Some((text, false, at, Vec::new()));
     }
@@ -568,7 +568,8 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
         Plan::Connect => "connecting",
     };
     let connect = matches!(planned, Plan::Connect);
-    let at = with_chat(app, tab, |chat, session| place(chat, session, &planned, prompt)).ok_or_else(gone)?;
+    let target_tab = tab.active.then_some(tab.tab_id);
+    let at = with_chat(app, tab, |chat, session| place(chat, session, target_tab, &planned, prompt)).ok_or_else(gone)?;
     if connect {
         if tab.active {
             connect_active(app, ctx);
@@ -732,8 +733,11 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         }
         decline_all(app, "the chat was reset");
         end_turn(app);
-        if !shared {
-            app.chat_jobs.cancel_all();
+        app.chat_jobs.cancel_all();
+        if shared {
+            for slot in app.docs.background_mut() {
+                slot.jobs.chat_jobs.cancel_all();
+            }
         }
         clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
     } else {

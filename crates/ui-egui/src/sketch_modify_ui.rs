@@ -1292,6 +1292,54 @@ fn picked_point(session: &solidcraft_engine::Session, inputs: &[SelInput], i: us
     items(inputs, i).first().and_then(|sel| point_id(session, sel)).map(str::to_string)
 }
 
+/// Tab and Shift+Tab in sketch Mirror, with no box holding the keyboard, make the next or
+/// previous pick field the active one (#24829): the curves and then the line are picked from the
+/// viewport without a click into the window. Runs before layout, so egui does not first hand the
+/// keyboard to the window's first button.
+pub(crate) fn tab_between_picks(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Mirror)) && d.inputs.len() > 1) else {
+        return;
+    };
+    if ctx.memory(|m| m.focused().is_some()) || ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    // Shift+Tab first: a plain Tab pattern also matches a press with Shift held.
+    let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
+    if !back && !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+        return;
+    }
+    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    let last = d.inputs.len().saturating_sub(1);
+    let at = d.active.min(last);
+    let to = if back {
+        at.checked_sub(1).unwrap_or(last)
+    } else if at >= last {
+        0
+    } else {
+        at.saturating_add(1)
+    };
+    activate_pick(d, to);
+}
+
+/// Enter in sketch Mirror with the curves picked and the line still empty goes on to the line
+/// field (#24829) instead of refusing with "Select the mirror line". Returns whether it did.
+pub(crate) fn enter_moves_on(app: &SolveApp, d: &mut Dialog) -> bool {
+    if !matches!(d.kind, Kind::SketchModify(Mod::Mirror)) || d.active_input().is_none_or(|i| i.items.is_empty()) {
+        return false;
+    }
+    let next = d.inputs.iter().enumerate().skip(d.active.saturating_add(1)).find(|(_, i)| i.items.is_empty()).map(|(n, _)| n);
+    let Some(next) = next.filter(|_| crate::dialogs::apply_commands(app, d).is_err()) else { return false };
+    activate_pick(d, next);
+    true
+}
+
+fn activate_pick(d: &mut Dialog, i: usize) {
+    d.active = i;
+    d.awaiting_pick = true;
+    d.pick_refused = None;
+    d.error = None;
+}
+
 /// The command a sketch modify dialog makes. Scale, Move, and patterns send evaluated
 /// numbers, except circular Quantity, which keeps its authored expression. Offset and Fillet
 /// retain expressions in persistent driving dimensions.

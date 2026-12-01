@@ -702,6 +702,36 @@ fn transform_face_ring_drags_restore_expressions_and_compose_about_world_axes() 
 }
 
 #[test]
+fn transform_face_ring_snaps_write_whole_degrees() {
+    use crate::dialogs::transform_face::drag;
+    use crate::gizmo::{Change, Drag, Handle};
+
+    let mut app = app_with(json!([{"command":"solid.box","params":{"length":10,"width":10,"height":10}}]));
+    app.session.selection = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    app.start("solid.transform_face");
+    let mut d = app.dialog.take().unwrap();
+    // The ring snaps in 5° steps held in radians; 3 and 6 steps do not convert back exactly.
+    let ring = |d: &mut Dialog, axis, steps: f64| {
+        let change = Change::Rotate { axis, angle: steps * 5f64.to_radians() };
+        drag(&app, d, Drag { handle: Handle::Ring(axis), change, started: true, done: true });
+    };
+    let written = |d: &Dialog| apply_commands(&app, d).unwrap().remove(0).1["angle"].clone();
+    for (steps, expected) in [(3.0, "15 deg"), (6.0, "30 deg")] {
+        let Kind::TransformFace { angle, .. } = &mut d.kind else { panic!("expected face form") };
+        *angle = "0 deg".into();
+        ring(&mut d, 0, steps);
+        assert_eq!(written(&d), expected);
+    }
+    // A turn about another world axis composes into a custom axis; its angle is rounded too.
+    ring(&mut d, 1, 6.0);
+    let text = written(&d);
+    let degrees = text.as_str().and_then(|t| t.strip_suffix(" deg")).unwrap_or_else(|| panic!("an angle in degrees: {text}"));
+    assert!(degrees.split_once('.').map_or(0, |(_, f)| f.len()) <= 4, "{text}");
+    let Kind::TransformFace { axis, .. } = &d.kind else { panic!("expected face form") };
+    assert_eq!(*axis, 3, "the turn composes into a custom axis");
+}
+
+#[test]
 fn transform_face_pick_pivot_on_corner_middle_and_face_center() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
@@ -6340,6 +6370,46 @@ fn move_features_to_component_takes_the_selected_features() {
     app.start("component.move_features");
     assert_eq!(component_of(&app, boxed), part, "the selected feature moves");
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
+}
+
+/// Vertex Chamfer started from the ribbon cuts the selected corners; with no vertex selected it
+/// says what to select instead of the command's "`vertices` must be a list of 1...1000 points"
+/// (#24590).
+#[test]
+fn vertex_chamfer_takes_the_selected_vertices() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"V"}}
+    ]));
+    let count = |app: &crate::SolveApp| app.session.doc.features.len();
+    let features = count(&app);
+
+    app.session.selection.clear();
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("Select one or more corner vertices"), "{status}");
+    assert!(!status.contains("must be a list"), "{status}");
+    assert_eq!(count(&app), features, "nothing is added");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
+    app.start("solid.vertex_chamfer");
+    assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
+
+    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
+    // silently filtering or truncating.
+    app.session.selection = vec![
+        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
+        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
+    ];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("one body"), "{status}");
+    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("1000"), "{status}");
+    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
 }
 
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not

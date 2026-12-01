@@ -2,8 +2,9 @@
 //! axis becomes one linked construction line on it, shared by every constraint on that axis,
 //! reported in `created`, and left out of profiles. A real curve with that id wins.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::{Vec2, Vec3};
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{CurveKind, LinkSource, Sketch};
 

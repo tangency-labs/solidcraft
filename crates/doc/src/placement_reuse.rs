@@ -108,7 +108,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
     match &f.kind {
         // A cylinder placed by reference edges follows the body it stands on.
         FeatureKind::Cylinder { references, .. } if !references.is_empty() => false,
-        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation: Operation::NewBody, centred: _ }
+        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation: Operation::NewBody, centred: _, turn: _ }
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
@@ -361,7 +361,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && sketch.wire_constraints.iter().all(|c| c.kind.model_plane().is_none())
                 && local_plane(plane, 0)
         }
-        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _ }
+        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation }
         | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation } => {
@@ -562,7 +562,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _ } => {
+        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
             no_attachments(f)
                 && matches!(about, None | Some(ScaleAbout::Centre))
                 && !bodies.is_empty()
@@ -810,6 +810,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         notes: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Display only: where a plugin's canvas is drawn shapes nothing.
+        plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.
         container_generator: _,
         // Weld graphics do not feed feature evaluation.

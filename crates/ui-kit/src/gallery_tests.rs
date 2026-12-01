@@ -2664,6 +2664,7 @@ fn gallery_covers_every_inline_element() {
                         | "scrub_text"
                         | "scrubbed"
                         | "selection_ink"
+                        | "gradient_strip"
                 ) {
                     assert!(names.contains(name.as_str()), "{file}: {name} needs a gallery entry");
                 }
