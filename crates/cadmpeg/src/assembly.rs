@@ -16,6 +16,8 @@ use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, Prot
 use cadmpeg_ir::transform::Transform;
 use solidcraft_kernel::{IMPORT_MAX_BODIES, IMPORT_MAX_DEPTH, IMPORT_MAX_VISITS, RecordBody, StepNode};
 
+use crate::validation::Origin;
+
 type M4 = [[f64; 4]; 4];
 
 const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -36,7 +38,7 @@ pub(crate) fn placed(
     read: Vec<Unplaced>,
     layers: &crate::records::HiddenLayers,
     warnings: &mut Vec<String>,
-) -> (Vec<RecordBody>, Vec<StepNode>, Vec<String>) {
+) -> (Vec<RecordBody>, Vec<StepNode>, Vec<Origin>) {
     let mut walk = Walk {
         definitions: ir.model.product_definitions.iter().map(|d| (d.id.as_str(), d)).collect(),
         children: HashMap::new(),
@@ -90,7 +92,7 @@ pub(crate) fn placed(
             }
             node.bodies.push(walk.bodies.len());
             walk.bodies.push(RecordBody { path: vec![product.to_string()], ..u.record.clone() });
-            walk.origins.push(u.body.clone());
+            walk.origins.push(Origin { body: u.body.clone(), world: IDENTITY });
         }
         tree.push(node);
     }
@@ -128,8 +130,8 @@ struct Walk<'a, 'w> {
     by_body: HashMap<&'a str, Vec<usize>>,
     read: &'a [Unplaced],
     bodies: Vec<RecordBody>,
-    /// Where each of `bodies` came from: its neutral-model body.
-    origins: Vec<String>,
+    /// Where each of `bodies` came from: its neutral-model body and its occurrence's placement.
+    origins: Vec<Origin>,
     /// What the file's hidden layers hide.
     layers: &'a crate::records::HiddenLayers,
     /// The read bodies some occurrence placed, each with the body its first placement is: later
@@ -239,7 +241,7 @@ impl Walk<'_, '_> {
                             ..part
                         };
                         self.bodies.push(placed);
-                        self.origins.push(u.body.clone());
+                        self.origins.push(Origin { body: u.body.clone(), world });
                     }
                 }
             }

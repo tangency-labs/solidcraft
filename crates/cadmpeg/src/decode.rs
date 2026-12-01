@@ -68,29 +68,30 @@ pub(crate) fn contents_format(bytes: &[u8]) -> Option<Format> {
     Format::of_codec(codec.id().as_str())
 }
 
-/// Decode `bytes` (a file called `name`, extension `ext`) as `format`, with the codec cadmpeg
-/// detects from the bytes, else the one the extension names, under the caps for `limit`. Refused
-/// when that codec is not `format`'s.
-pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], format: Format, limit: u64) -> Result<DecodeResult, ExchangeError> {
+/// Decode `bytes` (a file called `name`, extension `ext`) with the codec cadmpeg detects from the
+/// bytes, else the one the extension names, if it is one of `accepted` (cadmpeg codec ids), under
+/// the caps for `limit`. Returns the codec id and the decoded model, the whole of it.
+pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], limit: u64) -> Result<(String, DecodeResult), ExchangeError> {
     let policy = policy(limit);
     let catalog = InputCatalog::with_builtins();
     let codec = detect(&catalog, &policy, ext, bytes)
         .map_err(|e| ExchangeError::Unreadable(format!("{name}: {e}")))?
         .ok_or_else(|| ExchangeError::WrongFormat(format!("{name}: unrecognised file contents")))?;
     let id = codec.id().as_str().to_string();
-    if id != format.codec() {
-        let theirs = Format::of_codec(&id).map_or(id.as_str(), |f| f.info().name);
-        return Err(ExchangeError::WrongFormat(format!("{name}: the contents are a {theirs} file, not {}", format.info().name)));
+    if !accepted.contains(&id.as_str()) {
+        return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
-    // Decode in memory under the caps, the whole model: the records read the bodies.
+    // Decode in memory under the caps, the whole model: the records read the bodies, and a
+    // FreeCAD history rebuild reads the design too.
     let options = DecodeOptions { depth: DecodeDepth::Full, policy };
-    codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
+    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
         ExchangeError::Unreadable(match e {
             DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
             other => format!("{name}: {other}"),
         })
-    })
+    })?;
+    Ok((id, decoded))
 }
 
 /// Mark hidden what FreeCAD shows only through its body: the shapes of the features inside a

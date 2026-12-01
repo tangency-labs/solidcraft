@@ -3,7 +3,64 @@
 //! CADIR), placed in the file's product structure ([`crate::assembly`]), with the file's colours
 //! and hidden layers, and each body that could not be read named with the reason.
 
-use crate::{Refused, assembly};
+use cadmpeg_ir::document::CadIr;
+use cadmpeg_ir::report::decode::DecodeReport;
+
+use crate::validation::Origin;
+use crate::{ExchangeError, Refused, assembly, decode};
+
+/// What [`records_of`] returns: the records, the decoder's warnings and the bodies refused.
+pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>);
+
+/// A model cadmpeg's codec `codec` decoded from `bytes` (the contents of file `name`), read into
+/// records written by the program `system` names, with what cadmpeg could not bring over: the
+/// body members FreeCAD shows only through its body hidden, the model validated, its bodies traced
+/// ([`traced_records`], with `colours` and `shown`), and the figures the file states for its parts
+/// checked against them ([`crate::validation::check`]). `limit` is the size limit the decode caps
+/// were scaled with.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn records_of(
+    name: &str,
+    codec: &str,
+    mut ir: CadIr,
+    report: &DecodeReport,
+    bytes: &[u8],
+    limit: u64,
+    system: &dyn Fn(&CadIr) -> String,
+    colours: bool,
+    shown: bool,
+) -> Result<Read, ExchangeError> {
+    decode::hide_body_members(&mut ir);
+    if !report.geometry_transferred() {
+        return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
+    }
+    let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
+    decode::validated(name, codec, &mut ir, bytes, limit, &mut warnings).map_err(ExchangeError::Unreadable)?;
+
+    let product = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let system = system(&ir);
+    let (mut records, origins, mut refused) = traced_records(&ir, &product, &system, colours, shown);
+    if records.bodies.is_empty() {
+        let why = records.warnings.first().map(|w| format!(" ({w})")).unwrap_or_default();
+        return Err(ExchangeError::NothingToImport(format!("{name}: this {codec} file has no solids that can be imported{why}")));
+    }
+    if shown {
+        records = meshes_for_refused(&ir, records, &origins, &mut refused);
+    }
+    // The file's own figures for its parts, checked against the bodies (built once: the
+    // design's evaluation finds them in the recent imports). A part that differs is a warning
+    // about the file kept with its records, so the import's report (the History tooltip, the
+    // status line, Copy Warning Message) has it, as SolidCraft's reader reports the file.
+    if !ir.model.declared_measures.is_empty()
+        && let Ok(imp) = solidcraft_kernel::records_import_shared(&records)
+    {
+        let notes = crate::validation::check(&ir, &records, &origins, &imp);
+        if !notes.is_empty() {
+            records = solidcraft_kernel::records_noted(records, &imp, notes).map_err(|e| ExchangeError::Unreadable(e.to_string()))?.0;
+        }
+    }
+    Ok((records, warnings, refused))
+}
 
 /// `ir`'s bodies as an import kept as records, written by `system`: each body region assembled
 /// into a record by [`solidcraft_kernel::read_cadir`], its pcurves without a closed form made as a STEP import's
@@ -14,15 +71,16 @@ use crate::{Refused, assembly};
 /// `product`. With `colours`, each body takes the colours the file gives it and its faces
 /// ([`Looks::paint_of`]). What could not be read (and what was repaired on the way) is in the
 /// warnings, each naming its body; with `shown`, a body whose B-rep cannot be read comes in as the
-/// mesh the file shows it with, where it has one. Also returns the neutral-model body each record
-/// body came from, and the bodies whose B-rep was not read, with the reason.
+/// mesh the file shows it with, where it has one. Also returns where each record body came from
+/// ([`Origin`]), for checking the file's own figures ([`crate::validation::check`]), and the bodies
+/// whose B-rep was not read, with the reason.
 pub(crate) fn traced_records(
-    ir: &cadmpeg_ir::document::CadIr,
+    ir: &CadIr,
     product: &str,
     system: &str,
     colours: bool,
     shown: bool,
-) -> (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>) {
+) -> (solidcraft_kernel::ImportRecords, Vec<Origin>, Vec<Refused>) {
     use solidcraft_kernel::{ImportRecords, RecordBody, StepNode};
     let _span = solidcraft_profile::span("import", "cadir.records");
     let read = solidcraft_kernel::read_cadir(ir);
@@ -143,7 +201,7 @@ pub(crate) fn traced_records(
     }
     let (bodies, tree, origins) = if ir.model.occurrences.is_empty() {
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let origins = unplaced.iter().map(|u| u.body.clone()).collect();
+        let origins = unplaced.iter().map(|u| Origin { body: u.body.clone(), world: identity }).collect();
         let bodies: Vec<RecordBody> = unplaced.into_iter().map(|u| u.record).collect();
         let tree = vec![StepNode {
             name: product.to_string(),
@@ -167,9 +225,9 @@ pub(crate) fn traced_records(
 /// record and its mesh is not read. `origins` says which neutral-model body each record is; each
 /// body replaced is added to `refused`.
 pub(crate) fn meshes_for_refused(
-    ir: &cadmpeg_ir::document::CadIr,
+    ir: &CadIr,
     mut records: solidcraft_kernel::ImportRecords,
-    origins: &[String],
+    origins: &[Origin],
     refused_bodies: &mut Vec<Refused>,
 ) -> solidcraft_kernel::ImportRecords {
     let Ok(imp) = solidcraft_kernel::records_import_shared(&records) else { return records };
@@ -186,7 +244,7 @@ pub(crate) fn meshes_for_refused(
         if r.copy_of.is_some() || r.brep.is_none() {
             continue;
         }
-        let Some(t) = ir.model.tessellations.iter().find(|t| t.body.as_ref().is_some_and(|b| b.as_str() == origin)) else { continue };
+        let Some(t) = ir.model.tessellations.iter().find(|t| t.body.as_ref().is_some_and(|b| b.as_str() == origin.body)) else { continue };
         let triangles = t.triangles();
         if triangles.is_empty() {
             continue;
@@ -198,8 +256,8 @@ pub(crate) fn meshes_for_refused(
         r.sheet = false;
         r.paint = r.paint.take().map(|p| solidcraft_kernel::Paint { faces: Vec::new(), ..p });
         records.warnings.push(format!("{why}; it came in as the mesh the file shows it with"));
-        let body = ir.model.bodies.iter().find(|b| b.id.as_str() == origin).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty());
-        refused_bodies.push(Refused { body: body.unwrap_or_else(|| origin.clone()), reason: why, as_mesh: true });
+        let body = ir.model.bodies.iter().find(|b| b.id.as_str() == origin.body).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty());
+        refused_bodies.push(Refused { body: body.unwrap_or_else(|| origin.body.clone()), reason: why, as_mesh: true });
         changed = true;
     }
     if changed {
@@ -219,7 +277,7 @@ pub(crate) struct HiddenLayers {
 }
 
 impl HiddenLayers {
-    pub(crate) fn of(ir: &cadmpeg_ir::document::CadIr) -> Self {
+    pub(crate) fn of(ir: &CadIr) -> Self {
         use cadmpeg_ir::presentation::PresentationItem;
         let mut out = HiddenLayers::default();
         for layer in ir.model.presentation_layers.iter().filter(|l| l.visible == Some(false)) {
@@ -255,7 +313,7 @@ struct Looks<'a> {
 }
 
 impl<'a> Looks<'a> {
-    fn of(ir: &'a cadmpeg_ir::document::CadIr) -> Self {
+    fn of(ir: &'a CadIr) -> Self {
         use cadmpeg_ir::appearance::AppearanceTarget;
         let by_id: std::collections::HashMap<&str, &cadmpeg_ir::appearance::Appearance> =
             ir.model.appearances.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -291,7 +349,7 @@ impl<'a> Looks<'a> {
     /// Body `body`'s colour and paint (its opacity, the colour's name, and each face of
     /// `face_origin`, indices into the model's faces, with a colour of its own), as a STEP import
     /// paints a solid: `None` for both where the file colours neither the body nor its faces.
-    fn paint_of(&self, ir: &cadmpeg_ir::document::CadIr, body: &str, face_origin: &[u64]) -> (Option<[f32; 3]>, Option<solidcraft_kernel::Paint>) {
+    fn paint_of(&self, ir: &CadIr, body: &str, face_origin: &[u64]) -> (Option<[f32; 3]>, Option<solidcraft_kernel::Paint>) {
         let rgb = |a: &cadmpeg_ir::appearance::Appearance| a.base_color.map(|c| [c.r(), c.g(), c.b()]);
         let opacity = |a: &cadmpeg_ir::appearance::Appearance| a.base_color.map_or(1.0, |c| c.a());
         let named = |a: &cadmpeg_ir::appearance::Appearance| {

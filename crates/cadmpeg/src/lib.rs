@@ -3,11 +3,18 @@
 //!
 //! [`import`] decodes a file with cadmpeg's registry, reads its neutral model's bodies into B-rep
 //! records (through `solidcore-cadir`) and maps its product structure, colours and hidden layers
-//! onto SolidCraft's own types: an [`Imported`]. No cadmpeg type is in this crate's API, so a
-//! caller never depends on cadmpeg's types, and removing cadmpeg means removing this crate.
-//! STEP is not here: `solidcore-step` reads and writes it.
+//! onto SolidCraft's own types: an [`Imported`]. No cadmpeg type is in this API, so a caller
+//! never depends on cadmpeg's types, and removing cadmpeg means removing this crate. STEP is not
+//! one of its formats: `solidcore-step` reads and writes it.
 //!
-//! Every call is guarded: a panic inside cadmpeg or the kernel is an [`ExchangeError::Internal`].
+//! Every call of this API is guarded: a panic inside cadmpeg or the kernel is an
+//! [`ExchangeError::Internal`].
+//!
+//! The one exception is `staged`, hidden from these docs: what `crates/io` still reads from cadmpeg
+//! beside [`import`] (the FreeCAD history and OpenUSD as meshes, which take cadmpeg's decoded
+//! model; the STEP-text route and cadmpeg's STEP reader, which leave with RFC 0021's steps 4 and 5),
+//! so every file is decoded in this crate alone. It names cadmpeg types, its callers guard it, and
+//! it goes when those routes move here or leave.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -16,6 +23,10 @@ mod decode;
 mod records;
 #[cfg(test)]
 mod tests;
+mod validation;
+
+#[doc(hidden)]
+pub mod staged;
 
 /// The size limit [`ImportOptions::new`] sets, and the size cadmpeg's decoding caps are scaled
 /// against: the default limit for STEP and the other CAD files read as an Import feature.
@@ -189,38 +200,32 @@ fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Importe
     // cadmpeg checks each OpenUSD layer's encoding from its first bytes; the extension only
     // decides when they say nothing, and a `.usd` layer is binary unless it says otherwise.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
-    let (mut ir, report, _) = decode::decode(&name, &ext, bytes, format, options.max_bytes)?.into_parts();
-    let codec = format.codec();
+    let (_, decoded) = decode::decode(&name, &ext, bytes, &[format.codec()], options.max_bytes)?;
+    let (mut ir, report, _) = decoded.into_parts();
     let y_up = format == Format::Usd && decode::says_y_up(&ir);
     if format == Format::Usd {
         decode::colours_to_srgb(&mut ir);
     }
-    decode::hide_body_members(&mut ir);
-    if !report.geometry_transferred() {
-        return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
-    }
-    let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
-    decode::validated(&name, codec, &mut ir, bytes, options.max_bytes, &mut warnings).map_err(ExchangeError::Unreadable)?;
-
-    let product = path.file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().to_string());
-    // The program that wrote the file, named as SolidCraft's own readers name it.
-    let system = match format {
-        Format::Iges => (options.iges_system)(&decode::iges_global(&ir)),
-        Format::FreeCad => "FreeCAD".into(),
-        Format::Rhino => "Rhino".into(),
-        Format::Usd => "OpenUSD".into(),
-    };
     // A Rhino object's colour is often its layer's default (black), which is not how Rhino
     // shades it; IGES's and OpenUSD's colours are how the part looks. Where OpenUSD gives a
     // B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.
-    let shown = format == Format::Usd;
-    let (mut records, origins, mut refused) = records::traced_records(&ir, &product, &system, matches!(format, Format::Iges | Format::Usd), shown);
-    if records.bodies.is_empty() {
-        let why = records.warnings.first().map(|w| format!(" ({w})")).unwrap_or_default();
-        return Err(ExchangeError::NothingToImport(format!("{name}: this {codec} file has no solids that can be imported{why}")));
-    }
-    if shown {
-        records = records::meshes_for_refused(&ir, records, &origins, &mut refused);
-    }
+    let (colours, shown) = (matches!(format, Format::Iges | Format::Usd), format == Format::Usd);
+    // The program that wrote the file, named as SolidCraft's own readers name it.
+    let (records, warnings, refused) = records::records_of(
+        &name,
+        format.codec(),
+        ir,
+        &report,
+        bytes,
+        options.max_bytes,
+        &|ir| match format {
+            Format::Iges => (options.iges_system)(&decode::iges_global(ir)),
+            Format::FreeCad => "FreeCAD".into(),
+            Format::Rhino => "Rhino".into(),
+            Format::Usd => "OpenUSD".into(),
+        },
+        colours,
+        shown,
+    )?;
     Ok(Imported { format, records, warnings, refused, y_up })
 }

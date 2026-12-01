@@ -135,7 +135,8 @@ pub const TABLE: &[(&str, Class)] = &[
 /// The viewport draws display plans the GPU crate evaluates and draws with its pipelines; the MCP
 /// server's tests draw screenshots with them. The kernel reads and writes STEP through `step`.
 /// Sketch and sheet development reach solidcore's services through the kernel, its adapter. The
-/// exchange snapshot reads designs and meshes bodies through io.
+/// exchange snapshot reads designs and meshes bodies through io. io reads the CAD formats cadmpeg
+/// decodes through `crates/cadmpeg` (RFC 0021).
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel-services", "geom"],
     &["gpu", "ui-egui"],
@@ -145,6 +146,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "sketch"],
     &["kernel", "develop"],
     &["io", "exchange"],
+    &["cadmpeg", "io"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
