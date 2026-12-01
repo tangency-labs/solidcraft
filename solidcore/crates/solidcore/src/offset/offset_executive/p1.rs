@@ -266,8 +266,17 @@ pub struct OffsetExecutive {
     /// skips them until `restore_kept_edges` puts the original edges and trims back.
     pub(super) kept_extension_restored: BTreeSet<FaceId>,
     /// Not upstream: the uses of the original edges of a local operation where the two new
-    /// surfaces cross ([`super::reach::LocalReach::crossing`]), tangent in the input or not.
+    /// surfaces cross ([`super::reach::LocalReach::crossing`]), tangent in the input or not,
+    /// and of an inset shell's edges where a wall tangent to an open face has an offset that
+    /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#13704): every tangent edge of an open face is bridged, none
+    /// mated ([`Self::record_open_face_crossings`] records nothing): set for the second
+    /// shell where the first, with such edges mated, was refused.
+    bridge_tangent_openings: bool,
+    /// Not upstream (solidcraft#13704): whether [`Self::record_open_face_crossings`] found
+    /// an edge to mate in this offset.
+    mated_tangent_openings: bool,
     /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
     /// convex round thinner than the wall), mated across instead of offset
     /// (`m_sCollapsedFaces`).
@@ -362,6 +371,8 @@ impl OffsetExecutive {
             kept_faceuses: BTreeSet::new(),
             kept_extension_restored: BTreeSet::new(),
             crossing_edgeuses: BTreeSet::new(),
+            bridge_tangent_openings: false,
+            mated_tangent_openings: false,
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
             inverted_faces: BTreeSet::new(),
@@ -599,7 +610,9 @@ impl OffsetExecutive {
     }
 
     /// Not upstream: whether the new surfaces of a local operation cross along the edge of
-    /// original edge use `edgeuse` ([`super::reach::LocalReach::crossing`]).
+    /// original edge use `edgeuse` ([`super::reach::LocalReach::crossing`]), or an inset
+    /// shell's wall offset crosses the open face it was tangent to there
+    /// ([`Self::record_open_face_crossings`]).
     pub(super) fn crosses_at_edgeuse(&self, edgeuse: EdgeuseId) -> bool {
         self.crossing_edgeuses.contains(&edgeuse)
     }
@@ -873,6 +886,134 @@ impl OffsetExecutive {
         let (primary, mate) = crate::topology::face::p2::faceuses(original, face)?;
         for faceuse in [Some(faceuse), primary, mate].into_iter().flatten() {
             self.faceuse_extension_reaches.insert(faceuse, reach);
+        }
+        Ok(())
+    }
+
+    /// Not upstream (solidcraft#13704): makes [`Self::record_open_face_crossings`] record
+    /// nothing, so that every tangent edge of an open face is bridged.
+    pub(super) fn set_bridge_tangent_openings(&mut self, bridge: bool) {
+        self.bridge_tangent_openings = bridge;
+    }
+
+    /// Not upstream (solidcraft#13704): whether this offset mated a tangent edge of an open
+    /// face instead of bridging it ([`Self::record_open_face_crossings`]).
+    pub(super) const fn mated_tangent_openings(&self) -> bool {
+        self.mated_tangent_openings
+    }
+
+    /// Not upstream (solidcraft#13704): for an inset shell with open faces, finds the edges
+    /// where a wall runs smoothly into an open face and the wall's offset, a plane, cone or
+    /// cylinder run straight on across the edge, crosses the open face's surface on that
+    /// face's side ([`super::reach::opening_crossing`], certified along the whole edge;
+    /// a round's offset is never continued past its tangent line), and records
+    /// their uses as crossing ([`Self::crosses_at_edgeuse`]): such an edge is mated like one
+    /// whose faces meet at an angle, the wall ending on the open face, instead of bridged
+    /// from the edge to its offset. The wall's margin is raised to the crossing's distance
+    /// from the edge and one offset, so that its extension holds the crossing. The rule:
+    /// bridge unless the crossing is certified; an edge not decided keeps the bridge. Where
+    /// the offset with such edges mated is refused, the shell is made again with every one
+    /// bridged ([`super::p2::shell_offset_bridging_where_refused`]).
+    ///
+    /// Run once every face has its offset (the walls' offset surfaces are read from the
+    /// offset body) and before any edge is mated.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`super::reach::opening_crossing`] and of the tangency test;
+    /// [`SolidError::NotFound`] for a dangling id.
+    pub(super) fn record_open_face_crossings(
+        &mut self,
+        kernel: &Kernel,
+        original: &mut Brep,
+    ) -> Result<()> {
+        if self.bridge_tangent_openings
+            || self.shell_faces.is_empty()
+            || !self.local_faces.is_empty()
+            || !self.inset
+            || !self.extend_convex_edges
+        {
+            return Ok(());
+        }
+        let tangency = self.tangency_tol_degrees();
+        let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
+        let mut found: Vec<(EdgeId, FaceId, f64)> = Vec::new();
+        for &open in &self.shell_faces {
+            let (primary, mate) = face::faceuses(original, open)?;
+            for faceuse in [primary, mate].into_iter().flatten() {
+                for lu in eu::faceuse_loopuses(original, faceuse, false, None)? {
+                    for open_use in loopuse::edgeuses(original, lu, None, None)? {
+                        let Some(e) = eu::edge(original, open_use)? else {
+                            continue;
+                        };
+                        let wall = match eu::radial(original, open_use)? {
+                            Some(r) if r != open_use => eu::face(original, r)?,
+                            _ => None,
+                        };
+                        let Some(wall) = wall else {
+                            continue;
+                        };
+                        if wall == open || self.shell_faces.contains(&wall) || !seen.insert(e) {
+                            continue;
+                        }
+                        if !eu2::is_tangent_sector(
+                            kernel, original, open_use, tangency, false, true,
+                        )? {
+                            continue;
+                        }
+                        // the wall's offset surface: its one offset face's
+                        let (wall_use, wall_mate) = face::faceuses(original, wall)?;
+                        let offsets: Vec<FaceId> = [wall_use, wall_mate]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|fu| self.offset_faces(fu))
+                            .collect();
+                        let (Some(offset_brep), [offset]) =
+                            (self.offset_brep.as_ref(), offsets.as_slice())
+                        else {
+                            continue;
+                        };
+                        let Some(moved) = face::surface(offset_brep, *offset)? else {
+                            continue;
+                        };
+                        let reach =
+                            super::reach::opening_crossing(kernel, original, open_use, moved)?;
+                        if let Some(reach) = reach {
+                            found.push((e, wall, reach));
+                        }
+                    }
+                }
+            }
+        }
+        self.mated_tangent_openings = !found.is_empty();
+        if !found.is_empty() {
+            // An open face has no reach of its own: it is extended by the largest recorded
+            // (`original_extension_margin`). The crossings lie inside the open faces, so they
+            // ask nothing of them, and the walls' margins raised below must not extend them
+            // further (a half sphere extended by a wall's reach closes on itself): each keeps
+            // the margin it had.
+            let margin = self.body_extension_reach();
+            for &open in &self.shell_faces {
+                self.extension_reaches.entry(open).or_insert(margin);
+                let (primary, mate) = face::faceuses(original, open)?;
+                for faceuse in [primary, mate].into_iter().flatten() {
+                    self.faceuse_extension_reaches
+                        .entry(faceuse)
+                        .or_insert(margin);
+                }
+            }
+        }
+        for (e, wall, reach) in found {
+            self.crossing_edgeuses
+                .extend(edge::edgeuses(original, e, None, None)?);
+            let margin = reach + self.offset_distance.abs();
+            let recorded = self.extension_reaches.entry(wall).or_insert(0.0);
+            *recorded = recorded.max(margin);
+            let (primary, mate) = face::faceuses(original, wall)?;
+            for faceuse in [primary, mate].into_iter().flatten() {
+                let recorded = self.faceuse_extension_reaches.entry(faceuse).or_insert(0.0);
+                *recorded = recorded.max(margin);
+            }
         }
         Ok(())
     }

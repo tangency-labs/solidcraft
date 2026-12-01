@@ -764,7 +764,8 @@ pub trait OffsetExecutive<O> {
     /// Not upstream: whether the new surfaces of a local operation cross along original
     /// edge use `original`'s edge (certified on every normal section,
     /// `reach::LocalReach::crossing`), though its faces may have been tangent in the
-    /// input; `false` unless the adapter says so.
+    /// input, or an inset shell's wall offset crosses the open face it was tangent to
+    /// along that edge (`reach::opening_crossing`); `false` unless the adapter says so.
     fn crosses_at(&self, original: O) -> bool {
         let _ = original;
         false
@@ -7070,9 +7071,34 @@ impl OffsetGeometryCreation {
         // `δ`), so the nearest midpoint decides nothing. The edge is the cut on the curved
         // face's own side, where the plane is extended past its edge; the other lies on the
         // curved surface's continuation past its old tangent line.
-        let curved_side = if executive.crosses_at(edgeuse)
-            && brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?
-        {
+        //
+        // Not upstream (solidcraft#13704): where a shell's wall offset crosses the open
+        // face it was tangent to, the edge is the cut on the open face's own side of the
+        // old edge, certified to exist there (`reach::opening_crossing`); a cut on the
+        // other side lies on the open face's continuation, inside the wall's own offset.
+        let crossing_tangent = executive.crosses_at(edgeuse)
+            && brep.edgeuse_is_tangent_sector(k, edgeuse, self.tangency_tol_degrees())?;
+        let open_use = if crossing_tangent {
+            let shell_faces = executive.shell_faces();
+            let mut open_use = None;
+            for u in [edgeuse, other_edgeuse] {
+                if brep
+                    .edgeuse_face(u)?
+                    .is_some_and(|f| contains(&shell_faces, &f))
+                {
+                    open_use = Some(u);
+                }
+            }
+            open_use
+        } else {
+            None
+        };
+        let curved_side = if let Some(open_use) = open_use {
+            Some((
+                edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?,
+                brep.edgeuse_middle_binormal(k, open_use)?,
+            ))
+        } else if crossing_tangent {
             let plane = |h: O| -> Result<bool> {
                 Ok(matches!(surface_of(brep, h)?.kind(), SurfaceKind::Plane(_)))
             };
@@ -7830,14 +7856,18 @@ impl OffsetGeometryCreation {
             .ok_or(dangling("edge use without edge"))?;
 
         // A tangent edge between an offset face and a shell face can't be closed by
-        // extension: bridge it below.
+        // extension: bridge it below. Not upstream (solidcraft#13704): unless the offset,
+        // run straight on past the edge, is certified to cross the shell face
+        // (`OffsetExecutive::crosses_at`): that edge is mated, as one whose faces meet at
+        // an angle is.
         let shell_faces = executive.shell_faces();
         let gap_edgeuses = (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse);
         let shell_tangent_gap = match gap_edgeuses {
             (Some(other_orig), Some(off), Some(other_off)) => {
                 let on_shell = |face: Option<O>| face.is_some_and(|f| contains(&shell_faces, &f));
-                on_shell(brep.edgeuse_face(original_edgeuse)?)
-                    != on_shell(brep.edgeuse_face(other_orig)?)
+                !executive.crosses_at(original_edgeuse)
+                    && on_shell(brep.edgeuse_face(original_edgeuse)?)
+                        != on_shell(brep.edgeuse_face(other_orig)?)
                     && brep.edgeuse_is_tangent_sector(
                         k,
                         original_edgeuse,

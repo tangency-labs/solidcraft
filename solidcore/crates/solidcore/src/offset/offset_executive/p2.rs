@@ -1753,6 +1753,9 @@ impl OffsetExecutive {
                 self.offset_face_prefix(kernel, original, id, true, notifications)?;
             }
         }
+        // Not upstream (solidcraft#13704): the tangent edges of open faces whose wall's
+        // offset, run straight on, crosses the open face are mated, not bridged
+        self.record_open_face_crossings(kernel, original)?;
 
         let extinct = self.remove_extinct_branches(kernel, original, notifications)?;
         // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
@@ -1848,12 +1851,23 @@ impl OffsetExecutive {
             // after non-shell-tangent mapped edges run so adjacent wall mitres settle
             // the shared offset vertices first (`marked.insert(edgeuse)` in the main
             // loop stays unchanged for every edge use).
+            // Not upstream (solidcraft#13704): where the kept face's offset, run straight
+            // on, crosses the open face (`record_open_face_crossings`), there is no step:
+            // the edge is mated with the others.
             let shell_faces_list = self.shell_faces().to_vec();
             let tan_tol = self.tangency_tol_degrees();
             let is_inset = self.inset();
+            let crossing: BTreeSet<EdgeuseId> = mapped
+                .iter()
+                .copied()
+                .filter(|&u| self.crosses_at_edgeuse(u))
+                .collect();
             let is_shell_tangent =
                 |k: &Kernel, orig: &mut Brep, eu: EdgeuseId, rad: EdgeuseId| -> Result<bool> {
                     if !is_inset || shell_faces_list.is_empty() {
+                        return Ok(false);
+                    }
+                    if crossing.contains(&eu) || crossing.contains(&rad) {
                         return Ok(false);
                     }
                     let f1 = eu::face(orig, eu)?;
@@ -2026,7 +2040,21 @@ impl OffsetExecutive {
             };
             for vertex in capped {
                 kernel.check_cancelled(OP_EXTENDED)?;
-                if crate::topology::vertex::edges(original, vertex, None)?.len() != 1 {
+                let edges = crate::topology::vertex::edges(original, vertex, None)?;
+                let [only] = edges.as_slice() else {
+                    continue;
+                };
+                // Not upstream (solidcraft#13704): a point where an open face closes on
+                // itself (an open dome's pole) is not offset: the face stays where it is
+                // and ends on no circle about the point. Its copy's edges are not the
+                // boundary of a cap (a wall mated to the dome near its pole leaves a small
+                // circle there, which is the wall's end).
+                let mut open = true;
+                for edgeuse in crate::topology::edge::edgeuses(original, *only, None, None)? {
+                    open &= eu::face(original, edgeuse)?
+                        .is_some_and(|f| self.shell_faces().contains(&f));
+                }
+                if open {
                     continue;
                 }
                 let cap = self.build_offset_of_vertex(kernel, original, Some(vertex))?;
@@ -3500,16 +3528,71 @@ fn run_shell_offset(
         None
     };
     let Some((mut source, open)) = regularized else {
-        let mut executive = configured_shell_executive(original, options, faces);
-        executive.use_creator_tangency_tol(kernel);
-        return executive.do_solid_offset(
+        return shell_offset_bridging_where_refused(
             kernel,
-            Some(original),
-            SolidOffsetOptions::default(),
+            original,
+            options,
+            faces,
             notifications,
         );
     };
     super::isolated::shell_offset(kernel, &mut source, options, &open, notifications)
+}
+
+/// The shell's offset of `source` (`faces` open): the solid offset of its executive. Not
+/// upstream (solidcraft#13704): where an offset that mated a wall to the open face it was
+/// tangent to (`record_open_face_crossings`) is refused, the offset is made again with
+/// every such edge bridged, the construction before that one, and that offset or its
+/// refusal stands: a body that shelled with its tangent openings bridged still does. The
+/// notification stores are put back as they were before the first offset; `source` keeps
+/// only the UV trim curves the first made, which the second would make as well. A
+/// cancellation, or an unported step, is passed on.
+///
+/// # Errors
+///
+/// Those of `do_solid_offset`.
+pub(super) fn shell_offset_bridging_where_refused(
+    kernel: &mut Kernel,
+    source: &mut Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<Brep> {
+    // only an inset with open faces can mate one of their tangent edges
+    let saved = (!faces.is_empty() && options.offset.distance < 0.0).then(|| {
+        (
+            notifications.records.clone(),
+            notifications.attributes.clone(),
+        )
+    });
+    let mut executive = configured_shell_executive(source, options, faces);
+    executive.use_creator_tangency_tol(kernel);
+    let first = executive.do_solid_offset(
+        kernel,
+        Some(&mut *source),
+        SolidOffsetOptions::default(),
+        notifications,
+    );
+    match (first, saved) {
+        (Err(refused), Some((records, attributes)))
+            if executive.mated_tangent_openings()
+                && !refused.is_cancelled()
+                && !refused.is_unported() =>
+        {
+            *notifications.records = records;
+            *notifications.attributes = attributes;
+            let mut executive = configured_shell_executive(source, options, faces);
+            executive.use_creator_tangency_tol(kernel);
+            executive.set_bridge_tangent_openings(true);
+            executive.do_solid_offset(
+                kernel,
+                Some(source),
+                SolidOffsetOptions::default(),
+                notifications,
+            )
+        }
+        (first, _) => first,
+    }
 }
 
 fn shell_difference(
