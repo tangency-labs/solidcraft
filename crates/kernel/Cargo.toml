@@ -40,6 +40,9 @@ rayon = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
+# A kernel of its own built against the kernel interface alone: tests hold its bodies to prove
+# the router reads them without their records.
+solidcraft-kernel-probe = { workspace = true }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
