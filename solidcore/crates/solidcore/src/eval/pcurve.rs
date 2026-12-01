@@ -2202,8 +2202,9 @@ fn basis(knots: &[f64], p: usize, span: usize, t: f64) -> Option<Vec<f64>> {
 
 /// Rounding allowed at the ends of a knot domain, in units of `f64::EPSILON` times its size.
 const DOMAIN_ROUNDING: f64 = 8.0;
-/// Most knots a cut takes.
-const MAX_KNOTS: usize = 1 << 14;
+/// Most knots a cut takes. A record spline of 131_072 controls has at most degree 16, so at
+/// most 131_089 knots; 262_144 covers that.
+const MAX_KNOTS: usize = 1 << 18;
 
 /// The knot span of `u` for degree `p` and `n` control points: the last non-empty span in
 /// `[p, n − 1]` that starts at or before `u` (`None` outside the domain, past rounding).

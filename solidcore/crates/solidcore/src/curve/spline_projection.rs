@@ -12,7 +12,9 @@ use crate::prism::read::{PlanarPiece, PlanarSpline, Run};
 
 const OP: &str = "curve::spline_projection";
 const MAX_DEGREE: usize = 32;
-const MAX_CONTROLS: usize = 8192;
+/// Most control points one record spline direction may carry. Clamping an interval inserts at
+/// most `MAX_DEGREE` knots at each end, so this keeps `2 * MAX_DEGREE` of room past that cap.
+const MAX_CONTROLS: usize = 131_072 + 2 * MAX_DEGREE;
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)

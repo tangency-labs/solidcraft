@@ -51,7 +51,7 @@ mod tracked;
 mod wound;
 
 /// Most control points in one direction of a schema spline.
-pub(crate) const MAX_SPLINE_POINTS: usize = 4096;
+pub(crate) const MAX_SPLINE_POINTS: usize = solidcore_record::brep::MAX_SPLINE_CONTROLS;
 /// Highest schema spline degree.
 pub(crate) const MAX_SPLINE_DEGREE: usize = 16;
 /// The largest tolerance (mm) an edge or vertex is given: SMLib takes none larger (smlib.h's
@@ -3441,6 +3441,10 @@ pub fn spline_surface(
 ) -> R<BSurface> {
     let nu = points.len();
     let nv = points.first().map_or(0, Vec::len);
+    let net = solidcore::eval::MAX_EVAL_POINTS.min(crate::read::MAX_CTRL);
+    if nu.checked_mul(nv).is_none_or(|n| n > net) {
+        return Err(unsupported(format!("a B-spline surface with {nu} × {nv} control points")));
+    }
     check_spline(u_degree, u_knots.len(), nu)?;
     check_spline(v_degree, v_knots.len(), nv)?;
     check_values(u_degree, nu, &u_knots, std::iter::empty(), std::iter::empty())?;
@@ -3536,7 +3540,11 @@ pub(crate) fn clamped(degree: usize, knots: Vec<f64>, homogeneous: Vec<[f64; 4]>
     let repeats = |at: &[f64], x: Option<f64>| x.is_some_and(|x| at.iter().all(|k| *k == x));
     match (knots.get(..=p), knots.get(n..), lo, hi) {
         (Some(head), Some(tail), Some(a), Some(z)) if !(repeats(head, lo) && repeats(tail, hi)) => {
-            solidcore::eval::pcurve::segment(p, &knots, &homogeneous, a, z).map_err(|e| e.to_string())
+            let (knots, controls) = solidcore::eval::pcurve::segment(p, &knots, &homogeneous, a, z).map_err(|e| e.to_string())?;
+            if controls.len() > MAX_SPLINE_POINTS {
+                return Err(unsupported(format!("a B-spline with {} control points", controls.len())));
+            }
+            Ok((knots, controls))
         }
         _ => Ok((knots, homogeneous)),
     }

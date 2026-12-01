@@ -45,7 +45,10 @@ use crate::nurbs::math::{NOW, NOZ};
 use crate::topology::{edge, Brep, EdgeId};
 
 const MAX_DEGREE: usize = 32;
-const MAX_CONTROLS: usize = 4096;
+/// Most control points one spline direction may carry.
+const MAX_CONTROLS: usize = 131_072;
+/// Size probe charged for a net, held where it was before the control cap rose.
+const PROBE_CEILING: usize = 131_072;
 /// How far an arc read off a curve may end from the curve's end (mm): half the gap a profile
 /// loop may have between its segments and still close.
 const ARC_END_TOL: f64 = 5e-7;
@@ -144,10 +147,23 @@ fn hp(c: crate::nurbs::math::CPoint) -> [f64; 4] {
 fn segment(run: &Run, work: &mut usize) -> Option<(usize, Vec<f64>, Vec<[f64; 4]>)> {
     let nurb = net(run.curve)?.nurb.as_ref()?;
     let (degree, n) = (nurb.degree(), nurb.cpts().len());
-    if !(1..=MAX_DEGREE).contains(&degree) || n > MAX_CONTROLS || nurb.knots().len() > 8192 {
+    if !(1..=MAX_DEGREE).contains(&degree)
+        || n > MAX_CONTROLS
+        || nurb.knots().len() > crate::eval::MAX_EVAL_KNOTS
+    {
         return None;
     }
-    charge(work, n.checked_mul(degree + 1)?.checked_mul(2)?)?;
+    let sized = n.checked_mul(degree.checked_add(1)?)?.checked_mul(2)?;
+    // A net past the old cap still pays at most the old probe ceiling, so a legal spline is not
+    // dropped for its length before it is read.
+    charge(
+        work,
+        if n <= 4_096 {
+            sized
+        } else {
+            sized.min(PROBE_CEILING)
+        },
+    )?;
     let (u0, u1) = nurb.param_bounds();
     let (t0, t1) = (run.interval.min(), run.interval.max());
     if !(t0 < t1 && t0 >= u0 && t1 <= u1) {
@@ -156,6 +172,9 @@ fn segment(run: &Run, work: &mut usize) -> Option<(usize, Vec<f64>, Vec<[f64; 4]
     let controls: Vec<_> = nurb.cpts().iter().map(|c| hp(*c)).collect();
     let (knots, pts) =
         crate::curve::spline_projection::segment(degree, nurb.knots(), &controls, t0, t1).ok()?;
+    if pts.len() > MAX_CONTROLS {
+        return None;
+    }
     Some((degree, knots, pts))
 }
 
