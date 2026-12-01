@@ -110,11 +110,15 @@ fn in_view(app: &SolveApp, ctx: &egui::Context, p: Pos2) -> bool {
 /// presses and releases the browser makes for it out of the frame, and note finger double-taps.
 /// A pen's touches (Safari's for an Apple Pencil) are not a finger's: they leave the frame, so
 /// neither this nor touchscreen navigation takes the pen for a finger, and its presses stay.
-/// Does nothing with Pencil mode off.
+/// With Pencil mode off only the pen's touches go.
 pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput, pen: &PenFrame) {
+    // A pen's touches are never a finger's, Pencil mode or not: with touchscreen navigation on,
+    // an Apple Pencil's touches in Safari would otherwise move the view instead of selecting.
+    take_pen_touches(&mut app.viewport.fingers.pens, raw, pen);
     let finger_down = pen.finger_down;
     if !app.preferences.pencil_mode {
-        app.viewport.fingers = Fingers::default();
+        let pens = std::mem::take(&mut app.viewport.fingers.pens);
+        app.viewport.fingers = Fingers { pens, ..Fingers::default() };
         return;
     }
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
@@ -135,19 +139,7 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             _ => None,
         })
         .collect();
-    let mut pen_touches = Vec::new();
     for (device, id, phase, pos) in touches {
-        let fingers = &mut app.viewport.fingers;
-        let pen = if phase == TouchPhase::Start { pen.pen_touches.contains(&id) } else { fingers.pens.contains(&id) };
-        if pen {
-            match phase {
-                TouchPhase::Start if fingers.pens.len() < MAX_PENS && !fingers.pens.contains(&id) => fingers.pens.push(id),
-                TouchPhase::End | TouchPhase::Cancel => fingers.pens.retain(|p| *p != id),
-                _ => {}
-            }
-            pen_touches.push(id);
-            continue;
-        }
         let starts_in_view = phase == TouchPhase::Start && in_view(app, ctx, pos);
         let fingers = &mut app.viewport.fingers;
         match phase {
@@ -202,9 +194,6 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
             }
         }
     }
-    if !pen_touches.is_empty() {
-        drop_pen_touches(raw, &pen_touches);
-    }
     let fingers = &mut app.viewport.fingers;
     if !fingers.holding {
         return;
@@ -229,6 +218,28 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     if lifted || orphaned {
         fingers.holding = false;
         fingers.several = false;
+    }
+}
+
+/// Name the frame's touches that are the pen's (`pens` follows them from their start), and take
+/// them out of the frame ([`drop_pen_touches`]).
+fn take_pen_touches(pens: &mut Vec<egui::TouchId>, raw: &mut RawInput, pen: &PenFrame) {
+    let mut ids = Vec::new();
+    for e in &raw.events {
+        let Event::Touch { id, phase, .. } = e else { continue };
+        let is_pen = if *phase == TouchPhase::Start { pen.pen_touches.contains(id) } else { pens.contains(id) };
+        if !is_pen {
+            continue;
+        }
+        match phase {
+            TouchPhase::Start if pens.len() < MAX_PENS && !pens.contains(id) => pens.push(*id),
+            TouchPhase::End | TouchPhase::Cancel => pens.retain(|p| p != id),
+            _ => {}
+        }
+        ids.push(*id);
+    }
+    if !ids.is_empty() {
+        drop_pen_touches(raw, &ids);
     }
 }
 

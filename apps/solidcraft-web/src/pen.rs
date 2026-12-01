@@ -770,6 +770,9 @@ mod tests {
         twist: f32,
         #[serde(default)]
         on_canvas: bool,
+        /// A touch event's `touchType` was `stylus` (an Apple Pencil in Safari).
+        #[serde(default)]
+        stylus: bool,
     }
 
     /// Replay a page as the browser ran it: this backend and `mouse_buttons` note each event (and
@@ -778,21 +781,23 @@ mod tests {
     /// `pointerdown` and `pointerup` and otherwise once every 16 ms. Returns, for each finger
     /// that went down, whether the view moved while it was down.
     fn replay_page(h: &mut solidcraft_ui_egui::scenario::Harness, recording: &str) -> Vec<bool> {
+        replay_page_with_pens(h, recording).0
+    }
+
+    /// [`replay_page`], and how many of the pen's own touches (a stylus's `touchstart` to its
+    /// `touchend`) touchscreen navigation took while no finger was down.
+    fn replay_page_with_pens(h: &mut solidcraft_ui_egui::scenario::Harness, recording: &str) -> (Vec<bool>, usize) {
         use crate::mouse_buttons::{Happened, Tracker, corrections};
         let primary = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        let touch = |id: i32, phase, pos| Event::Touch {
-            device_id: egui::TouchDeviceId(0),
-            id: egui::TouchId::from(id as u32 as u64),
-            phase,
-            pos,
-            force: None,
-        };
+        let touch = |id: i32, phase, pos| Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId::from(id), phase, pos, force: None };
         let mut backend = Backend { mapper: Mapper { linux: true, ..Default::default() }, ..Default::default() };
         let mut buttons = Tracker::default();
         let mut queued: Vec<Event> = Vec::new();
         let mut last_frame = f64::NEG_INFINITY;
         let mut moved = Vec::new();
         let mut finger_cam = None;
+        let mut pen_cams = std::collections::HashMap::new();
+        let mut pens_moved = 0;
         let run = |h: &mut solidcraft_ui_egui::scenario::Harness, backend: &mut Backend, buttons: &mut Tracker, queued: &mut Vec<Event>| {
             let mut events = std::mem::take(queued);
             let pen = backend.take(&events);
@@ -819,9 +824,14 @@ mod tests {
                 ("touchevent", kind) => {
                     let phase = match kind {
                         "touchstart" => {
-                            backend.note_touch(egui::TouchId::from(e.id as u32 as u64), pos, false);
+                            backend.note_touch(egui::TouchId::from(e.id), pos, e.stylus);
                             queued.push(primary(pos, true));
-                            finger_cam = Some(h.app.cam);
+                            // The backend's own call: a stylus's touch, or one where the pen is in contact.
+                            if backend.frame.pen_touches.contains(&egui::TouchId::from(e.id)) {
+                                pen_cams.insert(e.id, false);
+                            } else {
+                                finger_cam = Some(h.app.cam);
+                            }
                             egui::TouchPhase::Start
                         }
                         "touchmove" => {
@@ -838,7 +848,10 @@ mod tests {
                     if phase == egui::TouchPhase::End {
                         run(h, &mut backend, &mut buttons, &mut queued);
                         last_frame = e.time;
-                        moved.push(finger_cam.take().is_some_and(|before| before != h.app.cam));
+                        match pen_cams.remove(&e.id) {
+                            Some(taken) => pens_moved += usize::from(taken),
+                            None => moved.push(finger_cam.take().is_some_and(|before| before != h.app.cam)),
+                        }
                     }
                 }
                 (src, kind) => {
@@ -890,9 +903,12 @@ mod tests {
             if now {
                 run(h, &mut backend, &mut buttons, &mut queued);
             }
+            if finger_cam.is_none() && h.app.touch_navigation_owns_touches() {
+                pen_cams.values_mut().for_each(|taken| *taken = true);
+            }
         }
         run(h, &mut backend, &mut buttons, &mut queued);
-        moved
+        (moved, pens_moved)
     }
 
     /// A page of the HP Envy x360's pen and touchscreen in Chrome on Linux, from a beta session:
@@ -911,6 +927,110 @@ mod tests {
         assert!(h.app.dialog.is_some(), "the pen's tap opened Extrude");
         // Five drags, a tap, a finger that moved under six points, and one more drag.
         assert_eq!(moved, [true, true, true, true, true, false, false, true]);
+    }
+
+    /// The HP Envy x360 in Pen Preview 1.4 (Chrome on Linux, a fresh browser storage): the app
+    /// starts on Home, the Sample Plate opens from there, then the pen, then fingers.
+    #[test]
+    fn the_beta_14_session_turns_touch_navigation_on_and_fingers_orbit() {
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        h.call("ui.resize", serde_json::json!({"width": 1495, "height": 718}));
+        let rev = h.app.session.revision;
+        h.app.home.show(rev);
+        h.frames(2);
+        solidcraft_ui_egui::home::open_sample(&mut h.app, 0);
+        for _ in 0..3000 {
+            if !h.app.home.open {
+                break;
+            }
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!h.app.home.open, "the Sample Plate opened from Home");
+        let moved = replay_page(&mut h, include_str!("../../../crates/ui-egui/src/test_data/pen/chrome-linux-elan2513-beta14-session.jsonl"));
+        assert!(h.app.preferences.touchscreen_navigation, "the pen turned it on");
+        assert!(!h.app.preferences.touchscreen_navigation_set_by_user);
+        // Four drags, a finger that moved under six points, a drag, a tap and a drag.
+        assert_eq!(moved, [true, true, true, true, false, true, false, true]);
+    }
+
+    /// An iPad with an Apple Pencil in Safari 26 (Pen Preview 1.4, a new design): Safari also
+    /// sends the Pencil's touches, typed `stylus`. The Pencil turns touchscreen navigation on, and
+    /// its own touches must still never move the view; fingers do.
+    #[test]
+    fn an_apple_pencils_touches_never_move_the_view() {
+        let mut h = solidcraft_ui_egui::scenario::Harness::new();
+        h.screen_scale = Some(2.0);
+        h.call("ui.resize", serde_json::json!({"width": 834, "height": 1078}));
+        h.frames(2);
+        let (fingers, pens_moved) =
+            replay_page_with_pens(&mut h, include_str!("../../../crates/ui-egui/src/test_data/pen/safari26-ipados-applepencil-beta14-session.jsonl"));
+        assert!(h.app.preferences.touchscreen_navigation, "the Pencil turned it on");
+        assert_eq!(pens_moved, 0, "touchscreen navigation took the Pencil's own touches");
+        assert!(fingers.iter().any(|m| *m), "a finger moves the view: {fingers:?}");
+    }
+
+    /// Every recorded beta session, each at its own window size and pixels a point, from the start
+    /// its design had: the pen's own touches never move the view, and the pen turns touchscreen
+    /// navigation on unless the user set it.
+    #[test]
+    fn every_recorded_session_keeps_the_pen_off_touch_navigation() {
+        // (fixture, width, height, pixels a point, opened the Sample Plate from Home)
+        let sessions: [(&str, &str, f32, f32, f32, bool); 4] = [
+            (
+                "chrome152-linux-elan2513-beta13-session",
+                include_str!("../../../crates/ui-egui/src/test_data/pen/chrome152-linux-elan2513-beta13-session.jsonl"),
+                1495.0,
+                718.0,
+                1.25,
+                true,
+            ),
+            (
+                "safari27-ipados-applepencil-beta11-low-memory-session",
+                include_str!("../../../crates/ui-egui/src/test_data/pen/safari27-ipados-applepencil-beta11-low-memory-session.jsonl"),
+                820.0,
+                1094.0,
+                2.0,
+                false,
+            ),
+            (
+                "chrome158-android10-pen-beta12-session",
+                include_str!("../../../crates/ui-egui/src/test_data/pen/chrome158-android10-pen-beta12-session.jsonl"),
+                980.0,
+                1788.0,
+                3.5,
+                false,
+            ),
+            (
+                "chrome119-android-shield-beta13-session",
+                include_str!("../../../crates/ui-egui/src/test_data/pen/chrome119-android-shield-beta13-session.jsonl"),
+                960.0,
+                432.0,
+                2.0,
+                true,
+            ),
+        ];
+        for (name, recording, width, height, scale, sample) in sessions {
+            let mut h = solidcraft_ui_egui::scenario::Harness::new();
+            h.screen_scale = Some(scale);
+            h.call("ui.resize", serde_json::json!({"width": width, "height": height}));
+            h.frames(2);
+            if sample {
+                solidcraft_ui_egui::home::open_sample(&mut h.app, 0);
+                for _ in 0..3000 {
+                    if !h.app.home.open {
+                        break;
+                    }
+                    h.frame();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            let (fingers, pens_taken) = replay_page_with_pens(&mut h, recording);
+            eprintln!("{name}: finger drags moved the view {fingers:?}, pen touches taken {pens_taken}");
+            assert_eq!(pens_taken, 0, "{name}: touchscreen navigation took the pen's own touches");
+            let prefs = &h.app.preferences;
+            assert!(prefs.touchscreen_navigation || prefs.touchscreen_navigation_set_by_user, "{name}: the pen turned touchscreen navigation on");
+        }
     }
 
     /// Two fingers on the HP Envy x360's touchscreen in Chrome 155 on Linux (Wayland), from a

@@ -5302,6 +5302,12 @@ impl SolveApp {
         self.input_hook(raw, pen);
     }
 
+    /// Touchscreen navigation has taken the touches down: they move the view. For the web app's
+    /// replay tests.
+    pub fn touch_navigation_owns_touches(&self) -> bool {
+        self.viewport.touch.owned()
+    }
+
     /// What the app was last used with: a mouse, a pen or a finger.
     pub fn last_input(&self) -> pen::InputKind {
         self.last_input

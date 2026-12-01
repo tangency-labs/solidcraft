@@ -2108,6 +2108,11 @@ fn finite_screen_vector(vector: [f64; 2]) -> Option<egui::Vec2> {
 }
 
 impl TouchNavigation {
+    /// The fingers down move the view (touchscreen navigation took them).
+    pub(crate) fn owned(&self) -> bool {
+        self.owned
+    }
+
     fn frame(&mut self, ui: &egui::Ui, rect: Rect, excluded: &[Rect], can_start: bool, enabled: bool, orbit: bool) -> TouchMotion {
         if !enabled || !ui.input(|i| i.focused) {
             *self = Self::default();
