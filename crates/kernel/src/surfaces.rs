@@ -1672,7 +1672,7 @@ fn lofted_sheet(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, ra
         }
         check_chains(std::slice::from_ref(chain), "loft")?;
     }
-    let matched = if all_closed { closed_sections(sections)? } else { open_sections(sections, joins)? };
+    let matched = if all_closed { closed_sections(sections, joins)? } else { open_sections(sections, joins)? };
     if rails.len() > 2 {
         // solidcore's skin is open, so a closed loop's sheet is not built along three or more rails.
         if all_closed {
@@ -1794,14 +1794,46 @@ fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: boo
 
 /// Closed sections matched as the solid loft matches them ([`crate::build::loft_numbered_loops`]),
 /// in loft order.
-fn closed_sections(sections: &[(Plane, Vec<Seg2>)]) -> Result<Vec<crate::loft_rails::Section>> {
+///
+/// With `joins`, the sections are matched as runs of one drawn curve
+/// ([`crate::build::loft_numbered_runs`]) and each section's curves are its runs, each joined at
+/// the speed its pieces meet with and every column on one knot vector (solidcore's `loft_runs`).
+fn closed_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -> Result<Vec<crate::loft_rails::Section>> {
     let loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
     let reversed = crate::build::loft_reversed(&loops)?;
     let numbered = loops.iter().map(|(p, _)| *p).zip(crate::numbered::number_loops(loops.iter().map(|(_, l)| l))).collect::<Vec<_>>();
-    crate::build::loft_numbered_loops(&numbered, reversed)?
+    let Some(joins) = joins else {
+        return crate::build::loft_numbered_loops(&numbered, reversed)?
+            .iter()
+            .map(|(plane, l)| crate::loft_rails::Section::of(plane, &l.lp.segs, (0..l.lp.segs.len()).map(|i| l.numbers(i).to_vec()).collect()))
+            .collect();
+    };
+    // One flag per segment, in the numbering's order: section after section as given.
+    let flat: Vec<bool> =
+        sections.iter().enumerate().flat_map(|(k, (_, c))| (0..c.len()).map(move |i| joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false))).collect();
+    let matched = crate::build::loft_numbered_runs(&numbered, reversed, false, Some(&flat))?;
+    let given = matched
         .iter()
-        .map(|(plane, l)| crate::loft_rails::Section::of(plane, &l.lp.segs, (0..l.lp.segs.len()).map(|i| l.numbers(i).to_vec()).collect()))
-        .collect()
+        .map(|(plane, l, j)| {
+            let pieces = l
+                .lp
+                .segs
+                .iter()
+                .map(|s| Ok(crate::loft_rails::loft_curve(&crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)?)))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: j.clone() })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let runs = solidcore_ops::sweep::loft_runs(&given, true).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))?;
+    Ok(matched
+        .into_iter()
+        .zip(runs)
+        .map(|((plane, l, _), runs)| {
+            let numbers = runs.iter().map(|r| r.pieces.iter().flat_map(|i| l.numbers(*i).iter().copied()).collect::<BTreeSet<usize>>().into_iter().collect()).collect();
+            let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
+            crate::loft_rails::Section { plane: Some(plane), curves, numbers, segs: l.lp.segs }
+        })
+        .collect())
 }
 
 /// Open sections as runs, each turned to run the way the one before it does: with `joins` (which

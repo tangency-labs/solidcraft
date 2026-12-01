@@ -81,7 +81,7 @@ pub(crate) struct Draft {
 #[cfg(test)]
 pub(crate) use imp::loft_piece_by_piece;
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_many_rails,
+    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_curves, loft_joined, loft_many_rails,
     loft_to_point, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw,
     screw_holds_axis, screw_radial, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
@@ -311,10 +311,9 @@ mod imp {
         Ok(out)
     }
 
-    /// Bézier curves of one degree, each starting where the one before ends, as the one B-spline
-    /// they are, exactly: their control points in a row (each joint once) on knots repeated the
-    /// degree times at each joint. A rational piece's weights are scaled (which leaves it the same
-    /// curve) to meet the weight the piece before ends with. Each piece's knot span is as long as
+    /// Bézier curves, each starting where the one before ends, as the one B-spline they are,
+    /// exactly, by solidcore (`solidcore_ops::sweep::join_loft_pieces`): their control points in a
+    /// row on knots repeated the degree times at each joint, each piece's knot span as long as
     /// keeps the speed through the joint the same on both sides, so pieces meeting tangentially
     /// (the pieces of one ellipse or spline) join with a continuous first derivative: SMLib makes
     /// one wall over a curve that is, and splits it where the derivative jumps.
@@ -322,42 +321,25 @@ mod imp {
         if run.len() == 1 {
             return run.into_iter().next().ok_or_else(|| KernelError::Invalid("an empty run of curves".into()));
         }
-        let not_one = || KernelError::Invalid("the pieces of one curve are not Béziers of one degree".into());
-        let xyz = |q: &[f64; 4]| Vec3::new(q[0], q[1], q[2]);
-        let mut degree = None;
-        let mut points: Vec<[f64; 4]> = Vec::new();
-        let mut knots = Vec::new();
-        // The knot at the last joint, and the length of the span before it.
-        let (mut at, mut span) = (0.0, 1.0);
-        for c in &run {
-            let Curve::Nurbs { degree: d, points: ps, .. } = c else { return Err(not_one()) };
-            if degree.is_some_and(|p| p != *d) || ps.len() != d + 1 || *d == 0 {
-                return Err(not_one());
-            }
-            degree = Some(*d);
-            let (Some(first), Some(second)) = (ps.first(), ps.get(1)) else { return Err(not_one()) };
-            let (Some(last), Some(before)) = (points.last(), points.len().checked_sub(2).and_then(|i| points.get(i))) else {
-                points.extend(ps.iter().copied());
-                knots.extend(std::iter::repeat_n(0.0, d + 1));
-                continue;
-            };
-            let scale = last[3] / first[3];
-            if !(scale.is_finite() && scale > 0.0) {
-                return Err(not_one());
-            }
-            // The derivative of a rational Bézier on a span of length h at its end is
-            // d (w[d-1] / w[d]) (P[d] - P[d-1]) / h, at its start d (w[1] / w[0]) (P[1] - P[0]) / h.
-            let ending = (xyz(last) - xyz(before)) * (before[3] / last[3]) * (1.0 / span);
-            let starting = (xyz(second) - xyz(first)) * (second[3] / first[3]);
-            let next = starting.len() / ending.len();
-            at += span;
-            span = if next.is_finite() && next > 0.0 { next } else { 1.0 };
-            points.extend(ps.iter().skip(1).map(|q| [q[0], q[1], q[2], q[3] * scale]));
-            knots.extend(std::iter::repeat_n(at, *d));
-        }
-        let degree = degree.ok_or_else(not_one)?;
-        knots.extend(std::iter::repeat_n(at + span, degree + 1));
-        Ok(Curve::Nurbs { degree, points, knots })
+        let not_one = || KernelError::Invalid("the pieces of one curve are not Béziers".into());
+        let pieces = run
+            .iter()
+            .map(|c| match c {
+                Curve::Nurbs { degree, points, knots } => Ok(solidcore_ops::sweep::LoftCurve {
+                    degree: *degree,
+                    knots: knots.clone(),
+                    points: points.iter().map(|q| [q[0] * q[3], q[1] * q[3], q[2] * q[3], q[3]]).collect(),
+                }),
+                _ => Err(not_one()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let c = solidcore_ops::sweep::join_loft_pieces(&pieces).map_err(|_| not_one())?;
+        Ok(ops_nurbs(c))
+    }
+
+    /// A solidcore loft curve (homogeneous points) as SMLib's curve (points with their weights).
+    fn ops_nurbs(c: solidcore_ops::sweep::LoftCurve) -> Curve {
+        Curve::Nurbs { degree: c.degree, points: c.points.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]]).collect(), knots: c.knots }
     }
 
     /// A chain of sketch segments on `plane` as SMLib's curves, one each, exactly (lines, arcs,
@@ -2611,9 +2593,16 @@ mod imp {
     /// What is SMLib's stays here: a piece that goes in as its halves ([`unfolded`]) joins
     /// nothing, and a closed run that in any section turns back on itself where it meets its own
     /// start is broken half-way round, as an extrusion's is ([`broken_at_seams`]).
-    fn loft_joins(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<bool>> {
+    ///
+    /// With `runs`, the pieces' own [`Piece::joins_previous`] (the sections' matched runs of one
+    /// drawn curve, #17014) say which pieces join, instead of the agreement of the sections' speeds.
+    fn loft_joins(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<bool>> {
         let segs: Vec<Vec<Seg2>> = sections.iter().map(|(_, ps)| ps.iter().map(|x| x.seg).collect()).collect();
-        let mut joins = solidcore_ops::sweep::loft_one_curve_runs(&segs);
+        let mut joins = if runs {
+            sections.first().map(|(_, ps)| ps.iter().map(|x| x.joins_previous).collect()).unwrap_or_default()
+        } else {
+            solidcore_ops::sweep::loft_one_curve_runs(&segs)
+        };
         if !joins.contains(&true) {
             return Ok(joins);
         }
@@ -2634,45 +2623,42 @@ mod imp {
     }
 
     /// The curves of a loft's `sections` for the skin: one for each piece, and one B-spline for
-    /// each run of joined pieces ([`loft_joins`]), every section's on the first section's knots
-    /// for the run. The sections' own knots for a run agree to the measure they were joined by;
-    /// a skin through knots a breath apart would take both of each pair. A curve that is no
-    /// such run is as [`curves`] makes it.
-    fn loft_section_curves(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<Curve>>> {
-        let joins = loft_joins(sections)?;
+    /// each run of joined pieces ([`loft_joins`]), by solidcore's runs
+    /// (`solidcore_ops::sweep::loft_runs`): every section's run joined at the speed its pieces
+    /// meet with, and the runs of a column on one knot vector, knots that nearly agree shared (so
+    /// sections whose speeds agree share all of theirs). A curve that is no such run is as
+    /// [`curves`] makes it.
+    fn loft_section_curves(sections: &[(Plane, Vec<Piece>)], runs: bool) -> Result<Vec<Vec<Curve>>> {
+        let joins = loft_joins(sections, runs)?;
+        let alone = |ps: &[Piece]| -> Vec<Piece> { ps.iter().map(|x| Piece { joins_previous: false, ..x.clone() }).collect() };
         if !joins.contains(&true) {
-            return sections.iter().map(|(pl, ps)| curves(pl, ps)).collect();
+            return sections.iter().map(|(pl, ps)| curves(pl, &alone(ps))).collect();
         }
-        // Whether each curve of a section is a run: `curves` makes one curve of each piece that
-        // does not join the one before it, with the pieces that join it.
-        let mut runs: Vec<bool> = Vec::new();
-        for joined in &joins {
-            match runs.last_mut() {
-                Some(run) if *joined => *run = true,
-                _ => runs.push(false),
-            }
-        }
-        let mut all: Vec<Vec<Curve>> = sections
+        let given = sections
             .iter()
             .map(|(pl, ps)| {
-                let flagged: Vec<Piece> = ps.iter().zip(&joins).map(|(x, joined)| Piece { joins_previous: *joined, ..x.clone() }).collect();
-                curves(pl, &flagged)
+                let pieces = ps
+                    .iter()
+                    .map(|x| Ok(crate::loft_rails::loft_curve(&crate::loft_rails::nurbs(&crate::freeform::segment(pl, &x.seg)?.0)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: joins.clone() })
             })
-            .collect::<Result<_>>()?;
-        let lead: Vec<Option<Vec<f64>>> = all
-            .first()
-            .map(|section| section.iter().map(|c| if let Curve::Nurbs { knots, .. } = c { Some(knots.clone()) } else { None }).collect())
-            .unwrap_or_default();
-        for section in all.iter_mut().skip(1) {
-            for ((c, from), run) in section.iter_mut().zip(&lead).zip(&runs) {
-                if let (true, Curve::Nurbs { knots, .. }, Some(lead_knots)) = (*run, c, from)
-                    && knots.len() == lead_knots.len()
-                {
-                    knots.clone_from(lead_knots);
+            .collect::<Result<Vec<_>>>()?;
+        let runs = solidcore_ops::sweep::loft_runs(&given, true).map_err(|e| KernelError::Failed(format!("loft: the sections' curves: {e}")))?;
+        sections
+            .iter()
+            .zip(runs)
+            .map(|((pl, ps), runs)| {
+                let mut out = Vec::with_capacity(runs.len());
+                for r in runs {
+                    match r.given.and_then(|i| ps.get(i)) {
+                        Some(x) => out.extend(curves(pl, &alone(std::slice::from_ref(x)))?),
+                        None => out.push(ops_nurbs(r.curve)),
+                    }
                 }
-            }
-        }
-        Ok(all)
+                Ok(out)
+            })
+            .collect()
     }
 
     /// Ruled between two sections, else smooth through them (cubic from four).
@@ -2690,7 +2676,14 @@ mod imp {
     /// ([`loft_joins`]): the same wall, each piece still paired with its partner on its own
     /// parameter, without a jump of its first derivative where pieces of different speeds meet.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections)?, loft_degree(sections.len()))
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()))
+    }
+
+    /// [`loft`] where the pieces' [`Piece::joins_previous`] are the sections' matched runs of one
+    /// drawn curve (#17014): each run goes to the skin as one curve, joined at the speed its
+    /// pieces meet with, so the walls are as smooth as the sections.
+    pub(crate) fn loft_joined(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
+        loft_through(sections, first, &loft_section_curves(sections, true)?, loft_degree(sections.len()))
     }
 
     /// [`loft`] with every piece a curve of its own, whatever the sections agree on: what a loft
@@ -2712,7 +2705,7 @@ mod imp {
     /// section by section: what another kernel lofts.
     #[cfg(feature = "backend-occt")]
     pub(crate) fn loft_curves_of(sections: &[(Plane, Vec<Piece>)]) -> Result<Vec<Vec<Curve>>> {
-        loft_section_curves(sections)
+        loft_section_curves(sections, false)
     }
 
     /// `body`, another kernel's loft of [`loft_curves_of`], with the roles and history [`loft`]
