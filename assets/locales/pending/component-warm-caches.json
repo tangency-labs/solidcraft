@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.component_warm_caches": "Warm Link Caches",
+    "help.component.warm_caches": "Recursively builds and stores up-to-date geometry and preview caches in linked design files, from leaf parts up through subassemblies, without altering design history."
+  },
+  "ar": {
+    "cmd.component_warm_caches": "تهيئة ذاكرة التخزين المؤقت للروابط",
+    "help.component.warm_caches": "يبني ويخزّن ذواكر التخزين المؤقت للهندسة والمعاينة بشكل متكرر في ملفات التصميم المرتبطة، من الأجزاء الطرفية صعودًا عبر التجميعات الفرعية، دون تغيير سجل التصميم."
+  },
+  "de": {
+    "cmd.component_warm_caches": "Verknüpfungs-Caches aufwärmen",
+    "help.component.warm_caches": "Erstellt und speichert aktuelle Geometrie- und Vorschau-Caches rekursiv in verknüpften Konstruktionsdateien, von Einzelteilen bis hin zu Unterbaugruppen, ohne den Konstruktionsverlauf zu verändern."
+  },
+  "fr": {
+    "cmd.component_warm_caches": "Préchauffer les caches des liens",
+    "help.component.warm_caches": "Construit et enregistre de manière récursive les caches de géométrie et d'aperçu à jour dans les fichiers de conception liés, des pièces feuilles vers les sous-assemblages, sans modifier l'historique."
+  },
+  "he": {
+    "cmd.component_warm_caches": "חימום מטמון קישורים",
+    "help.component.warm_caches": "בונה ושומר באופן רקורסיבי מטמוני גיאומטריה ותצוגה מקדימה עדכניים בקובצי התכן המקושרים, מחלקי העלים כלפי מעלה דרך תתי-ההרכבות, מבלי לשנות את היסטוריית התכן."
+  },
+  "ja": {
+    "cmd.component_warm_caches": "リンクキャッシュを事前構築",
+    "help.component.warm_caches": "リンクされたデザインファイルのジオメトリおよびプレビューキャッシュを、末端部品からサブアセンブリへとボトムアップで再帰的に構築・保存します。デザイン履歴は変更しません。"
+  },
+  "ko": {
+    "cmd.component_warm_caches": "링크 캐시 미리 준비",
+    "help.component_warm_caches": "연결된 디자인 파일의 지오메트리 및 미리보기 캐시를 하위 부품에서 상위 어셈블리 순으로 재귀적으로 생성하여 저장합니다. 디자인 히스토리는 변경하지 않습니다."
+  },
+  "vi": {
+    "cmd.component_warm_caches": "Làm ấm bộ nhớ đệm liên kết",
+    "help.component.warm_caches": "Xây dựng và lưu trữ đệ quy bộ nhớ đệm hình học và xem trước mới nhất trong các tệp thiết kế được liên kết, từ các chi tiết lá lên đến cụm lắp ráp con, mà không làm thay đổi lịch sử thiết kế."
+  },
+  "zh": {
+    "cmd.component_warm_caches": "预热链接缓存",
+    "help.component.warm_caches": "按从底层零件到子装配体的顺序，递归为链接的设计文件生成并保存最新的几何与预览缓存，而不修改设计历史记录。"
+  }
+}

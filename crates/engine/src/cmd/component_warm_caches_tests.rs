@@ -1,0 +1,296 @@
+use std::io::{Cursor, Read as _, Write as _};
+use std::path::Path;
+
+use serde_json::{Value, json};
+use solidcraft_io::{CacheStanding, DesignCompression, DesignContainerReader, ProvenanceChain, ProvenanceSave};
+
+use crate::Session;
+
+fn run(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+}
+
+fn read_zip_entry(bytes: &[u8], target: &str) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut entry = archive.by_name(target).unwrap();
+    let mut out = Vec::new();
+    entry.read_to_end(&mut out).unwrap();
+    out
+}
+
+fn strip_all_caches(path: &Path) {
+    let raw = std::fs::read(path).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&raw)).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            if name.starts_with("cache/") {
+                continue;
+            }
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    std::fs::write(path, out.into_inner()).unwrap();
+}
+
+fn restamp_stale_model_cache(path: &Path) {
+    let raw = std::fs::read(path).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&raw)).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if name == "cache/model.json" {
+                let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                manifest["evaluation"] = json!(format!("{}/other-platform", "0".repeat(64)));
+                data = serde_json::to_vec(&manifest).unwrap();
+            }
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    std::fs::write(path, out.into_inner()).unwrap();
+}
+
+fn cache_standing_of(path: &Path) -> Option<CacheStanding> {
+    let bytes = std::fs::read(path).unwrap();
+    DesignContainerReader::new(Cursor::new(bytes)).unwrap().cache_standing()
+}
+
+fn has_preview_of(path: &Path) -> bool {
+    let bytes = std::fs::read(path).unwrap();
+    let mut reader = DesignContainerReader::new(Cursor::new(bytes)).unwrap();
+    reader.preview().is_some()
+}
+
+fn save_box_part(path: &Path, height: u32, cached: bool) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": height, "corner": [0, 0, 0]}));
+    run(&mut s, "file.save", json!({"path": path, "cache": cached}));
+    if !cached {
+        strip_all_caches(path);
+    }
+}
+
+fn pos_of(list: &[Value], path: &Path) -> usize {
+    let canonical = std::fs::canonicalize(path).unwrap();
+    list.iter()
+        .position(|v| std::fs::canonicalize(Path::new(v.as_str().unwrap())).ok().as_ref() == Some(&canonical))
+        .unwrap_or_else(|| panic!("expected {} in {list:?}", path.display()))
+}
+
+#[test]
+fn warms_linked_hierarchy_bottom_up_preserving_document_and_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let leaf_a = dir.path().join("leaf_a.sc");
+    let leaf_b = dir.path().join("leaf_b.sc");
+    let sub = dir.path().join("sub_asm.sc");
+    let top = dir.path().join("top_asm.sc");
+
+    save_box_part(&leaf_a, 10, false);
+    save_box_part(&leaf_b, 20, false);
+
+    let mut sub_s = Session::default();
+    run(&mut sub_s, "component.insert_design", json!({"path": &leaf_a, "name": "LeafA"}));
+    run(&mut sub_s, "component.insert_design", json!({"path": &leaf_b, "name": "LeafB", "translate": [30, 0, 0]}));
+    run(&mut sub_s, "file.save", json!({"path": &sub, "cache": false}));
+    strip_all_caches(&sub);
+
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &sub, "name": "SubAsm", "structure": true}));
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    let mut clean_top = Session::default();
+    run(&mut clean_top, "doc.open", json!({"path": &top}));
+    assert!(!clean_top.is_dirty());
+
+    let doc_snapshots: Vec<(&Path, Vec<u8>)> =
+        [&leaf_a, &leaf_b, &sub, &top].into_iter().map(|p| (p.as_path(), read_zip_entry(&std::fs::read(p).unwrap(), "document.json"))).collect();
+
+    for (p, _) in &doc_snapshots {
+        assert_eq!(cache_standing_of(p), None);
+        assert!(!has_preview_of(p));
+    }
+
+    let first = run(&mut clean_top, "component.warm_caches", json!({}));
+    assert_eq!(first["cached_count"], 4, "{first}");
+    assert_eq!(first["already_current_count"], 0, "{first}");
+    assert_eq!(first["skipped_count"], 0, "{first}");
+    assert_eq!(first["error_count"], 0, "{first}");
+    assert_eq!(first["total_count"], 4, "{first}");
+    assert!(!clean_top.is_dirty(), "warming caches must keep active session clean");
+    assert!(!clean_top.disk_changed(), "warming caches must update session disk stamp");
+
+    let cached = first["cached"].as_array().unwrap();
+    let idx_a = pos_of(cached, &leaf_a);
+    let idx_b = pos_of(cached, &leaf_b);
+    let idx_sub = pos_of(cached, &sub);
+    let idx_top = pos_of(cached, &top);
+    assert!(idx_a < idx_sub && idx_b < idx_sub, "leaves must warm before subassembly: {cached:?}");
+    assert!(idx_sub < idx_top, "subassembly must warm before active assembly: {cached:?}");
+
+    for (p, before_doc) in &doc_snapshots {
+        assert_eq!(cache_standing_of(p), Some(CacheStanding::Current), "{}", p.display());
+        assert!(has_preview_of(p), "{}", p.display());
+        let after_doc = read_zip_entry(&std::fs::read(p).unwrap(), "document.json");
+        assert_eq!(&after_doc, before_doc, "document.json changed for {}", p.display());
+
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": p}));
+        assert_eq!(reopened.model.last_recomputed, 0, "reopening {} should adopt warmed cache", p.display());
+    }
+
+    let second = run(&mut clean_top, "component.warm_caches", json!({}));
+    assert_eq!(second["cached_count"], 0, "{second}");
+    assert_eq!(second["already_current_count"], 4, "{second}");
+    assert_eq!(second["skipped_count"], 0, "{second}");
+    assert_eq!(second["error_count"], 0, "{second}");
+    assert_eq!(second["total_count"], 4, "{second}");
+}
+
+#[test]
+fn restamps_stale_cache_without_touching_authoritative_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let leaf = dir.path().join("stale_leaf.sc");
+    save_box_part(&leaf, 15, true);
+    restamp_stale_model_cache(&leaf);
+    assert_eq!(cache_standing_of(&leaf), Some(CacheStanding::Stale));
+    let before_doc = read_zip_entry(&std::fs::read(&leaf).unwrap(), "document.json");
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": &leaf, "name": "Leaf"}));
+    let res = run(&mut top, "component.warm_caches", json!({"include_active": false, "preview": true}));
+    assert_eq!(res["cached_count"], 1, "{res}");
+    assert_eq!(res["already_current_count"], 0, "{res}");
+    assert_eq!(cache_standing_of(&leaf), Some(CacheStanding::Current));
+    assert_eq!(read_zip_entry(&std::fs::read(&leaf).unwrap(), "document.json"), before_doc);
+}
+
+#[test]
+fn skips_signed_and_readonly_containers_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let signed_path = dir.path().join("signed_part.sc");
+    let ro_path = dir.path().join("readonly_part.sc");
+    let ok_path = dir.path().join("writable_part.sc");
+
+    let mut signed_s = Session::default();
+    run(&mut signed_s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let chain = ProvenanceChain::default();
+    let provenance = ProvenanceSave { source: None, chain: &chain, author: None, tool: None, note: None, created: None };
+    let signed_bytes = signed_s.design_container_signed(None, DesignCompression::Fast, false, false, &provenance).unwrap();
+    std::fs::write(&signed_path, &signed_bytes).unwrap();
+
+    save_box_part(&ro_path, 25, false);
+    let mut perms = std::fs::metadata(&ro_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&ro_path, perms).unwrap();
+
+    save_box_part(&ok_path, 35, false);
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": &signed_path, "name": "Signed"}));
+    run(&mut top, "component.insert_design", json!({"path": &ro_path, "name": "ReadOnly", "translate": [20, 0, 0]}));
+    run(&mut top, "component.insert_design", json!({"path": &ok_path, "name": "Writable", "translate": [40, 0, 0]}));
+
+    let res = run(&mut top, "component.warm_caches", json!({"include_active": false}));
+
+    // Restore writable permission so tempdir cleans up cleanly on all platforms.
+    let mut restore_perms = std::fs::metadata(&ro_path).unwrap().permissions();
+    restore_perms.set_readonly(false);
+    std::fs::set_permissions(&ro_path, restore_perms).unwrap();
+
+    assert_eq!(res["cached_count"], 1, "{res}");
+    assert_eq!(res["skipped_count"], 2, "{res}");
+    assert_eq!(res["error_count"], 0, "{res}");
+    assert_eq!(cache_standing_of(&ok_path), Some(CacheStanding::Current));
+    assert_eq!(std::fs::read(&signed_path).unwrap(), signed_bytes, "signed container must never be modified");
+    assert_eq!(cache_standing_of(&ro_path), None, "read-only file must remain uncached");
+
+    let skipped = res["skipped"].as_array().unwrap();
+    assert!(skipped.iter().any(|s| s["reason"].as_str().unwrap().contains("signed")), "{skipped:?}");
+    assert!(skipped.iter().any(|s| s["reason"].as_str().unwrap().contains("read-only")), "{skipped:?}");
+}
+
+#[test]
+fn handles_dependency_cycles_without_infinite_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let placeholder = dir.path().join("placeholder.sc");
+    let node_a = dir.path().join("node_a.sc");
+    let node_b = dir.path().join("node_b.sc");
+
+    save_box_part(&placeholder, 10, false);
+
+    let mut b_s = Session::default();
+    run(&mut b_s, "component.insert_design", json!({"path": &placeholder, "name": "ToA"}));
+    run(&mut b_s, "file.save", json!({"path": &node_b, "cache": false}));
+    strip_all_caches(&node_b);
+
+    let mut a_s = Session::default();
+    run(&mut a_s, "component.insert_design", json!({"path": &node_b, "name": "ToB"}));
+    run(&mut a_s, "file.save", json!({"path": &node_a, "cache": false}));
+    strip_all_caches(&node_a);
+
+    // Overwrite placeholder with node_a so disk graph contains node_a -> node_b -> node_a cycle.
+    std::fs::copy(&node_a, &placeholder).unwrap();
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": &node_a, "name": "EntryA"}));
+    let res = run(&mut top, "component.warm_caches", json!({"include_active": false}));
+    assert_eq!(res["error_count"], 0, "{res}");
+    let warnings = res["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("cycle")), "{warnings:?}");
+    assert!(res["cached_count"].as_u64().unwrap() >= 2, "{res}");
+}
+
+#[test]
+fn skips_dirty_active_session_and_honors_vfs_path_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let in_scope_dir = dir.path().join("allowed");
+    let out_scope_dir = dir.path().join("restricted");
+    std::fs::create_dir_all(&in_scope_dir).unwrap();
+    std::fs::create_dir_all(&out_scope_dir).unwrap();
+
+    let allowed_leaf = in_scope_dir.join("allowed_leaf.sc");
+    let denied_leaf = out_scope_dir.join("denied_leaf.sc");
+    let top_path = in_scope_dir.join("top.sc");
+
+    save_box_part(&allowed_leaf, 10, false);
+    save_box_part(&denied_leaf, 20, false);
+
+    let mut top = Session::default();
+    run(&mut top, "component.insert_design", json!({"path": &allowed_leaf, "name": "Allowed"}));
+    run(&mut top, "component.insert_design", json!({"path": &denied_leaf, "name": "Denied", "translate": [20, 0, 0]}));
+    run(&mut top, "file.save", json!({"path": &top_path, "cache": false}));
+    strip_all_caches(&top_path);
+
+    let mut dirty_top = Session::default();
+    run(&mut dirty_top, "doc.open", json!({"path": &top_path}));
+    run(&mut dirty_top, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}));
+    assert!(dirty_top.is_dirty());
+
+    let scope = solidcraft_io::vfs::PathScope::new([in_scope_dir]);
+    let res = solidcraft_io::vfs::scoped(Some(scope), || run(&mut dirty_top, "component.warm_caches", json!({})));
+
+    assert_eq!(cache_standing_of(&allowed_leaf), Some(CacheStanding::Current));
+    assert_eq!(cache_standing_of(&denied_leaf), None, "out-of-scope file must not be touched");
+    assert_eq!(cache_standing_of(&top_path), None, "dirty active file must not be warmed");
+
+    let skipped = res["skipped"].as_array().unwrap();
+    assert!(skipped.iter().any(|s| s["reason"].as_str().unwrap().contains("unsaved")), "{skipped:?}");
+    assert!(res["error_count"].as_u64().unwrap() >= 1, "{res}");
+}

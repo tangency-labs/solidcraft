@@ -76,6 +76,7 @@ pub use design::read_drawing_file;
 pub use design::read_recovery_container;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
+pub use design::update_design_container_caches;
 pub use design::write_design_container;
 pub use design::write_design_container_as_is;
 pub use design::write_design_container_reusing;

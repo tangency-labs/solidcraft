@@ -7,7 +7,7 @@ use solidcraft_doc::DesignLink;
 use super::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, ExtractParams, ExtractResult, InsertDesignParams, InsertDesignResult,
     LinkModeParams, LinksParams, LinksResult, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, UpdateLinksParams,
-    UpdateLinksResult,
+    UpdateLinksResult, WarmCachesParams, WarmCachesResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -45,6 +45,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ExtractParams>(), &["component", "path"]);
     assert_keys(input_schema_for::<CopiesParams>(), &["component"]);
     assert_keys(input_schema_for::<ReplaceWithLinkParams>(), &["component", "components", "path", "with"]);
+    assert_keys(input_schema_for::<WarmCachesParams>(), &["include_active", "preview"]);
 }
 
 #[test]
@@ -88,6 +89,8 @@ fn strict_keeps_todays_errors() {
         ("component.replace_with_link", json!({"component": 0, "with": true})),
         ("component.replace_with_link", json!({"component": 0, "path": ""})),
         ("component.replace_with_link", json!({"component": 0, "path": 7})),
+        ("component.warm_caches", json!({"include_active": "yes"})),
+        ("component.warm_caches", json!({"preview": 1})),
     ]);
 }
 
@@ -164,6 +167,17 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"with": "Plate"}), false),
             (json!({"component": "Copy"}), false),
             (json!({"component": "Copy", "with": true}), false),
+        ],
+    );
+    takes(
+        input_schema_for::<WarmCachesParams>(),
+        &[
+            (json!({}), true),
+            (json!({"include_active": true, "preview": false}), true),
+            (json!({"include_active": null, "preview": null}), true),
+            (json!({"include_active": "yes"}), false),
+            (json!({"preview": 1}), false),
+            (json!({"unknown": true}), false),
         ],
     );
 }
@@ -388,5 +402,7 @@ fn extract_copies_and_replace_replies_match_the_output_schema() {
     assert!(replaced["component"] == plate && replaced["replaced"].as_array().is_some_and(|r| r.len() == 1), "{replaced}");
     matches(output_schema_for::<ReplaceWithLinkResult>(), "component.replace_with_link", &replaced);
     assert_eq!(run("component.copies", json!({"component": plate}))["copies"], json!([]));
+    let warmed = run("component.warm_caches", json!({}));
+    matches(output_schema_for::<WarmCachesResult>(), "component.warm_caches", &warmed);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -29,6 +29,7 @@ pub const DOCUMENTED: &[&str] = &[
     "component.properties",
     "component.revert_position",
     "component.update_links",
+    "component.warm_caches",
     "config.configure",
     "config.preview",
     "config.rules",

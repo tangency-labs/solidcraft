@@ -291,10 +291,10 @@ pub(super) fn component_cycle_error(paths: impl IntoIterator<Item = PathBuf>) ->
     crate::EngineError::LinkCycle { paths: paths.into_iter().map(|path| path.to_string_lossy().into_owned()).collect() }
 }
 
-const MAX_LINK_EDGES: usize = 65_536;
+pub(super) const MAX_LINK_EDGES: usize = 65_536;
 const MAX_LINK_PATH_BYTES: usize = 64 << 20;
 // A backstop on disk and decompression work, separate from how much link data we keep.
-const MAX_LINK_SCAN_BYTES: u64 = 2 << 30;
+pub(super) const MAX_LINK_SCAN_BYTES: u64 = 2 << 30;
 
 /// A component link resolves relative paths from its file's folder. Two aliases of one
 /// file can therefore have different children if they are in different folders.
