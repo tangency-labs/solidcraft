@@ -1088,6 +1088,21 @@ The ordered list of a design's features, which SolidCraft computes from first to
 - **Elsewhere:** timeline, history, feature tree.
 - **For translators:** not the undo history.
 
+### tip (of a loft)
+
+How a loft closes at a sketch point that ends it: in a point, its walls straight from the
+profile, or in a dome that reaches the sketch point tangent to the plane through it parallel to
+the profile's sketch plane.
+
+- **In SolidCraft:** the `tip` key of a point section of `solid.loft` (`{sketch, point, tip}`)
+  and of the design file: `pointed` (the default, and a loft saved without the key) or
+  `tangent`; the Loft dialog's Tip row, shown when a sketch point is among the profiles.
+- **Don't use:** end condition (that is how a loft leaves a profile or a face), cap, apex (for
+  the choice; the apex is the sketch point itself).
+- **Elsewhere:** point end condition, sharp or tangent point, domed end.
+- **For translators:** the end of the solid, not a hint or a piece of advice; "Tangent" is the
+  geometric relation, as in a tangent constraint.
+
 ### turn (of two rounds)
 
 How two rounds of a fillet continue where they turn round a sharp corner edge between them, such

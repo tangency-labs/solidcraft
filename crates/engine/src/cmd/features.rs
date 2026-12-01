@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, OffsetEdges, Operation, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide,
-    ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftTip, OffsetEdges, Operation, PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail,
+    ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
             "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
-            "to_body_apart?: bool (Join To Object: keep the body the To Object pick is on apart, so the join changes only the bodies in `targets`; a call that names its targets keeps that body apart, and `false` takes it too); ",
+            "to_body_apart?: bool (Join To Object: keep the bodies the To Object picks (`to`, and `to2` on the second side) are on apart, so the join changes only the bodies in `targets`; a call that names its targets keeps them apart, and `false` takes them too); ",
             "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or construction point, as for `to`; ",
             "operation?: new|join|cut|intersect|auto (cut into a body, otherwise join existing solids; new in an empty component); ",
             "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); ",
@@ -135,7 +135,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "operation?, touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
-        "sections: [{sketch, profiles?} | {sketch, point: id} (an apex) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
+        "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
@@ -1580,14 +1580,16 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         operation(p, cmd)?
     };
     let mut targets = string_list(cmd, p, "targets")?;
-    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671).
-    if extent.to_body_apart && (operation != Operation::Join || extent.to.is_none()) {
-        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to`)"));
+    // Only a Join takes the body it runs to, so only a Join can keep it apart (#19671). Either
+    // side can run to one: `to`, or the second side's `to2`, and the choice is for both.
+    let to_object = extent.to.is_some() || extent.to2.is_some();
+    if extent.to_body_apart && (operation != Operation::Join || !to_object) {
+        return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to` or `to2`)"));
     }
-    // A Join To Object joins the bodies named in Target Bodies, and no other: the body it runs
-    // to stays its own body, unless the call names no targets at all (then it is the scope the
-    // app picks, as it was since 0.24.1, #6424) or asks for it (#19671).
-    if extent.to.is_some() && operation == Operation::Join && p.get("to_body_apart").is_none() {
+    // A Join To Object joins the bodies named in Target Bodies, and no other: the bodies it runs
+    // to stay their own bodies, unless the call names no targets at all (then it is the scope the
+    // app picks, as it was since 0.24.1, #6424) or asks for them (#19671).
+    if to_object && operation == Operation::Join && p.get("to_body_apart").is_none() {
         extent.to_body_apart = named;
     }
     let mut p = std::borrow::Cow::Borrowed(p);
@@ -2440,7 +2442,7 @@ fn prim_box(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(c)) => (c, true),
         _ => (point_expr(Vec3::ZERO), false),
     };
-    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred })
+    add_feature(s, p, FeatureKind::Box { corner, length: l, width: w, height: h, operation: operation(p, cmd)?, centred, turn: None })
 }
 
 fn prim_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6484,6 +6486,16 @@ pub(crate) fn rail_fit_form(v: &Value) -> std::result::Result<RailFit, &'static 
     }
 }
 
+/// A point section's `tip` as given (not `null`): pointed or tangent, in any case. The error is
+/// the message without the command's name.
+fn loft_tip_form(v: &Value) -> std::result::Result<LoftTip, &'static str> {
+    match v {
+        Value::String(t) if t.eq_ignore_ascii_case("pointed") => Ok(LoftTip::Pointed),
+        Value::String(t) if t.eq_ignore_ascii_case("tangent") => Ok(LoftTip::Tangent),
+        _ => Err("`sections[].tip` must be pointed or tangent"),
+    }
+}
+
 fn loft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.loft";
     let list = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must be a list"))?;
@@ -6518,10 +6530,14 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             })?;
             s.active_sketch = None;
             s.sketching_view = None;
+            if sec.get("tip").is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, "`tip` goes with a section's `point`"));
+            }
             sections.push(solidcraft_doc::LoftSection {
                 sketch: SketchId(sketch),
                 profiles: ProfileSel::Points { points: vec![inside] },
                 point: None,
+                tip: LoftTip::Pointed,
             });
             continue;
         }
@@ -6532,16 +6548,32 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             if !st.sketch(sketch).is_some_and(|ss| ss.sketch.points.iter().any(|q| q.id == pt)) {
                 return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
             }
+            let tip = match sec.get("tip") {
+                None | Some(Value::Null) => LoftTip::Pointed,
+                Some(v) => loft_tip_form(v).map_err(|e| bad(cmd, e))?,
+            };
             sections.push(solidcraft_doc::LoftSection {
                 sketch: SketchId(sketch),
                 profiles: solidcraft_doc::ProfileSel::All,
                 point: Some(pt.to_string()),
+                tip,
             });
             continue;
         }
-        sections.push(solidcraft_doc::LoftSection { sketch: SketchId(sketch), profiles: profiles_or_default(s, sec, sketch, cmd)?, point: None });
+        if sec.get("tip").is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, "`tip` goes with a section's `point`"));
+        }
+        sections.push(solidcraft_doc::LoftSection {
+            sketch: SketchId(sketch),
+            profiles: profiles_or_default(s, sec, sketch, cmd)?,
+            point: None,
+            tip: LoftTip::Pointed,
+        });
     }
     let (rails, rail_fit) = guide_rails(s, p, cmd, "loft", None)?;
+    if !rails.is_empty() && sections.iter().any(|sec| sec.tip == LoftTip::Tangent) {
+        return Err(bad(cmd, "not supported yet: a tangent `tip` on a loft that follows `rails`"));
+    }
     let operation = operation(p, cmd)?;
     let sketches: Vec<u64> = sections.iter().map(|sec| sec.sketch.0).collect();
     let mut targets = face_join_targets(s, p, operation, &sketches, cmd)?;
@@ -6919,7 +6951,18 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
         Some(v) => Some(solidcraft_doc::ScaleAbout::Pick { at: super::construct::geo(s, Some(v), cmd, "about")? }),
     };
-    add_feature(s, p, FeatureKind::Scale { bodies: bodies.into_iter().map(BodyName).collect(), origin: Position(origin), about, factor, factors })
+    add_feature(
+        s,
+        p,
+        FeatureKind::Scale {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            origin: Position(origin),
+            about,
+            factor,
+            factors,
+            keeps_thread_records: false,
+        },
+    )
 }
 
 fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {

@@ -441,3 +441,23 @@ pub fn same_surface(
     solidcore::query::same_surface::same_surface(&a.kernel(), &b.kernel(), tol, &region)
         .map_err(crate::error::status)
 }
+
+/// The analytic surface `found` (a plane, cylinder, cone, sphere or torus a reader recognised in a
+/// face's NURBS) rebuilt on `form`, that NURBS as written, so a written face reads back to the same
+/// numbers (#24663): the kernel's `AnalyticSupport::build`, which proves that `form` lies on `found`
+/// and evaluates as it at its own parameters, keeps `found`'s placement, radii and semi-angle, and
+/// takes `form` as its NURB. `None` where `found` has no analytic support.
+///
+/// # Errors
+/// The kernel's: `form` off `found` or not its parametrisation, those of the recognisers and
+/// evaluations, a cancellation.
+pub fn analytic_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: &solidcore::surface::surface::Surface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    match solidcore::surface::implicit::AnalyticSupport::of(found) {
+        Some(support) => support.build(k, form).map(Some),
+        None => Ok(None),
+    }
+}
