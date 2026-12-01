@@ -1542,9 +1542,13 @@ pub fn side_edgeuse_across_end_face_run_on(
     if check_tangential_edgeuse_at_vertex(k, target, n_eu, at, ang_tol_deg)? {
         return Ok(None);
     }
+    // G runs on into H tangentially: within the kernel's angle tolerance, not the corner's
+    // tangency tolerance (#5181: a 220 mm chamfer's end face meets an 8° taper, inside the
+    // corner's 10°, and its rail runs on past the side edge onto the taper's line as before)
     let t_eu = eu1::primary_edgeuse(target, t)?
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
-    if !check_tangential_edgeuse_at_vertex(k, target, t_eu, at, ang_tol_deg)? {
+    let run_on_tol_deg = ang_tol_deg.min(crate::geom::tol::ANG_TOL_DEG);
+    if !check_tangential_edgeuse_at_vertex(k, target, t_eu, at, run_on_tol_deg)? {
         return Ok(None);
     }
     for x in edge::edgeuses(target, n, None, None)? {
