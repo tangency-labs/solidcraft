@@ -29,6 +29,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Sketch => Some("sketch.create"),
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
+        Kind::MoveFace { .. } => Some("solid.transform_face"),
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
         Kind::SketchModify(k) => Some(crate::sketch_modify_ui::command(k)),
