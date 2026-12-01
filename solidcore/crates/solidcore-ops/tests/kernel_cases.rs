@@ -1213,7 +1213,7 @@ fn measure(
                             .map_err(|e| e.to_string())?
                             .surface
                             .as_ref()
-                            .and_then(|s| s.procedural_blend());
+                            .and_then(solidcore::surface::surface::Surface::procedural_blend);
                         if !matches!(kept, Some(BlendRef::Procedural(pb)) if pb.chamfer().is_some())
                         {
                             return Err(format!("reimport lost the procedural chamfer on {id:?}"));
