@@ -15,7 +15,7 @@
 1. **Intent never adds a timeline row and never changes the B-rep.** It is not a feature. It is attached to faces by their exact names, so it follows the design when the design is edited.
 2. **Setups pick the process.** A design has a list of **setups** and one active setup. Each setup names a process (none, FDM printing or CNC machining; more are listed under future work), what it covers (the whole design, a body or a part) and the process settings. A design with one setup behaves like a single design-wide mode. A **Show manufacturing intent** toggle in the viewer toolbar draws the active setup's intent in the model, whatever tool is open. The saved values live in a Manufacturing tab in Document Settings.
 3. **One part, several processes.** An intent item can hold one value per process. A hole is tapped M3x0.5 under CNC and takes an M3 heat-set insert under FDM. Same part, two ways, as two setups; the model's hole stays as designed.
-4. **Export follows where you export from.** File > Export always writes the nominal design, with no intent applied. Exporting from a setup writes that setup's prepared body, on a copy, in any format, STEP included: bridge discs and insert bores for FDM, cosmetic thread callouts for CNC. The design file and the model never contain generated geometry.
+4. **Export matches the screen.** What you see on screen is what you export. File > Export includes the active setup's intent exactly when it is shown in the view, in any format, and says so. Exporting from a setup is the explicit "prepare for this process" route and always applies that setup. It writes that setup's prepared body, on a copy, in any format, STEP included: bridge discs and insert bores for FDM, cosmetic thread callouts for CNC. The design file and the model never contain generated geometry.
 5. **Nothing changes until a person adds a setup.** Existing designs have no setups, so their exports are unchanged.
 
 The core is generic: items attached to exact face names (later also to features) with an automatic, on or off state, a value per process, a list of setups with an active one, per-process settings with per-setup overrides, one view-only overlay toggle, a saved visibility (eye) per item, generic commands, and an export-from-a-setup hook. Each kind of intent (print bridge, hole process) plugs into it as one module and one registry line. Print bridges are the first kind.
@@ -63,7 +63,7 @@ The two meet at one point. Both need to refer to faces that survive edits, and b
 - Intent follows edits, because it is attached to exact face names.
 - One part, several processes: setups with an active one, and per-process values on an item.
 - Intent is visible in the model through one view toggle, in every tool, not only inside the tool that made it.
-- Plain File > Export is always the nominal design. Exporting from a setup applies that setup on a copy, in any format. The design file never holds generated geometry.
+- File > Export includes the active setup's intent exactly when it is shown in the view, and writes the plain design otherwise. Exporting from a setup always applies that setup. Either way the intent is applied on a copy, in any format, and the design file never holds generated geometry.
 - Print bridges: automatic detection, a per-hole override, a clear display, and export discs.
 - Everything is a command with an input and output schema. A programmatic call never opens a dialog.
 - A model general enough that other intents and processes can be added without a new storage design.
@@ -168,9 +168,9 @@ The overlay is drawing only: it is not in the model tree's geometry, is not pick
 
 ### 4.7 Export
 
-**Export follows where you export from.**
+**Export matches the screen.** What you see on screen is what you export. A plain export is one thing; "export this for 3D printing this way" is another, and each has its own route.
 
-- **File > Export always writes the nominal design**: no intent applied, in every format. When the design has setups, the export dialog shows one hint line: "Export from a setup to include manufacturing intent."
+- **File > Export includes the active setup's intent exactly when it is shown in the view**, in every format: a setup is active and the view's "Show manufacturing intent" toggle is on. Otherwise it writes the plain design. Whenever intent is included, the export dialog says so in one line, for example "Includes manufacturing intent from setup Print, FDM: 1 print bridge", with a checkbox **Export the plain design instead**. The checkbox applies to this export only and is not remembered. Detached-item blocking and per-item refusal (below) apply when intent is included.
 - **Exporting from a setup** (a UI entry on the setup, and the command `intent.setup.export`) writes that setup's **prepared body** on a copy, in any format, STEP included. The file is named as prepared, for example `<name> (<setup name>).stl`. The design and its bodies are not touched.
 
 | Exported from a setup | FDM | CNC |
@@ -222,14 +222,14 @@ Each has an input and output schema; none opens a dialog when called by a script
 | `intent.show` | Turns the **Show manufacturing intent** overlay on or off (view state, not saved). |
 | `tool.manufacturing_intent` | Opens the intent panel for a person. |
 
-The plain export commands (`file.save_mesh`, the 3MF, STL and STEP exports, and drawing export) always write the nominal design and take no intent parameter. Only `intent.setup.export` applies intent.
+The programmatic export commands (`file.save_mesh`, the 3MF, STL and STEP exports, and drawing export) take an explicit option, `manufacturing_intent: true|false`, which defaults to false: no screen, no surprise. The UI passes true when intent is shown and the plain-design checkbox is not ticked. Scripts and MCP get the plain design unless they ask. `intent.setup.export` always applies its setup.
 
 ## 7. UI
 
 - A **Manufacturing** tab in Document Settings holds the saved values: the list of setups (add, rename, delete, choose the active one), each with its process, its target and its profile, and per-process defaults. Under FDM the profile holds the layer height, print direction, line width and minimum wall.
 - A **Show manufacturing intent** toggle in the viewer toolbar. It is view-only and not saved. This is one place, not one per tool.
 - An intent panel with a list of items (name, kind, state, an eye for visibility, the value for the active process, suggested or not) and a pick in the viewport that sets an item's state.
-- An **Export** entry on each setup, which writes the prepared body and says what it adds (for example "3 bridges, 2 insert bores"). It shows the detached-item report with an **Export anyway** button. File > Export shows one hint line when the design has setups: "Export from a setup to include manufacturing intent."
+- An **Export** entry on each setup, which writes the prepared body and says what it adds (for example "3 bridges, 2 insert bores"). It shows the detached-item report with an **Export anyway** button. File > Export follows the screen as described in section 4.7, with its one-line statement and the **Export the plain design instead** checkbox.
 - New strings go in `assets/locales/pending/`; no new Preferences rows; no new icon is required for the first version, and any added icon is original and recorded in ATTRIBUTION.
 - Detached items appear in the list with their reason, and can be deleted there.
 
