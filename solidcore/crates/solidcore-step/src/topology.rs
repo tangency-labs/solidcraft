@@ -2080,7 +2080,8 @@ fn circle_edge(b: &crate::geom::BSplineCurve, ps: P3, pe: P3, same_sense: bool, 
 }
 
 /// A spline or polyline: the vertices' parameters by projection. On an open curve the edge runs
-/// the way its vertices go; on a closed one (its ends coincide) the edge's sense decides, and a
+/// the way its vertices go; on a closed one (its ends coincide), and for an edge with one vertex
+/// at both ends, the edge's sense decides, and a
 /// vertex at the seam takes whichever end the sense needs.
 fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool, tol: f64) -> R<Mapped> {
     let eval = CurveEval::new(&curve).map_err(|e| e.to_string())?;
@@ -2096,9 +2097,10 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         _ => Vec::new(),
     };
     if closed {
+        // One vertex at both ends: only the edge's sense says which way round it runs.
         if !curve_closed {
             let interval = loop_on_open_curve(&eval, a, b, &knots, ps, tol)?;
-            return Ok(Mapped { curve, interval, with_step: true, sense_mismatch: false });
+            return Ok(Mapped { curve, interval, with_step: same_sense, sense_mismatch: false });
         }
         // The whole curve, from its one vertex round to it again. A vertex at the curve's seam
         // (within the tolerance of its ends) keeps the curve as it is; a vertex elsewhere on it
@@ -2119,10 +2121,10 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
             .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
             .unwrap_or(t);
         if t - a <= eps || b - t <= eps || v3(ps).dist(pa).min(v3(ps).dist(pb)) <= tol {
-            return Ok(Mapped { curve, interval: [a, b], with_step: true, sense_mismatch: false });
+            return Ok(Mapped { curve, interval: [a, b], with_step: same_sense, sense_mismatch: false });
         }
         let curve = crate::kernel::restart_curve(&ends_joined(curve), t)?;
-        return Ok(Mapped { curve, interval: [t, t + (b - a)], with_step: true, sense_mismatch: false });
+        return Ok(Mapped { curve, interval: [t, t + (b - a)], with_step: same_sense, sense_mismatch: false });
     }
     let ts = project(&eval, a, b, &knots, v3(ps)).ok_or("no parameter for the edge's start")?;
     let te = project(&eval, a, b, &knots, v3(pe)).ok_or("no parameter for the edge's end")?;
