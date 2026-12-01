@@ -484,7 +484,7 @@ fn a_spheres_pole_normal_is_the_surfaces_normal_on_the_gpu() {
 /// A cone's apex has a node of its own for each triangle there, at the triangle's own place on
 /// the collapsed side, and the shader gives each its own normal, near the CPU's (#24803). It
 /// takes it from a step inside, where f32 leaves the tangent round the axis short, so there the
-/// two agree to about a degree.
+/// two agree only to a degree or so (0.011 rad on an RTX 3050, 0.020 on llvmpipe).
 #[test]
 fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
     let Some(gpu) = gpu() else { return };
@@ -498,7 +498,7 @@ fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
     let (mut corners, mut across) = (0, std::collections::BTreeSet::new());
     for (k, ((p, n), m)) in got.positions.iter().zip(&got.normals).zip(&cpu.normals).enumerate() {
         let apex = p.dist(Vec3::Z * 20.0) < 1e-4;
-        assert!(n.dist(*m) < if apex { 2e-2 } else { 2e-3 }, "normal {k} {n:?}, CPU {m:?}");
+        assert!(n.dist(*m) < if apex { 3e-2 } else { 2e-3 }, "normal {k} {n:?}, CPU {m:?}");
         if apex {
             corners += 1;
             across.insert([(n.x * 100.0).round() as i64, (n.y * 100.0).round() as i64]);
