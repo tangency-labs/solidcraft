@@ -6366,3 +6366,56 @@ fn a_closed_spline_at_the_record_cap_refuses_a_knot_inserted_off_a_knot() {
     let err = crate::kernel::restart_curve(&curve, 0.500123456).unwrap_err();
     assert!(err.contains("control points"), "{err}");
 }
+
+/// A closed clamped spline of `count` points (the first point repeated last) of `degree`.
+fn closed_clamped_circle(count: usize, degree: usize) -> BCurve {
+    let turns = (count - 1) as f64;
+    let mut points: Vec<[f64; 3]> = (0..count - 1)
+        .map(|i| {
+            let t = std::f64::consts::TAU * (i as f64) / turns;
+            [10.0 * det::cos(t), 10.0 * det::sin(t), 0.0]
+        })
+        .collect();
+    points.push(points[0]);
+    BCurve::Spline { knots: clamped_knots(count, degree), points }
+}
+
+/// Restarting off a knot cuts the curve at the seam into a tail over [start, end] and a head over
+/// [0, start]. With the knots 0, 1, 2, ... and the seam in the first span, the tail keeps all
+/// `count - degree - 1` interior knots and gains `degree + 1` at the seam, so it has `count`
+/// points; the head has no interior knot, so `degree + 1`; they share the seam point. The curve
+/// restarted has `count + degree` points. A record never holds one past the cap: the count is
+/// refused by the same message as an imported curve's, before any record is made.
+#[test]
+fn a_restart_that_grows_a_spline_past_the_record_cap_is_refused_with_its_count() {
+    for degree in [2, 3, 16] {
+        let grown = 131_072 + degree;
+        let curve = closed_clamped_circle(131_072, degree);
+        let err = crate::kernel::restart_curve(&curve, 0.500123456).unwrap_err();
+        assert_eq!(err, format!("a B-spline with {grown} control points"), "degree {degree}");
+    }
+    // One point short of that growth lands on the cap exactly, and is a record.
+    for degree in [2, 3] {
+        let curve = closed_clamped_circle(131_072 - degree, degree);
+        match crate::kernel::restart_curve(&curve, 0.500123456) {
+            Ok(BCurve::Spline { points, .. }) => assert_eq!(points.len(), 131_072, "degree {degree}"),
+            other => panic!("degree {degree}: {other:?}"),
+        }
+    }
+}
+
+/// Clamping an unclamped spline cuts it to [knots[degree], knots[count]], inserting a knot to full
+/// multiplicity at each end. The cut keeps the `count - degree - 1` knots between its ends at
+/// most, and adds `degree + 1`, so it never has more than `count` points: a spline within the cap
+/// stays within it, and one past the cap is refused with its count.
+#[test]
+fn clamping_never_grows_a_spline_past_the_record_cap() {
+    let degree = 2;
+    let uniform = |count: usize| (0..count + degree + 1).map(|i| i as f64).collect::<Vec<_>>();
+    let points = |count: usize| (0..count).map(|i| [i as f64, (i % 7) as f64, 0.0, 1.0]).collect::<Vec<_>>();
+    let (knots, controls) = crate::assembly::clamped(degree, uniform(131_072), points(131_072)).unwrap();
+    assert_eq!(controls.len(), 131_072);
+    assert_eq!(knots.len(), 131_072 + degree + 1);
+    let err = crate::assembly::clamped(degree, uniform(131_073), points(131_073)).unwrap_err();
+    assert!(err.contains("a B-spline with 131073 control points"), "{err}");
+}
