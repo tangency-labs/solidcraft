@@ -8,10 +8,10 @@
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec2;
 use solidcraft_doc::{ThreadInfo, ids};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Group, MAX_SIDE_MM, Scene};
+use solidcraft_kernel::api::Vec2;
 
 use super::*;
 
