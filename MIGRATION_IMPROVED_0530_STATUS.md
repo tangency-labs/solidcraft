@@ -230,7 +230,12 @@ The parsed model remains a Parasolid source model. It is not yet converted to `s
 
 The archived fixture `TOOLS TEST-1.x_t` has a common header identifying SolidWorks 2024 / Parasolid 35.1, but the internal text-stream key is `SCH_1000000_100040`. The `parasolid-core` built-in support matrix does **not** list provider schema `100040`; the built-in SolidWorks key `SCH_3501256_35102_13006` is not a substitute for this stream key.
 
-For this fixture the parser must receive the matching `sch_100040.sch_txt` catalog, obtained from the local licensed SolidWorks/Parasolid installation. It is not copied into this repository. The custom-catalog API validates the catalog's schema ID before parsing. Even after schema resolution succeeds, B-rep mapping completeness and geometry fidelity still have to be checked; a parsed header or a mapped body count is not proof of a successful import.
+There are now two explicit ways to investigate it:
+
+1. **Preferred / exact:** supply `sch_100040.sch_txt` from the local licensed SolidWorks/Parasolid installation. The catalog route validates that its numeric schema ID is exactly `100040` before parsing. The catalog itself is not copied into this repository.
+2. **Experimental / no catalog:** `parse_parasolid_experimental_v10_100040` builds an in-memory provider from the reviewed 13006 SolidWorks definitions and applies the two V10 differences documented by an independent parser: FIN has no leading attributes pointer; ATTRIB_DEF has no field-label pointer and has 13 rather than 14 legal owners. This evidence was reported against a separate SolidWorks V10 part with 10 faces, not against our multi-body assembly. The API therefore marks its result as `ExperimentalV10Standard13006`; it is not a built-in profile and must not be treated as a generally supported 100040 schema.
+
+Both routes only return a Parasolid source model. Even if parsing and topological mapping succeed, completeness, diagnostics, geometry fidelity, units and instance transforms must still be checked before a SolidCraft record adapter is written.
 
 Changed files for this step:
 - `Cargo.toml` — pinned parser dependency
@@ -238,7 +243,7 @@ Changed files for this step:
 - `Cargo.lock` — locked exact Git revision
 - `crates/io/Cargo.toml` — IO dependency
 - `crates/io/src/lib.rs` — public module
-- `crates/io/src/parasolid.rs` — source inspection, parsing, summary API and optional real-fixture test
+- `crates/io/src/parasolid.rs` — source inspection, parsing, summary API, schema basis tracking, and optional real-fixture tests (catalog and experimental V10)
 - `scripts/parasolid-preflight.ps1` — Windows local-fixture preflight
 - `.github/workflows/parasolid-preflight.yml` — branch-scoped IO compile/test workflow
 
@@ -255,7 +260,7 @@ To run the opt-in local test from the repository root on Windows, use:
 ```powershell
 .\scripts\parasolid-preflight.ps1 -XtPath "D:\CAD\TOOLS TEST-1.x_t"
 ```
-The script searches common SOLIDWORKS installation folders for `sch_100040.sch_txt`; pass `-SchemaCatalogPath` when the catalog is in a custom location. It does not upload the X_T or catalog.
+The script first searches common SOLIDWORKS installation folders for `sch_100040.sch_txt`; pass `-SchemaCatalogPath` for a custom location. If no catalog is found, it runs the explicitly experimental V10/13006 fallback and labels the result as such. It does not upload the X_T or catalog.
 
 The branch-scoped workflow has started as run 46622379796 on commit 977cb2493c6ef9502f002af08db0c975eb6ad54a. Runner setup and Rust toolchain installation succeeded; `cargo check -p solidcraft-io --locked` is still in progress and the extension test is pending. No final compiler/test result is claimed.
 
