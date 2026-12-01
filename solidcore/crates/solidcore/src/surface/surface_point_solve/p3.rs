@@ -32,7 +32,10 @@
 //! upstream reports the saddle as the minimum (`plan/upstream-issues/WR-23428--*`). Not upstream
 //! (#23057): [`Surface::global_point_solve_1_answer`] also says why an empty answer is
 //! empty ([`EmptyAnswer`]): proved, when the tree solve answered with none and every
-//! leaf of its tree was excluded by its box's distance, or not.
+//! leaf of its tree was excluded by its box's distance, or not. Not upstream (#24861):
+//! when `Signed3dDirectedMaximize` sits on a singular pole (e.g. a tilted sphere's pole)
+//! that is not optimal, [`SurfPtSolveStepper::leave_singular_pole`] steps strictly uphill
+//! off the pole along the steepest inward meridian so Newton iteration can proceed.
 
 use super::p1::ErrorNormType;
 use super::p2::with_out_of_bounds_enabled_in_place;
@@ -50,6 +53,7 @@ use crate::geom::solution_array::{Solution, SolutionArray, SolutionObject, Solut
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::surface::surface::p1::zone_tol_3d;
@@ -300,17 +304,17 @@ impl SurfPtSolveStepper<'_> {
         let c = sv.dot(sv) + g.dot(svv);
         // the smaller eigenvalue of [[a, b], [b, c]] and its eigenvector, the longer of the
         // two rows of the matrix less it, turned a quarter
-        let low = 0.5 * (a + c) - (0.5 * (a - c)).hypot(b);
+        let low = 0.5 * (a + c) - det::hypot(0.5 * (a - c), b);
         if low.is_nan() || low >= 0.0 {
             return Ok(false);
         }
         let (e1, e2) = (Point2::new(b, low - a), Point2::new(low - c, b));
-        let e = if e1.x.hypot(e1.y) >= e2.x.hypot(e2.y) {
+        let e = if det::hypot(e1.x, e1.y) >= det::hypot(e2.x, e2.y) {
             e1
         } else {
             e2
         };
-        let len = e.x.hypot(e.y);
+        let len = det::hypot(e.x, e.y);
         if len.is_nan() {
             return Ok(false);
         }
@@ -420,6 +424,124 @@ impl SurfPtSolveStepper<'_> {
     /// The disabled crease check (`CheckCrease`): `(processed, found)` is `(false, false)`.
     pub fn check_crease(&mut self, _previous: &mut Self) -> (bool, bool) {
         (false, false)
+    }
+
+    /// Not upstream (#24861): when [`SolverOperation::Signed3dDirectedMaximize`] sits on a
+    /// singular pole (one first derivative vanishes, e.g. a sphere or revolved dome's pole)
+    /// that is not already optimal, scans meridians across the collapsed parameter to find
+    /// the steepest inward uphill tangent and steps strictly uphill into the non-singular
+    /// interior so Newton iteration can converge. Returns `Ok(true)` if the stepper moved,
+    /// `Ok(false)` when not singular, already converged, or no inward meridian climbs (such
+    /// as a sharp cone apex that is itself the directed maximum).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] or cancellation from surface evaluations.
+    pub fn leave_singular_pole(&mut self, k: &Kernel) -> Result<bool> {
+        const POLE_SAMPLES: usize = 16;
+        if self.base.solver_op() != SolverOperation::Signed3dDirectedMaximize {
+            return Ok(false);
+        }
+        let (is_sing, which) = self.is_singular()?;
+        if !is_sing || self.converged_with(k, true)? {
+            return Ok(false);
+        }
+        let domain = *self.base.domain();
+        let uv = self.uv();
+        let pole_pos = self.pos()?;
+        let base_gap = self.gap_length()?;
+        if !base_gap.is_finite() {
+            return Ok(false);
+        }
+        let climb = -self.base.dir_vec();
+        let pole_height = pole_pos.dot(climb);
+        let tight = self.base.tight_tol();
+        let surface = self.base.surface();
+
+        let (u_ivl, v_ivl) = (domain.u_interval(), domain.v_interval());
+        let (u_len, v_len) = (u_ivl.length(), v_ivl.length());
+        if u_len <= EFF_ZERO || v_len <= EFF_ZERO {
+            return Ok(false);
+        }
+
+        // Collapse along U (`|Su| ~ 0`): `u` sweeps around the pole and `v` leaves it.
+        // Collapse along V (`|Sv| ~ 0`): `v` sweeps around the pole and `u` leaves it.
+        let (collapse_u, radial_ivl, radial_len, radial_at, sweep_ivl, sweep_len) = match which {
+            SurfParamType::U => (true, v_ivl, v_len, uv.y, u_ivl, u_len),
+            SurfParamType::V => (false, u_ivl, u_len, uv.x, v_ivl, v_len),
+            _ => return Ok(false),
+        };
+        let signs: &[f64] = if radial_at >= radial_ivl.max() - 1e-4 * radial_len {
+            &[-1.0]
+        } else if radial_at <= radial_ivl.min() + 1e-4 * radial_len {
+            &[1.0]
+        } else {
+            &[-1.0, 1.0]
+        };
+
+        let mut best: Option<(f64, f64, f64)> = None;
+        for i in 0..=POLE_SAMPLES {
+            let sweep = sweep_ivl.min() + (i as f64 / POLE_SAMPLES as f64) * sweep_len;
+            let sample_uv = if collapse_u {
+                Point2::new(sweep, radial_at)
+            } else {
+                Point2::new(radial_at, sweep)
+            };
+            let (_, su, sv) = match surface.evaluate_1st_derivatives(k, sample_uv, false, false) {
+                Ok(v) => v,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            let deriv = if collapse_u { sv } else { su };
+            let len = deriv.length();
+            if len <= EFF_ZERO || !len.is_finite() {
+                continue;
+            }
+            let unit = deriv / len;
+            for &sign in signs {
+                let score = (sign * unit).dot(climb);
+                if score > EFF_ZERO_SQRT && best.is_none_or(|(_, _, s)| score > s) {
+                    best = Some((sweep, sign, score));
+                }
+            }
+        }
+        let Some((best_sweep, sign, _)) = best else {
+            return Ok(false);
+        };
+
+        let mut cand = Self::copy_of(k, self);
+        for frac in [1e-2, 1e-3, 1e-4] {
+            let radial = (radial_at + sign * frac * radial_len)
+                .max(radial_ivl.min())
+                .min(radial_ivl.max());
+            if (radial - radial_at).abs() <= EFF_ZERO * radial_len {
+                continue;
+            }
+            let new_uv = if collapse_u {
+                Point2::new(best_sweep, radial)
+            } else {
+                Point2::new(radial, best_sweep)
+            };
+            cand.set_uv(new_uv);
+            let cand_pos = match cand.pos() {
+                Ok(p) => p,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            let cand_gap = match cand.gap_length() {
+                Ok(g) => g,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            if cand_pos.dot(climb) > pole_height + tight
+                && cand_gap < base_gap
+                && !cand.is_singular()?.0
+            {
+                self.assign(&cand);
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Chooses the next Newton, tangent-plane or line-search step (`FindNextStep`).
@@ -860,6 +982,12 @@ impl Surface {
         let mut reason = StillIterating;
         let mut iterations = 0;
         while iterations < 35 {
+            if op == SolverOperation::Signed3dDirectedMaximize && curr.leave_singular_pole(k)? {
+                next.assign(&curr);
+                iterations += 1;
+                curr.set_iter_count(iterations);
+                continue;
+            }
             let step = next.find_next_step(k, &mut curr)?;
             reason = step.reason;
             if next.converged_with(k, true)? {
@@ -1129,6 +1257,112 @@ mod tests {
         assert!(
             (u.abs() - 0.081_694_181_142_568_487).abs() < bound && v.abs() < bound,
             "({u}, {v})"
+        );
+    }
+
+    /// #24861: `Signed3dDirectedMaximize` started right on the singular pole of a tilted
+    /// sphere (both standard U/V and `swap_uv`) leaves the pole along the steepest uphill
+    /// meridian and converges to the exact directed maximum `z = 5.0` instead of stalling
+    /// at the pole's height `5 cos(18°) = 4.755283`.
+    #[test]
+    fn directed_maximize_started_on_a_tilted_sphere_pole_converges_to_the_maximum() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::surface::sphere::{Sphere, SphereOptions};
+
+        let k = Kernel::default();
+        let rad = 18.0_f64.to_radians();
+        let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+        let y = z.cross(Vec3::X);
+        let mut frame = Axis2Placement::default();
+        frame.set_canonical(Point3::ZERO, Vec3::X, y).unwrap();
+
+        for swap_uv in [false, true] {
+            let mut sp = Sphere::new(
+                &k,
+                frame.origin(),
+                frame.x_axis(),
+                frame.y_axis(),
+                Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+                5.0,
+                SphereOptions {
+                    swap_uv,
+                    ..SphereOptions::default()
+                },
+            )
+            .unwrap();
+            sp.make_nurb(&k).unwrap();
+            let s = Surface::from(sp);
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let pole_guess = if swap_uv {
+                Point2::new(dom.max().x, dom.min().y + 0.18 * dom.y_length())
+            } else {
+                Point2::new(dom.min().x + 0.18 * dom.x_length(), dom.max().y)
+            };
+            let r = s
+                .local_point_solve_1::<()>(
+                    &k,
+                    &dom,
+                    SolverOperation::Signed3dDirectedMaximize,
+                    Vec3::Z,
+                    pole_guess,
+                    None,
+                )
+                .unwrap();
+            assert!(r.found, "swap_uv={swap_uv}");
+            assert_eq!(
+                r.reason,
+                TerminationReason::FoundAnswerConverged,
+                "swap_uv={swap_uv}"
+            );
+            let uv = Point2::new(
+                r.solution.start.param(0).unwrap(),
+                r.solution.start.param(1).unwrap(),
+            );
+            let pt = s.evaluate_point(&k, uv).unwrap();
+            assert!(
+                (pt.z - 5.0).abs() <= 1e-12,
+                "swap_uv={swap_uv}: expected z=5.0, got {pt:?}"
+            );
+        }
+
+        // Sharp cone whose apex at (0, 0, 10) genuinely IS the +z maximum: no inward
+        // meridian climbs along +z, so `leave_singular_pole` keeps the apex.
+        let cone = crate::surface::cone::Cone::create_canonical(
+            &k,
+            &Axis2Placement::default(),
+            5.0,
+            0.0,
+            10.0,
+            false,
+            false,
+        )
+        .unwrap();
+        let cone_s = Surface::from(cone);
+        let cone_dom = cone_s.natural_uv_domain_with_nurb(&k).unwrap();
+        let apex_guess = Point2::new(
+            cone_dom.min().x + 0.25 * cone_dom.x_length(),
+            cone_dom.max().y,
+        );
+        let r = cone_s
+            .local_point_solve_1::<()>(
+                &k,
+                &cone_dom,
+                SolverOperation::Signed3dDirectedMaximize,
+                Vec3::Z,
+                apex_guess,
+                None,
+            )
+            .unwrap();
+        assert!(r.found);
+        let uv = Point2::new(
+            r.solution.start.param(0).unwrap(),
+            r.solution.start.param(1).unwrap(),
+        );
+        let pt = cone_s.evaluate_point(&k, uv).unwrap();
+        assert!(
+            (pt.z - 10.0).abs() <= 1e-9,
+            "cone apex maximum should stay at z=10, got {pt:?}"
         );
     }
 }

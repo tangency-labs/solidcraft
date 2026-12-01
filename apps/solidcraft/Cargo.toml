@@ -38,6 +38,9 @@ neg_cmp_op_on_partial_ord = "allow"
 print_stderr = "deny"
 
 [dependencies]
+# The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
+# starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
+solidcraft-cli = { path = "../solidcraft-cli" }
 solidcraft-viewport-gpu = { workspace = true }
 # Our own window runner, when asked for (`own_runner`).
 solidcraft-window-gpu = { workspace = true }
@@ -98,6 +101,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",
@@ -147,6 +151,9 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 # already in the tree through eframe and winit).
 raw-window-handle = "0.6"
 x11rb = { version = "0.13", default-features = false }
+# The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
+# API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The desktop's dark or light preference through the XDG Desktop Portal (src/desktop_theme.rs,

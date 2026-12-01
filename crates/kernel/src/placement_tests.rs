@@ -193,6 +193,8 @@ fn blend_kinds(body: &Body) -> Vec<&'static str> {
             Surface::Blend { definition } => Some(match definition.as_ref() {
                 BlendDefinition::Procedural(_) => "procedural",
                 BlendDefinition::ExactRound(_) => "exact",
+                BlendDefinition::Offset(_) => "offset",
+                BlendDefinition::BlendOffset(_) => "blend offset",
             }),
             _ => None,
         })
@@ -305,6 +307,7 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
 #[test]
 fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let source = periodic_cylinder();
+    assert!(std::sync::Arc::ptr_eq(&source.shared_record(), &source.shared_record()), "sharing a ready record keeps its allocation");
     let (c, s) = (0.6f64.cos(), 0.6f64.sin());
     let turn = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
@@ -335,6 +338,10 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(twice.record.pending() && placed.record.pending());
     // Read: exactly the eager move's record.
     let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
+    let shared = placed.shared_record();
+    assert_eq!(*shared, eager(&turn));
+    assert!(std::sync::Arc::ptr_eq(&shared, &placed.clone().shared_record()), "the placed record is moved once and shared by clones");
+    assert!(!placed.record.pending(), "sharing exact geometry resolves the lazy placement");
     assert_eq!(*placed.record(), eager(&turn));
     assert_topology(&source, &placed, turn);
     let both: [[f64; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| turn[i][k] * shift[k][j]).sum()));
@@ -379,4 +386,28 @@ fn a_translation_past_the_coordinate_ceiling_is_refused() {
     assert!(near.record.pending(), "a 1e9 translation stays lazy");
     let short = transform_matrix(&body, shift(10.0)).unwrap();
     assert!(short.record.pending(), "a 10 mm translation stays lazy");
+}
+
+/// A hole of a body mirrored in SMLib is still a bore, where the mirror puts it: its wall's NURBS
+/// form runs against its cylinder, and the shell's side is read as the cylinder's.
+#[test]
+fn a_mirrored_hole_is_still_a_bore() {
+    let plate = crate::box_solid(Vec3::ZERO, Vec3::new(30., 40., 20.)).unwrap();
+    let hole = crate::cylinder(Vec3::new(20., 20., -5.), Vec3::Z, 5.0, 30.0).unwrap();
+    let holed = crate::boolean(&plate, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+    // The mirror in x = 0.
+    let mirror = [[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+    let mirrored = transform_matrix(&holed, mirror).unwrap();
+    let o = solidcore_record::hole_stacks::Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
+    for (what, body, x) in [("source", &holed, 20.0), ("mirrored", &mirrored, -20.0)] {
+        let Ok(read) = crate::hole_stacks(&[body.record()], &o) else { panic!("{what}: hole stacks refused") };
+        assert_eq!(read.lone.len(), 1, "{what}: {:?}", read.lone);
+        let h = &read.lone[0];
+        assert!((h.at.x - x).abs() < 1e-6 && (h.at.y - 20.).abs() < 1e-6, "{what}: {h:?}");
+        assert!((h.d - 10.).abs() < 1e-9 && (h.depth - 20.).abs() < 1e-6, "{what}: {h:?}");
+        // From one face of the plate to the other, either way along z.
+        let end = h.at.z + h.axis.z * h.depth;
+        assert!(h.axis.z.abs() > 1. - 1e-9, "{what}: {h:?}");
+        assert!([h.at.z, end].iter().all(|z| z.abs() < 1e-6 || (z - 20.).abs() < 1e-6) && (end - h.at.z).abs() > 19., "{what}: {h:?}");
+    }
 }

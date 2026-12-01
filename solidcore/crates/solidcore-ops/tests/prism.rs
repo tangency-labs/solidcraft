@@ -13,6 +13,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
+use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
     planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
@@ -608,6 +609,60 @@ fn ellipse(c: Vec2, a: f64, b: f64) -> Loop2 {
             })
             .collect(),
     }
+}
+
+/// #19690: a 20 x 10 plate at (1, 1) with a half-disc notch of radius 2 in its bottom edge, and
+/// a cubic `d` = 1.76207e-5 long between the notch's end and a vertex of the edge, as a notch
+/// whose wall passes a hair from a spline outline's seam leaves. At the sheet body's own
+/// tolerance, 7.888224e-5 (ten times it is 45 times `d`), the region crossed with a larger
+/// rectangle is the plate less the notch, 200 - 2 pi; the cubic's own bulge, `d^2 / 20`, is
+/// finer than that tolerance. Before, the cubic was split off the outline as a loop of its own
+/// and the boolean refused it.
+#[test]
+fn an_outline_with_a_segment_shorter_than_the_tolerance_crosses_a_region() {
+    all_fixes();
+    let d = 1.762_07e-5;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let (x, y) = (12.0, 1.0);
+    let notched = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(v(1.0, 1.0), v(8.0, 1.0)),
+                Seg2::Arc {
+                    center: v(10.0, 1.0),
+                    radius: 2.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Cubic {
+                    p0: v(x, y),
+                    p1: v(x + d / 3.0, y + d / 10.0),
+                    p2: v(x + d * 2.0 / 3.0, y + d / 10.0),
+                    p3: v(x + d, y),
+                },
+                line(v(x + d, y), v(21.0, 1.0)),
+                line(v(21.0, 1.0), v(21.0, 11.0)),
+                line(v(21.0, 11.0), v(1.0, 11.0)),
+                line(v(1.0, 11.0), v(1.0, 1.0)),
+            ],
+        },
+        holes: vec![],
+    };
+    let panel = rectangle(Vec2::ZERO, v(22.0, 12.0));
+    let exact = 200.0 - 2.0 * PI;
+    let out = planar_regions_boolean(
+        std::slice::from_ref(&notched),
+        std::slice::from_ref(&panel),
+        BooleanOp::Intersect,
+        7.888_224e-5,
+    )
+    .unwrap();
+    assert!(out.len() == 1 && out[0].holes.is_empty(), "{out:?}");
+    assert!(
+        (area(&out[0]) - exact).abs() < 1e-9,
+        "{} vs {exact}",
+        area(&out[0])
+    );
 }
 
 #[test]
@@ -2564,6 +2619,61 @@ fn a_channel_is_filled_in_the_records_types_and_a_refusal_comes_back_with_its_fi
     ));
 }
 
+/// Two rods of radius 5 touching, in the record's types: the walls cut back to the line y = 5
+/// touching both (their tops), each a quarter circle down to where they touch, filled flat to
+/// the 10 × 5 rectangle less two quarter discs; a face as deep as the root is refused as a value
+/// with the depth that builds; two lines stay an input error.
+#[test]
+fn bridged_walls_come_back_in_the_record_types_and_fill() {
+    let round = |x: f64| Seg2::Arc {
+        center: v(x, 0.0),
+        radius: 5.0,
+        start: 0.0,
+        sweep: TAU,
+    };
+    let up = v(0.0, 1.0);
+    let b = bridge_walls(&round(-5.0), &round(5.0), up, 0.0)
+        .unwrap()
+        .unwrap();
+    assert!(
+        dist(b.toes[0], v(-5.0, 5.0)) < 1e-9 && dist(b.toes[1], v(5.0, 5.0)) < 1e-9,
+        "{b:?}"
+    );
+    assert!(
+        (b.depth - 5.0).abs() < 1e-9 && dist(b.normal, up) < 1e-12,
+        "{b:?}"
+    );
+    let options = FillOptions {
+        face: Contour::Flat,
+        second_face: None,
+        depth: None,
+    };
+    let filled = fill_channel(&b.left, &b.right, None, &options)
+        .unwrap()
+        .unwrap();
+    let want = 50.0 - 2.0 * 25.0 * PI / 4.0;
+    assert!(
+        (area(&filled.region) - want).abs() <= 1e-6,
+        "{}",
+        area(&filled.region)
+    );
+    let refusal = bridge_walls(&round(-5.0), &round(5.0), up, 5.0)
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(refusal.why, FillFailure::FaceBelowRoot { .. }) && refusal.fit.is_some(),
+        "{refusal:?}"
+    );
+    let line = |x: f64| Seg2::Line {
+        a: v(x, 5.0),
+        b: v(x, 0.0),
+    };
+    assert!(matches!(
+        bridge_walls(&line(-1.0), &line(1.0), up, 0.0),
+        Err(Error::Refused { .. })
+    ));
+}
+
 /// An extruded rectangle on a sketch plane that is not axis-aligned reads its record back, also
 /// as saved before #21509 (tangency-labs/solidcraft#13737: two side walls' planes were written
 /// with `u·v` = -3.886e-16, 1.2 times past the reader's old squareness bound, and
@@ -2813,4 +2923,323 @@ fn a_short_arcs_wall_off_the_coordinate_planes_is_a_cylinder_in_the_record() {
         Body::from_record(&record, true)
             .unwrap_or_else(|e| panic!("r = {radius}, {deg} deg: {e:?}"));
     }
+}
+
+#[test]
+fn planar_boolean_history_names_the_original_clipped_boundary() {
+    use solidcore_ops::prism::planar_regions_boolean_with_history;
+    use solidcore_record::{BoundaryLoop, InputBoundary};
+    all_fixes();
+    let a = rectangle(v(0., 0.), v(10., 10.));
+    let b = rectangle(v(5., -5.), v(15., 5.));
+    let result =
+        planar_regions_boolean_with_history(&[a], &[b], BooleanOp::Intersect, 1e-7).unwrap();
+    assert_eq!(result.len(), 1);
+    let r = &result[0];
+    assert!((area(&r.region) - 25.).abs() < 1e-9);
+    assert_eq!(r.region.outer.segs.len(), 4);
+    assert_eq!(r.outer.len(), 4);
+    let origin = |operand, segment| {
+        Some(vec![InputBoundary {
+            operand,
+            region: 0,
+            loop_kind: BoundaryLoop::Outer,
+            segment,
+            whole: false,
+        }])
+    };
+    // Canonical (5,0)->(10,0)->(10,5)->(5,5): A bottom/right, B top/left.
+    assert_eq!(
+        r.outer,
+        vec![origin(0, 0), origin(0, 1), origin(1, 2), origin(1, 3)]
+    );
+    assert!(r.holes.is_empty());
+}
+
+#[test]
+fn coincident_planar_boundaries_keep_both_operands_sources() {
+    use solidcore_ops::prism::planar_regions_boolean_with_history;
+    use solidcore_record::{BoundaryLoop, InputBoundary};
+    all_fixes();
+    let r = rectangle(v(0., 0.), v(10., 10.));
+    let result = planar_regions_boolean_with_history(
+        std::slice::from_ref(&r),
+        std::slice::from_ref(&r),
+        BooleanOp::Union,
+        1e-7,
+    )
+    .unwrap();
+    assert_eq!(result.len(), 1);
+    assert!((area(&result[0].region) - 100.).abs() < 1e-9);
+    assert_eq!(result[0].outer.len(), 4);
+    for (segment, sources) in result[0].outer.iter().enumerate() {
+        let origin = |operand| InputBoundary {
+            operand,
+            region: 0,
+            loop_kind: BoundaryLoop::Outer,
+            segment,
+            whole: true,
+        };
+        assert_eq!(sources, &Some(vec![origin(0), origin(1)]));
+    }
+}
+
+#[test]
+fn planar_boundary_history_follows_reversal_holes_and_canonical_order() {
+    use solidcore_ops::prism::planar_regions_boolean_with_history;
+    use solidcore_record::BoundaryLoop;
+    all_fixes();
+    let outer = rectangle(v(0., 0.), v(10., 10.)).outer;
+    let hole = rectangle(v(2., 2.), v(4., 4.)).outer;
+    let reversed_loop = |lp: &Loop2| Loop2 {
+        segs: lp.segs.iter().rev().map(reversed).collect(),
+    };
+    // Deliberately backwards; metadata refers to these original slots.
+    let a = Region2 {
+        outer: reversed_loop(&outer),
+        holes: vec![hole],
+    };
+    let containing = rectangle(v(-1., -1.), v(11., 11.));
+    let result = planar_regions_boolean_with_history(
+        std::slice::from_ref(&a),
+        &[containing],
+        BooleanOp::Intersect,
+        1e-7,
+    )
+    .unwrap();
+    assert_eq!(result.len(), 1);
+    let r = &result[0];
+    assert!((area(&r.region) - 96.).abs() < 1e-9);
+    assert_eq!(r.holes.len(), 1);
+    for (segments, history, loop_kind) in [
+        (&r.region.outer.segs, &r.outer, BoundaryLoop::Outer),
+        (&r.region.holes[0].segs, &r.holes[0], BoundaryLoop::Hole(0)),
+    ] {
+        assert_eq!(segments.len(), history.len());
+        for (segment, source) in segments.iter().zip(history) {
+            let source = source.as_ref().unwrap();
+            assert_eq!(source.len(), 1);
+            let origin = source[0];
+            assert_eq!(origin.operand, 0);
+            assert_eq!(origin.region, 0);
+            assert_eq!(origin.loop_kind, loop_kind);
+            let original = match loop_kind {
+                BoundaryLoop::Outer => &a.outer.segs[origin.segment],
+                BoundaryLoop::Hole(h) => &a.holes[h].segs[origin.segment],
+            };
+            assert!(same_seg(segment, original) || same_seg(segment, &reversed(original)));
+        }
+    }
+}
+
+#[test]
+fn empty_planar_operand_history_keeps_exact_input_slots_and_geometry() {
+    use solidcore_ops::prism::planar_regions_boolean_with_history;
+    use solidcore_record::{BoundaryLoop, InputBoundary};
+    let a = rectangle(v(0., 0.), v(10., 10.));
+    let result =
+        planar_regions_boolean_with_history(&[], std::slice::from_ref(&a), BooleanOp::Union, 1e-7)
+            .unwrap();
+    assert_eq!(result[0].region, a);
+    for (segment, sources) in result[0].outer.iter().enumerate() {
+        assert_eq!(
+            sources,
+            &Some(vec![InputBoundary {
+                operand: 1,
+                region: 0,
+                loop_kind: BoundaryLoop::Outer,
+                segment,
+                whole: true,
+            }])
+        );
+    }
+    assert!(
+        planar_regions_boolean_with_history(&[], &[a], BooleanOp::Intersect, 1e-7)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn clipped_merged_planar_boundaries_never_keep_removed_contributors() {
+    use solidcore_ops::prism::planar_regions_boolean_with_history;
+    use solidcore_record::{BoundaryLoop, InputBoundary};
+    all_fixes();
+    // The first operand joins two adjacent rectangles. Its bottom and top can
+    // merge across x=5 before a later intersection keeps only x=0..2.
+    let a = [
+        rectangle(v(0., 0.), v(5., 10.)),
+        rectangle(v(5., 0.), v(10., 10.)),
+    ];
+    let b = [rectangle(v(-1., -1.), v(2., 11.))];
+    let result = planar_regions_boolean_with_history(&a, &b, BooleanOp::Intersect, 1e-7).unwrap();
+    let plain = planar_regions_boolean(&a, &b, BooleanOp::Intersect, 1e-7).unwrap();
+    assert_eq!(
+        result.iter().map(|r| r.region.clone()).collect::<Vec<_>>(),
+        plain
+    );
+    assert_eq!(result.len(), 1);
+    let r = &result[0];
+    assert!((area(&r.region) - 20.).abs() < 1e-9);
+    assert_eq!(r.outer.len(), 4);
+    let origin = |operand, segment| InputBoundary {
+        operand,
+        region: 0,
+        loop_kind: BoundaryLoop::Outer,
+        segment,
+        whole: operand == 0 && segment == 3,
+    };
+    let expected = [origin(0, 0), origin(1, 1), origin(0, 2), origin(0, 3)];
+    // If an extent-changing event cannot certify the surviving part, None is
+    // correct. Some must never retain the removed right rectangle's boundary.
+    for (source, expected) in r.outer.iter().zip(expected) {
+        if let Some(source) = source {
+            assert_eq!(source, &[expected]);
+        }
+    }
+    assert_eq!(r.outer[1], Some(vec![origin(1, 1)]));
+    assert_eq!(r.outer[3], Some(vec![origin(0, 3)]));
+}
+
+#[test]
+fn circular_readback_pieces_never_claim_the_other_authored_half() {
+    use solidcore_ops::prism::planar_regions_boolean_with_history;
+    use solidcore_record::{BoundaryLoop, InputBoundary};
+    all_fixes();
+    // Cleanup can join co-circular halves into one edge; planar readback emits
+    // separate semicircles again. Each half has one actual authored contributor.
+    let circle = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 5.,
+                    start: 0.,
+                    sweep: PI,
+                },
+                Seg2::Arc {
+                    center: Vec2::ZERO,
+                    radius: 5.,
+                    start: PI,
+                    sweep: PI,
+                },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let containing = rectangle(v(-10., -10.), v(10., 10.));
+    let a = [circle];
+    let b = [containing];
+    let result = planar_regions_boolean_with_history(&a, &b, BooleanOp::Intersect, 1e-7).unwrap();
+    let plain = planar_regions_boolean(&a, &b, BooleanOp::Intersect, 1e-7).unwrap();
+    assert_eq!(
+        result.iter().map(|r| r.region.clone()).collect::<Vec<_>>(),
+        plain
+    );
+    assert_eq!(result.len(), 1);
+    let r = &result[0];
+    assert!((area(&r.region) - 25. * PI).abs() < 1e-7);
+    assert_eq!(r.outer.len(), r.region.outer.segs.len());
+    for (piece, source) in r.region.outer.segs.iter().zip(&r.outer) {
+        let Seg2::Arc { start, sweep, .. } = piece else {
+            panic!("a circle read as {piece:?}")
+        };
+        if let Some(source) = source {
+            let y = (*start + *sweep * 0.5).sin();
+            assert!(y.abs() > 1e-9);
+            let segment = usize::from(y < 0.);
+            // Keep the original exact input-identity oracle. The new coverage
+            // field is graded separately by construction/partition tests.
+            assert!(matches!(source.as_slice(), [InputBoundary {
+                operand: 0, region: 0, loop_kind: BoundaryLoop::Outer, segment: original, ..
+            }] if *original == segment));
+        }
+    }
+}
+
+/// A plate of 16 slots, each 6 by 4, in a 4 by 4 grid, `width` wide and 60 high.
+#[cfg(feature = "profile")]
+fn slotted_plate(width: f64) -> Region2 {
+    let slot = |x: f64, y: f64| {
+        Loop2::polygon(&[v(x, y), v(x, y + 4.0), v(x + 6.0, y + 4.0), v(x + 6.0, y)])
+    };
+    Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(width, 0.0), v(width, 60.0), v(0.0, 60.0)]),
+        holes: (0..4)
+            .flat_map(|i| {
+                (0..4).map(move |j| slot(10.0 + 20.0 * f64::from(i), 10.0 + 12.0 * f64::from(j)))
+            })
+            .collect(),
+    }
+}
+
+/// How many times the kernel ran a scope named `name` in `calls`.
+#[cfg(feature = "profile")]
+fn scope_runs(calls: &[session::CallProfile], name: &str) -> u64 {
+    calls
+        .iter()
+        .flat_map(|c| &c.profile.scopes)
+        .filter(|s| s.name == name)
+        .map(|s| s.calls)
+        .sum()
+}
+
+/// Two slotted plates, one a millimetre wider, meet in the narrower plate with all its slots
+/// (the area is the plate's less the slots'). Each plate's slots lie apart from each other and
+/// from its outline, so each plate is made as one face with its slots as holes: the planar
+/// boolean runs one 2D boolean, of the two plates. Uniting each plate's slots and cutting them
+/// out took a 2D boolean a slot, 16 a plate, and the call 33 (a pattern of slots in sheet
+/// metal, tangency-labs/solidcraft: hundreds of slots, each read back with booleans as large).
+#[cfg(feature = "profile")]
+#[test]
+fn a_plates_slots_apart_are_one_face_not_a_boolean_each() {
+    all_fixes();
+    let (narrow, wide) = (slotted_plate(100.0), slotted_plate(101.0));
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            std::slice::from_ref(&narrow),
+            std::slice::from_ref(&wide),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].holes.len(), 16);
+    assert!((area(&out[0]) - (100.0 * 60.0 - 16.0 * 24.0)).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// The slots of a plate as regions of their own, apart, are made at once (their union, as
+/// the panel's holes are read): one 2D boolean against the plate's outline, where uniting
+/// them took one a slot.
+#[cfg(feature = "profile")]
+#[test]
+fn regions_apart_are_made_at_once_not_united_one_by_one() {
+    all_fixes();
+    let plate = slotted_plate(100.0);
+    let slots: Vec<Region2> = plate
+        .holes
+        .iter()
+        .map(|h| Region2 {
+            outer: h.clone(),
+            holes: vec![],
+        })
+        .collect();
+    let outline = Region2 {
+        outer: plate.outer.clone(),
+        holes: vec![],
+    };
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            &slots,
+            std::slice::from_ref(&outline),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 16, "{out:?}");
+    assert!((out.iter().map(area).sum::<f64>() - 16.0 * 24.0).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
 }

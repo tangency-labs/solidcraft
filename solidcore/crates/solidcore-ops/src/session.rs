@@ -61,24 +61,25 @@ use crate::{Error, ErrorClass, FailureCode, Result};
 static IDLE: Mutex<Vec<Kernel>> = Mutex::new(Vec::new());
 static FIXES: Mutex<Option<UpstreamFixes>> = Mutex::new(None);
 
-/// The recertify memo the application's kernels share, so that a certificate one pool's
-/// kernel finished serves every other kernel too (a hit returns what recertifying the same
-/// blend again returns, so sharing it changes no answer, only the work). `None` until the
-/// application names it ([`set_recertify_memo`]): the session's own kernels then each keep
-/// their own, as before.
-/// The recertify memo's type, at the seam: the application's wrapper names it through
-/// this crate, not through solidcore's internals (`cargo xtask layers`).
-pub use solidcore::surface::procedural_blend::convert::RecertifyMemo;
+/// The memos the application's kernels share ([`SharedMemos`]: the blends recertified, the
+/// loop area signs certified, the neighbourhoods a check found clean), so that what one
+/// pool's kernel worked out serves every other kernel too (a hit returns what working it out
+/// again returns, so sharing them changes no answer, only the work). A check runs on
+/// whichever of the session's kernels is free, after the operation that made its body ran
+/// on another, so without them a check meets only what its own kernel happened to see.
+/// `None` until the application names them ([`set_shared_memos`]): the session's own
+/// kernels then each keep their own, as before.
+/// Their type, at the seam: the application's wrapper names it through this crate, not
+/// through solidcore's internals (`cargo xtask layers`).
+pub use solidcore::kernel::SharedMemos;
 
-static SHARED_RECERTIFY_MEMO: Mutex<Option<Arc<Mutex<RecertifyMemo>>>> = Mutex::new(None);
+static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 
-/// Names the recertify memo this session's kernels share ([`fresh`] injects it into every
-/// kernel the pool makes). The application calls it once, beside [`set_fixes`], with the
-/// memo its own kernel pool shares.
-pub fn set_recertify_memo(m: Arc<Mutex<RecertifyMemo>>) {
-    *SHARED_RECERTIFY_MEMO
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(m);
+/// Names the memos this session's kernels share ([`fresh`] gives them to every kernel the
+/// pool makes). The application calls it once, beside [`set_fixes`], with the memos its
+/// own kernel pool shares.
+pub fn set_shared_memos(m: SharedMemos) {
+    *SHARED_MEMOS.lock().unwrap_or_else(PoisonError::into_inner) = Some(m);
 }
 
 /// A failed call, as the failure callback sees it. More fields come (the call's arguments,
@@ -222,12 +223,12 @@ pub(crate) fn counted<T>(counter: Counter, f: impl FnOnce() -> T) -> (T, u64) {
 fn fresh() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = current_fixes();
-    if let Some(m) = SHARED_RECERTIFY_MEMO
+    if let Some(m) = SHARED_MEMOS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
     {
-        k.recertify_memo = Arc::clone(m);
+        k.share_memos(m);
     }
     k
 }
@@ -959,6 +960,44 @@ pub(crate) fn with_body<T: Answer>(
         let r = catch_unwind(AssertUnwindSafe(|| {
             b.with_rollback(
                 |br| f(k, br),
+                |result| {
+                    committed = kept(result);
+                    committed
+                },
+            )
+        }));
+        if !committed || r.is_err() {
+            k.blend_face_log = log_before;
+        }
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    })
+}
+
+/// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
+/// structure the body keeps for ray fires ([`crate::body::RayCache`]), which this call leaves
+/// in place where [`with_body`]'s mutable access drops it. Everything else is [`with_body`]'s:
+/// the snapshot taken first and put back on a refusal, a failure, a cancellation or a panic,
+/// the proof and the template dropped, a failure reported as any call's is.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn with_body_rays<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &mut Option<crate::body::RayCache>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        let mut b = body.lock();
+        let (brep, rays) = b.for_rays();
+        let log_before = k.blend_face_log.clone();
+        let mut committed = false;
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            brep.with_rollback(
+                |br| f(k, br, rays),
                 |result| {
                     committed = kept(result);
                     committed

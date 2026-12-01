@@ -41,7 +41,7 @@ use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
 };
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
@@ -55,7 +55,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
 
@@ -296,6 +296,9 @@ struct FaceJet {
     l: f64,
     m: f64,
     nn: f64,
+    /// The jet of an edge support: its base is singular across the fan, so the curvature
+    /// toward the centre is the curve's ([`edge_curvature_toward_ball`]).
+    edge: bool,
 }
 
 /// `D[i][j]` of an evaluation, `Vec3::UNDEF` where it is missing.
@@ -372,7 +375,69 @@ fn face_jet_at(k: &Kernel, surface: &Surface, uv: Point2, centre: Vec3) -> Resul
         l: suu.dot(n),
         m: suv.dot(n),
         nn: svv.dot(n),
+        edge: false,
     }))
+}
+
+/// The jet of `surface` at `uv` for the ball `centre`: [`face_jet_at`], or for an edge support
+/// (`onto_edge`: an offset over a base singular across the fan, so no jet at its pole) the pipe's
+/// jet moved in onto the edge. The pipe's point at `uv` is the centre, so its normal points from
+/// the edge to the centre whatever the offset's sign.
+fn support_jet(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    centre: Vec3,
+    onto_edge: bool,
+) -> Result<Option<FaceJet>> {
+    let SurfaceKind::OffsetSurface(off) = surface.kind() else {
+        return face_jet_at(k, surface, uv, centre);
+    };
+    if !onto_edge {
+        return face_jet_at(k, surface, uv, centre);
+    }
+    let foot = surface.evaluate_point(k, uv)?;
+    let Some(p) = face_jet_at(k, off.base_surface(), uv, centre * 2.0 - foot)? else {
+        return Ok(None);
+    };
+    let d = off.offset_distance().abs();
+    let su = p.su - p.nu * d;
+    let sv = p.sv - p.nv * d;
+    let suu = p.suu - p.nuu * d;
+    let suv = p.suv - p.nuv * d;
+    let svv = p.svv - p.nvv * d;
+    let n = p.n;
+    Ok(Some(FaceJet {
+        s: p.s - n * d,
+        su,
+        sv,
+        suu,
+        suv,
+        svv,
+        n,
+        nu: p.nu,
+        nv: p.nv,
+        nuu: p.nuu,
+        nuv: p.nuv,
+        nvv: p.nvv,
+        e: su.dot(su),
+        f: su.dot(sv),
+        g: sv.dot(sv),
+        l: suu.dot(n),
+        m: suv.dot(n),
+        nn: svv.dot(n),
+        edge: true,
+    }))
+}
+
+/// The curvature toward the centre of an edge jet along its curve: `sv` vanishes there, so
+/// [`largest_curvature_toward_ball`] would divide by zero.
+fn edge_curvature_toward_ball(j: &FaceJet) -> f64 {
+    if j.e >= j.g {
+        j.l / j.e
+    } else {
+        j.nn / j.g
+    }
 }
 
 /// `sm_LargestCurvatureTowardBall`: the largest root `k` of
@@ -524,7 +589,14 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
         } else {
             on.get(rail).copied().unwrap_or(Point3::UNDEF)
         };
-        let Some(jet) = face_jet_at(k, acting, uv, own)? else {
+        let onto_edge = ops
+            .solver()
+            .rolled_edges
+            .get(rail)
+            .copied()
+            .flatten()
+            .is_some();
+        let Some(jet) = support_jet(k, acting, uv, own, onto_edge)? else {
             return Ok(station);
         };
         // a ball's radius is the solver's there (the law's, or its constant), for both faces
@@ -557,7 +629,11 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let focal = 1.0e-6;
     station.enclosed = BIG_DOUBLE;
     for (jet, &offset) in jets.iter().zip(&offsets) {
-        let kk = largest_curvature_toward_ball(jet);
+        let kk = if jet.edge {
+            edge_curvature_toward_ball(jet)
+        } else {
+            largest_curvature_toward_ball(jet)
+        };
         let margin = 1.0 - offset * kk;
         if margin < station.enclosed {
             station.enclosed = margin;
@@ -723,6 +799,7 @@ pub(crate) fn ball_section_at(
     guess: Option<&TsectPnt>,
     seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
+    k.work_counters.add_ball_section();
     let ops = ops_of(solver);
     let bases: [Surface; 2] = {
         let s0 = ops
@@ -761,14 +838,28 @@ pub(crate) fn ball_section_at(
         crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
     let mut guesses = [Point2::UNDEF; 2];
     let mut dropped = true;
-    for (((base, domain), g), seed) in bases
+    for (rail, (((base, domain), g), seed)) in bases
         .iter()
         .zip(&domains)
         .zip(guesses.iter_mut())
         .zip(seeds)
+        .enumerate()
     {
         if !dropped {
             break;
+        }
+        let fan = ops
+            .solver()
+            .rolled_edges
+            .get(rail)
+            .copied()
+            .flatten()
+            .map(|rolled| rolled.fan);
+        if let Some(guess) =
+            crate::blend::fillet_standard_solver::p2::edge_support_guess(k, base, fan, seed.point)?
+        {
+            *g = guess;
+            continue;
         }
         let drop = base.drop_point::<NoObject>(
             k,
@@ -913,11 +1004,11 @@ fn regular_at(
 
 /// `SmFilletSolver::BallIsRegular`: whether this solver's rolling ball is regular along
 /// its edge (judged at the middles of 32 equal steps of the edge's parameter, each
-/// margin then minimized about its least section by golden section), and where it is
-/// not, the station that fails with the radius that works (`works`): for a constant
-/// ball its largest regular radius by bisection, least along the edge; for a law the
-/// radius where it first stops being regular. A [`BallCheck::Regular`] station where
-/// none fails.
+/// margin then minimized about its least section by golden section, unless the section
+/// moves rigidly along the edge, #21435), and where it is not, the station that fails
+/// with the radius that works (`works`): for a constant ball its largest regular radius
+/// by bisection, least along the edge; for a law the radius where it first stops being
+/// regular. A [`BallCheck::Regular`] station where none fails.
 ///
 /// `target` holds the solver's edge use.
 ///
@@ -1236,7 +1327,11 @@ pub fn ball_is_regular(
         }
     }
 
-    // every section regular: each margin's least between the sections about its least one
+    // every section regular: each margin's least between the sections about its least one,
+    // unless every section is the same one moved along the edge
+    if section_moves_rigidly(solver, &curve)? {
+        return Ok(first);
+    }
     for (m, marg) in margins.iter().enumerate() {
         let mut least_idx = 0;
         for j in 1..ts.len() {
@@ -1333,6 +1428,76 @@ pub fn ball_is_regular(
     Ok(first)
 }
 
+/// Whether the solver's ball section is one section moved along its edge (#21435): a constant
+/// ball with no rail rolled onto another face, on two analytic faces that the edge's motion
+/// carries onto themselves. A straight edge moves along its line: planes along it and cylinders
+/// whose axes run along it. A circular edge turns about its axis: planes square to it, and
+/// cylinders, cones, spheres and tori about it. Each margin [`ball_is_regular`] judges is then
+/// the same at every section, so no section between its stations is lower.
+///
+/// # Errors
+/// Those of the solver's surfaces.
+fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    let base = solver.base();
+    if !rolls
+        || on_edge
+        || base.rolled_faces.iter().any(Option::is_some)
+        || base.rolled_edges.iter().any(Option::is_some)
+    {
+        return Ok(false);
+    }
+    // a line moves along `dir`; a circle turns about the axis through `centre` along `dir`
+    let (centre, dir, turns) = match curve.kind() {
+        CurveKind::Line(line) => {
+            let (point, vector) = line.is_line();
+            (point, vector, false)
+        }
+        CurveKind::Ellipse(e) if e.radius_x == e.radius_y => {
+            (e.position.origin(), e.position.z_axis(), true)
+        }
+        _ => return Ok(false),
+    };
+    let Ok(dir) = dir.unitize() else {
+        return Ok(false);
+    };
+    // the axes' positions to the resolution their directions are judged to
+    let tol = EFF_ZERO * (1.0 + centre.distance(Point3::ZERO));
+    let off_axis = |p: Point3| {
+        let w = p - centre;
+        (w - dir * w.dot(dir)).length()
+    };
+    let along = |axis: Vec3| axis.cross(dir).length() <= EFF_ZERO;
+    for rail in 0..2 {
+        let Some(slot) = base.surface(rail)? else {
+            return Ok(false);
+        };
+        let carried = match (slot.surface.base_surface().kind(), turns) {
+            (SurfaceKind::Plane(p), false) => p.evaluate_normal().dot(dir).abs() <= EFF_ZERO,
+            (SurfaceKind::Plane(p), true) => along(p.evaluate_normal()),
+            (SurfaceKind::Cone(c), false) => {
+                c.is_cylinder() && along(c.canonical().origin.z_axis())
+            }
+            (SurfaceKind::Cone(c), true) => {
+                let frame = c.canonical().origin;
+                along(frame.z_axis()) && off_axis(frame.origin()) <= tol
+            }
+            (SurfaceKind::Sphere(sphere), true) => {
+                off_axis(sphere.base().position().origin()) <= tol
+            }
+            (SurfaceKind::Torus(torus), true) => {
+                let frame = torus.base().position();
+                along(frame.z_axis()) && off_axis(frame.origin()) <= tol
+            }
+            _ => false,
+        };
+        if !carried {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1521,88 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         assert!(solve4(&s, &[1.0; 4]).is_none());
+    }
+
+    /// The support of a circle of radius 7 at z 10 over the fan from `normals`, and its pipe.
+    fn circle_support(k: &Kernel, normals: [Vec3; 2]) -> (Surface, Surface) {
+        use crate::blend::edge_support::edge_support;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent1d::Extent1d;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let curve: Curve = Ellipse::create_canonical_circle(k, &frame, 7.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0)
+            .unwrap()
+            .unwrap();
+        let base = e.surface.clone();
+        let pipe: Surface = OffsetSurface::new(
+            k,
+            e.offset,
+            base.clone_for_evaluation().unwrap(),
+            false,
+            SS_UNKNOWN,
+        )
+        .unwrap()
+        .into();
+        (base, pipe)
+    }
+
+    /// The tube angle (radians) of an edge jet's normal about the circle of radius 7 at z 10.
+    fn tube_angle(j: &FaceJet) -> f64 {
+        let planar = Vec3::new(j.s.x, j.s.y, 0.0).unitize().unwrap();
+        let n_radial = j.n.dot(planar);
+        det::atan2(j.n.z, n_radial)
+    }
+
+    /// An edge support's jet at fan parameters 0.25, 0.5 and 0.75 (u its middle) lies on its
+    /// circle, its normal is the pipe's, and its curvature toward the centre is `-cos(a) / 7`.
+    #[test]
+    fn an_edge_support_s_jet_lies_on_its_circle_with_the_pipe_s_normal() {
+        let k = Kernel::default();
+        let (base, pipe) = circle_support(&k, [Vec3::Z, Vec3::X]);
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let u = 0.5 * (domain.min().x + domain.max().x);
+        for fraction in [0.25, 0.5, 0.75] {
+            let v = domain.min().y + fraction * (domain.max().y - domain.min().y);
+            let uv = Point2::new(u, v);
+            let centre = pipe.evaluate_point(&k, uv).unwrap();
+            let jet = support_jet(&k, &base, uv, centre, true).unwrap().unwrap();
+            assert!(jet.edge);
+            assert!(((jet.s.x * jet.s.x + jet.s.y * jet.s.y).sqrt() - 7.0).abs() < 1e-9);
+            assert!((jet.s.z - 10.0).abs() < 1e-9);
+            assert!(((centre - jet.s) - jet.n * 10.0).length() < 1e-9);
+            let kk = edge_curvature_toward_ball(&jet);
+            assert!((kk + det::cos(tube_angle(&jet)) / 7.0).abs() < 1e-9);
+            assert!(1.0 - 10.0 * kk > 0.0);
+        }
+    }
+
+    /// A fan bending toward the ball by 30 degrees (tube angles 90 to 120) has its middle at 105
+    /// degrees, so its margin is `1 + 10 cos(105) / 7`.
+    #[test]
+    fn an_edge_bending_toward_the_ball_leaves_a_smaller_margin() {
+        let k = Kernel::default();
+        let bend = Vec3::new(-0.5, 0.0, 3.0_f64.sqrt() / 2.0);
+        let (base, pipe) = circle_support(&k, [Vec3::Z, bend]);
+        let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
+        let uv = Point2::new(
+            0.5 * (domain.min().x + domain.max().x),
+            0.5 * (domain.min().y + domain.max().y),
+        );
+        let centre = pipe.evaluate_point(&k, uv).unwrap();
+        let jet = support_jet(&k, &base, uv, centre, true).unwrap().unwrap();
+        let a = tube_angle(&jet);
+        assert!((a - 105.0_f64.to_radians()).abs() < 1e-9);
+        let kk = edge_curvature_toward_ball(&jet);
+        assert!((kk + det::cos(a) / 7.0).abs() < 1e-9);
+        let margin = 1.0 - 10.0 * kk;
+        assert!((margin - (1.0 + 10.0 * det::cos(105.0_f64.to_radians()) / 7.0)).abs() < 1e-9);
+        assert!(margin > 0.0);
     }
 
     /// The wall of the cylinder of `radius` about `(cx, cy)`, 15 tall along z, its circle

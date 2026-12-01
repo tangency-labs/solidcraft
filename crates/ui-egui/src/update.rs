@@ -64,28 +64,7 @@ const TAB_ROOM: f32 = 300.0;
 /// The Linux app ID (Flatpak, desktop files).
 pub const APP_ID: &str = "io.tangencylabs.solidcraft";
 
-/// Why a check failed. Automatic checks never show it; Check now does.
-#[derive(Clone, Debug, PartialEq)]
-pub enum FetchError {
-    /// GitHub answered 403/429 with a rate limit: don't ask again for this many seconds.
-    RateLimited { retry_after_s: u64 },
-    /// Offline, timed out, a bad answer, ...
-    Failed(String),
-}
-
-impl std::fmt::Display for FetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FetchError::RateLimited { retry_after_s } => {
-                write!(f, "GitHub's rate limit was reached; try again in {} min", retry_after_s.div_ceil(60))
-            }
-            FetchError::Failed(e) => f.write_str(e),
-        }
-    }
-}
-
-/// The host's HTTP GET (HTTPS, short timeout): the body of a 200 answer, or why not.
-pub type HttpGet = Arc<dyn Fn(&str) -> Result<Vec<u8>, FetchError> + Send + Sync>;
+pub use solidcraft_engine::plugin::github::{FetchError, HttpGet};
 
 // ---- versions ---------------------------------------------------------------------------------
 
@@ -492,8 +471,9 @@ pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<Strin
         InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", linux?),
         InstallKind::WindowsMsi | InstallKind::WindowsMsiPerUser => format!("solidcraft-windows-{}.msi", windows?),
         InstallKind::WindowsPortable => format!("solidcraft-windows-{}-portable.zip", windows?),
-        // Only x64 has the lone .exe; elsewhere the portable zip is the same thing.
-        InstallKind::WindowsExe if windows == Some("x64") => format!("SolidCraft-{version}-windows-x64.exe"),
+        // The lone .exe updates from the portable zip: the same solidcraft.exe, compressed (the
+        // raw x64 .exe is 2-3 times the download). Releases without the zip fall back to the .exe
+        // (`Release::asset_for`).
         InstallKind::WindowsExe => format!("solidcraft-windows-{}-portable.zip", windows?),
         InstallKind::MacApp(_) => "solidcraft-macos-universal.dmg".into(),
         InstallKind::Dev | InstallKind::Web | InstallKind::Other => return None,
@@ -576,7 +556,11 @@ impl Release {
     /// The asset that fits `kind` on `arch`, if this release has it.
     pub fn asset_for(&self, kind: &InstallKind, arch: &str) -> Option<&Asset> {
         let name = asset_name(kind, arch, self.version())?;
-        self.assets.iter().find(|a| a.name == name)
+        self.assets.iter().find(|a| a.name == name).or_else(|| {
+            // A release without the portable zip: the raw x64 .exe it has always had.
+            let lone = format!("SolidCraft-{}-windows-x64.exe", self.version());
+            (*kind == InstallKind::WindowsExe && arch == "x86_64").then(|| self.assets.iter().find(|a| a.name == lone)).flatten()
+        })
     }
 
     /// What Download opens: the fitting file, else the release page. Package-managed
@@ -1005,10 +989,10 @@ pub fn button(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: 
     let version = offered(app)?.version().to_string();
     // "Update to 0.14.0" while the document tabs keep room; a short "Update" when they would be
     // squeezed; the icon alone in a narrow bar.
-    let full = solidcraft_ui_text::format("update.button_version", &[("version", &version)]);
-    let labels = [full.as_str(), solidcraft_ui_text::tr("update.button")];
+    let full = tr!("update.button_version", version = &version);
+    let labels = [full.as_str(), tr!("update.button")];
     let (rect, response) = crate::toolbar::offer_pill(ui, span, labeled, &labels, TAB_ROOM, "update", "titlebar:update", false)?;
-    if response.backing_on_hover_text(solidcraft_ui_text::format("update.available", &[("version", &version)])).clicked() {
+    if response.backing_on_hover_text(tr!("update.available", version = &version)).clicked() {
         app.updater.open = !app.updater.open;
     }
     Some(rect)
@@ -1041,39 +1025,32 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         _ => State::Offer,
     };
     let primary = match (&install, one_click) {
-        (Some(install::Method::Msi { .. }), true) => solidcraft_ui_text::tr("update.install_msi"),
-        (Some(install::Method::Dmg), true) => solidcraft_ui_text::tr("update.download_open"),
-        (Some(_), true) => solidcraft_ui_text::tr("update.update_now"),
-        _ if kind.system_managed() => solidcraft_ui_text::tr("update.release_page"),
-        _ => solidcraft_ui_text::tr("update.download"),
+        (Some(install::Method::Msi { .. }), true) => tr!("update.install_msi"),
+        (Some(install::Method::Dmg), true) => tr!("update.download_open"),
+        (Some(_), true) => tr!("update.update_now"),
+        _ if kind.system_managed() => tr!("update.release_page"),
+        _ => tr!("update.download"),
     };
-    let download = if kind.system_managed() { solidcraft_ui_text::tr("update.release_page") } else { solidcraft_ui_text::tr("update.download") };
+    let download = if kind.system_managed() { tr!("update.release_page") } else { tr!("update.download") };
     let (ok, cancel, apply) = match state {
-        State::Downloading => ("", solidcraft_ui_text::tr("ui.cancel"), None),
-        State::Restart => (solidcraft_ui_text::tr("update.restart"), solidcraft_ui_text::tr("update.restart_later"), None),
-        State::Started => ("", solidcraft_ui_text::tr("ui.close"), None),
+        State::Downloading => ("", tr!("ui.cancel"), None),
+        State::Restart => (tr!("update.restart"), tr!("update.restart_later"), None),
+        State::Started => ("", tr!("ui.close"), None),
         // Managed: nothing here installs or downloads; the launcher does.
-        State::Offer if managed.is_some() => ("", solidcraft_ui_text::tr("update.later"), Some(solidcraft_ui_text::tr("update.skip"))),
-        State::Offer => (primary, solidcraft_ui_text::tr("update.later"), Some(solidcraft_ui_text::tr("update.skip"))),
+        State::Offer if managed.is_some() => ("", tr!("update.later"), Some(tr!("update.skip"))),
+        State::Offer => (primary, tr!("update.later"), Some(tr!("update.skip"))),
     };
     let id = egui::Id::unique("sc_update");
     let mut also_download = false;
-    let (closed, answer) = ui_kit::Window::new(id, "update", solidcraft_ui_text::tr("update.title"))
-        .cards(1.7)
-        .actions(ok, cancel, apply)
-        .wrap_actions()
-        .show(ctx, true, |ui| {
-            ui_kit::text(
-                ui,
-                &solidcraft_ui_text::format("update.available", &[("version", release.version())]),
-                ui_kit::Text::Report("available", false),
-            );
-            ui_kit::text(ui, &solidcraft_ui_text::format("update.you_have", &[("version", current_version())]), ui_kit::Text::Note("have"));
+    let (closed, answer) =
+        ui_kit::Window::new(id, "update", tr!("update.title")).cards(1.7).actions(ok, cancel, apply).wrap_actions().show(ctx, true, |ui| {
+            ui_kit::text(ui, &tr!("update.available", version = release.version()), ui_kit::Text::Report("available", false));
+            ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
             ui_kit::list_frame(ui, "release_notes", |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
                     if release.notes.trim().is_empty() {
-                        ui_kit::text(ui, solidcraft_ui_text::tr("update.no_notes"), ui_kit::Text::Note("no_notes"));
+                        ui_kit::text(ui, tr!("update.no_notes"), ui_kit::Text::Note("no_notes"));
                     } else {
                         markdown(ui, &release.notes, &t);
                     }
@@ -1081,7 +1058,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             });
             let asset = release.asset_for(&kind, arch).map(|a| a.name.clone());
             if let Some(manager) = &managed {
-                ui_kit::text(ui, &solidcraft_ui_text::format("update.managed", &[("manager", manager)]), ui_kit::Text::Report("managed", false));
+                ui_kit::text(ui, &tr!("update.managed", manager = manager), ui_kit::Text::Report("managed", false));
             } else if let Some(cmd) = kind.update_command(asset.as_deref()) {
                 let how = match kind {
                     InstallKind::Deb | InstallKind::Rpm | InstallKind::Snap { store: false } => "update.package_hint",
@@ -1089,12 +1066,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 };
                 ui_kit::text(ui, &solidcraft_ui_text::format(how, &[("kind", kind.label())]), ui_kit::Text::Report("how", false));
                 ui_kit::label_actions(ui, &cmd, |ui| {
-                    if ui_kit::button(ui, solidcraft_ui_text::tr("update.copy"), ui_kit::Button::Small).clicked() {
+                    if ui_kit::button(ui, tr!("update.copy"), ui_kit::Button::Small).clicked() {
                         ui.ctx().copy_text(cmd.clone());
                     }
                 });
             } else if let Some(name) = asset.as_ref().filter(|_| app.updater.installed.as_ref().is_none_or(|r| r.is_err())) {
-                ui_kit::text(ui, &solidcraft_ui_text::format("update.file", &[("file", name)]), ui_kit::Text::Note("file"));
+                ui_kit::text(ui, &tr!("update.file", file = name), ui_kit::Text::Note("file"));
             }
             match (&state, &app.updater.installed, &app.updater.job) {
                 (State::Downloading, _, Some((_, progress))) => {
@@ -1102,29 +1079,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let done = progress.done.load(std::sync::atomic::Ordering::Relaxed);
                     let total = progress.total.load(std::sync::atomic::Ordering::Relaxed).max(1);
                     let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
-                    ui_kit::text(
-                        ui,
-                        &solidcraft_ui_text::format("update.downloading", &[("done", &mb(done)), ("total", &mb(total))]),
-                        ui_kit::Text::Report("downloading", false),
-                    );
+                    ui_kit::text(ui, &tr!("update.downloading", done = &mb(done), total = &mb(total)), ui_kit::Text::Report("downloading", false));
                     ui_kit::progress(ui, "download", done as f32 / total as f32);
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 (State::Restart, ..) => {
-                    ui_kit::text(
-                        ui,
-                        &solidcraft_ui_text::format("update.installed", &[("version", release.version())]),
-                        ui_kit::Text::Report("installed", false),
-                    );
+                    ui_kit::text(ui, &tr!("update.installed", version = release.version()), ui_kit::Text::Report("installed", false));
                 }
                 (_, Some(Ok(install::Outcome::Installer(..))), _) => {
-                    ui_kit::text(ui, solidcraft_ui_text::tr("update.installer_started"), ui_kit::Text::Report("installer", false));
+                    ui_kit::text(ui, tr!("update.installer_started"), ui_kit::Text::Report("installer", false));
                 }
                 (_, Some(Ok(install::Outcome::Opened(_))), _) => {
-                    ui_kit::text(ui, solidcraft_ui_text::tr("update.dmg_opened"), ui_kit::Text::Report("dmg", false));
+                    ui_kit::text(ui, tr!("update.dmg_opened"), ui_kit::Text::Report("dmg", false));
                 }
                 (_, Some(Err(e)), _) => {
-                    ui_kit::text(ui, &solidcraft_ui_text::format("update.install_failed", &[("error", e)]), ui_kit::Text::Report("failed", true));
+                    ui_kit::text(ui, &tr!("update.install_failed", error = e), ui_kit::Text::Report("failed", true));
                 }
                 _ => {}
             }
@@ -1181,24 +1150,22 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// Manual checks also have a visible result when no update can be offered.
 fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
     let (message, warning) = if app.policy.mandatory.check_for_updates() == Some(false) {
-        (solidcraft_ui_text::tr("policy.updates_off").to_string(), false)
+        (tr!("policy.updates_off").to_string(), false)
     } else if !available(app) {
-        (solidcraft_ui_text::tr("update.check_unavailable").to_string(), false)
+        (tr!("update.check_unavailable").to_string(), false)
     } else {
         match &app.updater.status {
-            Status::Checking => (solidcraft_ui_text::tr("update.checking").to_string(), false),
-            Status::UpToDate => (solidcraft_ui_text::tr("update.up_to_date").to_string(), false),
-            Status::Failed(error) => (solidcraft_ui_text::format("update.failed", &[("error", error)]), true),
-            Status::Idle => (solidcraft_ui_text::tr("update.check_unavailable").to_string(), false),
+            Status::Checking => (tr!("update.checking").to_string(), false),
+            Status::UpToDate => (tr!("update.up_to_date").to_string(), false),
+            Status::Failed(error) => (tr!("update.failed", error = error), true),
+            Status::Idle => (tr!("update.check_unavailable").to_string(), false),
         }
     };
     let id = egui::Id::unique("sc_update");
-    let (closed, action) = ui_kit::Window::new(id, "update", solidcraft_ui_text::tr("update.check_for_updates"))
-        .cards(1.7)
-        .actions("", solidcraft_ui_text::tr("ui.close"), None)
-        .show(ctx, true, |ui| {
+    let (closed, action) =
+        ui_kit::Window::new(id, "update", tr!("update.check_for_updates")).cards(1.7).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
             ui_kit::text(ui, &message, ui_kit::Text::Report("check_status", warning));
-            ui_kit::text(ui, &solidcraft_ui_text::format("update.you_have", &[("version", current_version())]), ui_kit::Text::Note("have"));
+            ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
         });
     if let Some(area) = ctx.memory(|m| m.area_rect(id)) {
         crate::scenario::publish_rect("update:window", area);
@@ -1227,25 +1194,25 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     let kind = app.updater.kind().clone();
     let policy = app.policy.mandatory.check_for_updates();
     let note = if kind == InstallKind::Web {
-        solidcraft_ui_text::tr("update.prefs_web").to_string()
+        tr!("update.prefs_web").to_string()
     } else if policy == Some(false) {
-        solidcraft_ui_text::tr("policy.updates_off").to_string()
+        tr!("policy.updates_off").to_string()
     } else if can && let Some(manager) = app.updater.managed_by().map(str::to_string) {
-        solidcraft_ui_text::format("update.prefs_managed", &[("version", current_version()), ("manager", &manager)])
+        tr!("update.prefs_managed", version = current_version(), manager = &manager)
     } else if can {
-        solidcraft_ui_text::format("update.prefs_note", &[("version", current_version()), ("kind", kind.label())])
+        tr!("update.prefs_note", version = current_version(), kind = kind.label())
     } else if let InstallKind::Flatpak(id) = &kind {
-        solidcraft_ui_text::format("update.prefs_flatpak", &[("version", current_version()), ("command", &format!("flatpak update {id}"))])
+        tr!("update.prefs_flatpak", version = current_version(), command = &format!("flatpak update {id}"))
     } else {
-        solidcraft_ui_text::format("update.prefs_dev", &[("version", current_version())])
+        tr!("update.prefs_dev", version = current_version())
     };
     ui.horizontal_wrapped(|ui| {
         if can {
             let (status, warning) = match (&app.updater.status, offered_or_newer(app)) {
-                (Status::Checking, _) => (solidcraft_ui_text::tr("update.checking").to_string(), false),
-                (Status::Failed(e), _) => (solidcraft_ui_text::format("update.failed", &[("error", e)]), true),
-                (_, Some(v)) => (solidcraft_ui_text::format("update.available", &[("version", &v)]), false),
-                (Status::UpToDate, None) => (solidcraft_ui_text::tr("update.up_to_date").to_string(), false),
+                (Status::Checking, _) => (tr!("update.checking").to_string(), false),
+                (Status::Failed(e), _) => (tr!("update.failed", error = e), true),
+                (_, Some(v)) => (tr!("update.available", version = &v), false),
+                (Status::UpToDate, None) => (tr!("update.up_to_date").to_string(), false),
                 (Status::Idle, None) => (String::new(), false),
             };
             if !status.is_empty() {
@@ -1254,15 +1221,15 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             let last = app.preferences.update.last_check;
             if last.is_finite() && last > 0.0 {
                 let time = solidcraft_engine::crash::utc(last as u64);
-                let checked = solidcraft_ui_text::format("prefs.general.last_check", &[("time", &time)]);
+                let checked = tr!("prefs.general.last_check", time = &time);
                 ui_kit::settings_inline_note(ui, &checked);
             }
         } else {
             let why = if policy == Some(false) { "policy.updates_off" } else { "update.check_unavailable" };
-            ui_kit::settings_inline_note(ui, solidcraft_ui_text::tr(why));
+            ui_kit::settings_inline_note(ui, solidcraft_ui_text::tr_by_id(why));
         }
         let busy = app.updater.status == Status::Checking;
-        let r = ui_kit::button(ui, solidcraft_ui_text::tr("update.check_now"), ui_kit::Button::Enabled(can && !busy));
+        let r = ui_kit::button(ui, tr!("update.check_now"), ui_kit::Button::Enabled(can && !busy));
         crate::scenario::publish_target("prefs:check_now", r.rect);
         if can && r.clicked() {
             let ctx = ui.ctx().clone();
@@ -1276,22 +1243,22 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(mut set) => {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(false, |ui| {
-                    let check = ui_kit::checkbox(ui, solidcraft_ui_text::tr("update.check_automatically"), &mut set);
+                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set);
                     crate::scenario::publish_target("prefs:check_updates", check.rect);
                 });
-                ui_kit::settings_inline_note(ui, solidcraft_ui_text::tr("policy.set_by_organization"));
+                ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
             });
         }
         None => {
             ui.add_enabled_ui(can, |ui| {
-                let check = ui_kit::checkbox(ui, solidcraft_ui_text::tr("update.check_automatically"), &mut app.preferences.check_updates);
+                let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates);
                 crate::scenario::publish_target("prefs:check_updates", check.rect);
             });
         }
     }
     if let Some(v) = offered_or_newer(app)
         && offered(app).is_none()
-        && ui_kit::button(ui, solidcraft_ui_text::format("update.show", &[("version", &v)]), ui_kit::Button::Normal).clicked()
+        && ui_kit::button(ui, tr!("update.show", version = &v), ui_kit::Button::Normal).clicked()
     {
         app.updater.open = true;
     }
@@ -1339,7 +1306,8 @@ pub enum Block {
 
 /// The Markdown GitHub release notes use, enough to read them: headings, paragraphs (soft line
 /// breaks joined), `-`/`*` lists, `|` tables, `**strong**`, `` `code` ``, `[links](…)` and bare
-/// pull-request URLs (shown as `#123`, linking to them). Anything else shows as written.
+/// pull-request URLs (shown as `#123`, linking to them). Disclosure tags are displayed as
+/// an expanded section, with the summary as a heading. Other HTML shows as written.
 pub fn parse_markdown(src: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut para = String::new();
@@ -1356,8 +1324,11 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
     for line in src.lines() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || matches!(trimmed.trim_end(), "<details>" | "</details>") {
             flush(&mut blocks, &mut para, &mut item);
+        } else if let Some(s) = trimmed.trim_end().strip_prefix("<summary>").and_then(|s| s.strip_suffix("</summary>")) {
+            flush(&mut blocks, &mut para, &mut item);
+            blocks.push(Block::Heading(inline(s.trim())));
         } else if let Some(row) = trimmed.strip_prefix('|') {
             flush(&mut blocks, &mut para, &mut item);
             let row = row.trim_end().strip_suffix('|').unwrap_or(row);
