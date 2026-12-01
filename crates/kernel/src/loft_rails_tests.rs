@@ -858,8 +858,9 @@ pub(crate) fn knot_crease(b: &crate::Body) -> f64 {
     knot_creases(b).0
 }
 
+/// The unit normal of `e` at (u, v), by solidcore's normal of a surface's partials.
 fn surface_normal(e: &solidcraft_geom::brep::eval::SurfaceEval, u: f64, v: f64) -> Option<Vec3> {
-    e.derivs(u, v).and_then(|(_, du, dv)| du.cross(dv).normalized())
+    e.derivs(u, v).and_then(|(_, du, dv)| solidcore_ops::form_curves::selection_normal(du, dv))
 }
 
 fn normal_angle(a: Vec3, b: Vec3) -> f64 {
