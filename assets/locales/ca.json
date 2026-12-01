@@ -8197,8 +8197,6 @@
   "ui.fillet_error_too_large_fit": "El radi és massa gran per a les cares al costat d'aquestes arestes. El més gran que encaixa és {size}.",
   "ui.fillet_fit": "Límits de cara",
   "ui.fillet_fit_exact": "Radi exacte",
-  "ui.fillet_fit_keep_edge": "Mantén l'aresta superior",
-  "ui.fillet_fit_keep_edge_tip": "Manté l'aresta superior: una aresta còncava el mur de la qual és més baix que el radi s'arrodoneix amb una rodona tangent només al sòl, acabant a l'aresta superior del mur, de manera que la cara superior i la seva aresta romanen com estaven. Les altres arestes s'arrodoneixen com d'usu.",
   "ui.fillet_fit_needs_constant": "L'ajust de radi necessita radi constant.",
   "ui.fillet_fit_reduce": "Radi màxim",
   "ui.fillet_fit_taper": "Radi estretit",

@@ -5010,7 +5010,7 @@ fn concave_round_edge_contact_variants_and_l_wall_margin() {
                 size,
                 why: Some(RoomReason::RailLeavesFace),
                 ..
-            } => assert!(size >= 0.28 && size <= 0.3, "size={size}"),
+            } => assert!((0.28..=0.3).contains(&size), "size={size}"),
             other => panic!("expected RailLeavesFace TooLarge around 0.29, got {other:?}"),
         }
     }

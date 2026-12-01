@@ -8197,8 +8197,6 @@
   "ui.fillet_error_too_large_fit": "El radio es demasiado grande para las caras junto a estas aristas. El mayor que cabe es {size}.",
   "ui.fillet_fit": "Límites de cara",
   "ui.fillet_fit_exact": "Radio exacto",
-  "ui.fillet_fit_keep_edge": "Conservar la arista superior",
-  "ui.fillet_fit_keep_edge_tip": "Conservar la arista superior: una arista cóncava cuya pared es más baja que el radio se redondea con un redondeo tangente solo al suelo, que termina en la arista superior de la pared, de modo que la cara superior y su arista quedan como están. Las demás aristas se redondean como siempre.",
   "ui.fillet_fit_needs_constant": "Ajuste de radio necesita Radio constante.",
   "ui.fillet_fit_reduce": "Radio máximo",
   "ui.fillet_fit_taper": "Radio estrechado",
