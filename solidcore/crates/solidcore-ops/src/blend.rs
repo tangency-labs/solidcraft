@@ -370,7 +370,7 @@ struct Overflow {
 }
 
 /// Why a stopped overflow-first call stopped.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Stopped {
     /// The edges whose blends overflow, when the session stopped for them.
     overflow: Option<Vec<EdgeId>>,
@@ -1061,6 +1061,7 @@ fn corners(
 }
 
 /// What one pass of the session was asked.
+#[derive(Clone)]
 struct Pass<'a> {
     edges: &'a [EdgeId],
     section: Section<'a>,
@@ -1108,16 +1109,22 @@ struct Made {
 /// patch has no face is [`Error::Unsupported`]. With `overflow`, a stop for overflowing blends
 /// fills `stopped`.
 ///
-/// Before the session, the seams of the cylinders beside the chain none of whose other edges
-/// meets it are turned into the widest gap the chain leaves ([`seam_turns_off_chain`],
-/// solidcore#3459); once the pass is stitched they are put back ([`seams_back`]). The turn and
-/// the pass run under [`Brep::with_rollback`]: a pass with a turn that is refused or fails
-/// leaves `b` as it was given (its topology, geometry and identities; its caches start again),
-/// and the session's refusals name entities by their places in that body: an entity only the
-/// turn made (a piece of an edge the turned seam split, away from the chain) is named by none,
-/// as any entity the body does not hold. `stopped` keeps what the turned pass noted: the
-/// chain's edges and vertices, whose identities the turn keeps. Only cylinders are turned: see
-/// `chain_seams`.
+/// A pass beside a cylinder whose seam may lie in the band the blend covers (solidcore#3459)
+/// runs first on `b` as it is, exactly as one with no such cylinder. Only when that pass fails
+/// as a rail across the seam fails ([`seam_crossing`]: status 1006, or the closed round's
+/// "Corner Edge Computation Failure") are the seams of the cylinders beside the chain none of
+/// whose other edges meets it turned into the widest gap the chain leaves
+/// ([`seam_turns_off_chain`]), and the pass run again once; they are put back once it is
+/// stitched ([`seams_back`]). A blend that builds without the turn so builds on the body's own
+/// parameterisation, and pays nothing for it. The first pass runs under
+/// [`Brep::with_rollback`], kept unless it fails so; the turn and the second pass under another,
+/// kept only when it builds: a pass with a turn that is refused or fails leaves `b` as it was
+/// given (its topology, geometry and identities; its caches start again), and gives the second
+/// pass's refusal, as the same solid with its seam in the gap gives. Its refusals name entities by their places in that body: an
+/// entity only the turn made (a piece of an edge the turned seam split, away from the chain) is
+/// named by none, as any entity the body does not hold. `stopped` keeps what the pass whose
+/// result is given noted (the first pass's notes are dropped with it): the chain's edges and vertices, whose identities the turn keeps. Only
+/// cylinders are turned: see `chain_seams`.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1128,6 +1135,16 @@ fn pass(
     if turns.is_empty() {
         return pass_on(k, b, p, stopped, &[], None);
     }
+    let (given, note) = (stopped.clone(), crate::session::note());
+    let first = b.with_rollback(
+        |b| pass_on(k, b, p.clone(), stopped, &[], None),
+        |r| !matches!(r, Ok(Err(Refused::Error(e))) if seam_crossing(e)),
+    )?;
+    if !matches!(&first, Err(Refused::Error(e)) if seam_crossing(e)) {
+        return Ok(first);
+    }
+    *stopped = given;
+    crate::session::note_back(note);
     // a refusal names its entities by their places in the body as it was given, the one the
     // caller has back, not in the turned one
     let edges = b.edge_list().to_vec();
@@ -1143,6 +1160,21 @@ fn pass(
         },
         |r| matches!(r, Ok(Ok(_))),
     )
+}
+
+/// Whether `e` is how a pass fails when the rail crosses a closed face's seam in the band
+/// (solidcore#3459): insertion finds no vertex sector for the rail's piece one period off
+/// (status 1006), or a closed round's end row misses its start at the Join, which the corners
+/// step reports as "Corner Edge Computation Failure" (status 1001).
+fn seam_crossing(e: &Error) -> bool {
+    match e {
+        Error::Status(1006) => true,
+        Error::BlendFailed { status, phrase, .. } => {
+            *status == 1006
+                || (*status == 1001 && phrase.contains("Corner Edge Computation Failure"))
+        }
+        _ => false,
+    }
 }
 
 /// [`pass`] on `b` as it is, with the seams `turned` (none, or [`turn_seams`]'s) put back once
