@@ -100,6 +100,10 @@ macro_rules! navigation_preferences {
             /// The quick menu (`quick_menu`) also opens by itself shortly after a click in the viewport
             /// selects something a command takes (#5501). Off by default: a click only selects.
             quick_menu_after_selection: bool = false, PAGE_NAVIGATION => check_tr("prefs.quick_menu_after_selection");
+            /// Show a clickable component/body trail for the current model selection.
+            selection_breadcrumbs: bool = true, PAGE_NAVIGATION => check_tr("prefs.selection_breadcrumbs");
+            /// Show the breadcrumb trail beside the pointer instead of in the viewport corner.
+            selection_breadcrumbs_at_pointer: bool = true, PAGE_NAVIGATION => check_tr("prefs.selection_breadcrumbs_at_pointer");
             /// Show the radial ring and enable hold/flick gestures for viewport context menus.
             radial_context_menu: bool = false, PAGE_NAVIGATION => check("Radial context menu");
             /// Off: a right drag that the mouse mapping would orbit leaves the camera alone (#6492).
