@@ -14,6 +14,7 @@
 //! and edges are numbered in every answer as in the record the body exports, so a pick names
 //! the face the record has, should the record be made later (to store the pick, say).
 
+use solidcore_record::brep::Curve;
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
@@ -169,6 +170,34 @@ pub trait HeldCurve: Send + Sync + std::fmt::Debug {
     /// [`HeldCurveKind::Other`], has the router read the curve by its points alone.
     fn kind(&self) -> HeldCurveKind {
         HeldCurveKind::Other
+    }
+
+    /// The curve's exact definition over the edge, in the exchange form a body crosses kernels
+    /// in ([`crate::ExactEdge`]'s curves): what projecting the edge exactly onto a sketch plane
+    /// reads. The default, `None`, has the router read the record for it.
+    fn exact(&self) -> Option<EdgeExact> {
+        None
+    }
+}
+
+/// An edge's curve, exactly, in the exchange form ([`HeldCurve::exact`], and the router's
+/// `Body::edge_exact` for any body).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeExact {
+    /// What the curve is: a line, circle, ellipse, B-spline or NURBS curve, by its own numbers.
+    pub curve: Curve,
+    /// The B-spline or NURBS curve the kernel takes the edge's parameter on, when that is not
+    /// `curve`'s own (a circle held as a rational B-spline): `interval` is in its parameter then.
+    /// `None`: `interval` is in `curve`'s own parameter.
+    pub form: Option<Curve>,
+    /// The edge's interval, min < max, from its start vertex (at min) to its end vertex.
+    pub interval: [f64; 2],
+}
+
+impl EdgeExact {
+    /// The curve `interval` is in the parameter of: `form` when given, else `curve`.
+    pub fn parameters(&self) -> &Curve {
+        self.form.as_ref().unwrap_or(&self.curve)
     }
 }
 
