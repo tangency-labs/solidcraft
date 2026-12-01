@@ -971,9 +971,16 @@ fn a_sketch_on_a_pocket_floor_stays_there_when_the_pocket_reaches_under_a_boss()
     let names = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Block").unwrap());
     // The floor cut took the floor's name with it; the ceiling under the boss keeps the shared one.
     assert!(names.iter().any(|n| n.starts_with(&format!("F{pocket}:top#["))), "the ceiling under the boss: {names:?}");
+    let sketch = s.doc.find_feature("OnFloor").map(|f| f.id).unwrap();
     for t in [&s, &reopened(&s)] {
         let (plane, _) = healthy(t, "OnFloor");
         assert!((plane.normal().z - 1.).abs() < 1e-9 && (plane.origin.z - 9.).abs() < 1e-9, "{plane:?}");
+        // The projected outline is the floor's (the whole disc: the boss stands above it), not the
+        // ceiling's under the boss (under 2 mm²).
+        let state = t.model.state();
+        let largest = state.sketch(sketch).unwrap().profiles.iter().map(|p| p.area).fold(0., f64::max);
+        let disc = std::f64::consts::PI * 5.5 * 5.5;
+        assert!((largest - disc).abs() < 1e-6 * disc, "the floor's outline: {largest} mm², want {disc}");
     }
     // The block and boss, less the pocket and the floor cut under the whole floor (1.5 mm deep).
     let volume = run(&mut s, "inspect.measure", json!({"bodies": ["Block"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
