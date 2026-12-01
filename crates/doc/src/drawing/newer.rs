@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
-use solidcraft_geom::revision::{self, RevisionRow, Tag};
+use solidcraft_geom::revision::{self, Cloud, CloudOn, RevisionRow, Tag};
 
 use super::image::{self, ImageFile, SheetImage};
 use super::table::{Kind, SheetTable};
@@ -207,6 +207,10 @@ impl NewerDrawing {
         plan.read(value, "/revisions/tags", "revision tag", revision::MAX_ISSUED, |tag: Tag| {
             [Some(tag.sheet), tag.lost.is_none().then_some(tag.row)]
         })?;
+        plan.read(value, "/revisions/clouds", "revision cloud", revision::MAX_ISSUED, |cloud: Cloud| {
+            let (CloudOn::Sheet(on) | CloudOn::View(on)) = cloud.on;
+            [Some(on), cloud.lost.is_none().then_some(cloud.row)]
+        })?;
         plan.follow_dependencies();
         plan.keep_unused_images(value);
         plan.take(value, &raw, self);
@@ -215,9 +219,9 @@ impl NewerDrawing {
             && RevisionRecord::deserialize(revisions).map_or(true, |record| record.per_sheet)
             && let Some(mut revisions) = value.as_object_mut().and_then(|top| top.remove("revisions"))
         {
-            // A newer revision header makes the entire record unreadable. Its rows and tags
+            // A newer revision header makes the entire record unreadable. Its rows, tags and clouds
             // still go back into it, and edits here must not replace it.
-            for path in ["/revisions/rows", "/revisions/issued", "/revisions/tags"] {
+            for path in ["/revisions/rows", "/revisions/issued", "/revisions/tags", "/revisions/clouds"] {
                 if let Some(elements) = self.elements.remove(path)
                     && let Some((_, field)) = path.rsplit_once('/')
                 {
@@ -369,6 +373,7 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "/revisions/rows" => d.revisions.rows().len(),
         "/revisions/issued" => d.revisions.issued().len(),
         "/revisions/tags" => d.revisions.tags().len(),
+        "/revisions/clouds" => d.revisions.clouds().len(),
         _ => 0,
     }
 }

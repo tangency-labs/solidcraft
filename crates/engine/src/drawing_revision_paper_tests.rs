@@ -227,7 +227,7 @@ fn a_cloud_on_paper_is_one_closed_stroke_from_its_origin() {
     let on_paper = cloud_group(&outline, Vec2::new(200.0, 150.0), LINE_MM);
     assert_eq!((on_paper.group.object, on_paper.group.kind), (9, ObjectKind::RevisionCloud));
     assert!(on_paper.fonts.is_empty() && on_paper.why.is_none() && !on_paper.pending);
-    let [Item::Stroke { path, closed: true, width_mm, pattern: None }] = on_paper.group.items.as_slice() else { panic!("{on_paper:?}") };
+    let [Item::Stroke { path, closed: true, width_mm, pattern: None }] = on_paper.group.items.as_slice() else { panic!("{:?}", on_paper.group) };
     assert_eq!(*width_mm, LINE_MM);
     let points = arc_points(path);
     assert_eq!(points.len(), 12);

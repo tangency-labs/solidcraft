@@ -4,12 +4,17 @@
 //! [`LapOps`]), beads and contours, and the cubic pieces a curve is carried into the flat by
 //! ([`hermite`]). A fold, a bend in space and a smooth piece hold the kernel's own form.
 
-use solidcore_record::develop::{Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface};
+use solidcore_record::develop::{
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
+};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::develop::Develop;
 
-pub use solidcraft_kernel_api::develop::{BeadAgainst, BeadRefusal, ContourRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
+pub use solidcraft_kernel_api::develop::{
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, HoleRefusal, JointRefusal, PanelRefusal,
+    Refusal, RuleRefusal,
+};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -65,6 +70,54 @@ pub fn offset_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smo
     kernel().offset_contour(segs, depth, thickness, flip, smooth)
 }
 
+/// Replaces a previous setback beyond a shared flange edge. See [`Develop::retarget_corner_tail`].
+///
+/// # Errors
+/// The kernel could not restore or trim the contour unambiguously.
+pub fn retarget_corner_tail(
+    region: &Region2,
+    edge: [Vec2; 2],
+    anchor_origin: Vec2,
+    anchor_direction: Vec2,
+    bend_length: f64,
+    old_cut: f64,
+    new_cut: f64,
+) -> Result<Region2, CornerTailRefusal> {
+    kernel().retarget_corner_tail(region, edge, anchor_origin, anchor_direction, bend_length, old_cut, new_cut)
+}
+
+/// The same edit with original-input boundary construction parents.
+pub fn retarget_corner_tail_with_history(
+    region: &Region2,
+    edge: [Vec2; 2],
+    anchor_origin: Vec2,
+    anchor_direction: Vec2,
+    bend_length: f64,
+    old_cut: f64,
+    new_cut: f64,
+) -> Result<CornerTailWithHistory, CornerTailRefusal> {
+    kernel().retarget_corner_tail_with_history(region, edge, anchor_origin, anchor_direction, bend_length, old_cut, new_cut)
+}
+
+/// Sets a straight flange side back, preserving holes. See [`Develop::set_back_past`].
+#[must_use]
+pub fn set_back_past(region: &Region2, from: Vec2, direction: Vec2, rise: f64, height: f64, into: Vec2, by: f64) -> Option<Region2> {
+    kernel().set_back_past(region, from, direction, rise, height, into, by)
+}
+
+/// The same edit with original-input boundary construction parents.
+pub fn set_back_past_with_history(
+    region: &Region2,
+    from: Vec2,
+    direction: Vec2,
+    rise: f64,
+    height: f64,
+    into: Vec2,
+    by: f64,
+) -> Option<CornerTailWithHistory> {
+    kernel().set_back_past_with_history(region, from, direction, rise, height, into, by)
+}
+
 /// Where the flat is cut at one end of a bend's zone that a tear relief parts: along the zone's
 /// end from `from` toward `to`, from `depth` back inside the panel that runs on out to the
 /// farthest corner of the ending panel's `outline` on the line square to its anchor `ends` at
@@ -73,6 +126,91 @@ pub fn offset_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smo
 #[must_use]
 pub fn tear_slit(from: Vec2, to: Vec2, depth: f64, ends: &Anchor, at: f64, outline: &Loop2, place: &Rigid2) -> Option<[Vec2; 2]> {
     kernel().tear_slit(from, to, depth, ends, at, outline, place)
+}
+
+/// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
+/// bend in space ([`Fold::bends`]), and the tabs the cuts left of the zone, each with the panel it
+/// lies flat with.
+pub type HoleBend = solidcraft_kernel_api::develop::HoleBend<Bent>;
+
+/// What each perforation hole of a sheet laid out flat, `t` thick, takes out of the body: the
+/// holes are circles (centre and radius) in the flat, whose plane lies in space at `flat`.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a thickness that is not a positive number.
+pub fn flat_hole_masses(flat: &Rigid3, holes: &[(Vec2, f64)], t: f64) -> Result<Vec<HoleMass>, HoleRefusal> {
+    kernel().flat_hole_masses(flat, holes, t)
+}
+
+/// What each perforation hole of a folded sheet, `t` thick, takes out of the body: the holes are
+/// circles (centre and radius) in the developed flat; `panels` are the sheet's panels by index,
+/// `material` each panel's material in the flat, and `bends` the bends' zones.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole on no panel, a thickness that is not a positive number,
+/// and the holes not supported yet.
+pub fn hole_masses(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[(Vec2, f64)],
+    t: f64,
+) -> Result<Vec<HoleMass>, HoleRefusal> {
+    kernel().hole_masses(panels, material, &kernel_bends(bends), holes, t)
+}
+
+/// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
+/// panel it goes through and its outline in the flat (a cut-out's loop), else `None`: each hole a
+/// circle in the developed flat with its field and
+/// whether that field is cut into the solid; `panels`, `material` and `bends` as for
+/// [`hole_masses`]; `keep_out` regions no hole in the solid may meet (a bead's footprint).
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole that is not one, holes of two fields that meet in the
+/// solid, and one that meets a keep-out region.
+pub fn cut_holes(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[((Vec2, f64), u64, bool)],
+    keep_out: &[Region2],
+) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
+    kernel().cut_holes(panels, material, &kernel_bends(bends), holes, keep_out)
+}
+
+/// The bends' zones in the kernel's own form.
+fn kernel_bends(bends: &[HoleBend]) -> Vec<solidcraft_kernel_api::develop::HoleBend<<Solidcore as Develop>::Bent>> {
+    bends.iter().map(|b| solidcraft_kernel_api::develop::HoleBend { zone: b.zone.clone(), bent: b.bent.0, tabs: b.tabs.clone() }).collect()
+}
+
+/// The middle of a bend's zone in the flat: the mean of its edges' ends.
+#[must_use]
+pub fn zone_middle(zone: &Zone) -> Vec2 {
+    kernel().zone_middle(zone)
+}
+
+/// Whether the lines of two bends in the flat cross: both have a length and they are not
+/// parallel.
+#[must_use]
+pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
+    kernel().zones_cross(a, b)
+}
+
+/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs into another piece
+/// where they overlap (`common`, their common part): across the bend, away from it on `a`'s side,
+/// how far `a`'s far end lies past where `common` begins (its overrun), and how far `common`
+/// reaches (their overlap). `None` for a zone of no length.
+#[must_use]
+pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+    kernel().overlap_across(a, common, zone)
+}
+
+/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone is
+/// `zone` (a piece's tip on another's edge), and across it (a piece's sides along another's).
+/// `None` for a zone of no length.
+#[must_use]
+pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+    kernel().shared_edge_ways(a, b, zone)
 }
 
 /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline

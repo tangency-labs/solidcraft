@@ -22,15 +22,134 @@ use solidcore_convert::{
     record_region2, record_seg2, record_vec2, record_vec3, region2, seg2, vec2, vec3,
 };
 use solidcore_record::develop::{
-    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, Lap, Mismatch, Rigid2, Rigid3, Sheet,
-    Surface,
+    Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch,
+    Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 pub use solidcore::develop::{
-    BeadAgainst, BeadRefusal, ContourRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal,
-    MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
+    BeadAgainst, BeadRefusal, ContourRefusal, CornerTailRefusal, HoleRefusal, JointRefusal,
+    PanelRefusal, Refusal, RuleRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS,
 };
+
+/// Original contour construction indices returned by the kernel.
+pub use solidcore::develop::CornerTailParent;
+
+/// A record contour and its ephemeral original-input parent sets.
+#[derive(Clone, Debug)]
+pub struct CornerTailWithHistory {
+    /// The same edited geometry returned by the geometry-only entrypoint.
+    pub region: Region2,
+    /// Complete original-input parents per output segment; missing or None is unknown.
+    pub outer: Vec<Option<[Option<CornerTailParent>; 3]>>,
+}
+
+/// Sets back a record region's flange side using the kernel's contour edit.
+///
+/// See [`k::set_back_past`] for parameter geometry and when it returns `None`.
+pub fn set_back_past(
+    region: &Region2,
+    from: Vec2,
+    direction: Vec2,
+    rise: f64,
+    height: f64,
+    into: Vec2,
+    by: f64,
+) -> Option<Region2> {
+    k::set_back_past(
+        &region2(region),
+        vec2(from),
+        vec2(direction),
+        rise,
+        height,
+        vec2(into),
+        by,
+    )
+    .map(|region| record_region2(&region))
+}
+
+/// The same edit with exact original-input construction parents.
+///
+/// Returns `None` under the same conditions as [`set_back_past`].
+pub fn set_back_past_with_history(
+    region: &Region2,
+    from: Vec2,
+    direction: Vec2,
+    rise: f64,
+    height: f64,
+    into: Vec2,
+    by: f64,
+) -> Option<CornerTailWithHistory> {
+    k::set_back_past_with_history(
+        &region2(region),
+        vec2(from),
+        vec2(direction),
+        rise,
+        height,
+        vec2(into),
+        by,
+    )
+    .map(|out| CornerTailWithHistory {
+        region: record_region2(&out.region),
+        outer: out.outer,
+    })
+}
+
+/// Replaces a previous corner setback on a record region.
+///
+/// See [`k::retarget_corner_tail`] for the parameter geometry.
+///
+/// # Errors
+/// The kernel could not restore or trim the contour unambiguously.
+pub fn retarget_corner_tail(
+    region: &Region2,
+    edge: [Vec2; 2],
+    anchor_origin: Vec2,
+    anchor_direction: Vec2,
+    bend_length: f64,
+    old_cut: f64,
+    new_cut: f64,
+) -> Result<Region2, CornerTailRefusal> {
+    k::retarget_corner_tail(
+        &region2(region),
+        edge.map(vec2),
+        vec2(anchor_origin),
+        vec2(anchor_direction),
+        bend_length,
+        old_cut,
+        new_cut,
+    )
+    .map(|region| record_region2(&region))
+}
+
+/// The same edit with exact original-input construction parents.
+///
+/// # Errors
+/// The same [`CornerTailRefusal`] as [`retarget_corner_tail`] when the contour
+/// cannot be restored or trimmed unambiguously.
+pub fn retarget_corner_tail_with_history(
+    region: &Region2,
+    edge: [Vec2; 2],
+    anchor_origin: Vec2,
+    anchor_direction: Vec2,
+    bend_length: f64,
+    old_cut: f64,
+    new_cut: f64,
+) -> Result<CornerTailWithHistory, CornerTailRefusal> {
+    k::retarget_corner_tail_with_history(
+        &region2(region),
+        edge.map(vec2),
+        vec2(anchor_origin),
+        vec2(anchor_direction),
+        bend_length,
+        old_cut,
+        new_cut,
+    )
+    .map(|out| CornerTailWithHistory {
+        region: record_region2(&out.region),
+        outer: out.outer,
+    })
+}
 
 /// Lays the sheet out flat ([`solidcore::develop::develop`]): `anchors` says where some panels'
 /// neutral charts lie in the flat frame.
@@ -142,6 +261,139 @@ pub fn tear_slit(
         &cv::rigid2(place),
     )
     .map(|s| s.map(record_vec2))
+}
+
+/// A bend's zone that perforation holes may reach ([`hole_masses`]): the zone in the flat, its
+/// bend in space, and the tabs the cuts left of the zone, each with the panel it lies flat with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleBend {
+    /// The zone in the flat.
+    pub zone: Zone,
+    /// Its bend in space.
+    pub bent: Bent,
+    /// The tabs, each with its panel.
+    pub tabs: Vec<(Region2, usize)>,
+}
+
+/// What each perforation hole of a sheet laid out flat takes out of the body
+/// ([`solidcore::develop::flat_hole_masses`]): the holes are circles (centre and radius) in the
+/// flat, whose plane lies in space at `flat`, and the sheet is `t` thick.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a thickness that is not a positive number, and a hole whose
+/// centre or radius is not a number or whose radius is not positive.
+pub fn flat_hole_masses(
+    flat: &Rigid3,
+    holes: &[(Vec2, f64)],
+    t: f64,
+) -> Result<Vec<HoleMass>, HoleRefusal> {
+    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
+    let masses = k::flat_hole_masses(&cv::rigid3(flat), &holes, t)?;
+    Ok(masses.iter().map(cv::record_hole_mass).collect())
+}
+
+/// What each perforation hole of a folded sheet `t` thick takes out of the body
+/// ([`solidcore::develop::hole_masses`]): the holes are circles (centre and radius) in the
+/// developed flat; `panels` are the sheet's panels by index, `material` each panel's material in
+/// the flat, and `bends` the bends' zones.
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole on no panel, a thickness that is not a positive number,
+/// a hole whose centre or radius is not a number or whose radius is not positive, and the holes
+/// not supported yet.
+pub fn hole_masses(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[(Vec2, f64)],
+    t: f64,
+) -> Result<Vec<HoleMass>, HoleRefusal> {
+    let (panels, material, bends) = hole_sheet(panels, material, bends);
+    let holes: Vec<k::Circle> = holes.iter().map(|&(c, r)| (vec2(c), r)).collect();
+    let masses = k::hole_masses(&panels, &material, &bends, &holes, t)?;
+    Ok(masses.iter().map(cv::record_hole_mass).collect())
+}
+
+/// The holes of a sheet's perforation fields that go into its solid (`cut: model`), each as the
+/// panel it goes through and its outline in the flat (a cut-out's loop), else `None`
+/// ([`solidcore::develop::cut_holes`]): the holes are circles
+/// (centre and radius) in the developed flat, each with its field and whether that field is cut
+/// into the solid; `panels`, `material` and `bends` as for [`hole_masses`]; `keep_out` regions no
+/// hole in the solid may meet (a bead's footprint).
+///
+/// # Errors
+/// The kernel's [`HoleRefusal`]: a hole whose centre or radius is not a number or whose radius is
+/// not positive, holes of two fields that meet in the solid, and one that meets a keep-out region.
+pub fn cut_holes(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+    holes: &[((Vec2, f64), u64, bool)],
+    keep_out: &[Region2],
+) -> Result<Vec<Option<(usize, Loop2)>>, HoleRefusal> {
+    let (panels, material, bends) = hole_sheet(panels, material, bends);
+    let holes: Vec<(k::Circle, u64, bool)> = holes
+        .iter()
+        .map(|&((c, r), field, cut)| ((vec2(c), r), field, cut))
+        .collect();
+    let keep_out: Vec<_> = keep_out.iter().map(region2).collect();
+    let cut = k::cut_holes(&panels, &material, &bends, &holes, &keep_out)?;
+    Ok(cut
+        .into_iter()
+        .map(|h| h.map(|(i, outline)| (i, solidcore_convert::record_loop2(&outline))))
+        .collect())
+}
+
+/// A sheet's panels, their material and its bends' zones in the kernel's own types, for its
+/// holes ([`hole_masses`], [`cut_holes`]).
+fn hole_sheet(
+    panels: &[HolePanel],
+    material: &[(usize, Region2)],
+    bends: &[HoleBend],
+) -> (
+    Vec<k::HolePanel>,
+    Vec<(usize, solidcore::prism::profile::Region2)>,
+    Vec<k::HoleBend>,
+) {
+    let panels = panels.iter().map(cv::hole_panel).collect();
+    let material = material.iter().map(|(i, g)| (*i, region2(g))).collect();
+    let bends = bends
+        .iter()
+        .map(|b| k::HoleBend {
+            zone: cv::zone(&b.zone),
+            bent: b.bent.0,
+            tabs: b.tabs.iter().map(|(g, i)| (region2(g), *i)).collect(),
+        })
+        .collect();
+    (panels, material, bends)
+}
+
+/// The middle of a bend's zone in the flat ([`solidcore::develop::zone_middle`]).
+#[must_use]
+pub fn zone_middle(zone: &Zone) -> Vec2 {
+    record_vec2(k::zone_middle(&cv::zone(zone)))
+}
+
+/// Whether the lines of two bends in the flat cross ([`solidcore::develop::zones_cross`]).
+#[must_use]
+pub fn zones_cross(a: &Zone, b: &Zone) -> bool {
+    k::zones_cross(&cv::zone(a), &cv::zone(b))
+}
+
+/// How piece `a` of a flat, hanging from the bend whose zone is `zone`, runs across it into the
+/// part `common` it shares with another piece: its overrun and their overlap
+/// ([`solidcore::develop::overlap_across`]).
+#[must_use]
+pub fn overlap_across(a: &Region2, common: &[Region2], zone: &Zone) -> Option<(f64, f64)> {
+    let common: Vec<_> = common.iter().map(region2).collect();
+    k::overlap_across(&region2(a), &common, &cv::zone(zone))
+}
+
+/// How long the straight edges pieces `a` and `b` of a flat share run along the bend whose zone
+/// is `zone`, and across it ([`solidcore::develop::shared_edge_ways`]).
+#[must_use]
+pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f64)> {
+    k::shared_edge_ways(&region2(a), &region2(b), &cv::zone(zone))
 }
 
 /// A developed sheet folded ([`fold`]).

@@ -32,11 +32,12 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::KnotType;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::nurbs::math::gamma;
-use crate::nurbs::math::CPoint;
+use crate::nurbs::math::{CPoint, NOW};
 use crate::surface::cone::Cone;
 use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::plane::Plane;
@@ -166,7 +167,7 @@ pub fn from_parameters(
                 return Err(bad("the half angle is not in (0, pi/2)"));
             }
             turn(u, "the sweep is over a turn")?;
-            let t = half_angle.tan();
+            let t = det::tan(*half_angle);
             // the apex where the radius is 0, heights from it along z. The record's cone runs
             // through it (its radius goes negative past it, the other nappe); the kernel's is
             // one nappe, so a box reaching past the apex (beyond the rounding of finding it)
@@ -259,7 +260,7 @@ pub fn from_parameters(
                 .iter()
                 .map(|r| r.iter().map(|&[x, y, z]| [x, y, z, 1.0]).collect())
                 .collect();
-            let s = spline(u_knots, v_knots, &rows)?;
+            let s = spline(u_knots, v_knots, &rows, false)?;
             in_knots(u, u_knots)?;
             in_knots(v, v_knots)?;
             return Ok((s, given(u, v)));
@@ -269,7 +270,7 @@ pub fn from_parameters(
             v_knots,
             homogeneous,
         } => {
-            let s = spline(u_knots, v_knots, homogeneous)?;
+            let s = spline(u_knots, v_knots, homogeneous, true)?;
             in_knots(u, u_knots)?;
             in_knots(v, v_knots)?;
             return Ok((s, given(u, v)));
@@ -336,11 +337,7 @@ fn evaluates_as_record(
         })?;
     let (p, q) = net.degrees();
     let size = net.rows().flatten().fold(0.0_f64, |m, c| {
-        let w = if c.w == crate::nurbs::math::NOW {
-            1.0
-        } else {
-            c.w
-        };
+        let w = if c.w == NOW { 1.0 } else { c.w };
         m.max((c.x / w).abs())
             .max((c.y / w).abs())
             .max((c.z / w).abs())
@@ -523,7 +520,10 @@ pub fn axis_scale(axis: Vec3) -> f64 {
 /// A spline from its knots and homogeneous rows `(w x, w y, w z, w)` (`w = 1` for a
 /// polynomial one), as the kernel's: filled directly when both knot vectors are clamped, else
 /// clamped to its domain by the kernel's component constructor.
-fn spline(u: &[f64], v: &[f64], rows: &[Vec<[f64; 4]>]) -> Result<Surface> {
+/// A spline net from its knots and its homogeneous rows `[x, y, z, w]`. A `rational` net keeps its
+/// weights; a polynomial one (`rational` false, its rows' `w` 1) is stored without weights, as the
+/// record holds it, so its kernel surface is not rational.
+fn spline(u: &[f64], v: &[f64], rows: &[Vec<[f64; 4]>], rational: bool) -> Result<Surface> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let (nu, nv) = (rows.len(), rows.first().map_or(0, Vec::len));
     if nu == 0 || nv == 0 || rows.iter().any(|r| r.len() != nv) {
@@ -557,7 +557,7 @@ fn spline(u: &[f64], v: &[f64], rows: &[Vec<[f64; 4]>]) -> Result<Surface> {
             .iter()
             .map(|r| {
                 r.iter()
-                    .map(|&[x, y, z, w]| CPoint::new(x, y, z, w))
+                    .map(|&[x, y, z, w]| CPoint::new(x, y, z, if rational { w } else { NOW }))
                     .collect()
             })
             .collect();
@@ -605,7 +605,7 @@ fn spline(u: &[f64], v: &[f64], rows: &[Vec<[f64; 4]>]) -> Result<Surface> {
         u_knots: &ku,
         v_knots: &kv,
         knot_type: KnotType::Unspecified,
-        weights: Some(&wts),
+        weights: rational.then_some(&wts),
         uv_domain: None,
     };
     Ok(Surface::from(BSplineSurface::create_canonical(&data)?))
@@ -770,7 +770,7 @@ mod tests {
         let cone = Record::Cone {
             frame: frame([0.0, 0.0, 0.0]),
             radius_at_origin: 1.0,
-            half_angle: (1.0f64 / 3.0).atan(),
+            half_angle: det::atan(1.0f64 / 3.0),
         };
         same_set(
             &corners(&make(&cone, [0.0, TAU], [0.0, 3.0]).unwrap()),
@@ -821,7 +821,7 @@ mod tests {
         let cone = Record::Cone {
             frame: frame([0.0, 0.0, 0.0]),
             radius_at_origin: 1.0,
-            half_angle: (1.0f64 / 3.0).atan(),
+            half_angle: det::atan(1.0f64 / 3.0),
         };
         let cyl = Record::Cylinder {
             frame: frame([0.0, 0.0, 0.0]),
@@ -850,7 +850,7 @@ mod tests {
         let cone = Record::Cone {
             frame: frame([1.0, -2.0, 0.5]),
             radius_at_origin: 1.0,
-            half_angle: (1.0f64 / 3.0).atan(),
+            half_angle: det::atan(1.0f64 / 3.0),
         };
         let (u, v) = ([0.3, 2.0], [-1.0, 2.5]);
         let (s, _) = from_parameters(&k(), &cone, [u, v]).unwrap();
@@ -912,7 +912,7 @@ mod tests {
         };
         let s = make(&r, [0.0, 1.0], [0.0, 1.0]).unwrap();
         let mid = s.evaluate_point(&k(), Point2::new(0.5, 0.5)).unwrap();
-        assert!((mid.x.hypot(mid.y) - 2.0).abs() < 1e-14 && (mid.z - 0.5).abs() < 1e-14);
+        assert!((det::hypot(mid.x, mid.y) - 2.0).abs() < 1e-14 && (mid.z - 0.5).abs() < 1e-14);
         let bad = Record::RationalSpline {
             u_knots: vec![0.0, 0.0, 1.0, 1.0],
             v_knots: vec![0.0, 0.0, 1.0, 1.0],

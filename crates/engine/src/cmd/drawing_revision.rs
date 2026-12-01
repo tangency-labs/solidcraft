@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::ids;
-use solidcraft_geom::revision::{Cloud, CloudOn, DEFAULT_CLOUD_ARC_MM, Field, ModelVersion, RevisionRecord, RevisionRow, Tag};
+use solidcraft_geom::revision::{Cloud, CloudOn, DEFAULT_CLOUD_ARC_MM, Field, ModelVersion, RevisionRecord, RevisionRow, Tag, TagText};
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -72,14 +72,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TAG_DELETE_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
         .params("tag: a tag's id → as tag.add. A row's delete leaves its tags, showing the revision they had; a sheet's delete takes the tags on it."),
-    CommandSpec::new(CLOUD_ADD, "Add Revision Cloud", crate::checked!("drawing.revision.cloud.add", cloud_add))
+    CommandSpec::new(CLOUD_ADD, "Add Revision Cloud", crate::checked!("drawing.revision.cloud.add", cloud_add)).begins_edit()
         .icon("new")
         .in_drawing()
         .doc_only()
         .contract(&CLOUD_ADD_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
         .params("row: a row's id; sheet: id or name, or view: a view's id (one of the two); points: [[x, y], ...]: the outline's corners, 3 to 200, in paper millimetres from the sheet's lower-left corner, or from the view's centre for a cloud that moves with its view; arc_mm?: each arc's chord, about, 1 to 50 (default 10) → {cloud, rows, next, clouds: [{cloud, row, sheet?, view?, points, arc_mm, shows, lost}]}. A closed outline of arcs bulging outward. One undo step."),
-    CommandSpec::new(CLOUD_EDIT, "Edit Revision Cloud", crate::checked!("drawing.revision.cloud.edit", cloud_edit))
+    CommandSpec::new(CLOUD_EDIT, "Edit Revision Cloud", crate::checked!("drawing.revision.cloud.edit", cloud_edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .in_drawing()
         .doc_only()

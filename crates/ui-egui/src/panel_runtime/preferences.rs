@@ -22,8 +22,8 @@ pub struct PanelLayoutPreferences {
     notice_reported: bool,
 }
 
+/// Fields a newer build adds are ignored, never a reason to set every saved layout aside.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct PreferenceRecord {
     pub version: u32,
     pub selected: WorkspaceId,
@@ -345,6 +345,29 @@ impl Write for CountBytes {
 fn bounded_record(value: &Value) -> PanelResult<()> {
     serde_json::to_writer(CountBytes(0), value).map_err(|_| error(Rule::CollectionLimit, "panel preference record byte cap"))
 }
+/// Restore-time repair of the record's own fields, so one that does not read costs only itself:
+/// an invalid legacy import snapshot is dropped (it only seeds a first layout), kept entries that
+/// do not read are left out, and an invalid selection becomes a registered workspace.
+fn lenient_fields(object: &mut serde_json::Map<String, Value>, defaults: &commands::CatalogueState) {
+    if object.get("legacy").is_some_and(|legacy| {
+        !legacy.is_null() && !serde_json::from_value::<LegacyPanelPlacements>(legacy.clone()).is_ok_and(|legacy| legacy.validate().is_ok())
+    }) {
+        log::warn!("saved panel layouts: the legacy placement snapshot does not read and is left out");
+        object.remove("legacy");
+    }
+    if let Some(unread) = object.get_mut("unread") {
+        match unread.as_array_mut() {
+            Some(entries) => entries.retain(|entry| serde_json::from_value::<UnreadEntry>(entry.clone()).is_ok()),
+            None => *unread = Value::Array(Vec::new()),
+        }
+    }
+    if object.get("selected").and_then(Value::as_str).is_none_or(|selected| WorkspaceId::new(selected).is_err())
+        && let Some(first) = defaults.summaries().into_iter().next()
+    {
+        object.insert("selected".into(), serde_json::json!(first.id));
+    }
+}
+
 impl PreferenceRecord {
     pub(super) fn read(value: &Value, registry: &PanelRegistry) -> PanelResult<Self> {
         Ok(Self::read_with(value, registry, None)?.0)
@@ -376,6 +399,9 @@ impl PreferenceRecord {
         let mut fields = value.clone();
         if let Some(object) = fields.as_object_mut() {
             object.remove("catalogue");
+            if let Some(defaults) = defaults {
+                lenient_fields(object, defaults);
+            }
         }
         let mut record: Self = serde_json::from_value(fields).map_err(|_| error(Rule::Schema, "invalid application panel preferences"))?;
         record.catalogue = catalogue;
@@ -417,6 +443,16 @@ impl PreferenceRecord {
             }
             None => commands::CatalogueState::hydrate(&record.catalogue, registry)?,
         };
+        if let Some(defaults) = defaults
+            && !state.summaries().iter().any(|item| item.id == record.selected)
+            && let Some(fallback) =
+                defaults.summaries().into_iter().map(|item| item.id).find(|id| state.summaries().iter().any(|item| item.id == *id))
+        {
+            // The saved selection is not a workspace this build has: a registered one is shown
+            // instead, and every saved layout is kept.
+            reset.push(record.selected.0.clone());
+            record.selected = fallback;
+        }
         if defaults.is_some() && state.remembered(&record.selected).is_none() && state.summaries().iter().any(|item| item.id == record.selected) {
             // The selected workspace's saved layout was unreadable: its registered default stands in.
             state.reset_remembered_to_default(&record.selected, registry)?;
@@ -467,7 +503,25 @@ pub fn preferences_value(app: &crate::SolveApp) -> Option<Value> {
 
 /// Disk storage is portable; the exact in-process value remains the Cancel baseline.
 pub fn persistent_preferences_value(app: &crate::SolveApp) -> PanelResult<Option<Value>> {
-    portable_preferences_value(app, preferences_value(app))
+    let mut value = preferences_value(app);
+    // Startup restores host UI before asynchronous plugin discovery. Keep the plugin's
+    // live arrangement, but select the workspace the user came from on disk.
+    if let Some(previous) = crate::plugin_workspaces::previous_layout_id(app)
+        && let Some(integration) = &app.panel_runtime
+        && let Some(raw) = &value
+    {
+        use commands::LayoutCatalogue as _;
+        let registry = integration.runtime().layout().registry();
+        let mut record = PreferenceRecord::read(raw, registry)?;
+        let mut catalogue = commands::InMemoryCatalogue::from_snapshot(&record.catalogue, registry)?;
+        let current = integration.current_preference_envelope()?;
+        let rejected = catalogue.state().remembered(&current.layout.workspace).and_then(|stored| stored.rejected()).map(<[u8]>::to_vec);
+        catalogue.remember(&current, rejected.as_deref(), registry)?;
+        record.catalogue = catalogue.state().export()?;
+        record.selected = previous.clone();
+        value = Some(record.value());
+    }
+    portable_preferences_value(app, value)
 }
 
 /// Also used for the held Preferences baseline. Unreadable recovery stays exact.
@@ -574,7 +628,7 @@ pub(super) fn report_notice(app: &mut crate::SolveApp) {
         let preserved = app.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|state| state.preserve.is_some());
         let text =
             if reset.is_empty() || app.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|state| state.failed) {
-                app.tr("prefs.panel_layout.recovery").to_string()
+                tr!(app, "prefs.panel_layout.recovery").to_string()
             } else {
                 reset_notice(&reset, preserved)
             };
@@ -654,14 +708,15 @@ pub(super) fn configure_preferences(
     let mut unread = Vec::new();
     let mut preserve = None;
     if let Some(raw) = &preferences.record {
-        match PreferenceRecord::read_repairing(raw, registry, defaults.state()) {
+        match PreferenceRecord::read_repairing(raw, registry, defaults.state()).map(|read| retry_retained(read, registry, defaults.state())) {
             Ok((record, names, keep)) => {
                 reset = names;
                 preserve = keep;
                 unread = record.unread.clone();
                 pending = Some(record);
             }
-            Err(_) => {
+            Err(reason) => {
+                log::warn!("saved panel layouts could not be read ({:?}: {}); they are kept as they were", reason.rule, reason.detail);
                 let mut counter = CountBytes(0);
                 if serde_json::to_writer(&mut counter, raw).is_ok() && counter.0 <= MAX_REJECTED_RECORD_BYTES {
                     rejected = Some(raw.clone());
@@ -676,6 +731,30 @@ pub(super) fn configure_preferences(
         PreferenceSession { pending, initial, rejected, failed: false, legacy, failed_environment: None, reset, unread, preserve },
     )?;
     Ok(integration.preferences.as_ref().is_some_and(|state| state.rejected.is_some() || !state.reset.is_empty()))
+}
+
+/// A record an earlier start could not restore is kept whole in `rejected`, and every start
+/// after it showed the fallback layouts. When this build reads that kept record, it is
+/// restored instead, so the saved layouts come back without anyone redoing them. A kept record
+/// that still does not read (a newer build's, say) stays kept.
+fn retry_retained(
+    read: (PreferenceRecord, Vec<String>, Option<Value>),
+    registry: &PanelRegistry,
+    defaults: &commands::CatalogueState,
+) -> (PreferenceRecord, Vec<String>, Option<Value>) {
+    let Some(kept) = read.0.rejected.as_ref().filter(|kept| kept.get("version").and_then(Value::as_u64) == Some(u64::from(RECORD_VERSION))) else {
+        return read;
+    };
+    match PreferenceRecord::read_repairing(kept, registry, defaults) {
+        Ok(retained) => {
+            log::info!("saved panel layouts set aside at an earlier start read again and are restored");
+            retained
+        }
+        Err(reason) => {
+            log::warn!("saved panel layouts set aside at an earlier start still do not read ({:?}: {})", reason.rule, reason.detail);
+            read
+        }
+    }
 }
 
 /// Preferences Cancel uses the same admitted retained-controller transaction as
