@@ -386,8 +386,22 @@ fn blended_within(body: &Body, slab: &Body, rounded: &Body, keep: &Body, bounds:
     crate::boolean(rounded, &waste, crate::BoolOp::Cut).ok()?
 }
 
-/// A step of [`carried_on_round`] that failed, and why.
-type FailedStep = (&'static str, String);
+/// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
+/// it failed with where `why` is that call's words ([`KernelError::Wrapper`]).
+type FailedStep = (&'static str, String, Option<KernelError>);
+
+/// The failure of a blend carried on past its flat face, at the step `what`, for `why`: where the
+/// step failed with a call of the solidcore wrapper whose words are `why`, that call with its
+/// error kept whole, said after the step (#25053). The same words either way.
+fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
+    let words = format!("the blend runs off the flat face beside its edge, and building it with that face carried on failed {what}");
+    match cause {
+        Some(KernelError::Wrapper { call, error, note }) if crate::wrapper_words(&call, &error, &note) == why => {
+            KernelError::Wrapper { call: format!("{words}: {call}"), error, note }
+        }
+        _ => KernelError::Failed(format!("{words}: {why}")),
+    }
+}
 
 /// [`concave_overflow_round`]'s steps.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
@@ -408,11 +422,11 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     // The step `what` failed with `cause`; or gave nothing.
     let failed = |what: &'static str| {
         move |cause: KernelError| -> Option<FailedStep> {
-            let why = cause.failed_words().unwrap_or_else(|| cause.to_string());
-            Some((what, without_fit_note(&why)))
+            let why = without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()));
+            Some((what, why, Some(cause)))
         }
     };
-    let nothing = |what: &'static str| -> Option<FailedStep> { Some((what, "it gave no body".to_owned())) };
+    let nothing = |what: &'static str| -> Option<FailedStep> { Some((what, "it gave no body".to_owned(), None)) };
     let volume = |x: &Body| crate::measure(x).map(|m| m.volume);
     // A face whose carried-on blend fails at a step gives way to the edge's other face. `None`:
     // the blend itself fails with the face carried on, so carrying it on does not apply.
@@ -463,7 +477,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         if volume(&joined).map_err(failed(what))? > volume(body).map_err(failed(what))? {
             Ok(if history { over_body_alone(joined, body, e) } else { joined.without_history() })
         } else {
-            Err(Some(("checking that the result adds material", "it adds none".to_owned())))
+            Err(Some(("checking that the result adds material", "it adds none".to_owned(), None)))
         }
     };
     let mut first: Option<FailedStep> = None;
@@ -476,10 +490,10 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
             }
         }
     }
-    let Some((what, why)) = first else { return Ok(None) };
-    Err(KernelError::Failed(format!(
-        "the blend runs off the flat face beside its edge, and building it with that face carried on failed {what}: {why}"
-    )))
+    match first {
+        Some(step) => Err(carried_on_failure(step)),
+        None => Ok(None),
+    }
 }
 
 /// What a refusal of a setback too short for its corner says before the least that builds (in
@@ -2887,10 +2901,13 @@ mod tests {
     /// also with a tangent chain said after it, and the status it stands for is read from that
     /// error's fields: exactly the errors whose words name status 1001 stand for 1001, so the
     /// chamfer's scale search starts where its match on the words started. Words alone stand for
-    /// no status (#25053).
+    /// no status, also the wrapper's free text: a call that is not a blend words a solidcore-ops
+    /// status in it where the kernel gives no statement (#25053).
     #[test]
     fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
         const CALL: &str = "SMLib chamfer: operation";
+        let text = KernelError::smlib(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
+        assert_eq!(text.wrapper_status(), None);
         for e in wrapper_errors() {
             let made = KernelError::smlib(CALL, e.clone());
             if let solidcraft_smlib::Error::Internal(_) = e {
@@ -2906,6 +2923,37 @@ mod tests {
             }
         }
         assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
+    }
+
+    /// A blend carried on past its flat face that fails at a step with a failed call of the
+    /// solidcore wrapper keeps that call's error, and its status, after the step: the same words
+    /// as before it was kept. A step whose words lost their fit note, or that failed otherwise,
+    /// fails in words (#25053).
+    #[test]
+    fn a_carried_on_blend_failing_at_a_step_keeps_the_steps_wrapper_error() {
+        const WHAT: &str = "joining the slab to the body";
+        let said = |why: &str| {
+            format!(
+                "the operation failed: the blend runs off the flat face beside its edge, and building it with that face carried on failed {WHAT}: {why}"
+            )
+        };
+        let step = KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
+        let why = step.failed_words().unwrap();
+        let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
+        assert_eq!(failed.to_string(), said(&why));
+        assert_eq!(failed.wrapper_status(), Some(1001));
+        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
+        let why = noted.failed_words().unwrap();
+        let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
+        assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
+        let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
+        let step = KernelError::smlib("SMLib fillet: operation", fit);
+        let why = without_fit_note(&step.failed_words().unwrap());
+        assert!(!why.contains("2 mm"), "{why}");
+        let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
+        assert!(matches!(&failed, KernelError::Failed(_)) && failed.to_string() == said(&why), "{failed:?}");
+        let failed = carried_on_failure((WHAT, "it gave no body".into(), None));
+        assert_eq!(failed, KernelError::Failed(said("it gave no body").trim_start_matches("the operation failed: ").to_owned()));
     }
 
     /// The first face is the second of the pair only where it leans more, the first where they
