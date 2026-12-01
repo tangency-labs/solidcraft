@@ -211,6 +211,30 @@ Added a UI regression test for keeping the original session and world transform,
 
 The upstream 0.53.0 source already contains multi-document tabs, linked-component Edit in Place, asynchronous file-operation queue/progress/cancellation, occurrence drag, quick menu and navigation systems, as well as single-occurrence Ground/Unground. Do not overwrite these modules with the older 0.49.1 versions. Port any remaining behavior surgically after comparing exact APIs.
 
+## Low-spec PC mode and display-cache optimization
+
+The 0.49.1 patch's Low-spec viewport preference has been ported to 0.53.0 using the current Preferences/settings architecture.
+
+- New Graphics preference: `low_spec_viewport` (default off).
+- English and Vietnamese labels/help added.
+- When enabled, optional Ambient Occlusion, dark-parts sky fill and studio material finish are suppressed through the same central `safe_graphics` gates used by the viewport. The saved preferences remain unchanged; turning the mode off restores the user's choices.
+- This toggle does **not** change CAD geometry, feature evaluation, export quality or saved design data. Curved-face display tessellation remains separately controlled by Graphics → Curved Surfaces; choose Coarse there for an additional display-only reduction.
+- The UI exposes the setting in the Curved Surfaces quality section.
+
+### Reuse of placed-part display caches
+
+The document evaluator now exposes `ModelBody::cached_mesh_in_place()` and uses it, together with the existing `plan_mesh_in_place_made()`, when deciding what must be warmed before the first viewport frame. A placed copy checks the shared definition's mesh and display-plan cache rather than appearing cold merely because its per-occurrence mesh cell is empty. The warm step uses `mesh_in_place()` and `plan_mesh_in_place_at()`, preserving the definition mesh plus placement transform instead of creating redundant moved meshes.
+
+Files changed:
+- `crates/doc/src/eval.rs`
+- `crates/ui-egui/src/prefs/fields/graphics.rs`
+- `crates/ui-egui/src/prefs/graphics.rs`
+- `crates/ui-egui/src/safe_graphics.rs`
+- `assets/locales/en.json`
+- `assets/locales/vi.json`
+
+Validation for these changes is pending the updated workflow's check of `solidcraft-doc` and `solidcraft-ui-egui`. No performance benchmark has been run yet.
+
 ## Parasolid X_T / X_B — Rust source preflight added; native SolidCraft import still pending
 
 ### Read-only parser foundation
