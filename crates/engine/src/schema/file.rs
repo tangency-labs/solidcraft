@@ -375,9 +375,11 @@ pub struct ExportSdfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
-    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, an STL mesh
-    /// for each link, instead of the one link the bodies make. Refused with `bodies` and written
-    /// without decals. With it `static` defaults to false. Default: false, the one link, as before.
+    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, instead of
+    /// the one link the bodies make, as File > Export SDF Model does: a link per placement, each
+    /// copy of a sub-assembly with joints of its own, one STL per component and each mesh or image
+    /// written once, each decal on every link of its component. Refused with `bodies`. With it
+    /// `static` defaults to false. Default: false, the one link, as before.
     #[serde(default)]
     pub kinematics: Option<bool>,
     /// Read the designs linked components name and put their links, joints, joint dynamics and

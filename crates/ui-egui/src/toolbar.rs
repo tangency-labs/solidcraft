@@ -1095,13 +1095,15 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
 
 /// SDF: a Gazebo model is a folder, so the dialog offers the model's name with no `.sdf` ending,
 /// and the name given is the folder made, with `model.sdf`, `model.config`, `meshes/` and
-/// `textures/` in it. The format is named, as the path has no extension to name it.
+/// `textures/` in it. The format is named, as the path has no extension to name it. The model is
+/// the assembly as a simulator moves it: a link per placement and the joints between them
+/// (`kinematics`), every copy of a sub-assembly with joints of its own.
 fn export_sdf_folder(app: &mut SolveApp) {
     let body = crate::export_name::first_body(app);
     let name = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
     app.pick_save(&name, &[], move |app, path| {
         let Some(path) = path else { return };
-        if let Ok(result) = app.run("file.export", json!({"path": path, "format": "sdf"})) {
+        if let Ok(result) = app.run("file.export", json!({"path": path, "format": "sdf", "kinematics": true})) {
             let folder = result.get("path").and_then(Value::as_str).map_or_else(|| path.clone(), str::to_string);
             exported(app, &folder, &result);
         }
@@ -3743,6 +3745,9 @@ mod header_report_tests {
         let folder = h.dir.join("Bracket");
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(sdf.contains("<model name=\"Bracket\">") && sdf.contains("<uri>meshes/"), "{sdf}");
+        // The assembly as a simulator moves it: its links (here the base, holding the box), not
+        // one static link.
+        assert!(sdf.contains("<static>false</static>") && sdf.contains("<link name=\"base_link\">"), "{sdf}");
         assert!(folder.join("model.config").is_file());
         assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL");
         assert!(!h.dir.join("Bracket.sdf").exists() && !folder.join("textures").exists(), "no images, no textures folder");

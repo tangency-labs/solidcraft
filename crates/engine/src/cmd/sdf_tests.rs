@@ -1,6 +1,7 @@
 //! SDF model export (docs/sdf.md): the folder, its files and where the meshes put the body and
 //! the decal, against values worked out by hand.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -152,6 +153,76 @@ fn a_model_folder_holds_the_body_the_decal_and_the_files_naming_them() {
     let e = s.execute("file.export_sdf", &json!({"path": file.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("folder"), "{e}");
     assert_eq!(std::fs::read(&file).unwrap(), b"x");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A sub-assembly placed three times, its housing and knob on a revolute joint with limits, and a
+/// decal on the knob: with `kinematics`, each placement is a link of its own and each copy of the
+/// sub-assembly has its own revolute joint with the same limits, so a simulator turns each knob on
+/// its own. The links of a component share its one STL (written once, however many links draw it),
+/// each knob draws the decal, and every file `model.sdf` names is in the folder.
+#[test]
+fn every_copy_of_a_sub_assembly_has_its_own_joints_and_shares_its_meshes() {
+    use image::ImageEncoder;
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 5, "corner": [0, 0, 0]}));
+    let base = s.doc.find_component("Base").and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let switch = run(&mut s, "component.create", json!({"name": "Switch"}));
+    run(&mut s, "component.create", json!({"name": "Housing"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 5]}));
+    run(&mut s, "component.activate", json!({"component": switch["component"]}));
+    run(&mut s, "component.create", json!({"name": "Knob"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 6, "corner": [3, 3, 15]}));
+    // The decal first, while the knob's top face is where the pick says.
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[200u8; 4 * 8], 4, 2, image::ExtendedColorType::Rgba8).unwrap();
+    let data = crate::tests::image_file(&png);
+    run(&mut s, "canvas.decal", json!({"path": data, "face": [5, 5, 21], "width": 3, "opacity": 1, "name": "Mark"}));
+    let occ = |s: &Session, name: &str| s.doc.find_component(name).and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id).unwrap_or(0);
+    let (housing, knob) = (occ(&s, "Housing"), occ(&s, "Knob"));
+    let at = |o: u64| json!({"occurrence": o, "point": [5, 5, 15], "z": [0, 0, 1]});
+    let turn = json!({"type": "revolute", "a": at(housing), "b": at(knob), "flip": true, "limits": [[-30, 45]], "name": "Turn"});
+    run(&mut s, "joint.create", turn);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for x in [30, 60] {
+        run(&mut s, "occurrence.copy", json!({"component": switch["component"], "translate": [x, 0, 0]}));
+    }
+
+    let d = temp("copies");
+    let folder = d.join("Panel");
+    let r = run(&mut s, "file.export_sdf", json!({"path": folder.to_string_lossy(), "kinematics": true}));
+    let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+    // Three revolute joints, one per copy, each named apart and each with the design's 75° of
+    // travel (written from the pose the knob is in, so only the span is fixed).
+    let revolute: Vec<&str> = sdf.split("<joint ").skip(1).filter(|j| j.contains("type=\"revolute\"")).collect();
+    assert_eq!(revolute.len(), 3, "{r}: {sdf}");
+    let names: HashSet<&str> = revolute.iter().filter_map(|j| j.split('"').nth(1)).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    for j in &revolute {
+        let number = |tag: &str| -> f64 {
+            j.split(&format!("<{tag}>")).nth(1).and_then(|x| x.split('<').next()).and_then(|x| x.trim().parse().ok()).unwrap_or(f64::NAN)
+        };
+        assert!((number("upper") - number("lower") - 75f64.to_radians()).abs() < 1e-9, "{j}");
+    }
+    assert!(!r["warnings"].to_string().contains("copy of a jointed"), "no copy is held fixed: {r}");
+    // A link per placement: the base, three switches, three housings and three knobs.
+    assert_eq!(r["links"].as_u64(), Some(1 + 1 + 9), "base_link, Base and the switches' nine: {r}");
+    // One STL per component that has bodies, however many links draw it; one image and one quad
+    // for the decal, which each of the three knobs draws.
+    let meshes = files_in(&folder.join("meshes"));
+    assert_eq!(meshes.iter().filter(|f| f.ends_with(".stl")).count(), 3, "{meshes:?}");
+    assert_eq!(meshes.iter().filter(|f| f.ends_with(".obj")).count(), 1, "{meshes:?}");
+    assert_eq!(files_in(&folder.join("textures")).len(), 1);
+    assert_eq!(sdf.matches("<albedo_map>textures/").count(), 3, "{sdf}");
+    assert_eq!(r["decals"].as_u64(), Some(3), "{r}");
+    // Every file model.sdf names is in the folder.
+    for part in sdf.split("<uri>").skip(1).chain(sdf.split("<albedo_map>").skip(1)) {
+        let file = part.split('<').next().unwrap_or_default();
+        assert!(folder.join(file).is_file(), "{file}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

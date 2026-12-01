@@ -8,7 +8,8 @@ the files they name. Put the folder in a folder on `GZ_SIM_RESOURCE_PATH` (or a 
 shows it.
 
 - **Desktop:** **File → Export SDF Model…**, then the model's name and where to put it: the
-  dialog offers the name with no ending, and that name is the folder made
+  dialog offers the name with no ending, and that name is the folder made. The model has its
+  links and joints ([Kinematics](#kinematics)).
 - **Commands:** `file.export_sdf {"path": "models/Panel"}`, or `file.export {"path":
   "models/Panel.sdf"}` (or `"format": "sdf"`)
 - **MCP:** the `export` tool with a `.sdf` path or `format: "sdf"`
@@ -105,16 +106,46 @@ Each shown image, canvas or decal, becomes one more `<visual>` of the link:
 
 ## Kinematics
 
-By default the model is one link. With `kinematics: true`, or `expand_linked: true` (which
-implies it), the export writes every link and joint: `fixed`, `continuous`, `revolute` and
-`prismatic` joints with limits, effort, velocity and dynamics, and inertial, visual and collision
-per link. `expand_linked` also reads linked child documents as for the URDF
-([Linked sub-assemblies](urdf.md#linked-sub-assemblies)), naming elements
-by the occurrence path, sanitized (`Arm:1/Shoulder` is `Arm_1_Shoulder`). `pose` is `current`
-(default) or `reference` (all joints at zero, moved into their limits);
-limits are written relative to the pose. `static` then defaults to false. The reply carries
-`links`, `joints` and a `report`. SDF 1.9 has no mimic: motion links are only warned about.
-Decals are not written in this form, and `bodies` cannot be combined with it.
+**File → Export SDF Model…** writes the model with its kinematics. The `file.export_sdf` and
+`file.export` commands write one link unless given `kinematics: true`, or `expand_linked: true`
+(which implies it). With it, the export writes every link and joint: a link per placement of a
+component, with its inertial, visual and collision, and `fixed`, `continuous`, `revolute` and
+`prismatic` joints with limits, effort, velocity and dynamics. `expand_linked` also reads linked
+child documents as for the URDF ([Linked sub-assemblies](urdf.md#linked-sub-assemblies)), naming
+elements by the occurrence path, sanitized (`Arm:1/Shoulder` is `Arm_1_Shoulder`). `pose` is
+`current` (default) or `reference` (all joints at zero, moved into their limits); limits are
+written relative to the pose. `static` then defaults to false. The reply carries `links`, `joints`
+and a `report`. `bodies` cannot be combined with it.
+
+How each SolidCraft joint is written: chains of the joints every Gazebo physics engine runs and
+a joint position controller can drive, with a limit per axis where the design gives one.
+
+| SolidCraft joint | In `model.sdf` |
+|---|---|
+| Rigid | `fixed` |
+| Revolute | `revolute` (with limits) or `continuous` (without) |
+| Slider | `prismatic` (without limits: ±1000 m, with a warning) |
+| Cylindrical | `revolute` then `prismatic` |
+| Pin slot | `prismatic` then `revolute` |
+| Planar | `prismatic`, `prismatic`, `revolute` |
+| Ball | three `revolute` (Z, Y, Z) |
+| Parallel | three `prismatic` and a `revolute` |
+| Perpendicular, Angle, Point on plane, Point on line, Line on plane | `fixed` where it is, with a warning |
+
+A joint of several steps has a link without a body between each step and the next, with a token
+mass. Gears, racks and other motion links are not written (SDFormat 1.9 has no mimic), with a
+warning. A joint that would close a loop is left out with a warning, as the model is a tree.
+
+**Copies of a sub-assembly.** In SolidCraft the copies of a sub-assembly share the joints inside
+it, and move together. In the model, each copy has its own copies of those joints, with the same
+type and limits, named after the copy (`Switch_2_Turn` for joint `Turn` in `Switch:2`), so the
+simulation moves each copy on its own. A copy inside a flexible occurrence of a linked subassembly
+is still held fixed where it is, with a warning.
+
+**Meshes and decals.** The links of a component share its one STL, and a mesh or an image whose
+content another one has (an STL compared without its header) is written once, so a part placed
+13 times is one file in `meshes/`. Each shown decal is a visual of every link of its component:
+its OBJ quad in `meshes/`, its image in `textures/`, as in the one-link model.
 A model that is not static is held to the world by a fixed joint on its root link (`world_to_<link>`)
 when the design grounds at least one occurrence; a design with nothing grounded (a mobile robot, a
 drone) has no such joint and stays free. A link or joint SDFormat reserves a name for (`world`,
@@ -123,6 +154,7 @@ joints are siblings in SDF, so no name is given twice between them.
 
 ## Not covered
 
-- Joints and moving parts, unless `kinematics` or `expand_linked` is set: the model is one link.
+- Joints and moving parts in `file.export_sdf` unless `kinematics` or `expand_linked` is set: the
+  model is one link.
 - A decal on a curved face: a decal lies on a plane.
 - Body textures other than decals (render setups' images and optics).
