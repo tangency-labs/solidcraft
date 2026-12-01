@@ -66,6 +66,10 @@ pub enum Target {
     Occurrence {
         path: Vec<u64>,
     },
+    /// Assembly mates involving a placement or one of its nested child references.
+    OccurrenceMates {
+        path: Vec<u64>,
+    },
     /// A browser group of items, under the design (`scope` `c0`) or a placement (`o:<path>`).
     Group {
         id: u64,
@@ -710,6 +714,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::OriginPoint { name } => origin_point_items(app, name),
         Target::Component { id } => component_items(app, *id),
         Target::Occurrence { path } => occurrence_items(app, path),
+        Target::OccurrenceMates { path } => occurrence_mates(app, path),
         Target::Group { id, scope } => crate::browser::group_items(app, *id, scope),
         Target::Folder { component, folder, scope } => crate::browser::folder_items(app, *component, folder, scope),
         Target::Canvas { id } => crate::browser::canvas_items(app, *id),
@@ -1834,7 +1839,42 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             }
         });
     }
+    let has_mates = app.session.doc.assembly.joints.iter().any(|joint| {
+        occurrence_path_contains_side(path, &joint.a) || occurrence_path_contains_side(path, &joint.b)
+    });
+    if has_mates {
+        entries.push(Item::sep());
+        entries.push(act("ui.viewOccurrenceMates", "View Mates", "joint").with(json!({"path": path})));
+    }
     entries
+}
+
+/// Whether a nested joint reference belongs to the selected placement path.
+fn occurrence_path_contains_side(path: &[u64], side: &solidcraft_engine::doc::joints::JointOrigin) -> bool {
+    let Some(index) = path.iter().position(|id| *id == side.occurrence) else { return false };
+    side.inside.starts_with(&path[index + 1..])
+}
+
+/// Mates attached to a placement or any nested reference it contains.
+fn occurrence_mates(app: &SolveApp, path: &[u64]) -> Vec<Item> {
+    let selected_paths = crate::browser::selected_occurrence_paths(app, path);
+    let paths = if selected_paths.is_empty() { vec![path.to_vec()] } else { selected_paths };
+    let joints: Vec<_> = app.session.doc.assembly.joints.iter().filter(|joint| {
+        paths.iter().any(|selected| {
+            occurrence_path_contains_side(selected, &joint.a)
+                || occurrence_path_contains_side(selected, &joint.b)
+        })
+    }).collect();
+    if joints.is_empty() {
+        return vec![Item::heading("No Mates")];
+    }
+    joints.into_iter().map(|joint| {
+        let mut label = format!("{} · {:?}", joint.name, joint.kind);
+        if joint.suppressed {
+            label.push_str(" (Suppressed)");
+        }
+        act("ui.editJoint", &label, "joint").with(json!({"joint": joint.id}))
+    }).collect()
 }
 
 /// The view navigator's menu: Set as Front / Top (#6455) makes the principal axis nearest the
@@ -3055,6 +3095,13 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_assembly::find_joint(app, id);
             }
         }
+        "ui.viewOccurrenceMates" => {
+            if let Some(path) = p.get("path").and_then(Value::as_array)
+                .and_then(|ids| ids.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
+            {
+                open_for(app, at, Target::OccurrenceMates { path });
+            }
+        }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(&p, "joint") {
                 let d = match item.id.as_str() {
@@ -3864,6 +3911,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::OriginPoint { name } => name == "O" || solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O"),
         Target::Component { id } => component(*id),
         Target::Occurrence { path } => app.session.occurrence_placement(path).is_ok(),
+        Target::OccurrenceMates { path } => app.session.occurrence_placement(path).is_ok(),
         // The scope is the row it is under: the component's own, or one of its placements.
         Target::Group { id, scope } => doc.browser_groups.iter().any(|g| g.id == *id && crate::browser::scope_shows(app, scope, g.component)),
         Target::Folder { component: id, folder, scope } => {
