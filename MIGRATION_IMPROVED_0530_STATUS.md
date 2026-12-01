@@ -257,10 +257,10 @@ To run the opt-in local test from the repository root on Windows, use:
 ```
 The script searches common SOLIDWORKS installation folders for `sch_100040.sch_txt`; pass `-SchemaCatalogPath` when the catalog is in a custom location. It does not upload the X_T or catalog.
 
-The branch-scoped workflow file has been added, but GitHub currently reports no workflow run for this branch. No compiler/test result is claimed.
+The branch-scoped workflow has started as run 46622379796 on commit 977cb2493c6ef9502f002af08db0c975eb6ad54a. Runner setup and Rust toolchain installation succeeded; `cargo check -p solidcraft-io --locked` is still in progress and the extension test is pending. No final compiler/test result is claimed.
 
 The previous OCCT/CADIR experiment remains reference material only. Its real fixture was not fully imported (38/38 body coverage was not reached). The 224 MiB / 20-second target remains unverified.
 
 ## Validation state
 
-Source changes and tests are committed to this branch through GitHub. **No Cargo/Rust build, GitHub Actions check or Windows GUI run has yet been recorded for this branch.** Treat this as development source, not a distributable release. The next validation step is to run CI or build the workspace and affected tests locally, fix any compile/test failures, then run the Windows x64 UI acceptance checks.
+Source changes and tests are committed to this branch through GitHub. **The first GitHub Actions check is in progress; no completed Cargo/Rust build or Windows GUI run has been recorded yet.** Treat this as development source, not a distributable release. Review the CI result, fix any compile/test failures, then run the Windows x64 UI acceptance checks.
