@@ -1209,6 +1209,9 @@ pub struct SolveApp {
     pen_release: Option<egui::Pos2>,
     /// Touchscreen navigation as the last frame left it (`pencil::pen_turns_on_touch`).
     touch_nav_seen: Option<bool>,
+    /// A pen has been used since the app started: it does the tools' work, so fingers move the
+    /// view during a tool or a dialog too (`navigation::handle`).
+    pub(crate) pen_seen: bool,
     held_pen_release: Option<egui::Pos2>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
@@ -1537,6 +1540,7 @@ impl SolveApp {
             pointers: input_sources::Pointers::default(),
             pen_release: None,
             touch_nav_seen: None,
+            pen_seen: false,
             held_pen_release: None,
             synthetic_press: false,
             control_rx: None,
@@ -5381,7 +5385,7 @@ impl SolveApp {
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         let taps = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
@@ -5389,7 +5393,7 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        self.pen_seen |= pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
         let _ = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook(raw);
     }
