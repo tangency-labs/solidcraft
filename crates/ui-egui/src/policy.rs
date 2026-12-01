@@ -312,6 +312,8 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
             let mm = text.trim().replace(',', ".").parse::<f64>().ok()?;
             (mm.is_finite() && (min..=max).contains(&mm)).then_some(Setting::Decimal(mm))
         }
+        // Checked before `follow_path` trims, so a newline or tab at either end is refused too.
+        (Kind::ThemeFile, Value::Text(text)) if text.chars().any(char::is_control) => None,
         (Kind::ThemeFile, Value::Text(text)) => crate::theme_files::follow_path(text).ok().filter(|path| !path.is_empty()).map(Setting::Text),
         _ => None,
     }
@@ -439,8 +441,8 @@ impl Policy {
     /// "Managed by {name}", or "Managed by your organization" without a name; None when unmanaged.
     pub fn managed_by(&self) -> Option<String> {
         self.managed().then(|| match self.organization() {
-            Some(name) => solidcraft_ui_text::format("policy.managed_by", &[("name", name)]),
-            None => solidcraft_ui_text::tr("policy.managed").to_string(),
+            Some(name) => tr!("policy.managed_by", name = name),
+            None => tr!("policy.managed").to_string(),
         })
     }
 
@@ -578,39 +580,23 @@ pub fn unchanged(app: &SolveApp, pref: &str, value: &serde_json::Value) -> bool 
 }
 
 /// `add`, disabled and followed by "Set by your organization" while a mandatory value sets the
-/// preference (`locked`).
+/// preference (`locked`): the kit's [`crate::ui_kit::settings_locked_row`], which the kit's own
+/// pages use too.
 /// The note keeps its room on the control's line: a full-width control or a fixed-height row
 /// would otherwise push it onto a second line that nobody sees.
 pub fn row<R>(ui: &mut egui::Ui, locked: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if !locked {
-        return add(ui);
-    }
-    let room = note_width(ui);
-    ui.horizontal(|ui| {
-        let control = egui::vec2((ui.available_width() - room).max(0.0), ui.available_height());
-        let inner = ui.allocate_ui(control, |ui| ui.add_enabled_ui(false, add).inner).inner;
-        crate::ui_kit::settings_inline_note(ui, solidcraft_ui_text::tr("policy.set_by_organization"));
-        inner
-    })
-    .inner
+    crate::ui_kit::settings_locked_row(ui, locked, add)
 }
 
 /// [`row`] for a tool dialog's narrow panel: the note goes on its own line under the control, so
 /// the control keeps its width and the panel does not grow past the window.
 pub fn row_below<R>(ui: &mut egui::Ui, locked: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if !locked {
-        return add(ui);
-    }
-    let inner = ui.add_enabled_ui(false, add).inner;
-    crate::ui_kit::settings_inline_note(ui, solidcraft_ui_text::tr("policy.set_by_organization"));
-    inner
+    crate::ui_kit::settings_locked_below(ui, locked, add)
 }
 
 /// The width "Set by your organization" takes beside a locked control, with the gap before it.
 pub fn note_width(ui: &egui::Ui) -> f32 {
-    let t = solidcraft_theme::Tokens::get();
-    let note = solidcraft_ui_text::tr("policy.set_by_organization").to_owned();
-    ui.painter().layout_no_wrap(note, egui::FontId::proportional(t.font_body), t.form_dim).size().x.ceil() + ui.spacing().item_spacing.x
+    crate::ui_kit::settings_locked_note_width(ui)
 }
 
 // ---- user interface ---------------------------------------------------------------------------
@@ -624,9 +610,9 @@ const TAB_ROOM: f32 = 140.0;
 pub fn badge(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: bool) -> Option<egui::Rect> {
     use crate::ui_kit::BackingTooltipExt as _;
     let full = app.policy.managed_by()?;
-    let labels = [full.as_str(), solidcraft_ui_text::tr("policy.managed_short")];
+    let labels = [full.as_str(), tr!("policy.managed_short")];
     let (rect, response) = crate::toolbar::offer_pill(ui, span, labeled, &labels, TAB_ROOM, "briefcase", "titlebar:managed", true)?;
-    let tip = format!("{full}\n{}", solidcraft_ui_text::tr("policy.managed_tip"));
+    let tip = format!("{full}\n{}", tr!("policy.managed_tip"));
     if response.backing_on_hover_text(tip).clicked() {
         crate::prefs::open_at(app, 0);
     }
@@ -963,6 +949,8 @@ mod tests {
             Value::Text("  ".into()),
             Value::Text("a\nb".into()),
             Value::Text("a\u{0}b".into()),
+            Value::Text("\n/etc/solidcraft/theme.json\t".into()),
+            Value::Text("/etc/solidcraft/theme.json\r\n".into()),
             Value::Text("x".repeat(5000)),
             Value::Number(1),
         ] {
@@ -1452,8 +1440,8 @@ mod tests {
 
     #[test]
     fn the_templates_offer_every_policy_the_app_reads() {
-        let admx = include_str!("../../../packaging/windows/policies/solidcraft.admx");
-        let adml = include_str!("../../../packaging/windows/policies/en-US/solidcraft.adml");
+        let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
+        let adml = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/en-US/solidcraft.adml"));
         for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([ORGANIZATION_NAME, USAGE_STATISTICS])
         {
             assert!(admx.contains(&format!(r#"valueName="{name}""#)), "{name} is missing from solidcraft.admx");
@@ -1514,11 +1502,11 @@ mod tests {
 
     #[test]
     fn the_shipped_templates_name_the_values_the_app_reads() {
-        let linux = Policy::from_json(include_str!("../../../packaging/linux/policies/policy.json"));
+        let linux = Policy::from_json(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/linux/policies/policy.json")));
         assert_eq!(linux.locked(), ["check_updates", "usage_statistics"]);
         assert_eq!(linux.organization(), Some("Example Corp"));
-        let admx = include_str!("../../../packaging/windows/policies/solidcraft.admx");
-        let mobileconfig = include_str!("../../../packaging/macos/policies/solidcraft.mobileconfig");
+        let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
+        let mobileconfig = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/macos/policies/solidcraft.mobileconfig"));
         for name in [CHECK_FOR_UPDATES, USAGE_STATISTICS, ORGANIZATION_NAME] {
             assert!(admx.contains(&format!("valueName=\"{name}\"")), "{name} in the ADMX");
             assert!(mobileconfig.contains(&format!("<key>{name}</key>")), "{name} in the profile");

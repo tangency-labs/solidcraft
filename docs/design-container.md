@@ -12,6 +12,14 @@ The independent versions let document migrations evolve without changing blob en
 Existing serialized document fields are retained automatically, without a second copy
 of the document schema or a deep clone of embedded payloads.
 
+A design's `container.json` may also have an optional `generator` string or JSON object,
+such as `{"format":"solidcraft-container/1","generator":{"name":"ExampleTool","version":"1.2.3"}}`.
+Container saves preserve this metadata, including nested fields, without a newer-file
+warning for the generator alone. Unknown header fields, extension parts or later
+container versions still trigger the existing compatibility handling for marked files. The entire header remains limited
+to 4096 bytes. The generator is self-declared metadata, not authenticated provenance;
+it is not carried by plain JSON export.
+
 Within `document.json`:
 
 - Import features have empty `step` and a `step_blob` reference.
@@ -135,8 +143,8 @@ the final state fits.
 The model is the whole evaluation: every feature's result (warning, boolean
 diagnostics, whether it was skipped, its fingerprint) and the state after it
 (bodies, solved sketches, construction geometry, sheet metal bodies, threads,
-the blend records later features read, and the bodies each body pattern left out,
-whose copies keep their stored names), and the body check mode it was evaluated
+the blend records later features read, the bodies each body pattern left out,
+whose copies keep their stored names, and how each Frame Member finished its members' ends), and the body check mode it was evaluated
 under (`each_step`, `each_feature` or `off`): a design opened under another mode is
 evaluated again. A body made by constant-radius rounds is recorded with the edges they
 rounded and their radii, and the body they were made on (stored like any other body,
@@ -252,6 +260,29 @@ features after it are evaluated too, as a full evaluation would.
 Any failure (a key or fingerprint mismatch, a malformed record, a body that does
 not decode) is a miss: the design is evaluated from its timeline as before, and
 only that.
+
+### Showing another build's model while opening
+
+A cache whose format, producer, kernel and document digest match but whose
+evaluation source or platform does not (a design saved by an earlier or later
+version, or by the same version on another operating system) is *stale*
+(`CacheStanding::Stale`). It is never the design's model: Open evaluates the
+timeline exactly as for a miss. A person's own Open (in the desktop and web app;
+not a program's `doc.open`, nor with "Wait for files to open") first shows the
+design as that cache has it, in a tab of its own, read with every bound and
+check a current cache has and taken without evaluating anything
+(`Session::provisional_from`): every feature's saved result when this build
+fingerprints the features the same way, otherwise only the model's final state
+(`Model::showing`, a model that is never evaluated, never current and never
+saved). The status line says it is rebuilding and shows the saved model. That
+design is `provisional`: view only. Only the view's commands, what the document
+says of itself and the commands that open another design run; everything else
+(edits, saves, exports, picks, measurements, plugins) is refused
+(`PROVISIONAL_REFUSAL`), so nothing acts on, saves or exports a body another
+build computed. The moment the evaluation is done the evaluated design takes the
+same tab, keeping the view, also while another tab is shown; a cancelled or
+failed open closes it and says why. A signed file shows nothing, as it adopts no
+cache.
 
 This replaces the earlier rule that a cache never supplies evaluated session
 state. It is safe because the cache is the result of evaluating exactly this

@@ -8,6 +8,7 @@
 //! | `tangent_directions` | none: the directions test 9 reads round such an edge |
 //! | `Section`, `choose_step` (private) | none: the faces' sections square to the edge and the certified step |
 //! | `clearance`, `boundary_clearance` (private) | none: the ball round the edge point no other boundary enters |
+//! | `curve_clearance` (private) | none: an edge's distance from the point, from certified boxes of its halved pieces |
 //!
 //! Deviations: not upstream. WR-540 reads every face of an edge with tangent sectors at
 //! its point 20 edge tolerances into the face. Two faces tangent along the edge that dip
@@ -29,10 +30,12 @@
 //! keeps WR-540's reading. No recursion, and a
 //! fixed amount of work per edge use.
 
+use crate::math::det;
 use std::cmp::Ordering;
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol};
 use crate::geom::vector2d::Vec2;
@@ -90,7 +93,7 @@ fn cross(a: Vec2, b: Vec2) -> f64 {
 }
 
 fn unit_angle(a: f64) -> Vec2 {
-    Vec2::new(a.cos(), a.sin())
+    Vec2::new(det::cos(a), det::sin(a))
 }
 
 impl Section {
@@ -104,7 +107,7 @@ impl Section {
                 foot_angle,
                 sense,
             } => {
-                let theta = foot_angle + sense * 2.0 * (s / (2.0 * r)).asin();
+                let theta = foot_angle + sense * 2.0 * det::asin(s / (2.0 * r));
                 centre + r * unit_angle(theta)
             }
         }
@@ -141,13 +144,37 @@ impl Section {
         }
     }
 
+    /// This section moved by its foot's offset, so its foot is the edge point `P`.
+    fn moved_onto_edge(&self) -> Self {
+        let foot = self.foot();
+        match *self {
+            Self::Line { n, c, dir, .. } => Self::Line {
+                n,
+                c: c - n.dot(foot),
+                foot: Vec2::new(0.0, 0.0),
+                dir,
+            },
+            Self::Circle {
+                centre,
+                r,
+                foot_angle,
+                sense,
+            } => Self::Circle {
+                centre: centre - foot,
+                r,
+                foot_angle,
+                sense,
+            },
+        }
+    }
+
     /// The unit direction in which the face leaves its foot.
     fn tangent(&self) -> Vec2 {
         match *self {
             Self::Line { dir, .. } => dir,
             Self::Circle {
                 foot_angle, sense, ..
-            } => sense * Vec2::new(-foot_angle.sin(), foot_angle.cos()),
+            } => sense * Vec2::new(-det::sin(foot_angle), det::cos(foot_angle)),
         }
     }
 
@@ -169,9 +196,9 @@ impl Section {
         }
         let turn = match *self {
             Self::Line { .. } => 0.0,
-            Self::Circle { r, .. } => (s / (2.0 * r)).asin(),
+            Self::Circle { r, .. } => det::asin(s / (2.0 * r)),
         };
-        Some((f / s).asin() + turn)
+        Some(det::asin(f / s) + turn)
     }
 
     /// The step at which a circle reaches angle `theta`, if it does within [`MAX_TURN`].
@@ -189,7 +216,7 @@ impl Section {
         d -= 2.0 * PI * (d / (2.0 * PI)).round();
         (0.0..=MAX_TURN)
             .contains(&d)
-            .then(|| 2.0 * r * (d / 2.0).sin())
+            .then(|| 2.0 * r * det::sin(d / 2.0))
     }
 }
 
@@ -204,7 +231,7 @@ fn circle_phase(a: &Section, b: &Section) -> Option<f64> {
         Section::Line { n, .. } => n,
         Section::Circle { centre: cb, .. } => ca - cb,
     };
-    (v.length() > 0.0).then(|| v.y.atan2(v.x))
+    (v.length() > 0.0).then(|| det::atan2(v.y, v.x))
 }
 
 /// The steps at which the gap of `b` at the points of `a` equals `v` (closed form; only
@@ -254,7 +281,7 @@ fn roots(a: &Section, b: &Section, v: f64) -> Vec<f64> {
                 }
             };
             if (-1.0..=1.0).contains(&cosine) {
-                let turn = cosine.acos();
+                let turn = det::acos(cosine);
                 out.extend(
                     [phase + turn, phase - turn]
                         .into_iter()
@@ -395,6 +422,68 @@ fn choose_step(
     if sigma <= s0 {
         return None;
     }
+    reads_in_order(sections, pairs, sigma, slack).map(|()| sigma)
+}
+
+/// Where [`choose_step`] finds no step past the band inside the ball (a wall thinner than
+/// the band: #24264, a cone wall 4.5e-3 thick at the edge point beside a plane 1e-8 inside
+/// the circle of the cylinder it is tangent to, which part by the contact tolerance only
+/// 9e-3 out): the sections read as touching, as the Boolean that made the faces tangent
+/// along the edge reads them (WR-510, docs/booleans.md §6). Every tangent pair must dip
+/// into, or stand off, each other at their feet by no more than the contact tolerance as
+/// `within_contact_tol` reads it; then every section is moved by its foot's offset onto
+/// the edge point, so the tangent faces leave it together and part at second order, by
+/// their curvatures, which is the order they have past the band wherever a step past it
+/// exists (a dip within the tolerance does not change which face curves away faster). The
+/// moved sections are read at `s0` with the checks [`choose_step`] makes at its step
+/// ([`reads_in_order`]), the crossing check over `0..=s0` included. `None` keeps the
+/// reading at `s0` of the faces as they are: a tangent pair apart past the tolerance at
+/// its feet, faces that do not part at second order (the turn within rounding), or a
+/// check that fails.
+fn touch_reading(
+    sections: &[Section],
+    pairs: &[Pair],
+    s0: f64,
+    s_max: f64,
+    contact: f64,
+    size: f64,
+) -> Option<Vec<Section>> {
+    if !(s0 > 0.0 && s0 < s_max && contact > 0.0) {
+        return None;
+    }
+    let slack = gamma(32) * size;
+    for p in pairs.iter().filter(|p| p.tangent) {
+        let (a, b) = (sections.get(p.a)?, sections.get(p.b)?);
+        for (x, y) in [(a, b), (b, a)] {
+            let dip = y.gap(x.foot());
+            if !(dip.is_finite() && within_contact_tol(dip.abs(), contact, size)) {
+                return None;
+            }
+        }
+    }
+    let moved: Vec<Section> = sections.iter().map(Section::moved_onto_edge).collect();
+    for p in pairs {
+        let (a, b) = (moved.get(p.a)?, moved.get(p.b)?);
+        for (x, y) in [(a, b), (b, a)] {
+            let (lo, hi) = extremes(x, y, 0.0, s0)?;
+            if !within_contact_tol(hi, contact, size) && !within_contact_tol(-lo, contact, size) {
+                return None;
+            }
+        }
+    }
+    reads_in_order(&moved, pairs, s0, slack).map(|()| moved)
+}
+
+/// Whether every pair reads its order at the step `sigma` (the checks [`choose_step`]
+/// makes there): for a tangent pair, the turn from one face's direction to the other's
+/// is past rounding and has the sign the gap gives; for every other pair, the angle
+/// between their directions is within the drift bound of their angle at the edge, which
+/// is that far from 0 and 360 degrees. `slack` bounds the rounding of a point's
+/// coordinates (`gamma(32) size`); an angle read off two points carries it as
+/// `asin(slack / |p|)` for each point, as the directions' own rounding (#24264: two halves
+/// of one cylinder, whose chords turn by exactly the drift bound, read 9e-15 past it with
+/// only `64 eps` for that rounding).
+fn reads_in_order(sections: &[Section], pairs: &[Pair], sigma: f64, slack: f64) -> Option<()> {
     for p in pairs {
         let (a, b) = (sections.get(p.a)?, sections.get(p.b)?);
         let (pa, pb) = (a.point(sigma), b.point(sigma));
@@ -423,15 +512,20 @@ fn choose_step(
             }
         } else {
             let (ta, tb) = (a.tangent(), b.tangent());
-            let mut at_edge = cross(ta, tb).atan2(ta.dot(tb));
+            let mut at_edge = det::atan2(cross(ta, tb), ta.dot(tb));
             if at_edge < 0.0 {
                 at_edge += 2.0 * PI;
             }
-            let drift = a.drift(sigma)? + b.drift(sigma)? + 64.0 * f64::EPSILON;
+            let (la, lb) = (pa.length(), pb.length());
+            if !(la > slack && lb > slack) {
+                return None;
+            }
+            let rounding = det::asin(slack / la) + det::asin(slack / lb);
+            let drift = a.drift(sigma)? + b.drift(sigma)? + rounding + 64.0 * f64::EPSILON;
             if !(at_edge > drift && 2.0 * PI - at_edge > drift) {
                 return None;
             }
-            let mut read = turn.atan2(pa.dot(pb));
+            let mut read = det::atan2(turn, pa.dot(pb));
             if read < 0.0 {
                 read += 2.0 * PI;
             }
@@ -443,7 +537,7 @@ fn choose_step(
             }
         }
     }
-    Some(sigma)
+    Some(())
 }
 
 /// The section of `surface` by the plane through `p` square to `t`, in the frame
@@ -504,8 +598,8 @@ fn section(
             if centre.length().partial_cmp(&0.0) != Some(Ordering::Greater) {
                 return None;
             }
-            let foot_angle = (-centre.y).atan2(-centre.x);
-            let tangent = Vec2::new(-foot_angle.sin(), foot_angle.cos());
+            let foot_angle = det::atan2(-centre.y, -centre.x);
+            let tangent = Vec2::new(-det::sin(foot_angle), det::cos(foot_angle));
             let sense = side(tangent)?;
             Some((
                 Section::Circle {
@@ -549,6 +643,59 @@ fn vertex_clearance(b: &Brep, edge: EdgeId, p: Point3, free: &mut f64) -> Result
     Ok(())
 }
 
+/// The most pieces [`curve_clearance`] splits one curve's span into.
+const CLEARANCE_PIECES: usize = 64;
+
+/// A lower bound on the distance of the curve over `interval` from the point box `at`,
+/// from certified boxes of its pieces: a piece whose box comes nearer `at` than the box's
+/// own size is halved, up to [`CLEARANCE_PIECES`] pieces, so an edge that leaves the
+/// point's edge at its vertex, or passes near it without coming in, is not read as
+/// entering the ball because its whole box does. `None` where a piece has no certified
+/// box.
+///
+/// # Errors
+///
+/// Those of the boxes.
+fn curve_clearance(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    at: &Extent3d,
+) -> Result<Option<f64>> {
+    let Some(bx) = curve.certified_bounding_box(k, interval)? else {
+        return Ok(None);
+    };
+    let mut open = vec![(*interval, bx)];
+    let mut pieces = 1;
+    let mut best = f64::INFINITY;
+    while let Some((span, bx)) = open.pop() {
+        let d = at.min_distance(&bx);
+        if d >= best {
+            continue;
+        }
+        let loose = d < bx.size().length();
+        let mid = span.mid();
+        if !loose || pieces + 1 > CLEARANCE_PIECES || !(span.min() < mid && mid < span.max()) {
+            best = d;
+            continue;
+        }
+        let halves = [
+            Extent1d::from_min_max(span.min(), mid),
+            Extent1d::from_min_max(mid, span.max()),
+        ];
+        let mut split = Vec::new();
+        for half in halves {
+            let Some(hb) = curve.certified_bounding_box(k, &half)? else {
+                return Ok(None);
+            };
+            split.push((half, hb));
+        }
+        pieces += 1;
+        open.extend(split);
+    }
+    Ok(Some(best))
+}
+
 /// [`clearance`] over `e`'s vertices and the edges of `faces` other than `e` and their
 /// vertices: `None` where an edge has no curve or no certified box.
 ///
@@ -575,10 +722,10 @@ fn boundary_clearance(
             let Some(curve) = rec.curve.as_ref() else {
                 return Ok(None);
             };
-            let Some(bx) = curve.certified_bounding_box(k, &rec.interval)? else {
+            let Some(distance) = curve_clearance(k, curve, &rec.interval, &at)? else {
                 return Ok(None);
             };
-            free = free.min(at.min_distance(&bx) - tedge::tolerance(b, edge)?);
+            free = free.min(distance - tedge::tolerance(b, edge)?);
             vertex_clearance(b, edge, p, &mut free)?;
         }
     }
@@ -703,15 +850,14 @@ pub(super) fn tangent_directions(
     }
     let size = size + cap.abs();
     let s_max = cap - gamma(32) * size;
-    let Some(sigma) = choose_step(
-        &sections,
-        &pairs,
-        20.0 * edge_tol,
-        s_max,
-        contact_tol_3d(k),
-        size,
-    ) else {
-        return Ok(None);
+    let s0 = 20.0 * edge_tol;
+    let contact = contact_tol_3d(k);
+    let (sections, sigma) = match choose_step(&sections, &pairs, s0, s_max, contact, size) {
+        Some(sigma) => (sections, sigma),
+        None => match touch_reading(&sections, &pairs, s0, s_max, contact, size) {
+            Some(moved) => (moved, s0),
+            None => return Ok(None),
+        },
     };
     let mut out = Vec::new();
     for (&eu, s) in uses.iter().zip(&sections) {
@@ -894,12 +1040,12 @@ mod tests {
     fn with_neighbour(f: f64) -> ([Section; 3], [Pair; 3]) {
         let [plane, cylinder] = issue(5e-6);
         let a = 1.15_f64.to_radians();
-        let n = Vec2::new(a.cos(), a.sin());
+        let n = Vec2::new(det::cos(a), det::sin(a));
         let third = Section::Line {
             n,
             c: f,
             foot: n * f,
-            dir: Vec2::new(-a.sin(), a.cos()),
+            dir: Vec2::new(-det::sin(a), det::cos(a)),
         };
         let pairs = [
             Pair {
@@ -964,7 +1110,7 @@ mod tests {
 
     /// The sectors `radial_order` walks round `e` at `t`, with its tie test.
     fn walk(k: &Kernel, b: &mut Brep, e: EdgeId, t: f64) -> Vec<(EdgeuseId, EdgeuseId, bool)> {
-        let tie_dot = (crate::geom::tol::ANG_TOL_DEG * PI / 180.0).cos();
+        let tie_dot = det::cos(crate::geom::tol::ANG_TOL_DEG * PI / 180.0);
         let options = BinormalOptions::default();
         let target = eu1::primary_edgeuse(b, e).unwrap().unwrap();
         let uses = b.edge(e).unwrap().edgeuses.len();

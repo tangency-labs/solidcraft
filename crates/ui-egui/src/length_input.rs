@@ -213,8 +213,17 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PatternRect { spacing, spacing2, extent, extent2, .. } => vec![spacing, spacing2, extent, extent2],
         D::OffsetPlane { offset } | D::Section { offset, .. } => vec![offset],
         D::OffsetFaces { distance } => vec![distance],
+        D::TransformFace { translate, origin, .. } => translate.iter_mut().chain(origin).collect(),
         D::MeshConvert { tolerance } => vec![tolerance],
-        D::Thread { length, .. } => vec![length],
+        D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
+        D::Thread { length, options, .. } => {
+            // An offset not typed (or emptied) stays so: the command leaves it out.
+            let mut lengths = vec![length];
+            if !options.offset.trim().is_empty() {
+                lengths.push(&mut options.offset);
+            }
+            lengths
+        }
         D::Emboss { depth, offset_x, offset_y, .. } => vec![depth, offset_x, offset_y],
         D::Rib { thickness, depth, .. } => vec![thickness, depth],
         D::CellGrid(c) => vec![&mut c.size, &mut c.web, &mut c.depth, &mut c.margin],
@@ -222,6 +231,11 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
         D::Stock { margin } => vec![margin],
+        // An empty Tab and Slot row stands for the command's default and stays so.
+        D::TabSlot(t) => [&mut t.spacing, &mut t.tab_width, &mut t.end_distance, &mut t.clearance, &mut t.protrusion]
+            .into_iter()
+            .filter(|v| !v.trim().is_empty())
+            .collect(),
         D::Move { x, y, z, .. } => vec![x, y, z],
         D::CapturePosition(c) => {
             let mut values = Vec::new();
@@ -241,7 +255,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             values
         }
         D::Hole { diameter, depth, cb_diameter, cb_depth, cs_diameter, opts, .. } => {
-            vec![diameter, depth, cb_diameter, cb_depth, cs_diameter, &mut opts.bridge]
+            vec![diameter, depth, cb_diameter, cb_depth, cs_diameter, &mut opts.bridge, &mut opts.far_diameter, &mut opts.far_depth]
         }
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
@@ -252,8 +266,9 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             _ => vec![],
         },
         D::Sheet(k) => match k {
-            Sm::Flange { height, radius, distance, relief_size, own, segments, .. } => {
-                let mut values = vec![height, radius, distance, relief_size];
+            Sm::Flange { height, radius, distance, relief_size, offset, ends, own, segments, .. } => {
+                let mut values = vec![height, radius, distance, relief_size, offset];
+                values.extend(ends.iter_mut());
                 values.extend(own.iter_mut().map(|(_, _, height)| height));
                 values.extend(segments.iter_mut().flat_map(|(_, list)| list.iter_mut().map(|row| &mut row.height)));
                 values
@@ -327,7 +342,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             match k {
                 Mod::Offset { distance, distance2, .. } => vec![distance, distance2],
                 Mod::Move { x, y, .. } => vec![x, y],
-                Mod::PatternRect { spacing, spacing2, .. } => vec![spacing, spacing2],
+                Mod::PatternRect { spacing, spacing2, extent, extent2, .. } => vec![spacing, spacing2, extent, extent2],
                 Mod::Corner { size, distance2, .. } => vec![size, distance2],
                 _ => vec![],
             }

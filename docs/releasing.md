@@ -15,6 +15,12 @@ Every release asset, binary, installer product name and package uses the SolidCr
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
+because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
+the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
+`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
+that updater shipped (from 0.56), and say so in that release's notes.
+
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
 `solidcraft-linux-x86_64.AppImage`, and listed in `SHA256SUMS.txt`. The README's Download section
@@ -178,6 +184,17 @@ change release infrastructure does not itself request publication of the applica
 
 5. Confirm that the release is public and its tag resolves to the recorded SHA. Report the
    release URL, version, checks performed, and any remaining limitations.
+6. When a release becomes Latest (published as one, or a pre-release flipped to a release), update
+   solidcraft.io's download links. The website builds its pages from a checked-in snapshot of the
+   latest release; its Release sync workflow refreshes it on a schedule, but start it right away:
+
+   ```sh
+   gh workflow run release-sync.yml -R tangency-labs/website
+   ```
+
+   When the run has pushed and Cloudflare Pages has deployed, `curl -s https://solidcraft.io/download/`
+   (no JavaScript) shows the new version in its links. A failed run leaves the site on the older
+   release, so check it rather than assume.
 
 ## Dry runs and retries
 
@@ -331,24 +348,33 @@ published while the secret was missing or expired, submit it afterwards with
 
 ## Python packages
 
-`release.yml`'s `python` job turns each platform's released `solidcraft-cli` into a wheel of the
-Python client (`python/`, [python-api.md](python-api.md)) with `packaging/python/wheels.sh`. It
-repackages the binaries that the Linux, macOS and Windows jobs built and signed; it never rebuilds
-them. The wheels are:
+`release.yml`'s `python` job builds the Python client's one wheel (`python/`,
+[python-api.md](python-api.md)), `py3-none-any` with no binary, and the CLI archives the client
+downloads on first use, with `packaging/python/wheels.sh`. Every desktop package carries the
+launcher as `solidcraft-cli` (one engine binary per package), so the package jobs write the real CLI
+alone. On Windows the launcher starts `solidcraft.exe --cli`, which delay-loads `opengl32.dll`, so it
+runs on Server Core too; the real CLI is signed with the other binaries as `solidcraft-cli-full.exe`
+and zipped alone as `solidcraft-cli.exe`.
 
-| Package | Wheel platform tag |
+| Package job | CLI archive |
 |---|---|
-| `solidcraft-<version>-linux-<arch>.tar.gz` | `manylinux_2_<glibc>_x86_64`, `manylinux_2_<glibc>_aarch64` (the newest glibc symbol the binary needs) |
-| `solidcraft-cli-<version>-macos-universal.zip` | `macosx_11_0_universal2` |
-| `solidcraft-<version>-windows-<arch>-portable.zip` | `win_amd64`, `win32`, `win_arm64` |
-| none | `py3-none-any`, with no binary: it finds `solidcraft-cli` on `PATH` or through `SOLIDCRAFT_CLI` |
+| `packaging/linux/package.sh` | `solidcraft-cli-<version>-linux-<arch>.tar.gz` |
+| `packaging/freebsd/package.sh` | `solidcraft-cli-<version>-freebsd-x86_64.tar.gz` |
+| `packaging/windows/package.ps1` | `solidcraft-cli-<version>-windows-<arch>.zip` |
+| the macOS job | `solidcraft-cli-<version>-macos-universal.zip`, as it is |
 
-The job installs the Linux x86_64 wheel into a clean environment and runs the client's tests
-against the binary inside it. It then uploads the wheels as `release-python`, so they are attached
-to the draft and listed in `SHA256SUMS.txt` like every other asset. Wheel versions follow PEP 440:
-`0.52.0`, `0.52.0rc1`, and `0.52.0.dev<date><run><attempt>` for a nightly.
+`wheels.sh` copies the Linux, FreeBSD and Windows archives and generates the bindings from the
+Linux x86_64 one.
 
-`pypi.yml` uploads the release's wheels with PyPI trusted publishing, so no token is stored.
+The client finds them by these names in the release `v<version>` and checks each against
+`SHA256SUMS.txt`, so renaming one breaks the download for that platform. The job installs the
+wheel into a clean environment, lets it download the Linux x86_64 archive from a `file://` copy of
+these files and runs the client's tests against it. It then uploads everything as
+`release-python`, so the files are attached to the draft and listed in `SHA256SUMS.txt` like every
+other asset. Wheel versions follow PEP 440: `0.52.0`, `0.52.0rc1`, and
+`0.52.0.dev<date><run><attempt>` for a nightly.
+
+`pypi.yml` uploads the release's wheel with PyPI trusted publishing, so no token is stored.
 Publishing a pre-release sends its wheels to TestPyPI only. The release reaches PyPI when it becomes
 a full release: flipping the pre-release to a release (or publishing one as a release) uploads its
 wheels to PyPI with no manual run, and the flip doesn't upload to TestPyPI again. A pre-release
@@ -357,7 +383,8 @@ trigger it, so flip the release as yourself;
 to upload one by hand, run `gh workflow run pypi.yml -R tangency-labs/solidcraft --ref v<version> -f tag=v<version>`
 (from the tag: the environments deploy from `v*` tags only, step 2).
 A release with no wheels uploads nothing. PyPI refuses to replace a file it already has, so a
-version is uploaded once.
+version is uploaded once; the upload skips files PyPI already has, so running it again after a
+partial upload sends only the missing ones.
 
 The workflow does nothing until the owner turns it on, once:
 
@@ -422,8 +449,9 @@ and the API key secrets (`APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSU
 When the `SIGNPATH_API_TOKEN` secret (the API token of the SignPath CI user) exists, the release
 workflow's Windows jobs Authenticode-sign through [SignPath Foundation](https://signpath.org)
 (organization `fa603ff4-c702-404b-8588-a524371c7a4e`, project `solidcraft`). Each architecture
-sends two signing requests: `solidcraft.exe` and `solidcraft-cli.exe` first,
-so the MSI, the portable zip and the plain `.exe` are made from signed binaries, then the MSI. Each
+sends two signing requests: `solidcraft.exe`, `solidcraft-cli.exe` (the launcher) and
+`solidcraft-cli-full.exe` (the real CLI) first, so the MSI, the portable zip, the plain `.exe` and
+the CLI zip are made from signed binaries, then the MSI. Each
 request uploads the files as a workflow artifact, SignPath fetches and signs it, and the job checks
 that every file came back signed. Without the secret (forks) the jobs build unsigned as before.
 
