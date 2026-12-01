@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Musehjul og pegefelt",
   "prefs.zoom_stop_at_model": "Stop zoom ved modellen",
   "prefs.zoom_stop_at_model_tip": "3D-musen og enhedsappen zoomer mod overfladen midt i visningen; træk-zoom holder fast i det punkt, hvor trækket begyndte. Fra: Zoom kan passere gennem modellen. Hjul og knibebevægelse bruger Zoom mod markøren separat",
-  "prefs.zoom_toward_cursor": "Zoom mod markøren"
+  "prefs.zoom_toward_cursor": "Zoom mod markøren",
+  "ui.colour_vision": "Farvesyn",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Tilstand",
+  "ui.colour_vision_off": "Fra",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }

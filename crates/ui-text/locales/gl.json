@@ -118,5 +118,12 @@
   "prefs.wheel_trackpad": "Roda e panel táctil",
   "prefs.zoom_stop_at_model": "Deter o zoom no modelo",
   "prefs.zoom_stop_at_model_tip": "O rato 3D e a aplicación do dispositivo fan zoom cara á superficie do medio da vista; o zoom por arrastre mantén o punto onde comezou o arrastre. Desactivado: o zoom pode atravesar o modelo. A roda e a pinza usan Zoom cara ao cursor por separado",
-  "prefs.zoom_toward_cursor": "Zoom cara ao cursor"
+  "prefs.zoom_toward_cursor": "Zoom cara ao cursor",
+  "ui.colour_vision": "Visión da cor",
+  "ui.colour_vision_deutan": "Deutan",
+  "ui.colour_vision_mode": "Modo",
+  "ui.colour_vision_off": "Desactivado",
+  "ui.colour_vision_protan": "Protan",
+  "ui.colour_vision_tritan": "Tritan",
+  "ui.theme": "Tema"
 }
