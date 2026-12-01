@@ -2137,23 +2137,16 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        let shapes: Vec<Option<f64>> = edge_loops.iter().zip(&pcs).map(|(l, pc)| loop_area(l, pc, periods)).collect();
+        // The areas the loops' pcurves enclose, integrated along them, not on polygons: both the
+        // way a thin ring runs (the chords of a long arc can fall past its other side) and which
+        // of two nested loops of nearly one size is the larger must not depend on how finely, or
+        // in how many edges, each is sampled. The polygon only tells which loops close, and
+        // gives the integration its scale. Each with an estimate of its error: `(area, error)`.
+        let sizes: Vec<Option<(f64, f64)>> =
+            edge_loops.iter().zip(&pcs).map(|(l, pc)| loop_area(l, pc, periods).and_then(|scale| loop_area_integrated(l, pc, scale.abs()))).collect();
+        let shapes: Vec<Option<f64>> = sizes.iter().map(|a| a.map(|(a, _)| a)).collect();
         let face = self.faces.get_mut(fi).ok_or("face reference")?;
         let marked = face.outer.and_then(|o| positions.iter().position(|p| *p == o));
-        // Which loop is largest is decided on the areas the loops' pcurves enclose, integrated
-        // along them, not on polygons: nested loops of nearly one size (a thin ring) must not swap
-        // places by how finely, or in how many edges, each is sampled.
-        // Each with an estimate of its integration error: `(area, error)`.
-        let sizes: Vec<Option<(f64, f64)>> = if edge_loops.len() > 1 {
-            edge_loops
-                .iter()
-                .zip(&pcs)
-                .zip(&shapes)
-                .map(|((l, pc), coarse)| coarse.and_then(|scale| loop_area_integrated(l, pc, scale.abs())))
-                .collect()
-        } else {
-            shapes.iter().map(|a| a.map(|a| (a, 0.0))).collect()
-        };
         // Certainly the largest; else the file's own outer bound; else, with nothing better, the
         // largest measured.
         let largest = largest_loop(&sizes).or(marked).or_else(|| {
