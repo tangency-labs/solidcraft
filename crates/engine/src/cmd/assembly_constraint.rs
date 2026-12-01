@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "type: mate|flush|distance|concentric|insert|parallel|perpendicular|angle|tangent|point_on_axis|center (a between-faces reference midway between two faces); a, b: references, as joint.create's \
          origins (a planar face or a datum plane for a plane, a round face, circle or axis for an axis, a point; b moves); offset?: the gap (mm or an expression; needed for distance); \
-         angle?: deg or an expression (needed for angle); flip?: turn b over; name? (default: the rule and a number, Mate1); quiet?. \
+         angle?: deg or an expression (needed for angle); flip?: turn b over; lock_rotation?: for concentric mates, keep the current twist and allow only axial sliding; name? (default: the rule and a number, Mate1); quiet?. \
          Kept as a joint of the kind the rule needs (mate, flush and center planar, distance planar or point on plane, concentric cylindrical, \
          insert revolute, tangent line on plane, point on axis point on line), made where the parts are, so b moves no further than the \
          rule needs → joint, name, dof, conflicts, fixed as joint.create",
@@ -39,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "constraint: id|name (a joint made with assembly.constraint.create); type?: a rule as assembly.constraint.create takes it \
              (the references it has must fit it; the gap carries over); offset?: the gap (mm or an expression); angle?: an angle \
              rule's angle; flip?: true turns b over (from the new rule's way after a type change, else from how it faces now); \
-             name?; suppressed?; quiet?. Changed as joint.edit changes a joint: its values start again where its parts are \
+             lock_rotation?: set a concentric mate to locked or free rotation; name?; suppressed?; quiet?. Changed as joint.edit changes a joint: its values start again where its parts are \
              → conflicts, errors, dof, fixed as joint.edit",
         ),
 ];
@@ -103,6 +103,15 @@ fn gap(j: &Joint) -> Value {
     j.exprs.offset.clone().map(Value::String).unwrap_or_else(|| json!(j.offset))
 }
 
+/// Keep the current twist about a concentric axis while leaving axial sliding free.
+fn concentric_turn(s: &Session, j: &Joint, cmd: &str) -> Result<f64> {
+    let round = Joint { kind: JointKind::Cylindrical, ..j.clone() };
+    let relative = solidcraft_doc::joints::relation_values(&s.doc, &s.model.state(), &round)
+        .and_then(|values| values.first().copied())
+        .ok_or_else(|| bad(cmd, "could not resolve the current rotation of the concentric mate"))?;
+    Ok(j.angle + relative)
+}
+
 /// Change a constraint in place: its rule, gap, angle, facing, name or suppression. The new rule is
 /// mapped onto a joint kind as `create` maps it, and the change goes through `joint.edit`, so the
 /// values start again where the parts are and the joint is solved as any edited joint is.
@@ -135,10 +144,29 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             q.insert(key.into(), v.clone());
         }
     }
+    let next = c.unwrap_or(was);
+    let locked = was == Constraint::Concentric && j.kind == JointKind::Slider;
+    let lock = bool_(p, "lock_rotation");
+    if lock == Some(true) && next != Constraint::Concentric {
+        return Err(bad(cmd, "lock_rotation requires a concentric mate"));
+    }
+    let lock_next = next == Constraint::Concentric && lock.unwrap_or(locked);
+    if was == Constraint::Concentric
+        && next == Constraint::Concentric
+        && locked != lock_next
+        && (j.limits.iter().any(Option::is_some)
+            || j.exprs.values.iter().any(Option::is_some)
+            || !j.dynamics.is_empty()
+            || s.doc.assembly.links.iter().any(|link| link.a == id || link.b == id))
+    {
+        return Err(bad(cmd, "remove motion links, limits and driven joint values before changing Lock Rotation"));
+    }
     let turn = bool_(p, "flip") == Some(true);
     let mut swap = false;
+    let mut kind = j.kind;
     if let Some(c) = c {
         let rule = kept(c, &j.a, &j.b, cmd)?;
+        kind = rule.kind;
         let (a, b) = if rule.swap { (&j.b, &j.a) } else { (&j.a, &j.b) };
         if c == Constraint::Angle && p.get("angle").is_none() && j.kind != JointKind::Angle {
             return Err(bad(cmd, "angle needs `angle`"));
@@ -154,6 +182,17 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         swap = rule.swap;
     } else if turn {
         q.insert("flip".into(), json!(!j.flip));
+    }
+    if next == Constraint::Concentric {
+        kind = if lock_next { JointKind::Slider } else { JointKind::Cylindrical };
+        if c.is_some() || j.kind != kind {
+            q.insert("type".into(), serde_json::to_value(kind).map_err(|e| bad(cmd, e.to_string()))?);
+        }
+        if lock_next && (!locked || q.contains_key("flip")) {
+            let mut joint = j.clone();
+            joint.flip = q.get("flip").and_then(Value::as_bool).unwrap_or(j.flip);
+            q.insert("angle".into(), json!(concentric_turn(s, &joint, cmd)?.to_degrees()));
+        }
     }
     // The rule (and the side order it wants) is written first, so joint.edit restarts and keeps the
     // gap as this rule's joint. A refusal after this leaves the design as it was (the session's undo).
@@ -284,6 +323,10 @@ fn default_name(s: &Session, c: Constraint) -> String {
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.constraint.create";
     let c = str_(p, "type").and_then(Constraint::parse).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?;
+    let lock_rotation = bool_(p, "lock_rotation") == Some(true);
+    if lock_rotation && c != Constraint::Concentric {
+        return Err(bad(cmd, "lock_rotation requires a concentric mate"));
+    }
     let a = origin_param(s, p.get("a"), cmd)?;
     let b = origin_param(s, p.get("b"), cmd)?;
     // The numbers are read before the references are checked, in the order the contract reads them.
@@ -319,6 +362,13 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut j = new_joint(s, &q, rule.kind, a, b, cmd)?;
+    if lock_rotation {
+        j.angle = concentric_turn(s, &j, cmd)?;
+        j.exprs.angle = None;
+        j.kind = JointKind::Slider;
+        j.values.truncate(1);
+        j.limits.truncate(1);
+    }
     if c == Constraint::Tangent {
         // The gap is kept as the offset's expression; the radius is added to it whenever the joints
         // are solved (`reexpress`, which `add_joint`'s solve runs), so the part follows its face.
