@@ -6343,6 +6343,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 about: Some(ScaleAbout::Centre),
                 factor: "1.1".into(),
                 factors: None,
+                keeps_thread_records: false,
             },
             Some("ScaleB"),
         )
@@ -7767,6 +7768,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             about: None,
             factor: "2".into(),
             factors: None,
+            keeps_thread_records: false,
         },
         None,
     )
@@ -9380,6 +9382,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 about: Some(ScaleAbout::Centre),
                 factor: "0.8".into(),
                 factors: None,
+                keeps_thread_records: false,
             },
             Some("ArmScale"),
         )
@@ -10062,8 +10065,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
         .add_feature(
             FeatureKind::Loft {
                 sections: vec![
-                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None },
-                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None },
+                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default() },
+                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default() },
                 ],
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -10643,4 +10646,74 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     state.threads.extend(variants);
     super::dedup_threads(&mut state);
     assert_eq!(state.threads.len(), 8);
+}
+
+/// A hole's direction never skips a body silently. A body whose exact box the kernel can't
+/// measure is still asked for its faces at the hole's point, and a body that can't name its
+/// faces there, or the normal of one of them, fails the hole instead of being left out (a body
+/// left out keeps the saved direction, which may drill away from its face into the air).
+#[test]
+fn a_hole_direction_never_skips_a_body_the_kernel_cant_answer_for() {
+    let p = Vec3::new(1.0, 2.0, 3.0);
+    let tol = 1e-5;
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let refused = || kernel::KernelError::Failed("refused".into());
+    // No exact box: the faces are still asked for, and the face found gives its normal.
+    let got = super::hole_body_normals(Err(refused()), || Ok(vec![(4, 0.0)]), |f| Ok((f == 4).then_some(up)), p, tol).unwrap();
+    assert_eq!(got, Some(vec![up]), "a body without an exact box is still asked for its faces");
+    // A box that rules the point out skips the body without asking.
+    let far = solidcraft_geom::Aabb3 { min: Vec3::new(10.0, 10.0, 10.0), max: Vec3::new(11.0, 11.0, 11.0) };
+    let got = super::hole_body_normals(Ok(far), || Err(refused()), |_| Err(refused()), p, tol).unwrap();
+    assert_eq!(got, None, "a box away from the point needs no face query");
+    // A box that holds the point, and the kernel refuses the faces: an error, not a skip.
+    let near = solidcraft_geom::Aabb3 { min: Vec3::ZERO, max: Vec3::new(5.0, 5.0, 5.0) };
+    assert!(super::hole_body_normals(Ok(near), || Err(refused()), |_| Ok(Some(up)), p, tol).is_err(), "refused faces fail the hole");
+    assert!(super::hole_body_normals(Err(refused()), || Err(refused()), |_| Ok(Some(up)), p, tol).is_err(), "no box and refused faces fail the hole");
+    // A face found whose normal the kernel refuses: an error too.
+    assert!(super::hole_body_normals(Ok(near), || Ok(vec![(0, 0.0)]), |_| Err(refused()), p, tol).is_err(), "a refused normal fails the hole");
+    // No face that close: the body has nothing to say, and that is not an error.
+    assert_eq!(super::hole_body_normals(Ok(near), || Ok(Vec::new()), |_| Err(refused()), p, tol).unwrap(), None);
+    // A face with no normal at the point (an apex) is on the face but adds no normal.
+    assert_eq!(super::hole_body_normals(Ok(near), || Ok(vec![(2, 0.0)]), |_| Ok(None), p, tol).unwrap(), Some(Vec::new()));
+    // A face that has no normal at the point (the kernel says so) adds none; a kernel that fails
+    // to answer still fails the hole.
+    let none_here = super::normal_if_the_face_has_one(Err(kernel::KernelError::Invalid("the face has no normal at that point".into())));
+    assert_eq!(none_here.unwrap(), None, "a pole or apex is no normal, not a failure");
+    assert!(super::normal_if_the_face_has_one(Err(refused())).is_err(), "a failed answer still fails the hole");
+    assert_eq!(super::normal_if_the_face_has_one(Ok(Some(up))).unwrap(), Some(up));
+}
+
+/// A hole whose point is a sphere's pole, where a sphere's face has no unique normal: the hole
+/// gets an answer, never an error.
+#[test]
+fn a_hole_at_a_sphere_pole_is_not_refused() {
+    let ball = kernel::sphere(Vec3::ZERO, 10.0).unwrap();
+    let pole = Vec3::new(0.0, 0.0, 10.0);
+    for face in 0..ball.face_count() {
+        assert!(super::hole_face_normal(&ball, face, pole, 1e-6).is_ok(), "face {face} at the pole");
+    }
+}
+
+/// A hole at a cone's apex, where the cone has no normal: alone it keeps its direction, and a
+/// block whose face passes through the apex is no reason to refuse it: the faces that have a
+/// normal decide, the block's top face here. Made-up
+/// shapes: a cone of radius 5 and height 10 turned about the y axis, apex at (0, 10, 0); a block
+/// "Under" from (-1, 9, -10), size 2 x 2 x 10, whose top face z = 0 holds the apex. The direction
+/// +Z leaves that top face (its normal is +Z), so it is mirrored to -Z, into the block.
+#[test]
+fn a_hole_at_an_apex_beside_another_bodys_face_is_decided_by_the_faces_with_a_normal() {
+    use kernel::api::{Loop2, Region2};
+    let pts = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 10.0)];
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    let cone = kernel::revolve(&Plane::XY, &[region], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().remove(0);
+    let apex = Vec3::new(0.0, 10.0, 0.0);
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Cone".into(), cone, 0));
+    let dir = Vec3::Z;
+    let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
+    assert!((got - dir).len2() < 1e-18, "a cone apex alone keeps the direction: {got:?}");
+    let block = kernel::box_solid(Vec3::new(-1.0, 9.0, -10.0), Vec3::new(1.0, 11.0, 0.0)).unwrap();
+    state.bodies.push(ModelBody::new("Under".into(), block, 1));
+    let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
+    assert!((got + dir).len2() < 1e-18, "the block's top face mirrors the direction into the block: {got:?}");
 }

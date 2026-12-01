@@ -1011,7 +1011,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
-    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.record()) {
+    if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(body.kernel_record()) {
         return Err(invalid(format!(
             "not supported yet: thickening a sheet whose faces face different ways (faces {a} and {b}): turn them to one side with Reverse Normal first"
         )));

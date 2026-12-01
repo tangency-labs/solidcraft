@@ -1699,8 +1699,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
             crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc);
         }
-        Kind::Loft { operation, rail_fit, rail_type } => {
+        Kind::Loft { operation, rail_fit, rail_type, tip } => {
             crate::op_auto::op_row(ui, "lf_op", operation);
+            // How the loft closes at a sketch point, once one is among the profiles (#12195).
+            if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
+                choice_row(ui, "ui.loft_tip", "lf_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"]);
+            }
             crate::dialogs_sweep::rail_type_row(ui, "lf", rail_type);
             // A centerline carries the sections as they are: it has no fit.
             if !crate::dialogs_sweep::is_centerline(*rail_type) {

@@ -26,6 +26,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 mod build;
+pub mod cam;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -206,6 +207,7 @@ mod tspline;
 mod untouched_faces_tests;
 mod validation;
 mod validity;
+mod vertex_chamfer;
 pub mod watch;
 
 pub use backend::Solidcore;
@@ -449,6 +451,7 @@ pub use offset_curve::offset_on_face;
 pub use ops::BoolOp;
 pub use ops::apart;
 pub use ops::half_space;
+pub use ops::intersect_prism;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
 pub use ops::place_matrix;
@@ -538,6 +541,7 @@ pub use route::hole_stacks;
 pub use route::loft;
 pub use route::loft_regions;
 pub use route::loft_to_point;
+pub use route::loft_to_point_tangent;
 pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::member_along;
@@ -605,12 +609,16 @@ pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
+pub use solidcore_ops::section_reach as section;
+pub use solidcore_ops::section_reach::{box_reach, hatch_origin};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;
+pub use solidcraft_kernel_api::EdgeExact;
+pub use solidcraft_kernel_api::FaceExact;
 pub use solidcraft_kernel_api::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten};
 pub use solidcraft_kernel_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
 pub use solidcraft_smlib::hold_a_kernel;
@@ -705,8 +713,10 @@ pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
 pub use surface_kind::AxialPiece;
+pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
 pub use surface_kind::EdgeCircle;
+pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::axial_face_section;
@@ -715,12 +725,16 @@ pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::face_edge_indices;
+pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
 pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;
+pub use surface_kind::faces_about_axis;
 pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
+pub use surface_kind::points_round_axis;
 pub use surface_kind::revolved_face_section;
+pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
@@ -816,6 +830,7 @@ pub use validity::SmlibCheck;
 pub use validity::Validity;
 pub use validity::smlib_dump_dir;
 pub use validity::validity;
+pub use vertex_chamfer::chamfer_vertices;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum KernelError {
@@ -1062,7 +1077,9 @@ mod trimmed_face_mesh_tests;
 #[cfg(feature = "backend-occt")]
 pub use route::foreign;
 
-/// The selected geometry backend for this process, including the opt-in measurement backend.
+/// The selected geometry backend for this process, including the opt-in measurement backend and
+/// the loopback (`SOLIDCRAFT_KERNEL=loopback`): its bodies are stored in its own form, so the
+/// caches it writes are its own, never solidcore's.
 pub fn active_backend() -> &'static str {
     #[cfg(feature = "backend-occt")]
     {
@@ -1070,6 +1087,10 @@ pub fn active_backend() -> &'static str {
     }
     #[cfg(not(feature = "backend-occt"))]
     {
+        #[cfg(feature = "backend-loopback")]
+        if loopback::on() {
+            return loopback::NAME;
+        }
         "solidcore"
     }
 }
@@ -1083,7 +1104,7 @@ pub fn persistent_cache_backend() -> Option<&'static str> {
     }
     #[cfg(not(feature = "backend-occt"))]
     {
-        Some("solidcore")
+        Some(active_backend())
     }
 }
 

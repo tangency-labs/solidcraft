@@ -127,7 +127,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
 /// still have a full 3D inner box. Strictly inside the body's exact box.
 pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
     use solidcore_record::brep::Curve;
-    let rec = x.record();
+    let rec = x.kernel_record();
     let mut b = solidcraft_geom::Aabb3::EMPTY;
     for v in &rec.vertices {
         b.add(crate::body::v3(v.point));
@@ -242,7 +242,7 @@ pub(crate) fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
 
 /// The records of `bodies` side by side, as one body, and where its items come from.
 fn joined(bodies: &[Body]) -> Result<(Body, part::Part)> {
-    let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(Body::record).collect();
+    let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let part = part::compound(&records).map_err(|e| KernelError::Failed(format!("pieces: {e}")))?;
     // Each face's source, numbered as `compound` numbers the inputs: one after another.
     let sources: Vec<Option<crate::FaceSource>> =
@@ -281,8 +281,8 @@ pub fn transform_matrix(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     }
     let exact = match Rigid::of_matrix(&m) {
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
-        Some(motion) => crate::placement::moved(body.record(), &motion),
-        None => crate::placement::mapped(body.record(), &m),
+        Some(motion) => crate::placement::moved(body.kernel_record(), &motion),
+        None => crate::placement::mapped(body.kernel_record(), &m),
     };
     let (placed, sources, paint) = match exact {
         Some(record) => {
@@ -388,6 +388,22 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
     // Through the router, so a second kernel in the build makes the cut too (solidcore's own
     // boolean otherwise, as before).
     Ok((crate::route::boolean(body, &tool, BoolOp::Intersect)?, tool))
+}
+
+/// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
+/// construction face roles are cleared before the intersection.
+pub fn intersect_prism(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    region: &solidcore_record::Region2,
+    start: f64,
+    end: f64,
+) -> Result<Option<Body>> {
+    let tool = crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false)?
+        .pop()
+        .ok_or_else(|| KernelError::Failed("section prism".into()))?
+        .with_face_sources(None);
+    boolean(body, &tool, BoolOp::Intersect)
 }
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.

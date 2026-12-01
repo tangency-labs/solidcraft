@@ -3,8 +3,9 @@
 //! [`write`] writes them back, with [`write::product`] writing whole AP242 files of products,
 //! assemblies and solidcore bodies. Written from the public ISO 10303-21 and -42 specifications.
 //! [`topology`] reads solids (vertices to shells) into the kernel-neutral B-rep, schema 4, and
-//! [`units`] the units of a representation context. Nothing here names an application: a file's
-//! header says what its caller gives.
+//! [`units`] the units of a representation context. [`validation`] reads the volume, area and
+//! centre a file states for its parts, for an importer to check against the bodies it built.
+//! Nothing here names an application: a file's header says what its caller gives.
 //!
 //! Origin: SolidCraft's `crates/step` (MIT OR Apache-2.0), moved here with its history (RFC 0003,
 //! 1.5). Curves and surfaces of the record are evaluated, and their exact forms made, by the
@@ -21,6 +22,7 @@ pub use solidcore_record::step::p21;
 pub mod read;
 pub mod topology;
 pub mod units;
+pub mod validation;
 mod vec;
 pub mod write;
 
