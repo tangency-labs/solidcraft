@@ -3851,7 +3851,7 @@ fn bodies(s: &mut Session, state: &Arc<ModelState>) -> (std::result::Result<Arc<
     if let (Err(why), Some(was)) = (&scene, &s.drawing_scenes.bodies) {
         return (Err(why.clone()), was.looks.clone());
     }
-    let looks = copy.world_state().map_or_else(Looks::default, |placed| Looks::of(&placed, scene.as_ref().ok()));
+    let looks = copy.world_state().map_or_else(|_| Looks::default(), |placed| Looks::of(&placed, scene.as_ref().ok()));
     let looks = match &s.drawing_scenes.bodies {
         Some(was) if *was.looks == looks => was.looks.clone(),
         _ => Arc::new(looks),
