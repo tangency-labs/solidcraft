@@ -10776,6 +10776,139 @@ fn a_full_rounds_rail_touched_at_a_point_by_a_third_round_builds() {
     }
 }
 
+/// SolidCraft #1370: a circular-arc swept handle whose flat upper end cap protrudes slightly
+/// outside a tapered cup cone leaves two mirror-symmetric 3x2 mixed-convexity corners (at +y
+/// and -y) where the concave cone/handle edge meets the convex end-cap rim. At each corner
+/// the concave fillet meets the extended end-cap plane in a curve whose two ends both lie on
+/// the cone (one at +y, one at -y); each corner must take the end nearest its own vertex
+/// rather than the first end on the face.
+#[test]
+fn symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end() {
+    use solidcore_ops::sweep::{sweep_placed, Curve, SweepFrame};
+    all_fixes();
+
+    let cup = make_cone([0.0, 0.0, 0.0], 33.5, 38.497, 88.0).unwrap();
+
+    // Circular profile (r = 6) in the YZ plane at (33.5, 0, 25), swept along an XZ arc
+    // through +X to (36.8, 0, 73).
+    let cx = 36.881_141_199_226_3_f64;
+    let cz = 48.880_984_042_553_195_f64;
+    let r_arc = (33.5_f64 - cx).hypot(25.0 - cz);
+    let a_start = (25.0_f64 - cz).atan2(33.5 - cx);
+    let a_end = (73.0_f64 - cz).atan2(36.8 - cx);
+
+    let profile = [Curve::Arc {
+        center: [33.5, 0.0, 25.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 6.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    }];
+    let path = [Curve::Arc {
+        center: [cx, 0.0, cz],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r_arc,
+        start: a_start,
+        end: a_end,
+    }];
+    let (handle, _, _) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
+    let base = solidcore_ops::boolean::boolean(cup, handle, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let base_vol = base.volume(1e-6).unwrap();
+
+    let (k, brep) = kernel_copy(&base);
+    let mut edges: Vec<usize> = Vec::new();
+    for (i, &e) in brep.edge_list().iter().enumerate() {
+        let ed = brep.edge(e).unwrap();
+        let mid_t = 0.5 * (ed.interval.min() + ed.interval.max());
+        let mid = ed
+            .curve
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, mid_t)
+            .unwrap();
+        let faces = edge::faces(&brep, e, None).unwrap();
+        if mid.x > 34.0 && mid.z > 60.0 && mid.z < 85.0 && faces.len() == 2 && faces[0] != faces[1]
+        {
+            let f0 = brep
+                .face(faces[0])
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .type_string();
+            let f1 = brep
+                .face(faces[1])
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .type_string();
+            if f0.contains("BSpline") || f1.contains("BSpline") {
+                edges.push(i);
+            }
+        }
+    }
+    assert_eq!(
+        edges.len(),
+        4,
+        "expected 3 cone/handle edges + 1 cap rim edge"
+    );
+
+    let mut prev_vol = base_vol;
+    for radius in [1.0, 1.5] {
+        let b = base.copy().unwrap();
+        let radii = vec![radius; edges.len()];
+        let out = blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("radius {radius}: {e:?}"));
+        assert!(
+            out.dropped.iter().all(|&d| !d) && out.holes.is_empty(),
+            "radius {radius}: incomplete blend {out:?}"
+        );
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "radius {radius}: {report}");
+
+        let vol = b.volume(1e-6).unwrap();
+        assert!(
+            vol > prev_vol,
+            "radius {radius}: expected concave junction fillet to increase volume ({vol} <= {prev_vol})"
+        );
+        prev_vol = vol;
+
+        // Every -y corner vertex must have a mirror-symmetric +y twin across y = 0.
+        let (_, blended_brep) = kernel_copy(&b);
+        let pts: Vec<[f64; 3]> = blended_brep
+            .vertex_list()
+            .iter()
+            .map(|&v| blended_brep.vertex(v).unwrap().point)
+            .filter(|p| p.x > 34.0 && p.z > 60.0 && p.z < 85.0)
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        let neg_y: Vec<[f64; 3]> = pts.iter().copied().filter(|p| p[1] < -1e-4).collect();
+        assert_eq!(
+            neg_y.len(),
+            4,
+            "radius {radius}: expected 4 -y corner vertices"
+        );
+        for p in neg_y {
+            let mirror = [p[0], -p[1], p[2]];
+            let has_mirror = pts.iter().any(|q| {
+                let dx = q[0] - mirror[0];
+                let dy = q[1] - mirror[1];
+                let dz = q[2] - mirror[2];
+                (dx * dx + dy * dy + dz * dz).sqrt() < 1e-4
+            });
+            assert!(
+                has_mirror,
+                "radius {radius}: -y corner vertex {p:?} missing +y mirror {mirror:?}"
+            );
+        }
+    }
+}
+
 /// Shell (both inward and outward) of filleted parts crossing `TightCorner` faces (#17346
 /// concave open pocket and convex rounded box): pins today's `"not proved regular"` refusal on
 /// `main`'s offsetter across the smooth order-1 apex `P` (upgraded to valid inward/outward
