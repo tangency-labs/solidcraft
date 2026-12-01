@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="900" height="640" viewBox="0 0 900 640">
+  <title>fig</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="900" height="640" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 40 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">Two collinear path lines joined as two knot spans crease the swept wall in its own (u, v)</tspan></text>
+    <text transform="matrix(1 0 0 1 40 62)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" font-weight="bold" fill="#000000"><tspan x="0" y="0">The wall swept along the path, in space (path length along, height up)</tspan></text>
+    <rect x="60" y="90" width="594.4" height="100" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <line x1="214.4" y1="84" x2="214.4" y2="196" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <line x1="100" y1="190" x2="460" y2="90" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <circle cx="60" cy="190" r="5" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 60 214)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 0</tspan></text>
+    <circle cx="214.4" cy="190" r="5" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 214.4 214)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 1</tspan></text>
+    <circle cx="654.4" cy="190" r="5" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 654.4 214)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 2</tspan></text>
+    <text transform="matrix(1 0 0 1 137.2 234)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">line 1, 7.72 mm</tspan></text>
+    <text transform="matrix(1 0 0 1 434.4 234)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">line 2, 22.0 mm</tspan></text>
+    <text transform="matrix(1 0 0 1 670.4 115)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">a trim, straight</tspan></text>
+    <text transform="matrix(1 0 0 1 670.4 133)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">in space</tspan></text>
+    <line x1="668.4" y1="111" x2="392" y2="110" fill="none" stroke="#555555" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 222.4 82)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">the hidden knot between the lines</tspan></text>
+    <text transform="matrix(1 0 0 1 60 316)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" font-weight="bold" fill="#000000"><tspan x="0" y="0">Before: the wall in its own (u, v), one span per line</tspan></text>
+    <rect x="60" y="330" width="360" height="170" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <line x1="240" y1="324" x2="240" y2="506" fill="none" stroke="#999999" stroke-width="1.5" stroke-miterlimit="10" stroke-dasharray="6 4"/>
+    <polyline points="106.63,500 240,445.98 340.47,330" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 60 522)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 0</tspan></text>
+    <text transform="matrix(1 0 0 1 240 522)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 1</tspan></text>
+    <text transform="matrix(1 0 0 1 420 522)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 2</tspan></text>
+    <circle cx="240" cy="445.978" r="5" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 70 358)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">the trim turns a corner</tspan></text>
+    <text transform="matrix(1 0 0 1 70 376)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">at u = 1: u runs 2.85</tspan></text>
+    <text transform="matrix(1 0 0 1 70 394)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">times faster on line 1</tspan></text>
+    <line x1="180" y1="400" x2="236" y2="441.98" fill="none" stroke="#555555" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 500 316)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" font-weight="bold" fill="#000000"><tspan x="0" y="0">After: one line, one span, the trim straight</tspan></text>
+    <rect x="500" y="330" width="340" height="170" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <line x1="522.88" y1="500" x2="728.8" y2="330" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 500 522)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 0</tspan></text>
+    <text transform="matrix(1 0 0 1 840 522)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">u = 1</tspan></text>
+    <text transform="matrix(1 0 0 1 40 580)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">u is the path&apos;s knot parameter, one unit per knot span; the corner of the trim in (u, v) is what the fitted trim</tspan></text>
+    <text transform="matrix(1 0 0 1 40 598)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">curve follows with a near-kink, refused by curve test 13 (#24492). Joining the run into one line gives one span and</tspan></text>
+    <text transform="matrix(1 0 0 1 40 616)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">no corner. Lengths of the measured case; the trim&apos;s place on the wall is drawn for the picture, not measured.</tspan></text>
+  </g>
+</svg>
