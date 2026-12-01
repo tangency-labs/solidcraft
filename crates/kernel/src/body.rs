@@ -1219,7 +1219,12 @@ impl Body {
                 HeldSurface::Other => {
                     if let Surface::Cylinder { frame, radius } = self.face_exact(face)?.surface {
                         uses.push(brep::EdgeUseRef { face: u32::try_from(faces.len()).ok()?, r#loop: 0, position: 0, upper: false });
-                        faces.push(brep::Face { surface: Surface::Cylinder { frame, radius }, nurbs: None, domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]], loops: Vec::new() });
+                        faces.push(brep::Face {
+                            surface: Surface::Cylinder { frame, radius },
+                            nurbs: None,
+                            domain: [[0.0, std::f64::consts::TAU], [0.0, 0.0]],
+                            loops: Vec::new(),
+                        });
                     }
                 }
             }
