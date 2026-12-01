@@ -85,6 +85,57 @@ pub(crate) fn own(body: &Body) -> Option<&Body> {
     body.held_body()?.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
 }
 
+/// The loopback kernel as the composition root hands it to the router
+/// ([`solidcraft_kernel_api::HeldKernel`]): each operation it takes runs solidcore's on its own
+/// form of the bodies and holds the result, so a registered kernel's whole path (the router
+/// asking it, the result held, its history renumbered) is exercised on solidcore's results.
+#[derive(Debug, Default)]
+pub struct LoopbackKernel;
+
+impl LoopbackKernel {
+    /// `body`'s own form, when the loopback holds it.
+    fn own(body: &dyn HeldBody) -> Option<&Body> {
+        body.as_any().downcast_ref::<Loopback>().map(|l| &l.body)
+    }
+
+    /// `made` (solidcore's result on the loopback's own forms) held by the loopback. A result
+    /// the loopback already holds (with `SOLIDCRAFT_KERNEL=loopback` every body solidcore makes
+    /// is) is its own form again.
+    fn held(made: crate::Result<Body>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Some(match made {
+            Ok(body) => {
+                let body = own(&body).cloned().unwrap_or(body);
+                Ok(Arc::new(Loopback { body }) as Arc<dyn HeldBody>)
+            }
+            Err(e) => Err(BackendError::from(e)),
+        })
+    }
+}
+
+impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId(NAME)
+    }
+
+    fn fillet(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        turn: solidcraft_kernel_api::FilletTurn,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(match turn {
+            solidcraft_kernel_api::FilletTurn::Mitre => crate::fillet(own, edges, radius),
+            _ => return None,
+        })
+    }
+
+    fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer(Self::own(body)?, edges, distance))
+    }
+}
+
 /// The loopback kernel's version, as it tags the bodies it stores
 /// ([`solidcraft_kernel_api::HeldBody::store`]).
 const VERSION: &str = concat!("loopback (solidcraft-kernel ", env!("CARGO_PKG_VERSION"), ")");
@@ -516,6 +567,28 @@ mod tests {
         }
         for e in 0..drilled.edge_count() {
             assert_eq!(q.edge_points(e, 1e-3), solid.edge_points(e, 1e-3), "edge {e}");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered as the kernel the router asks first, a fillet and a chamfer
+    /// of a body it holds are made by it (solidcore's on its own form), held by it, and carry
+    /// the history solidcore gives the same operation, renumbered through its topology; no
+    /// record of the operand is made.
+    #[test]
+    fn a_registered_kernel_rounds_and_chamfers_the_bodies_it_holds() {
+        let edge = [Vec3::new(5.0, 0.0, 0.0)];
+        let solid = boxed();
+        let want_fillet = crate::fillet(&solid, &edge, 2.0).unwrap();
+        let want_chamfer = crate::chamfer(&solid, &edge, 2.0).unwrap();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let (rounded, chamfered) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (crate::fillet(&held, &edge, 2.0).unwrap(), crate::chamfer(&held, &edge, 2.0).unwrap())
+        });
+        for (what, got, want) in [("fillet", &rounded, &want_fillet), ("chamfer", &chamfered, &want_chamfer)] {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
