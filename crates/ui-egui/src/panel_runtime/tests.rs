@@ -5650,6 +5650,7 @@ fn in_app_reconciliation_does_not_deactivate_a_peer_native_viewport() {
                 host: HostId::new("peer-native").unwrap(),
                 origin: Point { x: 0.0, y: 0.0 },
                 return_to: DockReturn {
+                    floating: None,
                     zone: Zone::Right,
                     index: 1,
                     size: Size { width: 280.0, height: 240.0 },
@@ -6288,6 +6289,7 @@ fn native_preflight_failure_and_close_redock_preserve_controller_identity() {
                 host: HostId::new("native-host").unwrap(),
                 origin: Point { x: 0.0, y: 0.0 },
                 return_to: DockReturn {
+                    floating: None,
                     zone: Zone::Left,
                     index: 0,
                     size: Size { width: 280.0, height: 240.0 },
@@ -6651,6 +6653,7 @@ fn runtime_action_sink_and_native_service_scopes_use_the_shared_interfaces() {
                 host: HostId::new("native-viewport").unwrap(),
                 origin: Point { x: 0.0, y: 0.0 },
                 return_to: DockReturn {
+                    floating: None,
                     zone: Zone::Left,
                     index: 0,
                     size: Size { width: 280.0, height: 240.0 },
@@ -6970,6 +6973,7 @@ fn snapshot_native_transitions_stage_effects_without_canceling_editors() {
         host: HostId::new("snapshot-host").unwrap(),
         origin: Point { x: 0.0, y: 0.0 },
         return_to: DockReturn {
+            floating: None,
             zone: Zone::Left,
             index: 0,
             size: Size { width: 280.0, height: 240.0 },
@@ -8009,6 +8013,7 @@ fn native_placement(instance: &str, section_id: &str, host_id: &str, index: usiz
                 host: HostId::new(host_id).unwrap(),
                 origin: Point { x: 0.0, y: 0.0 },
                 return_to: DockReturn {
+                    floating: None,
                     zone: Zone::Left,
                     index: 0,
                     size: Size { width: 280.0, height: 240.0 },

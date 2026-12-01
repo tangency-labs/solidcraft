@@ -115,7 +115,7 @@ fn parameter_enter_comment_uses_selected_unit_and_unrelated_focus_does_not_submi
     fill(&mut h, "expression", "missing + 1 mm");
     fill(&mut h, "name", "length");
     let undo = h.app.session.undo.len();
-    h.run(&json!([{"click":{"handle":"params:title"}}])).unwrap();
+    h.run(&json!([{"click":{"handle":"parameters:title"}}])).unwrap();
     // Make the pending expression valid while unrelated focus is retained, without firing
     // the newly approved focus-loss commit route. Unrelated Enter must still do nothing.
     h.app.params.as_mut().unwrap().new_expr = "2 cm".into();

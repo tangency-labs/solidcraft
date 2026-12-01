@@ -64,7 +64,7 @@
   "start": "parameters.change"
  },
  {
-  "click": {"handle": "params:close"}
+  "click": {"handle": "parameters:close"}
  },
  {"click": {"handle": "tab:SKETCH"}},
  {

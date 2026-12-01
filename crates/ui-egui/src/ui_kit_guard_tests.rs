@@ -992,7 +992,6 @@ mod checkbox_in_use {
         ui: &mut Ui,
         name: &str,
         app: &mut crate::SolveApp,
-        editor: &mut crate::dialogs_motion::Mo,
         appearance: &mut crate::dialogs_appearance::Ap,
         inputs: &mut [crate::selection::SelInput],
     ) {
@@ -1001,7 +1000,8 @@ mod checkbox_in_use {
             "config" => ui_kit::scope(ui, |ui| {
                 let id = ui.make_persistent_id("rule_editor");
                 ui.ctx().data_mut(|d| d.insert_persisted(id, true));
-                crate::dialogs_motion::rows(app, ui, editor, &mut []);
+                crate::dialogs_motion::configurations_panel::open(app);
+                crate::dialogs_motion::configurations_panel::shared_content(app, ui);
             }),
             "appearance" => ui_kit::scope(ui, |ui| {
                 crate::dialogs_appearance::rows(app, ui, appearance, inputs);
@@ -1048,8 +1048,6 @@ mod checkbox_in_use {
                     app.run("parameters.add", json!({"name":"width", "expression":"10 mm"})).unwrap();
                     app.run("config.configure", json!({"params":["width"]})).unwrap();
                     app.run("config.rule", json!({"rule":{"id":"width_rule","name":"Width rule", "enabled":true, "condition":{"type":"always"},"effect":{"type":"drive_parameter", "parameter":"width","expression":"12 mm"}}})).unwrap();
-                    let mut editor =
-                        crate::dialogs_motion::Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() };
                     let Some((crate::dialogs::Kind::Appearance(mut appearance), mut inputs)) =
                         crate::dialogs_appearance::start(&app, "appearance.assign")
                     else {
@@ -1069,7 +1067,7 @@ mod checkbox_in_use {
                         crate::scenario::clear_handles();
                         let mut output = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1300.0))), ..Default::default() },
-                            |ui| surface(ui, name, &mut app, &mut editor, &mut appearance, &mut inputs),
+                            |ui| surface(ui, name, &mut app, &mut appearance, &mut inputs),
                         );
                         textures_update(&mut textures, &output.textures_delta);
                         output.textures_delta.clear();

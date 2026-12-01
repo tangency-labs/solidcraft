@@ -414,6 +414,10 @@ pub struct DockReturn {
     /// Missing/reparented groups use the nonrecursive dock fallback above.
     #[serde(default)]
     pub join: Option<ReturnTab>,
+    /// Where the panel floated before it went to its own window: it returns there, floating, in
+    /// place of the dock above. Layouts saved before this have none and return to the dock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<Point>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReturnTab {
@@ -426,6 +430,9 @@ impl DockReturn {
             return Err(error(Rule::Placement, "invalid native return destination"));
         }
         self.size.validate()?;
+        if let Some(origin) = self.floating {
+            origin.validate()?;
+        }
         validate_extent_priority(self.preferred_extent, self.extent_priority)?;
         validate_column_memory(self.zone, &self.column, self.column_index, self.column_width, self.weight)?;
         if let Some(section) = &self.section {

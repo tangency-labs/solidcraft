@@ -101,6 +101,12 @@ pub struct ParamsDialog {
     pub checks: u32,
     /// Each section band starts open and remembers its state while the dialog is open.
     bands: std::collections::HashMap<String, bool>,
+    /// The panel host closed the panel: the next frame forgets the grids and drops the dialog.
+    closing: bool,
+    /// The panel drew its body since the last frame: a collapsed or hidden panel ends the preview.
+    drawn: bool,
+    /// The pass that took the last scroll reset (see [`reset_this_pass`]).
+    reset_pass: Option<u64>,
 }
 
 impl ParamsDialog {
@@ -423,7 +429,30 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
     true
 }
 
-/// Draw the dialog when it is open. Called once per frame.
+/// The Parameters panel's size when it first opens, before the user moves or resizes it: wide
+/// enough for the toolbar's labelled buttons and filter in one row, as the window was, and tall
+/// enough for a screenful of rows. The panel host keeps it inside the window.
+pub(crate) const PANEL_WIDTH: f32 = 900.0;
+pub(crate) const PANEL_HEIGHT: f32 = 560.0;
+
+/// Whether the Parameters panel is open. A panel the host just closed counts as closed.
+pub(crate) fn shown(app: &SolveApp) -> bool {
+    app.params.as_ref().is_some_and(|d| !d.closing)
+}
+
+/// Open or close the panel for the panel host: its close button, or a workspace that hides it.
+/// Closing keeps what was applied live and drops the edits waiting for Apply, as the window's
+/// close button always did.
+pub(crate) fn set_shown(app: &mut SolveApp, visible: bool) {
+    match app.params.as_mut() {
+        None if visible => open(app),
+        Some(d) if !visible => d.closing = true,
+        _ => {}
+    }
+}
+
+/// Once per frame, whether or not the panel is drawn: completions for expression boxes, and the
+/// end of a close the panel host asked for. The panel's body is [`shared_content`].
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Completions are offered only under a focused text box; gathering them evaluates every
     // parameter, so a design changing command after command (an agent building over MCP)
@@ -431,113 +460,83 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if app.params.is_some() || ctx.memory(|m| m.focused().is_some()) {
         publish(app, ctx);
     }
+    let Some(d) = app.params.as_mut() else { return };
+    if d.closing {
+        if let Some(d) = app.params.take() {
+            d.forget_grids(ctx);
+        }
+        return;
+    }
+    // A collapsed panel, or one in a workspace that hides it, draws no expression box: the
+    // preview ends with the editing.
+    if !std::mem::take(&mut d.drawn) {
+        d.preview = None;
+    }
+}
+
+/// Draw the Parameters panel's body: the toolbar and the table, which scroll, and the footer
+/// with "Apply each change as you leave its field", Apply, Cancel and OK, which stays at the
+/// bottom. The panel host draws the title bar and lets the panel dock, float or open in its own
+/// window.
+pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(mut d) = app.params.take() else { return };
-    forget_refused_add(app, &mut d);
-    d.sort = ctx.data_mut(|m| m.get_persisted(sort_id())).unwrap_or_default();
-    let sort = d.sort;
-    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-    let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    if !viewport.is_finite() || !viewport.is_positive() {
+    if d.closing {
         app.params = Some(d);
         return;
     }
-    let side = crate::frame::Side::Right;
-    let (_, docked) = crate::shell::floating_editor_anchor(app, ctx);
-    let moved = crate::frame::dock_offset(ctx, "PARAMETERS");
-    let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
-    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
-    let title = solidcraft_ui_text::tr_label("Parameters");
-    let panel = ui_kit::Panel::new(
-        title,
-        egui::Id::unique("sc_params_dialog"),
-        anchor,
-        drag_bounds,
-        side,
-        ui_kit::Panel::feature_frame(ctx, app.ui.layout, side),
-    )
-    .wide()
-    // A reset asked for while drawing (a view switch, a parameter chosen in a Used by list) is
-    // kept for the next frame's panel; this frame's is used up here.
-    .reset_scroll(std::mem::take(&mut d.reset_scroll));
-    // Expanded Key controls use the available body height; the shared body scrolls the rest.
-    // A manually resized height still takes precedence below.
-    let panel = if d.redesign.compact.is_some() { panel } else { panel.body_rows(16.0) };
-    // A width or body height the user dragged the card to replaces that default; each axis stays
-    // automatic until the user drags it (review of #13422).
-    let (chosen_width, chosen_height) = (SIZE.width(ctx), SIZE.height(ctx));
+    let ctx = ui.ctx().clone();
+    forget_refused_add(app, &mut d);
+    d.sort = ctx.data_mut(|m| m.get_persisted(sort_id())).unwrap_or_default();
+    let sort = d.sort;
+    // Each cell owns fresh Enter from raw events. The panel itself must not submit on
+    // Enter in the filter or with unrelated focus (the legacy editor left those alone), but
+    // the filter, rename and comment fields still see Enter first to give up focus.
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let t = solidcraft_theme::Tokens::get();
-    let default_width = (t.form_card_width * 3.0).max(d.redesign.header_width + t.space_12 * 2.0 + t.space_16);
-    let width = chosen_width.map_or(default_width, |w| w.max(crate::frame::DIALOG_MIN_W));
-    let panel = panel.body_height(chosen_height);
-    let panel = panel.width(width.min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
     let all = redesign::listed(app, &mut d);
-    let mut outcome = (false, ui_kit::Action::None);
     let live = app.preferences.parameters_apply_live;
     let mut live_choice = live;
     let held_status = if live { None } else { held_status(held(&d, &all).len()) };
-    let mut resize = crate::card_resize::Resize::None;
     d.previewing = false;
-    panel.window(ctx).show(ctx, |ui| {
-        outcome = panel.feature_with_left(
-            ui,
-            ui_kit::FeatureOptions {
-                icon: solidcraft_engine::find_command("parameters.change").map_or("", |c| c.icon),
-                title,
-                drag_key: "PARAMETERS",
-                moved,
-                docked,
-                apply_label: (!live).then_some("Apply"),
-            },
-            false,
-            !all.iter().any(|r| r.error.is_some()),
-            |ui| {
-                redesign::toolbar(app, ui, &mut d, &all);
-                if let Some(error) = d.banner() {
-                    ui_kit::text(ui, error, ui_kit::Text::Error("parameters_error"));
-                }
-                let filter = d.filter.to_ascii_lowercase();
-                let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
-                // One Name-column floor for every table in this dialog so Favorites, User and
-                // Model sections stay lined up when only some lists hold a long name (#8551 review).
-                let name_floor = visible
-                    .iter()
-                    .map(|r| ui_kit::ContentWidth::name(ui, &r.name))
-                    .fold(solidcraft_theme::Tokens::get().form_label_width, f32::max)
-                    .min(solidcraft_theme::Tokens::get().form_card_width);
-                let mut sections = sections(&visible, d.sort);
-                redesign::follow_selection(app, &mut d, &mut sections);
-                table(app, ui, &mut d, &sections, name_floor, &all);
-                redesign::states(app, ui, &mut d, &all, &visible);
-                ui_kit::ComputeStatus { text: None, busy: false, applying: false }
-            },
-            |ui| apply_live_checkbox(ui, &mut live_choice, held_status.as_deref()),
-        );
-        resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
+    d.drawn = true;
+    let top = ui.cursor().top();
+    let height = ui.available_height().max(0.0);
+    let body_height = (height - t.form_footer_height - ui.spacing().item_spacing.y).max(0.0);
+    // A reset asked for while drawing (a view switch, a parameter chosen in a Used by list) is
+    // kept for the next frame's body; this frame's is used up here.
+    let reset = reset_this_pass(&ctx, &mut d.reset_scroll, &mut d.reset_pass);
+    panel_body(ui, "sc_params_body", reset, body_height, |ui| {
+        redesign::toolbar(app, ui, &mut d, &all);
+        if let Some(error) = d.banner() {
+            ui_kit::text(ui, error, ui_kit::Text::Error("parameters_error"));
+        }
+        let filter = d.filter.to_ascii_lowercase();
+        let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
+        // One Name-column floor for every table in this dialog so Favorites, User and
+        // Model sections stay lined up when only some lists hold a long name (#8551 review).
+        let name_floor = visible.iter().map(|r| ui_kit::ContentWidth::name(ui, &r.name)).fold(t.form_label_width, f32::max).min(t.form_card_width);
+        let mut sections = sections(&visible, d.sort);
+        redesign::follow_selection(app, &mut d, &mut sections);
+        table(app, ui, &mut d, &sections, name_floor, &all);
+        redesign::states(app, ui, &mut d, &all, &visible);
     });
+    let valid = !all.iter().any(|r| r.error.is_some());
+    let footer = ui_kit::Footer { apply: (!live).then_some("Apply"), ..Default::default() };
+    let action = ui_kit::footer_with_left(ui, "OK", "Cancel", valid, footer, |ui| apply_live_checkbox(ui, &mut live_choice, held_status.as_deref()));
+    crate::panel_runtime::report_content_extent(ui, top, height, true);
     if live_choice != live {
         app.preferences.parameters_apply_live = live_choice;
         if live_choice {
             apply_held(app, &mut d, &all);
         }
     }
-    SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
-    redesign::confirm_demote(app, ctx, &mut d, &all);
+    redesign::confirm_demote(app, &ctx, &mut d, &all);
     // Held edits (#9279) are set by Apply and OK; Cancel, the close button and Escape drop them.
     // Cancel and Escape also put back what was applied live (#15377); the close button keeps it,
     // as closing the window the usual way never loses an edit.
-    let (closed, action) = outcome;
     let applied = live || !matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) || apply_held(app, &mut d, &all);
     let cancelled = action == ui_kit::Action::Cancel && revert_applied(app, &mut d);
-    let close = closed || cancelled || (action == ui_kit::Action::Ok && applied);
-    // Each cell owns fresh Enter from raw events. The panel itself must not submit on
-    // Enter in the filter or with unrelated focus (the legacy editor left those alone), but
-    // the filter, rename and comment fields still see Enter first to give up focus.
-    if let Some(at) = crate::scenario::handle_at("dialog:close") {
-        crate::scenario::publish_handle("params:close", at);
-    }
-    if let Some(rect) = crate::scenario::rect_of("dialog:header") {
-        crate::scenario::publish_handle("params:title", rect.center());
-    }
+    let close = cancelled || (action == ui_kit::Action::Ok && applied);
     if d.sort != sort {
         let chosen = d.sort;
         ctx.data_mut(|m| m.insert_persisted(sort_id(), chosen));
@@ -547,19 +546,45 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.preview = None;
     }
     if close {
-        d.forget_grids(ctx);
+        d.forget_grids(&ctx);
     } else {
         app.params = Some(d);
     }
+}
+
+/// Whether a panel body scrolls back to its top in this pass. The panel host may draw a body more
+/// than once in a pass (a measuring draw, then the shown one) and right after opening, so a reset
+/// asked for (`pending`) holds for the pass that takes it and the next one.
+pub(crate) fn reset_this_pass(ctx: &egui::Context, pending: &mut bool, pass: &mut Option<u64>) -> bool {
+    let now = ctx.cumulative_pass_nr();
+    if std::mem::take(pending) {
+        *pass = Some(now);
+    }
+    pass.is_some_and(|taken| now <= taken + 1)
+}
+
+/// The scrolling body of a table panel (Parameters, Configurations), `height` tall, with the
+/// form's inset. It starts at its top when `reset`. It publishes what a feature card's body does
+/// (`dialog:body:viewport`, `dialog:body:scroll_y`, `dialog:body:content_height`), so scenarios
+/// find it the same way.
+pub(crate) fn panel_body(ui: &mut egui::Ui, salt: &str, reset: bool, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let t = solidcraft_theme::Tokens::get();
+    // `id_salt` wraps what it is given in an `IdSalt`, so the reset stores under that same id.
+    if reset {
+        egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(salt)));
+    }
+    let scroll = egui::ScrollArea::vertical().id_salt(salt).max_height(height).min_scrolled_height(0.0).auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin::same(t.space_12 as i8)).show(ui, add);
+    });
+    crate::scenario::publish_rect("dialog:body:viewport", scroll.inner_rect);
+    crate::scenario::publish_count("dialog:body:scroll_y", f64::from(scroll.state.clamped_offset().y));
+    crate::scenario::publish_count("dialog:body:content_height", f64::from(scroll.content_size.y));
 }
 
 /// Where the chosen order is kept across dialog openings.
 fn sort_id() -> egui::Id {
     egui::Id::unique("sc_params_sort")
 }
-
-/// Where the card's dragged width and body height are kept, and the names its edges publish.
-const SIZE: crate::card_resize::CardSize = crate::card_resize::CardSize { width: "sc_params_width", height: "sc_params_height", handle: "params" };
 
 /// Where the column widths the user dragged are kept, shared by every section's table.
 fn columns_id() -> egui::Id {
@@ -1887,10 +1912,7 @@ mod tests {
     #[test]
     fn params_redesign_narrow_key_section_scrolls_to_its_last_control_above_the_footer() {
         let mut h = redesign_model();
-        h.ctx.data_mut(|d| {
-            d.insert_persisted(egui::Id::unique("sc_params_width"), 520.0_f32);
-            d.insert_persisted(egui::Id::unique("sc_params_height"), 360.0_f32);
-        });
+        crate::panel_runtime::set_panel_size(&mut h.app, "parameters", 520.0, 420.0).unwrap();
         for index in 0..12 {
             let name = format!("key_{index}");
             h.app.run("parameters.add", json!({"name":name,"expression":"5 mm"})).unwrap();
@@ -2278,7 +2300,7 @@ mod tests {
         h.app.run("parameters.change", json!({"name":"width","expression":"12 mm"})).unwrap();
         h.app.run("edit.undo", json!({})).unwrap();
         h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into() }];
-        h.step(&json!({"click":{"handle":"params:title"}})).unwrap();
+        h.step(&json!({"click":{"handle":"parameters:title"}})).unwrap();
         assert!(!h.app.session.undo.is_empty() && !h.app.session.redo.is_empty());
         let before = escape_state(&h);
         escape_closed(&mut h, &before, "10 mm");
@@ -2507,7 +2529,7 @@ mod tests {
 
         reopen(&mut h);
         hold(&mut h, "w", "40 mm");
-        h.step(&json!({"click":{"handle":"params:close"}})).unwrap();
+        h.step(&json!({"click":{"handle":"parameters:close"}})).unwrap();
         assert!(h.app.params.is_none());
         assert_eq!(expression(&h, "w"), "40 mm", "the close button only closes, keeping live edits");
     }
@@ -3698,10 +3720,10 @@ mod tests {
             }
             h.step(&json!({"start": "parameters.change"})).unwrap();
             h.frames(6);
-            let bounds = || crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            let bounds = || crate::scenario::rect_of("parameters:title").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
             let before = bounds();
-            let title = crate::scenario::handle_at("dialog:title").unwrap();
-            h.step(&json!({"drag": [{"handle": "dialog:title"}, [title.x - 90.0, title.y + 120.0]]})).unwrap();
+            let title = crate::scenario::handle_at("parameters:title").unwrap();
+            h.step(&json!({"drag": [{"handle": "parameters:title"}, [title.x - 90.0, title.y + 120.0]]})).unwrap();
             h.frames(6);
             let moved = bounds();
             assert!((moved.top() - before.top() - 120.0).abs() < 2.0, "{layout}: the header moved: {before:?} -> {moved:?}");

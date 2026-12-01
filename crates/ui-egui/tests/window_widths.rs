@@ -18,41 +18,15 @@ fn window_widths(h: &Harness) -> Vec<(egui::Id, f32)> {
     })
 }
 
-fn kit_table_limit(h: &Harness, id: egui::Id) -> Option<f32> {
+fn kit_table_limit(id: egui::Id) -> Option<f32> {
     // The accepted Preferences board has a page list and one control/preview pair at 880 pt.
     if id == egui::Id::unique("sc_prefs") {
         return Some(solidcraft_theme::Tokens::get().form_card_width * 10.0 / 3.0);
-    }
-    if id == egui::Id::unique("sc_params_dialog") {
-        use solidcraft_ui_egui::ui_kit::{PageSwitch, icon_label_width};
-        let t = solidcraft_theme::Tokens::get();
-        let ui = egui::Ui::new(h.ctx.clone(), egui::Id::unique("parameter_width_probe"), egui::UiBuilder::new().max_rect(h.ctx.content_rect()));
-        let labels = [solidcraft_ui_egui::tr!("parameters.redesign.named"), solidcraft_ui_egui::tr!("parameters.redesign.dimensions")];
-        let counts = ["params:named:count", "params:dimensions:count"].map(|key| solidcraft_ui_egui::scenario::count_of(key).unwrap() as usize);
-        let navigation = PageSwitch::new("parameter_width_probe", &labels).counts(&counts).width(&ui);
-        let transfers: f32 = ["parameters.redesign.import", "parameters.redesign.export_csv", "parameters.redesign.export_json"]
-            .into_iter()
-            .map(|key| {
-                icon_label_width(
-                    &ui,
-                    solidcraft_ui_text::tr_by_id(key),
-                    Some(if key.ends_with("import") { "import_tray" } else { "export_tray" }),
-                    false,
-                )
-            })
-            .sum();
-        // Named/Dimensions adds counted navigation to the labelled transfer actions, overflow
-        // button and 200-point search field. Bound the card by that intrinsic content plus its
-        // six header gaps and card insets, rather than the old three-card cap or a larger constant.
-        let search = t.space_24 * 8.0 + t.space_8;
-        let header = navigation + transfers + t.form_close_size + search + t.space_6 * 6.0;
-        return Some((t.form_card_width * 3.0).max(header + t.space_12 * 2.0 + t.space_16));
     }
     [
         egui::Id::unique("sc_bom"),
         egui::Id::unique("sc_gesture_editor"),
         egui::Id::unique("sc_material_card_review"),
-        egui::Id::unique(("sc_dialog", "CONFIGURATIONS")),
         egui::Id::unique(("sc_dialog", "MOTION STUDY")),
         egui::Id::unique(("sc_dialog", "EDIT MOTION STUDY")),
     ]
@@ -60,8 +34,10 @@ fn kit_table_limit(h: &Harness, id: egui::Id) -> Option<f32> {
     .then(|| solidcraft_theme::Tokens::get().form_card_width * 3.0)
 }
 
+/// The Parameters panel's toolbar fits its body: each control inside, none overlapping the one
+/// before it. The panel host keeps the panel itself inside the window.
 fn assert_parameter_header_fits(h: &Harness) {
-    let card = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).unwrap();
+    let card = solidcraft_ui_egui::scenario::rect_of("dialog:body:viewport").unwrap();
     assert!(h.ctx.content_rect().contains_rect(card), "Parameters stays inside the window: {card:?}");
     let mut previous_right = card.left();
     for key in [
@@ -130,7 +106,7 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
         h.frames(4);
         for (layer, w) in window_widths(&h) {
             // Floating windows a command opened (Parameters…) have their own limit.
-            let limit = kit_table_limit(&h, layer).unwrap_or(if h.app.dialog.is_some() {
+            let limit = kit_table_limit(layer).unwrap_or(if h.app.dialog.is_some() {
                 DIALOG_MAX_W
             } else {
                 solidcraft_theme::Tokens::get().form_card_width * 3.0
@@ -138,9 +114,9 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
             if w > limit + slack {
                 bad.push(format!("{} ({layer:?}): {w} px", spec.id));
             }
-            if layer == egui::Id::unique("sc_params_dialog") {
-                assert_parameter_header_fits(&h);
-            }
+        }
+        if h.app.params.is_some() {
+            assert_parameter_header_fits(&h);
         }
         // The docked dialog shrinks to its content: most dialogs stay well under the maximum.
         if let Some(rect) = solidcraft_ui_egui::scenario::rect_of("dialog:outer").filter(|_| h.app.dialog.is_some()) {
@@ -151,6 +127,7 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
         }
         h.app.dialog = None;
         h.app.params = None;
+        h.app.config_table = None;
         h.app.design_properties = None;
         h.app.sketch_report = None;
         h.app.design_report = None;
@@ -197,10 +174,8 @@ fn floating_windows_stay_within_limits() {
     // Keyboard Shortcuts is a page of Preferences (one window, #36).
     assert!(ws.len() >= 3, "windows on screen: {ws:?}");
     for (layer, w) in ws {
-        let limit = kit_table_limit(&h, layer).unwrap_or(solidcraft_theme::Tokens::get().form_card_width * 3.0);
+        let limit = kit_table_limit(layer).unwrap_or(solidcraft_theme::Tokens::get().form_card_width * 3.0);
         assert!(w <= limit + 4.0, "{layer:?} is {w} px wide");
-        if layer == egui::Id::unique("sc_params_dialog") {
-            assert_parameter_header_fits(&h);
-        }
     }
+    assert_parameter_header_fits(&h);
 }

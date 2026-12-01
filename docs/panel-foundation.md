@@ -2,9 +2,10 @@
 
 The public contracts are `solidcraft_engine::panels` and
 `solidcraft_ui_egui::panel_runtime`. The shared host presents Browser, History,
-Assistant, Sketch Options, Bill of Materials, the Parts library and the Render Scene
-Browser, Library, Inspector and Shots. Feature editors remain draggable cards and Assistant retains
-its own native window. Synthetic controllers exercise the host contract in tests.
+Assistant, Sketch Options, Bill of Materials, the Parts library, Parameters and the Render Scene
+Browser, Library, Inspector and Shots. Parameters opens floating, keeps its Apply, Cancel and OK
+footer, and can dock, float or open in its own window like the others. Feature editors remain
+draggable cards and Assistant retains its own native window. Synthetic controllers exercise the host contract in tests.
 
 ## Production content integration
 

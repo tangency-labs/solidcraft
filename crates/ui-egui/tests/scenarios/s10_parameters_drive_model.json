@@ -119,7 +119,7 @@
   "click": {"handle": "dialog:Filter"}
  },
  {
-  "click": {"handle": "params:close"}
+  "click": {"handle": "parameters:close"}
  },
  {
   "expect": {

@@ -22,6 +22,8 @@ pub(crate) use production::refresh_production;
 pub(crate) use production::register_content_focus;
 pub(crate) use production::report_content_composer_height;
 pub(crate) use production::report_content_extent;
+#[cfg(test)]
+pub(crate) use production::set_panel_size;
 pub(crate) use production::shared_content_composer_height;
 pub(crate) use production::shared_content_measurement;
 #[cfg(test)]

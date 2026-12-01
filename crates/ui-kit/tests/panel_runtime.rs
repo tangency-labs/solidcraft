@@ -345,6 +345,7 @@ fn open_in_zone(instance: &str, section_name: &str, zone: Zone, index: usize) ->
             host: HostId::new(format!("host-{instance}")).unwrap(),
             origin: Point { x: 80.0, y: 80.0 },
             return_to: DockReturn {
+                floating: None,
                 zone: Zone::Right,
                 index: 0,
                 size: Size { width: 280.0, height: 240.0 },
@@ -522,6 +523,7 @@ fn native_popout_and_headless_capability_handling() {
                     host: HostId::new("popout-host").unwrap(),
                     origin: Point { x: 80.0, y: 80.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Right,
                         index: 0,
                         size: Size { width: 320.0, height: 280.0 },

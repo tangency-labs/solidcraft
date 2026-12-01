@@ -1619,49 +1619,67 @@ fn apply(
             let SectionLocation::Window { return_to, .. } = section.location else {
                 return Err(error(Rule::Placement, "not a native section"));
             };
-            if let Some(join) = &return_to.join
-                && let Some(target) = layout.sections.iter_mut().find(|s| {
-                    s.id == join.section
-                        && s.location.zone() == return_to.zone
-                        && return_to.column.as_ref().is_none_or(|column| s.column.as_ref() == Some(column))
-                })
-            {
-                if target.tabs.len().saturating_add(section.tabs.len()) > MAX_TABS {
-                    return Err(error(Rule::CollectionLimit, "native return tab capacity"));
+            // A panel that floated before it went to its own window floats again where it was.
+            if let Some(origin) = return_to.floating {
+                section.location = SectionLocation::Floating { origin };
+                section.size = return_to.size;
+                section.collapsed = return_to.collapsed;
+                section.column = None;
+                if let Some(id) = return_to.section {
+                    section.id = if layout.section(&id).is_ok() { next_section_id_with_reservations(layout, reservations.sections)? } else { id };
                 }
-                let index = join.index.min(target.tabs.len());
-                drop(target.tabs.splice(index..index, section.tabs));
-                let members = target.tabs.clone();
-                normalize_fixed_bottom_rows(layout, registry)?;
-                for instance in members {
-                    remember(layout, &instance)?;
-                }
-                prune_columns(layout);
-                return Ok(());
-            }
-            section.location = SectionLocation::Dock { zone: return_to.zone };
-            section.size = return_to.size;
-            section.collapsed = return_to.collapsed;
-            section.weight = return_to.weight;
-            section.preferred_extent = return_to.preferred_extent;
-            section.extent_priority = return_to.extent_priority;
-            section.column = if return_to.zone.side() {
-                let column = match return_to.column {
-                    Some(column) => column,
-                    None => next_column_id_with_reservations(layout, reservations.columns)?,
-                };
-                Some(restore_column(layout, column, return_to.zone, return_to.column_index, return_to.column_width.unwrap_or(return_to.size.width))?)
+                layout.sections.insert(return_to.index.min(layout.sections.len()), section);
             } else {
-                None
-            };
-            if let Some(id) = return_to.section {
-                section.id = if layout.section(&id).is_ok() { next_section_id_with_reservations(layout, reservations.sections)? } else { id };
+                if let Some(join) = &return_to.join
+                    && let Some(target) = layout.sections.iter_mut().find(|s| {
+                        s.id == join.section
+                            && s.location.zone() == return_to.zone
+                            && return_to.column.as_ref().is_none_or(|column| s.column.as_ref() == Some(column))
+                    })
+                {
+                    if target.tabs.len().saturating_add(section.tabs.len()) > MAX_TABS {
+                        return Err(error(Rule::CollectionLimit, "native return tab capacity"));
+                    }
+                    let index = join.index.min(target.tabs.len());
+                    drop(target.tabs.splice(index..index, section.tabs));
+                    let members = target.tabs.clone();
+                    normalize_fixed_bottom_rows(layout, registry)?;
+                    for instance in members {
+                        remember(layout, &instance)?;
+                    }
+                    prune_columns(layout);
+                    return Ok(());
+                }
+                section.location = SectionLocation::Dock { zone: return_to.zone };
+                section.size = return_to.size;
+                section.collapsed = return_to.collapsed;
+                section.weight = return_to.weight;
+                section.preferred_extent = return_to.preferred_extent;
+                section.extent_priority = return_to.extent_priority;
+                section.column = if return_to.zone.side() {
+                    let column = match return_to.column {
+                        Some(column) => column,
+                        None => next_column_id_with_reservations(layout, reservations.columns)?,
+                    };
+                    Some(restore_column(
+                        layout,
+                        column,
+                        return_to.zone,
+                        return_to.column_index,
+                        return_to.column_width.unwrap_or(return_to.size.width),
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(id) = return_to.section {
+                    section.id = if layout.section(&id).is_ok() { next_section_id_with_reservations(layout, reservations.sections)? } else { id };
+                }
+                let index = match &section.column {
+                    Some(column) => column_insert_index(layout, column, return_to.index)?,
+                    None => return_to.index.min(layout.sections.len()),
+                };
+                layout.sections.insert(index, section);
             }
-            let index = match &section.column {
-                Some(column) => column_insert_index(layout, column, return_to.index)?,
-                None => return_to.index.min(layout.sections.len()),
-            };
-            layout.sections.insert(index, section);
         }
     }
     if changes_placement {

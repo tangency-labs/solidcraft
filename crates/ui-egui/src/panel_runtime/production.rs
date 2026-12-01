@@ -35,6 +35,8 @@ enum Product {
     DrawingInspector,
     Timeline2d,
     PartsLibrary,
+    Parameters,
+    Configurations,
 }
 impl Product {
     const ALL: &[Self] = &[
@@ -51,6 +53,8 @@ impl Product {
         Self::DrawingInspector,
         Self::Timeline2d,
         Self::PartsLibrary,
+        Self::Parameters,
+        Self::Configurations,
     ];
     const NEW_RENDER: [Self; 3] = [Self::RenderLibrary, Self::RenderInspector, Self::RenderShots];
 
@@ -74,6 +78,8 @@ impl Product {
             Self::DrawingInspector => 10,
             Self::Timeline2d => 11,
             Self::PartsLibrary => 12,
+            Self::Parameters => 13,
+            Self::Configurations => 14,
         }
     }
     fn visible(self, app: &crate::SolveApp) -> bool {
@@ -91,6 +97,8 @@ impl Product {
             Self::DrawingSheets => crate::drawing_workspace::sheets_visible(app),
             Self::DrawingInspector => crate::drawing_workspace::inspector_visible(app),
             Self::PartsLibrary => app.preferences.library_open,
+            Self::Parameters => crate::params_dialog::shown(app),
+            Self::Configurations => crate::dialogs_motion::configurations_panel::shown(app),
         }
     }
     fn set_visible(self, app: &mut crate::SolveApp, open: bool) {
@@ -110,6 +118,8 @@ impl Product {
             Self::DrawingInspector => {}
             Self::Bom if !open => app.bom = None,
             Self::PartsLibrary => app.preferences.library_open = open,
+            Self::Parameters => crate::params_dialog::set_shown(app, open),
+            Self::Configurations => crate::dialogs_motion::configurations_panel::set_shown(app, open),
             Self::Bom | Self::SketchOptions => {}
         }
     }
@@ -129,6 +139,8 @@ impl Product {
             Self::DrawingInspector => "drawing-inspector",
             Self::Timeline2d => "timeline-2d",
             Self::PartsLibrary => "parts-library",
+            Self::Parameters => "parameters",
+            Self::Configurations => "configurations",
         }
     }
     fn kind(self) -> &'static str {
@@ -146,6 +158,8 @@ impl Product {
             Self::DrawingInspector => "solidcraft.drawing_inspector",
             Self::Timeline2d => "solidcraft.timeline_2d",
             Self::PartsLibrary => "solidcraft.parts_library",
+            Self::Parameters => "solidcraft.parameters",
+            Self::Configurations => "solidcraft.configurations",
         }
     }
     fn title_key(self) -> &'static str {
@@ -162,6 +176,8 @@ impl Product {
             Self::DrawingSheets => "ui.drawing_sheets.title",
             Self::DrawingInspector => "ui.drawing_sheets.settings",
             Self::PartsLibrary => "parts_library.title",
+            Self::Parameters => "ui.parameters",
+            Self::Configurations => "ui.configurations_panel",
         }
     }
     fn icon(self) -> &'static str {
@@ -171,6 +187,8 @@ impl Product {
             Self::DrawingSheets => "ws_drawing",
             Self::DrawingInspector => "settings",
             Self::PartsLibrary => "folder",
+            Self::Parameters => "params",
+            Self::Configurations => "configuration_table",
             _ => "list",
         }
     }
@@ -198,6 +216,7 @@ impl Product {
             }
             Self::DrawingInspector => crate::drawing_workspace::inspector_visible(app),
             Self::PartsLibrary => !render && !crate::render_ui::focused(app),
+            Self::Parameters | Self::Configurations => true,
         }
     }
     fn default_zone(self, placement: &crate::prefs::Prefs) -> Zone {
@@ -208,6 +227,8 @@ impl Product {
             Self::RenderShots | Self::Timeline2d => Zone::Bottom,
             Self::RenderInspector if placement.render_inspector_side != "left" => Zone::Right,
             Self::SketchOptions | Self::Bom => Zone::Right,
+            // The table needs more width than a side column has.
+            Self::Parameters | Self::Configurations => Zone::Floating,
             Self::DrawingInspector if placement.drawing_panel_side != "left" => Zone::Right,
             _ => Zone::Left,
         }
@@ -265,7 +286,7 @@ impl Product {
                 ("choose-folder", "parts_library.choose_another", "folder"),
                 ("design-folder", "parts_library.design_folder", "open"),
             ],
-            Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector => Vec::new(),
+            Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector | Self::Parameters | Self::Configurations => Vec::new(),
         };
         entries.into_iter().map(|(id, key, icon)| HeaderActionSpec { id: ControlId(id.into()), label_key: key.into(), icon: icon.into() }).collect()
     }
@@ -428,7 +449,7 @@ impl Product {
                     })
                     .collect()
             }
-            Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector => Vec::new(),
+            Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector | Self::Parameters | Self::Configurations => Vec::new(),
         };
         presentation
     }
@@ -454,7 +475,7 @@ impl PanelVisibilitySnapshot {
 
     pub(crate) fn restore(self, app: &mut crate::SolveApp) {
         for (product, visible) in Product::ALL.iter().copied().zip(self.0) {
-            if !matches!(product, Product::Bom | Product::SketchOptions | Product::RenderLibrary) {
+            if !matches!(product, Product::Bom | Product::SketchOptions | Product::RenderLibrary | Product::Parameters | Product::Configurations) {
                 product.set_visible(app, visible);
             }
         }
@@ -745,7 +766,12 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
             }
             Product::Browser => crate::browser::menu_action(app, &action.action.0).map_err(|reason| error(Rule::Availability, reason))?,
             Product::PartsLibrary => crate::parts_library::header_action(app, &action.action.0),
-            Product::RenderShots | Product::SketchOptions | Product::Bom | Product::DrawingInspector => {}
+            Product::RenderShots
+            | Product::SketchOptions
+            | Product::Bom
+            | Product::DrawingInspector
+            | Product::Parameters
+            | Product::Configurations => {}
         }
     }
     Ok(())
@@ -915,7 +941,15 @@ pub(crate) fn sync_production_visibility(app: &mut crate::SolveApp) -> PanelResu
         let instance = layout.instance(&id).ok();
         if instance.is_none()
             && (Product::NEW_RENDER.contains(&product)
-                || matches!(product, Product::DrawingSheets | Product::DrawingInspector | Product::Timeline2d | Product::PartsLibrary))
+                || matches!(
+                    product,
+                    Product::DrawingSheets
+                        | Product::DrawingInspector
+                        | Product::Timeline2d
+                        | Product::PartsLibrary
+                        | Product::Parameters
+                        | Product::Configurations
+                ))
             && visible
             && product.available(app)
             && adding.is_none()
@@ -949,7 +983,14 @@ pub(crate) fn sync_production_visibility(app: &mut crate::SolveApp) -> PanelResu
                     })
                 })
                 .flatten();
-            let destination = if let Some(anchor) = outer {
+            let destination = if zone == Zone::Floating {
+                Destination::NewSection {
+                    section,
+                    index: layout.sections.len(),
+                    location: SectionLocation::Floating { origin: floating_origin(addition.map(|(_, capacity)| capacity), size) },
+                    size,
+                }
+            } else if let Some(anchor) = outer {
                 Destination::Relative {
                     section: anchor.id.clone(),
                     placement: RelativePlacement::BeforeColumn,
@@ -1257,6 +1298,28 @@ pub(crate) fn set_timeline_tall(app: &mut crate::SolveApp, tall: bool) -> PanelR
         .map(drop)
 }
 
+/// Give an open panel a size, as dragging its edges does (for tests of a narrow or short panel).
+#[cfg(test)]
+pub(crate) fn set_panel_size(app: &mut crate::SolveApp, instance: &str, width: f32, height: f32) -> PanelResult<()> {
+    let integration = app.panel_runtime.as_ref().ok_or_else(|| error(Rule::Lifecycle, "application panel runtime unavailable"))?;
+    let section = integration.runtime().layout().layout().containing(&InstanceId::new(instance)?)?.id.clone();
+    app.dispatch_panel_layout(LayoutAction::Apply {
+        expected_revision: None,
+        mutations: vec![Mutation::SetSize { section, size: Size { width, height } }],
+    })
+    .map(drop)
+}
+
+/// Where a panel that opens floating first appears: centred across the panel area, a little below
+/// its top. Allocation keeps it inside the area; without one yet, a fixed place near the top left.
+fn floating_origin(capacity: Option<LogicalRect>, size: Size) -> Point {
+    let step = solidcraft_theme::Tokens::get().space_24;
+    match capacity {
+        Some(area) => Point { x: area.origin.x + ((area.size.width - size.width) / 2.0).max(step), y: area.origin.y + step * 2.0 },
+        None => Point { x: step * 4.0, y: step * 4.0 },
+    }
+}
+
 fn registry() -> PanelResult<PanelRegistry> {
     use crate::timeline_2d::canvas::{DOCK_TOTAL_HEIGHT, MIN_DOCK_HEIGHT};
     let mut registry = PanelRegistry::default();
@@ -1296,6 +1359,7 @@ fn registry() -> PanelResult<PanelRegistry> {
                     Product::RenderLibrary => 180.0,
                     Product::Bom => 200.0,
                     Product::PartsLibrary => 180.0,
+                    Product::Parameters | Product::Configurations => 240.0,
                     Product::SketchOptions => 150.0,
                     Product::RenderInspector => 160.0,
                     Product::Assistant => 120.0,
@@ -1305,11 +1369,20 @@ fn registry() -> PanelResult<PanelRegistry> {
                 },
             },
             default_size: Size {
-                width: if product == Product::PartsLibrary { crate::parts_library::CARD_WIDTH } else { crate::prefs::DEFAULT_BROWSER_WIDTH },
+                width: match product {
+                    Product::PartsLibrary => crate::parts_library::CARD_WIDTH,
+                    Product::Parameters => crate::params_dialog::PANEL_WIDTH,
+                    Product::Configurations => crate::dialogs_motion::configurations_panel::PANEL_WIDTH,
+                    _ => crate::prefs::DEFAULT_BROWSER_WIDTH,
+                },
                 height: if two_d {
                     DOCK_TOTAL_HEIGHT + chrome_2d
                 } else if history || shots {
                     bottom_height
+                } else if product == Product::Parameters {
+                    crate::params_dialog::PANEL_HEIGHT
+                } else if product == Product::Configurations {
+                    crate::dialogs_motion::configurations_panel::PANEL_HEIGHT
                 } else {
                     320.0
                 },
@@ -1320,7 +1393,10 @@ fn registry() -> PanelResult<PanelRegistry> {
             // The 2D Timeline needs the full width and its own height; a tab beside the Browser cramps it.
             features: PanelFeatures {
                 popout: !library,
-                hot_closable: assistant || bom || library || product == Product::DrawingInspector,
+                hot_closable: assistant
+                    || bom
+                    || library
+                    || matches!(product, Product::DrawingInspector | Product::Parameters | Product::Configurations),
                 closable: !sketch,
                 tabbable: !two_d,
                 collapse_keeps_bottom: two_d,
@@ -1330,7 +1406,7 @@ fn registry() -> PanelResult<PanelRegistry> {
             fixed_bottom_height: shots.then_some(bottom_height),
             bottom_always_open: history,
             header_actions: product.header_actions(),
-            text_heavy: assistant || bom || sketch,
+            text_heavy: assistant || bom || sketch || matches!(product, Product::Parameters | Product::Configurations),
         })?;
         if history {
             let strip = crate::ui_kit::history_width(false);
@@ -1377,7 +1453,8 @@ fn default_layout(app: &crate::SolveApp, placement: &crate::prefs::Prefs, worksp
         };
         let size = Size { width, height: spec.default_size.height };
         let section = SectionId::new(format!("panel-{}", product.id()))?;
-        let location = SectionLocation::Dock { zone };
+        let location =
+            if zone == Zone::Floating { SectionLocation::Floating { origin: floating_origin(None, size) } } else { SectionLocation::Dock { zone } };
         let column = zone.side().then(|| ColumnId(format!("panel-column-{}", product.column_owner(stacked).id())));
         if requested_open
             && let Some(column) = &column
@@ -1857,6 +1934,8 @@ impl FramePanelContent for ProductionFrame<'_> {
             Product::SketchOptions => crate::sketch_palette::shared_body(self.app, ui),
             Product::Bom => crate::bom_panel::shared_content(self.app, ui),
             Product::PartsLibrary => crate::parts_library::shared_content(self.app, ui),
+            Product::Parameters => crate::params_dialog::shared_content(self.app, ui),
+            Product::Configurations => crate::dialogs_motion::configurations_panel::shared_content(self.app, ui),
             Product::RenderLibrary => crate::render_workspace::library::shared_library(self.app, ui),
             Product::RenderInspector => crate::render_workspace::inspector_panel::shared_body(self.app, ui),
             Product::RenderShots => crate::render_workspace::shots::shared_shots(self.app, ui, context.flow, slot == ContentSlot::Inline),

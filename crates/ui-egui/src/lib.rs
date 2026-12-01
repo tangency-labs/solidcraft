@@ -39,7 +39,6 @@ pub mod browser_search;
 mod browser_search_tests;
 mod brush_3d;
 pub mod canvas;
-mod card_resize;
 pub mod cli_link;
 #[cfg(test)]
 mod colour_tokens_tests;
@@ -932,8 +931,10 @@ pub struct SolveApp {
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
-    /// The Change Parameters window, when open.
+    /// The Parameters panel, when open.
     pub params: Option<params_dialog::ParamsDialog>,
+    /// The Configurations table panel, when open.
+    pub config_table: Option<dialogs_motion::configurations_panel::ConfigTable>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
@@ -1394,6 +1395,7 @@ impl SolveApp {
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
             params: None,
+            config_table: None,
             design_properties: None,
             sketch_report: None,
             design_report: None,
@@ -3455,6 +3457,10 @@ impl SolveApp {
                 let at = self.viewport.rect.map(|rect| rect.center()).unwrap_or(egui::pos2(300.0, 200.0));
                 context_menu::open_for(self, at, context_menu::Target::Units);
             }
+            return;
+        }
+        if matches!(id, "config.table" | "config.configure") {
+            dialogs_motion::configurations_panel::open(self);
             return;
         }
         if id == "parameters.change" {
@@ -5642,6 +5648,7 @@ impl SolveApp {
         }
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
+        dialogs_motion::configurations_panel::show(self);
         design_properties::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());

@@ -2521,7 +2521,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"button:parameters.change"}})).unwrap();
         assert!(h.app.params.is_some(), "Parameters opens from the Sheet Metal tab");
         assert_eq!(h.app.ui.tab, "SHEET METAL", "and the tab stays");
-        h.step(&json!({"click":{"handle":"params:close"}})).unwrap();
+        h.step(&json!({"click":{"handle":"parameters:close"}})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.frames(2);
         assert_eq!(h.app.ui.tab, "SKETCH");
@@ -2532,10 +2532,7 @@ mod tests {
         h.step(&json!({"click":{"handle":"tab:MODEL"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click":{"handle":"button:config.table"}})).unwrap();
-        assert!(matches!(
-            h.app.dialog.as_ref().map(|d| &d.kind),
-            Some(crate::dialogs::Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }))
-        ));
+        assert!(h.app.config_table.is_some());
         assert_eq!(h.app.ui.tab, "MODEL", "Configurations opens from the Model tab without leaving it");
     }
 
@@ -2589,14 +2586,11 @@ mod tests {
         h.step(&json!({"key":"Enter"})).unwrap();
         let values = h.app.session.execute("parameters.list", &json!({})).unwrap();
         assert!(values["parameters"].as_array().unwrap().iter().any(|p| p["name"] == "width" && p["value"] == 25.0));
-        h.step(&json!({"click":{"handle":"params:close"}})).unwrap();
+        h.step(&json!({"click":{"handle":"parameters:close"}})).unwrap();
         assert!(h.app.params.is_none());
         h.step(&json!({"click":{"handle":"button:config.table"}})).unwrap();
         assert!(h.app.params.is_none());
-        assert!(matches!(
-            h.app.dialog.as_ref().map(|d| &d.kind),
-            Some(crate::dialogs::Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }))
-        ));
+        assert!(h.app.config_table.is_some());
         assert!(h.widget("Add column").is_some());
         assert!(h.widget("Add configuration").is_some());
     }

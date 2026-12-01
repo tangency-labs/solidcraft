@@ -21,10 +21,11 @@ use solidcraft_theme::Tokens;
 
 #[path = "configurations_ui.rs"]
 mod configurations_ui;
-use configurations_ui::configurations_rows;
 
 #[path = "configuration_rules_ui.rs"]
 mod configuration_rules_ui;
+#[path = "configurations_panel.rs"]
+pub mod configurations_panel;
 #[path = "dialogs_motion_plot.rs"]
 pub mod plot;
 
@@ -135,11 +136,6 @@ pub enum Mo {
         saved: Option<BTreeMap<u64, Mat>>,
         error: Option<String>,
     },
-    Configurations {
-        new_row: String,
-        error: Option<String>,
-        rule_editor: Box<configuration_rules_ui::Editor>,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -157,13 +153,12 @@ impl Mo {
             Mo::MotionStudy { study: Some(_), .. } => "EDIT MOTION STUDY",
             Mo::MotionStudy { .. } => "MOTION STUDY",
             Mo::Explode { .. } => "EXPLODED VIEW",
-            Mo::Configurations { .. } => "CONFIGURATIONS",
         }
     }
 
     /// A table that needs the wide dialog.
     pub fn wide(&self) -> bool {
-        matches!(self, Mo::Configurations { .. } | Mo::MotionStudy { .. })
+        matches!(self, Mo::MotionStudy { .. })
     }
 }
 
@@ -207,7 +202,6 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             ],
         ),
         "explode.create" => (Mo::Explode { name: n("Exploded View", "explode.list"), scale: 1.0, preview: None, saved: None, error: None }, vec![]),
-        "config.table" | "config.configure" => (Mo::Configurations { new_row: String::new(), error: None, rule_editor: Default::default() }, vec![]),
         _ => return None,
     };
     Some((Kind::Motion(mo), inputs))
@@ -684,7 +678,6 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
                 });
             }
         }
-        Mo::Configurations { new_row, error, rule_editor } => configurations_rows(app, ui, new_row, error, rule_editor),
     }
     let _ = inputs;
     enter
@@ -960,7 +953,6 @@ pub fn commands(app: &SolveApp, k: &Mo, inputs: &[SelInput]) -> Result<Vec<(Stri
         Mo::Explode { name, scale, .. } => {
             vec![("explode.create".into(), json!({"name": name, "scale": scale})), ("explode.show".into(), json!({ "view": name }))]
         }
-        Mo::Configurations { .. } => Vec::new(),
     })
 }
 
@@ -1240,11 +1232,16 @@ mod tests {
     // scrolls back up to the table above the rules.
     fn reveal_config_handle(h: &mut crate::scenario::Harness, handle: &str) {
         for _ in 0..24 {
-            let header = crate::scenario::rect_of("dialog:header").unwrap();
+            // The body's top: the panel's title bar sits above it.
+            let header = crate::scenario::rect_of("dialog:body:viewport")
+                .map(|body| egui::Rect::from_x_y_ranges(body.x_range(), body.top()..=body.top()))
+                .unwrap();
             let footer = crate::scenario::rect_of("dialog:footer").unwrap();
             let at = crate::scenario::handle_at(handle);
-            if handle.starts_with("config:activate:") && at.is_none() {
-                h.call("ui.scroll", json!({"x":header.left()+Tokens::get().space_6,"y":(header.bottom()+footer.top())*0.5,"delta":160.0}));
+            if at.is_none() {
+                // An activate button is in the table above; anything else is further down.
+                let delta = if handle.starts_with("config:activate:") { 160.0 } else { -160.0 };
+                h.call("ui.scroll", json!({"x":header.left()+Tokens::get().space_6,"y":(header.bottom()+footer.top())*0.5,"delta":delta}));
                 h.frames(6);
                 continue;
             }
@@ -1261,7 +1258,7 @@ mod tests {
         panic!(
             "could not reveal {handle}: {:?}, header {:?}, footer {:?}",
             crate::scenario::handle_at(handle),
-            crate::scenario::rect_of("dialog:header"),
+            crate::scenario::rect_of("dialog:body:viewport"),
             crate::scenario::rect_of("dialog:footer")
         );
     }

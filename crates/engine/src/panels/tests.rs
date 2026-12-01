@@ -645,6 +645,7 @@ fn floating_rect_cannot_reparent_a_dock_or_bypass_native_close() {
                     host: host.clone(),
                     origin: Point { x: 0.0, y: 0.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Left,
                         index: 1,
                         size: size(280.0, 240.0),
@@ -831,6 +832,7 @@ fn native_capabilities_and_close_redock_are_atomic() {
             host: HostId::new("native-host").unwrap(),
             origin: Point { x: 0.0, y: 0.0 },
             return_to: DockReturn {
+                floating: None,
                 zone: Zone::Left,
                 index: 0,
                 size: size(280.0, 240.0),
@@ -1146,6 +1148,7 @@ fn native_close_returns_to_a_stable_tab_group_without_stealing_activation() {
                     host: HostId::new("native-host").unwrap(),
                     origin: Point { x: 0.0, y: 0.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Left,
                         index: 0,
                         size: size(280.0, 240.0),
@@ -1391,6 +1394,7 @@ fn complete_layout_wire_contract_checks_native_capacity_and_destroyed_identity_r
         host: HostId::new("native").unwrap(),
         origin: Point { x: 0.0, y: 0.0 },
         return_to: DockReturn {
+            floating: None,
             zone: Zone::Left,
             index: 0,
             size: size(280.0, 240.0),
@@ -1620,6 +1624,7 @@ fn arrangement_comparison_preserves_closed_placement_and_native_return_relations
         host: HostId::new("remembered-host").unwrap(),
         origin: Point { x: 40.0, y: 50.0 },
         return_to: DockReturn {
+            floating: None,
             zone: Zone::Left,
             index: 0,
             size: closed.memory.size,
@@ -1973,6 +1978,7 @@ fn thickness_only_refuses_free_native_and_nondock_targets_without_layout_or_stor
                             host: HostId::new("thickness-native").unwrap(),
                             origin: Point { x: 0.0, y: 0.0 },
                             return_to: DockReturn {
+                                floating: None,
                                 zone: Zone::Left,
                                 index: 0,
                                 size: size(280.0, 240.0),
@@ -4297,6 +4303,7 @@ fn native_redock_preserves_original_section_column_width_and_proportion() {
                     host: HostId::new("host").unwrap(),
                     origin: Point { x: 10.0, y: 10.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Left,
                         index: 0,
                         size: original.size,
@@ -5104,6 +5111,35 @@ fn missing_v1_native_return_weights_use_saved_extent_for_live_closed_and_redocke
     assert_eq!(service.layout().section(&section("sibling")).unwrap().weight, 240.0);
 }
 
+/// A panel that floated before it went to its own window floats again where it was when that
+/// window closes, at the size it had, instead of docking (Parameters, Configurations).
+#[test]
+fn a_native_window_returns_a_floating_panel_to_its_floating_place() {
+    use serde_json::json;
+    let registry = synthetic_registry().unwrap();
+    let dock = json!({"type":"dock","zone":"left"});
+    let native_location = json!({"type":"window","host":"host","origin":{"x":2400,"y":30},"return_to":{
+        "zone":"left","section":"returned","index":1,"size":{"width":420,"height":360},"collapsed":false,
+        "floating":{"x":300,"y":120}}});
+    let mut raw: serde_json::Value = serde_json::from_slice(FIXTURE_LAYOUT_V1).unwrap();
+    raw["layout"]["instances"] = json!([
+        legacy_instance_wire("sibling", "fixture.log", "sibling", dock.clone(), size(280.0, 240.0), 0, true),
+        legacy_instance_wire("native", "fixture.log", "native", native_location.clone(), size(420.0, 360.0), 1, true)
+    ]);
+    raw["layout"]["sections"] = json!([
+        legacy_section_wire("sibling", "sibling", dock, size(280.0, 240.0)),
+        legacy_section_wire("native", "native", native_location, size(420.0, 360.0))
+    ]);
+    raw["section_order"] = json!(["sibling", "native"]);
+    let loaded = decode(&serde_json::to_vec(&raw).unwrap(), &registry, &persistence_fallback()).unwrap();
+    let mut service = LayoutService::new(registry, loaded.envelope.layout, HostCapabilities::default()).unwrap();
+    service.dispatch(transaction(vec![Mutation::NativeClose { host: HostId::new("host").unwrap() }])).unwrap();
+    let returned = service.layout().section(&section("returned")).unwrap();
+    assert_eq!(returned.location, SectionLocation::Floating { origin: Point { x: 300.0, y: 120.0 } });
+    assert_eq!((returned.size.width, returned.size.height), (420.0, 360.0));
+    assert_eq!(returned.column, None, "a floating panel takes no dock column");
+}
+
 #[test]
 fn unchanged_snapshot_refresh_preserves_nested_opaque_locations_and_current_known_fields() {
     use serde_json::json;
@@ -5355,6 +5391,7 @@ fn native_return_extent_inheritance_checks_dock_axes_and_keeps_explicit_return_i
                         host: HostId::new("host").unwrap(),
                         origin: Point { x: 20.0, y: 30.0 },
                         return_to: DockReturn {
+                            floating: None,
                             zone: target,
                             index: 0,
                             size: size(280.0, 240.0),
@@ -5427,6 +5464,7 @@ fn preferred_extent_defaults_omit_wire_fields_and_reject_hostile_values_in_live_
         broken.instances[0].memory.preferred_extent = Some(bad);
         assert_eq!(validate(&broken, service.registry()).unwrap_err().rule, Rule::Bounds);
         let native = DockReturn {
+            floating: None,
             zone: Zone::Left,
             index: 0,
             size: size(280.0, 240.0),
@@ -5531,6 +5569,7 @@ fn explicit_extent_survives_native_sizing_closed_quarantine_reopen_and_redock() 
                     host: HostId::new("host").unwrap(),
                     origin: Point { x: 20.0, y: 30.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Left,
                         section: None,
                         column: None,
@@ -5737,6 +5776,7 @@ fn allocated_pair_scales_unpaired_closed_and_native_ratios_and_preserves_their_p
                     host: HostId::new("host").unwrap(),
                     origin: Point { x: 0.0, y: 0.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Left,
                         index: 4,
                         size: size(280.0, 400.0),
@@ -5953,6 +5993,7 @@ fn replacement_context_admits_typed_owners_and_refuses_changed_owner_sets() {
         host: HostId::new("closed-host").unwrap(),
         origin: Point { x: 0.0, y: 0.0 },
         return_to: DockReturn {
+            floating: None,
             zone: Zone::Left,
             index: 0,
             size: size(280.0, 240.0),
@@ -6062,6 +6103,7 @@ fn reservation_aware_prepare_preserves_owner_closed_reopen_and_native_redock() {
                         host: HostId::new("host").unwrap(),
                         origin: Point { x: 0.0, y: 0.0 },
                         return_to: DockReturn {
+                            floating: None,
                             zone: Zone::Left,
                             index: 0,
                             size: size(280.0, 240.0),
@@ -6137,6 +6179,7 @@ fn reservation_aware_native_destinations_skip_implicit_columns_and_refuse_explic
                     host: HostId::new("host").unwrap(),
                     origin: Point { x: 0.0, y: 0.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Left,
                         index: 0,
                         size: size(280.0, 240.0),
@@ -6474,6 +6517,7 @@ fn persistence_rejects_new_latent_section_and_column_claims_before_native_close_
                 host: HostId::new("unrelated-host").unwrap(),
                 origin: Point { x: 40.0, y: 50.0 },
                 return_to: DockReturn {
+                    floating: None,
                     zone: Zone::Left,
                     index: 0,
                     size: size(280.0, 240.0),
@@ -6790,6 +6834,7 @@ fn deferred_projection_keeps_identity_capability_lifecycle_and_input_limits_and_
                 host: HostId::new("host").unwrap(),
                 origin: Point { x: 0.0, y: 0.0 },
                 return_to: DockReturn {
+                    floating: None,
                     zone: Zone::Left,
                     index: 0,
                     size: size(280.0, 240.0),
@@ -6818,6 +6863,7 @@ fn extent_priority_defaults_omit_zero_and_reject_untyped_or_orphaned_ranks() {
     assert!(wire["sections"][0].get("extent_priority").is_none());
     assert!(wire["instances"][0]["memory"].get("extent_priority").is_none());
     let native = DockReturn {
+        floating: None,
         zone: Zone::Left,
         index: 0,
         size: size(280.0, 240.0),
@@ -6938,6 +6984,7 @@ fn exhausted_extent_tiers_compact_live_closed_native_ties_and_preserve_other_gro
                     host: HostId::new("host").unwrap(),
                     origin: Point { x: 0.0, y: 0.0 },
                     return_to: DockReturn {
+                        floating: None,
                         zone: Zone::Left,
                         index: 3,
                         size: size(280.0, 240.0),
@@ -7824,6 +7871,7 @@ fn inherited_closed_reopen_and_native_return_tiers_remain_stageable_without_auth
                             host: HostId::new("inherited-tier").unwrap(),
                             origin: Point { x: 0.0, y: 0.0 },
                             return_to: DockReturn {
+                                floating: None,
                                 zone: Zone::Left,
                                 index: 0,
                                 section: None,
@@ -7878,6 +7926,7 @@ fn native_close_then_resize_cannot_inherit_a_reused_window_primary_priority() {
             host: host.clone(),
             origin: Point { x: 20.0, y: 30.0 },
             return_to: DockReturn {
+                floating: None,
                 zone: Zone::Left,
                 section: Some(section("a")),
                 index: 0,

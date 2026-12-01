@@ -128,6 +128,7 @@ impl From<ReturnTo> for DockReturn {
             preferred_extent: value.preferred_extent,
             extent_priority: value.extent_priority,
             join: value.join.map(|join| ReturnTab { section: join.section, index: join.index }),
+            floating: None,
         }
     }
 }

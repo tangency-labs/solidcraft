@@ -77,10 +77,10 @@ fn dragging_a_docked_dialog_blocks_viewport_hover() {
         let p = crate::viewport::projection(&h.app, viewport).to_screen(solidcore_record::Vec3::new(20.0, 15.0, 10.0)).unwrap();
         h.call("ui.move", json!({"x": p.x, "y": p.y}));
         assert!(h.app.viewport.hover.is_some(), "the uncovered model must highlight");
-        h.step(&json!({"start": "parameters.change"})).unwrap();
+        h.step(&json!({"start": "sketch.create"})).unwrap();
         h.frames(6);
         let title = crate::scenario::handle_at("dialog:title").unwrap();
-        assert!(!h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).unwrap().contains(p));
+        assert!(!h.app.viewport.dialog_rect.unwrap().contains(p));
         h.call("ui.move", json!({"x": title.x, "y": title.y}));
         h.app.synthetic.push(egui::Event::PointerButton {
             pos: title,
@@ -92,7 +92,7 @@ fn dragging_a_docked_dialog_blocks_viewport_hover() {
         h.app.synthetic.push(egui::Event::PointerMoved(p));
         h.frame();
         assert!(h.ctx.dragged_id().is_some(), "the title must own the drag");
-        assert!(!h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).unwrap().contains(p), "the pointer must outrun the dialog");
+        assert!(!h.app.viewport.dialog_rect.unwrap().contains(p), "the pointer must outrun the dialog");
         assert!(h.app.viewport.hover.is_none(), "dragging a dialog must block model highlights");
         assert!(h.app.viewport.mouse.is_none(), "the viewport must not receive the drag pointer");
         h.frames(2);
@@ -104,7 +104,7 @@ fn dragging_a_docked_dialog_blocks_viewport_hover() {
             modifiers: Default::default(),
         });
         h.frame();
-        h.app.params = None;
+        h.app.dialog = None;
         h.frames(2);
         assert!(h.app.viewport.hover.is_some(), "hover must return after the dialog closes");
     }

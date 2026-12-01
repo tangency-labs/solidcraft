@@ -2884,11 +2884,18 @@ impl PanelHost for WorkspaceContentHost<'_> {
                         }
                         _ => {}
                     });
-                    // Each panel's header actions as `<panel>:<action>` (`history:play`, `browser:magnifier`).
-                    if let HostPointerTarget::HeaderAction { instance, action } = target
+                    // Each panel's header actions as `<panel>:<action>` (`history:play`, `browser:magnifier`),
+                    // its close button as `<panel>:close` and its title bar as `<panel>:title`.
+                    let published = match target {
+                        HostPointerTarget::HeaderAction { instance, action } => Some(format!("{}:{}", instance.0, action.0)),
+                        HostPointerTarget::Close { instance } => Some(format!("{}:close", instance.0)),
+                        HostPointerTarget::Header { instance } => Some(format!("{}:title", instance.0)),
+                        _ => None,
+                    };
+                    if let Some(name) = published
                         && response.interact_rect.is_positive()
                     {
-                        solidcraft_ui_registry::publish_target(&format!("{}:{}", instance.0, action.0), response.interact_rect);
+                        solidcraft_ui_registry::publish_target(&name, response.interact_rect);
                     }
                     let clicked = response.clicked();
                     let secondary = response.secondary_clicked();
@@ -3978,6 +3985,10 @@ pub(super) fn popout_destination(
             weight: section.weight,
             preferred_extent: section.preferred_extent,
             extent_priority: section.extent_priority,
+            floating: match section.location {
+                SectionLocation::Floating { origin } => Some(origin),
+                _ => None,
+            },
         },
     };
     Ok(Destination::NewSection { section: id, index, location, size: section.size })
