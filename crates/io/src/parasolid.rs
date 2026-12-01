@@ -275,17 +275,17 @@ pub fn parse_parasolid_experimental_v10_100040(
 }
 
 fn experimental_v10_100040_provider() -> Result<InMemorySchemaProvider, ParasolidIoError> {
-let registry = BuiltinProfileRegistry::compiled()?;
-let base_key = SchemaKey::parse("SCH_3501256_35102_13006")?;
-let base = registry
+    let registry = BuiltinProfileRegistry::compiled()?;
+    let base_key = SchemaKey::parse("SCH_3501256_35102_13006")?;
+    let base = registry
         .provider_for_key(&base_key)
         .ok_or_else(|| ParasolidIoError::UnsupportedSchema {
             schema_key: base_key.raw().to_owned(),
         })?;
 
-let mut provider = InMemorySchemaProvider::new();
+    let mut provider = InMemorySchemaProvider::new();
     provider.add_schema("100040");
-for node_type in 2..=u16::MAX {
+    for node_type in 2..=u16::MAX {
         let Some(mut definition) = base.type_definition("13006", node_type).cloned() else {
             continue;
         };
