@@ -190,6 +190,19 @@ pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck>
     brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e))
 }
 
+/// [`check_decoded`] of `body`'s record, on the form [`Body::smlib`] keeps for the operations
+/// after it: the same import (`Brep::from_record(record, true)`), made once for the check and those
+/// operations rather than once each. Importing a record with blend faces certifies each face's net
+/// against its definition again, which can cost as much as the blend that made it. The check owns
+/// a copy of the form, so the token over this thread's work stops it. A record the import refuses
+/// goes to [`check_decoded`], which says why.
+fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
+    match body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))) {
+        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e)),
+        Err(_) => check_decoded(what, body.record()),
+    }
+}
+
 /// What a step says of a result SMLib's check refuses, naming the operands (the input of a
 /// blend) whose own check (`checks`, in order) fails or could not run: only when every operand
 /// check succeeds and passes is the refusal reported as result-only.
@@ -261,14 +274,14 @@ pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
 
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to
 /// the end: an error with the check's reason unless it passes. Checked on the body's decoded
-/// record as SMLib imports it for every later operation (`Brep::from_record(record, true)`). A
-/// mesh body has nothing to check.
+/// record as SMLib imports it for every later operation ([`check_imported`]). A mesh body has
+/// nothing to check.
 pub fn check_kept(body: &Body) -> Result<()> {
     if body.is_mesh() {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(body.record.arc()).map(|o| (u, o))) {
-        Some((u, operands)) => verdict(&u.what, check_decoded(&u.what, body.record()), &operands),
+        Some((u, operands)) => verdict(&u.what, check_imported(&u.what, body), &operands),
         None => verdict("SMLib", body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[]),
     }
 }
@@ -414,22 +427,24 @@ pub struct KeptCheck(Kept, Option<solidcraft_smlib::stop::Stop>);
 enum Kept {
     /// A mesh body: nothing to check.
     Nothing,
-    /// A step's decoded record, taken from the body with its operands.
-    Step { what: String, record: Arc<Record>, operands: Vec<Arc<Record>> },
+    /// A step's result, taken with its operands: a clone of the body, which shares its record and
+    /// the SMLib form made from it ([`check_imported`]).
+    Step { what: String, body: Box<Body>, operands: Vec<Arc<Record>> },
     /// A copy of the body's SMLib form, made when the check was detached.
     Copy(Box<Result<solidcraft_smlib::Brep>>),
 }
 
-/// [`check_kept`] of `body`, detached from it: the step's record and operands are taken now, or
-/// the body's SMLib form is copied now, so the check reads nothing the operations after it use and
-/// can run on another thread beside them ([`KeptCheck::run`]).
+/// [`check_kept`] of `body`, detached from it: the step's result and operands are taken now, or
+/// the body's SMLib form is copied now, so the check can run on another thread beside the
+/// operations after it ([`KeptCheck::run`]). A step's check checks its own copy of the SMLib form
+/// those operations share ([`check_imported`]): whichever asks first imports the record, once.
 pub fn detach_kept(body: &Body) -> KeptCheck {
     let stop = solidcraft_smlib::stop::current();
     if body.is_mesh() {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(body.record.arc()).map(|o| (u, o))) {
-        return KeptCheck(Kept::Step { what: u.what.clone(), record: body.record.arc().clone(), operands }, stop);
+        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands }, stop);
     }
     KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))))), stop)
 }
@@ -447,7 +462,7 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, record, operands } => verdict(&what, check_decoded(&what, &record), &operands),
+            Kept::Step { what, body, operands } => verdict(&what, check_imported(&what, &body), &operands),
             Kept::Copy(copy) => {
                 verdict("SMLib", (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)), &[])
             }
