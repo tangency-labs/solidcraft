@@ -210,6 +210,90 @@ fn a_cylinder_shells_open_at_its_top() {
     assert!(rel(volume(&c), PI * 25.0 * 10.0 - PI * 16.0 * 9.0) < 1e-9);
 }
 
+/// A capsule end: a cylinder r 5 from `base` up 10 along z, capped by the half ball r 5
+/// about the cylinder's top centre, which runs smoothly into the side along the circle there.
+fn capsule(base: [f64; 3]) -> Body {
+    let side = make_cylinder(base, 5.0, 10.0).unwrap();
+    let ball = make_sphere([base[0], base[1], base[2] + 10.0], 5.0).unwrap();
+    crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// The capsule shelled `t` inward, open at its dome (#13704). The side's offset, the cylinder
+/// r 5 - t, runs on past the circle where the dome begins until it meets the dome's sphere,
+/// h = sqrt(25 - (5 - t)^2) above that circle; the cavity is that cylinder from the moved
+/// bottom, t above the base, up to there, and the cap of the ball above it, of height 5 - h.
+/// The rim is the zone of the sphere between the two circles. It was cut flat at the circle
+/// where the dome begins (V = 250 pi - pi (5 - t)^2 (10 - t)): the tangent edge between the
+/// side and the open dome was bridged from the edge to its offset, though the offset
+/// continued reaches the dome.
+///
+/// V = 1000 pi / 3 - pi (5 - t)^2 (10 - t + h) - pi (5 - h)^2 (15 - (5 - h)) / 3;
+/// A = 125 pi outside + 10 pi h on the zone + 2 pi (5 - t) (10 - t + h) + pi (5 - t)^2 inside.
+/// For t = 1: h = 3, V = 124 pi, A = 267 pi. For t = 2: h = 4, V = 662 pi / 3, A = 246 pi.
+/// The same at t = 4.5, h = sqrt(24.75), and 2000 from the origin.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall() {
+    all_fixes();
+    // the last base is far from the origin: the decision scales with the body, not its place
+    for (base, t, h) in [
+        ([0.0; 3], 1.0, 3.0),
+        ([0.0; 3], 2.0, 4.0),
+        // a wall most of the radius: the inner wall r 0.5 meets the dome near its top
+        ([0.0; 3], 4.5, 24.75_f64.sqrt()),
+        ([2.0e3, -1.0e3, 3.0e3], 1.0, 3.0),
+    ] {
+        let (r, cap): (f64, f64) = (5.0 - t, 5.0 - h);
+        let v =
+            1000.0 * PI / 3.0 - PI * r * r * (10.0 - t + h) - PI * cap * cap * (15.0 - cap) / 3.0;
+        let a = 125.0 * PI + 10.0 * PI * h + 2.0 * PI * r * (10.0 - t + h) + PI * r * r;
+        let b = capsule(base);
+        assert!(rel(volume(&b), 1000.0 * PI / 3.0) < 1e-9, "{}", volume(&b));
+        let o = order(&b);
+        let top = base[2] + 15.0;
+        let dome = face(&b, &o, |bx| (bx.max().z - top).abs() < 1e-6);
+        if let Err(e) = shell(&b, &o, &[dome], -t) {
+            panic!("{base:?} {t}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "{base:?} {t}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{base:?} {t}"
+        );
+        // away from the origin the coordinates' rounding is 1e-12 of the body's size
+        let bound = if base[0] == 0.0 { 1e-9 } else { 1e-8 };
+        assert!(
+            rel(volume(&b), v) < bound,
+            "{base:?} {t}: {} {v}",
+            volume(&b)
+        );
+        let area = b.area(1e-8).unwrap();
+        assert!(rel(area, a) < bound, "{base:?} {t}: {area} {a}");
+        let (record, o) = b.to_record().unwrap();
+        let spheres: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                matches!(
+                    record.faces[i].surface,
+                    solidcore_record::brep::Surface::Sphere { .. }
+                )
+            })
+            .collect();
+        assert_eq!(spheres.len(), 1, "{base:?} {t}: the dome's zone");
+        let k = Kernel::default();
+        let zone = face_bounding_box(&k, &b.lock(), o.faces[spheres[0]], true).unwrap();
+        let (low, high) = (base[2] + 10.0, base[2] + 10.0 + h);
+        assert!(
+            (zone.min().z - low).abs() < 1e-6 && (zone.max().z - high).abs() < 1e-6,
+            "{base:?} {t}: the zone runs from {} to {}",
+            zone.min().z,
+            zone.max().z
+        );
+    }
+}
+
 fn drilled_half_torus(center: f64) -> Body {
     let torus = crate::make_torus([0.0; 3], 30.0, 8.0).unwrap();
     let upper = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 16.0]).unwrap();
@@ -1069,6 +1153,130 @@ fn a_dome_inset_by_its_radius_or_more_stays_solid() {
     assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// The capsule with its dome split in two at z = 12, a band and a cap, shelled 1 inward and
+/// open at both (#13704). The side's offset run on meets the dome's sphere at z = 13,
+/// sqrt 10 from the edge, on the cap: past the band the side borders, whose other edge, the
+/// circle at z = 12, is only 2 from the edge. The band does not hold the strip up to the
+/// crossing, so the case is the bridged one, decided before anything is built: the step from
+/// the edge to its offset is capped and the body is cut flat where the dome begins, as before
+/// the change. V = 250 pi - pi 16 9 = 106 pi: the cylinder less the cavity r 4 from z 1 to 10.
+/// (Mating the side to a dome in several faces, which would give 124 pi, is not built.)
+#[test]
+fn a_capsule_whose_open_dome_is_two_faces_still_shells_with_its_rim_bridged() {
+    all_fixes();
+    let b = split_at_height(&capsule([0.0; 3]), [0.0, 0.0, 15.0], 12.0);
+    let o = order(&b);
+    let band = face(&b, &o, |bx| {
+        (bx.min().z - 10.0).abs() < 1e-6 && (bx.max().z - 12.0).abs() < 1e-6
+    });
+    let cap = face(&b, &o, |bx| (bx.max().z - 15.0).abs() < 1e-6);
+    shell(&b, &o, &[band, cap], -1.0).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    assert!(rel(volume(&b), 106.0 * PI) < 1e-9, "{}", volume(&b));
+}
+
+/// A slot's end: the block x 0..20, y -5..5, z 0..10 with the half cylinder r 5 about the
+/// line x = 20, y = 0 on its end, its flat sides running smoothly into the round end;
+/// shelled 1 inward and open at the round end (#13704). The sides' offsets, the planes
+/// y = -4 and y = 4, run on past the lines where the round begins until they meet the
+/// round's cylinder, 3 further on; the round keeps the two strips between. The cavity's
+/// section across z is the rectangle x 1..20, y -4..4 and the part of the disc r 5 about
+/// (20, 0) with x > 20 and |y| < 4, of area 12 + 25 asin(4 / 5), over z 1..9. It was cut
+/// flat where the round begins (the cavity's section ending at x = 20).
+///
+/// V = 10 (200 + 25 pi / 2) - 8 (152 + 12 + 25 asin(4 / 5)).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_slot_shelled_open_at_its_round_end_keeps_the_round_up_to_its_inner_walls() {
+    all_fixes();
+    let block = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+    let end = make_cylinder([20.0, 0.0, 0.0], 5.0, 10.0).unwrap();
+    let b = crate::boolean::boolean(block, end, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let solid = 10.0 * (200.0 + 12.5 * PI);
+    assert!(rel(volume(&b), solid) < 1e-9, "{} {solid}", volume(&b));
+    // the round end is two faces, either side of the cylinder's seam at y = 0
+    let o = order(&b);
+    let k = Kernel::default();
+    let round: Vec<usize> = (0..o.faces.len())
+        .filter(|&i| {
+            let bx = face_bounding_box(&k, &b.lock(), o.faces[i], true).unwrap();
+            (bx.max().x - 25.0).abs() < 1e-6 && bx.min().x > 19.9
+        })
+        .collect();
+    assert_eq!(round.len(), 2);
+    shell(&b, &o, &round, -1.0).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    let want = solid - 8.0 * (164.0 + 25.0 * 0.8_f64.asin());
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+}
+
+/// A 20 x 10 x 10 block whose top edge along y at x = 20 is rounded r 3, shelled 1 inward and
+/// open at its top (#13704): the round runs smoothly into the open top, and its offset, the
+/// round r 2 about the same axis, turns away from the top's plane and never reaches it. The
+/// step between the top's edge and the round's offset is bridged by a wall, as before: the
+/// cavity's section across y is the rectangle x 1..19, z 1..7, the rectangle x 1..17,
+/// z 7..10 and the quarter disc r 2 about (17, 7), over y 1..9.
+///
+/// V = 10 (200 - 9 + 9 pi / 4) - 8 (108 + 48 + pi).
+#[test]
+fn a_box_with_a_rounded_top_edge_open_at_its_top_keeps_its_bridged_rim() {
+    all_fixes();
+    let b = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let rim = edge_at(&b, [20.0, 5.0, 10.0]);
+    blend(&b, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+    let solid = 10.0 * (200.0 - 9.0 + 9.0 * PI / 4.0);
+    assert!(rel(volume(&b), solid) < 1e-9, "{}", volume(&b));
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9
+    });
+    shell(&b, &o, &[top], -1.0).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    let want = solid - 8.0 * (156.0 + PI);
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+}
+
+/// The capsule with its bottom rim rounded r 2, shelled 1 inward and open at both its dome
+/// and its bottom (#13704): two open faces, each with a wall running smoothly into it. The
+/// side's offset reaches the dome (the cylinder r 4 meets the sphere 3 above the dome's
+/// base), so the side ends on the dome; the round's offset, the round r 1 about the same
+/// circle, turns away from the bottom's plane, so the step there is bridged, as before. The
+/// cavity, about the axis: the cylinder r 3 from z 0 to 2, the quarter round r 1 about the
+/// circle r 3 at z 2 (a quarter disc of area pi / 4 whose centroid is 3 + 4 / (3 pi) from
+/// the axis), the cylinder r 4 from z 2 to 13, and the cap of the ball above z 13, of
+/// height 2.
+///
+/// Solid: 1000 pi / 3 less the rim the round takes off, 2 pi (16 - 8 / 3 - 3 pi) (the square
+/// 2 x 2 at r 3..5 less the quarter disc r 2, by their centroids' circles).
+/// Cavity: 18 pi + 2 pi (3 + 4 / (3 pi)) pi / 4 + 176 pi + 52 pi / 3.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_capsule_open_at_its_dome_and_at_its_rounded_bottom_bridges_only_the_bottom() {
+    all_fixes();
+    let b = capsule([0.0; 3]);
+    let rim = edge_at(&b, [0.0, 5.0, 0.0]);
+    blend(&b, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let solid = 1000.0 * PI / 3.0 - 2.0 * PI * (16.0 - 8.0 / 3.0 - 3.0 * PI);
+    assert!(rel(volume(&b), solid) < 1e-9, "{} {solid}", volume(&b));
+    let o = order(&b);
+    let dome = face(&b, &o, |bx| (bx.max().z - 15.0).abs() < 1e-6);
+    let bottom = face(&b, &o, |bx| {
+        bx.min().z.abs() < 1e-9 && bx.max().z.abs() < 1e-9
+    });
+    shell(&b, &o, &[dome, bottom], -1.0).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    let cavity =
+        18.0 * PI + 2.0 * PI * (3.0 + 4.0 / (3.0 * PI)) * PI / 4.0 + 176.0 * PI + 52.0 * PI / 3.0;
+    let want = solid - cavity;
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
 }
 
 /// A neck lofted (degree 1) from a 4 x 4 square to a circle r 2, 16 above it, each square side

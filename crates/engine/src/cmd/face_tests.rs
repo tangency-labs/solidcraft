@@ -567,6 +567,37 @@ fn shelled_cylinder_floor_keeps_its_cap_identity() {
     );
 }
 
+/// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
+/// open at its dome keeps the dome up to where the inner wall meets it, and rebuilds as the
+/// wall changes. The inner wall, r 5 - t, meets the dome h = sqrt(25 - (5 - t)^2) above the
+/// dome's base, so the body's top is at 10 + h and its volume
+/// 1000 pi / 3 - pi (5 - t)^2 (10 - t + h) - pi (5 - h)^2 (10 + h) / 3: 124 pi at 1 mm,
+/// 662 pi / 3 at 2 mm. It was cut flat at the dome's base (top at 10). The dome's zone that
+/// stays is a face of the body: a point on it picks a sphere face of area 30 pi at 1 mm.
+#[test]
+fn a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_its_inner_wall() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 15], [0, 0], [5, 0], [5, 10]]}));
+    let through = [5.0 * (PI / 4.0).cos(), 10.0 + 5.0 * (PI / 4.0).sin()];
+    run(&mut s, "sketch.arc.three_point", json!({"start": [5, 10], "through": through, "end": [0, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "y", "body_name": "Cap"}));
+    run(&mut s, "parameters.add", json!({"name": "wall", "expression": "1 mm"}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 15]], "thickness": "wall", "direction": "inside", "tangent_chain": false}));
+    for (wall, volume, top) in [("1 mm", 124.0 * PI, 13.0), ("2 mm", 662.0 * PI / 3.0, 14.0), ("1 mm", 124.0 * PI, 13.0)] {
+        run(&mut s, "parameters.change", json!({"name": "wall", "expression": wall}));
+        let (v, t) = volume_and_top(&mut s);
+        assert!(s.model.results.iter().all(|result| result.error.is_none() && result.warning.is_none()), "{wall}: {:?}", s.model.results);
+        assert!((v - volume).abs() < 1e-6 * volume && (t - top).abs() < 1e-6, "wall {wall}: {v} {t}");
+    }
+    // a point of the dome's zone, 1.5 above its base
+    let measured = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": "Cap", "point": [22.75_f64.sqrt(), 0, 11.5]}]}));
+    let zone = &measured["items"][0];
+    // the zone of a sphere r 5 between two parallels 3 apart: 2 pi 5 3
+    assert!(zone["surface"] == "sphere" && (zone["area_mm2"].as_f64().unwrap() - 30.0 * PI).abs() < 1e-6, "{measured}");
+}
+
 /// Two boxes touching flush at Y=0: "Big" (40 × 30 × 20 from the origin, made first) and
 /// "Small" (10 × 10 × 5 in front of it). Their end faces at Y=0 coincide where Small's lies.
 fn flush_boxes(s: &mut Session) {
