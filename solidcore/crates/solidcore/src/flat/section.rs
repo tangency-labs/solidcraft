@@ -1196,6 +1196,7 @@ mod tests {
             min_area: 4.0,
             chord: CHORD,
             mesh_gap: None,
+            loose: super::super::slice::Loose::Keep,
         }
     }
 

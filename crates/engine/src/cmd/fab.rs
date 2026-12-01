@@ -217,6 +217,12 @@ fn warning(w: &Warning) -> FabWarning {
             d.insert("pieces".into(), json!(pieces));
             ("falls_apart", format!("{part} falls apart into {pieces} pieces"))
         }
+        Warning::LoosePiecesDropped { part, pieces, area } => {
+            d.insert("part".into(), json!(part));
+            d.insert("pieces".into(), json!(pieces));
+            d.insert("area".into(), json!(area));
+            ("loose_dropped", format!("{part}: {pieces} loose pieces ({area:.0} mm²) were left out"))
+        }
         Warning::DowelsShort { placed, wanted } => {
             d.insert("placed".into(), json!(placed));
             d.insert("wanted".into(), json!(wanted));

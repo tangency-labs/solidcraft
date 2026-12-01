@@ -17,7 +17,7 @@ use solidcore::flat::{finish, mesh_section, section, slice};
 
 pub use solidcore::flat::finish::{Machine, Sheet, SheetSettings};
 pub use solidcore::flat::slice::{
-    Axis, FabResult, FabSettings, Frame, PartKind, Style, Warning, MAX_DOWELS, MAX_SLICES,
+    Axis, FabResult, FabSettings, Frame, Loose, PartKind, Style, Warning, MAX_DOWELS, MAX_SLICES,
 };
 pub use solidcore::flat::{FlatError, Shape};
 
@@ -43,6 +43,7 @@ pub const DEFAULT_SETTINGS: FabSettings = FabSettings {
     min_area: 4.0,
     chord: 0.01,
     mesh_gap: None,
+    loose: Loose::Keep,
 };
 
 /// A laser's kerf when none is given (mm).

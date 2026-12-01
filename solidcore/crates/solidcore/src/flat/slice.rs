@@ -38,6 +38,24 @@ pub enum Style {
     Waffle,
 }
 
+/// What happens to a slice's loose pieces: those that are not its main (largest) piece and
+/// that nothing holds (in a waffle, a piece that crosses or borders another slice's slot is
+/// held).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Loose {
+    /// Kept, each a part of its own, with a [`Warning::FallsApart`].
+    #[default]
+    Keep,
+    /// Loose pieces smaller than `area` (mm²) are dropped.
+    DropBelow {
+        /// The smallest loose piece kept (mm², above 0).
+        area: f64,
+    },
+    /// Every loose piece is dropped.
+    DropAll,
+}
+
 /// A model axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axis {
@@ -137,6 +155,10 @@ pub struct FabSettings {
     /// 0 never; `None` for automatic (5 % of the mesh's largest side, at least 1 mm).
     #[serde(default)]
     pub mesh_gap: Option<f64>,
+    /// What happens to loose pieces; dropped ones are named in a
+    /// [`Warning::LoosePiecesDropped`].
+    #[serde(default)]
+    pub loose: Loose,
 }
 
 /// The most slices one set may have.
@@ -233,6 +255,16 @@ pub enum Warning {
         part: String,
         /// How many pieces.
         pieces: usize,
+    },
+    /// The [`FabSettings::loose`] setting dropped `pieces` loose pieces, `area` mm² in all,
+    /// from the slice `part`.
+    LoosePiecesDropped {
+        /// The slice's name.
+        part: String,
+        /// How many pieces were dropped.
+        pieces: usize,
+        /// Their area together (mm²).
+        area: f64,
     },
     /// Only `placed` of `wanted` dowel holes found room in every layer.
     DowelsShort {
@@ -337,6 +369,19 @@ pub const MAX_PARTS: usize = 20_000;
 /// The largest size (mm) of a length setting: ten metres.
 pub(crate) const MAX_LENGTH: f64 = 10_000.0;
 
+/// The largest area setting (mm²): 100 m².
+const MAX_AREA: f64 = 1e8;
+
+/// The `min_area` setting's limit, [`MAX_AREA`] in words.
+const MIN_AREA_LIMIT: &str = "0 to 100000000 mm²";
+
+/// The loose `area` setting's limit, [`MAX_AREA`] in words.
+const LOOSE_AREA_LIMIT: &str = "more than 0 and at most 100000000 mm²";
+
+/// How far (mm) past a waffle slot's sides a piece may end and still count as held by the
+/// slice in the slot: rounding of the slot's cut, not a gap.
+const HOLD_REACH: f64 = 0.01;
+
 /// The limit text of `mesh_gap`, the same in [`validate`] and the mesh sectioner.
 pub(crate) const MESH_GAP_LIMIT: &str = "automatic or 0 to 10000 mm";
 
@@ -389,13 +434,13 @@ const SPAN_MERGE: f64 = 1e-3;
 /// (0 to the thickness), `rod_diameter` and `dowel_diameter` (above 0, at most 10 m), `rod_at`
 /// (finite, within a kilometre), `dowels` (at most [`MAX_DOWELS`]), `wall` and
 /// `plate_margin` (0 to 10 m), `min_area` (0 to 100 m²), `chord` (1e-4 to 10 mm), `mesh_gap`
-/// (automatic or 0 to 10 m), `axis`
+/// (automatic or 0 to 10 m), `loose` (a drop area above 0, at most 100 m²), `axis`
 /// for a base or back plate sliced across Z, and `wall` for rod slices when it is at most half
 /// the play (no spacer ring).
 pub fn validate(s: &FabSettings) -> FlatResult<()> {
     let within = |x: f64, lo: f64, hi: f64| x.is_finite() && x >= lo && x <= hi;
     let positive = |x: f64, hi: f64| x.is_finite() && x > 0.0 && x <= hi;
-    let checks: [(bool, &'static str, &'static str); 13] = [
+    let checks: [(bool, &'static str, &'static str); 14] = [
         (
             positive(s.thickness, 1000.0),
             "thickness",
@@ -436,9 +481,9 @@ pub fn validate(s: &FabSettings) -> FlatResult<()> {
             "0 to 10000 mm",
         ),
         (
-            within(s.min_area, 0.0, 1e8),
+            within(s.min_area, 0.0, MAX_AREA),
             "min_area",
-            "0 to 100000000 mm²",
+            MIN_AREA_LIMIT,
         ),
         (
             within(s.chord, section::CHORD_RANGE.0, section::CHORD_RANGE.1),
@@ -449,6 +494,14 @@ pub fn validate(s: &FabSettings) -> FlatResult<()> {
             s.mesh_gap.is_none_or(|g| within(g, 0.0, MAX_LENGTH)),
             "mesh_gap",
             MESH_GAP_LIMIT,
+        ),
+        (
+            match s.loose {
+                Loose::DropBelow { area } => positive(area, MAX_AREA),
+                Loose::Keep | Loose::DropAll => true,
+            },
+            "loose",
+            LOOSE_AREA_LIMIT,
         ),
     ];
     if let Some(&(_, name, limit)) = checks.iter().find(|(ok, ..)| !ok) {
@@ -679,8 +732,10 @@ fn piece_suffix(i: usize) -> String {
 }
 
 /// Adds the pieces of `reg` of at least `min_area` as parts named `name`, or `name` with a,
-/// b, c... (largest first) and a [`Warning::FallsApart`] when there are several. Each piece
-/// keeps the parts of `engrave` that lie on it and the `marks` whose point does.
+/// b, c... (largest first) and a [`Warning::FallsApart`] when there are several. Loose pieces
+/// (not the largest, not touching `held`) go as [`FabSettings::loose`] says, named in a
+/// [`Warning::LoosePiecesDropped`]. Each piece keeps the parts of `engrave` that lie on it and
+/// the `marks` whose point does.
 fn add_pieces(
     out: &mut Out,
     name: &str,
@@ -690,8 +745,16 @@ fn add_pieces(
     s: &FabSettings,
     engrave: &[Ring],
     marks: &[Mark],
+    held: &[Shape],
 ) -> FlatResult<()> {
-    let pieces = region::pieces(reg, s.min_area);
+    let (pieces, dropped, gone) = drop_loose(region::pieces(reg, s.min_area), held, s.loose);
+    if dropped > 0 {
+        out.warnings.push(Warning::LoosePiecesDropped {
+            part: name.to_string(),
+            pieces: dropped,
+            area: gone,
+        });
+    }
     if out.parts.len() + pieces.len() > MAX_PARTS {
         return Err(FlatError::TooBig("more parts than allowed"));
     }
@@ -725,6 +788,29 @@ fn add_pieces(
         });
     }
     Ok(())
+}
+
+/// `pieces` (largest first) without the loose ones `loose` drops, with how many it dropped and
+/// their area. The first piece is the main one and stays; a piece touching `held` stays.
+fn drop_loose(pieces: Region, held: &[Shape], loose: Loose) -> (Region, usize, f64) {
+    let below = match loose {
+        Loose::Keep => return (pieces, 0, 0.0),
+        Loose::DropBelow { area } => area,
+        Loose::DropAll => f64::INFINITY,
+    };
+    let (mut kept, mut dropped, mut gone) = (Vec::new(), 0, 0.0);
+    for (i, p) in pieces.into_iter().enumerate() {
+        let a = region::shape_area(&p);
+        let is_held =
+            !held.is_empty() && !region::intersection(std::slice::from_ref(&p), held).is_empty();
+        if i == 0 || is_held || a >= below {
+            kept.push(p);
+        } else {
+            dropped += 1;
+            gone += a;
+        }
+    }
+    (kept, dropped, gone)
 }
 
 fn round_join(s: &FabSettings) -> Join {
@@ -788,6 +874,7 @@ fn stacked(
             frame,
             s,
             &guide,
+            &[],
             &[],
         )?;
     }
@@ -939,7 +1026,17 @@ fn rod(model: &mut dyn Sectioner, s: &FabSettings, b: [f64; 6], out: &mut Out) -
         }
         let frame = axis.frame(cut.at);
         let shape = region::difference(&reg, &hole);
-        add_pieces(out, &cut.name, PartKind::Slice, &shape, frame, s, &[], &[])?;
+        add_pieces(
+            out,
+            &cut.name,
+            PartKind::Slice,
+            &shape,
+            frame,
+            s,
+            &[],
+            &[],
+            &[],
+        )?;
     }
     spacers(&cuts, s, centre, bore, hub_r, out)
 }
@@ -1125,6 +1222,7 @@ fn plated(
             s,
             &[],
             &[],
+            &[],
         )?;
     }
     let corners = [[u0, v0], [u1, v1], [u0, v1], [u1, v0]];
@@ -1298,7 +1396,18 @@ fn plate_part(
         ),
     };
     let name = if back { "Back plate" } else { "Base plate" };
-    add_pieces(out, name, PartKind::Plate, &shape, frame, s, &[], &marks)
+    // every piece of a plate holds slices in its slots: none is loose
+    add_pieces(
+        out,
+        name,
+        PartKind::Plate,
+        &shape,
+        frame,
+        s,
+        &[],
+        &marks,
+        &shape,
+    )
 }
 
 // ---- waffle ---------------------------------------------------------------------------------
@@ -1350,8 +1459,13 @@ fn waffle(
     let (lo, hi) = (z0 - 1.0, z1 + 1.0);
     let mut cut_x: Vec<Region> = vec![Vec::new(); xs.len()];
     let mut cut_y: Vec<Region> = vec![Vec::new(); ys.len()];
-    for (xc, cx) in xs.iter().zip(cut_x.iter_mut()) {
-        for (yc, cy) in ys.iter().zip(cut_y.iter_mut()) {
+    // where each slice crosses one of the other set: a piece reaching into that column is
+    // held by the crossing slice, so it is never loose
+    let mut hold_x: Vec<Region> = vec![Vec::new(); xs.len()];
+    let mut hold_y: Vec<Region> = vec![Vec::new(); ys.len()];
+    let reach = w / 2.0 + HOLD_REACH;
+    for ((xc, cx), hx) in xs.iter().zip(cut_x.iter_mut()).zip(hold_x.iter_mut()) {
+        for ((yc, cy), hy) in ys.iter().zip(cut_y.iter_mut()).zip(hold_y.iter_mut()) {
             // the X slice is (y, z), the Y slice (x, z): each across the column the other's
             // sheet fills, so a crossing whose centre line misses the material still gets its slot
             let a = column(&xc.region, yc.at, t / 2.0);
@@ -1368,6 +1482,8 @@ fn waffle(
             }
             let Some((z0, z1)) = shared else { continue };
             let zm = (z0 + z1) / 2.0;
+            hx.extend(region::rect(yc.at - reach, lo, yc.at + reach, hi));
+            hy.extend(region::rect(xc.at - reach, lo, xc.at + reach, hi));
             cx.extend(region::rect(
                 yc.at - w / 2.0,
                 zm - play / 2.0,
@@ -1382,8 +1498,11 @@ fn waffle(
             ));
         }
     }
-    for (set, cuts, axis) in [(&xs, &cut_x, Axis::X), (&ys, &cut_y, Axis::Y)] {
-        for (c, cut) in set.iter().zip(cuts) {
+    for (set, cuts, holds, axis) in [
+        (&xs, &cut_x, &hold_x, Axis::X),
+        (&ys, &cut_y, &hold_y, Axis::Y),
+    ] {
+        for ((c, cut), held) in set.iter().zip(cuts).zip(holds) {
             let shape = region::difference(&c.region, cut);
             add_pieces(
                 out,
@@ -1394,6 +1513,7 @@ fn waffle(
                 s,
                 &[],
                 &[],
+                held,
             )?;
         }
     }
@@ -1425,7 +1545,18 @@ mod tests {
         };
         let s = settings(Style::Base);
         let frame = Axis::Z.frame(0.0);
-        add_pieces(&mut out, "P", PartKind::Plate, &reg, frame, &s, &[], &marks).unwrap();
+        add_pieces(
+            &mut out,
+            "P",
+            PartKind::Plate,
+            &reg,
+            frame,
+            &s,
+            &[],
+            &marks,
+            &[],
+        )
+        .unwrap();
         let got: Vec<(&str, Vec<&str>)> = out
             .parts
             .iter()
@@ -1448,6 +1579,11 @@ mod tests {
     fn limit_texts_name_their_constants() {
         assert_eq!(COUNT_LIMIT, format!("0 to {MAX_SLICES}"));
         assert_eq!(DOWELS_LIMIT, format!("0 to {MAX_DOWELS}"));
+        assert_eq!(MIN_AREA_LIMIT, format!("0 to {MAX_AREA} mm²"));
+        assert_eq!(
+            LOOSE_AREA_LIMIT,
+            format!("more than 0 and at most {MAX_AREA} mm²")
+        );
     }
     use crate::flat::section::BrepSection;
     use crate::geom::vector3d::Point3;
@@ -1672,6 +1808,166 @@ mod tests {
             min_area: 4.0,
             chord: 0.01,
             mesh_gap: None,
+            loose: Loose::Keep,
+        }
+    }
+
+    // ---- loose pieces ---------------------------------------------------------------------
+
+    /// Three 3 mm layers of a 100 x 60 block with a 1600 mm² and a 25 mm² island beside it.
+    fn islands() -> Boxes {
+        Boxes(vec![
+            ([0.0, 0.0, 0.0], [100.0, 60.0, 9.0]),
+            ([150.0, 0.0, 0.0], [190.0, 40.0, 9.0]),
+            ([120.0, 0.0, 0.0], [125.0, 5.0, 9.0]),
+        ])
+    }
+
+    fn stacked_loose(loose: Loose) -> FabResult {
+        let s = FabSettings {
+            dowels: 0,
+            loose,
+            ..settings(Style::Stacked)
+        };
+        make(&mut islands(), &s).unwrap()
+    }
+
+    fn names_areas(r: &FabResult) -> Vec<(String, f64)> {
+        r.parts
+            .iter()
+            .map(|p| (p.name.clone(), region::shape_area(&p.shape).round()))
+            .collect()
+    }
+
+    #[test]
+    fn loose_keep_leaves_every_piece_and_warns_as_before() {
+        let r = stacked_loose(Loose::Keep);
+        let mut want = Vec::new();
+        for l in 1..=3 {
+            want.push((format!("L{l}a"), 6000.0));
+            want.push((format!("L{l}b"), 1600.0));
+            want.push((format!("L{l}c"), 25.0));
+        }
+        assert_eq!(names_areas(&r), want);
+        let falls: Vec<&Warning> = r
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, Warning::FallsApart { pieces: 3, .. }))
+            .collect();
+        assert_eq!(falls.len(), 3);
+        assert!(!r
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::LoosePiecesDropped { .. })));
+        // the setting left out of a saved slicing reads as keep
+        let json = serde_json::to_value(settings(Style::Stacked)).unwrap();
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("loose");
+        let back: FabSettings = serde_json::from_value(old.into()).unwrap();
+        assert_eq!(back.loose, Loose::Keep);
+    }
+
+    #[test]
+    fn loose_drop_below_drops_the_small_island_and_keeps_the_big_one() {
+        let r = stacked_loose(Loose::DropBelow { area: 100.0 });
+        let mut want = Vec::new();
+        for l in 1..=3 {
+            want.push((format!("L{l}a"), 6000.0));
+            want.push((format!("L{l}b"), 1600.0));
+        }
+        assert_eq!(names_areas(&r), want);
+        let dropped: Vec<(String, usize, f64)> = r
+            .warnings
+            .iter()
+            .filter_map(|w| match w {
+                Warning::LoosePiecesDropped { part, pieces, area } => {
+                    Some((part.clone(), *pieces, area.round()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            dropped,
+            [
+                ("L1".to_string(), 1, 25.0),
+                ("L2".to_string(), 1, 25.0),
+                ("L3".to_string(), 1, 25.0)
+            ]
+        );
+        assert!(r
+            .warnings
+            .iter()
+            .all(|w| !matches!(w, Warning::FallsApart { pieces, .. } if *pieces != 2)));
+    }
+
+    #[test]
+    fn loose_drop_all_leaves_one_piece_per_layer() {
+        let r = stacked_loose(Loose::DropAll);
+        let want: Vec<(String, f64)> = (1..=3).map(|l| (format!("L{l}"), 6000.0)).collect();
+        assert_eq!(names_areas(&r), want);
+        assert!(!r
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::FallsApart { .. })));
+        assert!(r.warnings.iter().all(|w| matches!(
+            w,
+            Warning::LoosePiecesDropped { pieces: 2, area, .. } if area.round() == 1625.0
+        )));
+    }
+
+    #[test]
+    fn loose_waffle_pieces_crossing_another_slice_are_held() {
+        // a bar floating over the block along X crosses the Y slice at y = 30: its pieces in
+        // the X slices border that slice's slot, and its piece in Y2 crosses the X slices; a
+        // small cube over the block at x = 50 crosses no Y slice and is loose in X3
+        let model = || {
+            Boxes(vec![
+                ([0.0, 0.0, 0.0], [100.0, 60.0, 40.0]),
+                ([0.0, 25.0, 50.0], [100.0, 35.0, 60.0]),
+                ([45.0, 2.0, 50.0], [55.0, 6.0, 56.0]),
+            ])
+        };
+        let run = |loose| {
+            let s = FabSettings {
+                spacing: 20.0,
+                loose,
+                ..settings(Style::Waffle)
+            };
+            make(&mut model(), &s).unwrap()
+        };
+        let keep = run(Loose::Keep);
+        let all = run(Loose::DropAll);
+        assert_eq!(all.parts.len() + 1, keep.parts.len());
+        let dropped: Vec<&Warning> = all
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, Warning::LoosePiecesDropped { .. }))
+            .collect();
+        assert!(
+            matches!(
+                dropped.as_slice(),
+                [Warning::LoosePiecesDropped { part, pieces: 1, area }]
+                    if part == "X3" && (area - 24.0).abs() < 0.5
+            ),
+            "{dropped:?}"
+        );
+        // the bar's piece in Y2 stays
+        assert!(all.parts.iter().any(
+            |p| p.name.starts_with("Y2") && (region::shape_area(&p.shape) - 1000.0).abs() < 1.0
+        ));
+    }
+
+    #[test]
+    fn loose_drop_area_is_validated() {
+        for area in [0.0, -1.0, f64::NAN, f64::INFINITY, 2e8] {
+            let s = FabSettings {
+                loose: Loose::DropBelow { area },
+                ..settings(Style::Stacked)
+            };
+            assert!(matches!(
+                validate(&s),
+                Err(FlatError::Setting { name: "loose", .. })
+            ));
         }
     }
 

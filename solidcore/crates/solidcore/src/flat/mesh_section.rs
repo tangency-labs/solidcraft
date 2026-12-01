@@ -1384,6 +1384,7 @@ mod tests {
             min_area: 4.0,
             chord: 0.01,
             mesh_gap: None,
+            loose: crate::flat::slice::Loose::Keep,
         }
     }
 
