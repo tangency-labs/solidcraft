@@ -349,11 +349,14 @@ crate::dialog_descriptor::dialog_descriptors! {
                 angle: String,
             },
             /// Loft through profiles of different sketches, in pick order; `rail_fit` how its guide
-            /// rails reshape the sections (an index into the sweep dialog's rail fits); `tip` how
-            /// it closes at a sketch point among its profiles (0 pointed, 1 tangent: a dome).
+            /// rails reshape the sections (an index into the sweep dialog's rail fits);
+            /// `rail_type` what its rail rows pick (an index into the loft's rail types): guide
+            /// rails, or the centerline the loft follows; `tip` how it closes at a sketch point among
+            /// its profiles (0 pointed, 1 tangent: a dome).
             Loft {
                 operation: usize,
                 rail_fit: usize,
+                rail_type: usize,
                 tip: usize,
             },
             /// Sweep a profile along a path of sketch curves.
@@ -1459,7 +1462,7 @@ impl Dialog {
                 Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() },
                 vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
             ),
-            "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0, tip: 0 }, {
+            "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0, rail_type: 0, tip: 0 }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
                 vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
             }),
@@ -8222,7 +8225,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             pattern_objects(s, sels(d, 0), &mut p);
             ("solid.pattern.circular", p)
         }
-        Kind::Loft { operation, rail_fit, tip } => {
+        Kind::Loft { operation, rail_fit, rail_type, tip } => {
             need(0, "profiles of two or more sketches, or flat faces of bodies")?;
             // Sections follow the picks. Profiles picked one after another in one sketch are one
             // section, such as both halves of a split outline (#11720); a later return to that
@@ -8272,6 +8275,9 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             let mut p = json!({"sections": sections, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let rails: Vec<&[Sel]> = (1..d.inputs.len()).map(|i| sels(d, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            if crate::dialogs_sweep::is_centerline(*rail_type) {
+                crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+            }
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -11327,12 +11333,18 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline } => {
             let mut d = start("solid.loft")?;
             let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
-            d.kind =
-                Kind::Loft { operation: op_index(operation), rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), tip: usize::from(tangent) };
-            crate::dialogs_sweep::fill_rails(&mut d.inputs, 1, crate::dialogs_sweep::rail_sels(rails, s.active_sketch));
+            d.kind = Kind::Loft {
+                operation: op_index(operation),
+                rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
+                rail_type: crate::dialogs_sweep::rail_type_index(centerline.is_some()),
+                tip: usize::from(tangent),
+            };
+            // A centerline is picked in the first rail row, as the rail type says.
+            let picked = centerline.as_ref().map_or(rails.as_slice(), std::slice::from_ref);
+            crate::dialogs_sweep::fill_rails(&mut d.inputs, 1, crate::dialogs_sweep::rail_sels(picked, s.active_sketch));
             crate::dialogs_sweep::grow_loft_rails(&mut d);
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = sections
