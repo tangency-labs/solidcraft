@@ -485,7 +485,7 @@ fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     use std::f64::consts::PI;
     let imp = step_import(include_str!("../../../../tests/step-regressions/torus_ring_flat_one_loop.step")).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out")), "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out") || w.contains("needs repair")), "{:?}", imp.warnings);
     assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
     assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 3, 2, 1));
@@ -519,7 +519,11 @@ fn a_ball_cut_flat_imports_as_the_sphere_less_the_cap_its_one_loop_bounds() {
         t += TAIL;
         let imp = step_import(&t).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
-        assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out")), "{what}: {:?}", imp.warnings);
+        assert!(
+            !imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("left out") || w.contains("needs repair")),
+            "{what}: {:?}",
+            imp.warnings
+        );
         assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
         let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 2, 2, 1), "{what}");

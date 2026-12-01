@@ -28,8 +28,9 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
 use solidcore::nurbs::math::gamma;
+use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve as BCurve, Frame, Surface as BSurface, Vertex};
+use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
 use super::{Assembly, Bound, EdgeB, R, index, unsupported};
 use solidcore::math::det;
@@ -1003,9 +1004,13 @@ impl Assembly<'_> {
     /// tube, through a new vertex, in the middle of the widest stretches of longitude and tube
     /// angle its loops keep clear of, where its torus is turned to start) as its outer bound,
     /// and its loops become its holes. A face on a sphere is completed the same way
-    /// ([`Self::complete_sphere_outside`]). Returns how many faces were completed.
-    pub(crate) fn complete_outsides(&mut self) -> R<usize> {
+    /// ([`Self::complete_sphere_outside`]). `shells` are the solid's shells, each face with the
+    /// side it takes in its shell. Returns how many faces were completed.
+    pub(crate) fn complete_outsides(&mut self, shells: &[Vec<(u32, bool)>]) -> R<usize> {
         let mut completed = 0;
+        // Each face's side in its shell, where an oriented face takes the other one.
+        let sides: HashMap<usize, bool> = shells.iter().flatten().map(|&(f, side)| (f as usize, side)).collect();
+        let sides = &sides;
         // The faces each edge bounds, so a face's neighbours are found without a pass over all.
         let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
         for (fi, f) in self.faces.iter().enumerate() {
@@ -1020,7 +1025,7 @@ impl Assembly<'_> {
         for fi in 0..self.faces.len() {
             let Some(face) = self.faces.get(fi) else { continue };
             if let BSurface::Sphere { frame, radius } = face.surface.clone() {
-                if self.complete_sphere_outside(fi, &frame, radius, &users)? {
+                if self.complete_sphere_outside(fi, &frame, radius, &users, sides)? {
                     completed += 1;
                 }
                 continue;
@@ -1092,7 +1097,7 @@ impl Assembly<'_> {
             // only beside a sphere, so a torus beside a sphere would be completed alone and the
             // pair would close as the torus less the sphere; such a pair stays refused.
             let same = |s: &BSurface| matches!(s, BSurface::Torus { .. });
-            if !outside || !self.patch_beside(fi, &loops, &users, same) {
+            if !outside || !self.patch_beside(fi, &loops, &users, sides, same)? {
                 continue;
             }
             // The seams go through the middle of the widest stretch of longitude and of tube
@@ -1220,66 +1225,82 @@ impl Assembly<'_> {
 
     /// A face sharing an edge with one of `loops` (of face `fi`; `users` the faces each edge
     /// bounds) lies on a surface `same` takes for face `fi`'s, and faces the same way as face `fi`;
-    /// or it lies on a plane that settles the loops' way round (#25090): a ring cut flat is the
-    /// flat and the rest of the torus round it. A plane face's outer loop can only run
-    /// counter-clockwise about its normal round the region it bounds, so one whose largest loop
-    /// does so has its loops the right way round, and where it runs the shared edge against face
-    /// `fi` (as the faces of a closed shell run each edge they share), face `fi`'s loops are the
-    /// right way round too.
-    fn patch_beside(&self, fi: usize, loops: &[Vec<(u32, bool)>], users: &HashMap<u32, Vec<usize>>, same: impl Fn(&BSurface) -> bool) -> bool {
-        let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return false };
-        loops.iter().flatten().any(|&(e, way)| {
-            users.get(&e).into_iter().flatten().any(|&gi| {
-                gi != fi
-                    && self.faces.get(gi).is_some_and(|g| {
-                        (g.forward == forward && same(&g.surface)) || self.plane_runs_against(g, e, way == forward).unwrap_or(false)
-                    })
-            })
-        })
-    }
-
-    /// Face `g` lies on a plane, its largest loop (by the area it encloses, sampled along its
-    /// edges) runs counter-clockwise about the plane's natural normal, and it runs edge `e` in
-    /// the file the other way from `against` (a use's way in the file is its way about the
-    /// natural normal, turned where the face is not `forward`: `way == forward`).
-    fn plane_runs_against(&self, g: &super::FaceB, e: u32, against: bool) -> R<bool> {
-        let (o, u, v) = match &g.surface {
-            BSurface::Plane { origin, u_axis, v_axis } => (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis)),
-            BSurface::PlaneThrough { origin, u_point, v_point } => {
-                let o = Vec3::from(*origin);
-                (o, Vec3::from(*u_point) - o, Vec3::from(*v_point) - o)
-            }
-            _ => return Ok(false),
-        };
-        let mut runs = None;
-        let mut largest = 0.0_f64;
-        let mut ccw = false;
-        for l in &g.loops {
-            let Bound::Edges(es) = l else { continue };
-            // Twice the signed area in (p·u, p·v): a map that keeps the plane's way round, as
-            // its Gram determinant is positive.
-            let mut path: Vec<[f64; 2]> = Vec::new();
-            for &(ge, way) in es {
-                if ge == e {
-                    runs = Some(way == g.forward);
+    /// or it lies on a plane that settles the loops' way round (#25090): a ring or ball cut flat
+    /// is the flat and the rest of the torus or sphere round it. A plane face's outer loop runs
+    /// counter-clockwise about its normal, so a plane face whose outer loop does
+    /// ([`Self::plane_settled`]) has its loops the right way round; where, in the shell, it runs
+    /// every edge it shares with face `fi` against face `fi` (as two faces of a closed shell run
+    /// an edge they share), face `fi`'s loops are the right way round too. `sides` is each face's
+    /// side in its shell (the natural normal or not), where it differs from the face's own.
+    fn patch_beside(
+        &self,
+        fi: usize,
+        loops: &[Vec<(u32, bool)>],
+        users: &HashMap<u32, Vec<usize>>,
+        sides: &HashMap<usize, bool>,
+        same: impl Fn(&BSurface) -> bool,
+    ) -> R<bool> {
+        let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return Ok(false) };
+        let mut planes: Vec<usize> = Vec::new();
+        for &(e, _) in loops.iter().flatten() {
+            for &gi in users.get(&e).into_iter().flatten() {
+                let Some(g) = self.faces.get(gi).filter(|_| gi != fi) else { continue };
+                if g.forward == forward && same(&g.surface) {
+                    return Ok(true);
                 }
-                let edge = self.edges.get(ge as usize).ok_or("edge reference")?;
-                let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                let [lo, hi] = edge.interval;
-                for k in 0..SAMPLES {
-                    let s = k as f64 / SAMPLES as f64;
-                    let t = if way { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
-                    let d = c.point(t).ok_or("edge point")? - o;
-                    path.push([d.dot(u), d.dot(v)]);
+                if matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }) && !planes.contains(&gi) {
+                    planes.push(gi);
                 }
-            }
-            let twice: f64 = path.iter().zip(path.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
-            if twice.abs() > largest {
-                largest = twice.abs();
-                ccw = twice > 0.0;
             }
         }
-        Ok(ccw && runs.is_some_and(|r| r != against))
+        // A use's way in its shell: its way about the natural normal, turned where the shell
+        // takes the face's other side.
+        let side = |f: usize| sides.get(&f).copied().or_else(|| self.faces.get(f).map(|g| g.forward));
+        let Some(own) = side(fi) else { return Ok(false) };
+        for gi in planes {
+            let (Some(g), Some(theirs)) = (self.faces.get(gi), side(gi)) else { continue };
+            let shared: Vec<bool> = g
+                .loops
+                .iter()
+                .filter_map(|l| match l {
+                    Bound::Edges(es) => Some(es),
+                    Bound::Vertex(_) => None,
+                })
+                .flatten()
+                .flat_map(|&(ge, gway)| loops.iter().flatten().filter(move |u| u.0 == ge).map(move |&(_, way)| (way == own) != (gway == theirs)))
+                .collect();
+            if !shared.is_empty() && shared.iter().all(|against| *against) && self.plane_settled(gi)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Face `gi`, on a plane, has its loops the right way round: every use has its closed-form
+    /// pcurve on the plane, and the loop that certainly encloses the most, by the areas integrated
+    /// along the pcurves (the measure and the choice the reader makes of every face's outer loop,
+    /// [`super::largest_loop`]), runs counter-clockwise about the plane's natural normal.
+    fn plane_settled(&self, gi: usize) -> R<bool> {
+        let Some(g) = self.faces.get(gi) else { return Ok(false) };
+        let edge_loops: Vec<Vec<(u32, bool)>> = g
+            .loops
+            .iter()
+            .filter_map(|l| match l {
+                Bound::Edges(es) => Some(es.clone()),
+                Bound::Vertex(_) => None,
+            })
+            .collect();
+        let exact = pcurve::exact_pcurves(&g.surface, &super::uses_of(&self.edges, &edge_loops, None)?, self.pcurve_tolerance(), None)
+            .map_err(|e| e.to_string())?;
+        let Some(pcs) = exact.into_iter().map(|l| l.into_iter().collect::<Option<Vec<Curve2>>>()).collect::<Option<Vec<_>>>() else {
+            return Ok(false);
+        };
+        let sizes: Vec<Option<(f64, f64)>> = edge_loops
+            .iter()
+            .zip(&pcs)
+            .map(|(l, pc)| super::loop_area(l, pc, [false, false]).and_then(|scale| super::loop_area_integrated(l, pc, scale.abs())))
+            .collect();
+        Ok(super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|(area, _)| area > 0.0))
     }
 
     /// Complete face `fi`, on the sphere about `frame` of `radius`, when it is the outside of its
@@ -1295,7 +1316,14 @@ impl Assembly<'_> {
     /// its x axis through the loop's first vertex: the loop then runs once round the axis the
     /// way u falls, so the face covers the lower pole, and gets its seam to it as a cap bounded
     /// by one circle does ([`Self::add_seams`]). Returns whether it was completed.
-    fn complete_sphere_outside(&mut self, fi: usize, frame: &Frame, radius: f64, users: &HashMap<u32, Vec<usize>>) -> R<bool> {
+    fn complete_sphere_outside(
+        &mut self,
+        fi: usize,
+        frame: &Frame,
+        radius: f64,
+        users: &HashMap<u32, Vec<usize>>,
+        sides: &HashMap<usize, bool>,
+    ) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
         let [Bound::Edges(l)] = face.loops.as_slice() else { return Ok(false) };
         if l.is_empty() || super::seam_only(l) {
@@ -1342,7 +1370,7 @@ impl Assembly<'_> {
         let tol = self.tol;
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
-        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, same) {
+        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same)? {
             return Ok(false);
         }
         // The new axis, towards the loop's mean point, and the x axis through its first vertex.
