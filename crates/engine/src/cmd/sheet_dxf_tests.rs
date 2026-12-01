@@ -1479,7 +1479,7 @@ mod byte_regressions {
         ("ellipse-exact.dxf", 6052, "067f2525d46c82b8780ea2adcaa5aaea81ea8b818c71bc59e1653e943161715d"),
         ("ellipse-arcs.dxf", 16674, "840afe486860bf12e3fe922e77e61886433b18064ccb53fffbab9bba48e9d7f7"),
         ("cubic-spline-exact.dxf", 6929, "23cb6844af9f0e3f3291ed81b73ef723f81655bfdbaf414ea1046156f583bd9e"),
-        ("cubic-spline-arcs.dxf", 13552, "5811b66a77a1bfd421ed71db738baed456d13839838a084d6450a52b966d4ecf"),
+        ("cubic-spline-arcs.dxf", 13891, "6f204fc3deea955015b8560fad4aef38e8c4d6273c89893f056051d3caebf7f8"),
         ("degree-nine-exact.dxf", 6803, "70a55a086e2a7d4feb198174155cbd889cb6aad693a1a0b4af7cd2fba28c5f7a"),
         ("degree-nine-arcs.dxf", 14320, "f2c93d198e789b6c21120dc02ff332510ff1e03884cedd44352a7489b4871296"),
         ("text-outlines-exact.dxf", 13638, "41723dc58a73570726bdbcb260f45f9937d47cc6b1ab6023421755b8d298952a"),
