@@ -502,10 +502,19 @@ fn serve_no_token_loopback_state_scene_etag_snapshot_and_execute() {
     assert!(params.iter().any(|p| p["name"] == "wall_t" && p["expr"] == "4.5 mm" && p["value"] == 4.5), "{params:?}");
 
     // Verify browser_tree hierarchy matches desktop Model Browser.
+    assert_eq!(state_param["active_component"], 0);
+    assert_eq!(state_param["isolated"], false);
     let tree = &state_param["browser_tree"];
     assert_eq!(tree["kind"], "root");
+    assert_eq!(tree["icon"], "component");
+    assert_eq!(tree["visible"], Value::Null);
+    assert_eq!(tree["component_id"], 0);
+    assert_eq!(tree["active"], true);
+    assert_eq!(tree["inactive_dimmed"], false);
     assert_eq!(tree["default_open"], true);
     let root_children = tree["children"].as_array().unwrap();
+    let root_labels: Vec<&str> = root_children.iter().filter_map(|n| n["label"].as_str()).collect();
+    assert_eq!(root_labels, vec!["Document Settings", "Named Views", "Origin", "Bodies", "Sketches", "Features"]);
     let find_child = |children: &[Value], label: &str| -> Value {
         children.iter().find(|n| n["label"] == label).cloned().unwrap_or_else(|| panic!("missing browser_tree child `{label}` in {children:?}"))
     };
@@ -537,16 +546,17 @@ fn serve_no_token_loopback_state_scene_etag_snapshot_and_execute() {
     assert_eq!(root_bodies[0]["kind"], "body");
     assert_eq!(root_bodies[0]["visible"], true);
     assert_eq!(root_bodies[0]["color"].as_array().unwrap().len(), 3);
+    let root_body_name = root_bodies[0]["vis_key"].as_str().unwrap().to_string();
 
     let sketches_folder = find_child(root_children, "Sketches");
     assert_eq!(sketches_folder["kind"], "folder");
 
-    let history_folder = find_child(root_children, "History");
-    assert_eq!(history_folder["kind"], "folder");
-    assert_eq!(history_folder["default_open"], false);
-    assert!(!history_folder["children"].as_array().unwrap().is_empty());
+    let features_folder = find_child(root_children, "Features");
+    assert_eq!(features_folder["kind"], "folder");
+    assert_eq!(features_folder["default_open"], false);
+    assert!(!features_folder["children"].as_array().unwrap().is_empty());
 
-    // Create nested component occurrences with bodies and verify recursive browser_tree structure.
+    // Create nested component occurrences with 1 body each -> occurrences start closed and fold away "Bodies" folder.
     let mk_sub = http_post_json(addr, "/api/v1/execute", None, &json!({"command": "component.create", "params": {"name": "SubPart"}}), &[]);
     assert_eq!(mk_sub.status, 200, "{}", mk_sub.text());
     let mk_sub_box = http_post_json(
@@ -569,20 +579,33 @@ fn serve_no_token_loopback_state_scene_etag_snapshot_and_execute() {
     );
     assert_eq!(mk_inner_box.status, 200, "{}", mk_inner_box.text());
 
+    // Drain SSE events up to current state revision.
     let state_assy = http_get(addr, "/api/v1/state", None, &[]).json();
+    let assy_rev = state_assy["revision"].as_u64().unwrap();
+    loop {
+        let ev = wait_for_event(&mut sse, "revision");
+        if ev["revision"].as_u64().unwrap() >= assy_rev {
+            break;
+        }
+    }
+
     let assy_children = state_assy["browser_tree"]["children"].as_array().unwrap();
     let sub_node = assy_children
         .iter()
         .find(|n| n["kind"] == "component" && n["label"].as_str().is_some_and(|l| l.starts_with("SubPart")))
         .unwrap_or_else(|| panic!("missing SubPart occurrence in {assy_children:?}"));
+    assert_eq!(sub_node["default_open"], false);
+    let sub_comp_id = sub_node["component_id"].as_u64().unwrap();
     let sub_children = sub_node["children"].as_array().unwrap();
     let sub_origin = find_child(sub_children, "Origin");
     assert_eq!(sub_origin["kind"], "origin");
     assert_eq!(sub_origin["children"].as_array().unwrap().len(), 7);
-    let sub_bodies = find_child(sub_children, "Bodies");
-    let sub_body = &sub_bodies["children"].as_array().unwrap()[0];
+    assert!(
+        !sub_children.iter().any(|n| n["kind"] == "folder" && n["label"] == "Bodies"),
+        "single-body sub-component should fold away Bodies folder: {sub_children:?}"
+    );
+    let sub_body = find_child(sub_children, "SubBlock");
     assert_eq!(sub_body["kind"], "body");
-    assert_eq!(sub_body["label"], "SubBlock");
     let sub_world_name = sub_body["vis_key"].as_str().unwrap().to_string();
     assert!(
         state_assy["bodies"].as_array().unwrap().iter().any(|b| b["name"] == sub_world_name),
@@ -593,12 +616,65 @@ fn serve_no_token_loopback_state_scene_etag_snapshot_and_execute() {
         .iter()
         .find(|n| n["kind"] == "component" && n["label"].as_str().is_some_and(|l| l.starts_with("InnerPart")))
         .unwrap_or_else(|| panic!("missing nested InnerPart occurrence in {sub_children:?}"));
+    assert_eq!(inner_node["default_open"], false);
     let inner_children = inner_node["children"].as_array().unwrap();
     assert_eq!(find_child(inner_children, "Origin")["children"].as_array().unwrap().len(), 7);
-    let inner_bodies = find_child(inner_children, "Bodies");
-    assert_eq!(inner_bodies["children"].as_array().unwrap()[0]["label"], "InnerPin");
+    assert!(
+        !inner_children.iter().any(|n| n["kind"] == "folder" && n["label"] == "Bodies"),
+        "single-body nested sub-component should fold away Bodies folder: {inner_children:?}"
+    );
+    assert_eq!(find_child(inner_children, "InnerPin")["kind"], "body");
 
-    // Hiding the placed body via browser.visibility updates browser_tree visible state.
+    // component.activate switches active_component, bumps revision + broadcasts SSE, and fades other bodies in /api/v1/scene.
+    let act_sub = http_post_json(addr, "/api/v1/execute", None, &json!({"command": "component.activate", "params": {"component": sub_comp_id}}), &[]);
+    assert_eq!(act_sub.status, 200, "{}", act_sub.text());
+    let act_sub_rev = act_sub.json()["revision"].as_u64().unwrap();
+    assert!(act_sub_rev > assy_rev);
+    assert_eq!(wait_for_event(&mut sse, "revision")["revision"], act_sub_rev);
+
+    let state_act_sub = http_get(addr, "/api/v1/state", None, &[]).json();
+    assert_eq!(state_act_sub["active_component"], sub_comp_id);
+    assert_eq!(state_act_sub["browser_tree"]["active"], false);
+    assert_eq!(state_act_sub["browser_tree"]["inactive_dimmed"], true);
+    let sub_node_active = state_act_sub["browser_tree"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kind"] == "component" && n["component_id"] == sub_comp_id)
+        .unwrap();
+    assert_eq!(sub_node_active["active"], true);
+    assert_eq!(sub_node_active["inactive_dimmed"], false);
+
+    let scene_act_sub = http_get(addr, "/api/v1/scene", None, &[]).json();
+    let scene_bodies = scene_act_sub["bodies"].as_array().unwrap();
+    let root_scene_body = scene_bodies.iter().find(|b| b["name"] == root_body_name).unwrap();
+    assert_eq!(root_scene_body["component_id"], 0);
+    assert_eq!(root_scene_body["faded"], true);
+    let sub_scene_body = scene_bodies.iter().find(|b| b["name"] == sub_world_name).unwrap();
+    assert_eq!(sub_scene_body["component_id"], sub_comp_id);
+    assert_eq!(sub_scene_body["faded"], false);
+
+    // Adding a second body to SubPart makes it multi-body -> keeps "Bodies" folder wrapper.
+    let mk_sub_second = http_post_json(
+        addr,
+        "/api/v1/execute",
+        None,
+        &json!({"command": "solid.box", "params": {"length": 6, "width": 6, "height": 3, "body_name": "SubSecond"}}),
+        &[],
+    );
+    assert_eq!(mk_sub_second.status, 200, "{}", mk_sub_second.text());
+    let state_multi = http_get(addr, "/api/v1/state", None, &[]).json();
+    let sub_node_multi = state_multi["browser_tree"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["kind"] == "component" && n["component_id"] == sub_comp_id)
+        .unwrap();
+    let sub_bodies_multi = find_child(sub_node_multi["children"].as_array().unwrap(), "Bodies");
+    assert_eq!(sub_bodies_multi["kind"], "folder");
+    assert_eq!(sub_bodies_multi["children"].as_array().unwrap().len(), 2);
+
+    // Hiding the placed body via browser.visibility updates browser_tree visible state and keeps it in scene metadata.
     let hide_sub = http_post_json(
         addr,
         "/api/v1/execute",
@@ -612,10 +688,18 @@ fn serve_no_token_loopback_state_scene_etag_snapshot_and_execute() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|n| n["kind"] == "component" && n["label"].as_str().is_some_and(|l| l.starts_with("SubPart")))
+        .find(|n| n["kind"] == "component" && n["component_id"] == sub_comp_id)
         .unwrap();
     let sub_bodies_after = find_child(sub_node_after["children"].as_array().unwrap(), "Bodies");
-    assert_eq!(sub_bodies_after["children"][0]["visible"], false);
+    let hidden_entry = sub_bodies_after["children"].as_array().unwrap().iter().find(|b| b["vis_key"] == sub_world_name).unwrap();
+    assert_eq!(hidden_entry["visible"], false);
+
+    // Reactivating root component (0) clears fading on root bodies.
+    let act_root = http_post_json(addr, "/api/v1/execute", None, &json!({"command": "component.activate", "params": {"component": 0}}), &[]);
+    assert_eq!(act_root.status, 200, "{}", act_root.text());
+    let scene_root = http_get(addr, "/api/v1/scene", None, &[]).json();
+    let root_scene_after = scene_root["bodies"].as_array().unwrap().iter().find(|b| b["name"] == root_body_name).unwrap();
+    assert_eq!(root_scene_after["faded"], false);
 }
 
 #[test]

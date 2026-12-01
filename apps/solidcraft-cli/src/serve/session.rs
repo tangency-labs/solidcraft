@@ -311,6 +311,26 @@ pub fn spawn_engine(init: EngineInit) -> Result<(EngineHandle, JoinHandle<()>), 
     Ok((EngineHandle { tx, sse }, handle))
 }
 
+#[derive(PartialEq, Eq)]
+struct SessionFingerprint {
+    doc_id: String,
+    revision: u64,
+    design_revision: u64,
+    active_component: u64,
+    active_occurrence_path: Option<Vec<u64>>,
+}
+
+fn session_fingerprint(h: &mut Headless) -> SessionFingerprint {
+    let design_revision = h.session.design_revision();
+    SessionFingerprint {
+        doc_id: h.session.document_id.clone(),
+        revision: h.session.revision,
+        design_revision,
+        active_component: h.session.active_component,
+        active_occurrence_path: h.session.active_occurrence_path.clone(),
+    }
+}
+
 struct EngineState {
     headless: Rc<RefCell<Headless>>,
     mcp_server: McpServer,
@@ -318,7 +338,7 @@ struct EngineState {
     data_dir: PathBuf,
     mcp_options: McpOptions,
     serve_revision: u64,
-    last_fingerprint: (String, u64, u64),
+    last_fingerprint: SessionFingerprint,
     cached_scene: Option<(u64, Arc<Vec<u8>>)>,
     sse: Arc<SseBus>,
 }
@@ -327,8 +347,7 @@ impl EngineState {
     fn sync_revision(&mut self) -> u64 {
         let next = {
             let mut h = self.headless.borrow_mut();
-            let drev = h.session.design_revision();
-            (h.session.document_id.clone(), h.session.revision, drev)
+            session_fingerprint(&mut h)
         };
         if next != self.last_fingerprint {
             self.last_fingerprint = next;
@@ -362,8 +381,7 @@ impl EngineState {
 
 fn run_engine_loop(session: Session, scope: PathScope, data_dir: PathBuf, mcp_options: McpOptions, rx: Receiver<EngineJob>, sse: Arc<SseBus>) {
     let mut headless = Headless::new(session);
-    let initial_drev = headless.session.design_revision();
-    let initial_fp = (headless.session.document_id.clone(), headless.session.revision, initial_drev);
+    let initial_fp = session_fingerprint(&mut headless);
     let shared = Rc::new(RefCell::new(headless));
 
     let mcp_server =
@@ -546,6 +564,7 @@ fn bounds_json(b: solidcraft_engine::geom::Aabb3) -> Value {
     }
 }
 
+#[derive(Default)]
 struct BrowserNode {
     id: String,
     kind: &'static str,
@@ -558,6 +577,9 @@ struct BrowserNode {
     suppressed: bool,
     error: Option<String>,
     badge: Option<String>,
+    component_id: Option<u64>,
+    active: Option<bool>,
+    inactive_dimmed: bool,
     default_open: bool,
     children: Vec<Value>,
 }
@@ -576,6 +598,9 @@ impl BrowserNode {
             "suppressed": self.suppressed,
             "error": self.error,
             "badge": self.badge,
+            "component_id": self.component_id,
+            "active": self.active,
+            "inactive_dimmed": self.inactive_dimmed,
             "default_open": self.default_open,
             "children": self.children,
         })
@@ -664,16 +689,18 @@ struct BrowserTreeCtx<'a> {
     comp_bodies: std::collections::HashMap<u64, Vec<usize>>,
     comp_sketches: std::collections::HashMap<u64, Vec<usize>>,
     comp_planes: std::collections::HashMap<u64, Vec<usize>>,
+    comp_features: std::collections::HashMap<u64, Vec<usize>>,
     feature_errors: std::collections::HashMap<u64, String>,
     occ_by_id: std::collections::HashMap<u64, &'a solidcraft_engine::doc::Occurrence>,
     occ_children: std::collections::HashMap<u64, Vec<u64>>,
+    first_comp_seen: std::collections::HashSet<u64>,
     scheduled_placements: usize,
 }
 
 impl<'a> BrowserTreeCtx<'a> {
     fn new(session: &'a Session, world: &'a solidcraft_engine::doc::ModelState, model_state: &'a solidcraft_engine::doc::ModelState) -> Self {
         use solidcraft_engine::doc::{FeatureKind, WorldNames};
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
 
         let world_names = WorldNames::new(&session.doc, model_state);
         let mut world_body_map = HashMap::with_capacity(world.bodies.len());
@@ -688,7 +715,11 @@ impl<'a> BrowserTreeCtx<'a> {
 
         let mut comp_sketches: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut comp_planes: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut comp_features: HashMap<u64, Vec<usize>> = HashMap::new();
         for (i, feature) in session.doc.features.iter().enumerate() {
+            if !matches!(feature.kind, FeatureKind::Sketch { .. }) {
+                comp_features.entry(feature.component).or_default().push(i);
+            }
             if session.doc.marker.is_some_and(|marker| i >= marker) {
                 continue;
             }
@@ -724,9 +755,11 @@ impl<'a> BrowserTreeCtx<'a> {
             comp_bodies,
             comp_sketches,
             comp_planes,
+            comp_features,
             feature_errors,
             occ_by_id,
             occ_children,
+            first_comp_seen: HashSet::new(),
             scheduled_placements: 0,
         }
     }
@@ -769,11 +802,7 @@ impl<'a> BrowserTreeCtx<'a> {
                             vis_key: Some(world_name),
                             color: Some(color),
                             opacity: Some(opacity),
-                            suppressed: false,
-                            error: None,
-                            badge: None,
-                            default_open: false,
-                            children: Vec::new(),
+                            ..Default::default()
                         }
                         .into_json();
                         items.push((b.name.clone(), node));
@@ -796,13 +825,9 @@ impl<'a> BrowserTreeCtx<'a> {
                             icon: "sketch",
                             visible: Some(visible),
                             vis_key: Some(f.id.to_string()),
-                            color: None,
-                            opacity: None,
                             suppressed: f.suppressed,
                             error,
-                            badge: None,
-                            default_open: false,
-                            children: Vec::new(),
+                            ..Default::default()
                         }
                         .into_json();
                         items.push((f.id.to_string(), node));
@@ -828,13 +853,9 @@ impl<'a> BrowserTreeCtx<'a> {
                             icon,
                             visible: Some(visible),
                             vis_key: Some(f.id.to_string()),
-                            color: None,
-                            opacity: None,
                             suppressed: f.suppressed,
                             error,
-                            badge: None,
-                            default_open: false,
-                            children: Vec::new(),
+                            ..Default::default()
                         }
                         .into_json();
                         items.push((f.id.to_string(), node));
@@ -894,13 +915,9 @@ impl<'a> BrowserTreeCtx<'a> {
                     icon: "folder",
                     visible: Some(visible),
                     vis_key: Some(key),
-                    color: None,
-                    opacity: None,
-                    suppressed: false,
-                    error: None,
-                    badge: None,
                     default_open: true,
                     children,
+                    ..Default::default()
                 }
                 .into_json(),
             )
@@ -946,15 +963,91 @@ impl<'a> BrowserTreeCtx<'a> {
             icon: "folder",
             visible: Some(visible),
             vis_key: Some(key),
-            color: None,
-            opacity: None,
-            suppressed: false,
-            error: None,
-            badge: None,
             default_open,
             children,
+            ..Default::default()
         }
         .into_json()
+    }
+
+    fn build_features_folder_node(&self, comp: u64, path: Option<&[u64]>, always_show: bool) -> Option<Value> {
+        let prefix = path.map_or_else(|| format!("c{comp}"), occurrence_key);
+        let mut children = Vec::new();
+        if let Some(indices) = self.comp_features.get(&comp) {
+            for &i in indices {
+                let Some(f) = self.session.doc.features.get(i) else { continue };
+                let error = self.feature_errors.get(&f.id).cloned();
+                let id = if path.is_some() { format!("{prefix}/feature:{}", f.id) } else { format!("feature:{}", f.id) };
+                children.push(
+                    BrowserNode {
+                        id,
+                        kind: "feature",
+                        label: f.name.clone(),
+                        icon: feature_icon(&f.kind),
+                        suppressed: f.suppressed,
+                        error,
+                        badge: Some(f.kind.type_name().to_string()),
+                        ..Default::default()
+                    }
+                    .into_json(),
+                );
+            }
+        }
+        if children.is_empty() && !always_show {
+            return None;
+        }
+        Some(
+            BrowserNode {
+                id: format!("{prefix}/features"),
+                kind: "folder",
+                label: "Features".to_string(),
+                icon: "folder",
+                default_open: false,
+                children,
+                ..Default::default()
+            }
+            .into_json(),
+        )
+    }
+
+    fn build_occurrence_joints_node(&self, occ_id: u64, prefix: &str) -> Option<Value> {
+        let joints_children: Vec<Value> = self
+            .session
+            .doc
+            .assembly
+            .joints
+            .iter()
+            .filter(|j| j.a.occurrence == occ_id || j.b.occurrence == occ_id)
+            .map(|j| {
+                BrowserNode {
+                    id: format!("{prefix}/joint:{}", j.id),
+                    kind: "joint",
+                    label: j.name.clone(),
+                    icon: "joint",
+                    visible: Some(self.session.joint_visible(j.id)),
+                    vis_key: Some(j.id.to_string()),
+                    suppressed: j.suppressed,
+                    badge: Some(joint_kind_label(j.kind).to_string()),
+                    ..Default::default()
+                }
+                .into_json()
+            })
+            .collect();
+        if joints_children.is_empty() {
+            return None;
+        }
+        Some(
+            BrowserNode {
+                id: format!("{prefix}/joints"),
+                kind: "folder",
+                label: "Joints".to_string(),
+                icon: "folder",
+                default_open: false,
+                children: joints_children,
+                ..Default::default()
+            }
+            .into_json(),
+        )
     }
 
     fn build_origin_node(&self, path: &[u64]) -> Value {
@@ -985,13 +1078,7 @@ impl<'a> BrowserTreeCtx<'a> {
                     icon,
                     visible: Some(item_visible),
                     vis_key: Some(item_key),
-                    color: None,
-                    opacity: None,
-                    suppressed: false,
-                    error: None,
-                    badge: None,
-                    default_open: false,
-                    children: Vec::new(),
+                    ..Default::default()
                 }
                 .into_json(),
             );
@@ -1004,13 +1091,9 @@ impl<'a> BrowserTreeCtx<'a> {
             icon: "origin",
             visible: Some(visible),
             vis_key: Some(folder_key),
-            color: None,
-            opacity: None,
-            suppressed: false,
-            error: None,
-            badge: None,
             default_open: false,
             children,
+            ..Default::default()
         }
         .into_json()
     }
@@ -1046,22 +1129,44 @@ impl<'a> BrowserTreeCtx<'a> {
             let enabled = self.session.occurrence_enabled(&path);
 
             let mut children = Vec::new();
+            // 1. Origin
             children.push(self.build_origin_node(&path));
 
+            // 2. Bodies (single-body folder folding matches desktop `bodies_folded`)
             let bodies = self.build_folder_children(occ.component, Some(&path), "bodies");
-            if !bodies.is_empty() || self.session.doc.browser_groups.iter().any(|g| g.component == occ.component && g.folder == "bodies") {
+            let has_body_groups = self.session.doc.browser_groups.iter().any(|g| g.component == occ.component && g.folder == "bodies");
+            let bodies_folder_key = format!("{key}/bodies");
+            let bodies_folded = occ.component != 0 && bodies.len() == 1 && !has_body_groups && !self.session.folder_hidden(&bodies_folder_key);
+            if bodies_folded {
+                children.extend(bodies);
+            } else if !bodies.is_empty() || has_body_groups {
                 children.push(self.build_folder_node(occ.component, Some(&path), "bodies", "Bodies", true, bodies));
             }
+
+            // 3. Sketches
             let sketches = self.build_folder_children(occ.component, Some(&path), "sketches");
             if !sketches.is_empty() || self.session.doc.browser_groups.iter().any(|g| g.component == occ.component && g.folder == "sketches") {
                 children.push(self.build_folder_node(occ.component, Some(&path), "sketches", "Sketches", false, sketches));
             }
+
+            // 4. Construction
             let construction = self.build_folder_children(occ.component, Some(&path), "construction");
             if !construction.is_empty() || self.session.doc.browser_groups.iter().any(|g| g.component == occ.component && g.folder == "construction")
             {
                 children.push(self.build_folder_node(occ.component, Some(&path), "construction", "Construction", false, construction));
             }
 
+            // 5. Features
+            if let Some(features_node) = self.build_features_folder_node(occ.component, Some(&path), false) {
+                children.push(features_node);
+            }
+
+            // 6. Joints
+            if let Some(joints_node) = self.build_occurrence_joints_node(occ_id, &key) {
+                children.push(joints_node);
+            }
+
+            // 7. Nested Occurrences
             children.extend(self.build_occurrence_nodes(occ.component, &path));
 
             let badge = if !enabled {
@@ -1072,6 +1177,17 @@ impl<'a> BrowserTreeCtx<'a> {
                 None
             };
 
+            let first_placement = self.first_comp_seen.insert(occ.component);
+            let active = self.session.active_occurrence_path.as_deref() == Some(path.as_slice())
+                || (self.session.active_occurrence_path.is_none() && self.session.active_component == occ.component && first_placement);
+            let inactive_dimmed = if self.session.active_component == 0 {
+                false
+            } else if let Some(active_path) = &self.session.active_occurrence_path {
+                !path.starts_with(active_path.as_slice())
+            } else {
+                !self.session.doc.component_within(occ.component, self.session.active_component)
+            };
+
             out.push(
                 BrowserNode {
                     id: key,
@@ -1080,13 +1196,13 @@ impl<'a> BrowserTreeCtx<'a> {
                     icon: "component",
                     visible: Some(visible),
                     vis_key: Some(vis_key),
-                    color: None,
-                    opacity: None,
-                    suppressed: false,
-                    error: None,
                     badge,
-                    default_open: true,
+                    component_id: Some(occ.component),
+                    active: Some(active),
+                    inactive_dimmed,
+                    default_open: false,
                     children,
+                    ..Default::default()
                 }
                 .into_json(),
             );
@@ -1103,22 +1219,8 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
     // 1. Document Settings (Units + Parameters)
     let mut settings_children = Vec::with_capacity(1 + param_entries.len());
     settings_children.push(
-        BrowserNode {
-            id: "units".to_string(),
-            kind: "settings",
-            label: format!("Units: {}", s.doc.units),
-            icon: "settings",
-            visible: None,
-            vis_key: None,
-            color: None,
-            opacity: None,
-            suppressed: false,
-            error: None,
-            badge: None,
-            default_open: false,
-            children: Vec::new(),
-        }
-        .into_json(),
+        BrowserNode { id: "units".to_string(), kind: "settings", label: format!("Units: {}", s.doc.units), icon: "settings", ..Default::default() }
+            .into_json(),
     );
     for &(name, expr, val) in param_entries {
         settings_children.push(
@@ -1127,15 +1229,9 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
                 kind: "param",
                 label: name.to_string(),
                 icon: "params",
-                visible: None,
                 vis_key: Some(expr.to_string()),
-                color: None,
-                opacity: None,
-                suppressed: false,
-                error: None,
                 badge: format_param_badge(val, expr),
-                default_open: false,
-                children: Vec::new(),
+                ..Default::default()
             }
             .into_json(),
         );
@@ -1146,15 +1242,9 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
             kind: "settings",
             label: "Document Settings".to_string(),
             icon: "settings",
-            visible: None,
-            vis_key: None,
-            color: None,
-            opacity: None,
-            suppressed: false,
-            error: None,
-            badge: None,
             default_open: false,
             children: settings_children,
+            ..Default::default()
         }
         .into_json(),
     );
@@ -1168,15 +1258,8 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
                 kind: "view",
                 label: label.to_string(),
                 icon: "view",
-                visible: None,
                 vis_key: Some(view_key.to_string()),
-                color: None,
-                opacity: None,
-                suppressed: false,
-                error: None,
-                badge: None,
-                default_open: false,
-                children: Vec::new(),
+                ..Default::default()
             }
             .into_json(),
         );
@@ -1188,15 +1271,8 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
                 kind: "view",
                 label: nv.name.clone(),
                 icon: "perspective",
-                visible: None,
                 vis_key: Some(nv.name.clone()),
-                color: None,
-                opacity: None,
-                suppressed: false,
-                error: None,
-                badge: None,
-                default_open: false,
-                children: Vec::new(),
+                ..Default::default()
             }
             .into_json(),
         );
@@ -1207,15 +1283,9 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
             kind: "views",
             label: "Named Views".to_string(),
             icon: "folder",
-            visible: None,
-            vis_key: None,
-            color: None,
-            opacity: None,
-            suppressed: false,
-            error: None,
-            badge: None,
             default_open: false,
             children: view_children,
+            ..Default::default()
         }
         .into_json(),
     );
@@ -1238,7 +1308,12 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
         root_children.push(ctx.build_folder_node(0, None, "construction", "Construction", false, root_construction));
     }
 
-    // 7. Joints (omitted if empty)
+    // 7. Features (closed by default; primary History lives in the bottom timeline bar)
+    if let Some(features_node) = ctx.build_features_folder_node(0, None, true) {
+        root_children.push(features_node);
+    }
+
+    // 8. Joints (omitted if empty)
     if !s.doc.assembly.joints.is_empty() {
         let joints_children: Vec<Value> = s
             .doc
@@ -1253,13 +1328,9 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
                     icon: "joint",
                     visible: Some(s.joint_visible(j.id)),
                     vis_key: Some(j.id.to_string()),
-                    color: None,
-                    opacity: None,
                     suppressed: j.suppressed,
-                    error: None,
                     badge: Some(joint_kind_label(j.kind).to_string()),
-                    default_open: false,
-                    children: Vec::new(),
+                    ..Default::default()
                 }
                 .into_json()
             })
@@ -1273,95 +1344,64 @@ fn build_browser_tree(s: &Session, world: &solidcraft_engine::doc::ModelState, p
                 icon: "folder",
                 visible: Some(joints_visible),
                 vis_key: Some("c0/joints".to_string()),
-                color: None,
-                opacity: None,
-                suppressed: false,
-                error: None,
-                badge: None,
                 default_open: false,
                 children: joints_children,
+                ..Default::default()
             }
             .into_json(),
         );
     }
 
-    // 8. Sub-components / Occurrences
+    // 9. Sub-components / Occurrences (sorted via doc.sort_placements, closed by default)
     root_children.extend(ctx.build_occurrence_nodes(0, &[]));
-
-    // 9. History (Timeline features)
-    let history_children: Vec<Value> = s
-        .doc
-        .features
-        .iter()
-        .map(|f| {
-            let error = ctx.feature_errors.get(&f.id).cloned();
-            BrowserNode {
-                id: format!("feature:{}", f.id),
-                kind: "feature",
-                label: f.name.clone(),
-                icon: feature_icon(&f.kind),
-                visible: None,
-                vis_key: None,
-                color: None,
-                opacity: None,
-                suppressed: f.suppressed,
-                error,
-                badge: Some(f.kind.type_name().to_string()),
-                default_open: false,
-                children: Vec::new(),
-            }
-            .into_json()
-        })
-        .collect();
-    root_children.push(
-        BrowserNode {
-            id: "c0/history".to_string(),
-            kind: "folder",
-            label: "History".to_string(),
-            icon: "history",
-            visible: None,
-            vis_key: None,
-            color: None,
-            opacity: None,
-            suppressed: false,
-            error: None,
-            badge: None,
-            default_open: false,
-            children: history_children,
-        }
-        .into_json(),
-    );
 
     let root_label = if s.doc.name.is_empty() { "Untitled".to_string() } else { s.doc.name.clone() };
     BrowserNode {
         id: "c0".to_string(),
         kind: "root",
         label: root_label,
-        icon: if s.doc.occurrences.is_empty() { "component" } else { "assembly" },
+        icon: "component",
         visible: None,
-        vis_key: None,
-        color: None,
-        opacity: None,
-        suppressed: false,
-        error: None,
-        badge: None,
+        component_id: Some(0),
+        active: Some(s.active_component == 0),
+        inactive_dimmed: s.active_component != 0,
         default_open: true,
         children: root_children,
+        ..Default::default()
     }
     .into_json()
 }
 
+fn active_body_name_set(s: &Session) -> Option<std::collections::HashSet<String>> {
+    s.active_occurrence_path.as_deref().and_then(|p| s.occurrence_bodies(p, true).ok()).map(|names| names.into_iter().collect())
+}
+
+fn is_body_faded(s: &Session, body: &solidcraft_engine::doc::ModelBody, active_names: &Option<std::collections::HashSet<String>>) -> bool {
+    if s.body_disabled(&body.name) {
+        return true;
+    }
+    if let Some(names) = active_names {
+        !names.contains(&body.name)
+    } else {
+        s.active_component != 0 && !s.doc.component_within(body.component, s.active_component)
+    }
+}
+
 fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Value) -> Result<Value, String> {
     let world = s.world_state().map_err(|e| e.to_string())?;
+    let active_names = active_body_name_set(s);
     let mut bodies = Vec::with_capacity(world.bodies.len());
     for body in &world.bodies {
         let visible = s.body_visible(&body.name);
+        let faded = is_body_faded(s, body, &active_names);
         let color = body_color(s, body);
         let opacity = (s.doc.model_body_opacity(body) * s.display_opacity(&body.name)) as f32;
         let bounds = bounds_json(body.mesh_bounds());
         bodies.push(json!({
             "name": body.name,
+            "component_id": body.component,
             "visible": visible,
+            "faded": faded,
             "color": color,
             "opacity": opacity,
             "bounds": bounds,
@@ -1375,6 +1415,8 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
             "id": f.id.to_string(),
             "name": f.name,
             "kind": f.kind.type_name(),
+            "icon": feature_icon(&f.kind),
+            "component_id": f.component,
             "suppressed": f.suppressed,
             "error": error,
         }));
@@ -1410,11 +1452,14 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
         .collect();
 
     let browser_tree = build_browser_tree(s, &world, &param_entries);
+    let isolated = s.visibility.before_isolate.is_some();
 
     Ok(json!({
         "revision": revision,
         "design_name": s.doc.name,
         "auth_required": auth_required,
+        "active_component": s.active_component,
+        "isolated": isolated,
         "agent": agent,
         "bodies": bodies,
         "features": features,
@@ -1426,23 +1471,30 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
 
 fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
     let world = s.world_state().map_err(|e| e.to_string())?;
-    let visible: Vec<&solidcraft_engine::doc::ModelBody> =
-        world.bodies.iter().filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let active_names = active_body_name_set(s);
+    let all_bodies: Vec<&solidcraft_engine::doc::ModelBody> = world.bodies.iter().collect();
 
-    if visible.len() > 1 {
-        solidcraft_engine::kernel::for_each_on_threads(&visible, 16, |b| {
+    if all_bodies.len() > 1 {
+        solidcraft_engine::kernel::for_each_on_threads(&all_bodies, 16, |b| {
             let _ = b.mesh();
         });
     }
 
-    let mut scene_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
-    let mut bodies = Vec::with_capacity(visible.len());
+    let mut visible_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+    let mut all_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+    let mut bodies = Vec::with_capacity(all_bodies.len());
 
-    for body in visible {
+    for body in all_bodies {
+        let visible = s.body_visible(&body.name);
+        let disp_opacity = s.display_opacity(&body.name);
         let b = body.mesh_bounds();
         if !b.is_empty() {
-            scene_bounds.add(b.min);
-            scene_bounds.add(b.max);
+            all_bounds.add(b.min);
+            all_bounds.add(b.max);
+            if visible && disp_opacity > 0.0 {
+                visible_bounds.add(b.min);
+                visible_bounds.add(b.max);
+            }
         }
         let mesh = body.mesh();
         let mut positions = Vec::with_capacity(mesh.positions.len() * 3);
@@ -1478,11 +1530,19 @@ fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
             }
         }
         let color = body_color(s, body);
-        let opacity = (s.doc.model_body_opacity(body) * s.display_opacity(&body.name)) as f32;
+        let opacity = (s.doc.model_body_opacity(body) * disp_opacity) as f32;
+        let faded = is_body_faded(s, body, &active_names);
+        let isolate_ghost =
+            s.visibility.before_isolate.as_ref().is_some_and(|before| before.shown_bodies.contains(&body.name) && !visible && disp_opacity > 0.0);
         bodies.push(json!({
             "name": body.name,
+            "component_id": body.component,
+            "visible": visible,
+            "faded": faded,
+            "isolate_ghost": isolate_ghost,
             "color": color,
             "opacity": opacity,
+            "bounds": bounds_json(b),
             "positions": positions,
             "normals": normals,
             "indices": indices,
@@ -1490,8 +1550,12 @@ fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
         }));
     }
 
+    let scene_bounds = if visible_bounds.is_empty() { all_bounds } else { visible_bounds };
+
     Ok(json!({
         "revision": revision,
+        "active_component": s.active_component,
+        "isolated": s.visibility.before_isolate.is_some(),
         "bounds": bounds_json(scene_bounds),
         "bodies": bodies,
     }))
