@@ -257,9 +257,13 @@ const OUTLINE_OUT: f32 = 0.15;
 /// After it shows at half strength, the outline comes to full over this long, from this soon.
 const OUTLINE_RISE_FROM: f32 = 0.05;
 const OUTLINE_RISE: f32 = 0.45;
-/// Its corner radius, and the tint inside it as a fraction of the accent.
+/// Its corner radius, its line's width and strongest opacity, and the tint inside it, as
+/// fractions of the accent. A thin, half-strength line marks which view the tab is without
+/// pulling the eye off the model.
 const OUTLINE_RADIUS: u8 = 11;
-const OUTLINE_TINT: f32 = 0.035;
+const OUTLINE_WIDTH: f32 = 1.0;
+const OUTLINE_ALPHA: f32 = 0.45;
+const OUTLINE_TINT: f32 = 0.025;
 
 fn smooth(x: f32) -> f32 {
     let x = if x.is_finite() { x.clamp(0.0, 1.0) } else { 1.0 };
@@ -370,7 +374,7 @@ pub(crate) fn paint_hover_outline(app: &SolveApp, ui: &egui::Ui) {
         ui.painter().rect_stroke(
             rect,
             OUTLINE_RADIUS,
-            Stroke::new(2.0, t.accent.gamma_multiply(outline.strength().clamp(0.0, 1.0))),
+            Stroke::new(OUTLINE_WIDTH, t.accent.gamma_multiply(OUTLINE_ALPHA * outline.strength().clamp(0.0, 1.0))),
             StrokeKind::Inside,
         );
     }
