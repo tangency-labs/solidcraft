@@ -1287,8 +1287,10 @@ fn a_callout_after_only_cuts_and_sketches_measures_no_hole_space() {
     let (c, kernel) = solidcraft_kernel::profile::capture(|| callout(&mut s, "H"));
     assert_eq!(lines(&c), ["Ø6.00 THRU"], "{c}");
     assert_eq!(kernel.boolean_ms, 0.0, "{c}");
-    // A join anywhere is measured, and still reads the hole open.
-    run(&mut s, "solid.box", json!({"corner": [50, 0, 8], "length": 5, "width": 5, "height": 5, "operation": "join"}));
+    // A join in the hole's neighbourhood (here 2.5 thousandths inside the bore's line, over the
+    // mouth slice only) is measured, and still reads the hole open. One clear of it is proved
+    // clear from the faces, with no boolean (`the_space_prefilter_measures_what_it_cannot_place`).
+    run(&mut s, "solid.box", json!({"corner": [17.9975, 10, 8], "length": 5, "width": 10, "height": 5, "operation": "join"}));
     let (c, kernel) = solidcraft_kernel::profile::capture(|| callout(&mut s, "H"));
     assert_eq!(lines(&c), ["Ø6.00 THRU"], "{c}");
     assert!(kernel.boolean_ms > 0.0, "{c}");
@@ -1805,5 +1807,152 @@ fn which_lump_closes_the_hole_does_not_depend_on_any_body_name() {
         cylinder_on_axis(&mut s, 10.0, 7.0, 1.0, "new", Some("Plate (1)"));
         assert!(s.model.state().bodies.iter().any(|b| b.name == "Plate (1)"));
         assert_through(&format!("new body named Plate (1), countersunk {countersunk}"), &callout(&mut s, "H"));
+    }
+}
+
+/// The callout of `feature` read with the exact pre-check of the hole's space off and then on:
+/// both must say the same, whatever the model. Also the boolean time of the second read, which is
+/// nothing when the pre-check proved the space clear.
+fn same_with_and_without_the_prefilter(label: &str, s: &mut Session, feature: &str) -> (Value, f64) {
+    let full = solidcraft_doc::drawing::hole_callout::without_space_prefilter(|| callout(s, feature));
+    let (fast, kernel) = solidcraft_kernel::profile::capture(|| callout(s, feature));
+    assert_eq!(fast, full, "{label}: the pre-check changed the answer");
+    (fast, kernel.boolean_ms)
+}
+
+#[test]
+fn sixty_four_open_holes_after_a_far_join_measure_no_hole_space() {
+    // An 800 x 100 x 10 plate with 64 open Ø6 through holes and a later join on the same body
+    // (a 10 mm boss 2 high, nowhere near a hole): each callout used to cut the hole's whole
+    // length out of the plate with a boolean to find nothing in it. Exact faces show the boss
+    // and the plate's faces clear of every hole's space, so no boolean is made.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 800, "width": 100, "height": 10, "body_name": "Plate"}));
+    for i in 0..8 {
+        for j in 0..8 {
+            let at = [50.0 + f64::from(i) * 95.0, 10.0 + f64::from(j) * 10.0, 10.0];
+            run(&mut s, "solid.hole", json!({"position": at, "diameter": 6, "name": format!("T{i}_{j}")}));
+        }
+    }
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [400, 50, 10], "axis": [0, 0, 1], "diameter": 10, "height": 2, "operation": "join", "name": "Far", "targets": ["Plate"]}),
+    );
+    let (all, kernel) = solidcraft_kernel::profile::capture(|| {
+        let mut read = Vec::new();
+        for i in 0..8 {
+            for j in 0..8 {
+                read.push(callout(&mut s, &format!("T{i}_{j}")));
+            }
+        }
+        read
+    });
+    for (k, c) in all.iter().enumerate() {
+        assert_eq!(c["status"], "resolved", "hole {k}: {c}");
+        assert_eq!(lines(c), ["Ø6.00 THRU"], "hole {k}: {c}");
+    }
+    assert_eq!(kernel.boolean_ms, 0.0, "no hole's space is cut out of the plate");
+}
+
+#[test]
+fn the_space_prefilter_never_changes_what_a_callout_reads() {
+    // Material near a Ø6 through hole (bore radius 3, its space 4 thousandths inside), from
+    // well clear to well inside, on top of the plate, over the exit and as a thin web.
+    // Whatever the pre-check decides, the answer is the full check's.
+    let dists = [3.5, 3.0 + 1e-3, 3.0, 3.0 - 1e-6, 3.0 - 1e-4, 3.0 - 1e-3, 3.0 - 2e-3, 3.0 - 3e-3, 2.996, 2.996 - 1e-6, 2.99, 2.9, 2.0];
+    for d in dists {
+        let tops = [
+            ("block on top", json!({"corner": [15.0 + d, 5, 8], "length": 10, "width": 20, "height": 3, "operation": "join"})),
+            ("web on top", json!({"corner": [5, 15.0 + d, 8], "length": 20, "width": 0.2, "height": 3, "operation": "join"})),
+            ("slab at the exit", json!({"corner": [15.0 + d, 0, -3], "length": 10, "width": 30, "height": 3, "operation": "join"})),
+        ];
+        for (what, p) in tops {
+            let mut s = Session::default();
+            through_plate(&mut s);
+            run(&mut s, "solid.box", p);
+            let (c, ms) = same_with_and_without_the_prefilter(&format!("{what} at {d}"), &mut s, "H");
+            if d >= 3.0 {
+                assert_eq!(lines(&c), ["Ø6.00 THRU"], "{what} at {d}: {c}");
+            }
+            if d >= 3.0 + 1e-3 {
+                assert_eq!(ms, 0.0, "{what} at {d} is proved clear without a boolean: {c}");
+            }
+            if d <= 2.9 {
+                assert_eq!(c["status"], "failed", "{what} at {d}: {c}");
+                assert!(ms > 0.0, "{what} at {d} is measured: {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_space_prefilter_measures_what_it_cannot_place() {
+    let mut s = Session::default();
+    through_plate(&mut s);
+    // A boss tangent to the bore from outside, standing on the plate: clear, and proved so.
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [21, 15, 8], "axis": [0, 0, 1], "diameter": 6, "height": 3, "operation": "join", "targets": ["Plate"]}),
+    );
+    let (c, ms) = same_with_and_without_the_prefilter("a boss tangent to the bore", &mut s, "H");
+    assert_eq!(lines(&c), ["Ø6.00 THRU"], "{c}");
+    assert_eq!(ms, 0.0, "{c}");
+    // Plugs across the mouth, in the bore and at the exit: never skipped, same answer.
+    for (z0, h) in [(7.0, 2.0), (7.9, 0.3), (4.0, 1.0), (0.0, 1.0)] {
+        let mut s = Session::default();
+        through_plate(&mut s);
+        cylinder_on_axis(&mut s, 6.0, z0, h, "join", None);
+        let (c, _) = same_with_and_without_the_prefilter(&format!("plug {z0}+{h}"), &mut s, "H");
+        assert_eq!(c["status"], "failed", "plug {z0}+{h}: {c}");
+    }
+    // A hole turned off the axes of the model, one slanted through the plate, and a plate
+    // turned with the hole in it, each with material far from the hole joined to it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 8], "diameter": 6, "direction": [0.3, 0, -1], "name": "H"}));
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 8], "length": 5, "width": 5, "height": 5, "operation": "join"}));
+    let (c, _) = same_with_and_without_the_prefilter("a slanted hole", &mut s, "H");
+    assert_eq!(c["status"], "resolved", "{c}");
+    for near in [false, true] {
+        let mut s = Session::default();
+        through_plate(&mut s);
+        let corner = if near { [15.0 + 2.9, 10.0, 8.0] } else { [50.0, 0.0, 8.0] };
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 5, "width": 5, "height": 5, "operation": "join"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 1, 0], "angle": "30 deg"}));
+        let (c, ms) = same_with_and_without_the_prefilter(&format!("a turned plate, material near: {near}"), &mut s, "H");
+        assert_eq!(c["status"], if near { "failed" } else { "resolved" }, "{c}");
+        if !near {
+            assert_eq!(ms, 0.0, "a turned plate is placed by its own geometry: {c}");
+        }
+    }
+    // A far plate in the hole's line, and a hole through two plates.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 98], "body_name": "Near"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "corner": [0, 0, 38], "body_name": "Far"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 100], "diameter": 6, "name": "H"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 100], "length": 5, "width": 5, "height": 2, "operation": "join", "targets": ["Near"]}));
+    let (c, _) = same_with_and_without_the_prefilter("two plates", &mut s, "H");
+    assert_eq!(lines(&c), ["Ø6.00 THRU"], "{c}");
+    run(&mut s, "solid.box", json!({"corner": [16, 10, 38], "length": 10, "width": 10, "height": 2, "operation": "join", "targets": ["Far"]}));
+    let (c, _) = same_with_and_without_the_prefilter("two plates, the far one part filled", &mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    // Counterbore, countersink and a lump the join left of its own.
+    for countersunk in [false, true] {
+        for (d, z) in [(10.0, 7.0), (14.0, 3.0)] {
+            let mut s = Session::default();
+            plate_with_hole_form(&mut s, countersunk);
+            cylinder_on_axis(&mut s, d, z, 1.0, "join", None);
+            same_with_and_without_the_prefilter(&format!("countersunk {countersunk}, plug Ø{d} at {z}"), &mut s, "H");
+        }
+        let mut s = Session::default();
+        plate_with_hole_form(&mut s, countersunk);
+        run(&mut s, "solid.box", json!({"corner": [50, 0, 8], "length": 5, "width": 5, "height": 5, "operation": "join"}));
+        let (c, ms) = same_with_and_without_the_prefilter(&format!("countersunk {countersunk}, far join"), &mut s, "H");
+        assert_eq!(lines(&c)[0], "Ø6.00 THRU", "{c}");
+        if countersunk {
+            assert!(ms > 0.0, "a countersink's space is measured: {c}");
+        }
     }
 }

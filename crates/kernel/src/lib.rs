@@ -35,6 +35,7 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
+mod cylinder_clear;
 mod delete_face;
 mod distance;
 pub mod dogbone;

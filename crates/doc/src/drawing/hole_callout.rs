@@ -919,6 +919,9 @@ fn filled_since(
         (a, b) => a.or(b),
     };
     let run = depth.or_else(reach)?;
+    if prefilter_enabled() && space_clear(&now_bodies, to, r, form, run, through) {
+        return None;
+    }
     let (tools, e) = hole_space(to.0, to.1, r, form, run);
     let (now, pieces) = common(&now_bodies, &tools);
     let least = 1e-6 * (1.0 + r * r);
@@ -952,6 +955,119 @@ fn filled_since(
     } else {
         Filled::Inside
     })
+}
+
+thread_local! {
+    static PREFILTER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn prefilter_enabled() -> bool {
+    !PREFILTER_OFF.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with the exact pre-check of [`space_clear`] off on this thread, so every callout
+/// measures the hole's space with the full check. Tests use it to show that the pre-check never
+/// changes an answer.
+#[doc(hidden)]
+pub fn without_space_prefilter<R>(f: impl FnOnce() -> R) -> R {
+    let before = PREFILTER_OFF.with(|c| c.replace(true));
+    let out = f();
+    PREFILTER_OFF.with(|c| c.set(before));
+    out
+}
+
+/// `p` moved `t` along `d`.
+fn axpy(p: [f64; 3], d: [f64; 3], t: f64) -> [f64; 3] {
+    [p[0] + d[0] * t, p[1] + d[1] * t, p[2] + d[2] * t]
+}
+
+/// Whether the exact geometry of `bodies` proves that none of their material lies in the space
+/// of the hole drilled at `to` (start, direction), so [`filled_since`] has nothing to measure. Only
+/// ever `true` when that is proved; any doubt (a form it does not read, a face it cannot place,
+/// a tolerance, a failure of the kernel) is `false` and the space is measured as always. It
+/// reads each body's exact box and exact record, never a mesh.
+///
+/// The space is the solid of revolution of [`hole_space`]: for a simple or drilled hole, the
+/// cylinder of radius `rho = r - e` about the axis through `at` along `a`, from `e` above the
+/// start to `run - e` below it. Let `m = e / 2`.
+///
+/// Proof. A body's material is a closed region and its boundary is its faces. Say every face
+/// of the body is at least `m` from the space. The inside of the space is connected, so it is
+/// wholly inside the material or wholly outside it, and it holds the mouth point on the axis
+/// (`e` below the start): if that point is not in the material, none of the space is, the
+/// body's share of it has no volume and `filled_since`'s boolean would return nothing. The mouth
+/// point is outside every body already for a through hole (`measure` fails the hole otherwise,
+/// before this); a blind hole is classified here, exactly. A body whose exact box is clear of the
+/// space's box has no face or material there, whatever its faces are. For the other bodies each
+/// face is placed by its exact surface, a superset of the face:
+///
+/// - a plane, when the whole space is on one side of it by more than `m` (a plane beside the
+///   hole, above it or below it);
+/// - a cylinder with an axis parallel to the hole's, when the space is inside it or outside it by
+///   more than `m` (the hole's own bore, another hole, a round corner);
+/// - a plane across the axis (the face the hole starts on, the faces at its exit), by its trim:
+///   every edge of the face (lines and circles) is more than `rho + m` from the point `c` where
+///   the plane meets the axis, so the disc of radius `rho` about `c`, which holds all of the
+///   space that is in the plane, is wholly in the face or wholly out of it, and the kernel says
+///   `c` is not on the face. A plug across the hole has a face with `c` on it, a web has an edge
+///   near `c`, so each fails here and is measured;
+/// - nothing else (cone, sphere, torus, spline, a tilted plane across the hole): not proved.
+///
+/// Faces are placed by geometry, never by name, so a feature that kept or changed the hole's face
+/// names changes nothing. Material in the mouth slice above the start, in the bore or in the
+/// stretch past the exit has a face meeting the space, or the body swallows the space (the mouth
+/// point is in it); each of those is `false`.
+fn space_clear(bodies: &[&crate::ModelBody], to: (Vec3, Vec3), r: f64, form: &Form, run: f64, mouth_open: bool) -> bool {
+    if !matches!(form, Form::Simple | Form::Drilled { .. }) {
+        return false;
+    }
+    let (at, dir) = ([to.0.x, to.0.y, to.0.z], [to.1.x, to.1.y, to.1.z]);
+    let l = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !((l - 1.0).abs() < 1e-6) {
+        return false;
+    }
+    let a = [dir[0] / l, dir[1] / l, dir[2] / l];
+    let e = 1e-3 * (1.0 + r);
+    if !(r.is_finite() && run.is_finite() && at.iter().all(|x| x.is_finite()) && run > 4.0 * e && r > 2.0 * e) {
+        return false;
+    }
+    let (rho, m) = (r - e, e / 2.0);
+    // The space's axis runs from `top` (e above the start) to `bottom`.
+    let (top, bottom) = (axpy(at, a, -e), axpy(at, a, run - e));
+    let reach = rho + m;
+    let lo = [top[0].min(bottom[0]) - reach, top[1].min(bottom[1]) - reach, top[2].min(bottom[2]) - reach];
+    let hi = [top[0].max(bottom[0]) + reach, top[1].max(bottom[1]) + reach, top[2].max(bottom[2]) + reach];
+    let mouth = axpy(at, a, e);
+    let mouth = Vec3::new(mouth[0], mouth[1], mouth[2]);
+    for b in bodies {
+        let body = &b.body;
+        let tol = body.tolerance();
+        if body.is_mesh() || !(tol.is_finite() && tol <= e / 8.0) {
+            return false;
+        }
+        let Ok(bb) = body.exact_bounds() else { return false };
+        if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+            return false;
+        }
+        let pad = 2.0 * tol + 1e-6;
+        let apart = bb.max.x + pad < lo[0]
+            || hi[0] < bb.min.x - pad
+            || bb.max.y + pad < lo[1]
+            || hi[1] < bb.min.y - pad
+            || bb.max.z + pad < lo[2]
+            || hi[2] < bb.min.z - pad;
+        if apart {
+            continue;
+        }
+        if !mouth_open && !matches!(body.classify_point(mouth), Ok(PointClass::Outside)) {
+            return false;
+        }
+        let (t, bt) = (Vec3::new(top[0], top[1], top[2]), Vec3::new(bottom[0], bottom[1], bottom[2]));
+        if !body.faces_clear_of_cylinder(t, bt, rho, m) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The cosine of the angle between unit directions `a` and `b`, through the kernel
