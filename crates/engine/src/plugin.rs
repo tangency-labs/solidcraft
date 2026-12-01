@@ -5,9 +5,12 @@ pub use craft_plugin::ui;
 pub use craft_plugin::{
     API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
     MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
-    check_input, conditions, dialog, directory_read_fields, images, shader, swatches, theme, valid_icon_path, valid_id,
+    check_input, conditions, dialog, directory_read_fields, images, screen, shader, swatches, theme, valid_icon_path, valid_id,
 };
 use craft_plugin::{CommandSchema, PluginHost};
+/// A live screen's runtime (`screen@0.1`), for the app's worker thread.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub use craft_plugin_wasm::{RuntimeOptions, ScreenSession, screen_thread_stack_bytes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -393,12 +396,14 @@ pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
 
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
+    "assembly.propagate",
     "canvas.insert",
     "component.insert_design",
     "component.links",
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
+    "inspect.where_used",
     "motion.export",
     "motion.export_animation",
     "parameters.export",
@@ -453,6 +458,7 @@ fn input_only_command(id: &str) -> bool {
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
+            | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
             | "file.insert_gerber"
@@ -570,6 +576,35 @@ pub fn read_package(path: &str) -> Result<Package> {
     let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
     Ok(Package { requested_limits, manifest, approval, component })
+}
+
+/// A live-screen plugin (`screen@0.1`) ready to start, checked as a run is: the package at `path`
+/// still has the approved hash, is enabled, and asks for no more than the app allows. Its code
+/// runs only when the app starts the screen ([`craft_plugin_wasm::ScreenSession`]).
+pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Package> {
+    let package = with_installed(session, path, || read_package(path))?;
+    if package.approval != approval {
+        return Err(
+            HostError::PermissionDenied { permission: "the package changed since it was reviewed; install and review it again".into() }.into()
+        );
+    }
+    if session.disabled_plugins.contains(&package.manifest.id) {
+        return Err(error("plugin is disabled"));
+    }
+    if let Some(grants) = session.plugin_state.grants.get(&package.manifest.id)
+        && grants.package_hash.as_deref() != Some(package.approval.as_str())
+    {
+        return Err(HostError::PermissionDenied {
+            permission: "stored plugin grants need re-approval for this manifest and component; install and review again".into(),
+        }
+        .into());
+    }
+    let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
+    if rt.screen.is_none() {
+        return Err(error("this plugin has no screen"));
+    }
+    host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
+    Ok(package)
 }
 
 /// Whether `folder` is an installed package in the app's own plugins folder (`{plugins}/<id>`).

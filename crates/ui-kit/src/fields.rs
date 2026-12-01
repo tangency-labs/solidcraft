@@ -501,6 +501,13 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     (enter, changed)
 }
 
+/// Plain single-line field that also accepts horizontal wheel and trackpad input.
+/// Returns (Enter, changed). Tokens: `same as field`.
+pub fn scrollable_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
+    let (enter, changed, _) = editor_with(ui, value, hint, false, 0.0, |ui, edit| scroll_text_edit(ui, row_height(), false, edit.clip_text(false)));
+    (enter, changed)
+}
+
 /// Plain field reserving trailing space for an in-field value such as a counter.
 pub fn text_field_reserving(ui: &mut Ui, value: &mut String, hint: &str, reserve: f32) -> (bool, Response) {
     let (enter, _, response) = editor_reserving(ui, value, hint, false, reserve);
@@ -535,18 +542,71 @@ pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
 pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String) -> Response {
     super::layout::sized_row(ui, label, row_height() * 3.0, |ui| {
         let t = Tokens::get();
-        let mut response = ui.add_sized(
-            vec2(dimension(ui.available_width()), row_height() * 3.0),
-            text_input(egui::TextEdit::multiline(value))
-                .id(id)
-                .desired_rows(3)
-                .font(egui::FontId::monospace(t.font_label))
-                .background_color(t.input_fill()),
-        );
+        let edit = text_input(egui::TextEdit::multiline(value)).id(id).desired_rows(3).font(egui::FontId::monospace(t.font_label));
+        let mut response = scroll_text_edit(ui, row_height() * 3.0, true, edit);
         super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
         publish(ui, &response, egui::Role::TextInput);
         response
     })
+}
+
+/// The viewport owns the field chrome; only the editable text and caret scroll.
+fn scroll_text_edit(ui: &mut Ui, height: f32, multiline: bool, edit: egui::TextEdit<'_>) -> Response {
+    use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
+
+    let t = Tokens::get();
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        let size = vec2(dimension(ui.available_width()), height);
+        let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+        ui.set_clip_rect(ui.clip_rect().intersect(rect));
+        ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
+        // Don't turn vertical wheel input into horizontal motion (or vice versa).
+        ui.style_mut().always_scroll_the_only_direction = false;
+        let area = if multiline {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::horizontal().scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        };
+        let mut response = area
+            .max_width(size.x)
+            .max_height(size.y)
+            .min_scrolled_width(0.0)
+            .min_scrolled_height(0.0)
+            .auto_shrink(false)
+            .animated(false)
+            // A pointer drag belongs to text selection, not scrolling the viewport.
+            .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
+            .show(ui, |ui| {
+                let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.form_inset.round() as i8, 0));
+                let width = dimension(ui.available_width());
+                // `add_sized` centres overflowing widgets; grow from the top left instead.
+                let reveal_caret = ui.input(|input| input.key_pressed(egui::Key::Home) || input.key_pressed(egui::Key::End));
+                let output = edit.frame(frame).desired_width(width).min_size(vec2(width, height)).show(ui);
+                if reveal_caret
+                    && output.response.has_focus()
+                    && let Some(cursor) = output.cursor_range
+                {
+                    // TextEdit requests scrolling on cursor changes. Home or End must also
+                    // reveal a caret that was already at the boundary before a wheel scroll.
+                    let origin = output.galley_pos.to_vec2() - vec2(output.galley.rect.left(), 0.0);
+                    let caret = output.galley.pos_from_cursor(cursor.primary).translate(origin);
+                    let axis = usize::from(multiline);
+                    let clip = ui.clip_rect();
+                    if caret.min[axis] < clip.min[axis] || caret.max[axis] > clip.max[axis] {
+                        ui.scroll_to_rect(caret, None);
+                    }
+                }
+                output.response.response
+            })
+            .inner;
+        let visuals = ui.visuals();
+        let stroke = if response.has_focus() { visuals.selection.stroke } else { visuals.widgets.style(&response).bg_stroke };
+        ui.painter().rect_stroke(rect, t.control_radius, stroke, egui::StrokeKind::Inside);
+        // Keep the text editor's ID and events, but anchor menus and scenario handles to the viewport.
+        response.rect = rect;
+        response
+    })
+    .inner
 }
 
 /// Supplied entry in a searchable dropdown. Handles are optional stable application aliases.
@@ -1187,15 +1247,25 @@ fn editor(ui: &mut Ui, value: &mut String, hint: &str, completion: bool) -> (boo
 
 /// `editor` whose text stops `reserve` points short of its right edge, for controls drawn there.
 fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: bool, reserve: f32) -> (bool, bool, Response) {
+    editor_with(ui, value, hint, completion, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
+}
+
+fn editor_with(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    completion: bool,
+    reserve: f32,
+    show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
+) -> (bool, bool, Response) {
     let t = Tokens::get();
-    let width = dimension(ui.available_width());
     let font = egui::FontId::monospace(t.font_label);
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
         let inset = t.form_inset.round() as i8;
         edit = edit.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 });
     }
-    let mut response = ui.add_sized(vec2(width, row_height()), edit);
+    let mut response = show(ui, edit);
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
     }
@@ -2649,7 +2719,9 @@ fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8,
 /// (what stands in for a value there); `""` for none.
 pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_tab: bool, hint: &str) -> Response {
     let t = Tokens::get();
-    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0);
+    // Its frame's side margins are the theme's text-edit padding.
+    let margins = 2.0 * ui.spacing().button_padding.x;
+    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins);
     // At least that wide: in an area the space left is last frame's width, which can't grow.
     let mut edit = egui::TextEdit::singleline(value).id(id).desired_width(width).min_size(vec2(width, 0.0)).background_color(t.input_fill());
     if !hint.is_empty() {
@@ -2676,11 +2748,13 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
 }
 
 /// How wide a value field on the canvas is: `base` for a number, as wide as an expression typed
-/// into it (parameter names, a formula), up to three times `base`.
-fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
+/// into it (parameter names, a formula), up to three times `base`. `room` is what it needs beside
+/// its text: a field's own side margins, both together, which also hold the cursor after the
+/// last character. Narrower, the field slides its text left while it is edited and cuts off its
+/// first character (#21922).
+fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32, room: f32) -> f32 {
     let text = ui.fonts_mut(|fonts| fonts.layout_no_wrap(value.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
-    // Room for the cursor after the last character.
-    (text + Tokens::get().space_6).clamp(base, base * 3.0)
+    (text + room).clamp(base, base * 3.0)
 }
 
 /// Placement editor whose owner routes Enter and Tab (including rejected expressions).
@@ -2688,7 +2762,9 @@ fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
 pub fn placement_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_body);
-    let size = placement_field_content_size(ui, value);
+    // As wide as its text with the side margins `text_input` gives it, within the room its owner
+    // keeps for it (the content size and those margins).
+    let size = vec2(grown_width(ui, value, &font, placement_base(), 2.0 * t.form_inset), placement_field_content_size(ui, value).y);
     // egui 0.37 floors a text edit's height at the theme's interact height: lower it for this one.
     let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, size.y);
     let mut response = ui.add(
@@ -2760,7 +2836,14 @@ pub fn placement_field_content_size(ui: &Ui, value: &str) -> egui::Vec2 {
     let font = egui::FontId::proportional(t.font_body);
     // Retain the native hit target: a taller editor would intercept nearby sketch picks.
     let height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + ui.spacing().extra_text_line_spacing + t.space_4;
-    vec2(grown_width(ui, value, &font, t.control_height * 3.0 - t.space_6), height)
+    // Room for the cursor after the last character.
+    vec2(grown_width(ui, value, &font, placement_base(), t.space_6), height)
+}
+
+/// A placement editor's width for a number.
+fn placement_base() -> f32 {
+    let t = Tokens::get();
+    t.control_height * 3.0 - t.space_6
 }
 
 #[cfg(test)]

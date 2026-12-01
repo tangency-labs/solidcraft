@@ -288,6 +288,7 @@ impl Shape {
 
 /// One use of an edge by a face's loop: the edge's parameters and points, run as the loop runs,
 /// and their places in the face's chart, the angle round a roll unwrapped as the loop runs.
+#[derive(Clone)]
 struct UseChart {
     edge: usize,
     /// Actual output segment slots for this use, after final loop reorientation.
@@ -589,14 +590,12 @@ struct BendCorner {
     at: [f64; 2],
 }
 
-/// Region `r` run on past its edge from `a` to `z` (a line of its outline) by `by`, square across
-/// it, out to a modelled bend's sharp. At each end, the line before or after the edge is carried
-/// on to the sharp where it heads out across the edge; elsewhere (it runs on along the edge's
-/// line, or is round) the end steps out square to the edge, a step the bend's setback takes up
-/// again.
+/// Region `r` run on past its edge from `a` to `z` (a line of its outline, or of one of its holes:
+/// a tongue bent up from the edge of an opening) by `by`, square across it, out to a modelled
+/// bend's sharp. At each end, the line before or after the edge is carried on to the sharp where
+/// it heads out across the edge; elsewhere (it runs on along the edge's line, or is round) the end
+/// steps out square to the edge, a step the bend's setback takes up again.
 fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, tol: f64) -> std::result::Result<(Region2, RegionOrigins), String> {
-    let segs = &r.outer.segs;
-    let n = segs.len();
     let near = tol * 100.0;
     // The line of the outline the edge lies along (the outline may run on along it past the
     // edge's ends), and the edge's ends in the line's own order.
@@ -606,11 +605,13 @@ fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, 
         let u = (x - p).dot(d);
         ((x - p - d * u).len() <= near && u >= -near && u <= p.dist(q) + near).then_some(u)
     };
-    let (k, line, ua, uz) = segs
-        .iter()
+    // The outline first, then the holes: loop `li` (0 the outline) and its line `k`.
+    let (li, segs, k, line, ua, uz) = std::iter::once(&r.outer)
+        .chain(&r.holes)
         .enumerate()
-        .find_map(|(k, s)| Some((k, s, along(s, a)?, along(s, z)?)))
-        .ok_or("meets a modelled bend along an edge that is not on a line of its outline")?;
+        .find_map(|(li, l)| l.segs.iter().enumerate().find_map(|(k, s)| Some((li, &l.segs, k, s, along(s, a)?, along(s, z)?))))
+        .ok_or("meets a modelled bend along an edge that is not on a line of its outline or of a hole")?;
+    let n = segs.len();
     let (p, q) = if ua <= uz { (a, z) } else { (z, a) };
     let d = (q - p).normalized().ok_or("meets a modelled bend along an edge with no length")?;
     let extent = crate::sheet_surface_cuts::loop_box(&r.outer).size().len().max(1e-9);
@@ -633,7 +634,7 @@ fn to_sharp(r: &Region2, source: &RegionOrigins, (a, z): (Vec2, Vec2), by: f64, 
     // p..q may be only part of the current outline segment, especially after earlier joins.
     // Without contributor intervals, only a singleton parent can certify either new edge.
     let mut observer = FlatWork::new();
-    let parent = source.outer.get(k).unwrap_or(&None);
+    let parent = source.loop_at(li).and_then(|l| l.get(k)).unwrap_or(&None);
     let tag = if matches!(parent.as_deref(), Some([_])) && charge_sources(&mut observer, std::iter::once(parent), 4, false) {
         split_sources(parent)
     } else {
@@ -1205,7 +1206,8 @@ enum Reading {
 /// side, the side of the face at `face` or else of its largest face. A body that is no sheet of
 /// one thickness is refused, naming the thicknesses found.
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
-    match read_surfaces(mb, None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
+    let plain = crate::sheet_plain_threads::plain_threads(mb);
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1313,15 +1315,82 @@ fn read_surfaces(
         }
         engraved.insert(g);
     }
+    // Each face as modelled, in its chart: a point inside it with its outward normal there, and
+    // how far it spans. Only needed when recognizing a solid sheet or reading picked engravings.
+    let surface = mb.is_surface();
+    let modelled: Vec<Option<Shape>> = (0..count).map(|f| Shape::of(b, &q, f, false, tol).ok()).collect();
+    let probe = |f: usize| modelled.get(f).copied().flatten();
+    let faces_of = |e: usize| match q.edge_faces(e).as_slice() {
+        [x, y] => Some((*x, *y)),
+        _ => None,
+    };
+    // Recognizing, a step: a plane face between two faces level with each other, within ten
+    // tolerances, that stands no farther than that off their plane (a pad drawn a hair off the face
+    // it widens). The sheet runs on across it: its edge to the first of the two joins them, and
+    // the second's edge to it (below) is that joint's on the second; its other edges join
+    // nothing.
+    let (mut stepped, mut unjoined): (BTreeMap<usize, (usize, usize, usize)>, BTreeSet<usize>) = (BTreeMap::new(), BTreeSet::new());
+    if recognizing && !surface {
+        let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
+        for e in 0..edge_count {
+            let Some((x, y)) = faces_of(e).filter(|(x, y)| x != y) else { continue };
+            if let Some(a) = around.get_mut(x) {
+                a.push((e, y));
+            }
+            if let Some(a) = around.get_mut(y) {
+                a.push((e, x));
+            }
+        }
+        for (r, meets) in around.iter().enumerate() {
+            let Some(Shape::Plane { out: nr, .. }) = probe(r) else { continue };
+            let level = |g: usize| match probe(g) {
+                Some(Shape::Plane { plane, out }) if out.cross(nr).len() > 1e-9 => Some((plane, out)),
+                _ => None,
+            };
+            let points: Vec<Vec3> = meets.iter().filter_map(|(e, _)| q.edge_points(*e, sag)).flatten().map(|(_, p)| p).collect();
+            let mut found = Vec::new();
+            for (i, &(e1, g1)) in meets.iter().enumerate() {
+                for &(e2, g2) in meets.iter().skip(i + 1) {
+                    let (Some((p1, n1)), Some(_), Some(s1), Some(s2)) = (level(g1), level(g2), probe(g1), probe(g2)) else { continue };
+                    let beside = matches!(level_of(&s1, &s2, tol), Some((depth, true)) if g1 != g2 && depth.abs() <= tol * 10.0);
+                    let low = points.iter().all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
+                    if beside && low {
+                        found.push((e1, g1, e2, g2));
+                    }
+                }
+            }
+            let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
+            if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
+                continue;
+            }
+            stepped.insert(*e1, (*g1, *g2, *e2));
+            unjoined.extend(meets.iter().map(|(e, _)| *e).filter(|e| e != e1));
+        }
+    }
+    // The faces a step joins are one face of the sheet's side: each takes the lowest of them.
+    let mut one_face: Vec<usize> = (0..count).collect();
+    let mut joining = true;
+    while joining {
+        joining = false;
+        for &(g1, g2, _) in stepped.values() {
+            if let (Some(&x), Some(&y)) = (one_face.get(g1), one_face.get(g2))
+                && x != y
+            {
+                one_face.iter_mut().filter(|k| **k == x.max(y)).for_each(|k| *k = x.min(y));
+                joining = true;
+            }
+        }
+    }
     // The two faces each edge is between (one face twice for a roll's own seam), per-face
     // incident edges in ascending edge order, and which faces meet at an edge.
     let mut edge_pair: Vec<Option<(usize, usize)>> = Vec::with_capacity(edge_count);
     let mut face_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
     let mut meeting: BTreeSet<(usize, usize)> = BTreeSet::new();
     for e in 0..edge_count {
-        let p = match q.edge_faces(e).as_slice() {
-            [x, y] => Some((*x, *y)),
-            _ => None,
+        let p = match stepped.get(&e) {
+            Some(&(g1, g2, _)) => Some((g1, g2)),
+            None if unjoined.contains(&e) => None,
+            None => faces_of(e),
         };
         edge_pair.push(p);
         if let Some((x, y)) = p {
@@ -1353,11 +1422,6 @@ fn read_surfaces(
     let edges_of = |f: usize| face_edges.get(f).map(Vec::as_slice).unwrap_or(&[]);
     let touches = |g: usize, h: usize| meeting.contains(&(g, h));
 
-    // Each face as modelled, in its chart: a point inside it with its outward normal there, and
-    // how far it spans. Only needed when recognizing a solid sheet or reading picked engravings.
-    let surface = mb.is_surface();
-    let modelled: Vec<Option<Shape>> = (0..count).map(|f| Shape::of(b, &q, f, false, tol).ok()).collect();
-    let probe = |f: usize| modelled.get(f).copied().flatten();
     let charts: Vec<Option<(Region2, Vec<UseChart>)>> = if (recognizing && !surface) || !engraved.is_empty() {
         (0..count).map(|f| probe(f).and_then(|s| face_chart(b, &q, &s, f, sag, tol).ok())).collect()
     } else {
@@ -1590,9 +1654,11 @@ fn read_surfaces(
     // side, and the outside (one face with the base's edge strips beside the wall) a rim from
     // there. A face whose face behind is the sheet's is the sheet's other side.
     let thick = |g: usize| sheet.is_some_and(|d| behind(g).is_some_and(|(e, _, back)| back && (e - d).abs() <= tol * 10.0));
+    let touches_across =
+        |g: usize, h: usize| touches(g, h) || one_face.iter().enumerate().any(|(k, &o)| k != h && Some(&o) == one_face.get(h) && touches(g, k));
     let rim = |f: usize, g: usize| -> bool {
         let Some((_, h, _)) = behind(f) else { return false };
-        touches(g, h) && (!thick(g) || behind(g).is_some_and(|(_, inside, _)| touches(f, inside)))
+        touches_across(g, h) && (!thick(g) || behind(g).is_some_and(|(_, inside, _)| touches_across(f, inside)))
     };
     // Recognizing, what each loop of a shell's or a plate's face opens onto (see `Opening`),
     // followed across the faces round it to the first faces level with it.
@@ -2165,6 +2231,54 @@ fn read_surfaces(
     if order.is_empty() {
         return err("every face of the body is skipped");
     }
+    // The sheet runs on across a step in one plane: of the parts the steps part the panels into,
+    // the one with the most area stays where the body has it, and each other part is moved, with
+    // all its panels, onto the plane of the part it steps from, less than ten tolerances.
+    let mut step_shift: BTreeMap<usize, Vec3> = BTreeMap::new();
+    if !stepped.is_empty() {
+        let mut part: BTreeMap<usize, usize> = order.iter().map(|f| (*f, *f)).collect();
+        let mut joining = true;
+        while joining {
+            joining = false;
+            let joints = edge_pair.iter().enumerate().filter(|(e, _)| !stepped.contains_key(e)).filter_map(|(_, p)| *p);
+            for (x, y) in joints.chain(modelled.iter().map(|m| (m.sides[0].0, m.sides[1].0))) {
+                if let (Some(&a), Some(&b)) = (part.get(&x), part.get(&y))
+                    && a != b
+                {
+                    part.values_mut().filter(|k| **k == a.max(b)).for_each(|k| *k = a.min(b));
+                    joining = true;
+                }
+            }
+        }
+        let mut areas: BTreeMap<usize, f64> = BTreeMap::new();
+        for (f, k) in &part {
+            *areas.entry(*k).or_default() += face_area(*f);
+        }
+        let root = areas.iter().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0))).map(|(k, _)| *k);
+        let mut moved: BTreeMap<usize, Vec3> = root.map(|k| (k, Vec3::ZERO)).into_iter().collect();
+        let mut moving = true;
+        while moving {
+            moving = false;
+            for &(g1, g2, _) in stepped.values() {
+                let (Some(&k1), Some(&k2), Some(Shape::Plane { plane: p1, out }), Some(Shape::Plane { plane: p2, .. })) =
+                    (part.get(&g1), part.get(&g2), probe(g1), probe(g2))
+                else {
+                    continue;
+                };
+                let by = out * (p1.origin - p2.origin).dot(out);
+                let next = match (moved.get(&k1).copied(), moved.get(&k2).copied()) {
+                    (Some(m), None) => Some((k2, m + by)),
+                    (None, Some(m)) => Some((k1, m - by)),
+                    _ => None,
+                };
+                if let Some((k, m)) = next {
+                    moved.insert(k, m);
+                    moving = true;
+                }
+            }
+        }
+        step_shift = part.iter().filter_map(|(f, k)| moved.get(k).filter(|m| m.len() > 0.0).map(|m| (*f, *m))).collect();
+    }
     let index: BTreeMap<usize, usize> = order.iter().enumerate().map(|(i, f)| (*f, i)).collect();
     let mut panels = Vec::with_capacity(order.len());
     let mut panel_origins = Vec::with_capacity(order.len());
@@ -2174,7 +2288,11 @@ fn read_surfaces(
     for &f in &order {
         let Some(shape) = shaped.get(&f) else { continue };
         let point = face_point(&q, f).unwrap_or_default();
-        places.push(shape.frame().ok_or_else(|| DocError::Invalid(format!("the face at {} has no frame", at(point))))?);
+        let mut place = shape.frame().ok_or_else(|| DocError::Invalid(format!("the face at {} has no frame", at(point))))?;
+        if let Some(by) = step_shift.get(&f) {
+            place.shift += *by;
+        }
+        places.push(place);
         let (mut region, uses) =
             face_chart(b, &q, shape, f, sag, tol).map_err(|e| DocError::Invalid(format!("the face at {} can't be a panel: {e}", at(point))))?;
         let mut origins = RegionOrigins::unknown(&region);
@@ -2236,6 +2354,21 @@ fn read_surfaces(
             (region, origins) =
                 to_sharp(&region, &origins, (a, z), by, tol).map_err(|e| DocError::Invalid(format!("the face at {} {e}", at(point))))?;
         }
+        // A step's joint on the face past it: that face's own edge to the step, run as the joint's
+        // edge runs.
+        let mut uses = uses;
+        for (&e1, &(_, _, e2)) in stepped.iter().filter(|(_, s)| s.1 == f) {
+            let Some(mut twin) = uses.iter().find(|u| u.edge == e2).cloned() else { continue };
+            let start = q.edge_interval(e1).and_then(|[t0, _]| q.edge_at(e1, t0)).map(|d| d.0);
+            let (along, _, _) = twin.along();
+            if let (Some(s), Some(a), Some(z)) = (start, along.first(), along.last())
+                && s.dist(*z) < s.dist(*a)
+            {
+                twin.forward = !twin.forward;
+            }
+            twin.edge = e1;
+            uses.push(twin);
+        }
         uses_of.insert(f, uses);
         panels.push(Panel { name: format!("face {f}"), surface: shape.surface(), region });
         panel_origins.push(origins);
@@ -2250,7 +2383,11 @@ fn read_surfaces(
     for &(e, x, y, role) in &roles {
         // A ring of smooth seams (a tube) can't lie flat: it opens where the walk closed it, at a
         // seam the walk did not cross. (A ring of bends is the user's to open: where its seam
-        // goes is the design's.)
+        // goes is the design's.) A step's other edges join two faces that lie flat together
+        // along the one crossed: they need no joint of their own.
+        if stepped.contains_key(&e) && !crossed.contains(&e) {
+            continue;
+        }
         let role = if role == Role::Seam && !crossed.contains(&e) { Role::Rip } else { role };
         let (Some(&ix), Some(&iy), Some(sx), Some(sy)) = (index.get(&x), index.get(&y), shaped.get(&x), shaped.get(&y)) else { continue };
         let a_first = parent.get(&x) != Some(&y);
@@ -3266,6 +3403,7 @@ impl SurfaceConversion {
                 self.thickness,
                 PieceSource { geometry: &pieces, origins: &[] },
                 &[],
+                &[],
                 &mut FlatWork::new(),
                 &|_, _| None,
             )?;
@@ -3318,6 +3456,7 @@ impl SurfaceConversion {
             self.thickness,
             self.pieces()?.source(),
             &[],
+            &[],
             &mut FlatWork::new(),
             &|_, _| None,
         )?
@@ -3340,7 +3479,7 @@ impl SurfaceConversion {
             Some((made.len() - 1).to_string())
         };
         let (body, keys) =
-            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &mut FlatWork::new(), &keep)?;
+            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &[], &mut FlatWork::new(), &keep)?;
         let made = made.into_inner();
         let at = |k: &Option<String>| k.as_deref().and_then(|k| k.parse::<usize>().ok()).and_then(|k| made.get(k).cloned());
         // What each face was made for, and a panel's cap's sketch frame, carried through the cuts.
@@ -3683,6 +3822,8 @@ pub enum SheetPart {
     /// A face of the bead the feature `feature` pressed along its sketch curve `curve`: `face` is
     /// what it is (see `sheet_surface_bead::face_role`).
     Bead { feature: u64, curve: String, face: String },
+    /// A wall of a hole of the perforation `feature` cut into the solid (#732).
+    Perforation { feature: u64 },
 }
 
 /// What made an edge of a panel's outline.
@@ -4134,7 +4275,10 @@ impl SurfaceSheet {
             sheet.remember_panel_origins(i, source.clone());
         }
         sheet.remember_rip_origins(&c.rip_origins);
-        sheet.laid_out(&c.development, &c.pieces()?.geometry, c.flat()?)?;
+        let pieces = &c.pieces()?.geometry;
+        // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
+        crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
+        sheet.laid_out(&c.development, pieces, c.flat()?)?;
         let (solid, parts, frames) = c.parted_solid(&sheet)?;
         sheet.parts = parts;
         sheet.frames = frames;
@@ -4698,26 +4842,39 @@ impl SurfaceSheet {
             made.push((p, r));
             Some((made.len() - 1).to_string())
         };
+        // The holes of perforations cut into the solid (#732), clear of the beads' footprints: the
+        // same laid flat as folded, so a sheet laid flat with beads is folded for where they are.
+        let modelled = |fold: Option<&Fold>| {
+            let footprints = match fold {
+                _ if self.beads.is_empty() || !self.perforations.iter().any(|p| p.model) => Vec::new(),
+                Some(fold) => crate::sheet_surface_bead::footprints(self, fold)?,
+                None => crate::sheet_surface_bead::footprints(self, &fold_onto(&self.sheet, &dev, &self.places)?)?,
+            };
+            crate::sheet_surface_perforation::modelled_holes(self, &dev, &footprints)
+        };
         let (mut body, keys) = match &folded {
             Some(folded) => {
                 let forms = crate::sheet_surface_bead::forms(self, &solid_pieces, folded)?;
+                let holes = modelled(Some(folded))?;
                 crate::sheet_surface_fold::solid(
                     &dev,
                     folded,
                     self.thickness,
                     PieceSource { geometry: &solid_pieces, origins: &solid_origins },
                     &forms,
+                    &holes,
                     &mut work,
                     &keep,
                 )?
             }
             // Laid flat in the sheet's flat: the same faces, so the flat's are the folded
-            // sheet's (#7990).
+            // sheet's (#7990), and the same holes cut into the solid.
             None => crate::sheet_surface_fold::solid_flat(
                 &dev,
                 self.flat,
                 self.thickness,
                 PieceSource { geometry: &solid_pieces, origins: &solid_origins },
+                &modelled(None)?,
                 &mut work,
                 &keep,
             )?,
@@ -4945,7 +5102,7 @@ impl SurfaceSheet {
             // Past the opening face by a hair, as `recessed` does, so no face of the tool lies on
             // the sheet's; above the face the tool stays at `outer_radius` (a cylinder, #5041) so
             // it cuts nothing beside the rim.
-            let margin = t * 1e-3 + 2.0 * body.record().tolerance;
+            let margin = t * 1e-3 + 2.0 * body.tolerance();
             // When the cone meets a through-hole or exits the far face, run it a little past its
             // inner rim into air so the cone crosses the bore or exits the sheet cleanly rather
             // than ending on an existing edge. Stop at `depth` when a flat floor sits there.
@@ -5070,7 +5227,7 @@ impl SurfaceSheet {
             // made at the kernel's (2e-5), no larger. A sheet's body is held to a millionth of
             // its size (1.02e-3 for a 1000 x 200 plate), past a thousandth of a 1 mm thickness
             // (#20769).
-            let margin = t * 1e-3 + 2.0 * body.record().tolerance;
+            let margin = t * 1e-3 + 2.0 * body.tolerance();
             let frame = frames.get(r.panel).copied().flatten().ok_or_else(|| DocError::Invalid("a recessed panel has no place".into()))?;
             let plane = Plane::new(frame.shift, frame.x, frame.y).ok_or_else(|| DocError::Invalid("a recessed panel has no plane".into()))?;
             let (from, to) = if r.far { (t - r.depth, t + margin) } else { (-margin, r.depth) };

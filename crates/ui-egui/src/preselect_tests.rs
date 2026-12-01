@@ -4457,6 +4457,43 @@ fn plane_tool_opens_as_the_method_its_picks_call_for() {
     assert!(pl.normal().cross(Vec3::Z).len() < 1e-6 && (pl.origin.z - 10.0).abs() < 1e-6, "{pl:?}");
 }
 
+/// Ctrl+Z after a pick in Plane takes the pick back, and the window is the method the picks
+/// before it called for again; Ctrl+Y picks it again. The design's history is left alone
+/// (#24385).
+#[test]
+fn plane_tool_undo_takes_back_the_last_pick_before_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    let depth = h.app.session.undo.len();
+    h.app.start("construct.plane");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [20, 15, 20]}})).unwrap();
+    h.frames(2);
+    let first = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(first.0.len(), 1, "the top face: {first:?}");
+    h.step(&json!({"click": {"world": [20, 0, 10]}})).unwrap();
+    h.frames(2);
+    let both = h.app.dialog.as_ref().map(|d| (d.items(), d.command())).unwrap();
+    assert_eq!(both.0.len(), 2, "and the front face: {both:?}");
+    let key = |h: &mut crate::scenario::Harness, key: &str| {
+        h.step(&json!({"key": key, "cmd": true})).unwrap();
+        h.frames(4);
+    };
+    key(&mut h, "Z");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), first, "the front face goes, and the method the top face called for is back");
+    assert!(d.auto.is_some(), "the window still stands in for Plane");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+    key(&mut h, "Y");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((d.items(), d.command()), both, "Redo picks the front face again");
+}
+
 /// Plane at Angle draws the tilted plane while its dialog is open, when created and when edited,
 /// and redraws it when the angle changes (it used to show only the picked plane and the label).
 #[test]
@@ -5033,6 +5070,32 @@ fn mesh_conversion_harness() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     h.app.session = Session::new(doc);
     h
+}
+
+#[test]
+fn mesh_context_menu_opens_tools_on_the_named_mesh() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = mesh_conversion_harness();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Solid"})).unwrap();
+    let mesh = Target::Body { name: "Mesh".into() };
+    let solid = Target::Body { name: "Solid".into() };
+    assert!(!items(&h.app, &solid).iter().any(|i| matches!(i.id.as_str(), "mesh.convert" | "mesh.reduce")));
+    for id in ["mesh.convert", "mesh.reduce"] {
+        // A menu opened on a browser row uses that row, not an unrelated selection.
+        h.app.session.selection = vec![Sel::Body { name: "Solid".into() }];
+        let menu = items(&h.app, &mesh);
+        let item = menu.iter().find(|i| i.id == id).unwrap();
+        assert!(item.enabled);
+        run_item(&mut h.app, item, egui::Pos2::ZERO);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, [Sel::Body { name: "Mesh".into() }]);
+        crate::dialogs::cancel(&mut h.app);
+    }
+    h.app.session.selection = vec![Sel::Body { name: "Mesh".into() }];
+    let viewport = items(&h.app, &Target::Viewport);
+    for id in ["mesh.convert", "mesh.reduce"] {
+        assert!(viewport.iter().any(|i| i.id == id && i.enabled), "{id}");
+    }
 }
 
 /// #3001: Convert Mesh opens a dialog instead of failing with "select a mesh body". With the
@@ -6281,6 +6344,46 @@ fn move_features_to_component_takes_the_selected_features() {
     app.start("component.move_features");
     assert_eq!(component_of(&app, boxed), part, "the selected feature moves");
     assert_ne!(component_of(&app, cylinder), part, "an unselected one stays");
+}
+
+/// Vertex Chamfer started from the ribbon cuts the selected corners; with no vertex selected it
+/// says what to select instead of the command's "`vertices` must be a list of 1...1000 points"
+/// (#24590).
+#[test]
+fn vertex_chamfer_takes_the_selected_vertices() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":10,"width":10,"height":10,"body_name":"V"}}
+    ]));
+    let count = |app: &crate::SolveApp| app.session.doc.features.len();
+    let features = count(&app);
+
+    app.session.selection.clear();
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("Select one or more corner vertices"), "{status}");
+    assert!(!status.contains("must be a list"), "{status}");
+    assert_eq!(count(&app), features, "nothing is added");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(10.0, 10.0, 10.0) }];
+    app.start("solid.vertex_chamfer");
+    assert_eq!(count(&app), features + 1, "the selected corner is cut: {:?}", app.status);
+
+    // Cross-body vertex picks and >1000 selected vertices are refused upfront rather than
+    // silently filtering or truncating.
+    app.session.selection = vec![
+        Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) },
+        Sel::Vertex { body: "Other".into(), point: Vec3::new(20.0, 0.0, 0.0) },
+    ];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("one body"), "{status}");
+    assert_eq!(count(&app), features + 1, "cross-body selection adds nothing");
+
+    app.session.selection = vec![Sel::Vertex { body: "V".into(), point: Vec3::new(0.0, 0.0, 0.0) }; 1001];
+    app.start("solid.vertex_chamfer");
+    let (status, error) = app.status.clone().map(|(s, _, e)| (s, e)).unwrap();
+    assert!(error && status.contains("1000"), "{status}");
+    assert_eq!(count(&app), features + 1, ">1000 selection adds nothing");
 }
 
 /// A finished sketch is drawn depth-tested, so a point or curve of one that a body hides is not

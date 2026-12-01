@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.sketch_blend_curve3d": "3D Blend Curve",
+    "help.sketch.blend_curve3d": "Joins an end of one 3D curve to an end of another with a smooth curve that is tangent to both, with 3D Sketch on. Use it to bridge a gap between curves or included model edges that leave the sketch plane.",
+    "sketch.hint.blend_curve3d": "3D Blend Curve: click an end of a 3D curve, then an end of another; right-click or Esc to start over",
+    "sketch.blend_curve3d.no_end": "Click near an end of a 3D curve or of an included model edge."
+  },
+  "ar": {
+    "cmd.sketch_blend_curve3d": "منحنى مزج ثلاثي الأبعاد",
+    "help.sketch.blend_curve3d": "يصل نهاية منحنى ثلاثي الأبعاد بنهاية منحنى آخر بمنحنى ناعم مماس لكليهما، مع تفعيل الرسم ثلاثي الأبعاد. استخدمه لسد الفجوة بين منحنيات أو حواف نموذج مضمّنة خارجة عن مستوى الرسم.",
+    "sketch.hint.blend_curve3d": "منحنى مزج ثلاثي الأبعاد: انقر نهاية منحنى ثلاثي الأبعاد ثم نهاية منحنى آخر؛ انقر بالزر الأيمن أو اضغط Esc للبدء من جديد",
+    "sketch.blend_curve3d.no_end": "انقر قرب نهاية منحنى ثلاثي الأبعاد أو نهاية حافة نموذج مضمّنة."
+  },
+  "de": {
+    "cmd.sketch_blend_curve3d": "3D-Übergangskurve",
+    "help.sketch.blend_curve3d": "Verbindet bei eingeschalteter 3D-Skizze ein Ende einer 3D-Kurve mit einem Ende einer anderen durch eine glatte Kurve, die an beide tangential anschließt. Damit überbrücken Sie eine Lücke zwischen Kurven oder einbezogenen Modellkanten, die die Skizzenebene verlassen.",
+    "sketch.hint.blend_curve3d": "3D-Übergangskurve: ein Ende einer 3D-Kurve anklicken, dann ein Ende einer anderen; Rechtsklick oder Esc, um neu zu beginnen",
+    "sketch.blend_curve3d.no_end": "Klicken Sie nahe an ein Ende einer 3D-Kurve oder einer einbezogenen Modellkante."
+  },
+  "he": {
+    "cmd.sketch_blend_curve3d": "עקומת מעבר תלת־ממדית",
+    "help.sketch.blend_curve3d": "מחבר קצה של עקומה תלת־ממדית אחת לקצה של עקומה אחרת בעקומה חלקה המשיקה לשתיהן, כשסקיצה תלת־ממדית פעילה. מתאים לגישור על פער בין עקומות או בין קצוות מודל שהוכללו ויוצאים ממישור הסקיצה.",
+    "sketch.hint.blend_curve3d": "עקומת מעבר תלת־ממדית: לחצו על קצה של עקומה תלת־ממדית ואז על קצה של עקומה אחרת; לחיצה ימנית או Esc להתחלה מחדש",
+    "sketch.blend_curve3d.no_end": "לחצו סמוך לקצה של עקומה תלת־ממדית או של קצה מודל שהוכלל."
+  },
+  "ja": {
+    "cmd.sketch_blend_curve3d": "3D ブレンド曲線",
+    "help.sketch.blend_curve3d": "3D スケッチをオンにして、ある 3D 曲線の端と別の 3D 曲線の端を、両方に正接する滑らかな曲線でつなぎます。スケッチ平面から外れる曲線や、含めたモデルのエッジの間の隙間を埋めるときに使います。",
+    "sketch.hint.blend_curve3d": "3D ブレンド曲線: 3D 曲線の端をクリックし、続けて別の曲線の端をクリックします。右クリックまたは Esc でやり直します",
+    "sketch.blend_curve3d.no_end": "3D 曲線の端、または含めたモデルのエッジの端の近くをクリックしてください。"
+  },
+  "ko": {
+    "cmd.sketch_blend_curve3d": "3D 블렌드 곡선",
+    "help.sketch.blend_curve3d": "3D 스케치가 켜진 상태에서 한 3D 곡선의 끝과 다른 3D 곡선의 끝을 양쪽에 접하는 매끄러운 곡선으로 잇습니다. 스케치 평면을 벗어나는 곡선이나 포함한 모델 모서리 사이의 틈을 이을 때 사용합니다.",
+    "sketch.hint.blend_curve3d": "3D 블렌드 곡선: 3D 곡선의 끝을 클릭한 다음 다른 곡선의 끝을 클릭하세요. 다시 시작하려면 오른쪽 클릭하거나 Esc를 누르세요",
+    "sketch.blend_curve3d.no_end": "3D 곡선의 끝이나 포함한 모델 모서리의 끝 가까이를 클릭하세요."
+  },
+  "vi": {
+    "cmd.sketch_blend_curve3d": "Đường cong nối mượt 3D (3D Blend Curve)",
+    "help.sketch.blend_curve3d": "Nối một đầu mút của đường cong 3D này với một đầu mút của đường cong 3D khác bằng một đường cong mượt tiếp tuyến với cả hai, khi bật 3D Phác thảo. Dùng để lấp khoảng hở giữa các đường cong hoặc các cạnh mô hình đã bao gồm nằm ngoài mặt phẳng phác thảo.",
+    "sketch.hint.blend_curve3d": "Đường cong nối mượt 3D: nhấp vào một đầu mút của đường cong 3D, rồi một đầu mút của đường cong khác; nhấp chuột phải hoặc nhấn Esc để bắt đầu lại",
+    "sketch.blend_curve3d.no_end": "Nhấp gần một đầu mút của đường cong 3D hoặc của cạnh mô hình đã bao gồm."
+  },
+  "zh": {
+    "cmd.sketch_blend_curve3d": "三维混合曲线",
+    "help.sketch.blend_curve3d": "开启3D 草图后，用与两条曲线都相切的平滑曲线连接一条三维曲线的端点和另一条三维曲线的端点。用于桥接离开草图平面的曲线或已包含的模型边之间的间隙。",
+    "sketch.hint.blend_curve3d": "三维混合曲线：单击一条三维曲线的端点，再单击另一条曲线的端点；右键单击或按 Esc 重新开始",
+    "sketch.blend_curve3d.no_end": "请在三维曲线的端点或已包含的模型边的端点附近单击。"
+  }
+}
