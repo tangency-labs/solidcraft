@@ -68,7 +68,7 @@ fn a_counterbore_facing_up_needs_no_bridge_and_one_facing_down_does() {
     assert_eq!(b["kind"], "print_bridge");
     assert_eq!(b["variant"], "step");
     assert_eq!(b["state"], "auto");
-    assert!(b["detected"] == true && b["active"] == true, "{b}");
+    assert!(b["detected"] == true && b["active"] == true && b["status"] == "ok" && b.get("reason").is_none(), "{b}");
     // The disc is the narrow hole's circle (diameter 6) at the step plane z = 4 over the axis.
     assert!(near(b["radius_mm"].as_f64().unwrap_or(0.), 3.), "{b}");
     let at = b["at"].as_array().expect("at");
@@ -124,6 +124,8 @@ fn an_auto_hole_stops_being_found_after_an_edit_and_a_saved_choice_says_so() {
     let all = listed["items"].as_array().cloned().unwrap_or_default();
     assert_eq!(all.len(), 1, "{listed}");
     assert!(all[0]["detected"] == false && all[0]["active"] == false && all[0]["state"] == "off", "{listed}");
+    // Lost: the hole it named is gone, whatever the user's choice; the reason says why.
+    assert!(all[0]["status"] == "lost" && all[0]["reason"].as_str().is_some_and(|r| r.contains("face is gone")), "{listed}");
     assert_eq!(listed["active"], 0);
 }
 
@@ -264,7 +266,7 @@ fn a_setup_export_adds_a_layer_thick_disc_and_file_export_never_does() {
     assert_eq!(plain_objects(&mut s, dir.path(), "plain.3mf"), 1);
     // From the setup the file holds the plate and the disc, and the reply says what it did.
     let r = from_setup(&mut s, dir.path(), "with.3mf", json!({}));
-    assert!(r["applied"] == 1 && r["skipped"] == json!([]) && r["detached"] == json!([]) && r["setup"] == "setup-1", "{r}");
+    assert!(r["applied"] == 1 && r["skipped"] == json!([]) && r["lost"] == json!([]) && r["setup"] == "setup-1", "{r}");
     let objs = objects(&dir.path().join("with.3mf"));
     assert_eq!(objs.len(), 2, "plate and disc");
     // The disc lies between z = 4 and z = 4 + the layer height.
@@ -383,17 +385,17 @@ fn file_export_with_manufacturing_intent_and_no_active_setup_is_plain() {
 }
 
 #[test]
-fn a_detached_item_stops_file_export_with_the_intent_unless_export_anyway() {
+fn a_lost_item_stops_file_export_with_the_intent_unless_export_anyway() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let mut s = plate(true);
     floor_style(&mut s, [19.0, 15.0, 4.0]);
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "corner": [10, 10, 0], "operation": "join"}));
     let blocked = dir.path().join("blocked.3mf");
     let e = s.execute("file.export", &json!({"path": blocked.to_string_lossy(), "manufacturing_intent": true})).unwrap_err().to_string();
-    assert!(e.contains("detached") && e.contains("print_bridge") && e.contains("bore:side"), "the report names the item: {e}");
+    assert!(e.contains("lost") && e.contains("print_bridge") && e.contains("bore:side"), "the report names the item: {e}");
     assert!(!blocked.exists(), "nothing was written");
     let e = s.execute("file.save_mesh", &json!({"path": blocked.to_string_lossy(), "format": "3mf", "manufacturing_intent": true})).unwrap_err();
-    assert!(e.to_string().contains("detached"), "{e}");
+    assert!(e.to_string().contains("lost"), "{e}");
     // The plain design is not blocked by it.
     let plain = dir.path().join("plain.3mf");
     run(&mut s, "file.export", json!({"path": plain.to_string_lossy()}));
@@ -448,7 +450,7 @@ fn an_stl_setup_export_adds_the_disc_too() {
 }
 
 #[test]
-fn a_detached_item_stops_the_setup_export_unless_export_anyway() {
+fn a_lost_item_stops_the_setup_export_unless_export_anyway() {
     let dir = tempfile::tempdir().expect("a temp folder");
     let mut s = plate(true);
     floor_style(&mut s, [19.0, 15.0, 4.0]);
@@ -458,16 +460,16 @@ fn a_detached_item_stops_the_setup_export_unless_export_anyway() {
     assert!(detect(&mut s).is_empty());
     let path = dir.path().join("blocked.3mf");
     let e = s.execute("intent.setup.export", &json!({"path": path.to_string_lossy()})).unwrap_err().to_string();
-    assert!(e.contains("detached") && e.contains("print_bridge") && e.contains("bore:side"), "the report names the item: {e}");
+    assert!(e.contains("lost") && e.contains("print_bridge") && e.contains("bore:side"), "the report names the item: {e}");
     assert!(!path.exists(), "nothing was written");
     // Told to go on, it writes the file without the item and still names it.
     let r = from_setup(&mut s, dir.path(), "anyway.3mf", json!({"export_anyway": true}));
     assert_eq!(objects(&dir.path().join("anyway.3mf")).len(), 1, "{r}");
-    assert!(r["applied"] == 0 && r["detached"].as_array().map(Vec::len) == Some(1) && r["detached"][0]["kind"] == "print_bridge", "{r}");
-    // An item switched off is not detached: the user said it never applies.
-    run(&mut s, "intent.set", json!({"body": "Plate", "face": r["detached"][0]["target"][0], "state": "off"}));
+    assert!(r["applied"] == 0 && r["lost"].as_array().map(Vec::len) == Some(1) && r["lost"][0]["kind"] == "print_bridge", "{r}");
+    // An item switched off is not lost: the user said it never applies.
+    run(&mut s, "intent.set", json!({"body": "Plate", "face": r["lost"][0]["target"][0], "state": "off"}));
     let ok = from_setup(&mut s, dir.path(), "off.3mf", json!({}));
-    assert_eq!(ok["detached"], json!([]), "{ok}");
+    assert_eq!(ok["lost"], json!([]), "{ok}");
 }
 
 #[test]
@@ -484,6 +486,18 @@ fn a_roof_strip_too_thick_for_its_hole_is_left_out_with_a_warning() {
     let added = crate::intent::apply_on_copy(&s.doc, &mut copy, &[], solidcraft_io::Format::ThreeMf, &setup).expect("a copy to add to");
     assert!(added.names.is_empty(), "{:?}", added.names);
     assert!(added.warnings.iter().any(|w| w.contains("does not fit")), "{:?}", added.warnings);
+    // It is skipped with its report, and the status says what does fit.
+    assert_eq!(added.skipped.len(), 1, "{:?}", added.skipped);
+    assert!(added.skipped[0].reason.contains("does not fit"), "{:?}", added.skipped);
+    let found = detect(&mut s);
+    assert_eq!(found[0]["status"], "no_longer_fits", "{found:?}");
+    let fits = found[0]["fits_mm"].as_f64().unwrap_or(0.);
+    assert!(fits > 0.28 && fits < 0.30, "the room is the layer height that does fit: {found:?}");
+    assert!(found[0]["reason"].as_str().is_some_and(|r| r.contains("does not fit")), "{found:?}");
+    // A layer that fits makes it OK again, with no fits value.
+    run(&mut s, "intent.setup.set", json!({"layer_height": 0.2}));
+    let found = detect(&mut s);
+    assert!(found[0]["status"] == "ok" && found[0].get("fits_mm").is_none(), "{found:?}");
 }
 
 /// A plate whose counterbore step needs a floor, with an FDM setup that is not the active one.

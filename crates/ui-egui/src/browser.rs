@@ -2176,7 +2176,6 @@ fn component_rows_inner(
         origin_rows(app, rows, d, acts);
         canvas_rows(app, rows, d, acts);
         point_clouds::rows(app, rows, d, acts);
-        manufacturing_intent::rows(app, rows, d, acts);
         analysis_rows(app, rows, d, acts);
     }
     let render = crate::render_workspace::active(app);
@@ -2192,6 +2191,8 @@ fn component_rows_inner(
     }
     if id == 0 && !render {
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
+        // Beside the timeline, next to Joints: intent items are records, not features.
+        manufacturing_intent::rows(app, rows, d, acts);
     }
     for path in &root.children {
         occurrence_rows(app, rows, path, d, acts, cache);

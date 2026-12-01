@@ -371,6 +371,20 @@ impl IntentKind for PrintBridge {
         })
     }
 
+    fn no_longer_fits(&self, cx: &Ctx, entry: &Entry) -> Option<(String, Option<f64>)> {
+        let floor = entry.data::<Floor>()?;
+        let layer = cx.profile.layer_height;
+        let room = floor.finding.room.filter(|room| layer >= *room)?;
+        let wall = entry.target.first().map_or("", String::as_str);
+        Some((
+            format!(
+                "no print bridge in the horizontal hole at `{wall}`: the layer height {layer} mm does not fit inside it ({} mm of room)",
+                round(room)
+            ),
+            Some(round(room)),
+        ))
+    }
+
     fn overlay(&self, cx: &Ctx, entry: &Entry) -> Vec<OverlayShape> {
         let Some(floor) = entry.data::<Floor>() else { return Vec::new() };
         let fdm = cx.profile;
@@ -411,14 +425,6 @@ impl IntentKind for PrintBridge {
             let wall = e.target.first().map_or("", String::as_str);
             if floor.picked {
                 copy.warn(format!("`{}`: no hole needing a bridge was found at `{wall}`: the floor uses the circle that was picked", e.instance));
-            }
-            if let Some(room) = floor.finding.room.filter(|room| layer >= *room) {
-                copy.warn(format!(
-                    "`{}`: no print bridge in the horizontal hole at `{wall}`: the layer height {layer} mm does not fit inside it ({} mm of room)",
-                    e.instance,
-                    round(room)
-                ));
-                continue;
             }
             let style = style_of(doc, e, floor, fdm.line_width);
             let body = copy.state.bodies.iter().find(|b| b.name == e.instance).cloned();

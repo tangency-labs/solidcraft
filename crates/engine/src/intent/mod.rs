@@ -24,6 +24,10 @@
 //! same kind, body and first face (an [`Entry`]); the item's state is `auto` (applies as
 //! found), `on` or `off`. A saved item whose thing the search no longer finds stays in the
 //! report with `detected: false` and applies nowhere: nothing is guessed.
+//!
+//! Every entry also has a [`Status`], one vocabulary for every kind: OK, Lost (a named pick no
+//! longer resolves) or No longer fits (it applies but would be invalid or too thin; with the
+//! size that does fit when the kind can say). It is computed each time, never saved.
 
 use std::any::Any;
 use std::collections::BTreeSet;
@@ -74,6 +78,51 @@ pub struct Suggestion {
     pub data: Arc<dyn Any + Send + Sync>,
 }
 
+/// How an item stands, one vocabulary for every kind (and as welds have it). Computed from the
+/// final model each time the report is made, never saved. It is separate from the user's choice
+/// ([`IntentState`]: auto, on or off).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    /// The item resolves and its result is valid.
+    Ok,
+    /// A named pick no longer resolves (its face is gone, or no rule finds its thing). Re-pick to
+    /// fix.
+    Lost { reason: String },
+    /// The item applies, but its result would be invalid or too thin. `fits` is the size in mm
+    /// that does fit (a bridge's layer room, the minimum wall's limit) when the kind can say.
+    NoLongerFits { reason: String, fits: Option<f64> },
+}
+
+impl Status {
+    /// The status's name in the commands: `ok`, `lost` or `no_longer_fits`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Lost { .. } => "lost",
+            Self::NoLongerFits { .. } => "no_longer_fits",
+        }
+    }
+
+    /// Why, for `Lost` and `NoLongerFits`.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Ok => None,
+            Self::Lost { reason } | Self::NoLongerFits { reason, .. } => Some(reason),
+        }
+    }
+
+    /// The size in mm that does fit, for `NoLongerFits` when the kind can say.
+    pub fn fits(&self) -> Option<f64> {
+        match self {
+            Self::NoLongerFits { fits, .. } => *fits,
+            _ => None,
+        }
+    }
+}
+
+/// Why an item is [`Status::Lost`].
+pub const LOST_REASON: &str = "the item's face is gone: no rule finds its thing any more";
+
 /// A thing the report lists: a search result with the user's choice, or a saved choice whose
 /// thing is no longer found.
 #[derive(Clone, Debug)]
@@ -96,6 +145,8 @@ pub struct Entry {
     pub active: bool,
     /// What the search found; `None` when it is not found.
     pub suggestion: Option<Suggestion>,
+    /// How the item stands now: OK, lost or no longer fits.
+    pub status: Status,
 }
 
 impl Entry {
@@ -261,6 +312,13 @@ pub trait IntentKind: Sync {
         None
     }
 
+    /// Whether a found entry still fits the setup's profile: `Some((reason, fits))` when it
+    /// applies but its result would be invalid or too thin, with the size in mm that does fit
+    /// when the kind can compute it cheaply. Default: it fits.
+    fn no_longer_fits(&self, _cx: &Ctx, _entry: &Entry) -> Option<(String, Option<f64>)> {
+        None
+    }
+
     /// Search the exact model for the things this kind's rules find in `cx.mode`.
     fn detect(&self, cx: &Ctx) -> Result<Vec<Suggestion>, String>;
 
@@ -326,7 +384,7 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
             let choice = saved.map_or(IntentState::Auto, |x| x.state);
             let visible = saved.is_none_or(|x| x.visible);
             matched.insert((s.body.clone(), first));
-            out.push(Entry {
+            let mut entry = Entry {
                 kind: k.id().to_string(),
                 instance: s.instance.clone(),
                 body: s.body.clone(),
@@ -336,7 +394,12 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
                 detected: true,
                 active: choice != IntentState::Off,
                 suggestion: Some(s),
-            });
+                status: Status::Ok,
+            };
+            if let Some((reason, fits)) = k.no_longer_fits(&cx, &entry) {
+                entry.status = Status::NoLongerFits { reason, fits };
+            }
+            out.push(entry);
             if out.len() >= solidcraft_doc::manufacturing_intent::MAX_ITEMS {
                 return Ok(out);
             }
@@ -352,7 +415,7 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
                 let restored = (x.state == IntentState::On)
                     .then(|| cx.state.bodies.iter().find(|b| b.definition_name() == x.target.body).and_then(|b| k.restore(&cx, b, &x.target.faces)))
                     .flatten();
-                out.push(Entry {
+                let mut entry = Entry {
                     kind: x.kind.clone(),
                     instance: restored.as_ref().map_or_else(|| x.target.body.clone(), |r| r.instance.clone()),
                     body: x.target.body.clone(),
@@ -362,7 +425,14 @@ pub fn report(doc: &Document, state: &ModelState, setup: &IntentSetup, only: Opt
                     detected: false,
                     active: restored.is_some(),
                     suggestion: restored,
-                });
+                    status: Status::Ok,
+                };
+                if entry.suggestion.is_none() {
+                    entry.status = Status::Lost { reason: LOST_REASON.to_string() };
+                } else if let Some((reason, fits)) = k.no_longer_fits(&cx, &entry) {
+                    entry.status = Status::NoLongerFits { reason, fits };
+                }
+                out.push(entry);
             }
         }
     }
@@ -407,11 +477,11 @@ pub fn overlays_of(doc: &Document, state: &ModelState, setup: &IntentSetup, entr
     out
 }
 
-/// The items of a report that are detached: saved, not switched off, and no longer found (their
-/// face is gone, or no rule finds the thing any more) and not rebuilt from a pick. An export
-/// from the setup stops on them unless told to go on.
-pub fn detached(entries: &[Entry]) -> Vec<&Entry> {
-    entries.iter().filter(|e| !e.detected && !e.active && e.state != IntentState::Off).collect()
+/// The items of a report that are [`Status::Lost`] and not switched off (their face is gone, or
+/// no rule finds the thing any more, and no pick rebuilds it). An export from the setup stops on
+/// them unless told to go on.
+pub fn lost(entries: &[Entry]) -> Vec<&Entry> {
+    entries.iter().filter(|e| matches!(e.status, Status::Lost { .. }) && e.state != IntentState::Off).collect()
 }
 
 /// The one export hook: apply `setup`'s intent to `state`, the export's own copy of the model.
@@ -431,6 +501,11 @@ pub fn apply_on_copy(doc: &Document, state: &mut ModelState, bodies: &[String], 
             .iter()
             .filter(|e| e.kind == k.id() && e.active && e.suggestion.is_some() && (bodies.is_empty() || bodies.contains(&e.instance)))
             .collect();
+        // An item that no longer fits is skipped with its report; the rest still applies.
+        let (misfits, mine): (Vec<&Entry>, Vec<&Entry>) = mine.into_iter().partition(|e| matches!(e.status, Status::NoLongerFits { .. }));
+        for e in misfits {
+            copy.skip(k.id(), e, e.status.reason().unwrap_or_default().to_string());
+        }
         if !mine.is_empty() {
             k.apply_on_copy(doc, setup, &mine, format, &mut copy);
         }

@@ -126,7 +126,7 @@ pub enum SetupFormat {
 /// Write the design prepared for a setup: the nominal bodies with that setup's intent applied on
 /// the file's own copy (print bridges for an FDM setup), in any of STL, 3MF and STEP. The design
 /// and the model never change. An item the kernel would not keep valid, or that would thin a
-/// wall below the profile's minimum, is left out alone and reported. A detached item (its face
+/// wall below the profile's minimum, is left out alone and reported. A lost item (its face
 /// is gone) stops the export unless `export_anyway`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -139,7 +139,7 @@ pub struct SetupExportParams {
     /// The format. Default: from the path's extension (`.stl`, `.3mf`, `.step`, `.stp`).
     #[serde(default)]
     pub format: Option<SetupFormat>,
-    /// Write the file although some items are detached (they are left out and named in the reply).
+    /// Write the file although some items are lost (they are left out and named in the reply).
     #[serde(default)]
     pub export_anyway: Option<bool>,
     /// The bodies to write (names). Default: every body the setup covers.
@@ -268,6 +268,17 @@ pub struct ItemOut {
     pub detected: bool,
     /// An export applies it: found, and not off.
     pub active: bool,
+    /// How the item stands, computed from the final model: `ok`, `lost` (a named pick no longer
+    /// resolves; re-pick to fix) or `no_longer_fits` (it applies but its result would be invalid
+    /// or too thin). Separate from `state`, the user's choice.
+    pub status: String,
+    /// Why, for `lost` and `no_longer_fits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For `no_longer_fits`: the size in mm that does fit, when the kind can say (a bridge's
+    /// layer room, the minimum wall's limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fits_mm: Option<f64>,
     /// Where it is, in mm. Absent when not detected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
@@ -328,7 +339,7 @@ pub struct LeftOut {
     pub body: String,
     /// The item's faces by persistent name.
     pub target: Vec<String>,
-    /// Why: the body would not stay valid, a wall would be too thin, or the item is detached.
+    /// Why: the body would not stay valid, a wall would be too thin, or the item no longer fits.
     pub reason: String,
 }
 
@@ -345,8 +356,8 @@ pub struct SetupExportResult {
     pub applied: usize,
     /// Items left out one by one (refused by the kernel's validity check or the minimum wall).
     pub skipped: Vec<LeftOut>,
-    /// Detached items left out (they stop the export with an error unless `export_anyway`).
-    pub detached: Vec<LeftOut>,
+    /// Lost items left out (they stop the export with an error unless `export_anyway`).
+    pub lost: Vec<LeftOut>,
     /// What else the export has to say.
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

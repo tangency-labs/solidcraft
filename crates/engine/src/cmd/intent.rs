@@ -50,14 +50,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SETUP_EXPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<SetupExportResult>)
-        .params("setup?: id or name (default the active one); path; format?: stl | stla | 3mf | step (default from the extension: .stl, .3mf, .step, .stp); bodies?: [names] (default the bodies the setup covers); export_anyway?: bool → {path, bytes, setup, applied, skipped: [{kind, body, target, reason}], detached: [...], warnings}: the nominal bodies with the setup's intent applied on the file's own copy, in any of these formats, STEP included (FDM: print bridges). The design and model never change. Items the kernel would not keep valid are left out alone (skipped, with the reason) and the rest applies; the profile's minimum wall is not checked yet because the kernel has no thickness check, and bridges only add material. A detached item (its face is gone) stops the export with an error naming each, unless export_anyway: true, which leaves them out and lists them in `detached`. file.export, file.save_mesh and file.send_to_slicer apply the active setup's intent the same way (one code path) when asked with manufacturing_intent: true, and write the plain design otherwise"),
+        .params("setup?: id or name (default the active one); path; format?: stl | stla | 3mf | step (default from the extension: .stl, .3mf, .step, .stp); bodies?: [names] (default the bodies the setup covers); export_anyway?: bool → {path, bytes, setup, applied, skipped: [{kind, body, target, reason}], lost: [...], warnings}: the nominal bodies with the setup's intent applied on the file's own copy, in any of these formats, STEP included (FDM: print bridges). The design and model never change. Items the kernel would not keep valid are left out alone (skipped, with the reason) and the rest applies; the profile's minimum wall is not checked yet because the kernel has no thickness check, and bridges only add material. A lost item (status lost: its face is gone) stops the export with an error naming each, unless export_anyway: true, which leaves them out and lists them in `lost`. An item whose status is no_longer_fits (a bridge whose layer does not fit its hole, a wall too thin) is skipped alone and listed in `skipped` with its reason. file.export, file.save_mesh and file.send_to_slicer apply the active setup's intent the same way (one code path) when asked with manufacturing_intent: true, and write the plain design otherwise"),
     CommandSpec::new("intent.list", "List Manufacturing Intent", crate::checked!("intent.list", list))
         .icon("print_face")
         .noundo()
         .read_only()
         .contract(&LIST_CONTRACT)
         .output(crate::schema::output_schema_for::<IntentResult>)
-        .params("kind?: print_bridge; setup?: id or name (read the intent as this setup; default the active one) → {setup?, process, setups, items: [{kind, body, variant?, target, state: auto|on|off, visible, detected, active, at?, radius_mm?}], active}: everything the kinds find in the mode, with the user's choice for each, and the saved items whose thing is no longer found (detected: false, active: false: the face is gone, or no longer needs it). Read-only"),
+        .params("kind?: print_bridge; setup?: id or name (read the intent as this setup; default the active one) → {setup?, process, setups, items: [{kind, body, variant?, target, state: auto|on|off, visible, detected, active, status, reason?, fits_mm?, at?, radius_mm?}], active}: everything the kinds find in the mode, with the user's choice for each (state), and the saved items whose thing is no longer found. status is one vocabulary for every item, computed from the final model and never saved: ok; lost (a named pick no longer resolves: the face is gone, reason says why; re-pick to fix); no_longer_fits (it applies but its result would be invalid or too thin, reason says why, fits_mm the size in mm that does fit when known, such as a bridge's layer room). Read-only"),
     CommandSpec::new("intent.detect", "Find Manufacturing Intent", crate::checked!("intent.detect", detect))
         .icon("print_face")
         .noundo()
@@ -167,6 +167,9 @@ fn item(e: &Entry) -> ItemOut {
         visible: e.visible,
         detected: e.detected,
         active: e.active,
+        status: e.status.name().to_string(),
+        reason: e.status.reason().map(str::to_string),
+        fits_mm: e.status.fits(),
         at: e.suggestion.as_ref().and_then(|x| x.at),
         radius_mm: e.suggestion.as_ref().and_then(|x| x.radius_mm),
     }
@@ -323,13 +326,13 @@ pub(crate) struct Applied {
     /// The bodies the setup covers (and that were asked for), as the model shows them.
     pub covered: Vec<String>,
     pub added: intent::Added,
-    /// The items whose face is gone; with `anyway` they are left out and listed here.
-    pub detached: Vec<LeftOut>,
+    /// The lost items (their face is gone); with `anyway` they are left out and listed here.
+    pub lost: Vec<LeftOut>,
 }
 
 /// The one place a setup's intent is applied to an export's copy, shared by `intent.setup.export`
 /// and the exporters' `manufacturing_intent` option: the bodies the setup covers among `named`
-/// (all when empty), the detached items (they stop the export unless `anyway`), and each item
+/// (all when empty), the lost items (they stop the export unless `anyway`), and each item
 /// added to `state` or refused alone. `require_covered`: an error when the setup covers none of
 /// the bodies asked for.
 #[allow(clippy::too_many_arguments)]
@@ -359,24 +362,22 @@ pub(crate) fn apply_setup(
         return Err(bad(cmd, "the setup covers none of the bodies asked for"));
     }
     let entries = intent::report(&s.doc, world, setup, None).map_err(|e| bad(cmd, e))?;
-    let detached: Vec<LeftOut> = intent::detached(&entries)
-        .into_iter()
-        .map(|e| left_out(&e.kind, &e.body, &e.target, "the item's face is gone: no rule finds its thing any more"))
-        .collect();
-    if !detached.is_empty() && !anyway {
+    let lost: Vec<LeftOut> =
+        intent::lost(&entries).into_iter().map(|e| left_out(&e.kind, &e.body, &e.target, e.status.reason().unwrap_or(intent::LOST_REASON))).collect();
+    if !lost.is_empty() && !anyway {
         let names: Vec<String> =
-            detached.iter().map(|d| format!("`{}` at `{}` on `{}`", d.kind, d.target.first().map_or("", String::as_str), d.body)).collect();
+            lost.iter().map(|d| format!("`{}` at `{}` on `{}`", d.kind, d.target.first().map_or("", String::as_str), d.body)).collect();
         return Err(bad(
             cmd,
             format!(
-                "nothing was written: {} detached item(s) no longer find their face: {}; pass export_anyway: true to write the file without them",
+                "nothing was written: {} lost item(s) no longer find their face: {}; pass export_anyway: true to write the file without them",
                 names.len(),
                 names.join(", ")
             ),
         ));
     }
     let added = intent::apply_on_copy(&s.doc, state, &covered, format, setup).map_err(|e| bad(cmd, e))?;
-    Ok(Applied { entries, covered, added, detached })
+    Ok(Applied { entries, covered, added, lost })
 }
 
 /// What an exporter's `manufacturing_intent` did to its copy.
@@ -460,7 +461,7 @@ fn setup_export(s: &mut Session, p: &Value) -> Result<Value> {
     solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let world = s.world_state()?;
     let mut state = s.doc.painted(&world);
-    let Applied { entries, covered, added, detached } = apply_setup(s, cmd, &setup, &world, &mut state, format, &named, anyway, true)?;
+    let Applied { entries, covered, added, lost } = apply_setup(s, cmd, &setup, &world, &mut state, format, &named, anyway, true)?;
     let mut listed = covered.clone();
     listed.extend(added.names.iter().cloned());
     let name = std::path::Path::new(&path)
@@ -483,7 +484,7 @@ fn setup_export(s: &mut Session, p: &Value) -> Result<Value> {
         setup: setup.id,
         applied,
         skipped: added.skipped.iter().map(|k| left_out(&k.kind, &k.body, &k.target, &k.reason)).collect(),
-        detached,
+        lost,
         warnings,
         param_warnings: Vec::new(),
     })
@@ -661,6 +662,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 visible: true,
                 detected: false,
                 active: false,
+                status: "lost".to_string(),
+                reason: Some(intent::LOST_REASON.to_string()),
+                fits_mm: None,
                 at: None,
                 radius_mm: None,
             }
