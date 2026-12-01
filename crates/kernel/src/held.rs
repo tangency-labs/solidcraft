@@ -536,4 +536,21 @@ mod tests {
         assert_eq!(crate::offset::with_same_surface(&body, &[0]), vec![0], "no other face lies on its plane");
         assert_eq!(probe().exports(), 0, "the router asked the probe for a record: {:?}", record_reads().sites);
     }
+
+    /// A kernel the composition root hands the router makes the boxes it is asked for, held in
+    /// its own form; the operations it does not take run on solidcore as before.
+    #[test]
+    fn a_registered_kernel_makes_the_primitives_it_takes() {
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        let (boxed, ball) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            (crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap(), crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0).unwrap())
+        });
+        let probe = boxed.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe kernel holds the box");
+        assert_eq!((boxed.face_count(), boxed.edge_count()), (6, 12));
+        assert!(ball.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME), "a sphere is solidcore's");
+        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
+        // Outside the scope the router is solidcore alone again.
+        let plain = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        assert!(plain.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME));
+    }
 }

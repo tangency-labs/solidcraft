@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldLoop, HeldPlane, HeldRegion,
-    HeldShell, HeldSurface, HeldTopology, StoredBody, Validity,
+    BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldKernel, HeldLoop, HeldPlane,
+    HeldRegion, HeldShell, HeldSurface, HeldTopology, Primitive, StoredBody, Validity,
 };
 
 /// The probe kernel's name.
@@ -282,6 +282,27 @@ impl HeldBody for ProbeBox {
 
     fn check(&self) -> Option<Result<Validity, BackendError>> {
         Some(Ok(Validity::Valid))
+    }
+}
+
+/// The probe kernel itself, as the composition root hands it to the router
+/// ([`HeldKernel`]): it makes boxes, and takes no other operation.
+#[derive(Debug, Default)]
+pub struct ProbeKernel;
+
+impl HeldKernel for ProbeKernel {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, p: &Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let Primitive::Box { a, b } = p else { return None };
+        let (min, max) = ([a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)], [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)]);
+        Some(
+            ProbeBox::new(min, max)
+                .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>)
+                .ok_or_else(|| BackendError::Invalid("a box needs finite corners apart on every axis".into())),
+        )
     }
 }
 
