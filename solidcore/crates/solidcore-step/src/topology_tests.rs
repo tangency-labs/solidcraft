@@ -2640,6 +2640,23 @@ fn closed_spline_seam_mapping_preserves_sense_and_geometry() {
     }
 }
 
+/// An edge with one vertex runs round its curve the way its `same_sense` says, wherever on a
+/// closed curve the vertex is (#25088: it was always read as along the curve, so a rim written
+/// against its spline lost its solid).
+#[test]
+fn a_closed_edge_on_a_spline_keeps_its_sense() {
+    let points = vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 0.]];
+    let curve = BCurve::Spline { knots: vec![0., 0., 1., 2., 3., 4., 4.], points };
+    // At the curve's seam, and half way round it.
+    for vertex in [[0., 0., 0.], [1., 1., 0.]] {
+        for sense in [true, false] {
+            let mapped = open_or_closed(curve.clone(), vertex, vertex, sense, true, 1e-7).unwrap();
+            assert_eq!(mapped.with_step, sense, "vertex {vertex:?}");
+            assert!(!mapped.sense_mismatch);
+        }
+    }
+}
+
 #[test]
 fn vertex_parameters_on_lines_conics_and_splines() {
     let tol = 1e-7;
