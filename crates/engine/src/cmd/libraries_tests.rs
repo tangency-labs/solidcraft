@@ -150,7 +150,7 @@ fn catalog_appearance_copy_keeps_mass_and_survives_undo_and_cold_reopen_without_
     assert_eq!(s.undo.len(), undo + 1);
     assert_eq!(s.doc.appearances.bodies["Body1"].name, "Warm oak colour");
     assert_eq!(s.execute("component.properties", &json!({})).unwrap()["total"]["mass_g"].as_f64().unwrap(), before);
-    let saved = solidcraft_io::write_design(&s.doc);
+    let saved = solidcraft_io::write_design(&s.doc).unwrap();
     std::fs::remove_file(&file.0).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.doc.appearances.bodies.is_empty());
@@ -172,7 +172,7 @@ fn catalog_physical_copy_preserves_exact_look_label_and_is_one_transaction() {
     assert_eq!(s.doc.user_materials[0].appearance.as_ref().unwrap().name, "Timber tint");
     let mass = s.execute("component.properties", &json!({})).unwrap()["total"]["mass_g"].as_f64().unwrap();
     assert!((mass - 0.7).abs() < 1e-8);
-    let saved = solidcraft_io::write_design(&s.doc);
+    let saved = solidcraft_io::write_design(&s.doc).unwrap();
     std::fs::remove_file(&file.0).unwrap();
     let mut reopened = Session::new(solidcraft_io::read_design(&saved).unwrap());
     let actual = reopened.execute("component.properties", &json!({})).unwrap()["total"]["mass_g"].as_f64().unwrap();
@@ -335,7 +335,7 @@ fn rich_appearance_copy_preserves_product_response_and_mass_without_source_file(
     assert!(Arc::ptr_eq(&scene.meshes[0].mesh, &after.meshes[0].mesh));
     assert_eq!(after.meshes[0].surface.unwrap().metallic(), 1.0);
     assert_eq!(s.execute("component.properties", &json!({})).unwrap(), mass);
-    let saved = solidcraft_io::write_design(&s.doc);
+    let saved = solidcraft_io::write_design(&s.doc).unwrap();
     std::fs::remove_file(&file.0).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.doc.appearances.bodies.is_empty());
@@ -363,7 +363,7 @@ fn rich_material_copy_retains_engineering_card_label_optics_and_explicit_mass_de
     assert_eq!(material.density, 0.8);
     let mass = s.execute("component.properties", &json!({})).unwrap()["total"]["mass_g"].as_f64().unwrap();
     assert!((mass - 0.8).abs() < 1e-8);
-    let saved = solidcraft_io::write_design(&s.doc);
+    let saved = solidcraft_io::write_design(&s.doc).unwrap();
     std::fs::remove_file(&file.0).unwrap();
     let reopened = Session::new(solidcraft_io::read_design(&saved).unwrap());
     assert_eq!(reopened.doc.user_materials, s.doc.user_materials);
@@ -469,4 +469,47 @@ fn physical_catalog_import_respects_design_cap_and_builtin_names_without_partial
     assert!(s.execute("library.apply", &json!({"path":file.0,"entry":entry.id,"revision":entry.revision,"name":"Steel"})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!((s.undo.len(), s.redo.len(), s.revision), history);
+}
+
+/// `appearance.assign` finds a look of the kept local library by its name or entry ID, as the
+/// built-in library's (#23643); a name two of its looks share is refused, not guessed.
+#[test]
+fn assign_finds_a_kept_library_look_by_name_and_refuses_a_shared_name() {
+    let look = |name: &str, color| Definition::Appearance(LibraryLook { name: name.into(), color, opacity: 1.0, pbr: None });
+    let mut c = catalog();
+    for (name, color) in [("PETG Orange", [240, 120, 20]), ("Twin", [10, 20, 30]), ("Twin", [30, 20, 10])] {
+        c.entries.push(Entry::new("user.test", look(name, color), Provenance::default()).unwrap());
+    }
+    let file = File::new();
+    file.write(&c);
+    let mut s = session();
+    let body = "Body1";
+    let assign = |s: &mut Session, appearance: &str| s.execute("appearance.assign", &json!({"bodies":[body],"appearance":appearance}));
+
+    // Without a kept library the name is unknown, as before.
+    let unknown = assign(&mut s, "PETG Orange").unwrap_err().to_string();
+    assert!(unknown.contains("no appearance `PETG Orange` in the library"), "{unknown}");
+
+    s.appearance_library = Some(file.0.clone());
+    let reply = assign(&mut s, "PETG Orange").unwrap();
+    assert_eq!(reply["appearance"]["name"], "PETG Orange", "{reply}");
+    assert_eq!(reply["appearance"]["color"], "#f07814", "{reply}");
+    let oak = c.entries.iter().find(|e| e.definition.name() == "Warm oak colour").unwrap();
+    let reply = assign(&mut s, &oak.id).unwrap();
+    assert_eq!(reply["appearance"]["name"], "Warm oak colour", "an entry ID selects its look: {reply}");
+    // A material's name is not a look.
+    assert!(assign(&mut s, "Timber density").is_err());
+
+    let before = s.doc.clone();
+    let shared = assign(&mut s, "Twin").unwrap_err().to_string();
+    let twins: Vec<_> = c.entries.iter().filter(|e| e.definition.name() == "Twin").map(|e| e.id.clone()).collect();
+    assert!(shared.contains("2 looks") && twins.iter().all(|id| shared.contains(id.as_str())), "{shared}");
+    assert!(Arc::ptr_eq(&before, &s.doc), "a refused name changes nothing");
+    let twin = assign(&mut s, &twins[1]).unwrap();
+    assert_eq!(twin["appearance"]["color"], "#1e140a", "one of the twins by its entry ID: {twin}");
+
+    // A kept library that no longer reads says so.
+    s.appearance_library = Some(format!("{}.missing", file.0));
+    let gone = assign(&mut s, "PETG Orange").unwrap_err().to_string();
+    assert!(gone.contains("could not be read"), "{gone}");
 }

@@ -3,12 +3,13 @@ use serde_json::{Value, json};
 use super::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
     BrowserMoveParams, BrowserMoved, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams, BrowserUngroupParams, BrowserUngrouped,
-    BrowserVisibilityParams, BrowserVisibilityResult, DocumentUnitsParams, DocumentUnitsResult, RedefineSketchParams, RedefineSketchResult,
-    RepairParams, RepairResult, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed,
-    ViewSaveParams, ViewSaved, VisibilityState,
+    BrowserVisibilityParams, BrowserVisibilityResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, RedefineSketchParams,
+    RedefineSketchResult, RepairParams, RepairResult, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
+    ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewSaveParams, ViewSaved, VisibilityState,
 };
 use crate::Session;
-use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
+use crate::browser_find::MAX_PATTERN_CHARS;
+use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms, sketch_rectangle};
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -75,6 +76,70 @@ fn the_reply_names_the_parameters_kept_in_the_old_unit() {
 }
 
 #[test]
+fn find_schemas_and_the_key_check_agree() {
+    assert_keys(input_schema_for::<FindParams>(), &["kinds", "text"]);
+}
+
+#[test]
+fn find_strict_keeps_todays_errors() {
+    assert_strict_keeps_todays_errors(&[
+        ("browser.find", json!({})),
+        ("browser.find", json!({"text": "   "})),
+        ("browser.find", json!({"text": "   ", "kinds": []})),
+        ("browser.find", json!({"text": null, "kinds": null})),
+        ("browser.find", json!({"text": 5})),
+        ("browser.find", json!({"text": ["bolt"]})),
+        ("browser.find", json!({"text": "a".repeat(MAX_PATTERN_CHARS + 1)})),
+        ("browser.find", json!({"kinds": "body"})),
+        ("browser.find", json!({"kinds": ["bodies"]})),
+        ("browser.find", json!({"kinds": [1]})),
+        ("browser.find", json!({"kinds": [null]})),
+        ("browser.find", json!({"kinds": ["body", "body", "body", "body", "body", "body"]})),
+    ]);
+}
+
+#[test]
+fn find_replies_match_the_output_schema() {
+    let schema = output_schema_for::<FindResult>();
+    let schema = schema.as_value();
+    let mut s = Session::default();
+    sketch_rectangle(&mut s);
+    s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap_or_else(|e| panic!("{e}"));
+    s.param_check = ParamCheck::Warn;
+    let forms = [
+        json!({"text": "sketch"}),
+        json!({"kinds": ["body"]}),
+        json!({"text": "*1", "kinds": ["sketch", "body", "component", "construction", "joint"]}),
+        json!({"text": "  box  ", "kinds": []}),
+        json!({"text": "nothing is called this"}),
+        json!({"text": "a".repeat(MAX_PATTERN_CHARS), "kinds": null}),
+    ];
+    for p in forms {
+        let r = s.execute("browser.find", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    }
+    // A reply carrying warnings still matches.
+    let r = s.execute("browser.find", &json!({"text": "box", "kind": "body"})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(r.get("param_warnings").is_some(), "{r}");
+    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    // The check itself catches a wrong type, a wrong item type and a missing key.
+    let ok = json!({"found": [{"kind": "body", "name": "Box1", "key": "Box1", "path": [], "item": {"type": "body", "name": "Box1"}}], "total": 1, "incomplete": false});
+    assert!(conforms(schema, schema, &ok));
+    for (k, v) in [("total", json!("1")), ("found", json!([1])), ("incomplete", json!(0))] {
+        let mut bad = ok.clone();
+        bad[k] = v;
+        assert!(!conforms(schema, schema, &bad), "{bad}");
+    }
+    let mut bad = ok.clone();
+    bad["found"][0]["item"] = Value::from("Box1");
+    assert!(!conforms(schema, schema, &bad), "{bad}");
+    bad = ok.clone();
+    bad.as_object_mut().map(|o| o.remove("total"));
+    assert!(!conforms(schema, schema, &bad), "{bad}");
+}
+
+#[test]
 fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BodyRenameParams>(), &["bodies", "body", "name"]);
     assert_keys(input_schema_for::<BrowserGroupParams>(), &["component", "folder", "items", "name", "parent"]);
@@ -84,7 +149,7 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
-        &["features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "visible"],
+        &["features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
     );
     assert_keys(input_schema_for::<BrowserFoldParams>(), &["component", "path"]);
 }
@@ -145,6 +210,8 @@ fn browser_strict_keeps_todays_errors() {
         ("browser.visibility", json!({"visible": true, "paths": [[]]})),
         ("browser.visibility", json!({"visible": true, "paths": [["a"]]})),
         ("browser.visibility", json!({"visible": true, "paths": [deep]})),
+        ("browser.visibility", json!({"visible": false, "unisolate": true})),
+        ("browser.visibility", json!({"visible": true, "unisolate": true, "items": ["A"]})),
         ("browser.visibility", json!({"visible": true, "joints": []})),
         ("browser.visibility", json!({"visible": true, "joints": [true]})),
         ("browser.visibility", json!({"visible": true, "folder": "nowhere"})),
@@ -250,6 +317,15 @@ fn the_visibility_reply_type_matches_the_design_s() {
         shown_dimensions: vec![8],
         locked_bodies: vec!["B".into()],
         hidden_folders: vec!["c0/bodies".into()],
+        opacity: {
+            let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
+            opacity.set_body("A", 40);
+            opacity.set_placement(&[1, 2], 0);
+            opacity.into()
+        },
+        disabled_occurrences: vec![vec![1, 9]],
+        // Never saved, so the reply leaves it out too.
+        before_isolate: Some(solidcraft_doc::BeforeIsolate::default()),
     };
     assert_eq!(serde_json::to_value(VisibilityState::from(&v)).unwrap(), serde_json::to_value(&v).unwrap());
     let empty = solidcraft_doc::Visibility::default();
@@ -316,6 +392,23 @@ fn browser_commands_reply_with_their_schemas() {
         assert_eq!(r.get("isolated").is_some(), p.get("isolate").is_some(), "{p}: {r}");
         assert_eq!(r.get("changed").is_some(), p.get("isolate").is_none(), "{p}: {r}");
     }
+    let opaque = output_schema_for::<crate::schema::browser::BrowserOpacityResult>;
+    for (p, set) in
+        [(json!({"percent": 40, "bodies": ["A"], "paths": [[occ]]}), true), (json!({"percent": 100, "bodies": ["A"], "paths": [[occ]]}), false)]
+    {
+        let r = run("browser.opacity", p.clone(), opaque());
+        assert_eq!(r["opacity"].get("bodies").is_some(), set, "{p}: {r}");
+        assert_eq!(r["opacity"].get("placements").is_some(), set, "{p}: {r}");
+    }
+    // Enable/Disable, both ways (#23999).
+    for enabled in [false, true] {
+        let r = run(
+            "occurrence.enable",
+            json!({"paths": [[occ]], "enabled": enabled}),
+            output_schema_for::<crate::schema::browser::OccurrenceEnableResult>(),
+        );
+        assert_eq!(r["changed"], 1, "{r}");
+    }
     let fold = output_schema_for::<BrowserFoldResult>;
     for (id, p, open) in [
         ("browser.expand_all", json!({}), true),
@@ -351,7 +444,7 @@ fn view_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ViewDeleteParams>(), &["view"]);
     assert_keys(input_schema_for::<ViewListParams>(), &[]);
     assert_keys(input_schema_for::<ViewApplyParams>(), &["camera", "view"]);
-    assert_keys(input_schema_for::<RedefineSketchParams>(), &["author_path", "frame", "offset", "plane", "sketch"]);
+    assert_keys(input_schema_for::<RedefineSketchParams>(), &["author_path", "flip", "frame", "offset", "plane", "sketch"]);
 }
 
 /// Each call has one problem the handler already refuses: strict gives its message. The session
@@ -491,6 +584,8 @@ fn the_check_reads_each_key_as_the_handler_does() {
     assert_eq!(issues("view.apply", json!({})), none);
     // view.save.
     assert_eq!(issues("view.save", json!({"camera": CAMERA()})), none);
+    assert_eq!(issues("view.save", json!({"camera": cam(json!({"roll": 0.6, "up": "y"}))})), none);
+    assert_eq!(issues("view.save", json!({"camera": cam(json!({"up": "x"}))})).len(), 1);
     assert_eq!(issues("view.save", json!({"camera": CAMERA(), "name": "  "})), none);
     assert_eq!(issues("view.save", json!({"camera": CAMERA(), "name": null})), none);
     // Not text: the handler reads it as left out; the check reports it.
@@ -748,4 +843,78 @@ fn the_view_commands_still_read_their_calls_as_before_with_the_check_off() {
     s.execute("view.save", &json!({"camera": CAMERA(), "name": 5})).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(s.execute("view.list", &json!({"x": 1})).unwrap_or_else(|e| panic!("{e}"))["views"][0]["name"], "Named View1");
     s.execute("view.apply", &json!({"view": 5, "camera": CAMERA()})).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A camera looking straight at the FRONT face, so `view.frame` can set from it.
+const FACING: fn() -> Value = || json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100});
+
+#[test]
+fn view_frame_schemas_and_the_key_check_agree() {
+    assert_keys(input_schema_for::<ViewFrameParams>(), &["camera", "reset", "set"]);
+}
+
+/// #6455: what `view.frame` refuses, strict refuses with the same message. A wrong-typed `reset`
+/// or `set` is refused at every check level, not read as left out.
+#[test]
+fn view_frame_strict_keeps_todays_errors() {
+    assert_strict_keeps_todays_errors(&[
+        ("view.frame", json!({})),
+        ("view.frame", json!({"reset": false})),
+        ("view.frame", json!({"reset": "yes"})),
+        ("view.frame", json!({"reset": 1})),
+        ("view.frame", json!({"set": "left", "camera": FACING()})),
+        ("view.frame", json!({"set": "Front", "camera": FACING()})),
+        ("view.frame", json!({"set": 5, "camera": FACING()})),
+        ("view.frame", json!({"set": "front"})),
+        ("view.frame", json!({"set": "front", "camera": null})),
+        ("view.frame", json!({"set": "front", "camera": "front"})),
+        ("view.frame", json!({"set": "front", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 0}})),
+        ("view.frame", json!({"set": "front", "camera": FACING(), "reset": true})),
+        // Midway between two principal axes: no single face is nearest.
+        ("view.frame", json!({"set": "top", "camera": {"target": [0, 0, 0], "yaw": std::f64::consts::FRAC_PI_4, "pitch": 0, "distance": 100}})),
+    ]);
+    let mut s = Session::default();
+    let error = s.execute("view.frame", &json!({"reset": "yes"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("`reset` must be true or false"), "{error}");
+    assert_eq!(s.doc.view_frame, None);
+}
+
+/// An unknown key is reported in Warn, with a reply that still matches, and refused in Strict
+/// before anything changes.
+#[test]
+fn view_frame_refuses_an_unknown_key_in_strict() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let error = s.execute("view.frame", &json!({"set": "front", "camera": FACING(), "sett": "top"})).err().map(|e| e.to_string());
+    assert!(error.as_deref().is_some_and(|e| e.contains("`sett`")), "{error:?}");
+    assert_eq!(s.doc.view_frame, None, "nothing ran");
+    s.param_check = ParamCheck::Warn;
+    let r = s.execute("view.frame", &json!({"reset": true, "rest": 1})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(r["param_warnings"].to_string().contains("rest"), "{r}");
+    let schema = output_schema_for::<ViewFrameResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r}");
+}
+
+/// Both reply shapes match the output schema: `{front, top, camera}` after `set` and
+/// `{frame: null, camera}` after `reset`.
+#[test]
+fn view_frame_replies_match_the_output_schema() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<ViewFrameResult>();
+    let mut run = |p: Value| {
+        let r = s.execute("view.frame", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+        assert!(conforms(schema.as_value(), schema.as_value(), &r), "{p}: {r} doesn't match {}", schema.as_value());
+        r
+    };
+    let set = run(json!({"set": "front", "camera": FACING()}));
+    assert!(set["front"].is_array() && set["top"].is_array() && set["camera"].is_object(), "{set}");
+    let top =
+        run(json!({"set": "top", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": std::f64::consts::FRAC_PI_2, "distance": 100, "frame": null}}));
+    assert!(top["top"].is_array(), "{top}");
+    let reset = run(json!({"reset": true, "camera": FACING()}));
+    assert_eq!(reset["frame"], Value::Null, "{reset}");
+    assert!(reset.as_object().is_some_and(|o| o.contains_key("frame")) && reset["camera"].is_object(), "{reset}");
+    let reset = run(json!({"reset": true, "set": null}));
+    assert_eq!(reset["frame"], Value::Null, "{reset}");
 }

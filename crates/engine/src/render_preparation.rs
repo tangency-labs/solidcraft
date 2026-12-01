@@ -103,6 +103,7 @@ fn current(source: &Session, session: &Session) -> bool {
         && Arc::ptr_eq(&source.model.state(), &session.model.state())
         && !session.model.is_stale()
         && source.active_sketch == session.active_sketch
+        && source.sketching_view == session.sketching_view
         && source.feature_edit_sketch == session.feature_edit_sketch
         && source.active_component == session.active_component
         && source.active_occurrence_path == session.active_occurrence_path
@@ -146,10 +147,10 @@ fn finish_inner(session: &mut Session, prepared: &mut Prepared, ticket: Option<b
         prepared.completed = true;
         return serde_json::to_value(&prepared.capture.reply).map_err(|e| crate::params::bad(prepared.kind.command(), e.to_string()));
     }
-    let status = session
+    let (status, replaced) = session
         .render_jobs
         .try_start_prepared_inner(session.revision, &mut prepared.capture.submission, prepared.capture.replace, prepared.shot.clone(), ticket)
         .map_err(crate::render_jobs::job_error)?;
     prepared.completed = true;
-    Ok(crate::cmd::render_started(prepared.kind.command(), &status, &prepared.capture.reply))
+    Ok(crate::cmd::render_started(prepared.kind.command(), &status, &prepared.capture.reply, &replaced))
 }

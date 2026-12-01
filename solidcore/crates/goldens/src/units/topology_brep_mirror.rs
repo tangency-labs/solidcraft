@@ -31,6 +31,7 @@ use crate::{Case, CaseContext, HarnessError, Output, Rng, UnitDiff};
 // The case's transform certificate log (test builds only).
 #[cfg(test)]
 use super::topology_brep_p5::transform_certificate::Fired as CertificateLog;
+use solidcore::math::det;
 
 /// The runner of `SmBrep::Mirror`.
 pub struct Runner;
@@ -118,7 +119,13 @@ pub(super) fn status(r: SolidResult<()>) -> SolidResult<f64> {
 
 // ---- geometry samples (the shim's `put_geometry`) ------------------------------------
 
-fn curve_samples(k: &Kernel, out: &mut Vec<f64>, c: Option<&solidcore::curve::curve::Curve>) {
+/// A curve's record block: `-1`, or its type, natural interval and five samples at even
+/// steps, each `0, x, y, z` or `1` (not evaluated).
+pub(crate) fn curve_samples(
+    k: &Kernel,
+    out: &mut Vec<f64>,
+    c: Option<&solidcore::curve::curve::Curve>,
+) {
     let Some(c) = c else {
         out.push(-1.);
         return;
@@ -165,6 +172,8 @@ fn surface_samples(
 /// curves too.
 pub(super) fn geometry(k: &Kernel, b: &Brep, uv_trim: bool) -> SolidResult<Vec<f64>> {
     use solidcore::topology::brep::p1;
+    #[cfg(test)]
+    crate::certify::written(b);
     let mut out = Vec::new();
     let edges = p1::edges(b, None)?;
     out.push(edges.len() as f64);
@@ -208,7 +217,7 @@ impl Runner {
         #[cfg(test)] log: &mut CertificateLog,
     ) -> Result<Output, HarnessError> {
         let i: Inputs = case.parse()?;
-        let mut k = Kernel::default();
+        let mut k = crate::runner_kernel();
         // the Rust reader's B-rep of the same file, its geometry owners named by the
         // Rust reader (no C++ export or owner reaches the Rust side)
         let mut b = match crate::own_reader::read_file_rebuild(&mut k, &path(&i)?, i.rebuild)? {
@@ -282,7 +291,7 @@ impl UnitDiff for Runner {
             file: (*file).into(),
             ..Inputs::default()
         };
-        let scale = 10f64.powi(rng.range_i64(-1, 2) as i32);
+        let scale = det::powi(10f64, rng.range_i64(-1, 2) as i32);
         if rng.below(3) == 0 {
             // a plane perpendicular to a coordinate axis (Z of X x Y)
             {
@@ -350,7 +359,7 @@ impl UnitDiff for Runner {
 fn generate_matrix(rng: &mut Rng) -> Option<Value> {
     let file = FILES.get(rng.below(FILES.len() as u64) as usize)?;
     let (a, c) = (rng.uniform(-3.2, 3.2), rng.uniform(-3.2, 3.2));
-    let (ca, sa, cc, sc) = (a.cos(), a.sin(), c.cos(), c.sin());
+    let (ca, sa, cc, sc) = (det::cos(a), det::sin(a), det::cos(c), det::sin(c));
     // a rotation about Z then X
     let rot = [[ca, sa, 0.], [-sa * cc, ca * cc, sc], [sa * sc, -ca * sc, cc]];
     let d = match rng.below(9) {
@@ -366,9 +375,9 @@ fn generate_matrix(rng: &mut Rng) -> Option<Value> {
         ],
         4 => [-1., 1., 1.],
         5 => [-rng.uniform(0.2, 5.0), rng.uniform(0.2, 5.0), 1.],
-        6 => [1., 1., 10f64.powi(-(rng.range_i64(3, 10) as i32))],
+        6 => [1., 1., det::powi(10f64, -(rng.range_i64(3, 10) as i32))],
         7 => {
-            let s = 10f64.powi(rng.range_i64(-6, 6) as i32);
+            let s = det::powi(10f64, rng.range_i64(-6, 6) as i32);
             [s, s, s]
         }
         _ => [1., 1., 0.],
@@ -387,7 +396,7 @@ fn generate_matrix(rng: &mut Rng) -> Option<Value> {
             *x += shear;
         }
     }
-    let scale = 10f64.powi(rng.range_i64(-1, 2) as i32);
+    let scale = det::powi(10f64, rng.range_i64(-1, 2) as i32);
     let t = [
         rng.uniform(-10., 10.) * scale,
         rng.uniform(-10., 10.) * scale,
@@ -645,7 +654,7 @@ mod tests {
             }
         };
         let read = || {
-            let mut kernel = Kernel::default();
+            let mut kernel = crate::runner_kernel();
             let body = crate::own_reader::read_file_rebuild(&mut kernel, &file, input.rebuild)
                 .unwrap()
                 .unwrap();

@@ -1,301 +1,315 @@
 //! Appearance and Layout settings composition, using shared controls and previews.
 use super::*;
+use crate::ui_kit::prefs_appearance::AppearanceSettings;
+use crate::ui_kit::prefs_appearance_page::AppearanceHost;
 
-pub(super) fn appearance(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
-    ui_kit::settings_page(ui, |ui| {
-        ui_kit::settings_heading_with_tag(
-            ui,
-            app.tr("prefs.structure.appearance"),
-            app.tr("prefs.structure.appearance_note"),
-            Some(crate::settings_profiles::tag),
-        );
-        let count = solidcraft_ui_text::format("prefs.appearance.theme_count", &[("count", &theme_choices(app).len().to_string())]);
-        ui_kit::settings_section_count(ui, "theme", app.tr("ui.theme"), Some(&count), |ui| {
-            theme_row(app, ui);
-            theme_options_row(app, ui);
+/// Renders the Appearance preferences page: the kit's page (theme, accent, scale and font, colour
+/// vision), with SolidCraft's theme browser, view rows, fonts and figures drawn through its hooks.
+pub(super) fn appearance(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::prefs_appearance_page::appearance_page(ui, app);
+}
+
+/// The Appearance page's shared settings are the kit's ([`AppearanceSettings`]): SolidCraft keeps
+/// them in its preferences under the same keys, beside its own Appearance settings, so the saved
+/// file and `ui.prefs` are as they were. The rest of the page is SolidCraft's: its theme browser
+/// and theme options, the 3D view's background, colours and logo, the followed theme file, the
+/// installed fonts and font files, and its figures.
+impl AppearanceHost for SolveApp {
+    fn appearance(&self) -> AppearanceSettings {
+        let p = &self.preferences;
+        AppearanceSettings {
+            accent: p.accent.clone(),
+            color_vision: p.color_vision,
+            theme: p.theme.clone(),
+            theme_day: p.theme_day.clone(),
+            theme_night: p.theme_night.clone(),
+            ui_font: p.ui_font.clone(),
+            ui_scale: p.ui_scale,
+        }
+    }
+    fn set_appearance(&mut self, settings: AppearanceSettings) {
+        let AppearanceSettings { accent, color_vision, theme, theme_day, theme_night, ui_font, ui_scale } = settings;
+        let p = &mut self.preferences;
+        p.accent = accent;
+        p.color_vision = color_vision;
+        p.theme = theme;
+        p.theme_day = theme_day;
+        p.theme_night = theme_night;
+        p.ui_font = ui_font;
+        p.ui_scale = ui_scale;
+    }
+    /// The organization's policy sets the theme, the followed theme file and the interface font.
+    fn locked(&self, key: &str) -> bool {
+        self.policy.locks(key)
+    }
+    fn heading_tag(&self) -> Option<fn(&mut egui::Ui)> {
+        Some(crate::settings_profiles::tag)
+    }
+    fn language(&self) -> String {
+        self.preferences.language.clone()
+    }
+    fn theme_count(&self) -> Option<usize> {
+        Some(theme_choices(self).len())
+    }
+    /// The colour theme (#2255): Dark, Light, System, the built-in theme files and the imported
+    /// ones, with Import…, Export… (the theme on now as a complete file, to start a new one from)
+    /// and Remove (an imported theme). Like the other preferences, a choice applies at once.
+    fn theme_picker(&mut self, ui: &mut egui::Ui) {
+        theme_picker::row(self, ui);
+    }
+    fn theme_rows(&mut self, ui: &mut egui::Ui) {
+        theme_options_row(self, ui);
+    }
+    fn view_rows(&mut self, ui: &mut egui::Ui) {
+        viewport_rows(self, ui);
+    }
+    fn accent_accepted(&self) -> bool {
+        accent_accepted(active_theme_file(self))
+    }
+    /// A theme file another tool writes, reloaded when it changes (#7573); or the organization's
+    /// (the `ThemeFile` policy), which the person cannot change. A locked `Theme` locks it too, so a
+    /// file cannot override the organization's theme.
+    fn theme_file_rows(&mut self, ui: &mut egui::Ui) {
+        let locked = self.policy.locks("theme") || self.policy.locks("theme_follow");
+        crate::policy::row(ui, locked, |ui| follow_row(self, ui));
+    }
+    fn scale_preview(&mut self, ui: &mut egui::Ui, scale: f32) {
+        super::figures::scale_specimen(ui, scale);
+    }
+    fn font_family_row(&mut self, ui: &mut egui::Ui) {
+        ui_font_row(self, ui);
+    }
+    fn font_file_row(&mut self, ui: &mut egui::Ui) {
+        font_file_buttons(self, ui);
+    }
+    fn colour_vision_samples(&mut self, ui: &mut egui::Ui, mode: solidcraft_theme::ColorVision) {
+        super::figures::status_palette_sample(ui, mode);
+        // What the modes recolour, in the mode being chosen (#7152): the status chips above keep
+        // their colours in every mode.
+        super::figures::colour_vision_sample(ui, &solidcraft_theme::Tokens::get_in(mode));
+    }
+}
+
+/// The 3D view's rows of the Appearance page, above the accent: the view in the theme's colours,
+/// or the Light or Dark theme's (#4146), its background, a picture behind the model and the logo.
+fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    // The view's background: the theme's gradient, one colour of the user's (#7688), or a
+    // gradient of the user's, top colour then bottom, with an optional colour halfway (#9230).
+    let label = tr!(app, "prefs.viewport_background");
+    let labels = [tr!("prefs.viewport_background_theme"), tr!("prefs.viewport_background_colour"), tr!("prefs.viewport_background_gradient")];
+    let segments_width = (labels.iter().map(|label| ui_kit::ContentWidth::name(ui, label)).fold(0.0, f32::max) + t.space_16) * labels.len() as f32;
+    let label_width = (t.space_24 * 6.0 + t.space_6).min(ui.available_width() * 0.6);
+    let available = (ui.available_width() - label_width - t.space_14).max(0.0);
+    let narrow = available < segments_width + t.control_height + t.space_6 + t.space_24 * 4.0 + ui.spacing().item_spacing.x * 2.0;
+    let colour_controls = |ui: &mut egui::Ui, app: &mut SolveApp| {
+        let enabled = app.preferences.viewport_background.is_some();
+        let mut rgb = app.preferences.viewport_background.unwrap_or([255, 255, 255]);
+        ui.add_enabled_ui(enabled, |ui| {
+            let response = ui_kit::color_field(ui, &mut rgb);
+            crate::scenario::publish_target("prefs:viewport_background_picker", response.rect);
+            if response.changed() {
+                app.preferences.viewport_background = Some(rgb);
+            }
         });
-        ui_kit::settings_section(ui, "viewport_logo", app.tr("prefs.appearance.viewport_logo"), |ui| {
-            // The 3D view in the theme's colours, or the Light or Dark theme's (#4146).
-            ui_kit::settings_form(ui, t.space_24 * 6.0 + t.space_6, |ui| {
-                // The view's background: the theme's gradient, or one colour of the user's (#7688).
-                let label = app.tr("prefs.viewport_background");
-                let labels = [solidcraft_ui_text::tr("prefs.viewport_background_theme"), solidcraft_ui_text::tr("prefs.viewport_background_colour")];
-                let segments_width = (labels.iter().map(|label| ui_kit::ContentWidth::name(ui, label)).fold(0.0, f32::max) + t.space_16) * 2.0;
-                let label_width = (t.space_24 * 6.0 + t.space_6).min(ui.available_width() * 0.6);
-                let available = (ui.available_width() - label_width - t.space_14).max(0.0);
-                let narrow = available < segments_width + t.control_height + t.space_6 + t.space_24 * 4.0 + ui.spacing().item_spacing.x * 2.0;
-                let colour_controls = |ui: &mut egui::Ui, app: &mut SolveApp| {
-                    let enabled = app.preferences.viewport_background.is_some();
-                    let mut rgb = app.preferences.viewport_background.unwrap_or([255, 255, 255]);
-                    ui.add_enabled_ui(enabled, |ui| {
-                        let response = ui_kit::color_field(ui, &mut rgb);
-                        crate::scenario::publish_target("prefs:viewport_background_picker", response.rect);
-                        if response.changed() {
-                            app.preferences.viewport_background = Some(rgb);
-                        }
-                    });
-                    let saved = app.preferences.viewport_background;
-                    let key = ui.make_persistent_id("appearance_background_hex");
-                    let (last, mut hex) = ui
-                        .data(|data| data.get_temp::<(Option<[u8; 3]>, String)>(key))
-                        .unwrap_or_else(|| (saved, crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]))));
-                    if last != saved {
-                        hex = crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]));
-                    }
-                    ui.add_enabled_ui(saved.is_some(), |ui| {
-                        ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
-                            let response = ui_kit::cell_editor(ui, key.with("edit"), &mut hex, app.tr("color.hex_hint"), false);
-                            crate::scenario::publish_target("prefs:viewport_background_hex", response.rect);
-                            if response.changed()
-                                && let Some(colour) = crate::dialogs_appearance::parse_color(&json!(hex))
-                            {
-                                app.preferences.viewport_background = Some(colour);
-                            }
-                        });
-                    });
-                    ui.data_mut(|data| data.insert_temp(key, (app.preferences.viewport_background, hex)));
-                };
-                let shown = ui_kit::row(ui, label, |ui| {
-                    let mut selected = usize::from(app.preferences.viewport_background.is_some());
-                    if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
-                        app.preferences.viewport_background = (selected == 1).then_some([255, 255, 255]);
-                    }
-                    if !narrow {
-                        colour_controls(ui, app);
-                    }
-                    ui.is_visible()
-                });
-                if narrow && shown {
-                    ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
-                        ui.horizontal_wrapped(|ui| colour_controls(ui, app));
-                    });
+        let saved = app.preferences.viewport_background;
+        let key = ui.make_persistent_id("appearance_background_hex");
+        let (last, mut hex) = ui
+            .data(|data| data.get_temp::<(Option<[u8; 3]>, String)>(key))
+            .unwrap_or_else(|| (saved, crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]))));
+        if last != saved {
+            hex = crate::dialogs_appearance::hex(saved.unwrap_or([255, 255, 255]));
+        }
+        ui.add_enabled_ui(saved.is_some(), |ui| {
+            ui_kit::settings_control_width(ui, t.space_24 * 4.0, |ui| {
+                let response = ui_kit::cell_editor(ui, key.with("edit"), &mut hex, tr!(app, "color.hex_hint"), false);
+                crate::scenario::publish_target("prefs:viewport_background_hex", response.rect);
+                if response.changed()
+                    && let Some(colour) = crate::dialogs_appearance::parse_color(&json!(hex))
+                {
+                    app.preferences.viewport_background = Some(colour);
                 }
-                let label = app.tr("prefs.appearance.viewport_colours");
-                ui_kit::row(ui, label, |ui| {
-                    let views = crate::theme::ViewportTheme::ALL;
-                    let labels = [app.tr("prefs.appearance.theme_own"), app.tr("ui.light"), app.tr("ui.dark")];
-                    let mut selected = views.iter().position(|v| *v == app.preferences.viewport_theme).unwrap_or(0);
-                    if ui_kit::settings_segments(ui, label, &mut selected, &labels)
-                        && let Some(view) = views.get(selected)
-                    {
-                        app.preferences.viewport_theme = *view;
-                    }
-                    for (view, caption) in views.into_iter().zip(labels) {
-                        if let Some(at) = crate::scenario::handle_at(&format!("dialog:{label}:{caption}")) {
-                            let id = view.id();
-                            crate::scenario::publish_handle(&format!("prefs:viewport_theme:{id}"), at);
-                            crate::scenario::publish_handle(&format!("dialog:{}:{}", app.tr("prefs.viewport"), app.tr(view.label_id())), at);
-                        }
-                    }
-                });
-                // A picture of the user's behind the model.
-                let label = app.tr("prefs.background_image");
-                ui_kit::row(ui, label, |ui| {
-                    if ui_kit::button(ui, app.tr("prefs.background_choose"), ui_kit::Button::Normal).clicked() {
-                        app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], |app, path| {
-                            if let Some(path) = path {
-                                app.preferences.background_image = path;
-                            }
-                        });
-                    }
-                    if !app.preferences.background_image.is_empty() && ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
-                        app.preferences.background_image.clear();
-                    }
-                });
-                // The logo in the theme's own logo colours or in its accent.
-                let label = app.tr("prefs.logo");
-                ui_kit::row(ui, label, |ui| {
-                    let labels = [solidcraft_ui_text::tr("prefs.logo_theme"), solidcraft_ui_text::tr("prefs.logo_accent")];
-                    let mut selected = usize::from(app.preferences.logo_accent);
-                    if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
-                        app.preferences.logo_accent = selected == 1;
-                    }
-                });
-                // A theme file another tool writes, reloaded when it changes (#7573).
-                follow_row(app, ui);
             });
         });
-        ui_kit::settings_section(ui, "scale", app.tr("prefs.scale_text"), |ui| {
-            ui_kit::settings_pair(
-                ui,
-                |ui| {
-                    ui_kit::settings_form(ui, 0.0, |ui| {
-                        ui_kit::row(ui, app.tr("prefs.appearance.interface_scale"), |ui| {
-                            let response = ui_kit::named_control(ui, app.tr("prefs.appearance.interface_scale"), |ui| {
-                                ui_kit::slider(
-                                    ui,
-                                    &mut app.preferences.ui_scale,
-                                    0.5..=2.5,
-                                    ui_kit::Slider { step: Some(0.05), format: |v| format!("{:.0} %", v * 100.0), ..Default::default() },
-                                )
-                            })
-                            .backing_on_hover_text(app.tr("prefs.scale_note"));
-                            crate::scenario::publish_target("prefs:scale", response.rect);
-                        });
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-                        for value in [0.75, 1.0, 1.1, 1.25, 1.5, 2.0] {
-                            let percent = format!("{:.0}", value * 100.0);
-                            let chip = ui_kit::button(
-                                ui,
-                                locale.format("prefs.structure.scale_percent", &[("percent", &percent)]),
-                                if (app.preferences.ui_scale - value).abs() < 0.001 { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
-                            );
-                            crate::scenario::publish_target(&format!("prefs:scale_preset:{percent}"), chip.rect);
-                            if chip.clicked() {
-                                app.preferences.ui_scale = value;
-                            }
-                        }
-                    });
-                    app.preferences.ui_scale
-                },
-                super::figures::scale_specimen,
-            );
-            ui_kit::divider(ui, "scale_font");
-            if !cfg!(target_arch = "wasm32") {
-                ui_kit::settings_font_row(ui, solidcraft_ui_text::tr("prefs.font"), |ui, part| {
-                    if part == 0 {
-                        ui_font_row(app, ui);
-                        return;
-                    }
-                    if ui_kit::button(ui, app.tr("prefs.choose_font"), ui_kit::Button::Normal).clicked() {
-                        app.pick_open_for(&["ttf", "otf", "ttc"], |app, path| {
-                            if let Some(path) = path {
-                                if crate::fonts::ui_font(&path).is_some() {
-                                    app.preferences.ui_font = path;
-                                } else {
-                                    app.set_status(solidcraft_ui_text::tr("prefs.font_unreadable"), true);
-                                }
-                            }
-                        });
-                    }
-                    if ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
-                        app.preferences.ui_font.clear();
-                    }
-                });
-                ui.scope(|ui| ui_kit::font_specimen(ui, app.tr("prefs.font_sample"))).response.backing_on_hover_text(app.tr("prefs.font_fallback"));
-            }
+        ui.data_mut(|data| data.insert_temp(key, (app.preferences.viewport_background, hex)));
+    };
+    let shown = ui_kit::row(ui, label, |ui| {
+        let prefs = &mut app.preferences;
+        let mut selected = match (prefs.viewport_background, prefs.viewport_background_bottom) {
+            (None, _) => 0,
+            (Some(_), None) => 1,
+            (Some(_), Some(_)) => 2,
+        };
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
+            let top = prefs.viewport_background.unwrap_or([255, 255, 255]);
+            prefs.viewport_background = (selected > 0).then_some(top);
+            prefs.viewport_background_bottom = (selected == 2).then(|| prefs.viewport_background_bottom.unwrap_or(top));
+        }
+        if !narrow && app.preferences.viewport_background_bottom.is_none() {
+            colour_controls(ui, app);
+        }
+        ui.is_visible()
+    });
+    if narrow && shown && app.preferences.viewport_background_bottom.is_none() {
+        ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
+            ui.horizontal_wrapped(|ui| colour_controls(ui, app));
         });
-        ui_kit::settings_section(ui, "colour_vision", app.tr("ui.colour_vision"), |ui| {
-            let mode = app.preferences.color_vision;
-            ui_kit::settings_form(ui, t.form_label_width, |ui| {
-                ui_kit::settings_row_help(ui, app.tr("ui.colour_vision_mode"), app.tr("prefs.appearance.colour_vision_help"), |ui| {
-                    let modes = solidcraft_theme::ColorVision::ALL;
-                    let labels: Vec<_> = modes.iter().map(|m| solidcraft_ui_text::tr(m.label_id())).collect();
-                    let mut selected = modes.iter().position(|m| *m == mode).unwrap_or(0);
-                    if ui_kit::settings_segments(ui, app.tr("ui.colour_vision_mode"), &mut selected, &labels)
-                        && let Some(mode) = modes.get(selected)
-                    {
-                        app.preferences.color_vision = *mode;
-                    }
-                    if let Some(rect) = crate::scenario::rect_of(&format!("dialog:segments:{}", app.tr("ui.colour_vision_mode"))) {
-                        crate::scenario::publish_target("prefs:color_vision", rect);
-                    }
-                    for mode in solidcraft_theme::ColorVision::ALL {
-                        if let Some(at) =
-                            crate::scenario::handle_at(&format!("dialog:{}:{}", app.tr("ui.colour_vision_mode"), app.tr(mode.label_id())))
-                        {
-                            crate::scenario::publish_handle(&format!("prefs:color_vision:{}", mode.id()), at);
-                        }
-                    }
-                });
+    }
+    // The gradient's colours on a line of their own, top to bottom: next to the segments
+    // they would not fit. Under the control column, wrapping onto more lines when the
+    // dialog is narrow, so the bottom colour and the middle option stay in reach.
+    let prefs = &mut app.preferences;
+    if let (Some(top), Some(bottom)) = (&mut prefs.viewport_background, &mut prefs.viewport_background_bottom) {
+        ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui_kit::color_field(ui, top);
+                // The middle colour starts halfway between the two.
+                let mut middle = prefs.viewport_background_middle.is_some();
+                if ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle).changed() {
+                    let halfway = std::array::from_fn(|k| ((u16::from(top[k]) + u16::from(bottom[k])) / 2) as u8);
+                    prefs.viewport_background_middle = middle.then_some(halfway);
+                }
+                if let Some(middle) = &mut prefs.viewport_background_middle {
+                    ui_kit::color_field(ui, middle);
+                }
+                ui_kit::color_field(ui, bottom);
+            })
+        });
+    }
+    let label = tr!(app, "prefs.appearance.viewport_colours");
+    ui_kit::row(ui, label, |ui| {
+        let views = crate::theme::ViewportTheme::ALL;
+        let labels = [tr!(app, "prefs.appearance.theme_own"), tr!(app, "ui.light"), tr!(app, "ui.dark")];
+        let mut selected = views.iter().position(|v| *v == app.preferences.viewport_theme).unwrap_or(0);
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels)
+            && let Some(view) = views.get(selected)
+        {
+            app.preferences.viewport_theme = *view;
+        }
+        for (view, caption) in views.into_iter().zip(labels) {
+            if let Some(at) = crate::scenario::handle_at(&format!("dialog:{label}:{caption}")) {
+                let id = view.id();
+                crate::scenario::publish_handle(&format!("prefs:viewport_theme:{id}"), at);
+                crate::scenario::publish_handle(&format!("dialog:{}:{}", tr!(app, "prefs.viewport"), app.tr_by_id(view.label_id())), at);
+            }
+        }
+    });
+    // A picture of the user's behind the model.
+    let label = tr!(app, "prefs.background_image");
+    ui_kit::row(ui, label, |ui| {
+        if ui_kit::button(ui, tr!(app, "prefs.background_choose"), ui_kit::Button::Normal).clicked() {
+            app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], |app, path| {
+                if let Some(path) = path {
+                    app.preferences.background_image = path;
+                }
             });
-            super::figures::status_palette_sample(ui, app.preferences.color_vision);
-            // What the modes recolour, in the mode being chosen (#7152): the status chips above keep
-            // their colours in every mode.
-            super::figures::colour_vision_sample(ui, &solidcraft_theme::Tokens::get_in(app.preferences.color_vision));
-            if app.preferences.color_vision != mode {
-                ui.ctx().request_repaint();
-            }
-        });
+        }
+        if !app.preferences.background_image.is_empty() && ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
+            app.preferences.background_image.clear();
+        }
+    });
+    // The logo in the theme's own logo colours or in its accent.
+    let label = tr!(app, "prefs.logo");
+    ui_kit::row(ui, label, |ui| {
+        let labels = [tr!("prefs.logo_theme"), tr!("prefs.logo_accent")];
+        let mut selected = usize::from(app.preferences.logo_accent);
+        if ui_kit::settings_segments(ui, label, &mut selected, &labels) {
+            app.preferences.logo_accent = selected == 1;
+        }
     });
 }
 
+/// Renders the Layout & Panels preferences page, configuring interface density, window layout, dock placement, and timeline display style.
 pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     ui_kit::settings_page(ui, |ui| {
         ui_kit::settings_heading_with_tag(
             ui,
-            app.tr("prefs.structure.layout"),
-            app.tr("prefs.structure.layout_note"),
+            tr!(app, "prefs.structure.layout"),
+            tr!(app, "prefs.structure.layout_note"),
             Some(crate::settings_profiles::tag),
         );
         super::panel_layout::show(app, ui);
         // Retain the section key for existing reveal/open callers.
-        ui_kit::settings_section(ui, "layout", app.tr("prefs.layout_page.window"), |ui| {
+        ui_kit::settings_section(ui, "layout", tr!(app, "prefs.layout_page.window"), |ui| {
             ui_kit::settings_pair(
                 ui,
                 |ui| {
                     ui_kit::settings_form(ui, t.form_label_width + t.space_16, |ui| {
-                        ui_kit::row(ui, app.tr("ui.panel_layout.panel_style"), |ui| {
-                            let mut selected = usize::from(app.ui.layout == crate::ui_kit::LayoutMode::Docked);
-                            if ui_kit::segmented(
-                                ui,
-                                &mut selected,
-                                &[solidcraft_ui_text::tr("ui.layout_floating"), solidcraft_ui_text::tr("ui.layout_compact")],
-                                ui_kit::Segments { intrinsic: true, ..Default::default() },
-                            ) {
-                                let _ = app.run("view.layout", json!({"mode": if selected == 1 { "compact" } else { "floating" }}));
-                            }
+                        let locked = app.policy.locks("layout");
+                        ui_kit::row(ui, tr!(app, "ui.panel_layout.panel_style"), |ui| {
+                            crate::policy::row(ui, locked, |ui| {
+                                let mut selected = usize::from(app.ui.layout == crate::ui_kit::LayoutMode::Docked);
+                                if ui_kit::segmented(
+                                    ui,
+                                    &mut selected,
+                                    &[tr!("ui.layout_floating"), tr!("ui.layout_compact")],
+                                    ui_kit::Segments { intrinsic: true, ..Default::default() },
+                                ) {
+                                    let _ = app.run("view.layout", json!({"mode": if selected == 1 { "compact" } else { "floating" }}));
+                                }
+                            });
                         });
-                        ui_kit::row(ui, app.tr("prefs.toolbar"), |ui| {
-                            let mut selected = usize::from(!app.preferences.ribbon_labels);
-                            if ui_kit::segmented(
-                                ui,
-                                &mut selected,
-                                &[app.tr("prefs.labels"), app.tr("prefs.icons_only")],
-                                ui_kit::Segments { intrinsic: true, ..Default::default() },
-                            ) {
-                                app.preferences.ribbon_labels = selected == 0;
-                            }
+                        let locked = app.policy.locks("ribbon_labels");
+                        ui_kit::row(ui, tr!(app, "prefs.toolbar"), |ui| {
+                            crate::policy::row(ui, locked, |ui| {
+                                let mut selected = usize::from(!app.preferences.ribbon_labels);
+                                if ui_kit::segmented(
+                                    ui,
+                                    &mut selected,
+                                    &[tr!(app, "prefs.labels"), tr!(app, "prefs.icons_only")],
+                                    ui_kit::Segments { intrinsic: true, ..Default::default() },
+                                ) {
+                                    app.preferences.ribbon_labels = selected == 0;
+                                }
+                            });
                         });
-                        ui_kit::row(ui, app.tr("prefs.menus"), |ui| {
-                            let mut selected = usize::from(app.preferences.ribbon_icon_grid);
-                            if ui_kit::segmented(
-                                ui,
-                                &mut selected,
-                                &[app.tr("prefs.menu_list"), app.tr("prefs.menu_grid")],
-                                ui_kit::Segments { intrinsic: true, ..Default::default() },
-                            ) {
-                                app.preferences.ribbon_icon_grid = selected == 1;
-                            }
-                        });
+                        let response = setting::legacy_surface_toolbar(app, ui).backing_on_hover_text(tr!(app, "prefs.legacy_surface_toolbar_hint"));
+                        crate::scenario::publish_target("prefs:legacy_surface_toolbar", response.rect);
+
                         let response = setting::construct_menu_groups(app, ui);
                         crate::scenario::publish_target("prefs:construct_menu_groups", response.rect);
-                        ui_kit::row(ui, app.tr("prefs.toast_place"), |ui| {
+                        ui_kit::row(ui, tr!(app, "prefs.toast_place"), |ui| {
                             let places = [crate::viewport::ToastPlace::Corner, crate::viewport::ToastPlace::Centre];
                             let mut selected = places.iter().position(|p| *p == app.preferences.toast_place).unwrap_or(0);
                             if ui_kit::segmented(
                                 ui,
                                 &mut selected,
-                                &[app.tr("prefs.bottom_right"), app.tr("prefs.bottom_centre")],
+                                &[tr!(app, "prefs.bottom_right"), tr!(app, "prefs.bottom_centre")],
                                 ui_kit::Segments { intrinsic: true, ..Default::default() },
                             ) && let Some(place) = places.get(selected)
                             {
                                 app.preferences.toast_place = *place;
                             }
                         });
-                        let row = app.tr("prefs.toast_place");
+                        let row = tr!(app, "prefs.toast_place");
                         for (label, key) in [("prefs.bottom_right", "corner"), ("prefs.bottom_centre", "centre")] {
-                            if let Some(at) = crate::scenario::handle_at(&format!("dialog:{row}:{}", app.tr(label))) {
+                            if let Some(at) = crate::scenario::handle_at(&format!("dialog:{row}:{}", app.tr_by_id(label))) {
                                 crate::scenario::publish_handle(&format!("prefs:toast_place:{key}"), at);
                             }
                         }
-                        layout_check(ui, app.tr("prefs.status_bar"), app.tr("prefs.status_bar_note"), &mut app.preferences.status_bar, "status_bar");
+                        let locked = app.policy.locks("status_bar");
+                        locked_layout_check(
+                            ui,
+                            tr!(app, "prefs.status_bar"),
+                            tr!(app, "prefs.status_bar_note"),
+                            &mut app.preferences.status_bar,
+                            "status_bar",
+                            locked,
+                        );
                         // The operations under way, with their Cancel, in the view's corner.
                         layout_check(
                             ui,
-                            app.tr("prefs.operations_panel"),
-                            app.tr("prefs.operations_panel_note"),
+                            tr!(app, "prefs.operations_panel"),
+                            tr!(app, "prefs.operations_panel_note"),
                             &mut app.preferences.operations_panel,
                             "operations_panel",
                         );
                         // The design waits for a file being opened or inserted, as before.
                         layout_check(
                             ui,
-                            app.tr("prefs.file_operations_wait"),
-                            app.tr("prefs.file_operations_wait_note"),
+                            tr!(app, "prefs.file_operations_wait"),
+                            tr!(app, "prefs.file_operations_wait_note"),
                             &mut app.preferences.file_operations_wait,
                             "file_operations_wait",
                         );
@@ -306,42 +320,118 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         history_in_browser: app.preferences.history_in_browser,
                     }
                 },
-                |ui, state| ui_kit::layout_preview(ui, state, solidcraft_ui_text::tr("prefs.layout_note")),
+                |ui, state| ui_kit::layout_preview(ui, state, tr!("prefs.layout_note")),
             );
             layout_check(
                 ui,
-                app.tr("prefs.keep_work_on_tab_switch"),
-                app.tr("prefs.keep_work_on_tab_switch_note"),
+                tr!(app, "prefs.keep_work_on_tab_switch"),
+                tr!(app, "prefs.keep_work_on_tab_switch_note"),
                 &mut app.preferences.keep_work_on_tab_switch,
                 "keep_work_on_tab_switch",
             );
             layout_check(
                 ui,
-                app.tr("prefs.remember_toolbar_tab"),
-                app.tr("prefs.remember_toolbar_tab_note"),
+                tr!(app, "prefs.remember_toolbar_tab"),
+                tr!(app, "prefs.remember_toolbar_tab_note"),
                 &mut app.preferences.remember_toolbar_tab,
                 "remember_toolbar_tab",
             );
             layout_check(
                 ui,
-                app.tr("prefs.tab_double_click_renames"),
-                app.tr("prefs.tab_double_click_renames_note"),
+                tr!(app, "prefs.tab_double_click_renames"),
+                tr!(app, "prefs.tab_double_click_renames_note"),
                 &mut app.preferences.tab_double_click_renames,
                 "tab_double_click_renames",
             );
             windows_smooth_window_drag_row(app, ui, WINDOWS_SMOOTH_WINDOW_DRAG_AVAILABLE);
-        });
-        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:section:{}", app.tr("prefs.layout_page.window"))) {
-            crate::scenario::publish_target(&format!("dialog:section:{}", app.tr("prefs.layout")), rect);
-        }
-        ui_kit::settings_section(ui, "design_tabs", app.tr("prefs.layout_page.design_tabs"), |ui| {
+            if super::platform::shown(app, super::platform::Needs::OwnWindowButtons) {
+                layout_check(
+                    ui,
+                    tr!(app, "prefs.show_window_controls"),
+                    tr!(app, "prefs.show_window_controls_help"),
+                    &mut app.preferences.show_window_controls,
+                    "show_window_controls",
+                );
+            }
+            layout_check(
+                ui,
+                tr!(app, "window_ribbon.ribbon"),
+                tr!(app, "window_ribbon.preference_help"),
+                &mut app.preferences.pop_out_window_defaults.ribbon,
+                "pop_out_ribbon",
+            );
+            ui.add_enabled_ui(app.preferences.pop_out_window_defaults.ribbon, |ui| {
+                layout_check(
+                    ui,
+                    tr!(app, "window_ribbon.auto_hide"),
+                    tr!(app, "window_ribbon.auto_hide_help"),
+                    &mut app.preferences.pop_out_window_defaults.ribbon_auto_hide,
+                    "pop_out_ribbon_auto_hide",
+                );
+            });
+            layout_check(
+                ui,
+                tr!(app, "window_panels.other_panels"),
+                tr!(app, "window_panels.workspace_panels"),
+                &mut app.preferences.pop_out_window_defaults.panels,
+                "pop_out_other_panels",
+            );
             ui_kit::settings_form(ui, t.form_label_width + t.space_24 * 3.0, |ui| {
-                ui_kit::settings_row_help(ui, app.tr("prefs.design_views_as_tabs"), app.tr("prefs.design_views_as_tabs_note"), |ui| {
+                use solidcraft_views::{CardHeaders, TopBar};
+                let labels = [tr!(app, "window_options.always"), tr!(app, "window_topbar.edge")];
+                ui_kit::settings_row_help(ui, tr!(app, "window_topbar.top_bar"), tr!(app, "window_topbar.preference_help"), |ui| {
+                    let options = &mut app.preferences.pop_out_window_defaults;
+                    let mut selection = usize::from(options.top_bar == TopBar::Edge);
+                    if ui_kit::segmented(ui, &mut selection, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() })
+                        && let Some(state) = TopBar::ALL.get(selection)
+                    {
+                        options.top_bar = *state;
+                    }
+                });
+                let labels = [tr!(app, "window_options.always"), tr!(app, "window_options.on_hover"), tr!(app, "window_options.hidden")];
+                ui_kit::settings_row_help(ui, tr!(app, "window_options.card_headers"), tr!(app, "window_options.card_headers_help"), |ui| {
+                    let options = &mut app.preferences.pop_out_window_defaults;
+                    let mut selection = CardHeaders::ALL.iter().position(|state| *state == options.card_headers).unwrap_or_default();
+                    if ui_kit::segmented(ui, &mut selection, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() })
+                        && let Some(state) = CardHeaders::ALL.get(selection)
+                    {
+                        options.card_headers = *state;
+                    }
+                });
+            });
+            ui_kit::settings_form(ui, t.form_label_width + t.space_24 * 3.0, |ui| {
+                ui_kit::settings_row_help(ui, tr!(app, "window_size.interface_size"), tr!(app, "window_size.default_help"), |ui| {
+                    use solidcraft_views::InterfaceSize;
+                    let options = &mut app.preferences.pop_out_window_defaults;
+                    let labels = InterfaceSize::ALL.map(|size| format!("{}%", u16::from(size)));
+                    let labels = labels.each_ref().map(String::as_str);
+                    let mut selection = InterfaceSize::ALL.iter().position(|size| *size == options.interface_size).unwrap_or_default();
+                    if ui_kit::segmented(ui, &mut selection, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() })
+                        && let Some(size) = InterfaceSize::ALL.get(selection)
+                    {
+                        options.interface_size = *size;
+                    }
+                });
+            });
+            layout_check(
+                ui,
+                tr!(app, "window_options.keep_on_top"),
+                tr!(app, "window_options.keep_on_top_help"),
+                &mut app.preferences.pop_out_window_defaults.keep_on_top,
+                "pop_out_keep_on_top",
+            );
+        });
+        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:section:{}", tr!(app, "prefs.layout_page.window"))) {
+            crate::scenario::publish_target(&format!("dialog:section:{}", tr!(app, "prefs.layout")), rect);
+        }
+        ui_kit::settings_section(ui, "design_tabs", tr!(app, "prefs.layout_page.design_tabs"), |ui| {
+            ui_kit::settings_form(ui, t.form_label_width + t.space_24 * 3.0, |ui| {
+                ui_kit::settings_row_help(ui, tr!(app, "prefs.design_views_as_tabs"), tr!(app, "prefs.design_views_as_tabs_note"), |ui| {
                     let mut selected = usize::from(!app.preferences.design_views_as_tabs);
                     if ui_kit::segmented(
                         ui,
                         &mut selected,
-                        &[app.tr("prefs.design_views_tabs"), app.tr("prefs.design_views_switcher")],
+                        &[tr!(app, "prefs.design_views_tabs"), tr!(app, "prefs.design_views_switcher")],
                         ui_kit::Segments { intrinsic: true, ..Default::default() },
                     ) {
                         app.preferences.design_views_as_tabs = selected == 0;
@@ -350,76 +440,91 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             layout_check(
                 ui,
-                app.tr("prefs.design_sub_tab_sheets"),
-                app.tr("prefs.design_sub_tab_sheets_note"),
+                tr!(app, "prefs.show_design_view_switcher"),
+                tr!(app, "prefs.show_design_view_switcher_note"),
+                &mut app.preferences.show_design_view_switcher,
+                "show_design_view_switcher",
+            );
+            let response = setting::workspace_follows_view(app, ui);
+            crate::scenario::publish_target("prefs:workspace_follows_view", response.rect);
+            layout_check(
+                ui,
+                tr!(app, "prefs.clear_view_tabs"),
+                tr!(app, "prefs.clear_view_tabs.help"),
+                &mut app.preferences.clear_view_tabs,
+                "clear_view_tabs",
+            );
+            layout_check(
+                ui,
+                tr!(app, "prefs.design_sub_tab_sheets"),
+                tr!(app, "prefs.design_sub_tab_sheets_note"),
                 &mut app.preferences.design_sub_tab_sheets,
                 "design_sub_tab_sheets",
             );
             layout_check(
                 ui,
-                app.tr("prefs.design_sub_tab_sketches"),
-                app.tr("prefs.design_sub_tab_sketches_note"),
-                &mut app.preferences.design_sub_tab_sketches,
-                "design_sub_tab_sketches",
-            );
-            layout_check(
-                ui,
-                app.tr("prefs.design_sub_tab_render"),
-                app.tr("prefs.design_sub_tab_render_note"),
+                tr!(app, "prefs.design_sub_tab_render"),
+                tr!(app, "prefs.design_sub_tab_render_note"),
                 &mut app.preferences.design_sub_tab_render,
                 "design_sub_tab_render",
             );
             layout_check(
                 ui,
-                app.tr("prefs.design_reuse_views"),
-                app.tr("prefs.design_reuse_views_note"),
+                tr!(app, "prefs.design_reuse_views"),
+                tr!(app, "prefs.design_reuse_views_note"),
                 &mut app.preferences.design_reuse_views,
                 "design_reuse_views",
             );
             layout_check(
                 ui,
-                app.tr("prefs.design_reopen_views"),
-                app.tr("prefs.design_reopen_views_note"),
+                tr!(app, "prefs.design_reopen_views"),
+                tr!(app, "prefs.design_reopen_views_note"),
                 &mut app.preferences.design_reopen_views,
                 "design_reopen_views",
             );
         });
-        ui_kit::settings_section(ui, "panels", app.tr("prefs.layout_page.panels"), |ui| {
+        ui_kit::settings_section(ui, "panels", tr!(app, "prefs.layout_page.panels"), |ui| {
             layout_check(
                 ui,
-                app.tr("prefs.live_panel_drag_preview"),
-                app.tr("prefs.live_panel_drag_preview_help"),
+                tr!(app, "prefs.live_panel_drag_preview"),
+                tr!(app, "prefs.live_panel_drag_preview_help"),
                 &mut app.preferences.live_panel_drag_preview,
                 "live_panel_drag_preview",
             );
             layout_check(
                 ui,
-                app.tr("prefs.history_in_browser"),
-                app.tr("prefs.history_in_browser_note"),
+                tr!(app, "prefs.history_in_browser"),
+                tr!(app, "prefs.history_in_browser_note"),
                 &mut app.preferences.history_in_browser,
                 "history_in_browser",
             );
+            layout_check(ui, tr!(app, "parts_library.show"), tr!(app, "parts_library.show_help"), &mut app.preferences.library_open, "library_open");
+            // The Browser tree panel can be closed from its own host menu; this control brings it
+            // back (#16058).
+            let browser_label = tr!(app, "prefs.layout_page.browser_tree");
+            let browser_help = tr!(app, "prefs.layout_page.browser_tree_note");
+            browser_tree_check(ui, app, browser_label, browser_help);
             ui_kit::settings_form(ui, t.form_label_width + t.space_24 * 3.0, |ui| {
-                ui_kit::settings_row_help(ui, app.tr("prefs.history_sketches"), app.tr("prefs.history_sketches_note"), |ui| {
+                ui_kit::settings_row_help(ui, tr!(app, "prefs.history_sketches"), tr!(app, "prefs.history_sketches_note"), |ui| {
                     let mut selected = usize::from(app.preferences.history_sketches == HistorySketches::UnderFeature);
                     if ui_kit::segmented(
                         ui,
                         &mut selected,
-                        &[app.tr("prefs.history_sketches_in_order"), app.tr("prefs.history_sketches_under_feature")],
+                        &[tr!(app, "prefs.history_sketches_in_order"), tr!(app, "prefs.history_sketches_under_feature")],
                         ui_kit::Segments { intrinsic: true, ..Default::default() },
                     ) {
                         app.preferences.history_sketches = if selected == 1 { HistorySketches::UnderFeature } else { HistorySketches::InOrder };
                     }
                 });
                 for (key, label) in [("in_order", "prefs.history_sketches_in_order"), ("under_feature", "prefs.history_sketches_under_feature")] {
-                    if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{}:{}", app.tr("prefs.history_sketches"), app.tr(label))) {
+                    if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{}:{}", tr!(app, "prefs.history_sketches"), app.tr_by_id(label))) {
                         crate::scenario::publish_target(&format!("prefs:history_sketches:{key}"), rect);
-                        crate::scenario::publish_target(&format!("dialog:Sketches:{}", app.tr(label)), rect);
+                        crate::scenario::publish_target(&format!("dialog:Sketches:{}", app.tr_by_id(label)), rect);
                     }
                 }
-                ui_kit::row(ui, app.tr("prefs.bodies_folders"), |ui| {
+                ui_kit::row(ui, tr!(app, "prefs.bodies_folders"), |ui| {
                     let modes = BodiesFolders::ALL;
-                    let labels: Vec<_> = modes.iter().map(|m| app.tr(m.label_id())).collect();
+                    let labels: Vec<_> = modes.iter().map(|m| app.tr_by_id(m.label_id())).collect();
                     let mut selected = modes.iter().position(|m| *m == app.preferences.browser_bodies_folders).unwrap_or(0);
                     if ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() })
                         && let Some(mode) = modes.get(selected)
@@ -427,104 +532,115 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.preferences.browser_bodies_folders = *mode;
                     }
                     if let Some(rect) =
-                        crate::scenario::rect_of(&format!("dialog:{}:{}", app.tr("prefs.bodies_folders"), app.tr("prefs.bodies_folders_several")))
+                        crate::scenario::rect_of(&format!("dialog:{}:{}", tr!(app, "prefs.bodies_folders"), tr!(app, "prefs.bodies_folders_several")))
                     {
-                        crate::scenario::publish_target(&format!("dialog:{}:Several bodies only", app.tr("prefs.bodies_folders")), rect);
+                        crate::scenario::publish_target(&format!("dialog:{}:Several bodies only", tr!(app, "prefs.bodies_folders")), rect);
                     }
                 });
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.space_16, t.space_6);
-                layout_check(
-                    ui,
-                    app.tr("prefs.layout_page.play_history"),
-                    app.tr("prefs.history_play_button_note"),
-                    &mut app.preferences.history_play_button,
-                    "history_play_button",
-                );
-                // A design's joints as one button in the History, from the second joint (#8884).
-                layout_check(
-                    ui,
-                    app.tr("prefs.history_group_joints"),
-                    app.tr("prefs.history_group_joints_note"),
-                    &mut app.preferences.history_group_joints,
-                    "history_group_joints",
-                );
-                // Folds in the History bar, and a folder for a STEP insert's items (#8885).
-                layout_check(
-                    ui,
-                    app.tr("prefs.history_bar_groups"),
-                    app.tr("prefs.history_bar_groups_note"),
-                    &mut app.preferences.history_bar_groups,
-                    "history_bar_groups",
-                );
-                layout_check(
-                    ui,
-                    app.tr("prefs.layout_page.origin_bodies"),
-                    app.tr("prefs.history_origin_bodies_note"),
-                    &mut app.preferences.timeline_origin_bodies,
-                    "history_origin_bodies",
-                );
-                layout_check(
-                    ui,
-                    app.tr("prefs.browser_components_open"),
-                    app.tr("prefs.browser_components_open_note"),
-                    &mut app.preferences.browser_components_open,
-                    "browser_components_open",
-                );
-                // Folders and placements start closed and open only on request (#8768).
-                layout_check(
-                    ui,
-                    app.tr("prefs.browser_rows_start_closed"),
-                    app.tr("prefs.browser_rows_start_closed_note"),
-                    &mut app.preferences.browser_rows_start_closed,
-                    "browser_rows_start_closed",
-                );
-                layout_check(
-                    ui,
-                    app.tr("prefs.browser_eye_left"),
-                    app.tr("prefs.browser_eye_left_note"),
-                    &mut app.preferences.browser_eye_left,
-                    "browser_eye_left",
-                );
-                layout_check(
-                    ui,
-                    app.tr("prefs.browser_body_features"),
-                    app.tr("prefs.browser_body_features_note"),
-                    &mut app.preferences.browser_body_features,
-                    "browser_body_features",
-                );
-            });
-            // A folder's icon from its features (#12514) and the History controls' steps (#11430), in
-            // a row of their own: one more box in the row above widens it past the page at narrow
-            // windows.
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(t.space_16, t.space_6);
-                layout_check(
-                    ui,
-                    app.tr("prefs.history_folder_kind_icon"),
-                    app.tr("prefs.history_folder_kind_icon_note"),
-                    &mut app.preferences.history_folder_kind_icon,
-                    "history_folder_kind_icon",
-                );
-                layout_check(
-                    ui,
-                    app.tr("prefs.history_steps_component"),
-                    app.tr("prefs.history_steps_component_note"),
-                    &mut app.preferences.history_steps_component,
-                    "history_steps_component",
-                );
-            });
+            // The History's and the Browser's checkboxes, each group in even columns (#16542).
+            check_columns(
+                ui,
+                app,
+                Some(msg!("ui.history_title")),
+                &[
+                    Check {
+                        label: msg!("prefs.layout_page.play_history"),
+                        help: msg!("prefs.history_play_button_note"),
+                        key: "history_play_button",
+                        value: |p| &mut p.history_play_button,
+                    },
+                    // A design's joints as one button in the History, from the second joint (#8884).
+                    Check {
+                        label: msg!("prefs.history_group_joints"),
+                        help: msg!("prefs.history_group_joints_note"),
+                        key: "history_group_joints",
+                        value: |p| &mut p.history_group_joints,
+                    },
+                    // Folds in the History bar, and a folder for a STEP insert's items (#8885).
+                    Check {
+                        label: msg!("prefs.history_bar_groups"),
+                        help: msg!("prefs.history_bar_groups_note"),
+                        key: "history_bar_groups",
+                        value: |p| &mut p.history_bar_groups,
+                    },
+                    Check {
+                        label: msg!("prefs.layout_page.origin_bodies"),
+                        help: msg!("prefs.history_origin_bodies_note"),
+                        key: "history_origin_bodies",
+                        value: |p| &mut p.timeline_origin_bodies,
+                    },
+                    // A folder's icon from its features (#12514).
+                    Check {
+                        label: msg!("prefs.history_folder_kind_icon"),
+                        help: msg!("prefs.history_folder_kind_icon_note"),
+                        key: "history_folder_kind_icon",
+                        value: |p| &mut p.history_folder_kind_icon,
+                    },
+                    // The History controls' steps (#11430).
+                    Check {
+                        label: msg!("prefs.history_steps_component"),
+                        help: msg!("prefs.history_steps_component_note"),
+                        key: "history_steps_component",
+                        value: |p| &mut p.history_steps_component,
+                    },
+                    Check {
+                        label: msg!("prefs.history_last_stops_at_component"),
+                        help: msg!("prefs.history_last_stops_at_component_note"),
+                        key: "history_last_stops_at_component",
+                        value: |p| &mut p.history_last_stops_at_component,
+                    },
+                    // What a feature's menu does with several selected features.
+                    Check {
+                        label: msg!("prefs.feature_menus_act_on_selection"),
+                        help: msg!("prefs.feature_menus_act_on_selection_note"),
+                        key: "feature_menus_act_on_selection",
+                        value: |p| &mut p.feature_menus_act_on_selection,
+                    },
+                ],
+            );
+            check_columns(
+                ui,
+                app,
+                Some(msg!("ui.browser_title")),
+                &[
+                    Check {
+                        label: msg!("prefs.browser_components_open"),
+                        help: msg!("prefs.browser_components_open_note"),
+                        key: "browser_components_open",
+                        value: |p| &mut p.browser_components_open,
+                    },
+                    // Folders and placements start closed and open only on request (#8768).
+                    Check {
+                        label: msg!("prefs.browser_rows_start_closed"),
+                        help: msg!("prefs.browser_rows_start_closed_note"),
+                        key: "browser_rows_start_closed",
+                        value: |p| &mut p.browser_rows_start_closed,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_eye_left"),
+                        help: msg!("prefs.browser_eye_left_note"),
+                        key: "browser_eye_left",
+                        value: |p| &mut p.browser_eye_left,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_body_features"),
+                        help: msg!("prefs.browser_body_features_note"),
+                        key: "browser_body_features",
+                        value: |p| &mut p.browser_body_features,
+                    },
+                ],
+            );
         });
-        ui_kit::settings_section(ui, "dialogs", app.tr("prefs.dialogs"), |ui| {
+        ui_kit::settings_section(ui, "dialogs", tr!(app, "prefs.dialogs"), |ui| {
             ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
-                ui_kit::row(ui, app.tr("prefs.layout_page.ok_cancel"), |ui| {
+                ui_kit::row(ui, tr!(app, "prefs.layout_page.ok_cancel"), |ui| {
                     let placements = [crate::ui_kit::DialogButtons::Bottom, crate::ui_kit::DialogButtons::Top];
                     let mut selected = placements.iter().position(|p| *p == app.preferences.dialog_buttons).unwrap_or(0);
                     if ui_kit::segmented(
                         ui,
                         &mut selected,
-                        &[app.tr("prefs.bottom"), app.tr("prefs.top")],
+                        &[tr!(app, "prefs.bottom"), tr!(app, "prefs.top")],
                         ui_kit::Segments { intrinsic: true, ..Default::default() },
                     ) && let Some(placement) = placements.get(selected)
                     {
@@ -532,23 +648,23 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 });
                 // Handles that don't depend on the language, by the saved value.
-                let row = app.tr("prefs.layout_page.ok_cancel");
+                let row = tr!(app, "prefs.layout_page.ok_cancel");
                 for (label, key) in [("prefs.bottom", "bottom"), ("prefs.top", "top")] {
-                    if let Some(at) = crate::scenario::handle_at(&format!("dialog:{row}:{}", app.tr(label))) {
+                    if let Some(at) = crate::scenario::handle_at(&format!("dialog:{row}:{}", app.tr_by_id(label))) {
                         crate::scenario::publish_handle(&format!("prefs:dialog_buttons:{key}"), at);
-                        crate::scenario::publish_handle(&format!("dialog:{}:{}", app.tr("prefs.dialog_buttons"), app.tr(label)), at);
+                        crate::scenario::publish_handle(&format!("dialog:{}:{}", tr!(app, "prefs.dialog_buttons"), app.tr_by_id(label)), at);
                     }
                 }
             });
             layout_check(
                 ui,
-                app.tr("prefs.layout_page.view_corner"),
-                app.tr("prefs.view_confirm_corner_note"),
+                tr!(app, "prefs.layout_page.view_corner"),
+                tr!(app, "prefs.view_confirm_corner_note"),
                 &mut app.preferences.view_confirm_corner,
                 "view_confirm_corner",
             );
         });
-        ui_kit::settings_section(ui, "toolbar_tabs", app.tr("prefs.toolbar_tabs"), |ui| {
+        ui_kit::settings_section(ui, "toolbar_tabs", tr!(app, "prefs.toolbar_tabs"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in crate::workspace::choosable_tabs() {
                     let label = crate::toolbar::ribbon_label(app, tab);
@@ -558,102 +674,119 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
-            let labels = [
-                app.tr("prefs.sketch_tab_always"),
-                app.tr("prefs.layout_page.active_commands"),
-                app.tr("prefs.ribbon_reveal"),
-                app.tr("prefs.ribbon_tabs_only"),
-                app.tr("prefs.layout_page.pinned_menus"),
-                app.tr("prefs.layout_page.hover_panel_menus"),
-                app.tr("prefs.pinned_constraints_in_grid"),
-            ];
-            let widest =
-                labels.iter().map(|label| ui_kit::ContentWidth::label(ui, label)).fold(0.0, f32::max) + t.space_14 + t.space_6 * 2.0 + t.space_16;
-            let columns = if ui.available_width() >= widest * 2.0 + t.space_16 { 2 } else { 1 };
-            let width = (ui.available_width() - t.space_16 * (columns - 1) as f32) / columns as f32;
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = t.space_6;
-                for row in (0..labels.len()).step_by(columns) {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = t.space_16;
-                        for index in row..(row + columns).min(labels.len()) {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(width.max(0.0), t.control_height),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| match index {
-                                    0 => {
-                                        layout_check(
-                                            ui,
-                                            app.tr("prefs.sketch_tab_always"),
-                                            app.tr("prefs.sketch_tab_always_note"),
-                                            &mut app.preferences.sketch_tab_always,
-                                            "sketch_tab_always",
-                                        );
-                                    }
-                                    1 => {
-                                        layout_check(
-                                            ui,
-                                            app.tr("prefs.layout_page.active_commands"),
-                                            app.tr("prefs.persistent_ribbon_pressed_help"),
-                                            &mut app.preferences.persistent_ribbon_pressed,
-                                            "persistent_ribbon_pressed",
-                                        );
-                                    }
-                                    2 => {
-                                        layout_check(
-                                            ui,
-                                            app.tr("prefs.ribbon_reveal"),
-                                            app.tr("prefs.ribbon_reveal_note"),
-                                            &mut app.preferences.ribbon_reveal,
-                                            "ribbon_reveal",
-                                        );
-                                    }
-                                    3 => {
-                                        layout_check(
-                                            ui,
-                                            app.tr("prefs.ribbon_tabs_only"),
-                                            app.tr("prefs.ribbon_tabs_only_note"),
-                                            &mut app.preferences.ribbon_tabs_only,
-                                            "ribbon_tabs_only",
-                                        );
-                                    }
-                                    4 => {
-                                        layout_check(
-                                            ui,
-                                            app.tr("prefs.layout_page.pinned_menus"),
-                                            app.tr("ui.ribbon_menus_skip_pinned"),
-                                            &mut app.preferences.ribbon_menus_skip_pinned,
-                                            "ribbon_menus_skip_pinned",
-                                        );
-                                    }
-                                    5 => {
-                                        layout_check(
-                                            ui,
-                                            app.tr("prefs.layout_page.hover_panel_menus"),
-                                            app.tr("prefs.layout_page.hover_panel_menus_help"),
-                                            &mut app.preferences.ribbon_menus_follow_hover,
-                                            "ribbon_menus_follow_hover",
-                                        );
-                                    }
-                                    // Pinned constraints as small cells in the Constrain grid.
-                                    6 => {
-                                        layout_check(
-                                            ui,
-                                            app.tr("prefs.pinned_constraints_in_grid"),
-                                            app.tr("prefs.pinned_constraints_in_grid_note"),
-                                            &mut app.preferences.pinned_constraints_in_grid,
-                                            "pinned_constraints_in_grid",
-                                        );
-                                    }
-                                    _ => {}
-                                },
-                            );
-                        }
+            check_columns(
+                ui,
+                app,
+                None,
+                &[
+                    Check {
+                        label: msg!("prefs.sketch_tab_always"),
+                        help: msg!("prefs.sketch_tab_always_note"),
+                        key: "sketch_tab_always",
+                        value: |p| &mut p.sketch_tab_always,
+                    },
+                    Check {
+                        label: msg!("prefs.layout_page.active_commands"),
+                        help: msg!("prefs.persistent_ribbon_pressed_help"),
+                        key: "persistent_ribbon_pressed",
+                        value: |p| &mut p.persistent_ribbon_pressed,
+                    },
+                    Check {
+                        label: msg!("prefs.ribbon_reveal"),
+                        help: msg!("prefs.ribbon_reveal_note"),
+                        key: "ribbon_reveal",
+                        value: |p| &mut p.ribbon_reveal,
+                    },
+                    Check {
+                        label: msg!("prefs.ribbon_tabs_only"),
+                        help: msg!("prefs.ribbon_tabs_only_note"),
+                        key: "ribbon_tabs_only",
+                        value: |p| &mut p.ribbon_tabs_only,
+                    },
+                    Check {
+                        label: msg!("prefs.layout_page.pinned_menus"),
+                        help: msg!("ui.ribbon_menus_skip_pinned"),
+                        key: "ribbon_menus_skip_pinned",
+                        value: |p| &mut p.ribbon_menus_skip_pinned,
+                    },
+                    Check {
+                        label: msg!("prefs.layout_page.hover_panel_menus"),
+                        help: msg!("prefs.layout_page.hover_panel_menus_help"),
+                        key: "ribbon_menus_follow_hover",
+                        value: |p| &mut p.ribbon_menus_follow_hover,
+                    },
+                    // Pinned constraints as small cells in the Constrain grid.
+                    Check {
+                        label: msg!("prefs.pinned_constraints_in_grid"),
+                        help: msg!("prefs.pinned_constraints_in_grid_note"),
+                        key: "pinned_constraints_in_grid",
+                        value: |p| &mut p.pinned_constraints_in_grid,
+                    },
+                    Check {
+                        label: msg!("prefs.command_search_centred"),
+                        help: msg!("prefs.command_search_centred_note"),
+                        key: "command_search_centred",
+                        value: |p| &mut p.command_search_centred,
+                    },
+                ],
+            );
+        });
+        super::navbar::show(app, ui);
+    });
+}
+
+/// One box of a [`check_columns`] group: its label and hover help as messages, its handle
+/// (`prefs:<key>`), and the preference it turns on and off.
+struct Check {
+    label: solidcraft_ui_text::Msg,
+    help: solidcraft_ui_text::Msg,
+    key: &'static str,
+    value: fn(&mut Prefs) -> &mut bool,
+}
+
+/// Checkboxes in even columns, so they line up instead of wrapping like words (#16542): two
+/// columns when the widest label fits twice, one in a narrow window, every cell as wide as its
+/// column. A dim caption names the group.
+fn check_columns(ui: &mut egui::Ui, app: &mut SolveApp, caption: Option<solidcraft_ui_text::Msg>, checks: &[Check]) {
+    use ui_kit::settings_search;
+
+    if settings_search::suppress_chrome(ui) {
+        // Search still visits each checkbox to learn its label. Only matches take up a row.
+        for check in checks {
+            let before = settings_search::hits(ui);
+            let mut row = settings_search::detached_child(ui, check.key, false);
+            layout_check(&mut row, app.tr(check.label), app.tr(check.help), (check.value)(&mut app.preferences), check.key);
+            settings_search::commit_search_child(ui, &row, before);
+        }
+        return;
+    }
+    let t = Tokens::get();
+    if let Some(caption) = caption {
+        ui_kit::settings_inline_note(ui, app.tr(caption));
+    }
+    let widest = checks.iter().map(|check| ui_kit::ContentWidth::label(ui, app.tr(check.label))).fold(0.0, f32::max)
+        + t.space_14
+        + t.space_6 * 2.0
+        + t.space_16;
+    let columns: usize = if ui.available_width() >= widest * 2.0 + t.space_16 { 2 } else { 1 };
+    let width = ((ui.available_width() - t.space_16 * (columns - 1) as f32) / columns as f32).max(0.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = t.space_6;
+        for row in checks.chunks(columns) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space_16;
+                for check in row {
+                    ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        // A cell shrinks to its box unless told otherwise; the full width keeps the columns even.
+                        ui.set_min_width(width);
+                        let (label, help) = (app.tr(check.label), app.tr(check.help));
+                        // The box gets the whole cell: sized to its label alone, a label a fraction wider
+                        // at a fractional display scale would end in an ellipsis.
+                        check_row(ui, label, help, (check.value)(&mut app.preferences), check.key, false, 0.0);
                     });
                 }
             });
-        });
-        super::navbar::show(app, ui);
+        }
     });
 }
 
@@ -666,26 +799,83 @@ pub(super) fn windows_smooth_window_drag_row(app: &mut SolveApp, ui: &mut egui::
     }
     layout_check(
         ui,
-        app.tr("prefs.windows_smooth_window_drag"),
-        app.tr("prefs.windows_smooth_window_drag_help"),
+        tr!(app, "prefs.windows_smooth_window_drag"),
+        tr!(app, "prefs.windows_smooth_window_drag_help"),
         &mut app.preferences.windows_smooth_window_drag,
         "windows_smooth_window_drag",
     );
 }
 
-/// Keep native checkbox responses and one real search target; guidance stays on hover.
-fn layout_check(ui: &mut egui::Ui, label: &str, help: &str, value: &mut bool, key: &str) {
+/// Keep the Browser tree panel reachable from Layout settings. The panel closes from its own host
+/// menu, and the window has no other way back (#16058).
+fn browser_tree_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str) {
     let t = Tokens::get();
+    let mut visible = crate::browser::panel_open(app);
     let width = (ui_kit::ContentWidth::label(ui, label) + t.space_14 + t.space_6 * 2.0 + t.space_16).min(ui.max_rect().width());
     ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui_kit::settings_form(ui, 0.0, |ui| {
             ui_kit::row(ui, "", |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_6;
                 let check_width = (ui.available_width() - t.space_16 - t.space_6).max(0.0);
-                let response = ui_kit::settings_control_width(ui, check_width, |ui| ui_kit::checkbox(ui, label, value).backing_on_hover_text(help));
-                crate::scenario::publish_target(&format!("prefs:{key}"), response.rect);
+                let response =
+                    ui_kit::settings_control_width(ui, check_width, |ui| ui_kit::checkbox(ui, label, &mut visible).backing_on_hover_text(help));
+                crate::scenario::publish_target("prefs:browser_tree", response.rect);
                 ui_kit::help_icon(ui, help);
+                if response.changed() {
+                    let _ = app.run("view.browser", json!({"visible": visible}));
+                }
             })
         });
     });
+}
+
+/// Keep native checkbox responses and one real search target; guidance stays on hover.
+fn layout_check(ui: &mut egui::Ui, label: &str, help: &str, value: &mut bool, key: &str) {
+    locked_layout_check(ui, label, help, value, key, false);
+}
+
+/// A layout checkbox that an organization's policy can lock: greyed out, with "Set by your organization".
+fn locked_layout_check(ui: &mut egui::Ui, label: &str, help: &str, value: &mut bool, key: &str, locked: bool) {
+    let t = Tokens::get();
+    // A locked row is wider by its "Set by your organization" note.
+    let note = if locked { crate::policy::note_width(ui) } else { 0.0 };
+    let width = (ui_kit::ContentWidth::label(ui, label) + t.space_14 + t.space_6 * 2.0 + t.space_16 + note).min(ui.max_rect().width());
+    ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+        check_row(ui, label, help, value, key, locked, note);
+    });
+}
+
+/// The box, its label and its help icon, in the width `ui` gives them; a locked box is greyed
+/// out with "Set by your organization" in the `note` width beside it.
+fn check_row(ui: &mut egui::Ui, label: &str, help: &str, value: &mut bool, key: &str, locked: bool, note: f32) {
+    let t = Tokens::get();
+    ui_kit::settings_form(ui, 0.0, |ui| {
+        ui_kit::row(ui, "", |ui| {
+            ui.spacing_mut().item_spacing.x = t.space_6;
+            let check_width = (ui.available_width() - t.space_16 - t.space_6 - note).max(0.0);
+            let response = crate::policy::row(ui, locked, |ui| {
+                ui_kit::settings_control_width(ui, check_width, |ui| ui_kit::checkbox(ui, label, value).backing_on_hover_text(help))
+            });
+            crate::scenario::publish_target(&format!("prefs:{key}"), response.rect);
+            ui_kit::help_icon(ui, help);
+        })
+    });
+}
+
+/// Choose a font file for the interface, or go back to the built-in font.
+fn font_file_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if ui_kit::button(ui, tr!(app, "prefs.choose_font"), ui_kit::Button::Normal).clicked() {
+        app.pick_open_for(&["ttf", "otf", "ttc"], |app, path| {
+            if let Some(path) = path {
+                if crate::fonts::ui_font(&path).is_some() {
+                    app.preferences.ui_font = path;
+                } else {
+                    app.set_status(tr!("prefs.font_unreadable"), true);
+                }
+            }
+        });
+    }
+    if ui_kit::button(ui, app.tr_label("Reset"), ui_kit::Button::Ghost).clicked() {
+        app.preferences.ui_font.clear();
+    }
 }

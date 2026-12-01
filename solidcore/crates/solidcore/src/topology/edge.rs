@@ -57,6 +57,12 @@
 //! - **UB-290** (unconditional, the fork's tangency-labs/smlib@8d0fbff): [`is_topological`]
 //!   refuses an edge with one face on both sides whose primary edge use and its radial
 //!   are in two loop uses, which `SmBrep::DeleteEdge` would merge into itself.
+//! - **A clear point first** (not upstream). [`find_radial_sector_between`] looks first for a
+//!   point of the edge where every candidate classifies from the faces' binormals at the
+//!   edge (`query::edge::radial_sector_classify_at_edge`), in upstream's order of points,
+//!   and steps the faces off the edge, as upstream, only where the edge has no such point.
+//!   Where the first point decides at the edge, as it does unless the faces are within 10
+//!   degrees of each other there, the answer is upstream's.
 //! - **Surface identity.** Upstream compares `SmSurface*` pointers (the target of
 //!   `GetUVTrimCurveOfSurface`, `IsSeam(const SmSurface&)`, `IsTopological`'s two
 //!   surfaces). A port face owns its surface, so a surface is named by the face holding
@@ -121,7 +127,8 @@
 pub mod edge_form;
 
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{ignore_status, EntityRef, Result, SolidError};
+use crate::error::topology::TopologyFailure;
+use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError};
 use crate::geom::a_object;
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::context::Context;
@@ -129,14 +136,18 @@ use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::tol::{are_same_to_tol, scaled_zero2};
-use crate::heal::gap::{EdgeFaceGap, VertexEdgeGap};
+use crate::heal::gap::{EdgeEdgeGap, EdgeFaceGap, VertexEdgeGap};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::query::edge::{radial_sector_of_curve_classify, CurveSectorClass, RadialSectorClass};
+use crate::query::edge::{
+    radial_sector_classify_at_edge, radial_sector_of_curve_classify, CurveSectorClass,
+    RadialSectorClass,
+};
 use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{self as brep_p2, NotifyArg as BrepNotifyArg};
@@ -179,12 +190,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
-}
-
-/// A value the edge routine computes with that has no defined result, as the phrase
-/// says (upstream `SM_ERR_INVALID_INPUT`).
-fn invalid_value(what: &'static str) -> SolidError {
-    SolidError::topology_invalid_value(OP, what)
 }
 
 impl Edge {
@@ -390,9 +395,24 @@ pub fn interval(b: &Brep, e: EdgeId) -> Result<Extent1d> {
     Ok(b.edge(e)?.interval)
 }
 
-/// `SetInterval`.
+/// `SetInterval`. The cached gaps measured over the old interval go with it: each edge
+/// use's largest edge/face gap and its gap to the counter-clockwise edge use, the
+/// clockwise neighbour's gap to it (measured at this edge's start), and each vertex use's
+/// vertex/edge gap. Upstream assigns the interval and keeps them (#20939).
 pub fn set_interval(b: &mut Brep, e: EdgeId, new_interval: &Extent1d) -> Result<()> {
     b.edge_mut(e)?.interval = *new_interval;
+    for eu in b.edge(e)?.edgeuses.clone() {
+        let use_ = b.edgeuse_mut(eu)?;
+        use_.max_edge_face_gap = EdgeFaceGap::new();
+        use_.edge_ccw_edge_gap = EdgeEdgeGap::new();
+        let (cw, vu) = (use_.cw, use_.vertexuse);
+        if let Some(cw) = cw {
+            b.edgeuse_mut(cw)?.edge_ccw_edge_gap = EdgeEdgeGap::new();
+        }
+        if let Some(vu) = vu {
+            b.vertexuse_mut(vu)?.vertex_edge_gap = VertexEdgeGap::new();
+        }
+    }
     Ok(())
 }
 
@@ -713,6 +733,25 @@ pub fn upward_edgeuse_of_face(
     Ok(None)
 }
 
+/// Not upstream: whether `face` lies on both sides of the edge, two of the edge's uses on
+/// the face's upward face use (a seam: the face closing on itself across the edge). Such an
+/// edge bounds no material; it is where the surface's parametrisation ends
+/// (docs/booleans.md, "Seams and poles").
+///
+/// # Errors
+///
+/// Those of the face use and edge use queries.
+pub fn face_on_both_sides(b: &Brep, e: EdgeId, face: FaceId) -> Result<bool> {
+    let upward = face2::upward_faceuse(b, face)?;
+    let mut count = 0usize;
+    for eu in edgeuses(b, e, None, None)? {
+        if eu1::face(b, eu)? == Some(face) && eu1::faceuse(b, eu)? == upward {
+            count += 1;
+        }
+    }
+    Ok(count >= 2)
+}
+
 // ---- radial sectors ---------------------------------------------------------------------
 
 /// The answer of [`find_radial_sector`] / [`find_radial_sector_of_curve`].
@@ -742,7 +781,9 @@ fn failed(e: SolidError) -> Result<()> {
 /// `FindRadialSector`: the radial sector of this edge containing the face of
 /// `classify_eu`, among the edge uses of `region` (all regions when `None`) with
 /// orientation `required_orientation`. Up to ten edge points are tried until a
-/// classification is unique. `inside_faceuses` is passed on unused, as upstream.
+/// classification is unique: first one where the faces' binormals at the edge decide (not
+/// upstream), then, as upstream, with the faces stepped off the edge. `inside_faceuses` is
+/// passed on unused, as upstream.
 ///
 /// # Errors
 ///
@@ -803,10 +844,7 @@ pub fn find_radial_sector_between(
 
     // no work - no candidate edgeuses after culling
     if cands.is_empty() {
-        return Err(SolidError::topology_failed(
-            OP,
-            "no radial edge use is left after culling",
-        ));
+        return Err(SolidError::topology(OP, TopologyFailure::NoRadialCandidate));
     }
 
     // Special case: one possible answer and a region
@@ -826,6 +864,19 @@ pub fn find_radial_sector_between(
         eu1::faceuse(b, eu)
     };
 
+    // (not upstream) First a point where every candidate's faces leave the edge at a clear
+    // angle, read at the edge alone; only where the edge has none are the faces stepped off
+    // it. Near tangent, the steps read the faces where they part, and a stretch of face that
+    // runs within the tolerance of the other can lead them past the face to where the
+    // surfaces cross back: where two equal holes cross a hair off each other's axes, the
+    // midpoint of an edge round the tip of one hole's lens in the other's wall sits in a
+    // neck 0.018 mm wide, the walls within 1e-5 of each other, and the steps that ran on past
+    // the next tip put the face in the holes' space.
+    if let Some(eu) = sector_at_edge(k, b, e, &cands, other.as_deref_mut(), classify_eu)? {
+        out.radial_edgeuse = Some(eu);
+        return Ok(out);
+    }
+
     // for 10 points along the edge until one classifies uniquely
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
@@ -843,12 +894,11 @@ pub fn find_radial_sector_between(
                 classify_eu,
             ) {
                 Ok(c) => c,
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
                 Err(err) => {
-                    failed(err)?;
-                    return Err(SolidError::topology_failed(
-                        OP,
-                        "an edge use could not be classified",
-                    ));
+                    return Err(Failure::new(OP, TopologyFailure::EdgeUseNotClassified)
+                        .caused_by(err)
+                        .into_error());
                 }
             };
 
@@ -901,10 +951,124 @@ pub fn find_radial_sector_between(
     }
 
     // No valid answers found is a valid case.
-    Err(SolidError::topology_failed(
+    Err(SolidError::topology(
         OP,
-        "no radial sector lies between the faces",
+        TopologyFailure::NoRadialSectorBetween,
     ))
+}
+
+/// Not upstream: the edge use of `cands` whose sector holds the face of `classify_eu`, read at
+/// the first of [`find_radial_sector_between`]'s points where every candidate's faces leave the
+/// edge at a clear angle (`radial_sector_classify_at_edge`); `None` where no point decides at
+/// the edge, which the stepped readings of [`find_radial_sector_between`] then settle.
+///
+/// # Errors
+///
+/// Unported dependencies and cancellations.
+fn sector_at_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    cands: &[EdgeuseId],
+    mut other: Option<&mut Brep>,
+    classify_eu: EdgeuseId,
+) -> Result<Option<EdgeuseId>> {
+    for ii in 0u32..10 {
+        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        let mut inside = None;
+        let mut clear = true;
+        for &eu in cands {
+            match radial_sector_classify_at_edge(
+                k,
+                b,
+                e,
+                param,
+                eu,
+                other.as_deref_mut(),
+                classify_eu,
+            ) {
+                Ok(Some(RadialSectorClass::Inside)) => {
+                    inside = Some(eu);
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                // a point that does not classify at the edge is left to the steps below,
+                // which report its failure where they reach it
+                Ok(None) | Err(_) => {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if let (true, Some(eu)) = (clear, inside) {
+            return Ok(Some(eu));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Not upstream (#23570): [`find_radial_sector_between`]'s sector where the faces' binormals
+/// decide it at the edge alone (every candidate's faces at least 10° apart there), with no
+/// stepping off the edge: the edge use whose sector holds the face of `classify_eu`, among the
+/// edge uses of `e` with orientation `required_orientation`, read at the first point where
+/// every candidate reads clear and exactly one reads `Inside`; `None` where no point of the
+/// edge decides that way (near tangency), or for a wire edge.
+///
+/// # Errors
+///
+/// Unported dependencies and cancellations; [`SolidError::InvalidInput`] for an edge use
+/// without a shell.
+pub fn find_radial_sector_at_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    mut other: Option<&mut Brep>,
+    classify_eu: EdgeuseId,
+    required_orientation: OrientType,
+) -> Result<Option<EdgeuseId>> {
+    let mut cands = Vec::new();
+    for eu in edgeuses(b, e, None, None)? {
+        eu1::shell(b, eu)?.ok_or_else(|| null("FindRadialSector: edge use without shell"))?;
+        if eu1::orientation(b, eu)? == required_orientation {
+            cands.push(eu);
+        }
+    }
+    if cands.is_empty() || (cands.len() == 1 && is_wire(b, e)?) {
+        return Ok(None);
+    }
+    // unlike `sector_at_edge`, which stops at the first edge use that reads `Inside`, every
+    // candidate is read before a point counts, so the answer does not hang on their order: a
+    // point counts only where each reads clear and exactly one reads `Inside`
+    for ii in 0u32..10 {
+        let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
+        let mut inside = Vec::new();
+        let mut clear = true;
+        for &eu in &cands {
+            match radial_sector_classify_at_edge(
+                k,
+                b,
+                e,
+                param,
+                eu,
+                other.as_deref_mut(),
+                classify_eu,
+            ) {
+                Ok(Some(RadialSectorClass::Inside)) => inside.push(eu),
+                Ok(Some(_)) => {}
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(None) | Err(_) => {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if let (true, [eu]) = (clear, inside.as_slice()) {
+            return Ok(Some(*eu));
+        }
+    }
+    Ok(None)
 }
 
 /// `FindRadialSectorOfCurve`: the radial sector of this edge containing `curve` (over
@@ -1003,8 +1167,9 @@ pub fn reset_primary_edgeuse(
     // Given EU must be one of ours.
     let pos = new_primary.and_then(|p| list.iter().position(|&x| x == p));
     let (Some(pos), Some(new_primary)) = (pos, new_primary) else {
-        return Err(invalid_value(
-            "the new primary edge use is not one of the edge's",
+        return Err(SolidError::topology(
+            OP,
+            TopologyFailure::NewPrimaryNotOnEdge,
         ));
     };
 
@@ -1121,7 +1286,10 @@ pub fn insert_manifold_edge_end(
 
     // check state: ThisEdge expected to be a manifold edge with 4 Edgeuses
     let [a0, a1, a2, a3] = list.as_slice() else {
-        return Err(invalid_value("the edge does not have four edge uses"));
+        return Err(SolidError::topology(
+            OP,
+            TopologyFailure::NotFourEdgeUses { found: list.len() },
+        ));
     };
     let (top1, bot1, bot2, top2) = if is_start_vertex {
         (*a0, *a1, *a2, *a3)
@@ -2158,10 +2326,15 @@ fn is_topological_with(
         let mut approx_tol = gain.approx(half_min);
 
         // Do this only for Analytic surfaces, because they are extendable.
-        if !(surf1.is_analytic()? || surf1.is_planar(k, approx_tol)?.is_planar) {
-            return Ok(out);
-        }
-        if !(surf2.is_analytic()? || surf2.is_planar(k, approx_tol)?.is_planar) {
+        let extendable = [
+            surf1.is_analytic()? || surf1.is_planar(k, approx_tol)?.is_planar,
+            surf2.is_analytic()? || surf2.is_planar(k, approx_tol)?.is_planar,
+        ];
+        // Not upstream (tangency-labs/solidcraft#23831): under `cover_spline_by_analytic` one
+        // extendable face may cover the other (the cover then takes only it as the covering
+        // surface)
+        let one_extends = k.caches.cover_spline_by_analytic.get() && extendable.contains(&true);
+        if !(extendable == [true, true] || one_extends) {
             return Ok(out);
         }
 
@@ -2170,25 +2343,124 @@ fn is_topological_with(
             approx_tol = gain.plane(half_min);
         }
 
-        // See if this surface can 'cover' the part of the other surface that its face uses
-        let (dist, keep, merged) =
-            match cover_other_coincident_face(k, b, face1, face2_, approx_tol, false) {
-                Ok(r) => r,
-                Err(err) => {
-                    failed(err)?;
-                    return Ok(out);
-                }
-            };
+        // See if this surface can 'cover' the part of the other surface that its face uses.
+        // Not upstream (tangency-labs/solidcore#3399): a test that grows no tolerance fits the
+        // trims it builds for the faces' domains tightly where a loose fit would raise an edge
+        // (`Caches::refit_raising_trims`).
+        let refit = k
+            .caches
+            .refit_raising_trims
+            .replace(matches!(gain, CoverTolerance::NoGrowth));
+        // the faces whose sweep was a whole turn before the cover (`whole_turn_seam`)
+        let whole_before = [face1, face2_].map(|f| {
+            b.face(f)
+                .ok()
+                .and_then(|r| r.surface.as_ref())
+                .is_some_and(|s| s.step_uv_domain().u_interval().length() >= 360.0 - EFF_ZERO_SQRT)
+        });
+        let covered = cover_other_coincident_face(k, b, face1, face2_, approx_tol, false);
+        k.caches.refit_raising_trims.set(refit);
+        let (dist, keep, merged) = match covered {
+            Ok(r) => r,
+            Err(err) => {
+                failed(err)?;
+                return Ok(out);
+            }
+        };
         out.dist_between = dist;
         out.surf_to_keep = keep;
-        if keep.is_none() {
+        let Some(kept) = keep else {
             return Ok(out);
+        };
+        let was_whole = if kept == face1 {
+            whole_before[0]
+        } else {
+            whole_before[1]
+        };
+        if !was_whole && k.caches.cover_across_sweeps.get() {
+            whole_turn_seam(k, b, e, [face1, face2_], kept)?;
         }
         out.merged_face_domain = Some(merged);
     }
 
     out.is_topological = true;
     Ok(out)
+}
+
+/// Not upstream (#23441): where the cover makes the kept face's sweep a whole turn (two faces
+/// on one cone, torus or surface of revolution that together go all the way round, such as a
+/// cone split into two halves along two generators), the merged face's seam is the other edge
+/// the two faces share, the one that then has the merged face on both its sides. The cover
+/// sets the turn from the kept surface's own angles, so its seam can fall on `e`, the edge
+/// being taken out or beside it, leaving a seam to be made there again. The kept surface's turn
+/// is moved round to start at that other edge's angle (the merged face's domain, in the NURBS
+/// parameters, spans the whole turn either way). Nothing changes where the turn is not whole
+/// or no other edge has both faces.
+fn whole_turn_seam(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    faces2: [FaceId; 2],
+    kept: FaceId,
+) -> Result<()> {
+    let Some(surface) = b.face(kept)?.surface.as_ref() else {
+        return Ok(());
+    };
+    let sweep = crate::surface::surface::p3::sweeps_in_closed_form(surface);
+    let step = surface.step_uv_domain();
+    if !sweep || step.u_interval().length() < 360.0 - EFF_ZERO_SQRT {
+        return Ok(());
+    }
+    // the other edge with the two faces on its sides
+    let mut other = None;
+    for f in faces2 {
+        for x in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            if x != e && other.is_none() {
+                let mut on = faces(b, x, None)?;
+                on.sort();
+                on.dedup();
+                let mut want = faces2.to_vec();
+                want.sort();
+                if on == want {
+                    other = Some(x);
+                }
+            }
+        }
+    }
+    let Some(other) = other else {
+        return Ok(());
+    };
+    // the sweep angle of an edge's middle on the kept surface, on the turn from `lo`
+    let lo = step.u_interval().min();
+    let angle = |b: &Brep, x: EdgeId| -> Result<Option<f64>> {
+        let Some(curve) = evaluation_curve(b, x)? else {
+            return Ok(None);
+        };
+        let mid = curve.evaluate_point(k, interval(b, x)?.mid())?;
+        let surface = b
+            .face(kept)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| null("IsTopological: face without surface"))?;
+        let tol = face2::tolerance(b, kept)?.max(tolerance(b, x)?);
+        Ok(surface
+            .step_inversion_unbounded(k, mid, tol)
+            .ok()
+            .map(|(uv, _)| lo + (uv.x - lo).rem_euclid(360.0)))
+    };
+    let on_seam = |a: f64| a - lo < EFF_ZERO_SQRT || lo + 360.0 - a < EFF_ZERO_SQRT;
+    let Some(a) = angle(b, other)? else {
+        return Ok(());
+    };
+    if on_seam(a) {
+        return Ok(());
+    }
+    let window = Extent2d::from_bounds(a, step.min().y, a + 360.0, step.max().y);
+    b.face_mut(kept)?
+        .surface
+        .as_mut()
+        .ok_or_else(|| null("IsTopological: face without surface"))?
+        .adjust_step_uv_domain(k, &window)
 }
 
 /// `IsTangentEdge`: a manifold edge whose primary edge use's sector is tangent
@@ -2348,7 +2620,7 @@ pub fn reverse_orientation(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<()> {
         Some(c) => c.reverse_parameterization(k, &old_ivl)?,
         None => old_ivl,
     };
-    b.edge_mut(e)?.interval = new_ivl;
+    set_interval(b, e, &new_ivl)?;
 
     // invert EU orientations, and any uv trim curves.
     let list = b.edge(e)?.edgeuses.clone();
@@ -2412,14 +2684,14 @@ pub fn orient_edge_sequence(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Resul
     } else if v11 == v01 {
         reverse_orientation(k, b, e1)?;
     } else {
-        return Err(SolidError::topology_failed(
+        return Err(SolidError::topology(
             OP,
-            "the first two edges do not share a vertex",
+            TopologyFailure::EdgesNotChained { index: 1 },
         ));
     }
 
     // Now the rest of them.
-    for pair in edges.windows(2).skip(1) {
+    for (at, pair) in edges.windows(2).enumerate().skip(1) {
         let [a, c] = pair else {
             continue;
         };
@@ -2431,9 +2703,9 @@ pub fn orient_edge_sequence(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Resul
         } else if v01 == v11 {
             reverse_orientation(k, b, *c)?;
         } else {
-            return Err(SolidError::topology_failed(
+            return Err(SolidError::topology(
                 OP,
-                "an edge does not continue from the previous one",
+                TopologyFailure::EdgesNotChained { index: at + 1 },
             ));
         }
     }
@@ -2758,6 +3030,27 @@ pub(crate) fn with_object_context<T>(
 /// [`SolidError::NotFound`] for a dangling id; those of the notification's
 /// [`SolidError::Unported`] and of `ClearAttributes`.
 pub fn destroy(k: &mut Kernel, b: &mut Brep, e: EdgeId, env: &mut NotifyEnv<'_>) -> Result<()> {
+    destroy_in(k, b, e, env, true)
+}
+
+/// [`destroy`] without removing `e` from `b.edge_list`; the caller must call
+/// `Brep::retain_edge_list` once the batch finishes.
+pub(crate) fn destroy_unlisted(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    env: &mut NotifyEnv<'_>,
+) -> Result<()> {
+    destroy_in(k, b, e, env, false)
+}
+
+fn destroy_in(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    env: &mut NotifyEnv<'_>,
+    unlink_list: bool,
+) -> Result<()> {
     b.edge(e)?;
     let this = (env.key_of)(EntityRef::Edge(e));
     let notified = with_object_context(k, env, |n| {
@@ -2780,7 +3073,11 @@ pub fn destroy(k: &mut Kernel, b: &mut Brep, e: EdgeId, env: &mut NotifyEnv<'_>)
         notified
     });
     notified?;
-    b.remove_edge_record(e)?;
+    if unlink_list {
+        b.remove_edge_record(e)?;
+    } else {
+        b.remove_edge_record_unlisted(e)?;
+    }
     env.attributes.clear_attributes(this.key)
 }
 
@@ -3120,7 +3417,7 @@ fn blend_edgeuse_unless(
     let (fu_normal, fu_normal2) = (ev0.face_normal, ev1.face_normal);
     let (bin_vec, bin_vec2) = (ev0.binormal, ev1.binormal);
 
-    let max_dot = (CREASE_ANGLE * PI / 180.0).cos();
+    let max_dot = det::cos(CREASE_ANGLE * PI / 180.0);
 
     // the faces are tangent and can't be filleted. With `fillet_knife_edge_rounds`
     // (WR-570, fork b7ec55b) only when their binormals point away from each other (the

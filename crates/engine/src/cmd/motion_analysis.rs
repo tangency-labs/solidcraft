@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
-use solidcraft_doc::joints;
 use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, Mat, apply_point, mat_mul};
 use solidcraft_geom::Aabb3;
 
 use super::contact_sweep::{ContactGeometry, Member};
 use super::{drive_with_contact, joint_id, keyed, occurrences, path_world, study_index, traced_point, values_at};
+use crate::cmd::joints::active_joint_values;
 use crate::params::{bad, bool_, num};
 use crate::schema::motion::PartPlace;
 use crate::schema::motion_analysis::{CollidingPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop};
@@ -61,7 +61,7 @@ const MAX_VOLUMES: usize = 16;
 const MAX_BOOLEANS: usize = 256;
 
 /// How many samples `p` asks for (`min`…`MAX_SAMPLES`, default the study's steps + 1).
-fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
+pub(in crate::cmd) fn samples(p: &Value, m: &MotionStudy, min: usize, cmd: &str) -> Result<usize> {
     if m.steps == 0 {
         return Err(bad(cmd, "the study has no steps"));
     }
@@ -84,10 +84,16 @@ fn step_of(m: &MotionStudy, k: usize, n: usize) -> f64 {
 /// closed loops follow on their branch, as `motion.play` places them; contact sets stop it only
 /// when `contact`). `each` sees the copy at every sample and answers whether to go on. Returns
 /// where the motion stopped short (all `None` when it did not).
-fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl FnMut(&Session, usize) -> Result<bool>) -> Result<Stopped> {
+pub(in crate::cmd) fn play(
+    s: &Session,
+    m: &MotionStudy,
+    n: usize,
+    contact: bool,
+    mut each: impl FnMut(&Session, usize) -> Result<bool>,
+) -> Result<Stopped> {
     let mut t = s.scratch();
     // Played from where the parts are placed: moves only shown are not where joints are solved.
-    t.pending_moves.clear();
+    t.clear_pending_moves();
     if !contact {
         t.doc_mut().assembly.contact_enabled = false;
     }
@@ -109,9 +115,9 @@ fn play(s: &Session, m: &MotionStudy, n: usize, contact: bool, mut each: impl Fn
 
 /// Where [`play`] stopped short: the replies' `stopped_at` and `stopped_by_loop`, and the
 /// contact that stopped it (which only a plot reports: interference plays without contact).
-struct Stopped {
-    stop: StudyStop,
-    by_contact: Option<Map<String, Value>>,
+pub(in crate::cmd) struct Stopped {
+    pub(in crate::cmd) stop: StudyStop,
+    pub(in crate::cmd) by_contact: Option<Map<String, Value>>,
 }
 
 /// The derivative of samples `v` spaced `h` apart: central differences inside, second-order
@@ -166,7 +172,8 @@ fn unwrap_degrees(v: &mut [f64]) {
 
 /// The joint values a plot follows: (joint id, value index).
 fn plotted(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u64, usize)>> {
-    let joints = &s.doc.assembly.joints;
+    let active = s.doc.active_assembly();
+    let joints = &active.assembly.joints;
     let ids: Vec<u64> = match p.get("joints") {
         None | Some(Value::Null) => joints.iter().filter(|j| !j.suppressed).map(|j| j.id).collect(),
         Some(Value::Array(list)) if list.len() <= MAX_SERIES => list.iter().map(|v| joint_id(s, Some(v), cmd)).collect::<Result<_>>()?,
@@ -190,6 +197,7 @@ fn plotted(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(u64, usize)>> {
 pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.plot";
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = super::resolve_study(s, &m, cmd)?;
     let n = samples(p, &m, 3, cmd)?;
     let duration = match p.get("duration") {
         None | Some(Value::Null) => None,
@@ -206,7 +214,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
     let mut taken = 0;
     let stop = play(s, &m, n, true, |t, _| {
         taken += 1;
-        let now = joints::joint_values(&t.doc.assembly);
+        let now = active_joint_values(&t.doc);
         for ((id, i), out) in series.iter().zip(values.iter_mut()) {
             out.push(now.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0));
         }
@@ -351,7 +359,12 @@ fn shared_volume(s: &Session, doc: &Document, a: u64, b: u64, booleans: &mut usi
                 solidcraft_kernel::transform_matrix(&ba.body, *fa).map_err(|e| failed(&e))?,
                 solidcraft_kernel::transform_matrix(&bb.body, *fb).map_err(|e| failed(&e))?,
             );
-            if let Some(shared) = solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect).map_err(|e| failed(&e))? {
+            // SMLib's check of the shared part runs here: a part it refuses is not measured.
+            let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+            })
+            .0;
+            if let Some(shared) = shared.map_err(|e| failed(&e))? {
                 total += solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume;
             }
         }
@@ -475,6 +488,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     let deadline = seconds.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
     let budget = if deadline.is_some() { usize::MAX } else { budget };
     let m = s.doc.assembly.studies.get(study_index(s, p, cmd)?).cloned().ok_or_else(|| bad(cmd, "study"))?;
+    let m = super::resolve_study(s, &m, cmd)?;
     let n = samples(p, &m, 2, cmd)?;
     let geometry = checked_pairs(s, p, cmd)?;
     let mut found: BTreeMap<(u64, u64), Collision> = BTreeMap::new();

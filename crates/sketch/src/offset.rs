@@ -29,6 +29,7 @@ impl Sketch {
             .find(|o| o.owns_output(output))
             .map(|o| o.distance)
             .or_else(|| self.freeform_offsets.iter().find(|o| o.output == output).map(|o| o.distance))
+            .or_else(|| self.freeform_chain_offsets.iter().find(|o| o.outputs.iter().any(|id| id == output)).map(|o| o.distance))
     }
 
     /// A Parallel between an offset line and the source it follows (#4464). The association
@@ -82,7 +83,13 @@ impl Sketch {
             .iter()
             .find(|o| o.owns_output(output))
             .and_then(|o| o.sources.first().map(|(id, forward)| (id.as_str(), *forward, o.distance)))
-            .or_else(|| self.freeform_offsets.iter().find(|o| o.output == output).map(|o| (o.source.as_str(), o.forward, o.distance)))?;
+            .or_else(|| self.freeform_offsets.iter().find(|o| o.output == output).map(|o| (o.source.as_str(), o.forward, o.distance)))
+            .or_else(|| {
+                self.freeform_chain_offsets
+                    .iter()
+                    .find(|o| o.outputs.iter().any(|id| id == output))
+                    .and_then(|o| o.sources.first().map(|(id, forward)| (id.as_str(), *forward, o.distance)))
+            })?;
         let index = self.curve_index(source)?;
         let segment = self.exact_segs(index).unwrap_or_else(|| self.segs(index)).into_iter().next()?;
         let p = segment.point_at(0.5);
@@ -103,9 +110,21 @@ impl Sketch {
             .filter(|offset| offset.outputs.iter().any(|id| removed.contains(id)))
             .flat_map(|offset| offset.outputs.iter().cloned().chain(offset.topology.iter().flat_map(|t| t.roles.iter().map(|r| r.output.clone()))))
             .chain(self.freeform_offsets.iter().filter(|offset| removed.contains(&offset.output)).map(|offset| offset.output.clone()))
+            .chain(
+                self.freeform_chain_offsets
+                    .iter()
+                    .filter(|offset| {
+                        offset.outputs.iter().any(|id| removed.contains(id)) || offset.sources.iter().any(|(source, _)| removed.contains(source))
+                    })
+                    .flat_map(|offset| offset.outputs.iter().cloned()),
+            )
             .collect::<std::collections::BTreeSet<_>>();
         self.offsets.retain(|offset| !offset.outputs.iter().any(|id| removed.contains(id)));
         self.freeform_offsets.retain(|offset| !removed.contains(&offset.output));
+        // A trimmed chain offset whose source is gone keeps its curves as ordinary geometry.
+        self.freeform_chain_offsets.retain(|offset| {
+            !offset.outputs.iter().any(|id| removed.contains(id)) && !offset.sources.iter().any(|(source, _)| removed.contains(source))
+        });
         self.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if released.contains(output)));
         let points = self
             .curves
@@ -198,7 +217,7 @@ impl Sketch {
     }
 
     pub fn refresh_offsets(&mut self) -> Result<(), SketchError> {
-        if self.offsets.is_empty() && self.freeform_offsets.is_empty() {
+        if self.offsets.is_empty() && self.freeform_offsets.is_empty() && self.freeform_chain_offsets.is_empty() {
             return Ok(());
         }
         let mut candidate = self.clone();
@@ -208,8 +227,10 @@ impl Sketch {
                 self.validate(&constraint.kind)?;
                 let analytic = candidate.offsets.iter().position(|o| o.owns_output(output));
                 let freeform = candidate.freeform_offsets.iter().position(|o| o.output == *output);
+                let chain = candidate.freeform_chain_offsets.iter().position(|o| o.outputs.iter().any(|id| id == output));
                 let identity = analytic
                     .or_else(|| freeform.map(|i| candidate.offsets.len() + i))
+                    .or_else(|| chain.map(|i| candidate.offsets.len() + candidate.freeform_offsets.len() + i))
                     .ok_or_else(|| SketchError::Invalid("missing offset dimension association".into()))?;
                 if constraint.driven || !driven.insert(identity) {
                     return Err(SketchError::Invalid("an offset must have exactly one driving distance".into()));
@@ -221,10 +242,14 @@ impl Sketch {
                 if let Some(offset) = freeform.and_then(|i| candidate.freeform_offsets.get_mut(i)) {
                     offset.distance = distance;
                 }
+                if let Some(offset) = chain.and_then(|i| candidate.freeform_chain_offsets.get_mut(i)) {
+                    offset.distance = distance;
+                }
             }
         }
         candidate.refresh_analytic_offsets()?;
         candidate.refresh_freeform_offsets()?;
+        candidate.refresh_freeform_chain_offsets()?;
         *self = candidate;
         Ok(())
     }
@@ -235,15 +260,21 @@ impl Sketch {
                 continue;
             }
             let offset = self.offsets.get(index).cloned().ok_or_else(|| SketchError::Invalid("missing offset chain".into()))?;
-            if offset.sources.len() != offset.outputs.len() || offset.sources.len() > 10_000 || !offset.distance.is_finite() {
+            let count = offset.sources.len();
+            if !(count..=2 * count).contains(&offset.outputs.len()) || count > 10_000 || !offset.distance.is_finite() {
                 return Err(SketchError::Invalid("damaged offset chain".into()));
             }
             let bad = || SketchError::Invalid("an offset source vanished or changed shape".into());
             let mut pieces = Vec::new();
             let mut outline = Vec::new();
+            // The point each source ends at, the way the chain runs.
+            let mut ends_at = Vec::new();
             for (id, forward) in &offset.sources {
                 let i = self.curve_index(id).ok_or_else(bad)?;
                 let kind = &self.curves.get(i).ok_or_else(bad)?.kind;
+                if let CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } = *kind {
+                    ends_at.push(if *forward { b } else { a });
+                }
                 let piece = match *kind {
                     CurveKind::Line { a, b } => {
                         let (a, b) = (self.point(a).ok_or_else(bad)?, self.point(b).ok_or_else(bad)?);
@@ -296,10 +327,30 @@ impl Sketch {
                 (Shape::Round { c, .. }, Some(false)) => (*c - p).perp(),
                 _ => Vec2::new(0.0, 0.0),
             };
-            let joint = |i: usize, j: usize| -> Result<Vec2, SketchError> {
+            let n = pieces.len();
+            // The outputs past the sources' own are rounds (#8107): each an arc of the offset
+            // distance about the point where two sources touch, where their copies move apart and
+            // no longer meet, as the ends of a dog bone do drawn inside it. Keyed by the piece
+            // before it.
+            let mut rounds = std::collections::BTreeMap::new();
+            for id in offset.outputs.iter().skip(count) {
+                let curve = self.curves.get(self.curve_index(id).ok_or_else(bad)?).ok_or_else(bad)?;
+                let CurveKind::Arc { c, a, b } = curve.kind else { return Err(bad()) };
+                let i = ends_at.iter().position(|end| *end == c).filter(|i| offset.closed || i + 1 < n).ok_or_else(bad)?;
+                let touch = (outline.get(i).ok_or_else(bad)?.2, outline.get((i + 1) % n).ok_or_else(bad)?.1);
+                if touch.0.dist(touch.1) > 1e-6 || rounds.insert(i, (self.point(c).ok_or_else(bad)?, a, b)).is_some() {
+                    return Err(bad());
+                }
+            }
+            // Where piece `i` ends and piece `j` starts: one point where they meet, or the two
+            // ends of a round between them.
+            let joint = |i: usize, j: usize| -> Result<(Vec2, Vec2), SketchError> {
                 let (x, y) = (pieces.get(i).ok_or_else(bad)?, pieces.get(j).ok_or_else(bad)?);
+                if rounds.contains_key(&i) {
+                    return Ok((x.2, y.1));
+                }
                 if x.2.dist(y.1) < 1e-6 {
-                    return Ok(x.2);
+                    return Ok((x.2, x.2));
                 }
                 let guess = (x.2 + y.1) * 0.5;
                 let mut found = intersections(&x.0, &y.0);
@@ -310,25 +361,49 @@ impl Sketch {
                 // cross into a loop.
                 let cut_short = |p: Vec2| (p - x.2).dot(along(i, x, x.2)) < 0.0 && (p - y.1).dot(along(j, y, y.1)) > 0.0;
                 match found.as_slice() {
-                    [p, q, ..] if (q.dist(guess) - p.dist(guess)).abs() <= 1e-9 * (1.0 + p.dist(*q)) && !cut_short(*p) && cut_short(*q) => Ok(*q),
-                    [p, ..] => Ok(*p),
+                    [p, q, ..] if (q.dist(guess) - p.dist(guess)).abs() <= 1e-9 * (1.0 + p.dist(*q)) && !cut_short(*p) && cut_short(*q) => {
+                        Ok((*q, *q))
+                    }
+                    [p, ..] => Ok((*p, *p)),
                     [] => Err(SketchError::Invalid("the offset curves no longer meet".into())),
                 }
             };
-            let n = pieces.len();
-            let mut joints = vec![if offset.closed { joint(n - 1, 0)? } else { pieces.first().ok_or_else(bad)?.1 }];
+            let mut joints = vec![if offset.closed {
+                joint(n - 1, 0)?
+            } else {
+                let p = pieces.first().ok_or_else(bad)?.1;
+                (p, p)
+            }];
             for i in 0..n.saturating_sub(1) {
                 joints.push(joint(i, i + 1)?);
             }
             if !offset.closed {
-                joints.push(pieces.last().ok_or_else(bad)?.2);
+                let p = pieces.last().ok_or_else(bad)?.2;
+                joints.push((p, p));
             }
-            if offset.closed && !crosses_itself(&outline, true) && crosses_itself(&cut_to_joints(&pieces, &outline, &joints), false) {
+            let after = |i: usize| if offset.closed { (i + 1) % n } else { i + 1 };
+            // A round turns about its centre the way the copies run past it: clockwise for a
+            // copy to the left, anticlockwise for one to the right.
+            let ccw = offset.distance < 0.0;
+            let round_at: Vec<Option<Vec2>> = (0..n).map(|i| rounds.get(&i).map(|r| r.0)).collect();
+            if offset.closed
+                && !crosses_itself(&outline, true)
+                && crosses_itself(&cut_to_joints(&pieces, &outline, &joints, &round_at, offset.distance), false)
+            {
                 return Err(SketchError::Invalid("the offset curves would cross".into()));
             }
-            for (i, id) in offset.outputs.iter().enumerate() {
-                let a = *joints.get(i).ok_or_else(bad)?;
-                let b = *joints.get(if offset.closed { (i + 1) % n } else { i + 1 }).ok_or_else(bad)?;
+            for (i, (_, a, b)) in &rounds {
+                let (end, start) = *joints.get(after(*i)).ok_or_else(bad)?;
+                for (pi, pos) in if ccw { [(*a, end), (*b, start)] } else { [(*a, start), (*b, end)] } {
+                    if let Some(p) = self.points.get_mut(pi) {
+                        p.pos = pos;
+                        p.fixed = true;
+                    }
+                }
+            }
+            for (i, id) in offset.outputs.iter().take(count).enumerate() {
+                let a = joints.get(i).ok_or_else(bad)?.1;
+                let b = joints.get(after(i)).ok_or_else(bad)?.0;
                 let shape = &pieces.get(i).ok_or_else(bad)?.0;
                 if let Shape::Line { a: p, b: q } = shape
                     && (b - a).dot(*q - *p) <= 1e-9
@@ -366,22 +441,36 @@ type Outline = (Shape, Vec2, Vec2, Option<bool>);
 
 /// The closed offset outline's pieces, each cut to its joints: a line between them, an arc
 /// anticlockwise from one to the other the way its source runs (`outline`: anticlockwise when
-/// followed forward).
-fn cut_to_joints(pieces: &[(Shape, Vec2, Vec2)], outline: &[Outline], joints: &[Vec2]) -> Vec<Outline> {
+/// followed forward). A joint is where one piece ends and the next starts; where they differ,
+/// the round about `rounds[i]` after piece `i` joins them.
+fn cut_to_joints(
+    pieces: &[(Shape, Vec2, Vec2)],
+    outline: &[Outline],
+    joints: &[(Vec2, Vec2)],
+    rounds: &[Option<Vec2>],
+    distance: f64,
+) -> Vec<Outline> {
+    let arc = |c: Vec2, r: f64, a: Vec2, b: Vec2, ccw: bool| {
+        let (from, to) = if ccw { (a, b) } else { (b, a) };
+        let start = (from - c).angle();
+        (Shape::Round { c, r, start, sweep: ((to - c).angle() - start).rem_euclid(std::f64::consts::TAU) }, a, b, Some(ccw))
+    };
     let n = pieces.len();
-    (0..n)
-        .filter_map(|i| {
-            let (a, b) = (*joints.get(i)?, *joints.get((i + 1) % n)?);
-            Some(match (pieces.get(i)?, outline.get(i)?.3) {
-                ((Shape::Round { c, r, .. }, _, _), Some(ccw)) => {
-                    let (from, to) = if ccw { (a, b) } else { (b, a) };
-                    let start = (from - *c).angle();
-                    (Shape::Round { c: *c, r: *r, start, sweep: ((to - *c).angle() - start).rem_euclid(std::f64::consts::TAU) }, a, b, Some(ccw))
-                }
-                _ => (Shape::Line { a, b }, a, b, None),
-            })
-        })
-        .collect()
+    let mut cut = Vec::with_capacity(n);
+    for i in 0..n {
+        let (Some(piece), Some(source), Some(&(_, a)), Some(&(b, next))) = (pieces.get(i), outline.get(i), joints.get(i), joints.get((i + 1) % n))
+        else {
+            continue;
+        };
+        cut.push(match (piece, source.3) {
+            ((Shape::Round { c, r, .. }, _, _), Some(ccw)) => arc(*c, *r, a, b, ccw),
+            _ => (Shape::Line { a, b }, a, b, None),
+        });
+        if let Some(Some(c)) = rounds.get(i) {
+            cut.push(arc(*c, distance.abs(), b, next, distance < 0.0));
+        }
+    }
+    cut
 }
 
 /// Whether a closed outline of lines and arcs crosses itself away from the ends its pieces

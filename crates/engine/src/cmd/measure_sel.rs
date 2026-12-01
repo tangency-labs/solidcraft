@@ -12,7 +12,9 @@ use solidcraft_geom::{Mesh, UnitVec3};
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
 use crate::params::bad;
-use crate::schema::inspect::{MeasureKind, MeasureResult, Measured, MeasuredItems};
+use crate::schema::inspect::{
+    MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
+};
 use crate::{Result, Sel, Session};
 
 /// Geometry of a picked item, as points or triangles.
@@ -67,6 +69,16 @@ struct Item {
     shape: Shape,
     /// A slot this item is one end of (or the outline of).
     slot: Option<Slot>,
+    /// The exact geometry used to find the closest points of two items.
+    exact: Option<Exact>,
+}
+
+/// A picked item's record edges or faces, point, or bounded sketch line.
+enum Exact {
+    Edges { body: String, edges: Vec<usize> },
+    Faces { body: String, faces: Vec<usize> },
+    Point(Vec3),
+    Segment { start: Vec3, end: Vec3 },
 }
 
 /// The circle through a polyline's points (all on one within `tol`): a fallback for edges the
@@ -192,19 +204,19 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
         _ => return None,
     };
     let mut json = json!({"type": "sketch_curve", "id": id});
-    let dir = match shape {
+    let (dir, exact) = match shape {
         Shape::Line { a, b } => {
             json["length_mm"] = json!(a.dist(b));
-            (b - a).normalized()
+            ((b - a).normalized(), Some(Exact::Segment { start: a, end: b }))
         }
         _ => {
             // A sketch's circle or arc is exact.
             json["length_mm"] = json!(curve_len(&shape, true, polyline_len(&pts)));
             add_round(&mut json, &shape);
-            None
+            (None, None)
         }
     };
-    Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None })
+    Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact })
 }
 
 /// A curve drawn in a 3D sketch, or a linked 3D curve (a wire, #14051), whose points are in world
@@ -224,17 +236,30 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
         json["length_mm"] = json!(curve_len(&shape, true, 0.0));
         add_round(&mut json, &shape);
         let pts = arc_points(arc.center, axis, arc.start, angle);
-        return Some(Item { geo: Geo::Points(pts), dir: None, json, shape, slot: None });
+        return Some(Item { geo: Geo::Points(pts), dir: None, json, shape, slot: None, exact: None });
     }
     match w.pts.as_slice() {
         [] | [_] => None,
         [a, b] => {
             json["length_mm"] = json!(a.dist(*b));
-            Some(Item { geo: Geo::Points(densify(&[*a, *b])), dir: (*b - *a).normalized(), json, shape: Shape::Line { a: *a, b: *b }, slot: None })
+            // A linked curve can have only two display samples. Only a drawn line's
+            // defining points identify the segment to measure on the exact face.
+            let exact = match w.fit.as_slice() {
+                [start, end] if w.link.is_none() && w.exact.is_empty() && w.control.is_none() => Some(Exact::Segment { start: *start, end: *end }),
+                _ => None,
+            };
+            Some(Item {
+                geo: Geo::Points(densify(&[*a, *b])),
+                dir: (*b - *a).normalized(),
+                json,
+                shape: Shape::Line { a: *a, b: *b },
+                slot: None,
+                exact,
+            })
         }
         pts => {
             json["length_mm"] = json!(polyline_len(pts));
-            Some(Item { geo: Geo::Points(pts.to_vec()), dir: None, json, shape: Shape::Other, slot: None })
+            Some(Item { geo: Geo::Points(pts.to_vec()), dir: None, json, shape: Shape::Other, slot: None, exact: None })
         }
     }
 }
@@ -288,7 +313,7 @@ fn profile(ss: &solidcraft_doc::SolvedSketch, index: usize) -> Option<Item> {
     let planar = Some(*normal);
     let geo = Geo::Points(densify(&outline));
     let shape = if matches!(shape, Shape::Other) { Shape::Plane { point: ss.plane.origin, normal } } else { shape };
-    Some(Item { geo, dir: planar, json, shape, slot })
+    Some(Item { geo, dir: planar, json, shape, slot, exact: None })
 }
 
 /// A slot this cylindrical face is one end of, from the body's other faces.
@@ -310,7 +335,7 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
-    let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None });
+    let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None, exact: None });
     match sel {
         Sel::Plane { name } => {
             let (point, normal) = plane_named(s, name)?;
@@ -320,6 +345,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 json: json!({"type": "plane", "point": point, "normal": normal}),
                 shape: Shape::Plane { point, normal: UnitVec3::new(normal)? },
                 slot: None,
+                exact: None,
             })
         }
         Sel::Axis { name } => {
@@ -331,11 +357,23 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 json: json!({"type": "axis", "origin": origin, "direction": dir}),
                 shape: Shape::Line { a, b },
                 slot: None,
+                exact: None,
             })
         }
         Sel::ConstructionPoint { name } => {
-            let p = crate::view::construction_points(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p)?;
-            Some(Item { geo: Geo::Points(vec![p]), dir: None, json: json!({"type": "point", "position": p}), shape: Shape::Point(p), slot: None })
+            let p = if let Some(p) = s.origin_point(name) {
+                Some(p)
+            } else {
+                crate::view::construction_points(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p)
+            }?;
+            Some(Item {
+                geo: Geo::Points(vec![p]),
+                dir: None,
+                json: json!({"type": "point", "position": p}),
+                shape: Shape::Point(p),
+                slot: None,
+                exact: None,
+            })
         }
         Sel::Vertex { point, .. } => Some(Item {
             geo: Geo::Points(vec![*point]),
@@ -343,6 +381,15 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             json: json!({"type": "vertex", "position": point}),
             shape: Shape::Point(*point),
             slot: None,
+            exact: Some(Exact::Point(*point)),
+        }),
+        Sel::PointCloudPoint { cloud, index, point } => Some(Item {
+            geo: Geo::Points(vec![*point]),
+            dir: None,
+            json: json!({"type": "point", "cloud": cloud, "point_index": index, "position": point}),
+            shape: Shape::Point(*point),
+            slot: None,
+            exact: Some(Exact::Point(*point)),
         }),
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
@@ -357,7 +404,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 let (shape, exact) = edge_round(b, &m, index, true).unwrap_or((Shape::Other, false));
                 let mut json = json!({"type": "edge", "length_mm": curve_len(&shape, exact, len)});
                 add_round(&mut json, &shape);
-                return Some(Item { geo: Geo::Points(points), dir: None, json, shape, slot: None });
+                let exact = Some(Exact::Edges { body: body.clone(), edges: rim.clone() });
+                return Some(Item { geo: Geo::Points(points), dir: None, json, shape, slot: None, exact });
             }
             let (a, z) = (*pts.first()?, *pts.last()?);
             let straight = (z - a).normalized().filter(|d| pts.iter().all(|p| (*p - a).cross(*d).len() < 1e-6 * (1.0 + a.dist(z))));
@@ -367,7 +415,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             };
             let mut json = json!({"type": "edge", "length_mm": curve_len(&shape, exact, polyline_len(pts))});
             add_round(&mut json, &shape);
-            Some(Item { geo: Geo::Points(densify(pts)), dir: straight, json, shape, slot: None })
+            let exact = Some(Exact::Edges { body: body.clone(), edges: vec![index] });
+            Some(Item { geo: Geo::Points(densify(pts)), dir: straight, json, shape, slot: None, exact })
         }
         Sel::Face { body, index, .. } => {
             let b = st.body(body)?;
@@ -414,19 +463,17 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             if let Some(sl) = &slot {
                 json["slot"] = sl.json();
             }
-            Some(Item { geo: Geo::Tris(tris), dir: planar.map(Vec3::from), json, shape, slot })
+            let exact = Some(Exact::Faces { body: body.clone(), faces: patch.clone() });
+            Some(Item { geo: Geo::Tris(tris), dir: planar.map(Vec3::from), json, shape, slot, exact })
         }
         Sel::Body { name } => {
             let body = st.body(name)?;
-            let closed = crate::cmd::inspect::encloses_volume(&body.body);
+            let closed = body.is_closed();
             let m = body.mesh();
             let tris: Vec<[Vec3; 3]> = m.triangles.iter().filter_map(|t| m.tri(t)).collect();
             let definitions = s.model.state();
-            let v = if definitions.sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty()) {
-                super::inspect::measure_body(body, Some(&definitions)).ok()?.volume
-            } else {
-                m.measure().volume
-            };
+            let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty());
+            let v = if perforated { super::inspect::measure_body(body, Some(&definitions)).ok()?.volume } else { m.measure().volume };
             plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
         }
         Sel::SketchCurve { id, sketch } => {
@@ -451,6 +498,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 json: json!({"type": "sketch_point", "id": id, "position": p}),
                 shape: Shape::Point(p),
                 slot: None,
+                exact: None,
             })
         }
         Sel::Profile { sketch, index } => profile(st.sketch(*sketch)?, *index),
@@ -569,6 +617,76 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
     triangle_set(a).closest(&triangle_set(b), f64::INFINITY).map(|m| (m.a, m.b))
 }
 
+/// Finds the closest points on exact geometry. The kernel measures body faces, edges and
+/// vertices against one another, and bounded sketch lines against trimmed body faces.
+/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
+fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
+    use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
+    let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
+    let swap = |d: Option<BodyDistance>| d.map(|d| BodyDistance { from: d.to, to: d.from, ..d });
+    #[cfg(test)]
+    let forced_failure = forced::failing();
+    #[cfg(not(test))]
+    let forced_failure = false;
+    if forced_failure {
+        return Err("the kernel's solve was made to fail for a test".into());
+    }
+    let found = match (&a.exact, &b.exact) {
+        (Some(Exact::Faces { body: x, faces }), Some(Exact::Faces { body: y, faces: to })) => faces_closest(body(x)?, faces, body(y)?, to),
+        (Some(Exact::Edges { body: x, edges }), Some(Exact::Edges { body: y, edges: to })) => {
+            edges_closest(body(x)?, edges, body(y)?, Members::Edges(to))
+        }
+        (Some(Exact::Edges { body: x, edges }), Some(Exact::Faces { body: y, faces })) => {
+            edges_closest(body(x)?, edges, body(y)?, Members::Faces(faces))
+        }
+        (Some(Exact::Faces { body: x, faces }), Some(Exact::Edges { body: y, edges })) => {
+            edges_closest(body(y)?, edges, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        (Some(Exact::Edges { body: x, edges }), Some(Exact::Point(p))) => point_closest(*p, body(x)?, Members::Edges(edges)).map(swap),
+        (Some(Exact::Point(p)), Some(Exact::Edges { body: y, edges })) => point_closest(*p, body(y)?, Members::Edges(edges)),
+        // A vertex or point and a curved face: the face's exact surface as it is trimmed (#16262).
+        (Some(Exact::Faces { body: x, faces }), Some(Exact::Point(p))) => point_closest(*p, body(x)?, Members::Faces(faces)).map(swap),
+        (Some(Exact::Point(p)), Some(Exact::Faces { body: y, faces })) => point_closest(*p, body(y)?, Members::Faces(faces)),
+        (Some(Exact::Segment { start, end }), Some(Exact::Faces { body: y, faces })) => {
+            segment_closest(*start, *end, body(y)?, Members::Faces(faces))
+        }
+        (Some(Exact::Faces { body: x, faces }), Some(Exact::Segment { start, end })) => {
+            segment_closest(*start, *end, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        _ => Ok(None),
+    };
+    found.map_err(|e| e.to_string())
+}
+
+/// A forced failure of [`exact_closest`], for the measure tests: no geometry the tests can build
+/// makes the kernel's solve fail, so a test asks for it. Compiled only for tests.
+#[cfg(test)]
+pub(crate) mod forced {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Fails every exact closest-points solve on this thread until the guard is dropped.
+    pub(crate) struct Failing;
+
+    impl Drop for Failing {
+        fn drop(&mut self) {
+            FAIL.with(|f| f.set(false));
+        }
+    }
+
+    pub(crate) fn fail() -> Failing {
+        FAIL.with(|f| f.set(true));
+        Failing
+    }
+
+    pub(super) fn failing() -> bool {
+        FAIL.with(Cell::get)
+    }
+}
+
 /// Two straight edges sharing exactly one end define rays away from that corner. Their
 /// stored directions are arbitrary, so use the rays to preserve obtuse (and straight) angles.
 /// Separate edges and coincident copies have no unique corner and keep the undirected angle.
@@ -623,12 +741,51 @@ fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> s
     Ok(Sel::Edge { body, index, point })
 }
 
-/// `inspect.measure` with `items` (one or two selections).
+/// The spacing of three or more round items (#10170): the kernel reads the pattern of their
+/// centres and measures the gaps. Every item must be round (a circle, an arc or a cylinder), and
+/// the kernel refuses axes that are not parallel and two items on one centre, in its words.
+fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
+    let mut rounds: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for item in items {
+        let Shape::Round { center, axis, .. } = item.shape else { return Err(bad(cmd, MEASURE_ITEM_COUNT)) };
+        rounds.push((center.into(), Vec3::from(axis).into()));
+    }
+    let k = solidcraft_kernel::points::hole_spacing(&rounds).map_err(|e| {
+        // The kernel's words, without the name of its routine.
+        let words = e.to_string();
+        bad(cmd, words.split_once(": ").map_or(words.as_str(), |(_, reason)| reason).to_owned())
+    })?;
+    let pattern = match k.pattern {
+        solidcraft_kernel::points::SpacingPattern::Line => SpacingPattern::Line,
+        solidcraft_kernel::points::SpacingPattern::Circle => SpacingPattern::Circle,
+        solidcraft_kernel::points::SpacingPattern::None => SpacingPattern::None,
+    };
+    Ok(Spacing {
+        pattern,
+        order: k.order,
+        gaps: k.gaps,
+        gap_points: k.gap_points,
+        span: k.span,
+        even: k.even,
+        pitch: k.pitch,
+        odd_gaps: k.odd_gaps,
+        pcd: k.circle.as_ref().map(|c| c.diameter),
+        pcd_center: k.circle.as_ref().map(|c| c.centre),
+        angle_pitch_deg: k.circle.as_ref().and_then(|c| c.angle_pitch_deg),
+        angle_deg: k.circle.map(|c| c.angles_deg),
+    })
+}
+
+/// `inspect.measure` with `items`: one or two selections, or three or more round ones for
+/// their spacing.
 pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
-    if list.is_empty() || list.len() > 1000 {
-        return Err(bad(cmd, "measure one or two items"));
+    if list.is_empty() {
+        return Err(bad(cmd, MEASURE_ITEM_COUNT));
+    }
+    if list.len() > MEASURE_MAX_ITEMS {
+        return Err(bad(cmd, MEASURE_TOO_MANY));
     }
     let st = s.world_state()?;
     let mut sels = Vec::new();
@@ -645,9 +802,15 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         if !duplicate {
             sels.push(sel);
         }
-        if sels.len() > 2 {
-            return Err(bad(cmd, "measure one or two items"));
-        }
+    }
+    // Three or more measure only as round items: one that cannot be round (a body, a vertex, a
+    // plane) is refused before anything is measured, as the third item always was.
+    if sels.len() > 2
+        && !sels.iter().all(|x| {
+            matches!(x, Sel::Edge { .. } | Sel::Face { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } | Sel::Profile { .. })
+        })
+    {
+        return Err(bad(cmd, MEASURE_ITEM_COUNT));
     }
     let world = s.world_state()?;
     let mut described = Vec::new();
@@ -659,6 +822,9 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };
+    if described.len() > 2 {
+        out.spacing = Some(spacing(cmd, &described)?);
+    }
     if let [one] = described.as_slice() {
         let copy = |k: &str| one.json.get(k).cloned();
         out.diameter = copy("diameter");
@@ -695,6 +861,21 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         }
         if let (Some((p, q)), Some(d)) = (near, min) {
             out.set_closest(d, p, q);
+        }
+        // Edges, faces and vertices of B-rep bodies come nearest where their exact curves and
+        // surfaces do, not where the display mesh's chords and triangles do (#17823). Where the
+        // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
+        // retain their marked approximate result.
+        match exact_closest(&world, a, b) {
+            Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
+            Ok(None) => {}
+            Err(e) => {
+                if matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. }))) {
+                    return Err(crate::EngineError::Other(e));
+                }
+                out.closest_exact = Some(false);
+                out.closest_note = Some(format!("approximate, from the display mesh: {e}"));
+            }
         }
         let unbounded = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. } | Sel::Axis { .. }));
         if let Some((d, p, q)) = exact_min(&a.shape, &b.shape, near.map(|(p, _)| p), (unbounded(0), unbounded(1)))

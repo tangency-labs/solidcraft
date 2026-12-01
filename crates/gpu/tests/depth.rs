@@ -5,13 +5,16 @@
 //! device draws with (a 32-bit float buffer, reversed, where it has one) and with the 24-bit
 //! fallback. Skipped, with the reason printed, without a GPU adapter (`SOLIDCRAFT_REQUIRE_GPU=1`
 //! makes that a failure).
+// Test helpers outside #[test] functions print what they skip or measure; clippy.toml
+// `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
+#![allow(clippy::print_stderr)]
 
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::view::{self, Guides};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
@@ -67,7 +70,7 @@ fn session(script: &[(&str, serde_json::Value)]) -> Session {
 }
 
 fn picture(c: &Capturer, s: &Session, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
-    c.rgba(&view::scene_with_guides(s, cam, None, Guides { grid: false, axes: false }).unwrap(), cam, w, h).unwrap()
+    c.rgba(&view::scene_with_guides(s, cam, &[], Guides { grid: false, axes: false }).unwrap(), cam, w, h).unwrap()
 }
 
 fn differing(a: &[u8], b: &[u8]) -> usize {
@@ -156,7 +159,7 @@ fn sheet(tilt: f64) -> Mesh {
 /// A front view of `mesh` with `lines`, as part of a design of `radius`, 40 mm high on 200 px.
 /// `section`: with a section that cuts nothing shown, so the section's own passes draw the faces.
 fn front(mesh: Mesh, lines: Vec<SceneLine>, radius: f64, fov: f64, section: bool) -> (Scene, Camera) {
-    let clip = section.then_some((Vec3::X, 1e3));
+    let clip = section.then_some((Vec3::X, 1e3)).into_iter().collect();
     let scene = Scene { meshes: vec![SceneMesh::solid(Arc::new(mesh), Rgb(160, 165, 175))], lines, radius, clip, ..Default::default() };
     let mut cam = Camera { distance: if fov > 0.0 { 25.0 / (fov * 0.5).tan() } else { 62.5 }, fov, ..Default::default() };
     cam.set_view(StandardView::Front);
@@ -164,7 +167,7 @@ fn front(mesh: Mesh, lines: Vec<SceneLine>, radius: f64, fov: f64, section: bool
 }
 
 fn red_line(a: Vec3, b: Vec3, on_top: bool) -> SceneLine {
-    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top }
+    SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 1.2, on_top, motion_slot: 0 }
 }
 
 fn red_pixels(c: &Capturer, scene: &Scene, cam: &Camera) -> usize {
@@ -212,7 +215,8 @@ fn highlight(a: Vec3, b: Vec3, n: Vec3) -> solidcraft_viewport_gpu::view::GpuSce
 /// band 5 mm behind a face seen square, beside faces seen square, stays hidden.
 #[test]
 fn a_selected_edge_on_a_grazing_face_draws_whole() {
-    let reference = |a: Vec3, b: Vec3| vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true }];
+    let reference =
+        |a: Vec3, b: Vec3| vec![SceneLine { points: vec![a, b], color: Rgb(255, 0, 0), alpha: 1.0, width: 6.0, on_top: true, motion_slot: 0 }];
     for (mode, c) in capturers() {
         for tilt in [60.0_f64, 80.0, 85.0, 88.0] {
             let tr = tilt.to_radians();
@@ -664,7 +668,14 @@ fn a_visible_edge_beside_a_face_seen_edge_on_has_no_hidden_copy() {
                 let back = |(a, b, n): &(Vec3, Vec3, [Vec3; 2])| n.iter().all(|n| n.dot(toward((*a + *b) * 0.5)) < 0.0);
                 let lines = edges
                     .iter()
-                    .map(|(a, b, _)| SceneLine { points: vec![*a, *b], color: Rgb(20, 20, 20), alpha: 1.0, width: 1.3, on_top: false })
+                    .map(|(a, b, _)| SceneLine {
+                        points: vec![*a, *b],
+                        color: Rgb(20, 20, 20),
+                        alpha: 1.0,
+                        width: 1.3,
+                        on_top: false,
+                        motion_slot: 0,
+                    })
                     .collect();
                 let scene =
                     Scene { meshes: vec![SceneMesh::solid(Arc::new(mesh.clone()), Rgb(160, 165, 175))], lines, radius: 40.0, ..Default::default() };
@@ -844,7 +855,7 @@ fn a_body_standing_on_another_keeps_its_own_cap_seen_at_an_angle() {
                     let mut cam = view::home_camera(&s).unwrap();
                     (cam.target, cam.yaw, cam.pitch, cam.distance, cam.fov) = (case.camera.0, case.camera.1, case.camera.2, case.camera.3, fov);
                     // Without the origin's axes: the Z axis runs through the samples at x = 0.
-                    let scene = view::scene_with_guides(&s, &cam, s.section, Guides { grid: false, axes: false }).unwrap();
+                    let scene = view::scene_with_guides(&s, &cam, &s.section, Guides { grid: false, axes: false }).unwrap();
                     let img = c.rgba(&scene, &cam, 400, 400).unwrap();
                     let vp = cam.view_proj(1.0, scene.radius);
                     let at = |p: Vec3| {

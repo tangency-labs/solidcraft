@@ -20,6 +20,7 @@
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::edge_closest_point;
@@ -32,8 +33,6 @@ use solidcore::{Brep, Kernel};
 fn kernel() -> Kernel {
     let mut k = Kernel::default();
     k.fixes.fillet_trace_reaches_rails = true;
-    k.fixes.fillet_overflow_trim_at_creases = true;
-    k.fixes.fillet_overflow_crease_along_edge = true;
     k
 }
 
@@ -62,7 +61,7 @@ fn pick(k: &Kernel, b: &Brep, q: Point3) -> EdgeId {
 /// (`wr631_cliff_overflow_construction`'s closed form).
 fn removed_area(r: f64, w: f64, h: f64) -> f64 {
     let a = w.min(r);
-    let f = |s: f64| s / 2.0 * (r * r - s * s).max(0.0).sqrt() + r * r / 2.0 * (s / r).asin();
+    let f = |s: f64| s / 2.0 * (r * r - s * s).max(0.0).sqrt() + r * r / 2.0 * det::asin(s / r);
     let u_h = if h >= r {
         0.0
     } else {

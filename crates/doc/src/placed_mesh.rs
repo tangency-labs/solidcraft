@@ -10,6 +10,17 @@ use solidcraft_kernel::{self as kernel, Body};
 
 use super::ModelBody;
 
+impl ModelBody {
+    /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
+    /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
+    pub fn mesh_uncached(&self) -> Arc<Mesh> {
+        match (self.mesh.get(), self.mesh_placement.as_deref()) {
+            (None, Some(placed)) => placed.mesh(),
+            _ => self.mesh(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PlacedMesh {
     body: Body,
@@ -117,6 +128,11 @@ impl PlacedMesh {
 
     /// The definition's display plan mesh at quality `q` (shared by every placement of it) and
     /// this placement.
+    /// The definition's plan meshes, by display quality (made or not yet).
+    pub(super) fn plan_mesh_cells(&self) -> &Arc<[OnceLock<Option<Arc<Mesh>>>; 4]> {
+        &self.plan_meshes
+    }
+
     pub(super) fn source_plan_mesh(&self, q: crate::display_quality::DisplayQuality, name: &str) -> Option<(Arc<Mesh>, crate::Mat)> {
         let cell = self.plan_meshes.get(q.index())?;
         let source = cell
@@ -146,7 +162,7 @@ impl PlacedMesh {
 }
 
 /// Whether two bodies mesh to the same triangles: the same shape, split along the same lines.
-fn same_triangles(a: &Body, b: &Body) -> bool {
+pub(super) fn same_triangles(a: &Body, b: &Body) -> bool {
     a.same_shape(b)
         && match (a.split_lines(), b.split_lines()) {
             (Some(x), Some(y)) => Arc::ptr_eq(x, y),
@@ -156,6 +172,19 @@ fn same_triangles(a: &Body, b: &Body) -> bool {
 }
 
 impl ModelBody {
+    /// Indexed geometry underlying `mesh_in_place` for a mesh body without authored shading
+    /// normals. A rigid occurrence uses the definition's triangles in the definition's frame.
+    pub fn flat_mesh_in_place(&self) -> Option<(&[Vec3], &[[u32; 3]])> {
+        self.flat_mesh_body_in_place()?.triangle_mesh()
+    }
+
+    /// The body's indexed source in the frame of `mesh_in_place`. Clone this to share the
+    /// source with a background worker.
+    pub fn flat_mesh_body_in_place(&self) -> Option<&Body> {
+        let body = self.mesh_placement.as_deref().map_or(&self.body, |placed| &placed.body);
+        body.triangle_corner_normals()?.is_empty().then_some(body)
+    }
+
     /// Keep the meshes `old` holds when this body is the same shape: a feature evaluated again
     /// that gives the same solids (an import, from its shared file) doesn't mesh them again.
     pub(super) fn keep_meshes_of(&mut self, old: &ModelBody) {
@@ -189,8 +218,10 @@ pub(super) fn definition_plan(
     q: crate::display_quality::DisplayQuality,
     name: &str,
 ) -> Option<Arc<TessPlan>> {
-    cell.get_or_init(|| match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) }) {
-        Ok(plan) => Some(Arc::new(plan)),
+    // Shared: an imported part keeps the plan its import's check made at Normal quality
+    // ([`solidcraft_kernel::Body::keeping_plans`]), which this takes rather than planning again.
+    cell.get_or_init(|| match body.mesh_plan_shared(&solidcraft_kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) }) {
+        Ok(plan) => Some(plan),
         Err(e) => {
             log::debug!("{name}: no display plan ({e})");
             None
@@ -306,6 +337,8 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use solidcore_record::{Plane, Vec2};
+
     use super::*;
     use solidcraft_geom::tess::EvaluateMesh as _;
 
@@ -355,6 +388,90 @@ mod tests {
         assert!(mesh_outlines(&[Vec3::ZERO, Vec3::X, Vec3::X * 2.], &[[0, 1, 99], [0, 1, 2]]).is_empty());
     }
 
+    /// A kernel holding a box in its own form: its box, counts and triangles given as made
+    /// when it was set up, its record (a solidcore box's) only if asked.
+    #[derive(Debug)]
+    struct HeldBox {
+        record: solidcore_record::brep::Brep,
+        mesh: kernel::api::HeldMesh,
+        bounds: [[f64; 3]; 2],
+        counts: (usize, usize),
+    }
+
+    impl kernel::api::HeldBody for HeldBox {
+        fn backend(&self) -> kernel::api::BackendId {
+            kernel::api::BackendId("held box")
+        }
+        fn export(&self) -> Result<kernel::api::Exported, kernel::api::BackendError> {
+            Ok(kernel::api::Exported { record: self.record.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn bounds(&self) -> Option<[[f64; 3]; 2]> {
+            Some(self.bounds)
+        }
+        fn counts(&self) -> Option<(usize, usize)> {
+            Some(self.counts)
+        }
+        fn is_sheet(&self) -> Option<bool> {
+            Some(false)
+        }
+        fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<kernel::api::HeldMesh, kernel::api::BackendError>> {
+            Some(Ok(self.mesh.clone()))
+        }
+    }
+
+    /// A body [`HeldBox`] holds: a solidcore box's triangles and record, taken once here.
+    fn held_box(hi: Vec3) -> Body {
+        let solid = kernel::box_solid(Vec3::ZERO, hi).unwrap();
+        let m = solid.mesh(&kernel::MeshTolerance::chord(0.01)).unwrap();
+        let p = |v: Vec3| [v.x, v.y, v.z];
+        let mesh = kernel::api::HeldMesh {
+            positions: m.positions.iter().copied().map(p).collect(),
+            normals: m.normals.iter().copied().map(p).collect(),
+            triangles: m.triangles.clone(),
+            tri_face: m.tri_face.clone(),
+            edges: m.edges.iter().map(|e| e.iter().copied().map(p).collect()).collect(),
+            edge_faces: m.edge_faces.clone(),
+            seams: m.seams.clone(),
+            ..Default::default()
+        };
+        let counts = (solid.face_count(), solid.edge_count());
+        Body::held(Arc::new(HeldBox { record: solid.record().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
+    }
+
+    /// A body another kernel holds is drawn and picked as a window draws and picks a body: its
+    /// display mesh (no display plan, so drawn from that mesh), its box and tolerance, whether
+    /// it is closed, and a face and an edge under the pointer. Its kernel answers each, so its
+    /// record is never made.
+    #[test]
+    fn a_body_another_kernel_holds_is_drawn_and_picked_with_no_record() {
+        let body = ModelBody::new("Held".into(), held_box(Vec3::new(10., 20., 30.)), 1);
+        let q = crate::display_quality::current();
+        assert!(body.gpu_plan_at(q).is_none() && body.plan_mesh_at(q).is_none(), "drawn from its mesh");
+        let (mesh, place) = body.mesh_in_place();
+        assert!(crate::is_identity(&place));
+        assert_eq!(mesh.triangles.len(), 12);
+        assert_eq!(body.mesh_bounds().max, Vec3::new(10., 20., 30.));
+        assert!(body.display_tol() > 0.0);
+        assert!(body.is_closed() && !body.is_surface(), "drawn as a closed solid");
+        // The window's pick: the triangle under the pointer names its face, and the edge
+        // segments near the ray name their edge.
+        let index = solidcraft_geom::MeshIndex::new(&mesh);
+        let (o, d) = (Vec3::new(5., 5., 100.), Vec3::new(0., 0., -1.));
+        let (t, tri) = index.raycast(&mesh, o, d).unwrap();
+        assert!((t - 70.).abs() < 1e-9);
+        let face = mesh.tri_face[tri];
+        let mut near = Vec::new();
+        index.segments_near(Vec3::new(0., 0., 100.), d, 0.5, 0., |e, _| near.push(e));
+        assert!(!near.is_empty() && near.iter().all(|e| mesh.edge_faces[*e].len() == 2));
+        assert_eq!(body.body.held_record_reads(), Some((false, 0)), "{:?}", kernel::record_reads().sites);
+        // Its face is the record's face of that number, when the record is made later.
+        let plane = body.body.planar_face(face as usize).unwrap();
+        assert_eq!(plane.x.cross(plane.y), Vec3::Z);
+    }
+
     #[test]
     fn placed_mesh_is_lazy_and_composes_from_one_immutable_source() {
         let source = ModelBody::new("Part".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
@@ -382,6 +499,32 @@ mod tests {
         assert!(Arc::ptr_eq(&mesh, &nested.mesh()));
     }
 
+    /// A block 100 x 50 x 20 mm seen on a view's plane measures as worked by hand: its size along
+    /// each principal pair of axes, and from an isometric corner (150/sqrt(2) wide, 190/sqrt(6)
+    /// high; the box's extremes are its corners, so the mesh gives them exactly). A body meshed
+    /// already is measured from its own mesh.
+    #[test]
+    fn a_bodys_bounds_on_a_plane_are_its_mesh_seen_on_it() {
+        let block = ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(100., 50., 20.)).unwrap(), 1);
+        let plane = |x: Vec3, y: Vec3| Plane { origin: Vec3::ZERO, x, y };
+        let iso_x = Vec3::new(1., 1., 0.) * (1. / 2f64.sqrt());
+        let iso_y = Vec3::new(-1., 1., 2.) * (1. / 6f64.sqrt());
+        let views = [
+            (plane(Vec3::X, Vec3::Z), (100., 20.)),
+            (plane(Vec3::X, Vec3::Y), (100., 50.)),
+            (plane(Vec3::Y, Vec3::Z), (50., 20.)),
+            (plane(iso_x, iso_y), (150. / 2f64.sqrt(), 190. / 6f64.sqrt())),
+        ];
+        for (basis, (w, h)) in views {
+            let size = block.mesh_bounds_in(&basis).size();
+            assert!((size.x - w).abs() < 1e-9 && (size.y - h).abs() < 1e-9, "{basis:?}: {size:?}");
+        }
+        assert!(block.cached_mesh().is_some(), "an unplaced body measures its own mesh");
+        let moved = Plane { origin: Vec3::new(30., 0., 5.), ..plane(Vec3::X, Vec3::Z) };
+        let b = block.mesh_bounds_in(&moved);
+        assert!(b.min.dist(Vec2::new(-30., -5.)) < 1e-9 && b.max.dist(Vec2::new(70., 15.)) < 1e-9, "{b:?}");
+    }
+
     /// A placement hands out its definition's own meshes and its move without making the moved
     /// copy: every placement of a part gives the same mesh, and that mesh moved is the
     /// placement's own.
@@ -404,14 +547,26 @@ mod tests {
         for p in &placed {
             let (mesh, m) = p.mesh_in_place();
             assert!(Arc::ptr_eq(&mesh, &own), "the definition's mesh, not a copy");
+            assert!(!p.mesh_bounds_made());
             let bounds = p.mesh_bounds();
+            assert!(p.mesh_bounds_made() && p.clone().mesh_bounds_made(), "worked out once, shared by its clones");
+            let tilted = Plane { origin: Vec3::new(1., 2., 3.), x: Vec3::new(0.6, 0.8, 0.), y: Vec3::Z };
+            let seen = p.mesh_bounds_in(&tilted);
             assert!(p.cached_mesh().is_none(), "no moved copy is made");
             let (plan_mesh, pm) = p.plan_mesh_in_place_at(q).unwrap();
             assert!(Arc::ptr_eq(&plan_mesh, &source.plan_mesh_at(q).unwrap()));
             assert_eq!(pm, m);
             let moved = p.mesh();
+            assert!(p.cached_mesh().is_some());
+            let cached = p.mesh_bounds_in(&tilted);
+            assert!(cached.min.dist(seen.min) < 1e-9 && cached.max.dist(seen.max) < 1e-9, "a meshed placement measures its own mesh the same");
             let exact = moved.bounds();
             assert!(bounds.min.dist(exact.min) < 1e-9 && bounds.max.dist(exact.max) < 1e-9, "{bounds:?} vs {exact:?}");
+            let on_plane = moved.positions.iter().fold(solidcraft_geom::Aabb2::EMPTY, |mut b, q| {
+                b.add(tilted.to_local(*q));
+                b
+            });
+            assert!(seen.min.dist(on_plane.min) < 1e-9 && seen.max.dist(on_plane.max) < 1e-9, "{seen:?} vs {on_plane:?}");
             for (a, b) in mesh.positions.iter().zip(&moved.positions) {
                 assert!(crate::apply_point(&m, *a).dist(*b) < 1e-9);
             }
@@ -476,10 +631,10 @@ mod tests {
     #[test]
     fn plan_mesh_soon_makes_it_on_a_worker() {
         let body = ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2., 8.).unwrap(), 1);
-        assert!(body.plan_mesh_soon().is_none(), "not made in the asking frame");
+        assert!(body.plan_mesh_soon(crate::display_quality::current()).is_none(), "not made in the asking frame");
         let began = std::time::Instant::now();
         let soon = loop {
-            if let Some(mesh) = body.plan_mesh_soon() {
+            if let Some(mesh) = body.plan_mesh_soon(crate::display_quality::current()) {
                 break mesh;
             }
             assert!(began.elapsed() < std::time::Duration::from_secs(30), "the worker made it");

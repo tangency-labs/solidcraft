@@ -54,7 +54,9 @@
 //!
 //! **Knots.** The source's net and knots are kept bit for bit (but for the Ruled product
 //! form past its reach, above): the end knot stays at multiplicity `p` as the joint, and the extension's
-//! spans follow it. No knot is removed.
+//! spans follow it. No knot is removed. A candidate whose ends make the knot fixup merge
+//! or spread a span is unproved. The solve can then name a distance from a net that keeps
+//! its knots.
 //!
 //! **Weights.** Every weight control point of the result is positive, which proves `w > 0` on
 //! it. An extension whose weights are not is refused ([`SolidError::ExtendRefused`]) naming a
@@ -88,9 +90,11 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use crate::math::det;
 use std::cell::Cell;
 
-use crate::error::{Result, SolidError};
+use crate::error::surface::SurfaceFailure;
+use crate::error::{Failure, Result, SolidError, SM_ERR};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::scaled_zero2;
 use crate::geom::vector2d::Point2;
@@ -316,9 +320,12 @@ impl Surface {
                 reason: "the surface has no exact B-spline form",
             },
         )?;
-        let net = form
-            .gw_nurb()
-            .ok_or_else(|| SolidError::surface_failed(OP, "the B-spline surface has no NURB"))?;
+        // the caller's surface's own NURB (a B-spline whose data was never read or set has none)
+        let net = form.gw_nurb().ok_or_else(|| {
+            Failure::new(OP, SurfaceFailure::NoNurb)
+                .with_status(SM_ERR)
+                .into_error()
+        })?;
         let degree = if side.is_u() { net.p() } else { net.q() };
         let local = Local::of(net, side);
         let fixed = side.at(dom);
@@ -337,6 +344,9 @@ impl Surface {
             }
             let bound = grown.bound();
             let out = grown.surface(side)?;
+            if !knot_fixup_preserves(out.u_knots()) || !knot_fixup_preserves(out.v_knots()) {
+                return Ok(Some((None, f64::INFINITY)));
+            }
             Ok(Some((
                 Some(Surface::from(BSplineSurface::from_gw_nurb(&out))),
                 bound,
@@ -427,9 +437,14 @@ impl Surface {
                 "the extension is not a B-spline",
             ));
         };
-        let out = b
-            .gw_nurb()
-            .ok_or_else(|| SolidError::surface_failed(OP, "the B-spline surface has no NURB"))?;
+        let out = b.gw_nurb().ok_or_else(|| {
+            SolidError::surface(
+                OP,
+                SurfaceFailure::Defect {
+                    why: "the extension has no NURB, though the continuation built it from a NURB",
+                },
+            )
+        })?;
         let regraded = if side.is_u() {
             out.q() != net.q()
         } else {
@@ -987,6 +1002,29 @@ fn lin(a: f64, x: H, b: f64, y: H) -> H {
 
 fn sub(x: H, y: H) -> H {
     lin(1.0, x, -1.0, y)
+}
+
+/// The smallest product magnitude whose fused remainder ([`exact_leg`]) is a normal number:
+/// below it the remainder may underflow to 0 and read as exact when it is not.
+const EXACT_PRODUCT_FLOOR: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
+
+/// Whether [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)` is `a x - y` exactly: the
+/// product exact (its fused remainder 0, the product past [`EXACT_PRODUCT_FLOOR`] or `a` or `x`
+/// zero) and the difference exact, by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one sign) or
+/// a zero operand. Equal end weights give `a` 1 and a difference of exactly 0.
+fn exact_leg(a: f64, x: f64, y: f64) -> bool {
+    let ax = a * x;
+    let product_exact = if ax == 0.0 {
+        a == 0.0 || x == 0.0
+    } else {
+        ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR && a.mul_add(x, -ax) == 0.0
+    };
+    product_exact
+        && (ax == 0.0
+            || y == 0.0
+            || (ax.is_sign_negative() == y.is_sign_negative()
+                && ax.abs() <= 2.0 * y.abs()
+                && y.abs() <= 2.0 * ax.abs()))
 }
 
 fn dot4(x: H, y: H) -> f64 {
@@ -1635,7 +1673,7 @@ impl Local {
         // rounding of t itself only reparametrises the continuation, its points stay on it)
         let a = (1.0 - t).abs() + t.abs();
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let amp = a.powi(p as i32);
+        let amp = det::powi(a, p as i32);
         let err_local = amp * (span.err + gamma(3 * p + 3) * span.size());
         // the weights' own: not translated, combined of weights alone (none on a polynomial
         // net, its weights stored as exactly 1)
@@ -1691,7 +1729,11 @@ impl Local {
     /// Ruled: each row continued by the homogeneous line `H_n + s D`, `D = (p / h) (rho
     /// H_n - H_(n-1))` with one `rho`, the rows' largest `w_(n-1) / w_n` (module docs),
     /// written by degree elevation over `[b, b + e]`: the points `H_n + (i e / h) (rho H_n -
-    /// H_(n-1))`, all four coordinates. Its bound: the points' rounding.
+    /// H_(n-1))`, all four coordinates. Its bound: the points' rounding, each coordinate's from
+    /// that coordinate's terms (the weight's too, alone), and where a leg coordinate `rho
+    /// H_n - H_(n-1)` is computed exactly ([`exact_leg`]: rows straight in it, or equal end
+    /// weights, make it exactly 0), from that leg as computed: only `t`'s and the point's
+    /// roundings are left (#13714).
     fn ruled(&self, e: f64) -> Result<Self> {
         let b = self.end()?;
         let h = b - self.before_end(0)?;
@@ -1725,13 +1767,28 @@ impl Local {
                     lin(1.0, pn, t, leg)
                 })
                 .collect();
-            // rounding: the leg (a product and a difference), t (two products) and the point
-            // (a product and a sum), gamma_6 of the terms' magnitudes
-            let m = |x: H| x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-            err = err.max(gamma(6) * (m(pn) + c * pf * (rho.abs() * m(pn) + m(pn1))));
+            // rounding, coordinate by coordinate: the leg (a product and a difference), t (two
+            // products) and the point (a product and a sum), gamma_6 of that coordinate's
+            // terms. A leg coordinate computed exactly carries no rounding of its own, so its
+            // size is the computed one (never more than the sum of its terms'): a coordinate
+            // the rows run straight in, or equal end weights, give exactly 0. Taking every
+            // coordinate's terms at the largest coordinate's size instead made the bound of a
+            // side extended after another the grown net's size times `p e / h`, growing as
+            // the distance squared (#13714)
+            let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
+                let leg_size = if exact_leg(rho, *pj, *p1j) {
+                    lj.abs()
+                } else {
+                    rho.abs() * pj.abs() + p1j.abs()
+                };
+                gamma(6) * (pj.abs() + c * pf * leg_size)
+            };
+            let coordinates = || pn.iter().zip(pn1.iter()).zip(leg.iter());
+            err = coordinates().fold(err, |m, x| m.max(coordinate(x)));
             // the weight coordinate the same way, of the weights alone
-            err_w = err_w
-                .max(gamma(6) * (pn[3].abs() + c * pf * (rho.abs() * pn[3].abs() + pn1[3].abs())));
+            err_w = coordinates()
+                .next_back()
+                .map_or(err_w, |x| err_w.max(coordinate(x)));
             ext.push(q);
         }
         let knots = vec![b + e; p + 1];
@@ -2015,6 +2072,21 @@ fn mirror(pn: H, pn1: H) -> (impl Fn(H) -> H, f64, f64) {
 /// ([`fixup_knot_vector`](crate::nurbs::nurbs_crv::fixup_knot_vector)).
 fn merge_scale(a: f64, end: f64) -> f64 {
     EFF_ZERO_PARAM.max(scaled_zero2(&a, &end))
+}
+
+/// Every distinct span must survive both knot fixup passes at the scale of the final ends.
+/// The two tests use the same floating-point subtraction and scale as the fixup. Check the
+/// actual result knots, including any interior spans made by the extension.
+fn knot_fixup_preserves(knots: &[f64]) -> bool {
+    let Some((&first, &last)) = knots.first().zip(knots.last()) else {
+        return false;
+    };
+    let scale = merge_scale(first, last);
+    knots.iter().all(|knot| knot.is_finite())
+        && knots.windows(2).all(|pair| match pair {
+            [a, b] => a.to_bits() == b.to_bits() || b - a >= scale,
+            _ => false,
+        })
 }
 
 /// The row's `w_(n-1) / w_n`.

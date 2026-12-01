@@ -14,6 +14,7 @@ What it records, as nested spans on each thread:
 | `import` | the stages of a STEP or IGES import: parse, index, each solid, placement, mesh check, convert batches |
 | `feature` | each feature computed, by its type; `doc evaluate` around them |
 | `command` | each `Session::execute`, by command id |
+| `sketch` | the stages of a sketch feature's evaluation: its clone, links, offsets, solve, profiles, 3D profiles, loose ends |
 | `io` | import, export, design read and write |
 
 Self time is a span's time less the spans inside it; its total counts only its outermost run
@@ -34,6 +35,117 @@ reply carries its own profile while recording.
 
 # Design loading
 
+## An imported SVG: one search, and a preview imported once (2026-11-25)
+
+A 55 mm emblem imported from a 52 KB SVG (5,256 straight segments in 70 outlines) took 70 ms to
+insert, and every change of its position or angle in the Insert SVG window took as long again:
+the window previews a placement by running `sketch.insert_svg` on a scratch session and
+evaluating the result, so it reads the file, adds the geometry, solves the sketch and finds its
+profiles each time. `--profile` put 55 ms of that insert (78 %) in one span, `sketch profiles`,
+the search for the closed regions the sketch draws; changing the angle once the sketch already
+holds the drawing put 76 ms of 119 ms there. That span is where the time goes for any change to a
+sketch holding an imported drawing, not only an import.
+
+Two parts of that search were slower than they needed to be:
+
+1. `without_lobes_of_no_area` walks each traced loop looking for a stretch that comes back to the
+   node it left (a lobe of no area, which is not a region). It scanned forward from every edge to
+   find the next edge leaving its node, so a loop that visits each of its own nodes once — every
+   imported outline — cost the square of its length. It now takes the next edge from the node's
+   list of them, and a loop where no node is left twice has no lobe to look for at all.
+2. `islands` groups the curves into islands whose boxes touch, to search each group on its own.
+   Every line became 16 boxes whatever its length: 84,000 boxes to sort and sweep for this
+   emblem. The parts are now a 64th of the drawing's extent: a short segment is one box, a long
+   line is still cut up.
+
+`sketch.insert_svg` through `solidcraft-cli run`, alternating the old and the new search in one
+build, three runs each, medians (Apple M2 Max, `profiling` build, machine with a load average of 42 from other
+work, so the times are high; the ratio is what the change is):
+
+| Drawing | Before | After | |
+|---|---:|---:|---:|
+| the emblem, 5,256 segments | 120 ms | 79 ms | 1.5× |
+| a drawn outline, 12,000 segments | 713 ms | 166 ms | 4.3× |
+| a drawn outline, 19,800 segments | 1,717 ms | 301 ms | 5.7× |
+
+Both columns come from the same alternating runs, so the machine's load counts in both. Timed
+once more with the change in and nothing else running, the three take 48 ms, 107 ms and 190 ms.
+
+Nothing changed in what the search finds: the profiles, their order and their curve ids are the
+same, which the sketch crate's tests check by comparing an island-by-island search with one over
+the whole sketch, and two new tests cover the loop that visits each node once and an imported
+outline of 3,000 segments as one profile.
+
+The Insert SVG window used to re-import and re-evaluate the drawing for every change of X, Y,
+scale or angle: 59 ms a change for this emblem, 120 ms once the sketch already held the drawing.
+It now imports the drawing once, as drawn with its middle at the sketch's origin, and draws that
+preview moved by the window's placement: the similarity goes on each piece before it is sampled
+(`sketch_display::curve_with_budget_placed`), so it is exact — an arc keeps its sweep, a conic its
+weight. Each change costs a frame, 4-6 ms, and starts no worker at all. The drawing's box follows
+the placement, so Fit and the view's depth range see where it is, and OK still imports it once
+more with the placement shown.
+
+Painting the drawing was never the cost: a frame of the window over the 5,256-curve preview costs
+1.3 ms still, and 4-6 ms while it moves. Its segment count is what the region search reads, so
+fewer segments make imports and every later edit of the sketch cheaper too.
+
+### Simplifying a dense drawing on the way in
+
+The insert now takes `simplify`, the Simplify box of the Insert SVG/DXF window: a distance in mm
+of the drawing as it is drawn (the same at any size factor, so the window's preview at scale 1
+and the confirmed insert retain the same edges), within which runs of lines that meet end to end
+are followed by fewer lines (Douglas-Peucker, each removed vertex no further than that from the
+outline kept; arcs, circles, splines and text stay as drawn). It is off by default, 0 — it moves
+the outline by up to its value.
+
+A dense drawing's Simplify row opens on **Auto**: the smallest distance at which `sketch.insert_svg`
+actually adds the drawing to a sketch, worked out by `sketch.drawing_bounds`' `fit` on the read the
+window already does. It tries the insert on a scratch sketch at the cap (a hundredth of the
+drawing's span), doubles down to a distance that fits, then bisects to 0.01 mm, so the answer is
+the distance asked for, not a guess from the drawing's size: a distance no distance can fit (more
+splines or circles than a sketch takes, which Simplify leaves as drawn) leaves Auto unavailable
+instead. Auto owns the number; turning it off keeps it and lets it be lowered by hand. Reading and
+fitting cost a 55 mm, 900,000-edge drawing 373–402 ms (`drawing_bounds`, `profiling`, three runs),
+against 155–195 ms to read it without the fit; a 1,000,000-edge one 700 ms against 486–494 ms —
+all of it beside the window, in the operations panel's row, so nothing of it is on the window
+thread.
+
+`sketch.insert_svg` through `solidcraft-cli run`, `profiling` build, a quiet machine (load 17),
+three runs each, medians:
+
+| Drawing | As drawn | Simplify 0.05 mm |
+|---|---:|---:|
+| the emblem, 5,256 edges | 49 ms, 5,256 curves | 19 ms, 1,807 curves |
+| a circle of 30,000 edges | refused (a sketch takes 20,000) | 9 ms, 64 curves |
+| a circle of 200,000 edges | refused (a sketch takes 20,000) | 54 ms, 64 curves |
+| a circle of 500,000 edges, 8.7 MB | refused (a sketch takes 20,000) | 130 ms, 64 curves |
+
+The reader took at most 200,000 drawn entities; it now takes 1,000,000 (about 80 MB of geometry,
+on top of the 64 MB file cap), so a very dense drawing can be simplified on the way in instead of
+being refused. Nothing else about the import changed: every edge as drawn at 0, the same arcs,
+circles, splines and text whatever the distance, and the sketch's own point cap still applies to
+the curves added. A run too complex for the simplifier's work budget is kept as drawn, with a
+warning, never coarser than the distance asked for.
+
+## Building for measurements: the `profiling` profile (2026-10-29, #8185)
+
+`cargo build --profile profiling -p solidcraft -p solidcraft-cli` builds `release` without
+its thin LTO and incrementally, into `target/profiling/` (run `target/profiling/solidcraft-cli`,
+not the one in `target/release/`). Iterate with it, and take the numbers a pull
+request reports with `--release`.
+
+Apple M4 Max, `main` at 9cba66c1, a private function added to one file, then the app rebuilt:
+
+| | edit in `ui-egui` | edit in `kernel` |
+|---|---:|---:|
+| `release` | 86–94 s | 127–128 s |
+| `profiling` | 3.3–3.5 s | 8.7–9.3 s |
+
+65–70 s of each `release` rebuild was the thin LTO link of the `solidcraft` binary. The cost
+when running, three alternating runs each: `bench-open` of a 1,280-body design without the
+model cache took 9.6 s of CPU time against 9.0 s (wall 3.94–5.08 s against 3.76–4.82 s), and
+`run examples/acceptance/sensor_enclosure.json` 3.4 s against 3.2–3.3 s (wall 1.40–1.42 s
+against 1.33–1.41 s): about 4–7% more CPU time.
 ## The stand-up offer waits beside the window (2026-11-12)
 
 After a STEP or IGES file opens, SolidCraft may offer to stand it up, after weighing how its
@@ -799,8 +911,12 @@ Nothing drawn changed: each state painted the same number of shapes before and a
 772 and 408), and a test compares a frame drawn from the kept list with the frame that built it
 (the same handles at the same points, the same shapes).
 
-What remains inside the bar is one pass over the steps (about 40 ns each) and, with the groups
-on, the grouping worked out again at every frame.
+What remains inside the bar is one pass over the steps (about 40 ns each). With "Fold the
+History bar into groups" on, the grouping plan (`entries`, `folders`, `view`, `within`) and its
+per-feature marks are now cached across frames in egui context memory keyed by document/session
+state, grouping preference, scope, marker and fold revision (`Folds::revision`), with viewport
+hover (`from_view`) resolved in O(1) without rebuilding either cache; steady-state frames and
+viewport hover changes no longer recompute grouping or rebuild the results table.
 
 ## A picked Move feature: each body's faces measured once (2026-11-13)
 
@@ -830,8 +946,14 @@ the control channel with `SOLIDCRAFT_PROFILE_FRAMES=1`. Inside one build of the 
 | 25 pointer moves across the model, the feature picked | 28 s | no frame over 50 ms |
 | the pointer onto the first items of the feature's menu | 1.9 s | no frame over 50 ms |
 
-What is left: the first measurement of the moved bodies, once for each body's geometry (the
-1.6 s above), and again for the bodies a later edit of the Move makes.
+First hover and edits of a non-copy rigid `Move` feature now avoid calling `Body::faces` on the
+UI thread whenever the evaluated rigid motion alone proves whether every face moved (zero move,
+pure translation, screw motion, or off-axis rotation outside the body's `outline_bounds`),
+emitting face points in a single mesh pass per body and lazily consulting `faces_at` only if a
+later feature renamed a face or a rotation axis passes directly through a body (in which case
+only the post-move body is measured, recovering pre-move centroids/normals by the inverse rigid
+matrix). Selecting multiple faces on one body (such as a picked Move feature) also batches their
+highlight triangles and hidden outlines into a single mesh/edge pass per body.
 
 # Recompute performance
 
@@ -875,6 +997,16 @@ errors) through edits, suppression, roll-back, undo and redo. Setting a sketch d
 can still recompute (oracle 61, 62): solving the sketch moves its points by rounding noise, so
 its inputs are not exactly the old ones. Oracle 59's first parameter edit fails (a recipe
 expression the bench's `* 1.02` can't scale) and is left out.
+
+Renaming a parameter changes no value, so it recomputes no feature (#611): as for a body or a
+feature rename (#3044), the model keeps every result and takes the renamed design's fingerprints.
+A sketch the rename reaches (a dimension's parameter, a point's or a pattern's expression) keeps
+its solve: the solved copies the model keeps of it take the new name, as solving the renamed
+sketch gives them, and their cache keys follow. A rename that reaches sheet metal or plastic
+rules, canvases or placements, or a message that quotes the old name, is still evaluated. On the
+20 x 20 hole plate (`parameters.rename` of the box length) the step went from 22413 ms (every
+feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
+18660 ms to 1.4 ms.
 
 
 ## Prism pairs, body measurements and the evaluation cache budget (2026-10-13)
@@ -1158,9 +1290,13 @@ through the control channel (`ui.drag`), frame times taken as the gaps between f
 | A ring, 40 steps: frame time, median and 90th percentile | 26 and 80 ms | 11 and 31 ms |
 | An arrow moved slowly (1 px a frame), 120 steps: frame time, median and 90th percentile | 8 and 78 ms | 9 and 30 ms |
 
-What is left of a frame of the drag is mostly the highlight, built again when what is under the
-pointer changes (about 16 ms with these bodies picked in the dialog). `a_move_drawn_as_a_layer_looks_as_it_did_built_where_it_lands`
-renders the preview both ways.
+During a Move dialog triad drag drawn as a preview `MovingLayer`, pointer picking and hover
+re-evaluation are now suppressed by `viewport_drag_layer::holds_pointer` unless the user enables
+`move_drag_highlights`, eliminating per-frame raycasts and highlight rebuilds whenever the
+pointer crosses faces behind the dragged triad. When the highlight does rebuild with Move bodies
+picked, `build_highlight` uses O(1) `HashSet` lookups for replaced/live/deduplicated bodies and
+passes the rigid carry transform directly to `moved_body_outline` without cloning meshes.
+`a_move_drawn_as_a_layer_looks_as_it_did_built_where_it_lands` renders the preview both ways.
 
 ## Placement-only model reuse
 
@@ -1171,11 +1307,23 @@ explicitly supported local inputs. Session opening and refresh use this entry po
 reach, occurrence movement, scratch sessions and Undo/Redo share its decision. Joint solving,
 motion traces, view revision and world placement still follow the normal refresh path.
 
-Eligibility is computed during ordinary evaluation with its existing feature-owner index.
-The initial supported set is new-body boxes/cylinders/spheres/tori, embedded STEP/mesh imports,
-sketches on explicit local planes without links or 3D wires, and new-body extrudes of their own
-component's sketches without To Object, From Object or Through All. Other features, attachments,
-failed/skipped/stale results, primed evaluation and `no_cache` retain ordinary evaluation.
+Eligibility is computed during ordinary evaluation with its existing feature-owner index and
+per-feature before/after model states. The supported set covers component-local parametric
+features whose inputs and targets stay strictly inside their own component: boxes, cylinders
+(without reference edges), spheres, tori and cones (new-body and component-local join/cut/intersect),
+embedded STEP/mesh imports, sketches on explicit local planes without links or 3D wires,
+extrudes (without To/From Object or picked placements), revolves (without To Object or external
+axes), sweeps and lofts over own sketches/bodies, fillets, chamfers, shells, drafts (on local
+neutral planes), holes (without To Object or reference edges), patterns and mirrors (without
+component patterns, picked placements, external axes or foreign sources), moves (without model
+rotation axes), scales (fixed origin or centre), splits (local plane, own sketch or own tool
+bodies), combines of own bodies, local sheet-metal features (`SheetBase`, `SheetContour`,
+`SheetFlange`, `SheetHem`, `SheetPerforate`, `SheetFold`, `SheetPath`, `SheetTab`, `SheetBead`,
+`SheetUnfold`; excluding world-placement conversions), and local frame features (`FrameMember`
+without cross-component pairs, `FrameMemberTurn`, `FrameTrim` on own members/local planes,
+`FrameCope` on own bodies). Any cross-component reference, external plane/face/axis, foreign
+boolean target, `CapturePosition`, unclassified feature, failed/skipped/stale result, primed
+evaluation, singular occurrence transform or `no_cache` conservatively retains ordinary evaluation.
 The borrowed-document `evaluate` invalidates the retained proof. A saved model establishes a
 shared-input proof on its first ordinary refresh; this does not change saved model formats.
 Renaming results and adopting solved sketches also invalidate it: result labels and
@@ -1266,3 +1414,40 @@ rounds per order, in milliseconds, the tree's time including building it:
 The order moves either walk by about 1%.
 
 Both walks return the same placements in the same order (the benchmark asserts it).
+
+## A camera move patches the model scene's changed blocks (2026-11-22)
+
+The model scene was built again after every camera move. `scene_key` hashed the display
+refinement's generation (`display_lod::Lod::generation`), and the planner bumps it whenever the
+set of drawn steps changes — its bodies' edge simplification steps, one per body, chosen from how
+many pixels per millimetre the view gives it. On an assembly, a camera move of any size flips
+some body's step, so the key changed and `publish_model_scene` built the scene again: every shown
+body's draw, its palette slots and its block, to throw away every block the block cache (#1148)
+kept. On grid100 (56,100 bodies, 276 M triangles, 3,600 blocks) the app's own frame log put
+168–180 ms of each camera move's 383 ms in "model scene"; the GPU frame is 9 ms.
+
+The published scene now keeps the draws of each of its blocks, and a change of the refinement's
+generation alone patches it: the bodies whose edge step changed have the blocks they are in
+rebuilt from those draws, keyed as a build keys them, and republished with a new patch number
+(as `publish_levels` already republishes levels) so the renderer uploads only the changed blocks.
+Nothing else in the key may have changed; a body drawn at another step draws other triangles and
+so a new block, which still builds the scene, as any other change does.
+
+`scene_rebuild_cost` (in `crates/ui-egui/src/viewport.rs`, ignored: a manual measurement on
+`SOLIDCRAFT_SCALE_DESIGN`) times the build and the patch on the same design, `ci` profile,
+Apple M2 Max, a load average of 5–18 from other work on the machine (the whole rebuild is the
+number that matters; the patch is two orders below it):
+
+| grid100 | ms |
+|---|---:|
+| whole scene, cold (first build after the open) | 2,784 |
+| whole scene, warm (what a camera move did) | 136 |
+| patch, one body's edge step changed, one block rebuilt | 1.1 |
+| patch, all 56,099 bodies' steps changed, every block rebuilt | 658 |
+
+The still picture is unchanged: the ORBIT harness on grid100 (40 frames orbiting 56,100 bodies)
+printed `painted=bf55f6f89fd7978a` both before and after, over the same 276,227,800 triangles.
+
+The harness never shows the rebuild itself (`scene_builds=0` either way): its pointer orbit does
+not let the camera rest for `REFINE_STILL_MS`, so the refinement, and with it the rebuild, only
+happens in the app when a person's camera move ends.

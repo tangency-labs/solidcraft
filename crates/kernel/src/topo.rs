@@ -132,7 +132,7 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     let Some(e) = record.edges.get(edge) else { return vec![edge] };
     let faces = Faces::new(record, surface_tol(b));
     let keep = b.split_keep();
-    if !is_piece(&faces, e, &faces_of(e)) || (!keep.is_empty() && on_split_line(&edge_points(record, edge as u32), keep)) {
+    if !gathers(&faces, keep, edge, e) {
         return vec![edge];
     }
     let mut out = vec![edge];
@@ -144,7 +144,8 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
             if out.len() >= MAX_PIECES {
                 break;
             }
-            if let Some(next) = runs_on(&faces, keep, a, v)
+            let at_v = record.edges.iter().enumerate().filter(|(_, other)| other.vertices.contains(&v)).map(|(i, _)| i);
+            if let Some(next) = runs_on(&faces, keep, a, v, at_v)
                 && !out.contains(&next)
             {
                 out.push(next);
@@ -155,6 +156,64 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     out
 }
 
+/// The record vertices, sorted, where one piece of an edge runs on into the next as
+/// [`whole_edge`] joins them: inside the one edge the user sees, no corner of it, as where a
+/// ball's seam ends on a slot's arc (#18508). Picks, vertex markers and an edge's snap points
+/// leave them out ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads the
+/// record only; each vertex is asked about the edges that end on it.
+pub fn running_on_vertices(b: &Body) -> Vec<u32> {
+    let record = b.record();
+    let faces = Faces::new(record, surface_tol(b));
+    let keep = b.split_keep();
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); record.vertices.len()];
+    for (i, e) in record.edges.iter().enumerate() {
+        for v in e.vertices {
+            if let Some(edges) = at.get_mut(v as usize)
+                && !edges.contains(&i)
+            {
+                edges.push(i);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (v, edges) in (0u32..).zip(&at) {
+        let joins = |a: usize| {
+            record.edges.get(a).is_some_and(|e| gathers(&faces, keep, a, e)) && runs_on(&faces, keep, a, v, edges.iter().copied()).is_some()
+        };
+        if edges.len() >= 2 && edges.iter().any(|&a| joins(a)) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) are
+/// [`running_on_vertices`]: where a pick or a vertex marker finds no vertex, though two pieces
+/// of one edge end there. A display edge is the record's edge of its index, its polyline from
+/// start to end.
+#[derive(Clone, Debug, Default)]
+pub struct RunningOn(Vec<[bool; 2]>);
+
+impl RunningOn {
+    /// Body `b`'s.
+    pub fn of(b: &Body) -> Self {
+        let inside = running_on_vertices(b);
+        Self(b.record().edges.iter().map(|e| e.vertices.map(|v| inside.binary_search(&v).is_ok())).collect())
+    }
+
+    /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
+    /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
+    pub fn at(&self, edge: usize, end: usize) -> bool {
+        self.0.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
+    }
+}
+
+/// Does [`whole_edge`] gather edge `a` (`e`) with other pieces: a piece of a longer edge
+/// ([`is_piece`]), not on a line a face was split along on purpose?
+fn gathers(faces: &Faces, keep: &[Vec<Vec3>], a: usize, e: &Edge) -> bool {
+    is_piece(faces, e, &faces_of(e)) && (keep.is_empty() || !on_split_line(&edge_points(faces.record, a as u32), keep))
+}
+
 /// Can edge `e` (separating `fs`) be a piece of a longer edge: between two faces, not a seam?
 fn is_piece(faces: &Faces, e: &Edge, fs: &[usize]) -> bool {
     fs.len() == 2 && e.vertices[0] != e.vertices[1] && !is_seam(faces, e, fs)
@@ -162,12 +221,13 @@ fn is_piece(faces: &Faces, e: &Edge, fs: &[usize]) -> bool {
 
 /// The edge that edge `a` runs on into through its end vertex `v`, as [`whole_edge`] joins them.
 /// `keep` holds the lines faces were split along on purpose ([`Body::split_keep`]): an edge on
-/// one is authored, never a seam.
-fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32) -> Option<usize> {
+/// one is authored, never a seam. `at_v` holds the edges that end on `v` (more do no harm).
+fn runs_on(faces: &Faces, keep: &[Vec<Vec3>], a: usize, v: u32, at_v: impl IntoIterator<Item = usize>) -> Option<usize> {
     let record = faces.record;
     let fa = faces_of(record.edges.get(a)?);
     let mut next: Option<(usize, Vec<usize>)> = None;
-    for (i, other) in record.edges.iter().enumerate() {
+    for i in at_v {
+        let Some(other) = record.edges.get(i) else { continue };
         if i == a || !other.vertices.contains(&v) {
             continue;
         }
@@ -208,7 +268,7 @@ fn same_pair(faces: &Faces, a: &[usize], b: &[usize]) -> bool {
 /// The exact area of face `f` (SMLib's integration); infinite when the kernel cannot tell, so
 /// such a face is counted rather than dropped.
 fn face_area_exact(b: &Body, f: usize) -> f64 {
-    b.ops_body().and_then(|(ops, order)| ops.face_area(order, f, 1e-2).ok()).unwrap_or(f64::INFINITY)
+    b.ops_body().and_then(|form| form.0.face_area(&form.1, f, 1e-2).ok()).unwrap_or(f64::INFINITY)
 }
 
 /// The area of the polygon through face `f`'s record vertices: cheap, and a face whose corners
@@ -424,10 +484,25 @@ fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool)
     Some((a, *o, *r, !*convex))
 }
 
+/// The cylinder at an indexed face bounded by circular rims normal to its axis.
+pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
+    let Surf::Cylinder { o, a, r, convex } = surf_of(b.record(), face)? else { return None };
+    let axis = a.unit()?;
+    let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+    for rim in crate::face_edge_indices(b, face).into_iter().filter_map(|edge| crate::edge_circle(b, edge)) {
+        if axis.dot(rim.axis).abs() > 1.0 - 1e-9 {
+            let along = (rim.center - o).dot(axis);
+            start = start.min(along);
+            end = end.max(along);
+        }
+    }
+    (end > start).then_some(CylinderFace { axis_point: o, axis, radius: r, start, end, internal: !convex })
+}
+
 pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let size = b.size();
     let tol = (size * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::MeshTolerance::chord(tol)).ok()?;
+    let mesh = b.mesh(&crate::display_tolerance(size)).ok()?;
     // Each face's distance from the point (its nearest triangle).
     let mut near: HashMap<u32, f64> = HashMap::new();
     for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
@@ -444,20 +519,21 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     // nearest a point on a hole's wall can be one of the face round its rim (they share the
     // rim's points; in a thin plate the wall is a few long facets). Of the faces within that
     // tolerance of the nearest, the point lies on the one whose own surface it is nearest (a
-    // cylinder: within its extent).
+    // cylinder: within its extent; a planar face's triangles are already exact, so never score it
+    // against its unbounded infinite plane).
     let mut candidates: Vec<(u32, f64)> = near.into_iter().filter(|(_, d)| *d <= nearest + tol).collect();
     candidates.sort_by_key(|(f, _)| *f);
+    let eps = (size * 1e-12).max(1e-12);
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
     for (face, d) in candidates {
-        let (off, cyl) = match (faces.surf(face as usize), cylinder_of(&faces, face as usize)) {
-            (_, Some((axis, o, r, internal))) => {
+        let (off, cyl) = match cylinder_of(&faces, face as usize) {
+            Some((axis, o, r, internal)) => {
                 let c = CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) };
                 (d.min(c.off(p)), Some(c))
             }
-            (Some(Surf::Plane { n, d: k }), None) => (d.min((n.dot(p) - k).abs()), None),
-            _ => (d, None),
+            None => (d, None),
         };
-        if best.as_ref().is_none_or(|(bo, _)| off < *bo) {
+        if best.as_ref().is_none_or(|(bo, best_cyl)| off < *bo - eps || ((off - *bo).abs() <= eps && best_cyl.is_none() && cyl.is_some())) {
             best = Some((off, cyl));
         }
     }
@@ -471,6 +547,77 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
     let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
+}
+
+/// Face `face` of a body as a cone from exact B-rep topology: its apex (`axis_point`), unit axis
+/// into the cone (`axis`), extent along the axis (`start`, `end`), larger-end radius (`radius`),
+/// side (`internal`), and half-angle in radians. `None` when the face is not a cone, is a mesh
+/// body, has a degenerate angle, or has no boundary points.
+pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
+    if b.is_mesh() {
+        return None;
+    }
+    let record = b.record();
+    let Surf::Cone { v: apex, a, half: half_angle, convex } = surf_of(record, face)? else { return None };
+    if !(half_angle.is_finite() && half_angle > 1e-6 && half_angle < std::f64::consts::FRAC_PI_2 - 1e-6) {
+        return None;
+    }
+    let axis = a.unit()?;
+    let cos_h = half_angle.cos();
+    let tol = (b.size() * 1e-4).max(1e-3);
+    let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut note = |s: f64| {
+        if s.is_finite() {
+            start = start.min(s);
+            end = end.max(s);
+        }
+    };
+    for edge in crate::face_edge_indices(b, face) {
+        if let Some(ec) = crate::edge_circle(b, edge) {
+            let s = ec.center.dist(apex);
+            if (apex + axis * s).dist(ec.center) <= tol {
+                note(s);
+                continue;
+            }
+        }
+        if let Some(e) = record.edges.get(edge)
+            && let Ok(eval) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters())
+        {
+            let [t0, t1] = e.interval;
+            for k in 0..=4 {
+                let t = t0 + (t1 - t0) * (f64::from(k) / 4.0);
+                if let Some(p) = eval.point(t) {
+                    note(p.dist(apex) * cos_h);
+                }
+            }
+        }
+    }
+    if let Some(f) = record.faces.get(face) {
+        for lp in &f.loops {
+            match lp {
+                Loop::Vertex { vertex } => {
+                    if let Some(v) = record.vertices.get(*vertex as usize) {
+                        note(Vec3::from(v.point).dist(apex) * cos_h);
+                    }
+                }
+                Loop::Edges { edges } => {
+                    for u in edges {
+                        let Some(e) = record.edges.get(u.edge as usize) else { continue };
+                        for v in e.vertices {
+                            if let Some(v) = record.vertices.get(v as usize) {
+                                note(Vec3::from(v.point).dist(apex) * cos_h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !(start.is_finite() && end.is_finite() && end > 1e-9) {
+        return None;
+    }
+    let radius = end * half_angle.tan();
+    (radius.is_finite() && radius > 1e-9).then_some((CylinderFace { axis_point: apex, axis, radius, start, end, internal: !convex }, half_angle))
 }
 
 impl CylinderFace {
