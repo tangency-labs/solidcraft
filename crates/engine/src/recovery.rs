@@ -11,7 +11,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+// The browser has no `std::time` clock: on wasm it panics (Safari crashed on it).
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use solidcraft_doc::{Document, drawing};
@@ -389,7 +391,15 @@ pub fn prune_open_designs(dir: &Path) {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         if name.starts_with("open-designs-")
             && name.ends_with(".json")
-            && e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week)
+            && e.metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| {
+                    (std::time::UNIX_EPOCH + web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default())
+                        .duration_since(t)
+                        .ok()
+                })
+                .is_some_and(|age| age > week)
         {
             let _ = fs::remove_file(p);
         }

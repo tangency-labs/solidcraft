@@ -141,7 +141,7 @@ fn sequence_file() -> Option<PathBuf> {
 }
 
 fn unix_now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// The file name a download is kept under: made from the item's checked id, never the index's
@@ -235,7 +235,7 @@ pub(crate) fn still_checked(path: &Path, checked: &Seen) -> bool {
 pub(crate) fn download_dir() -> Result<PathBuf, Refusal> {
     use std::hash::{BuildHasher, Hasher};
     let base = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let mut last = String::new();
     for attempt in 0..16u32 {
         // RandomState's keys come from the operating system's random source.

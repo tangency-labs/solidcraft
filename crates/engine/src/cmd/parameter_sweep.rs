@@ -279,7 +279,7 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         SweepSummary { values: 0, ok: 0, slowest_ms: 0.0, failed: 0, joints_lost: 0, joints_flipped: 0, sketches_flipped: 0, sketches_failed: 0 };
     for value in values {
         let mut x = s.scratch();
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let changed = x.execute("parameters.change", &json!({"name": name, "expression": value}));
         let ms = (t0.elapsed().as_secs_f64() * 1e4).round() / 10.0;
         summary.slowest_ms = summary.slowest_ms.max(ms);

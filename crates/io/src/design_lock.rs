@@ -64,7 +64,7 @@ pub fn now_secs() -> u64 {
     if cfg!(target_arch = "wasm32") {
         return 0;
     }
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Who has a design open, as its lock file says.

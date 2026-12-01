@@ -222,7 +222,7 @@ pub enum PathHost {
     #[default]
     NotStarted,
     /// The worker's answer, and when it started: shader compilation can take minutes.
-    Preparing(std::sync::mpsc::Receiver<Result<ImageHost, String>>, std::time::Instant),
+    Preparing(std::sync::mpsc::Receiver<Result<ImageHost, String>>, web_time::Instant),
     Ready(ImageHost),
     Failed(String),
 }
@@ -250,7 +250,7 @@ impl PathHost {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(create)).unwrap_or_else(|_| Err(tr!("render.error_setup_panicked").into()));
             let _ = tx.send(result);
         }) {
-            Ok(_) => Self::Preparing(rx, std::time::Instant::now()),
+            Ok(_) => Self::Preparing(rx, web_time::Instant::now()),
             Err(e) => Self::failed(tr!("render.error_setup_worker", error = &e.to_string())),
         };
     }
@@ -319,7 +319,7 @@ fn mmss(d: std::time::Duration) -> String {
 
 /// The path tracer's setup as it goes: a progress bar estimated from the last setup on this
 /// adapter, else a spinner with the time so far. Drivers report no progress of their own.
-fn setup_progress(ui: &mut egui::Ui, app: &SolveApp, started: std::time::Instant) {
+fn setup_progress(ui: &mut egui::Ui, app: &SolveApp, started: web_time::Instant) {
     let elapsed = started.elapsed();
     let expected = app.render_workspace.setup_key.as_ref().and_then(|k| app.render_workspace.setup_seconds.get(k)).copied();
     ui.label(tr!(app, "render.gpu_path_preparing"));

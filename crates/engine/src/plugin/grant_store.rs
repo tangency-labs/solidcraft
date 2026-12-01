@@ -100,7 +100,7 @@ pub fn write(plugins: &Path, id: &str, grants: &Grants) -> Result<(), String> {
     let mut grants = grants.clone();
     grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
     let bytes = serde_json::to_vec_pretty(&grants).map_err(|e| e.to_string())?;
-    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
     let staging = dir.join(format!(".{id}-{}-{stamp}.tmp", std::process::id()));
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -133,7 +133,10 @@ pub fn delete(plugins: &Path, id: &str) -> Result<(), String> {
 /// coarse to tell that change from one made right after it.
 fn stamp(plugins: &Path) -> Option<SystemTime> {
     let changed = std::fs::metadata(folder(plugins)).and_then(|m| m.modified()).ok()?;
-    SystemTime::now().duration_since(changed).is_ok_and(|age| age > std::time::Duration::from_secs(2)).then_some(changed)
+    (std::time::UNIX_EPOCH + web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default())
+        .duration_since(changed)
+        .is_ok_and(|age| age > std::time::Duration::from_secs(2))
+        .then_some(changed)
 }
 
 /// What one host last read from or wrote to the store, so it can tell another program's changes

@@ -4,7 +4,8 @@ use serde_json::json;
 use solidcraft_engine::recovery::{self, Autosaver, Entry};
 use solidcraft_engine::{Result as EngineResult, Session};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -363,7 +364,7 @@ pub fn restore_after_crash(app: &mut SolveApp, runs: &[recovery::Run]) -> usize 
 }
 
 pub(crate) fn ago(secs: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(secs);
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(secs);
     ago_between(now, secs)
 }
 

@@ -362,7 +362,7 @@ impl Harness {
         // worked out (its estimate can end frames after the meshing), a view being drawn on a
         // worker, a window checking what its material does, or a picked drawing being read before
         // its placement window opens: wait for it (as a person would).
-        let began = std::time::Instant::now();
+        let began = web_time::Instant::now();
         while (!self.app.file_load.idle()
             || self.app.saving.is_some()
             || self.app.insert_read.is_some()

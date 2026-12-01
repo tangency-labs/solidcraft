@@ -1084,8 +1084,8 @@ fn bus_list(program: &str, limit: std::time::Duration) -> Bus {
         else {
             return Bus::Unknown;
         };
-        let end = std::time::Instant::now() + limit;
-        let left = || end.saturating_duration_since(std::time::Instant::now());
+        let end = web_time::Instant::now() + limit;
+        let left = || end.saturating_duration_since(web_time::Instant::now());
         // Read on another thread so a long list can't fill the pipe while this one waits, and hand
         // the text back over a channel so that waiting for it has the same deadline: a process
         // the program left running may keep the pipe open long after the program is gone.
@@ -1141,10 +1141,10 @@ fn has_bus_name(list: &str, prefix: &str) -> bool {
 /// which is a polling and read budget, not a wall-clock promise: its clock starts after the process
 /// is spawned, and killing and reaping it, and scheduling, take time of their own.
 pub fn wait_until(mut ready: impl FnMut(std::time::Duration) -> bool, limit: std::time::Duration, poll: std::time::Duration) -> bool {
-    let end = std::time::Instant::now() + limit;
+    let end = web_time::Instant::now() + limit;
     let mut first = true;
     loop {
-        let left = end.saturating_duration_since(std::time::Instant::now());
+        let left = end.saturating_duration_since(web_time::Instant::now());
         if !first && left.is_zero() {
             return false;
         }
@@ -1152,7 +1152,7 @@ pub fn wait_until(mut ready: impl FnMut(std::time::Duration) -> bool, limit: std
         if ready(left) {
             return true;
         }
-        std::thread::sleep(poll.min(end.saturating_duration_since(std::time::Instant::now())));
+        std::thread::sleep(poll.min(end.saturating_duration_since(web_time::Instant::now())));
     }
 }
 
@@ -1631,14 +1631,14 @@ mod tests {
             tick
         ));
         assert_eq!(asked, 3);
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert!(!wait_until(|_| false, std::time::Duration::from_millis(40), tick));
         assert!(started.elapsed() >= std::time::Duration::from_millis(40) && started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
     fn a_probe_that_says_yes_after_the_limit_is_accepted_and_the_wait_stays_bounded() {
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let mut asked = 0;
         let ok = wait_until(
             |_| {
@@ -1656,7 +1656,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         // A probe that began before the limit and says no, then is never followed by another.
         let mut asked = 0;
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert!(!wait_until(
             |_| {
                 asked += 1;
@@ -1707,7 +1707,7 @@ mod tests {
         let root = scratch("busctl");
         let fake = |name: &str, body: &str| fake_program(&root, name, body);
         let hang = fake("hang", "exec sleep 30");
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert_eq!(bus_list(&hang, std::time::Duration::from_millis(100)), Bus::Slow);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "cut off, not waited for");
         let answers = fake("answers", "echo ':1.5 1 x'; echo 'com.prusa3d.prusaslicer.BroadcastListener.ab 2 y'");
@@ -1716,7 +1716,7 @@ mod tests {
         assert_eq!(bus_list(&fake("fails", "exit 1"), std::time::Duration::from_secs(5)), Bus::Unknown);
         // It exits at once but leaves a process running that keeps its output open.
         let lingers = fake("lingers", "echo ':1.5 1 x'; sleep 5 &\nexit 0");
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert_eq!(bus_list(&lingers, std::time::Duration::from_millis(200)), Bus::Slow);
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
         assert_eq!(bus_list(&root.join("missing").to_string_lossy(), std::time::Duration::from_secs(1)), Bus::Unknown);
@@ -1822,13 +1822,13 @@ mod tests {
         // Hangs: not ready, the wait keeps going to its limit and then times out (does not send).
         let hang = fake("hang", "exec sleep 30");
         assert_eq!(launcher.ready_via(&hang, std::time::Duration::from_millis(50)), Some(false));
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert!(!wait_for_ready_via(&launcher, &hang, limit, poll));
         assert!(started.elapsed() >= limit && started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         // Missing: it can't be told, so no waiting.
         let missing = root.join("missing").to_string_lossy().into_owned();
         assert_eq!(launcher.ready_via(&missing, limit), None);
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert!(wait_for_ready_via(&launcher, &missing, limit, poll));
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         // Answers "not up" once, then fails: the wait stops and sends.

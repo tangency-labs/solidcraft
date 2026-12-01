@@ -352,13 +352,20 @@ mod web {
         static DESIGN_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    /// A key event's `key`, or nothing when the browser gives none: Safari on an iPad sends some
+    /// key events without one, and web-sys's `KeyboardEvent::key` then throws in the middle of
+    /// the listener.
+    fn key_of(e: &web_sys::KeyboardEvent) -> String {
+        js_sys::Reflect::get(e, &"key".into()).ok().and_then(|key| key.as_string()).unwrap_or_default()
+    }
+
     /// Ctrl+W (⌘W) closes the design shown, as on the desktop; on the start page it is left to
     /// the browser, which closes the tab (#5366). Browsers that keep Ctrl+W to themselves still
     /// close the tab, after asking when a design is unsaved ([`ask_before_unload`]).
     fn keep_ctrl_w_for_the_design(window: &web_sys::Window) {
         let on_key = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
             let command = e.ctrl_key() || e.meta_key();
-            if crate::closes_design(&e.key(), command, e.shift_key(), e.alt_key(), DESIGN_SHOWN.with(std::cell::Cell::get)) {
+            if crate::closes_design(&key_of(&e), command, e.shift_key(), e.alt_key(), DESIGN_SHOWN.with(std::cell::Cell::get)) {
                 e.prevent_default();
             }
         });
@@ -461,7 +468,7 @@ mod web {
     /// the canvas, before eframe sees them; the browser then acts on them as usual.
     fn leave_tab_switching_to_browser(window: &web_sys::Window) {
         let on_key = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(|e: web_sys::KeyboardEvent| {
-            if crate::browser_switches_tabs(&e.key(), e.ctrl_key()) {
+            if crate::browser_switches_tabs(&key_of(&e), e.ctrl_key()) {
                 e.stop_propagation();
             }
         });

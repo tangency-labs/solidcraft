@@ -17,7 +17,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 
 fn temp_beside(path: &Path, tag: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let nanos = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     path.with_file_name(format!(".{name}.{tag}.{}.{nanos}.tmp", std::process::id()))
 }
 
@@ -396,7 +396,14 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>) -> s
 /// Temporary files of saves that crashed part way (a minute old or more) go.
 fn remove_old_temps(path: &Path) {
     for t in temps_beside(path) {
-        if fs::symlink_metadata(&t).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() >= 60) {
+        if fs::symlink_metadata(&t)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| {
+                (std::time::UNIX_EPOCH + web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default()).duration_since(m).ok()
+            })
+            .is_some_and(|age| age.as_secs() >= 60)
+        {
             let _ = fs::remove_file(t);
         }
     }
@@ -854,7 +861,7 @@ mod tests {
 
     /// A new, empty folder of its own for one test (nothing in it is removed).
     fn fresh_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nanos = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let d = std::env::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
@@ -970,7 +977,7 @@ mod tests {
         let Some(file) = std::env::var_os("SOLIDCRAFT_SAVE_BENCH_FILE") else { return };
         let bytes = fs::read(file).unwrap();
         let base = std::env::var_os("SOLIDCRAFT_SAVE_BENCH_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nanos = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let d = base.join(format!("save-bench-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         let p = d.join("design.solidcraft");

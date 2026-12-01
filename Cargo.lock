@@ -6228,6 +6228,7 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -6470,6 +6471,7 @@ dependencies = [
  "tiny-skia",
  "trash",
  "unicode-normalization",
+ "web-time",
  "zip",
 ]
 

@@ -202,7 +202,13 @@ impl ClientToken {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|t| (self.app.utc)(t.as_secs()))
             .unwrap_or_else(|| "at an unknown time".into());
-        let age = src.modified.and_then(|t| t.elapsed().ok()).map(|d| format!(" ({} s ago)", d.as_secs())).unwrap_or_default();
+        let age = src
+            .modified
+            .and_then(|t| {
+                (std::time::UNIX_EPOCH + web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default()).duration_since(t).ok()
+            })
+            .map(|d| format!(" ({} s ago)", d.as_secs()))
+            .unwrap_or_default();
         let path = src.path.display();
         let name = self.app.name;
         match src.writer.filter(|(pid, start)| writer_exited(*pid, *start)) {

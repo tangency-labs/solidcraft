@@ -33,6 +33,8 @@ solidcraft-profile = { workspace = true }
 solidcraft-sketch = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# The clock: `std::time` has none in the browser (wasm panics on it).
+web-time = { workspace = true }
 zip = { workspace = true }
 quick-xml = { workspace = true }
 gltf = { workspace = true }

@@ -43,7 +43,7 @@ pub fn put(dir: &Path, report: &Outgoing) -> Result<PathBuf, String> {
     if queued_bytes(dir).saturating_add(size) > MAX_QUEUED_BYTES {
         return Err(format!("the reports waiting to be sent already take {} MB.", MAX_QUEUED_BYTES >> 20));
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let mut n = 0u32;
     let folder = loop {
         let f = dir.join(format!("{stamp}-{n}"));

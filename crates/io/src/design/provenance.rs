@@ -887,7 +887,7 @@ fn verify_openpgp(key: &[u8], signature: &[u8], message: &[u8]) -> std::result::
 /// good any more. Neither was read before: a signature made by a key that had expired, or
 /// that had been revoked, was still reported as valid.
 fn check_key_state(key: &SignedPublicKey) -> std::result::Result<(), String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
     // The primary key's revocation: the parser puts the revocation signatures (the 0x20
     // ones) there and nothing else.
     if !key.details.revocation_signatures.is_empty() {
@@ -1037,7 +1037,7 @@ mod tests {
         fn renewed_public(&self) -> Vec<u8> {
             let mut public_key = self.key.to_public_key();
             let id = public_key.details.users[0].id.clone();
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
             let older = self.self_certification(&id, now - 30 * 86_400, 86_400);
             let newer = self.self_certification(&id, now, 3_650 * 86_400);
             public_key.details.users[0].signatures = vec![older, newer];
@@ -1050,7 +1050,7 @@ mod tests {
         fn expired_public(&self) -> Vec<u8> {
             let mut public_key = self.key.to_public_key();
             let id = public_key.details.users[0].id.clone();
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
             public_key.details.users[0].signatures = vec![self.self_certification(&id, now - 30 * 86_400, 86_400)];
             PgpSerialize::to_bytes(&public_key).unwrap()
         }

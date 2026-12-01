@@ -6,7 +6,8 @@
 //! Without a renderer, a picture is an error and a save simply has no thumbnail.
 
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use solidcraft_viewport::{Camera, Rgb, Scene};
 
