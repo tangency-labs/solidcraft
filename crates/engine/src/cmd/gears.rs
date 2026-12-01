@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::SpurGear;
+use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::CurveKind;
 
 use super::CommandSpec;
