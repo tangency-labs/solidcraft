@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{Clearance, ClearanceParams};
 use crate::Session;
@@ -13,7 +14,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ClearanceParams>(),
-        &["against", "bodies", "clearance", "envelopes", "min_volume", "nearest", "skip_within", "tolerance"],
+        &["against", "bodies", "clearance", "envelopes", "ignore_thread_engagement", "min_volume", "nearest", "pairs", "skip_within", "tolerance"],
     );
 }
 
@@ -23,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
 fn strict_keeps_todays_errors() {
     assert_strict_keeps_todays_errors(&[
         ("inspect.clearance", json!({"envelopes": "yes"})),
+        ("inspect.clearance", json!({"ignore_thread_engagement": "yes"})),
         ("inspect.clearance", json!({"min_volume": -1})),
         ("inspect.clearance", json!({"min_volume": "x"})),
         ("inspect.clearance", json!({"min_volume": 2e9})),
@@ -76,6 +78,7 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
     let reply = Clearance {
         overlaps: Vec::new(),
         near: Vec::new(),
+        thread_engagements: Vec::new(),
         nearest: Default::default(),
         unchecked: vec![
             Unchecked { a: "A".into(), b: Some("B".into()), reason: "relate".into(), distance_mm: Some(0.0), exact: None },
@@ -87,8 +90,10 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
         pairs_checked: 2,
         pairs_reused: 0,
         pairs_pruned: 0,
+        pairs_tested: 0,
         truncated: false,
         ms: 1.0,
+        elapsed_ms: 1.0,
         param_warnings: Vec::new(),
     };
     let v = serde_json::to_value(&reply).unwrap();

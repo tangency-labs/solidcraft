@@ -13,6 +13,7 @@ pub mod curves;
 pub mod develop;
 pub mod dxf;
 pub mod hatch;
+pub mod held_kernel;
 pub mod mesh;
 pub mod planar;
 pub mod points;
@@ -223,5 +224,9 @@ mod tests {
         assert_eq!(loft_regions(&regions).unwrap().record(), crate::build::loft_regions(&regions).unwrap().record());
         let apex = Vec3::new(0.0, 0.0, 6.0);
         assert_eq!(loft_to_point(&pl, &sq(2.0), apex).unwrap().record(), crate::helix::loft_to_point(&pl, &sq(2.0), apex).unwrap().record());
+        assert_eq!(
+            loft_to_point_tangent(&pl, &sq(2.0), apex).unwrap().record(),
+            crate::helix::loft_to_point_tangent(&pl, &sq(2.0), apex).unwrap().record()
+        );
     }
 }

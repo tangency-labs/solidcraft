@@ -1,8 +1,9 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::{EngineError, Sel, Session};
@@ -3665,6 +3666,44 @@ fn remove_history_keeps_step_fallback_when_body_fails_smlib_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn remove_history_does_not_replace_import_in_place_when_intermediate_feature_reads_its_topology() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-rm-hist-midref-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("box.step");
+    let box_body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let step_text = solidcraft_kernel::step_export(&[&box_body], "box").unwrap();
+    std::fs::write(&step_path, step_text).unwrap();
+
+    let mut s = Session::default();
+    let ins = run(&mut s, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let import_id = ins["feature"].as_u64().unwrap();
+    let import_name = ins["name"].as_str().unwrap().to_string();
+    let comp_id = ins["component"].as_u64().unwrap();
+    let import_body = ins["created_bodies"][0].as_str().unwrap().to_string();
+    run(&mut s, "component.break_link", json!({"component": comp_id}));
+
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 20, 0], "body_name": "Other"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Other"], "about": {"edge": [10, 5, 10], "body": import_body}, "axis": [0, 1, 0], "angle": 90}));
+    assert!(s.doc.features.iter().any(|f| serde_json::to_value(f).unwrap().to_string().contains(&format!("F{import_id}:"))));
+    let other_before = s.model.state().body("Other").unwrap().measure().unwrap();
+
+    run(&mut s, "solid.move", json!({"bodies": [import_body.clone()], "translate": [50, 0, 0]}));
+    let import_before = body_shape(&s, &import_body);
+
+    let out = run(&mut s, "body.remove_history", json!({"body": import_body}));
+    assert_ne!(out["feature"], import_id, "{out}");
+    assert_eq!(out["kept"], json!([import_name]), "import must stay fixed when an intermediate feature reads its edge: {out}");
+    assert!(out["remove"].is_string(), "{out}");
+    same_body_shape(import_before, body_shape(&s, &import_body));
+    let other_after = s.model.state().body("Other").unwrap().measure().unwrap();
+    assert!((other_after.centroid.x - other_before.centroid.x).abs() < 1e-5);
+    assert!((other_after.centroid.y - other_before.centroid.y).abs() < 1e-5);
+    assert!((other_after.centroid.z - other_before.centroid.z).abs() < 1e-5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A design file holds at most `MAX_FEATURES` timeline folders, so `timeline.group` stops there
 /// instead of making a design that saves and does not open again.
 #[test]
@@ -4028,4 +4067,142 @@ fn repeated_dependents_checks_do_not_pin_superseded_timelines_before_delete() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - 32_000.0).abs() < 1e-3, "expected 32000 mm3 after deleting BossB, got {volume}");
+}
+
+/// `direction: null` on a hole (#24113) clears an explicit direction: the hole drills along its
+/// face's normal again, in one undoable step.
+#[test]
+fn a_null_hole_direction_goes_back_to_the_faces_normal_in_one_undoable_step() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+    );
+    let first = |s: &mut Session| run(s, "inspect.holes", json!({}))["holes"][0].clone();
+    let leaning = first(&mut s);
+    assert_eq!(leaning["off_normal"], true, "{leaning}");
+    assert!((leaning["normal_deviation_deg"].as_f64().unwrap() - 15.0).abs() < 0.01, "{leaning}");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Tilted", "set": {"direction": null}}));
+    let square = first(&mut s);
+    assert_eq!(square["off_normal"], false, "{square}");
+    assert!(square["normal_deviation_deg"].as_f64().unwrap() < 1e-3, "{square}");
+    assert_eq!(square["axis"], json!([0.0, 0.0, -1.0]), "{square}");
+    // The feature keeps the face's direction as numbers, so a saved design reads it back.
+    let feature = s.doc.find_feature("Tilted").unwrap();
+    let solidcraft_doc::FeatureKind::Hole { direction, .. } = &feature.kind else { panic!("{feature:?}") };
+    let d = solidcraft_doc::literal_dir(direction).unwrap();
+    assert!(d.x.abs() < 1e-9 && d.y.abs() < 1e-9 && (d.z + 1.0).abs() < 1e-9, "{d:?}");
+
+    // One undo brings the lean back, and redo clears it again.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(first(&mut s)["off_normal"], true);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(first(&mut s)["off_normal"], false);
+}
+
+/// A hole at sketch points has no face direction to go back to: `direction: null` is refused.
+#[test]
+fn a_null_direction_on_a_hole_at_sketch_points_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 6, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 6, "name": "HolePts"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "HolePts", "diameter": 3, "name": "Pts"}));
+    let e = s.execute("timeline.edit", &json!({"feature": "Pts", "set": {"direction": null}})).unwrap_err().to_string();
+    assert!(e.contains("sketch points"), "{e}");
+}
+
+/// How many features an action computed: what its reply says it rebuilt (an edit is computed on
+/// a copy of the session, whose results the session then takes), else what the session's model
+/// computed while it ran. A result reused, taken from the cache or made by applying what a
+/// feature changed before to the model as it is now is not computed.
+/// (An undo may put back a model of the step it returns to, with its own running count: then the
+/// last evaluation's count is the one read.)
+fn computed_by(s: &mut Session, id: &str, params: Value) -> usize {
+    let before = s.model.recomputed;
+    s.evaluations = 0;
+    let reply = run(s, id, params);
+    let evaluated = if s.evaluations > 0 { s.model.last_recomputed } else { 0 };
+    let session = s.model.recomputed.saturating_sub(before).max(evaluated);
+    reply.get("recomputed").and_then(Value::as_u64).map_or(session, |n| usize::try_from(n).unwrap())
+}
+
+/// The owner's question: does a change build again what is already built? An S-curve wall, its
+/// long top edges filleted, a plate joined under it and ten small features after: each action
+/// computes only the features it changed and those after them, starting from the results before
+/// them, and the rest (undo, redo, the history marker, unsuppressing, picking, measuring,
+/// renaming, a colour, saving and opening with the model) compute nothing.
+#[test]
+fn each_action_computes_only_the_features_it_changes() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SCurve"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 15], [40, 0], [60, -15], [80, 0]], "ids": ["s1"]}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "6 mm", "chain": true}));
+    let offset = offset["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.line", json!({"points": ["s1.start", format!("{offset}.start")]}));
+    run(&mut s, "sketch.line", json!({"points": [format!("{offset}.end"), "s1.end"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let step = computed_by;
+    step(&mut s, "solid.extrude", json!({"sketch": "SCurve", "distance": 20, "name": "Wall"}));
+    // The middle of the spline's top edge, and of its offset's (6 mm over the crest at x = 20).
+    let mut add = vec![("solid.fillet", json!({"edges": [[20, 15, 20], [20, 21, 20]], "radius": 2, "name": "Round"}))];
+    add.push(("solid.box", json!({"corner": [-10, -30, -10], "length": 100, "width": 60, "height": 10, "operation": "join", "name": "Base"})));
+    for (i, [x, y]) in [[-5, -25], [85, -25], [-5, 25], [85, 25]].into_iter().enumerate() {
+        add.push(("solid.hole", json!({"position": [x, y, 0], "direction": [0, 0, -1], "diameter": 4, "depth": 6, "name": format!("H{}", i + 1)})));
+    }
+    for (i, (corner, l, w)) in [([20, -28, -3], 10, 4), ([50, 24, -3], 10, 4), ([86, -5, -3], 3, 10)].into_iter().enumerate() {
+        add.push(("solid.box", json!({"corner": corner, "length": l, "width": w, "height": 3, "operation": "cut", "name": format!("P{}", i + 1)})));
+    }
+    for (i, edge) in [[40, -30, -10], [40, 30, -10], [-10, 0, -10]].into_iter().enumerate() {
+        add.push(("solid.chamfer", json!({"edges": [edge], "distance": 1, "name": format!("C{}", i + 1)})));
+    }
+    add.push(("solid.hole", json!({"position": [40, -20, 0], "direction": [0, 0, -1], "diameter": 3, "depth": 4, "name": "H5"})));
+    // (a) Each feature added at the end is the only one computed.
+    for (id, params) in add {
+        let name = params["name"].as_str().unwrap().to_string();
+        assert_eq!(step(&mut s, id, params), 1, "adding {name}");
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().find(|r| r.error.is_some()));
+    let after = |s: &Session, from: &str| s.doc.features.iter().skip_while(|f| f.name != from).count();
+    let (from_h2, from_base) = (after(&s, "H2"), after(&s, "Base"));
+    assert_eq!((from_h2, from_base), (10, 12));
+    // (b) The last feature edited: only it.
+    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H5", "set": {"diameter": "3.5"}})), 1);
+    // (c) A feature in the middle: it and those after it, from the fillet's result as it was.
+    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "H2", "set": {"diameter": "5"}})), from_h2);
+    assert_eq!(step(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "12"}})), from_base);
+    // (d) Undo and redo take the results back.
+    assert_eq!(step(&mut s, "edit.undo", json!({})), 0);
+    assert_eq!(step(&mut s, "edit.redo", json!({})), 0);
+    assert_eq!(step(&mut s, "edit.undo", json!({})), 0);
+    // (e) The history marker back and forward.
+    assert_eq!(step(&mut s, "timeline.roll_to", json!({"feature": "Base"})), 0);
+    assert_eq!(step(&mut s, "timeline.roll_to", json!({"position": "end"})), 0);
+    // (f) Suppressing builds what came after it without it; unsuppressing takes the results back.
+    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": true})), from_h2 - 1);
+    assert_eq!(step(&mut s, "timeline.suppress", json!({"feature": "H2", "suppressed": false})), 0);
+    // (h) Picking, hovering and measuring; (i) a rename and a colour.
+    let body = s.model.state().bodies[0].name.clone();
+    for (id, params) in [
+        ("select.set", json!({"items": [{"type": "edge", "body": body, "point": [40, -30, -10]}]})),
+        ("view.pick", json!({"rays": [{"origin": [40, -20, 50], "dir": [0, 0, -1]}]})),
+        ("inspect.measure", json!({})),
+        ("timeline.rename", json!({"feature": "Round", "name": "Big round"})),
+        ("appearance.assign", json!({"bodies": [body], "color": "#ff0000"})),
+    ] {
+        assert_eq!(step(&mut s, id, params.clone()), 0, "{id} {params}");
+    }
+    // (g) Saved with its model and opened again: nothing is evaluated.
+    let path = std::env::temp_dir().join(format!("solidcraft-each-action-{}.sc", std::process::id()));
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(reopened.model.last_recomputed, 0, "taken from the file, not evaluated");
+    let hole = json!({"position": [60, -20, 0], "direction": [0, 0, -1], "diameter": 3, "depth": 4, "name": "H6"});
+    assert_eq!(step(&mut reopened, "solid.hole", hole), 1, "a feature added after opening is the only one computed");
 }

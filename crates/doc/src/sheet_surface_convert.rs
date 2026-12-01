@@ -1206,7 +1206,8 @@ enum Reading {
 /// side, the side of the face at `face` or else of its largest face. A body that is no sheet of
 /// one thickness is refused, naming the thicknesses found.
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
-    match read_surfaces(mb, None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
+    let plain = crate::sheet_plain_threads::plain_threads(mb);
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1252,7 +1253,7 @@ fn read_surfaces(
     if b.is_mesh() {
         return err("a mesh body has no faces to convert: make it a solid first");
     }
-    let q = Query::new(b.record());
+    let q = Query::of(b);
     let size = b.size();
     if !(size.is_finite() && size > 0.0) {
         return err("the body has no size");
@@ -3292,7 +3293,7 @@ pub fn bend_edge_names(st: &crate::ModelState, body: &str, pts: &[Vec3]) -> Vec<
     if b.body.is_mesh() {
         return vec![String::new(); pts.len()];
     }
-    let q = Query::new(b.body.record());
+    let q = Query::of(&b.body);
     let size = b.body.size();
     let (near, sag) = ((size * 2e-3).max(1e-3), (size * 1e-4).max(1e-4));
     let edges = q.record().edges.len();
@@ -5101,7 +5102,7 @@ impl SurfaceSheet {
             // Past the opening face by a hair, as `recessed` does, so no face of the tool lies on
             // the sheet's; above the face the tool stays at `outer_radius` (a cylinder, #5041) so
             // it cuts nothing beside the rim.
-            let margin = t * 1e-3 + 2.0 * body.record().tolerance;
+            let margin = t * 1e-3 + 2.0 * body.tolerance();
             // When the cone meets a through-hole or exits the far face, run it a little past its
             // inner rim into air so the cone crosses the bore or exits the sheet cleanly rather
             // than ending on an existing edge. Stop at `depth` when a flat floor sits there.
@@ -5226,7 +5227,7 @@ impl SurfaceSheet {
             // made at the kernel's (2e-5), no larger. A sheet's body is held to a millionth of
             // its size (1.02e-3 for a 1000 x 200 plate), past a thousandth of a 1 mm thickness
             // (#20769).
-            let margin = t * 1e-3 + 2.0 * body.record().tolerance;
+            let margin = t * 1e-3 + 2.0 * body.tolerance();
             let frame = frames.get(r.panel).copied().flatten().ok_or_else(|| DocError::Invalid("a recessed panel has no place".into()))?;
             let plane = Plane::new(frame.shift, frame.x, frame.y).ok_or_else(|| DocError::Invalid("a recessed panel has no plane".into()))?;
             let (from, to) = if r.far { (t - r.depth, t + margin) } else { (-margin, r.depth) };

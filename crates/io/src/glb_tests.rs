@@ -20,6 +20,7 @@ fn model(body_count: usize) -> (Document, Model) {
                 height: "30".into(),
                 operation: Operation::NewBody,
                 centred: false,
+                turn: None,
             },
             None,
         )
@@ -678,6 +679,7 @@ fn assembly() -> (Document, Model, ModelState) {
                     height: "30".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )
@@ -1129,6 +1131,7 @@ fn parallel_glb_export_matches_serial_byte_for_byte() {
                     height: "18".into(),
                     operation: Operation::NewBody,
                     centred: false,
+                    turn: None,
                 },
                 None,
             )

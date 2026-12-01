@@ -24,7 +24,9 @@ use crate::heal::stitch::bounds;
 use crate::kernel::Kernel;
 use crate::math::{Point3, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
-use crate::query::curve_surface_gap::{curve_face_gap_bound_within, point_face_gap_bound};
+use crate::query::curve_surface_gap::{
+    curve_face_gap_bound_within, line_evaluation_slack, point_face_gap_bound,
+};
 use crate::topology::brep::validation::{
     edge_tube_reaches_trimmed, vertex_ball_reaches, GROWTH_PAST_RATIO,
 };
@@ -82,6 +84,11 @@ pub enum GapRefusal {
     ExceedsMaxGap {
         /// Certified gap bound, mm.
         gap: f64,
+        /// Caller limit, mm.
+        max_gap: f64,
+    },
+    /// Gap could not be certified within caller's repair limit (`max_gap`).
+    NotCertifiedWithinMaxGap {
         /// Caller limit, mm.
         max_gap: f64,
     },
@@ -278,6 +285,39 @@ fn vertex_gaps_and_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<(f64, V
     Ok((worst, ends))
 }
 
+fn probe_edge_tube_reaches_trimmed(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    b.with_rollback_untouched(|probe| edge_tube_reaches_trimmed(k, probe, e), |_| false)
+}
+
+fn probe_vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    b.with_rollback_untouched(|probe| vertex_ball_reaches(k, probe, v), |_| false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recenter_move_passes(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    target: Point3,
+    old_worst: f64,
+    old_trim: f64,
+    cur_tol: f64,
+    max_gap: f64,
+) -> Result<bool> {
+    reset_vertex_gap_caches(b, v)?;
+    let (new_worst, _) = vertex_gaps_and_ends(k, b, v)?;
+    let Some(new_trim) = max_trim_end_distance(k, b, v, target)? else {
+        return Ok(false);
+    };
+    if !(new_worst < old_worst
+        && new_trim <= max_gap
+        && new_trim <= old_trim.max(old_worst).max(cur_tol))
+    {
+        return Ok(false);
+    }
+    Ok(!probe_vertex_ball_reaches(k, b, v)?)
+}
+
 fn try_recenter_vertex(k: &Kernel, b: &mut Brep, v: VertexId, max_gap: f64) -> Result<Option<f64>> {
     let cur_tol = b.vertex(v)?.tolerance;
     let (old_worst, ends) = vertex_gaps_and_ends(k, b, v)?;
@@ -305,17 +345,7 @@ fn try_recenter_vertex(k: &Kernel, b: &mut Brep, v: VertexId, max_gap: f64) -> R
         return Ok(None);
     };
     b.vertex_mut(v)?.point = target;
-    let mut evaluate_moved = || -> Result<bool> {
-        reset_vertex_gap_caches(b, v)?;
-        let (new_worst, _) = vertex_gaps_and_ends(k, b, v)?;
-        let Some(new_trim) = max_trim_end_distance(k, b, v, target)? else {
-            return Ok(false);
-        };
-        Ok(new_worst < old_worst
-            && new_trim <= max_gap
-            && new_trim <= old_trim.max(old_worst).max(cur_tol))
-    };
-    match evaluate_moved() {
+    match recenter_move_passes(k, b, v, target, old_worst, old_trim, cur_tol, max_gap) {
         Ok(true) => Ok(Some(move_dist)),
         Ok(false) => {
             b.vertex_mut(v)?.point = old_point;
@@ -408,27 +438,56 @@ fn try_heal_edge(
         refused_edges.push((e, GapRefusal::MissingGeometry));
         return Ok(());
     }
+    let line_slack = match curve.kind() {
+        CurveKind::Line(l) => match line_evaluation_slack(l, false) {
+            Some(s) if s.is_finite() && s >= 0.0 => s,
+            _ => {
+                refused_edges.push((e, GapRefusal::UncertifiedCurve));
+                return Ok(());
+            }
+        },
+        _ => 0.0,
+    };
+    if line_slack > max_gap {
+        refused_edges.push((e, GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+        return Ok(());
+    }
+    let net_over = (Ivl::from(max_gap) - Ivl::from(line_slack)).lo.max(0.0);
+
     let floor = (b.tolerance() * 1.0e-3).max(1.0e-12);
     let mut certified_max = 0.0_f64;
     for f in faces {
         k.check_cancelled(OP)?;
         let Some(bound) =
-            curve_face_gap_bound_within(k, b, f, bs.as_ref(), range, floor, [cur_tol, max_gap])?
+            curve_face_gap_bound_within(k, b, f, bs.as_ref(), range, floor, [cur_tol, net_over])?
         else {
             refused_edges.push((e, GapRefusal::UncertifiedSurface));
             return Ok(());
         };
-        if !bound.is_finite() || bound > max_gap {
+        if !bound.is_finite() {
+            refused_edges.push((e, GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+            return Ok(());
+        }
+        let total = if line_slack > 0.0 {
+            (Ivl::from(bound) + Ivl::from(line_slack)).hi
+        } else {
+            bound
+        };
+        if !total.is_finite() {
+            refused_edges.push((e, GapRefusal::NotCertifiedWithinMaxGap { max_gap }));
+            return Ok(());
+        }
+        if total > max_gap {
             refused_edges.push((
                 e,
                 GapRefusal::ExceedsMaxGap {
-                    gap: bound,
+                    gap: total,
                     max_gap,
                 },
             ));
             return Ok(());
         }
-        certified_max = certified_max.max(bound);
+        certified_max = certified_max.max(total);
     }
 
     let bumped = bump_ulps(certified_max, GUARD_ULPS);
@@ -516,17 +575,29 @@ fn try_heal_edge(
         Ok(())
     };
 
-    let clearance = (|| -> Result<Option<GapRefusal>> {
-        if edge_tube_reaches_trimmed(k, b, e)? {
-            return Ok(Some(GapRefusal::TubeReachesOtherTopology));
-        }
-        for &(v, old_v) in &end_verts {
-            if b.vertex(v)?.tolerance > old_v && vertex_ball_reaches(k, b, v)? {
-                return Ok(Some(GapRefusal::BallReachesOtherTopology));
+    let clearance: Result<Option<GapRefusal>> = match probe_edge_tube_reaches_trimmed(k, b, e) {
+        Ok(true) => Ok(Some(GapRefusal::TubeReachesOtherTopology)),
+        Ok(false) => {
+            let mut res = Ok(None);
+            for &(v, old_v) in &end_verts {
+                if b.vertex(v).is_ok_and(|vr| vr.tolerance > old_v) {
+                    match probe_vertex_ball_reaches(k, b, v) {
+                        Ok(true) => {
+                            res = Ok(Some(GapRefusal::BallReachesOtherTopology));
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                }
             }
+            res
         }
-        Ok(None)
-    })();
+        Err(e) => Err(e),
+    };
 
     match clearance {
         Ok(None) => {
@@ -699,7 +770,7 @@ fn try_heal_vertex(
     }
 
     b.vertex_mut(v)?.tolerance = new_v_tol;
-    match vertex_ball_reaches(k, b, v) {
+    match probe_vertex_ball_reaches(k, b, v) {
         Ok(false) => {
             record_vertex_growth(grown_vertices, initial_v_tols, v, new_v_tol, certified_max);
             Ok(())
@@ -729,7 +800,7 @@ fn try_heal_vertex(
 ///
 /// [`SolidError::InvalidInput`] for non-positive or non-finite `max_gap`, dangling topology, or
 /// kernel cancellation / out-of-fuel / unported errors.
-pub fn heal_bad_gaps(k: &mut Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHealed> {
+pub fn heal_bad_gaps(k: &Kernel, b: &mut Brep, max_gap: f64) -> Result<BadGapHealed> {
     if !(max_gap.is_finite() && max_gap > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -855,7 +926,7 @@ mod tests {
         let before = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert!(!before.is_valid(), "expected Bad Gap failures before heal");
 
-        let healed = heal_bad_gaps(&mut k, &mut b, 0.2).unwrap();
+        let healed = heal_bad_gaps(&k, &mut b, 0.2).unwrap();
         assert!(!healed.moved_vertices.is_empty());
         assert!(!healed.grown_edges.is_empty());
 

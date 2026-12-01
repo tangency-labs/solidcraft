@@ -524,6 +524,16 @@ it, a third curve joined there) holds a 3D point that stays at the corner on bot
 takes no other 3D curve, and Chamfer takes none. Scripts call `sketch.fillet` with the two lines
 as `a` and `b`.
 
+**3D Blend Curve**, in the same menu, joins an end of one 3D curve to an end of another with a
+smooth curve that is tangent to both. Click near an end of the first curve, then near an end of
+the second; the curve the second click would make shows before you click. The ends can belong
+to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
+sketch. The result is a 3D control point spline of four control points, joined to both ends, so
+it follows an end that moves. It keeps the shape it was made with: after you change the direction
+of one of the curves or move an end the blend is joined to, delete the blend and make it again.
+Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
+`.start` or `.end`, such as `w1.end`.
+
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.
 For example, choose **Offset Plane**, select its base plane, then select a spline point in

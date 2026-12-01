@@ -2,7 +2,8 @@
 
 use std::f64::consts::PI;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -1288,6 +1289,31 @@ fn extrude_from_a_split_face_whose_new_letter_covers_its_point_starts_at_the_sam
     assert!((top - 13.0).abs() < 1e-6, "the post ends at {top}");
 }
 
+/// An extrude up to a piece of a face that only its number told from another piece (two cuts
+/// across a disc's top leave two quarters that the same faces bound, `top#2#1` and `top#2#2`)
+/// still ends at that face's level once an edit leaves the face whole again: the face of that
+/// stem its saved point lies on.
+#[test]
+fn extrude_to_a_numbered_piece_of_a_face_made_whole_again_ends_at_its_level() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [0, 0, 0], "body_name": "Disc"}));
+    let cut = |axis: [f64; 3], base: [Value; 3], radius: f64, height: f64| json!({"radius": radius, "height": height, "base": base, "axis": axis, "operation": "cut", "targets": ["Disc"]});
+    run(&mut s, "solid.cylinder", cut([1., 0., 0.], [json!(-12), json!(0), json!("h")], 2., 24.));
+    run(&mut s, "solid.cylinder", cut([0., 1., 0.], [json!(0), json!(0), json!("h")], 1.5, 12.));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"to": [5, 5, 10], "body_name": "Post", "name": "Post"}));
+    let to = s.doc.find_feature("Post").and_then(|f| f.face_names.first().cloned()).unwrap_or_default();
+    assert!(to.ends_with("#2"), "the To face is a numbered piece: {to}");
+    let post = (4. * PI * 10., 0., 10.);
+    assert_block(&mut s, "Post", post);
+    // The cuts sink below the top, which is whole again.
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "5 mm"}));
+    assert_block(&mut s, "Post", post);
+}
+
 /// A 20 × 10 mm rectangle on XY, from the origin, in a sketch named `Base`, and the parameter
 /// `H` = 25 mm.
 fn base_rectangle() -> Session {
@@ -1916,6 +1942,192 @@ fn extend_to_face_on_a_ridge_edge_is_not_taken_for_either_slope() {
     rectangle_at(&mut s2, 30.0, [4.0, -2.0], [6.0, 2.0]);
     run(&mut s2, "solid.extrude", json!({"sketch": "P", "to": [5, 0, 10], "body_name": "Post", "extend_to_face": true}));
     near(volume(&mut s2, "Post"), 160.0, "a slope pick");
+}
+
+/// The plain To (no `extend_to_face`) on the edge where a conical bore (z = 2 - r from r 2 to 6) meets the wall
+/// r = 6 that runs along the extrusion ends on the cone, the one face that can end the cut, as the option does:
+/// the integral of 10 - (2 - r) over the post x 3 to 5, y -0.5 to 0.5 from z = 10 (Simpson's rule), not flat at
+/// the pick's level (28.24).
+#[test]
+fn to_on_the_edge_of_a_wall_along_the_extrusion_ends_on_the_face_that_ends_the_cut() {
+    let want = simpson(|x, y| 8.0 + (x * x + y * y).sqrt(), [3.0, 5.0], [-0.5, 0.5], 100);
+    for (to, extend) in [([6.0, 0.0, -4.0], false), ([-6.0, 0.0, -4.0], false), ([6.0, 0.0, -4.0], true)] {
+        let mut s = Session::default();
+        turned(&mut s, "Part", &[[0.0, -10.0], [10.0, -10.0], [10.0, 0.0], [2.0, 0.0], [6.0, -4.0], [6.0, -8.0], [0.0, -8.0]]);
+        let x = 4.0f64.copysign(to[0]);
+        rectangle_at(&mut s, 10.0, [x - 1.0, -0.5], [x + 1.0, 0.5]);
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": to, "body_name": "Tool", "extend_to_face": extend}));
+        near(volume(&mut s, "Tool"), want, &format!("{to:?}, extend {extend}"));
+    }
+}
+
+/// An edge pick's reach is the body's own tolerance `t` (its record's, no less than 1e-7), once: on the cone-and-wall
+/// part above, a plain To on the wall r = 6 at z = -4 - d lies d from the edge where the cone meets the wall
+/// (the edge is the circle r 6 at z = -4, the pick on the wall's surface right under it). At d = 0.99 t it is on
+/// the edge, so the post ends on the cone (the integral of 8 + r over the profile, as above); at d = 1.01 t it is
+/// a pick on the wall, whose own level ends the post: the 2 x 1 profile from z = 10 down to z = -4 - d, so
+/// 2 * (14 + d). Ten times `t` read the second as on the edge too.
+#[test]
+fn an_edge_pick_reaches_the_bodys_own_tolerance_and_no_farther() {
+    let on_cone = simpson(|x, y| 8.0 + (x * x + y * y).sqrt(), [3.0, 5.0], [-0.5, 0.5], 100);
+    let outline = [[0.0, -10.0], [10.0, -10.0], [10.0, 0.0], [2.0, 0.0], [6.0, -4.0], [6.0, -8.0], [0.0, -8.0]];
+    let mut probe = Session::default();
+    turned(&mut probe, "Part", &outline);
+    let t = probe.model.state().body("Part").map(|b| b.body.record().tolerance.max(1e-7)).unwrap_or(f64::NAN);
+    assert!(t.is_finite() && t < 1e-3, "the part's tolerance {t}");
+    for (share, want) in [(0.99, Some(on_cone)), (1.01, None)] {
+        let d = share * t;
+        let mut s = Session::default();
+        turned(&mut s, "Part", &outline);
+        rectangle_at(&mut s, 10.0, [3.0, -0.5], [5.0, 0.5]);
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "exact_regions": true, "to": [6.0, 0.0, -4.0 - d], "body_name": "Tool"}));
+        near(volume(&mut s, "Tool"), want.unwrap_or(2.0 * (14.0 + d)), &format!("d = {share} t"));
+    }
+}
+
+/// A plain To pick on a wall near its edge ends at the pick, not moved clear of the edge by a share of the
+/// body's size: a block 20 x 20 x 20 (z -20 to 0) under a post 2 x 2 from z = 10 ends at the pick's level, so
+/// 4 * (10 - z). A design saved before that (its extent marked `pick_clamped`) keeps the pick moved clear of
+/// the top edge by four thousandths of the block's size (its diagonal, sqrt 1200): 4 * (10 + 4e-3 * sqrt 1200)
+/// for the pick at z = -0.02.
+#[test]
+fn to_on_a_wall_near_its_edge_ends_at_the_pick() {
+    for z in [-0.02, -0.1, -0.3, -1.0, -10.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, -20], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        rectangle_at(&mut s, 10.0, [-1.0, -1.0], [1.0, 1.0]);
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [10, 0, z], "body_name": "Post", "operation": "new"}));
+        near(volume(&mut s, "Post"), 4.0 * (10.0 - z), &format!("pick at z {z}"));
+        if z == -0.02 {
+            let mut saved: Value = serde_json::from_str(&s.doc.to_json()).expect("json");
+            let marked = saved["features"].as_array_mut().into_iter().flatten().filter(|f| f["type"] == "extrude").fold(0, |n, f| {
+                f["extent"]["pick_clamped"] = json!(true);
+                n + 1
+            });
+            assert_eq!(marked, 1);
+            let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).expect("reads"));
+            near(volume(&mut old, "Post"), 4.0 * (10.0 + 4e-3 * 1200f64.sqrt()), "the old reading");
+        }
+    }
+}
+
+/// A block 20 x 20 x h (h = 10 mm, z 0 to h) and, from a sketch at z = 30, a post r 1 that ends on (To) or
+/// starts from (From, 5 long) the block's top at the pick [0, 0, 10], and a 2 x 2 square, 2 up from z = 30,
+/// whose second side runs To2 the top at [6, 6, 10].
+fn posts_on_a_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": "h", "body_name": "Block"}));
+    for (name, at) in [("P", [0.0, 0.0]), ("F", [0.0, 0.0])] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": at, "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Q"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [7, 7]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [0, 0, 10], "body_name": "To", "operation": "new"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "F", "from": [0, 0, 10], "distance": 5, "body_name": "From", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Q", "distance": 2, "direction": "positive", "to2": [6, 6, 10], "body_name": "Two", "operation": "new"}),
+    );
+    s
+}
+
+/// A To, From or To2 pick follows its face by any move, however small beside the body: the block's top moved
+/// up by dz, each post starts on it, at z = 10 + dz. A pick kept where it was while it lay within a share of
+/// the body's size of its face would leave the end at the old top, with no word of it.
+/// A face moved sideways takes a pick near its edge along at the pick's place on it: the wall x = 10 of a
+/// block 20 x 20 x 20 (z -20 to 0, its length `w` along x) moved out by dx, a plain To on it at z = -0.02,
+/// 0.02 under the top edge, ends the 2 x 2 post from z = 10 at z = -0.02, so 4 * 10.02, not moved clear of
+/// the top edge as a pick on a face it no longer lies on is.
+#[test]
+fn a_picked_face_moved_by_any_amount_is_followed() {
+    for dz in [1e-6, 1e-4, 1e-3, 0.01, 0.03, 0.1, 1.0] {
+        let mut s = posts_on_a_block();
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{} mm", 10.0 + dz)}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "dz {dz}: {:?}", s.model.results);
+        for post in ["To", "From", "Two"] {
+            let zmin = body(&mut s, post)["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+            assert!((zmin - (10.0 + dz)).abs() < 1e-7, "{post}, dz {dz}: starts at {zmin}");
+        }
+    }
+    for dx in [1e-6, 1e-4, 1e-3, 0.01, 0.1, 1.0] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, -20], "length": "w", "width": 20, "height": 20, "body_name": "Block"}));
+        rectangle_at(&mut s, 10.0, [-1.0, -1.0], [1.0, 1.0]);
+        run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [10, 0, -0.02], "body_name": "Post", "operation": "new"}));
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": format!("{} mm", 20.0 + dx)}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "dx {dx}: {:?}", s.model.results);
+        near(volume(&mut s, "Post"), 4.0 * 10.02, &format!("the wall moved out by {dx}"));
+    }
+}
+
+/// A plain To on the edge where a conical bore (r 2 to 6) meets the wall r = 6 stands for the cone, the face
+/// there that can end the cut. A profile at r 7 to 9 that the cone never lies over is refused in words: it
+/// ended silently on the part's flat top (z = 0), a face nobody picked.
+#[test]
+fn a_plain_to_on_an_edge_whose_face_the_profile_never_reaches_is_refused() {
+    let mut s = Session::default();
+    turned(&mut s, "Part", &[[0.0, -10.0], [10.0, -10.0], [10.0, 0.0], [2.0, 0.0], [6.0, -4.0], [6.0, -8.0], [0.0, -8.0]]);
+    rectangle_at(&mut s, 10.0, [7.0, -0.5], [9.0, 0.5]);
+    let err = s.execute("solid.extrude", &json!({"sketch": "P", "exact_regions": true, "to": [6, 0, -4], "body_name": "Tool"})).expect_err("refused");
+    assert!(err.to_string().contains("does not lie over the whole profile"), "{err}");
+}
+
+/// The format step marks every saved extrude with a To, From or To2 pick `pick_clamped`, so a design saved
+/// before the pick was kept exactly keeps its result; one with only a To2 pick was left unmarked.
+#[test]
+fn a_design_saved_before_exact_picks_marks_its_to2_extrude_too() {
+    let s = posts_on_a_block();
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).expect("json");
+    if let Some(pending) = saved["format_pending"].as_array_mut() {
+        pending.retain(|step| step != "extrude-exact-object-pick");
+    }
+    for f in saved["features"].as_array_mut().into_iter().flatten() {
+        if let Some(extent) = f["extent"].as_object_mut() {
+            extent.remove("pick_clamped");
+        }
+    }
+    let old = solidcraft_doc::Document::from_json(&saved.to_string()).expect("reads");
+    let marks: Vec<(String, bool)> = old
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Extrude { extent, .. } => Some((f.name.clone(), extent.pick_clamped)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks.len(), 3, "{marks:?}");
+    assert!(marks.iter().all(|(_, clamped)| *clamped), "{marks:?}");
+}
+
+/// A design saved before the pick was kept exactly (`pick_clamped`) keeps its body through a redefine with
+/// the same parameters, as through an edit: the pick at z = -0.02 on the wall x = 10 of a block 20 x 20 x 20
+/// was moved clear of the top edge by four thousandths of the block's size (its diagonal, sqrt 1200), so the
+/// 2 x 2 post from z = 10 holds 4 * (10 + 4e-3 * sqrt 1200).
+#[test]
+fn a_redefine_with_the_same_parameters_keeps_an_old_designs_pick() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, -20], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    rectangle_at(&mut s, 10.0, [-1.0, -1.0], [1.0, 1.0]);
+    let params = json!({"sketch": "P", "to": [10, 0, -0.02], "body_name": "Post", "operation": "new"});
+    run(&mut s, "solid.extrude", params.clone());
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).expect("json");
+    for f in saved["features"].as_array_mut().into_iter().flatten().filter(|f| f["type"] == "extrude") {
+        f["extent"]["pick_clamped"] = json!(true);
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).expect("reads"));
+    let want = 4.0 * (10.0 + 4e-3 * 1200f64.sqrt());
+    near(volume(&mut old, "Post"), want, "the old reading");
+    let post = old.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { .. })).map(|f| f.id).expect("the post");
+    run(&mut old, "timeline.redefine", json!({"feature": post, "command": "solid.extrude", "params": params}));
+    near(volume(&mut old, "Post"), want, "after the redefine");
+    run(&mut old, "timeline.edit", json!({"feature": post, "set": {"extent.to_offset": "0"}}));
+    near(volume(&mut old, "Post"), want, "after an edit");
 }
 
 /// The cone-and-wall part of the edge pick above, saved before an extended To pick on an edge took

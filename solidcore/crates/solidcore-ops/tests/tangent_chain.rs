@@ -22,6 +22,7 @@
 
 use solidcore_ops::blend::tangent_chain;
 use solidcore_ops::boolean::{boolean, BooleanOp};
+use solidcore_ops::pick::{edge_end, EdgeEnd};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::tangent::{
     curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
@@ -492,4 +493,38 @@ fn edges_smooth_reads_each_edge_as_the_chains_do() {
             "{angle}"
         );
     }
+}
+
+/// A pick on a stadium's vertical edge at [0, 0, H/2], where the wall y = 0 runs on into the
+/// half-cylinder about [0, 5]: swept along y neither face is run along, and they meet smoothly
+/// there, one surface, so it is no edge pick; swept along x the wall is run along and the
+/// cylinder, the one face left, ends the sweep. A guard on the smoothness test, not on the
+/// flat-only rule it replaced (which gave the same answers here): a plane and a curved face
+/// that both can end the sweep are Both only where they meet at an angle, never where one
+/// runs on into the other.
+#[test]
+fn an_edge_pick_where_a_wall_runs_on_into_a_cylinder_is_one_surface() {
+    let b = stadium();
+    let (r, _) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let p = [0.0, 0.0, H / 2.0];
+    assert_eq!(
+        edge_end(&r, p, [0.0, 1.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::NotEdge
+    );
+    let cylinder = r.edges[side]
+        .uses
+        .iter()
+        .map(|u| u.face as usize)
+        .find(|&f| {
+            !matches!(
+                r.faces[f].surface,
+                Surface::Plane { .. } | Surface::PlaneThrough { .. }
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        edge_end(&r, p, [1.0, 0.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::Face(cylinder)
+    );
 }
