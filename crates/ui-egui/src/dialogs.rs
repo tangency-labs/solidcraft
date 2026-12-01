@@ -5652,16 +5652,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(_) => crate::dialogs_save_mesh::ready(&d.inputs),
-        // Without the exact preview, Move Face draws its target in the viewport and validates
-        // only the selected planar reference and the value that this mode consumes.
-        Kind::OffsetFaces { distance } if !d.preview_enabled => {
-            let picks = sels(&d, 0);
-            if d.face_move_mode == 2 {
-                picks.len() == 1 && !d.face_move_angle.trim().is_empty()
-            } else {
-                !picks.is_empty() && (d.face_move_mode == 0 || picks.len() == 1) && !distance.trim().is_empty()
-            }
-        }
+        // Without the exact preview, validate through the cheap command builder. This keeps
+        // invalid axes/orientations and malformed expressions from enabling OK or failing late.
+        Kind::OffsetFaces { .. } if !d.preview_enabled => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A drawing whose Resolution was just changed is being measured again, and the Simplify
