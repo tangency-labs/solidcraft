@@ -176,6 +176,11 @@ pub(crate) fn supports_pop_out(app: &SolveApp) -> bool {
     !cfg!(target_arch = "wasm32") && !app.view_windows.embedded
 }
 
+/// An embedded Part view opens in its own native window when the host supports it.
+pub(crate) fn opens_part_window(app: &SolveApp) -> bool {
+    app.view_windows.native && !app.view_windows.is_child() && supports_pop_out(app)
+}
+
 pub(crate) fn detached_views(app: &SolveApp) -> impl Iterator<Item = (WindowId, &DesignView)> {
     app.docs.views.windows().iter().flat_map(|window| window.views.views().iter().map(|view| (window.id, view)))
 }
