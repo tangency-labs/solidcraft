@@ -2569,6 +2569,8 @@ mod tests {
                 updates: None,
                 themes: Vec::new(),
                 screen: None,
+                screen_shader: None,
+                screen_frames: false,
             }];
             h.app.plugin_menu.loaded = true;
             crate::plugin_menu::open_entry(&mut h.app, 0, 0);

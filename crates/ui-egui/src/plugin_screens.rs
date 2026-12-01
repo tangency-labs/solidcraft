@@ -46,11 +46,27 @@ enum Msg {
     Pause(bool),
 }
 
+/// Versions of frames and pictures: each new one has the next.
+static VERSION: AtomicU64 = AtomicU64::new(1);
+
 /// One running screen.
 pub(crate) struct Run {
     plugin: String,
     title: String,
     aspect: f32,
+    /// Its shader, which draws the picture shown from each frame (or alone), and its key
+    /// (`plugin/shader`); none: the frames are shown as they are.
+    effect: Option<(String, crate::plugin_screen_shader::Effect)>,
+    /// No frames: its shader draws it alone, and it never takes the keys.
+    shader_only: bool,
+    /// The size of its shader's picture and the rate it is drawn at.
+    picture_size: [u32; 2],
+    rate: u32,
+    /// The shader's last picture.
+    picture: Option<Frame>,
+    /// Seconds it has been shown and not paused (the shader's `sc.time`), and when that was last counted.
+    run_time: f64,
+    counted_at: Option<f64>,
     shared: Arc<Shared>,
     tx: mpsc::Sender<Msg>,
     /// The screen has the keys.
@@ -71,6 +87,8 @@ pub(crate) struct Run {
 #[derive(Clone)]
 struct Placement {
     tiles: Vec<([[f32; 3]; 4], [f64; 4])>,
+    /// The picture's rectangle on the plane it is laid out on: top left, across and down (mm).
+    plane: [[f64; 3]; 3],
 }
 
 /// Tiles across and down a curved screen: enough that a gently curved face looks smooth.
@@ -189,12 +207,17 @@ fn play(app: &mut SolveApp, ctx: &egui::Context, plugin: &crate::plugins::Plugin
     }
     if let Some(run) = app.plugin_screens.runs.iter_mut().find(|run| run.plugin == plugin.id) {
         run.said_lost = false;
-        set_focus(run, true);
+        if !run.shader_only {
+            set_focus(run, true);
+        }
     } else if let Err(error) = start(app, ctx, plugin, spec, file) {
         app.set_status(solidcraft_ui_text::format("ui.screen_failed", &[("title", &spec.title), ("error", &error)]), true);
         return;
     }
-    app.set_status(say("ui.screen_keys", &spec.title), false);
+    // A screen its shader draws alone takes no keys.
+    if plugin.screen_frames {
+        app.set_status(say("ui.screen_keys", &spec.title), false);
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -205,24 +228,44 @@ fn start(
     spec: &ScreenSpec,
     file: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
-    let package = solidcraft_engine::plugin::open_screen(&app.session, &plugin.path, &plugin.approval).map_err(|e| e.to_string())?;
-    let options = solidcraft_engine::plugin::RuntimeOptions::default();
-    let stack = solidcraft_engine::plugin::screen_thread_stack_bytes(&package.manifest, options).map_err(|e| e.to_string())?;
     let shared = Arc::new(Shared::default());
     shared.shown_at.store(clock_ms(), Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
-    let worker = Arc::clone(&shared);
-    let repaint = ctx.clone();
     let rate = spec.rate_hz.max(1);
-    std::thread::Builder::new()
-        .name(format!("plugin-screen-{}", plugin.id))
-        .stack_size(stack)
-        .spawn(move || run_worker(package, file, rate, &worker, &rx, &repaint))
-        .map_err(|e| e.to_string())?;
+    // The shader is checked and built before anything runs: one it can't draw is said at once.
+    let effect = match (&spec.shader, app.plugin_shaders.render_state()) {
+        (Some(shader), Some(rs)) => {
+            let effect = crate::plugin_screen_shader::load(ctx, rs, plugin.path.clone(), &plugin.id, shader);
+            Some((format!("{}/{shader}", plugin.id), effect))
+        }
+        (Some(_), None) if !plugin.screen_frames => return Err(solidcraft_ui_text::format("ui.screen_shader_no_gpu", &[])),
+        _ => None,
+    };
+    if plugin.screen_frames {
+        let package = solidcraft_engine::plugin::open_screen(&app.session, &plugin.path, &plugin.approval).map_err(|e| e.to_string())?;
+        let options = solidcraft_engine::plugin::RuntimeOptions::default();
+        let stack = solidcraft_engine::plugin::screen_thread_stack_bytes(&package.manifest, options).map_err(|e| e.to_string())?;
+        let worker = Arc::clone(&shared);
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("plugin-screen-{}", plugin.id))
+            .stack_size(stack)
+            .spawn(move || run_worker(package, file, rate, &worker, &rx, &repaint))
+            .map_err(|e| e.to_string())?;
+    } else {
+        drop(rx);
+    }
     let mut run = Run {
         plugin: plugin.id.clone(),
         title: spec.title.clone(),
         aspect: spec.display_aspect(),
+        effect,
+        shader_only: !plugin.screen_frames,
+        picture_size: spec.picture_size(),
+        rate,
+        picture: None,
+        run_time: 0.0,
+        counted_at: None,
         shared,
         tx,
         focused: false,
@@ -232,7 +275,9 @@ fn start(
         said_lost: false,
         tiles: None,
     };
-    set_focus(&mut run, true);
+    if !run.shader_only {
+        set_focus(&mut run, true);
+    }
     app.plugin_screens.runs.push(run);
     Ok(())
 }
@@ -254,7 +299,6 @@ fn run_worker(
     repaint: &egui::Context,
 ) {
     use std::time::{Duration, Instant};
-    static VERSION: AtomicU64 = AtomicU64::new(1);
     let fail = |error: String| {
         if let Ok(mut slot) = shared.error.lock() {
             *slot = Some(error);
@@ -497,12 +541,21 @@ fn code(key: egui::Key) -> Option<&'static str> {
 /// them is what keeps them running ([`HIDDEN_MS`]).
 pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
     if app.plugin_screens.runs.is_empty() {
+        if !app.session.screen_pictures.is_empty() {
+            app.session.screen_pictures = Arc::default();
+        }
         return Vec::new();
     }
     let revision = app.session.revision;
     let mut images = Vec::new();
     let mut lost = Vec::new();
+    let mut failed = Vec::new();
+    let rs = app.plugin_shaders.render_state().cloned();
+    let ctx = app.plugin_screens.ctx.clone();
+    let settings =
+        if app.plugin_screens.runs.iter().any(|run| run.effect.is_some()) { app.preferences.shader_settings.clone() } else { Default::default() };
     let runs: Vec<(String, f32)> = app.plugin_screens.runs.iter().map(|run| (run.plugin.clone(), run.aspect)).collect();
+    let mut pictures = Vec::new();
     for (plugin, aspect) in runs {
         let key = (revision, plugin.clone());
         let placed = match app.plugin_screens.placed.iter().find(|(k, _)| *k == key) {
@@ -518,7 +571,14 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
         match placed {
             Ok(placement) => {
                 run.shared.shown_at.store(clock_ms(), Ordering::Relaxed);
-                let Some(frame) = run.shared.frame.lock().ok().and_then(|f| f.clone()) else { continue };
+                let Some(frame) = shown_frame(run, rs.as_ref(), ctx.as_ref(), &settings, &mut failed) else { continue };
+                pictures.push(solidcraft_engine::render_screens::ScreenPicture {
+                    plugin: plugin.clone(),
+                    size: frame.size,
+                    rgba: frame.rgba.clone(),
+                    tiles: placement.tiles.iter().map(|(corners, _)| *corners).collect(),
+                    plane: placement.plane,
+                });
                 if let [(corners, _)] = placement.tiles.as_slice() {
                     let (version, size, rgba, corners) = (frame.version, frame.size, frame.rgba, *corners);
                     images.push(GpuImage { id: image_id(&plugin), version, size, rgba, corners, opacity: 1.0 });
@@ -545,7 +605,75 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
     for message in lost {
         app.set_status(message, true);
     }
+    // Ray-traced renders show what the screens show now.
+    app.session.screen_pictures = Arc::new(pictures);
+    for (plugin, message, stop) in failed {
+        if stop {
+            app.plugin_screens.runs.retain(|run| run.plugin != plugin);
+        }
+        app.set_status(message, true);
+    }
     images
+}
+
+/// What a screen shows now: its shader's picture, else its latest frame. Each call drives the
+/// shader: a new frame, new settings or (an animated shader) the next step at the screen's rate
+/// draws the picture again. A shader that can't be drawn leaves the frames as they are, or stops a
+/// screen that has none (`failed`: plugin, message, stop).
+fn shown_frame(
+    run: &mut Run,
+    rs: Option<&egui_wgpu::RenderState>,
+    ctx: Option<&egui::Context>,
+    settings: &std::collections::BTreeMap<String, f32>,
+    failed: &mut Vec<(String, String, bool)>,
+) -> Option<Frame> {
+    use crate::plugin_screen_shader::Effect;
+    let raw = run.shared.frame.lock().ok().and_then(|f| f.clone());
+    let now = ctx.map_or(0.0, |ctx| ctx.input(|i| i.time));
+    if let Some(at) = run.counted_at
+        && !run.paused
+    {
+        // A screen not drawn for a while (another workspace) doesn't count that time.
+        run.run_time += (now - at).clamp(0.0, 0.1);
+    }
+    run.counted_at = Some(now);
+    let (Some((key, effect)), Some(rs)) = (run.effect.as_mut(), rs) else {
+        return if run.shader_only { None } else { raw };
+    };
+    if let Err(error) = effect.poll(rs, key, run.picture_size) {
+        let message = if run.shader_only {
+            solidcraft_ui_text::format("ui.screen_failed", &[("title", &run.title), ("error", &error)])
+        } else {
+            solidcraft_ui_text::format("ui.screen_shader_failed", &[("title", &run.title), ("error", &error)])
+        };
+        log::warn!("{message}");
+        failed.push((run.plugin.clone(), message, run.shader_only));
+    }
+    match effect {
+        Effect::Ready(ready) => {
+            let input = raw.as_ref().map(|f| (f.version, f.size, f.rgba.as_slice()));
+            if (run.shader_only || input.is_some())
+                && let Some((size, rgba)) = ready.step(rs, input, run.run_time, run.rate, settings)
+            {
+                run.picture = Some(Frame { version: VERSION.fetch_add(1, Ordering::Relaxed), size, rgba: Arc::new(rgba) });
+            }
+            if let Some(ctx) = ctx {
+                if ready.in_flight() {
+                    ctx.request_repaint();
+                } else if ready.animated() && !run.paused {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(1.0 / f64::from(run.rate.max(1))));
+                }
+            }
+            run.picture.clone().or(if run.shader_only { None } else { raw })
+        }
+        Effect::Loading(_) | Effect::Failed => {
+            if run.shader_only {
+                None
+            } else {
+                raw
+            }
+        }
+    }
 }
 
 /// An image id no canvas has: canvases count up from 1.
@@ -648,7 +776,9 @@ fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<Placement, Strin
             tiles.push((corners, part));
         }
     }
-    Ok(Placement { tiles })
+    let top_left: [f64; 3] = std::array::from_fn(|k| origin[k] + right[k] * (cu - width / 2.0) + up[k] * (cv + height / 2.0));
+    let plane = [top_left, right.map(|c| c * width), up.map(|c| -c * height)];
+    Ok(Placement { tiles, plane })
 }
 
 #[cfg(test)]
@@ -705,6 +835,20 @@ mod tests {
         let feature = app.session.doc.features.last().map(|f| f.id).unwrap();
         app.run("timeline.delete", json!({"feature": feature.to_string()})).unwrap();
         assert!(super::corners(&app, "arcade", 1.0).is_err());
+    }
+
+    /// The docs' Plasma example is a screen its shader draws alone, and the shader compiles.
+    #[test]
+    fn the_plasma_example_is_a_screen_drawn_by_its_shader() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugin-examples/plasma");
+        let folder = folder.to_string_lossy().into_owned();
+        let manifest = crate::plugin_shaders::manifest(&folder).unwrap();
+        let spec = manifest.screen.as_ref().unwrap();
+        assert!(manifest.runtime.is_none());
+        assert_eq!((spec.shader.as_deref(), spec.picture_size()), (Some("plasma"), [320, 240]));
+        let loaded = crate::plugin_shaders::load(folder, "plasma/plasma".into(), Default::default(), 8192).unwrap();
+        assert_eq!(loaded.kind, solidcraft_engine::plugin::shader::ShaderKind::Screen);
+        assert!(loaded.wgsl.contains("sc_frame_texture"));
     }
 
     #[test]
