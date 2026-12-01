@@ -9298,6 +9298,77 @@ fn a_chamfer_or_round_of_a_half_capsule_s_outline_from_pole_to_pole_builds() {
     }
 }
 
+/// A chamfer of the circle where a cylinder meets a sphere at an angle: the body is the
+/// sphere of radius 15 about the origin cut by the coaxial cylinder of radius 10 (z axis), so
+/// the cylinder wall runs to the circle at radius 10, height h = sqrt(125), and a spherical
+/// cap rises from it to the pole (0, 0, 15). The chamfer of 2 is 2 along the cylinder's
+/// generator and 2 of arc along the sphere's meridian, joined by a straight line.
+///
+/// In the half plane (rho, z) the edge is E = (10, h). The sphere's meridian leaves it at
+/// angle a = asin(10/15) from the axis, so the foot on the sphere is B at angle b = a - d/15:
+/// (15 sin b, 15 cos b); the foot on the cylinder is A = (10, h - d). What is taken off is the
+/// triangle A E B and the circular segment between the chord E B and the arc (radius 15,
+/// angle t = d/15: area (R^2 / 2)(t - sin t), centroid at 4 R sin^3(t/2) / (3 (t - sin t))
+/// from the centre along the bisector, angle (a + b) / 2). By Pappus, the volume is 2 pi
+/// times the first moments about the axis. The body less that is the cylinder wall
+/// (pi 100 2h) and two caps (pi H^2 (3 R - H) / 3, H = 15 - h).
+///
+/// The old definition took the chamfer from offsets: the point c = (10 - d, z) with
+/// |c| = 15 - d, so z = sqrt(169 - 64) = 10.247 and the feet (10, z) on the cylinder (0.933
+/// down the wall, not 2) and 15 c / |c| on the sphere. Its volume differs from the along-the-
+/// face one by far more than the 1e-9 tolerance (checked below, from the same section).
+#[test]
+fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let (r, rho, d) = (15.0_f64, 10.0_f64, 2.0_f64);
+    let h = (r * r - rho * rho).sqrt();
+    let a = (rho / r).asin();
+    // volume taken off by the chamfer whose feet are A = (rho, za) and B at angle `bb`
+    let taken = |za: f64, bb: f64| {
+        let bx = r * det::sin(bb);
+        let tri = 0.5 * (h - za) * (rho - bx);
+        let tri_moment = tri * (rho + rho + bx) / 3.0;
+        let t = a - bb;
+        let seg = 0.5 * r * r * (t - det::sin(t));
+        let reach = 4.0 * r * det::powi(det::sin(0.5 * t), 3) / (3.0 * (t - det::sin(t)));
+        2.0 * PI * (tri_moment + seg * reach * det::sin(0.5 * (a + bb)))
+    };
+    let cap = |height: f64| PI * height * height * (3.0 * r - height) / 3.0;
+    let whole = PI * rho * rho * 2.0 * h + 2.0 * cap(r - h);
+    let along = taken(h - d, a - d / r);
+    let c = (rho - d, ((r - d) * (r - d) - (rho - d) * (rho - d)).sqrt());
+    let offsets = taken(c.1, det::atan2(c.0, c.1));
+    assert!(
+        (along - offsets).abs() > 1e-3 * along,
+        "the two definitions must differ: {along} against {offsets}"
+    );
+
+    let b = boolean(
+        make_cylinder([0.0, 0.0, -20.0], rho, 40.0).unwrap(),
+        make_sphere([0.0; 3], r).unwrap(),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        rel(volume(&b), whole) < 1e-9,
+        "{} against {whole}",
+        volume(&b)
+    );
+    let edge = edge_at(&b, [0.0, rho, h]);
+    blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let want = whole - along;
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "{} against {want} (an offset section would give {})",
+        volume(&b),
+        whole - offsets
+    );
+}
+
 /// The closed-form volume of a cylinder of radius 12.5 and height 50 on the origin, joined
 /// to a box 50 x 25 x 25 high that runs from the cylinder's axis along x, its side at
 /// y = 12.5 in the cylinder's tangent plane and its other side `d` inside the tangent plane
