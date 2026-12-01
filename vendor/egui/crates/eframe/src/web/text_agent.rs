@@ -425,7 +425,7 @@ impl InputState {
         if event.is_composing() || !matches!(special_case, KeydownSpecialCase::None) {
             true
         } else {
-            if event.key().chars().count() > 1
+            if super::key_field(&event, "key").chars().count() > 1
                 || event.ctrl_key()
                 || event.alt_key()
                 || event.meta_key()
