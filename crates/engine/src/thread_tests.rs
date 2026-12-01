@@ -3638,6 +3638,51 @@ fn scale_threads_old_designs_keep_their_records_and_new_designs_drop_them() {
     assert!(warned, "a new design's warning is gone after reopen");
 }
 
+/// An edit never sets or clears a Scale's thread-record marker: a current Scale still drops its
+/// records when an edit supplies the marker, and a legacy one keeps them when an edit clears it.
+#[test]
+fn scale_threads_an_edit_cannot_set_or_clear_the_keep_marker() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 1.5}));
+    let scale_id = scaled["feature"].as_u64().unwrap();
+    assert!(s.model.state().threads.is_empty());
+    let _ = s.execute("timeline.edit", &json!({"feature": scale_id, "set": {"keeps_thread_records": true}}));
+    run(&mut s, "timeline.edit", json!({"feature": scale_id, "set": {"factor": 2.0}}));
+    assert!(s.model.state().threads.is_empty(), "an edit made a current Scale keep the records");
+
+    let old = saved_before_scale_dropped_threads(&s);
+    let mut legacy = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+    assert_eq!(legacy.model.state().threads.len(), 1);
+    let _ = legacy.execute("timeline.edit", &json!({"feature": scale_id, "set": {"keeps_thread_records": false}}));
+    run(&mut legacy, "timeline.edit", json!({"feature": scale_id, "set": {"factor": 2.0}}));
+    assert_eq!(legacy.model.state().threads.len(), 1, "an edit made a legacy Scale drop the records");
+}
+
+/// Redefining a legacy Scale behind the history marker reports no thread-drop warning, since the
+/// Scale keeps its records; a current Scale redefined the same way still reports the drop.
+#[test]
+fn scale_threads_redefine_behind_the_marker_warns_only_for_current_scales() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, 0], "radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut s, "solid.thread", json!({"face": [24, 20, 5], "designation": "M8"}));
+    let scaled = run(&mut s, "solid.scale", json!({"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 1.5}));
+    let scale_id = scaled["feature"].as_u64().unwrap();
+    let redefine = json!({"feature": scale_id, "command": "solid.scale", "params": {"bodies": ["Pin"], "origin": [20, 20, 5], "factor": 2}});
+
+    let old = saved_before_scale_dropped_threads(&s);
+    let mut legacy = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+    run(&mut legacy, "timeline.rollback", json!({"position": 2}));
+    let reply = run(&mut legacy, "timeline.redefine", redefine.clone());
+    assert!(reply["warning"].is_null(), "a legacy Scale's redefine warned: {reply}");
+
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    let reply = run(&mut s, "timeline.redefine", redefine);
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("Pin") && warning.contains("M8"), "a current Scale's redefine lost its drop warning: {reply}");
+}
+
 /// A tolerance class is text: a number, a flag or an object is refused by name, and a hole made
 /// with a text class still keeps it.
 #[test]
