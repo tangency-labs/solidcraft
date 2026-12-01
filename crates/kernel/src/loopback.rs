@@ -467,6 +467,37 @@ mod tests {
         }
     }
 
+    /// What naming and picking read of a body's edges: its seams, the pieces that are one edge to
+    /// the user, the vertices inside one edge, the counts merged over seams, its edges as lines
+    /// and its ray tolerance. A held body answers each from what its kernel gives (topology,
+    /// faces' exact surfaces and sides, edges' exact curves, vertex points) as solidcore answers
+    /// from the record, with no record made. A ball whose seam splits a slot's arc (#16122) and
+    /// a box drilled through.
+    #[test]
+    fn a_held_body_gives_its_seams_and_whole_edges_with_no_record() {
+        let ball = crate::sphere(Vec3::new(0.0, 0.0, 12.5), 12.5).unwrap();
+        let slot = crate::box_solid(Vec3::new(-5.0, -20.0, 15.0), Vec3::new(5.0, 20.0, 30.0)).unwrap();
+        let slotted = crate::boolean(&ball, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        for (what, solid) in [("slotted ball", slotted), ("drilled box", drilled)] {
+            let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+            let mesh = solidcraft_geom::Mesh::default();
+            assert_eq!(crate::seam_flags(&held, &mesh), crate::seam_flags(&solid, &mesh), "{what}");
+            for e in 0..solid.edge_count() {
+                assert_eq!(crate::whole_edge(&held, e), crate::whole_edge(&solid, e), "{what}: edge {e}");
+            }
+            assert_eq!(crate::running_on_vertices(&held), crate::running_on_vertices(&solid), "{what}");
+            assert_eq!(crate::merged_topology(&held).unwrap(), crate::merged_topology(&solid).unwrap(), "{what}");
+            assert_eq!(held.ray_tolerance().to_bits(), solid.ray_tolerance().to_bits(), "{what}");
+            let (lines, solid_lines) = (held.edge_lines(), solid.edge_lines());
+            for p in [Vec3::new(8.0, 5.0, 10.0), Vec3::new(5.0, 7.0, 21.5), Vec3::new(0.0, 0.0, 0.0)] {
+                assert_eq!(lines.nearest(p), solid_lines.nearest(p), "{what}: at {p:?}");
+            }
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
+    }
+
     /// A placed copy of a held part (an assembly's instance) is moved by its kernel and stays held:
     /// the same box, edges and faces as the part's record moved by solidcore, no record read of
     /// the part or the copy. Moved twice, it is the part moved by both motions.
