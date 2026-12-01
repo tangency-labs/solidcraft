@@ -812,6 +812,7 @@ pub(super) fn replace_sheet_body(mb: &mut ModelBody, body: Body) {
     next.transferred = mb.transferred;
     next.source_name = mb.source_name.clone();
     next.source_transform = mb.source_transform;
+    next.support_frame = mb.support_frame;
     next.imported = mb.imported.clone();
     *mb = next;
 }
