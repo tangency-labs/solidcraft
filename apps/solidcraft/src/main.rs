@@ -1814,6 +1814,8 @@ fn main() -> eframe::Result {
     // Each design's work runs with its own "Certify geometry" (tests and the rig, which never
     // ask, always certify).
     solidcraft_engine::kernel::rigor::follow_designs();
+    // The kernel SOLIDCRAFT_KERNEL names, of those this build has (none in shipped builds).
+    solidcraft_cli::install_kernel();
     // A large importer plugin compiles once per version, not at the first file of every session.
     solidcraft_engine::plugin::configure_compile_cache();
     solidcraft_ui_egui::i18n::install();

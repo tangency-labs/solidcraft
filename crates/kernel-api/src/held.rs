@@ -477,6 +477,57 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Constant-radius rounds of the edges of `body` (a body this kernel holds) nearest `edges`,
+    /// turning at side edges as `turn` says, held by this kernel, with its history over `[body]`.
+    /// `None`: the router runs solidcore's.
+    fn fillet(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _radius: f64,
+        _turn: crate::FilletTurn,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// An equal chamfer of the edges of `body` (a body this kernel holds) nearest `edges`, held by
+    /// this kernel, with its history over `[body]`. `None`: the router runs solidcore's.
+    fn chamfer(&self, _body: &dyn HeldBody, _edges: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body` (a body this kernel holds) hollowed to `thickness`, open at the faces nearest
+    /// `open`, held by this kernel, with its history over `[body]`. `None`: the router runs
+    /// solidcore's.
+    fn shell(&self, _body: &dyn HeldBody, _open: &[crate::Vec3], _thickness: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `region` on `plane` swept along `path` as `options` say, held by this kernel, with its
+    /// history over no operands (the faces swept from the profile's segments, the caps).
+    /// `None`: the router runs solidcore's.
+    fn sweep(
+        &self,
+        _plane: &crate::Plane,
+        _region: &crate::Region2,
+        _path: &[crate::PathSpan],
+        _options: &crate::SweepOptions,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through `sections` (each a loop on its plane), guided by `rails` fitted as `fit`
+    /// says, held by this kernel, with its history over no operands. `None`: the router runs
+    /// solidcore's.
+    fn loft(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A body this kernel stored ([`HeldBody::store`]), held by it again: what opening a design
     /// from its model cache reads. An error (another version of the kernel wrote it, say) is a
     /// cache miss: the design replays. `None`: the kernel reads no stored bodies back.

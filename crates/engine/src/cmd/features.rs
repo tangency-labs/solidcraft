@@ -138,6 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
         "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
+        "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
         "operation?, touching?, targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them), name?, body_name?",
     )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
@@ -5489,13 +5490,12 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             let st = s.model.state();
             let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
             for id in &ids {
-                if !ss.sketch.points.iter().any(|q| &q.id == id) {
+                if ss.sketch.point_by_ref(id).is_none() {
                     return Err(bad(cmd, format!("no point `{id}` in the sketch")));
                 }
             }
             let n = ss.plane.normal();
-            let first =
-                ids.first().and_then(|id| ss.sketch.points.iter().find(|q| &q.id == id)).map(|q| ss.plane.to_world(q.pos)).unwrap_or_default();
+            let first = ids.first().and_then(|id| ss.sketch.point_by_ref(id)).map(|q| ss.plane.to_world(q.pos)).unwrap_or_default();
             let flip = p.get("flip").and_then(Value::as_bool).unwrap_or(false);
             // A Single hole at one sketch point (#2110): it follows the point, drilled into the
             // face there rather than across the sketch.
@@ -6558,7 +6558,7 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
         // A sketch point closes the loft to an apex.
         if let Some(pt) = str_(sec, "point") {
             let st = s.model.state();
-            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.points.iter().any(|q| q.id == pt)) {
+            if !st.sketch(sketch).is_some_and(|ss| ss.sketch.point_by_ref(pt).is_some()) {
                 return Err(bad(cmd, format!("no point `{pt}` in the section's sketch")));
             }
             let tip = match sec.get("tip") {
@@ -6584,6 +6584,7 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let (rails, rail_fit) = guide_rails(s, p, cmd, "loft", None)?;
+    let centerline = loft_centerline(s, p, cmd)?;
     if !rails.is_empty() && sections.iter().any(|sec| sec.tip == LoftTip::Tangent) {
         return Err(bad(cmd, "not supported yet: a tangent `tip` on a loft that follows `rails`"));
     }
@@ -6608,7 +6609,27 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit })
+    add_feature(s, p, FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline })
+}
+
+/// A loft's `centerline` (`{sketch, curves}`): one chain of curves of one sketch, saved as a
+/// guide rail is. What the chain must be (lines and arcs, crossing every section's plane) is the
+/// design's evaluation to check.
+fn loft_centerline(s: &Session, p: &Value, cmd: &str) -> Result<Option<SweepRail>> {
+    let given = match p.get("centerline") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v @ Value::Object(_)) => v,
+        Some(_) => return Err(bad(cmd, "`centerline` must be one chain of curves: {sketch, curves: [ids]}")),
+    };
+    if given.get("sketch").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "the centerline needs the `sketch` its curves are in"));
+    }
+    let sketch = sketch_id(s, given.get("sketch"), cmd, "centerline.sketch")?;
+    let curves = string_list(cmd, given, "curves")?;
+    if curves.is_empty() || curves.len() > 1000 {
+        return Err(bad(cmd, "the centerline's `curves` must list 1…1000 curve ids in order"));
+    }
+    Ok(Some(SweepRail { sketch: SketchId(sketch), curves: curves.into_iter().map(solidcraft_doc::PathEntry::OfPathSketch).collect() }))
 }
 
 fn thread(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7057,6 +7078,10 @@ mod prism_local_tests;
 #[cfg(test)]
 #[path = "loft_rails_tests.rs"]
 mod loft_rails_tests;
+
+#[cfg(test)]
+#[path = "loft_centerline_tests.rs"]
+mod loft_centerline_tests;
 
 #[cfg(test)]
 #[path = "revolve_axis_sketch_tests.rs"]
