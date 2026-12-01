@@ -1507,6 +1507,7 @@ fn hostile_params_never_panic() {
         "direction",
         "distance",
         "distance2",
+        "distance3",
         "dot_grid",
         "drills",
         "drills_text",
@@ -1634,6 +1635,7 @@ fn hostile_params_never_panic() {
         "v",
         "value",
         "velocity",
+        "vertices",
         "view",
         "visual_style",
         "web",
@@ -8562,6 +8564,59 @@ fn a_picked_region_whose_outline_folds_back_for_micrometres_extrudes() {
         let body = state.bodies.iter().find(|b| b.name == "Coast").expect("the extruded body");
         let v = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
         assert!(rel(v, area * 10.0) < 1e-3, "{profiles}: {v} vs {}", area * 10.0);
+    }
+}
+
+/// A ring (circles of radius 124 and 120) with 40 teeth by a circular pattern, each tooth a 6 x 30
+/// rectangle from radius 90 to 120 whose outer side touches the inner circle at its middle
+/// (tangency-labs/solidcore#3448). The outer side's ends lie just outside the circle, so two
+/// slivers lie between each tooth and the ring, and the ring and a tooth touch only at points: at
+/// the tooth's outer corners and where its side touches the circle. Picked together, every tooth
+/// gives the same two bodies, the ring and the tooth. Before, the corner where the side touches
+/// the circle was passed as the rounding of the tangents fell: for 24 of the 40 teeth the merged
+/// outline joined the ring and the tooth at the touching points, and 12 of those failed to
+/// extrude (SMLib status 1001 or 1005) while the others built one body.
+///
+/// A sliver is the strip between the line at 120 and the circle over a half side of 3:
+/// s = 3 * 120 - (1.5 * sqrt(120² - 9) + 120²/2 * asin(3/120)). The ring is the annulus less
+/// the 80 slivers, a tooth its rectangle less its two.
+#[test]
+fn every_pattern_tooth_touching_a_ring_at_points_extrudes_beside_it() {
+    let mut s = Session::default();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 124}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 120}));
+    run(&mut s, "sketch.rectangle.three_point", json!({"p0": [-3, 90], "p1": [3, 90], "p2": [3, 120]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["l1", "l2", "l3", "l4"], "center": [0, 0], "count": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+    let ring_area = PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
+    let tooth_area = 180.0 - 2.0 * sliver;
+    let state = s.model.state();
+    let ss = state.sketch(id).unwrap();
+    let with_area = |a: f64| (0..ss.profiles.len()).filter(|&i| rel(ss.profiles[i].area, a) < 1e-9).collect::<Vec<_>>();
+    let ring = with_area(ring_area);
+    let teeth = with_area(tooth_area);
+    assert_eq!((ring.len(), teeth.len(), with_area(sliver).len()), (1, 40, 80), "{:?}", ss.profiles.iter().map(|p| p.area).collect::<Vec<_>>());
+    // The ring's walls: the outer cylinder, and per tooth its two sides and outer side and the
+    // arc to the next tooth; with the caps 163 faces, 322 vertices, 483 edges. A tooth is a
+    // four-sided prism (its two arcs on one circle are one wall).
+    let ring_body = (163, 483, 322, 6.0 * ring_area);
+    let tooth_body = (6, 12, 8, 6.0 * tooth_area);
+    for &k in &teeth {
+        let mut s2 = Session::new((*s.doc).clone());
+        let p = json!({"sketch": id, "distance": 6, "operation": "new", "profiles": [ring[0], k], "exact_regions": true});
+        let reply = s2.execute("solid.extrude", &p);
+        assert!(reply.is_ok(), "profile {k}: {reply:?}");
+        let state = s2.model.state();
+        let mut got: Vec<(usize, usize, usize, f64)> =
+            state.bodies.iter().map(|b| (b.body.face_count(), b.body.edge_count(), b.body.vertex_count(), b.body.volume_at(1e-8).unwrap())).collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(got.len(), 2, "profile {k}: {got:?}");
+        for (g, want) in got.iter().zip([tooth_body, ring_body]) {
+            assert_eq!((g.0, g.1, g.2), (want.0, want.1, want.2), "profile {k}: {got:?}");
+            assert!(rel(g.3, want.3) < 1e-9, "profile {k}: {} mm³ against {} mm³", g.3, want.3);
+        }
     }
 }
 

@@ -2304,3 +2304,317 @@ fn converted_plate_side_attachment_survives_saved_model_adoption_and_source_edit
         assert_eq!(converted_plate_attachment_ref(&reopened, fixed), &fixed_reference);
     }
 }
+
+/// A 200 x 150 plate 0.8 thick (GI_0.8T: R 0.5, K 0.44, gap 0.5, torn corners) with a 100 x 80
+/// opening, and walls 0.8 thick and 20 high standing on its top face along the opening's edges
+/// `walls` names (S, N, W, E), each its own box, so the corners between them stay open; or,
+/// `closed`, one ring of walls round the opening, #11903's B_SOLID. Returns the bends to give
+/// Convert: each wall's foot on the top face.
+fn collar_solid(s: &mut Session, walls: &[&str], closed: bool) -> Vec<[f64; 3]> {
+    let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "corner_relief_shape": "tear", "active": true});
+    run(s, "sheet.manage_rules", rule);
+    run(s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Collar"}));
+    if closed {
+        run(s, "solid.box", json!({"corner": [-50.8, -40.8, 0.8], "length": 101.6, "width": 81.6, "height": 20, "operation": "join"}));
+    }
+    run(s, "solid.box", json!({"corner": [-50, -40, -1], "length": 100, "width": 80, "height": 30, "operation": "cut"}));
+    let mut bends = Vec::new();
+    for w in walls {
+        let (corner, length, width, bend) = match *w {
+            "S" => ([-50.0, -40.8, 0.8], 100.0, 0.8, [0.0, -40.8, 0.8]),
+            "N" => ([-50.0, 40.0, 0.8], 100.0, 0.8, [0.0, 40.8, 0.8]),
+            "W" => ([-50.8, -40.0, 0.8], 0.8, 80.0, [-50.8, 0.0, 0.8]),
+            _ => ([50.0, -40.0, 0.8], 0.8, 80.0, [50.8, 0.0, 0.8]),
+        };
+        if !closed {
+            run(s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 20, "operation": "join"}));
+        }
+        bends.push(bend);
+    }
+    bends
+}
+
+/// #11903's Convert route: walls standing on the edges of an opening convert as flanges laid flat
+/// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls at a
+/// corner of the opening, apart there or a closed ring (B_SOLID), would run into each other in
+/// the opening's corner when laid flat: Convert refuses them, as Unfold of such a sheet did,
+/// saying so (a ring's corners would have to be cut on the diagonal), and makes no sheet. Before,
+/// the ring converted into a body of 8 shells, its corners' reliefs parting the plate.
+#[test]
+fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_corner_are_refused() {
+    for walls in [&["S"][..], &["S", "N"][..]] {
+        let mut s = Session::default();
+        let bends = collar_solid(&mut s, walls, false);
+        run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{walls:?}: {m}");
+        assert_eq!(flat(&mut s)["bends"].as_array().map_or(0, Vec::len), walls.len(), "{walls:?}");
+        run(&mut s, "sheet.unfold", json!({}));
+    }
+    for (walls, closed, says) in [
+        (&["S", "W"][..], false, "two flanges at a corner of a hole run into each other when laid flat"),
+        (&["S", "N", "W", "E"][..], true, "would have to be cut on the diagonal"),
+    ] {
+        let mut s = Session::default();
+        let bends = collar_solid(&mut s, walls, closed);
+        let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
+        assert!(e.contains(says), "{walls:?}: {e}");
+        assert!(s.model.state().surface_sheets.is_empty(), "{walls:?}: no sheet");
+    }
+}
+
+/// Sheet metal on a plate with a modelled thread through it (#24786): Recognize, Convert and
+/// Measure read the thread as a plain hole at its crest, so the part converts and its flat has a
+/// round hole; walls that are no thread through a plate are read as they are.
+mod threads {
+    use std::f64::consts::PI;
+
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        match s.execute(id, &p) {
+            Ok(v) => v,
+            Err(e) => panic!("{id} {p}: {e}"),
+        }
+    }
+
+    fn rule(s: &mut Session, t: f64) {
+        let mm = |v: f64| format!("{v} mm");
+        run(
+            s,
+            "sheet.manage_rules",
+            json!({"name": "Plate", "thickness": mm(t), "k_factor": "0.44", "bend_radius": mm(t), "gap": "0.5 mm", "active": true}),
+        );
+    }
+
+    fn volume(s: &mut Session) -> f64 {
+        run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+    }
+
+    fn flat_circles(s: &mut Session) -> Vec<f64> {
+        let shapes = run(s, "sheet.flat_pattern", json!({}))["cutout_shapes"].as_array().cloned().unwrap_or_default();
+        shapes.iter().filter_map(|x| x.get("circle")).map(|x| x["radius"].as_f64().unwrap_or(f64::NAN)).collect()
+    }
+
+    const T: f64 = 3.0;
+
+    /// A 60 x 25 x 3 plate with a 3.3 mm hole through it at (30, 12.5), threaded M4, modelled.
+    fn threaded_plate(s: &mut Session) {
+        threaded_plate_of(s, json!(60));
+    }
+
+    fn threaded_plate_of(s: &mut Session, length: Value) {
+        run(s, "solid.box", json!({"length": length, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(s, "solid.hole", json!({"position": [30, 12.5, T], "diameter": 3.3}));
+        run(s, "solid.thread", json!({"face": [31.65, 12.5, 1.5], "designation": "M4", "modeled": true}));
+    }
+
+    /// One round hole at the thread's crest, a little under the M4's 4 mm, and the plate's metal less
+    /// that hole.
+    fn one_plain_hole(s: &mut Session, area: f64) {
+        let circles = flat_circles(s);
+        assert!(circles.len() == 1 && (1.55..1.7).contains(&circles[0]), "{circles:?}");
+        let want = (area - PI * circles[0] * circles[0]) * T;
+        assert!((volume(s) - want).abs() < 1e-4 * want, "{} vs {want}", volume(s));
+    }
+
+    #[test]
+    fn a_plate_with_a_modelled_thread_through_it_is_recognized_with_a_plain_hole() {
+        let mut s = Session::default();
+        rule(&mut s, T);
+        threaded_plate(&mut s);
+        let measured = run(&mut s, "sheet.measure_body", json!({"body": "Plate"}));
+        assert!((measured["thickness_mm"].as_f64().unwrap_or(f64::NAN) - T).abs() < 1e-9, "{measured}");
+        run(&mut s, "sheet.recognize", json!({"body": "Plate"}));
+        one_plain_hole(&mut s, 60.0 * 25.0);
+    }
+
+    #[test]
+    fn a_plate_with_a_modelled_thread_through_it_converts_with_a_plain_hole() {
+        let mut s = Session::default();
+        rule(&mut s, T);
+        threaded_plate(&mut s);
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [10, 10, T]}));
+        one_plain_hole(&mut s, 60.0 * 25.0);
+    }
+
+    #[test]
+    fn a_threaded_plate_read_back_from_step_is_recognized_with_a_plain_hole() {
+        let path = std::env::temp_dir().join(format!("solidcraft-sheet-thread-{}.step", std::process::id()));
+        let mut made = Session::default();
+        threaded_plate(&mut made);
+        run(&mut made, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        rule(&mut s, T);
+        let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+        run(&mut s, "sheet.recognize", json!({"body": body, "face": [10, 10, T]}));
+        one_plain_hole(&mut s, 60.0 * 25.0);
+    }
+
+    /// An L 3 thick and 25 long, its base 60 and its leg 40 to the sharp corner outside, with the
+    /// threaded hole through the base: the bend is bent and the hole is plain.
+    #[test]
+    fn a_bent_plate_with_a_modelled_thread_through_it_is_recognized_with_a_plain_hole() {
+        let mut s = Session::default();
+        rule(&mut s, T);
+        let pts = [[0.0, 40.0], [0.0, 0.0], [60.0, 0.0], [60.0, T], [T, T], [T, 40.0]];
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+        run(&mut s, "sketch.line", json!({"points": pts, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Section", "distance": 25, "body_name": "Section"}));
+        run(&mut s, "solid.hole", json!({"position": [30, T, 12.5], "diameter": 3.3}));
+        run(&mut s, "solid.thread", json!({"face": [31.65, 1.5, 12.5], "designation": "M4", "modeled": true}));
+        run(&mut s, "sheet.recognize", json!({"body": "Section", "face": [45, 0, 12.5], "bends": [[0, 0, 12.5]]}));
+        let f = run(&mut s, "sheet.flat_pattern", json!({}));
+        assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "{f}");
+        let circles = flat_circles(&mut s);
+        assert!(circles.len() == 1 && (1.55..1.7).contains(&circles[0]), "{circles:?}");
+    }
+
+    /// The faces of the first body that are planes, by name, each with its point rounded to 0.1 mm.
+    fn plane_names(s: &mut Session) -> Vec<(String, [i64; 3])> {
+        let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+        let faces = run(s, "model.faces", json!({"body": body}))["faces"].as_array().cloned().unwrap_or_default();
+        let mut named: Vec<(String, [i64; 3])> = faces
+            .iter()
+            .filter(|f| f["surface_type"] == "plane")
+            .map(|f| {
+                let c = |i: usize| (f["centroid"][i].as_f64().unwrap_or(f64::NAN) * 10.0).round() as i64;
+                // The feature that made the sheet is numbered after the thread's, where there is one.
+                let name = f["name"].as_str().unwrap_or("");
+                let name = match name.split_once(':') {
+                    Some((tag, rest)) if tag != "F1" => format!("Sheet:{rest}"),
+                    _ => name.to_string(),
+                };
+                (name, [c(0), c(1), c(2)])
+            })
+            .collect();
+        named.sort();
+        named
+    }
+
+    /// The sheet's faces are named from the design body's faces they were, as a plain-hole plate's
+    /// are: the plain body read in the threaded plate's place is not the design body.
+    #[test]
+    fn a_threaded_plates_sheet_names_its_faces_from_the_plates_faces() {
+        let mut threaded = Session::default();
+        rule(&mut threaded, T);
+        threaded_plate(&mut threaded);
+        run(&mut threaded, "sheet.recognize", json!({"body": "Plate"}));
+        let mut plain = Session::default();
+        rule(&mut plain, T);
+        run(&mut plain, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut plain, "solid.hole", json!({"position": [30, 12.5, T], "diameter": 3.3}));
+        run(&mut plain, "sheet.recognize", json!({"body": "Plate"}));
+        let (a, b) = (plane_names(&mut threaded), plane_names(&mut plain));
+        assert!(a.len() == 6 && a == b, "{a:?} vs {b:?}");
+    }
+
+    /// A flange on the converted plate's end edge, picked by its name, follows the plate when it is
+    /// made longer, as on a plain-hole plate.
+    #[test]
+    fn a_flange_on_a_threaded_plates_sheet_follows_a_parameter_change() {
+        let flow = |threaded: bool| {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "L", "expression": "60 mm"}));
+            rule(&mut s, T);
+            run(&mut s, "solid.box", json!({"length": "L", "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+            run(&mut s, "solid.hole", json!({"position": [30, 12.5, T], "diameter": 3.3}));
+            if threaded {
+                run(&mut s, "solid.thread", json!({"face": [31.65, 12.5, 1.5], "designation": "M4", "modeled": true}));
+            }
+            run(&mut s, "sheet.recognize", json!({"body": "Plate"}));
+            run(&mut s, "sheet.flange", json!({"edges": [[60, 12.5, T]], "height": 10, "angle": 90}));
+            let flanged = volume(&mut s);
+            run(&mut s, "parameters.change", json!({"name": "L", "expression": "70 mm"}));
+            let errors: Vec<_> = s.model.results.iter().filter(|x| x.error.is_some()).map(|x| (x.name.clone(), x.error.clone())).collect();
+            assert!(errors.is_empty(), "{threaded}: {errors:?}");
+            (flanged, volume(&mut s), plane_names(&mut s).len())
+        };
+        let (threaded, plain) = (flow(true), flow(false));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6 * b;
+        assert!(near(threaded.0, plain.0) && near(threaded.1, plain.1) && threaded.2 == plain.2, "{threaded:?} vs {plain:?}");
+        assert!(threaded.1 > threaded.0 + 500.0, "{threaded:?}");
+    }
+
+    /// Bodies whose free-form faces are no thread through a plate are read as they are.
+    #[test]
+    fn only_a_thread_through_a_plate_is_made_plain() {
+        let plain_of = |s: &Session, name: &str| {
+            let body = s.model.state().bodies.iter().find(|b| b.name == name).map(|b| b.body.clone()).unwrap();
+            solidcraft_doc::plain_threaded_holes(&body).is_some()
+        };
+        let mut s = Session::default();
+        threaded_plate(&mut s);
+        assert!(plain_of(&s, "Plate"));
+
+        // A cut-out whose wall is a spline and an arc about one centre.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [30, 8.5], "end": [30, 16.5], "through": [34, 12.5]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, 16.5], [27, 15.5], [26, 12.5], [27.5, 9.5], [30, 8.5]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 10, "operation": "cut", "direction": "symmetric"}));
+        assert!(!plain_of(&s, "Plate"), "spline and arc cut-out");
+
+        // A flat-bottomed blind hole, threaded.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": 6, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 12.5, 2], "radius": 1.65, "height": 5, "operation": "cut", "targets": ["Plate"]}));
+        run(&mut s, "solid.thread", json!({"face": [31.65, 12.5, 4], "designation": "M4", "modeled": true}));
+        assert!(!plain_of(&s, "Plate"), "blind hole");
+
+        // A tube threaded outside.
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": T, "operation": "new", "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 3, "height": 5, "operation": "cut", "targets": ["Tube"]}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 1.5], "designation": "M10", "modeled": true}));
+        assert!(!plain_of(&s, "Tube"), "threaded tube");
+
+        // A pin threaded outside, standing on a plate.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 12.5, T], "radius": 4, "height": 10, "operation": "join", "targets": ["Plate"]}));
+        run(&mut s, "solid.thread", json!({"face": [34, 12.5, 8], "designation": "M8", "modeled": true}));
+        assert!(!plain_of(&s, "Plate"), "threaded pin");
+
+        // A spline outline with a short arc about a centre inside it (a rounded corner): its wall
+        // winds round that centre, but is square to the plate.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [32.819, 11.474], "end": [32.819, 13.526], "through": [33, 12.5]}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"points": [[32.819, 13.526], [31, 15], [28, 15.5], [26.5, 12.5], [28, 9.5], [31, 10], [32.819, 11.474]]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 10, "operation": "cut", "direction": "symmetric"}));
+        assert!(!plain_of(&s, "Plate"), "spline cut-out with a short arc");
+        // The same with its top edge deburred: the chamfer along the spline leans, its wall does not.
+        run(&mut s, "solid.chamfer", json!({"edges": [[26.5, 12.5, T], [33, 12.5, T]], "distance": 0.3, "body": "Plate"}));
+        assert!(!plain_of(&s, "Plate"), "deburred spline cut-out with a short arc");
+
+        // A tapped hole with its mouth chamfered: the chamfer is no part of the thread, and a plain
+        // hole would drop it, so the hole is left as it is.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 25, "height": T, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [30, 12.5, T], "diameter": 3.3}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[31.65, 12.5, T]], "distance": 0.5, "body": "Plate"}));
+        run(&mut s, "solid.thread", json!({"face": [31.65, 12.5, 1.5], "designation": "M4", "modeled": true}));
+        assert!(!plain_of(&s, "Plate"), "chamfered tapped hole");
+
+        // A thin tube threaded outside.
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": T, "operation": "new", "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 4, "height": 5, "operation": "cut", "targets": ["Tube"]}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 1.5], "designation": "M10", "modeled": true}));
+        assert!(!plain_of(&s, "Tube"), "thin threaded tube");
+    }
+}

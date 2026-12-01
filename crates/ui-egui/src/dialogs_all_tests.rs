@@ -376,6 +376,27 @@ fn combine_recall_keeps_place_tool_but_not_its_rules() {
     assert!(placement.rules.is_empty(), "{:?}", placement.rules);
 }
 
+/// A remembered Boundary Surface brings back its Continuity row and Join, not the continuity and
+/// strength set on its curves: those were kept on that dialog's picks (#24168 review).
+#[test]
+fn boundary_recall_keeps_the_rows_but_not_the_curves_settings() {
+    use crate::boundary_curves::CurveSetting;
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::kernel::Continuity;
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut boundary = Dialog::for_command(&h.app, "surface.boundary").unwrap();
+    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &mut boundary.kind else { panic!("boundary") };
+    *continuity = Continuity::G2;
+    *join = true;
+    curves.push(CurveSetting { input: 0, body: "Sheet".into(), point: Vec3::new(5.0, 0.0, 0.0), continuity: None, strength: "2".into() });
+    remember(&mut h.app, &boundary);
+    let recalled = Dialog::for_command(&h.app, "surface.boundary").unwrap();
+    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &recalled.kind else { panic!("boundary") };
+    assert!(*continuity == Continuity::G2 && *join, "the rows come back");
+    assert!(curves.is_empty(), "{curves:?}");
+}
+
 #[test]
 fn primitive_dialog_remembers_values_without_reusing_its_picked_placement() {
     let mut h = Harness::new();
@@ -1268,6 +1289,61 @@ fn cell_grid_sends_the_keepout_clip_and_the_snap_inset() {
     }
     let p = sent(&d);
     assert!(p.get("snap_inset").is_none(), "{p}");
+}
+
+/// Seed, Irregularity and Corner radius are the Voronoi cells' rows: shown with that shape only.
+#[test]
+fn cell_grid_form_shows_the_voronoi_rows_for_voronoi_cells_only() {
+    let voronoi = |d: &mut Dialog| {
+        if let Kind::CellGrid(c) = &mut d.kind {
+            c.shape = 6;
+        }
+    };
+    let rows = ["Seed", "Irregularity", "Corner radius"];
+    check_form_with("solid.cell_grid", &rows, &["Sides", "Dot grid"], voronoi);
+    check_form_with("solid.cell_grid", &[], &rows, |d: &mut Dialog| {
+        if let Kind::CellGrid(c) = &mut d.kind {
+            c.shape = 0;
+        }
+    });
+}
+
+/// The Voronoi rows go into the command call with that shape only, and Edit Feature refills them.
+#[test]
+fn cell_grid_sends_the_voronoi_values_and_edit_restores_them() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.cell_grid").unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    let sent = |d: &Dialog| apply_commands(&h.app, d).unwrap()[0].clone();
+    let keys = ["seed", "irregularity", "corner_radius"];
+    let (_, p) = sent(&d);
+    assert!(keys.iter().all(|k| p.get(k).is_none()), "other shapes send none: {p}");
+    if let Kind::CellGrid(c) = &mut d.kind {
+        (c.shape, c.seed, c.irregularity, c.corner_radius) = (6, "7".into(), "0.4".into(), "0.5 mm".into());
+    }
+    let (_, p) = sent(&d);
+    assert_eq!(
+        (p["shape"].as_str(), p.get("seed"), p.get("irregularity"), p.get("corner_radius")),
+        (Some("voronoi"), Some(&json!("7")), Some(&json!("0.4")), Some(&json!("0.5 mm"))),
+        "{p}"
+    );
+    // The kernel does not build Voronoi cells yet: the stored feature is a hexagon grid with the
+    // Voronoi values set, which is what Edit Feature reads.
+    let hexagons = json!({"sketch": sketch, "size": "6 mm", "web": "1.5 mm", "depth": "2 mm"});
+    h.app.run("solid.cell_grid", hexagons).unwrap();
+    let mut kind = h.app.session.doc.find_feature("CellGrid1").unwrap().kind.clone();
+    if let FeatureKind::CellGrid { shape, seed, irregularity, corner_radius, .. } = &mut kind {
+        *shape = serde_json::from_value(json!("voronoi")).unwrap();
+        *seed = Some("7".into());
+        *irregularity = Some("0.4".into());
+        *corner_radius = Some("0.5 mm".into());
+    }
+    let Some((Kind::CellGrid(c), ..)) = crate::dialogs_cell_grid::for_feature(&h.app, &kind) else { panic!() };
+    assert_eq!((c.shape, c.seed.as_str(), c.irregularity.as_str(), c.corner_radius.as_str()), (6, "7", "0.4", "0.5 mm"));
 }
 
 /// Mode is Cut unless Raised is chosen: Cut sends no mode, Raised sends `raised`, the body grows
@@ -4630,4 +4706,35 @@ fn an_applied_parameter_hole_edit_keeps_following_the_automatic_drill() {
         let error = preview_commands(&h.app, &d).unwrap_err();
         assert!(error.contains("unknown tapped thread `unknown_size`"), "{error}");
     }
+}
+
+/// Reverse Normal and Thicken show each picked surface's normal as an arrow (#24925): the exact
+/// normal, the way Reverse Normal will turn it, the way Thicken grows (both ways when symmetric).
+#[test]
+fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Sheet".into() }];
+    let dirs = |h: &Harness, d: &Dialog| crate::canvas::normal_arrows(&h.app, d).iter().map(|(_, n)| n.z.round() as i32).collect::<Vec<_>>();
+    let mut thicken = Dialog::for_command(&h.app, "surface.thicken").unwrap();
+    if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+        *thickness = "2".into();
+    }
+    assert_eq!(dirs(&h, &thicken), [1]);
+    if let Kind::Surface(Surf::Thicken { thickness, .. }) = &mut thicken.kind {
+        *thickness = "-2".into();
+    }
+    assert_eq!(dirs(&h, &thicken), [-1]);
+    if let Kind::Surface(Surf::Thicken { symmetric, .. }) = &mut thicken.kind {
+        *symmetric = true;
+    }
+    assert_eq!(dirs(&h, &thicken), [1, -1]);
+    let reverse = Dialog::for_command(&h.app, "surface.reverse_normal").unwrap();
+    assert_eq!(dirs(&h, &reverse), [-1], "the arrow shows the way the face will point");
+    h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
+    assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
