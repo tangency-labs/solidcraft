@@ -5023,7 +5023,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
         let direction = match p.get("direction").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => {
-                let d = vec3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
+                let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
                 if !(d.len() > 1e-12) {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }
