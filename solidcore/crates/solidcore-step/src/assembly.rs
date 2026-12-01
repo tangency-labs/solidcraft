@@ -52,6 +52,10 @@ mod wound;
 
 /// Most control points in one direction of a schema spline.
 pub(crate) const MAX_SPLINE_POINTS: usize = solidcore_record::brep::MAX_SPLINE_CONTROLS;
+/// Control points one part of a wound edge's pcurve is held to. Half of the `4_096` cap this
+/// split was written against. The record cap is higher now; the split stays, so a coarse file
+/// still cuts a long helix where the tighter pcurve fit needs it.
+const WOUND_PCURVE_PART: usize = 2_048;
 /// Highest schema spline degree.
 pub(crate) const MAX_SPLINE_DEGREE: usize = 16;
 /// The largest tolerance (mm) an edge or vertex is given: SMLib takes none larger (smlib.h's
@@ -2301,7 +2305,7 @@ impl<'t> Assembly<'t> {
 
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
     /// dozens of times) whose pcurve there ([`wound::pcurve`]) would take more control points than
-    /// a spline holds: into the fewest parts of at most half that many each, at ends of its pieces
+    /// [`WOUND_PCURVE_PART`]: into the fewest parts of at most that many each, at ends of its pieces
     /// spread evenly along it, so each part's pcurve fits with room to spare. The parts share
     /// their new vertices with every face the edge bounds. Returns how many edges were split. A
     /// pcurve that cannot be made is left for the face's own pcurves to refuse.
@@ -2328,7 +2332,7 @@ impl<'t> Assembly<'t> {
                 }
                 let Ok(ends) = wound::piece_ends(&label, &edge.curve, edge.interval, edge.pcurve_tolerance) else { continue };
                 let pieces = ends.len().saturating_sub(1);
-                let half = MAX_SPLINE_POINTS >> 1;
+                let half = WOUND_PCURVE_PART;
                 let parts = wound::points_of(pieces).saturating_add(half.saturating_sub(1)).checked_div(half).unwrap_or(0);
                 if parts < 2 {
                     continue;
