@@ -517,6 +517,24 @@ pub fn project_curve(
     tol: f64,
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
+    project_curve_within(curve, interval, forward, ends, frame, tol, work, &mut {
+        crate::prism::read::NET_WORK
+    })
+}
+
+/// [`project_curve`] with the body's net budget `nets` ([`crate::prism::read::NET_WORK`]), shared
+/// with the other edges of the body.
+#[allow(clippy::too_many_arguments)]
+pub fn project_curve_within(
+    curve: &Curve,
+    interval: [f64; 2],
+    forward: bool,
+    ends: [Vec3; 2],
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
+) -> Option<Vec<PlanarPiece>> {
     let k = crate::Kernel::default();
     let native = crate::curve::from_parameters::from_parameters(&k, curve, interval).ok()?;
     let run = Run {
@@ -525,7 +543,7 @@ pub fn project_curve(
         forward,
         ends,
     };
-    crate::prism::read::planar_curves(&k, &run, frame, tol, work)
+    crate::prism::read::planar_curves_within(&k, &run, frame, tol, work, nets)
 }
 
 /// The exact circular image of a cylinder boundary viewed along its axis.
@@ -585,6 +603,22 @@ pub fn has_parallel_projection(
     tol: f64,
     work: &mut usize,
 ) -> bool {
+    has_parallel_projection_within(curve, interval, ends, frame, tol, work, &mut {
+        crate::prism::read::NET_WORK
+    })
+}
+
+/// [`has_parallel_projection`] with the body's net budget `nets`
+/// ([`crate::prism::read::NET_WORK`]), shared with the other edges of the body.
+pub fn has_parallel_projection_within(
+    curve: &Curve,
+    interval: [f64; 2],
+    ends: [Vec3; 2],
+    frame: &Frame,
+    tol: f64,
+    work: &mut usize,
+    nets: &mut usize,
+) -> bool {
     let k = crate::Kernel::default();
     let Ok(native) = crate::curve::from_parameters::from_parameters(&k, curve, interval) else {
         return false;
@@ -595,7 +629,7 @@ pub fn has_parallel_projection(
         forward: true,
         ends,
     };
-    crate::prism::read::parallel_curves(&k, &run, frame, tol, work).is_some()
+    crate::prism::read::parallel_curves_within(&k, &run, frame, tol, work, nets).is_some()
 }
 
 /// Preserve a full analytic ellipse's identity without interpreting its NURBS

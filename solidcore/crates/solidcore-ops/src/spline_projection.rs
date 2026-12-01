@@ -13,6 +13,8 @@ pub use crate::prism::{PlanarPiece, PlanarSpline};
 
 /// The certificate work an edge's exact projection may take before it is not read.
 const EDGE_WORK: usize = 262_144;
+/// The budget of a body's big nets ([`solidcore::prism::read::NET_WORK`]).
+pub const NET_WORK: usize = solidcore::prism::read::NET_WORK;
 
 fn kernel_spline(s: &PlanarSpline) -> solidcore::prism::read::PlanarSpline {
     solidcore::prism::read::PlanarSpline {
@@ -143,6 +145,18 @@ pub fn project_edges(
     edges: &[usize],
     tol: f64,
 ) -> Vec<Option<Vec<PlanarPiece>>> {
+    project_edges_within(body, plane, edges, tol, &mut { NET_WORK })
+}
+
+/// [`project_edges`] where the big nets of the edges draw on `nets`, a budget the caller starts
+/// at [`NET_WORK`] and shares among every read of one body.
+pub fn project_edges_within(
+    body: &solidcore_record::brep::Brep,
+    plane: &Plane,
+    edges: &[usize],
+    tol: f64,
+    nets: &mut usize,
+) -> Vec<Option<Vec<PlanarPiece>>> {
     edges
         .iter()
         .map(|i| {
@@ -154,15 +168,18 @@ pub fn project_edges(
             };
             let ends = [at(edge.vertices[0])?, at(edge.vertices[1])?];
             let mut work = EDGE_WORK;
-            project_curve(
-                edge.parameters(),
+            let curve = convert::curve(edge.parameters()).ok()?;
+            kernel::project_curve_within(
+                &curve,
                 edge.interval,
                 true,
-                ends,
-                plane,
+                ends.map(convert::vec3),
+                &convert::plane(plane),
                 tol,
                 &mut work,
+                nets,
             )
+            .map(record_pieces)
         })
         .collect()
 }
@@ -215,6 +232,18 @@ pub fn has_parallel_projection(
     index: usize,
     tol: f64,
 ) -> bool {
+    has_parallel_projection_within(body, plane, index, tol, &mut { NET_WORK })
+}
+
+/// [`has_parallel_projection`] where the edge's big net draws on `nets` (see
+/// [`project_edges_within`]).
+pub fn has_parallel_projection_within(
+    body: &solidcore_record::brep::Brep,
+    plane: &Plane,
+    index: usize,
+    tol: f64,
+    nets: &mut usize,
+) -> bool {
     let Some(edge) = body.edges.get(index) else {
         return false;
     };
@@ -230,13 +259,14 @@ pub fn has_parallel_projection(
         return false;
     };
     let mut work = EDGE_WORK;
-    kernel::has_parallel_projection(
+    kernel::has_parallel_projection_within(
         &curve,
         edge.interval,
         [a, b],
         &convert::plane(plane),
         tol,
         &mut work,
+        nets,
     )
 }
 

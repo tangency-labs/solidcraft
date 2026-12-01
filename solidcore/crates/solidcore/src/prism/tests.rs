@@ -25,7 +25,8 @@ use super::profile::{
     Region2, Seg2,
 };
 use super::read::{
-    arc_before_line, circular_boundary, planar_curves, planar_pieces, PlanarPiece, Run,
+    arc_before_line, circular_boundary, planar_curves, planar_curves_within, planar_pieces,
+    PlanarPiece, Run, NET_WORK,
 };
 use super::sheet::{region_loops, sheet_regions, weld_lines};
 use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
@@ -5980,4 +5981,97 @@ fn regions_overlap_thin_regions_touching_along_an_edge_share_no_area() {
     assert_ne!(regions_overlap(&low, &high, eps), Some(true));
     let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
     assert_eq!(regions_overlap(&sq, &sq.clone(), eps), Some(true));
+}
+
+/// A clamped spline of `n` controls and degree `p` on a circle of radius 10, with knots 0, 1, 2...
+fn big_circle_net(k: &Kernel, n: usize, p: usize) -> (Curve, Vec<f64>) {
+    let end = (n - p) as f64;
+    let mut knots = vec![0.0; p + 1];
+    knots.extend((1..n - p).map(|i| i as f64));
+    knots.extend(std::iter::repeat_n(end, p + 1));
+    let homogeneous = (0..n)
+        .map(|i| {
+            let t = TAU * (i as f64) / (n as f64);
+            [10.0 * det::cos(t), 10.0 * det::sin(t), 0.0, 1.0]
+        })
+        .collect();
+    let (c, _) = spline(k, knots.clone(), homogeneous);
+    (c, knots)
+}
+
+/// Edges that share one big curve spend one budget between them. A net of `n` controls and
+/// degree `p` is charged `n (p + 1) 2` units to cut, from the budget of nets a body shares; the
+/// budget is `NET_WORK` units, so exactly `NET_WORK / (n (p + 1) 2)` (rounded down) of any number
+/// of edges are read, in order, and the rest are not read, as an edge not read exactly is. A net
+/// of 4096 controls or fewer is charged to the edge, as before, and takes nothing from it.
+#[test]
+fn edges_sharing_one_big_spline_spend_one_budget() {
+    let k = Kernel::default();
+    let n = 131_072;
+    let edges = 300;
+    for (p, reads) in [(3usize, 16usize), (16, 3)] {
+        let unit = n * (p + 1) * 2;
+        assert_eq!(NET_WORK / unit, reads, "degree {p}");
+        let (c, knots) = big_circle_net(&k, n, p);
+        let (lo, hi) = (knots[p], knots[n]);
+        let width = 0.4 * (hi - lo);
+        let mut nets = NET_WORK;
+        let mut got = Vec::new();
+        for i in 0..edges as u32 {
+            let start = lo + 0.3 * (hi - lo) + f64::from(i % 7u32);
+            let r = run(&k, &c, Extent1d::from_min_max(start, start + width), true);
+            let mut work = 262_144usize;
+            got.push(planar_curves_within(&k, &r, &xy(), 1e-7, &mut work, &mut nets).is_some());
+        }
+        let read = got.iter().filter(|g| **g).count();
+        assert_eq!(read, reads, "degree {p}: edges read");
+        assert!(
+            got[..reads].iter().all(|g| *g),
+            "degree {p}: the first edges are read"
+        );
+        assert!(
+            got[reads..].iter().all(|g| !*g),
+            "degree {p}: the rest are not"
+        );
+        assert_eq!(nets, NET_WORK - reads * unit, "degree {p}: budget left");
+
+        // an ordinary edge of the same body is read, and takes nothing from the net budget
+        let (small, sk) = big_circle_net(&k, 4_096, p);
+        let r = run(
+            &k,
+            &small,
+            Extent1d::from_min_max(sk[p] + 0.5, sk[4_096] - 0.5),
+            true,
+        );
+        let mut work = 262_144usize;
+        assert!(planar_curves_within(&k, &r, &xy(), 1e-7, &mut work, &mut nets).is_some());
+        assert_eq!(
+            nets,
+            NET_WORK - reads * unit,
+            "degree {p}: a small net is not charged to it"
+        );
+        // (the analytic attempt before it may take a little more)
+        assert!(
+            262_144 - work >= 4_096 * (p + 1) * 2,
+            "degree {p}: a small net is charged to the edge"
+        );
+    }
+}
+
+/// One legal big edge is read whatever the body holds before it, and by the public entry that
+/// takes no shared budget.
+#[test]
+fn one_big_spline_edge_is_read_from_a_fresh_budget() {
+    let k = Kernel::default();
+    let (n, p) = (131_072, 16);
+    let (c, knots) = big_circle_net(&k, n, p);
+    let (lo, hi) = (knots[p], knots[n]);
+    let r = run(
+        &k,
+        &c,
+        Extent1d::from_min_max(lo + 0.3 * (hi - lo), lo + 0.7 * (hi - lo)),
+        true,
+    );
+    let mut work = 262_144usize;
+    assert!(planar_curves(&k, &r, &xy(), 1e-7, &mut work).is_some());
 }

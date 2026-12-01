@@ -2907,12 +2907,14 @@ impl Body {
             return vec![None; indices.len()];
         }
         let tol = self.planar_edges_tolerance();
+        // One budget for the big nets of all the edges (a body's edges often share one curve).
+        let mut nets = solidcore_ops::spline_projection::NET_WORK;
         indices
             .iter()
             .map(|&i| {
                 let (record, index) = self.projection_record(i);
-                if solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, tol) {
-                    solidcore_ops::spline_projection::project_edges(&record, plane, &[index], tol).pop().flatten()
+                if solidcore_ops::spline_projection::has_parallel_projection_within(&record, plane, index, tol, &mut nets) {
+                    solidcore_ops::spline_projection::project_edges_within(&record, plane, &[index], tol, &mut nets).pop().flatten()
                 } else {
                     self.cylinder_projection_in(&record, plane, index, tol)
                 }
