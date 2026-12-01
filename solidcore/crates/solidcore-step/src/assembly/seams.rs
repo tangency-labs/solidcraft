@@ -345,7 +345,7 @@ fn meridian(profile: &BCurve, o: Vec3, k: Vec3, angle: f64) -> R<BCurve> {
 /// its knot width) started at `s` instead, exactly: `s` inserted to full multiplicity, then the
 /// piece from `s` to the end followed by the piece from the start to `s`, moved on by a period.
 /// The same points at parameters a period apart before `s`; `None` for another surface or an `s`
-/// outside the open domain.
+/// outside the open domain. An `s` within rounding of a knot is taken at the knot.
 pub(crate) fn restarted(surface: &BSurface, s: f64, period: f64) -> Option<BSurface> {
     use solidcore::eval::pcurve::segment;
     let (u_knots, v_knots, rows): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>) = match surface {
@@ -358,7 +358,13 @@ pub(crate) fn restarted(surface: &BSurface, s: f64, period: f64) -> Option<BSurf
     let n = rows.len();
     let p = u_knots.len().checked_sub(n + 1)?;
     let (u0, u1) = (*u_knots.get(p)?, *u_knots.get(n)?);
-    if !(u0 < s && s < u1) || !((u1 - u0 - period).abs() <= 1e-9 * period.max(1.0)) {
+    let rounding = 1e-9 * period.max(1.0);
+    // A start within rounding of a knot is that knot. One found from samples lands a rounding
+    // error off a knot where the stretch a face leaves free has a knot at its middle; started
+    // there, the span between the two is narrower than any trim can use, and its two ends read
+    // as one knot repeated more often than the degree allows.
+    let s = u_knots.iter().copied().find(|k| (k - s).abs() <= rounding).unwrap_or(s);
+    if !(u0 < s && s < u1) || !((u1 - u0 - period).abs() <= rounding) {
         return None;
     }
     // Each v column of control points across u is a curve along u.
