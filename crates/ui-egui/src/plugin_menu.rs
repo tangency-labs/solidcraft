@@ -1187,6 +1187,49 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     rows
 }
 
+/// The Model ribbon menu preserves the ordinary Plugins entries and adds a
+/// shared secondary pin toggle to each eligible individual ribbon command.
+pub(crate) fn ribbon_pin_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
+    let buttons = ribbon_buttons(app);
+    fn add_pins(app: &SolveApp, buttons: &[RibbonButton], items: &mut [ui_kit::Item]) {
+        for item in items {
+            if let Some((p, e)) = item
+                .id
+                .strip_prefix("entry:")
+                .and_then(|id| id.split_once(':'))
+                .and_then(|(p, e)| Some((p.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
+                && let Some(plugin) = app.plugin_menu.listed.get(p)
+                && let Some(entry) = plugin.entries.get(e)
+            {
+                let id = format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name);
+                if buttons.iter().any(|button| button.id == id) {
+                    let pinned = app.toolbar_custom.plugin_pinned(&id);
+                    let label = if pinned { tr!(app, "ui.removeFromToolbar") } else { tr!(app, "ui.pinToToolbar") };
+                    let mut pin = ui_kit::Item::action(&format!("plugin_pin:{id}"), label, if pinned { "status_pin" } else { "plus" })
+                        .checked(pinned)
+                        .keep_open(true);
+                    pin.tip = Some(label.to_owned());
+                    item.secondary = Some(Box::new(pin));
+                }
+            }
+            add_pins(app, buttons, &mut item.children);
+        }
+    }
+    let mut items = rows(app);
+    add_pins(app, &buttons, &mut items);
+    items
+}
+
+/// Dispatch a pin without running its plugin command. Recheck that the
+/// command is still eligible (the plugin may have changed while open).
+pub(crate) fn choose_pin(app: &mut SolveApp, id: &str) -> bool {
+    let Some(command) = id.strip_prefix("plugin_pin:") else { return false };
+    if ribbon_buttons(app).iter().any(|b| b.id == command && b.id.starts_with(RIBBON_PREFIX)) {
+        app.toolbar_custom.toggle_plugin_pin(command);
+    }
+    true
+}
+
 /// The Plugins button was clicked at `rect`: open the menu (reading the installed plugins), or
 /// close it.
 pub(crate) fn toggle(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
@@ -1254,6 +1297,7 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let rows = match &app.plugin_menu.ribbon_group {
         Some(id) => ribbon_group_rows(app, id),
+        None if app.plugin_menu.y.is_some() => ribbon_pin_rows(app),
         None => rows(app),
     };
     if rows.is_empty() {
@@ -1268,7 +1312,9 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     if out.close {
         app.plugin_menu.open = false;
     }
-    if let Some(picked) = out.picked {
+    if let Some(picked) = out.picked
+        && !choose_pin(app, &picked.id)
+    {
         choose(app, &picked.id);
     }
 }

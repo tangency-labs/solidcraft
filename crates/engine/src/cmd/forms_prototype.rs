@@ -5439,6 +5439,7 @@ mod tests {
                     components: vec![],
                     skip: vec![],
                     records: None,
+                    body_index: None,
                 },
                 Some("CurvedSupport"),
             )
