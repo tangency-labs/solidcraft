@@ -814,7 +814,7 @@ impl Assembly<'_> {
                     })
                 };
                 let (mut va, mut vb) = (v_of(pa)?, v_of(pb)?);
-                if eval.domain().period[across].is_some() {
+                if eval.domain().period.get(across).is_some_and(Option::is_some) {
                     // The face is on the left of the positive rim: increasing v for a rim in
                     // +u, decreasing u for one in +v. At the end of the knot range the same
                     // vertex has two parameters. Use the one on the band's side.
