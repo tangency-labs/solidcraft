@@ -994,8 +994,10 @@ const MAX_GAP_CURVES: usize = 20_000;
 /// laid out as a # is one (#19963). A drawn loop is a circle or another closed curve, or a run of
 /// curves end to end that closes with exactly two curve ends at each corner. A profile is a gap
 /// when every curve of its outer loop belongs to such a loop and no loop of their group holds it.
-/// The group is the loops that bound a profile together, joined through every such profile: the
-/// loops that cross or touch. The centre cell of a 3 x 3 grid of overlapping squares is bounded by
+/// The group is the loops that bound a profile together, joined through every such profile, so
+/// loops that cross each other (two loops that meet only at a point are not joined by that). An
+/// outline that crosses none of them is not in the group: it counts only through nesting. The
+/// centre cell of a 3 x 3 grid of overlapping squares is bounded by
 /// four squares that do not hold it, but the middle square holds it, so it is no gap (#24857).
 /// A profile bounded in part by any other curve (a line that crosses the drawing, a branch) is
 /// never a gap, so regions that open curves close off stay as they are.
@@ -1026,8 +1028,8 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
             p.outer_curves.iter().map(|id| loop_of.get(id.as_str()).copied()).collect()
         })
         .collect();
-    // Loops that bound one profile together cross or touch: one group, joined through every such
-    // profile.
+    // Loops that bound one profile together cross each other: one group, joined through every
+    // such profile.
     let mut group: Vec<usize> = (0..loops.len()).collect();
     for around in arounds.iter().flatten() {
         let mut ls = around.iter();
@@ -1037,7 +1039,14 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
             }
         }
     }
-    let holds = |l: usize, probe: Vec2| loops.get(l).is_none_or(|(_, lp)| lp.contains(probe));
+    let mut members: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for l in 0..loops.len() {
+        members.entry(find(&mut group, l)).or_default().push(l);
+    }
+    // Each loop's polyline (as `Loop2::contains` builds it) and box, once.
+    let polys: Vec<Ring<Vec2>> = loops.iter().map(|(_, lp)| lp.polyline(1e-3)).collect();
+    let boxes: Vec<Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
+    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| pl.contains(probe));
     profiles
         .iter()
         .zip(&arounds)
@@ -1050,8 +1059,8 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
             // A loop of the group that does not bound the profile may still hold it: the middle
             // square of a 3 x 3 grid of overlapping squares holds the centre cell (#24857).
             let Some(&first) = around.iter().next() else { return false };
-            let root = find(&mut group, first);
-            !(0..loops.len()).any(|l| !around.contains(&l) && find(&mut group, l) == root && holds(l, probe))
+            let Some(others) = members.get(&find(&mut group, first)) else { return false };
+            !others.iter().any(|l| !around.contains(l) && holds(*l, probe))
         })
         .collect()
 }
