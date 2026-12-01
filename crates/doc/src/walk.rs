@@ -131,6 +131,7 @@ impl Walk for solidcraft_kernel::DraftCorner {}
 impl Walk for crate::MorphMapMode {}
 impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
+impl Walk for crate::document::HoleMeasure {}
 impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}

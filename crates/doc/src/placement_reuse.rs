@@ -108,7 +108,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
     match &f.kind {
         // A cylinder placed by reference edges follows the body it stands on.
         FeatureKind::Cylinder { references, .. } if !references.is_empty() => false,
-        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation: Operation::NewBody, centred: _ }
+        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation: Operation::NewBody, centred: _, turn: _ }
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
@@ -376,7 +376,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && sketch.wire_constraints.iter().all(|c| c.kind.model_plane().is_none())
                 && local_plane(plane, 0)
         }
-        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _ }
+        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation }
         | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation } => {
@@ -524,6 +524,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             to,
             references,
             old_surface_start: _,
+            measure_from: _,
             hardware: _,
             far: _,
         } => {

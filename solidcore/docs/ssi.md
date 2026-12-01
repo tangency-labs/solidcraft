@@ -346,7 +346,12 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    a pair just touching is a graze, answered by intersecting the two boundary curves.
 4. **Boundary start points.** `find_boundary_start_points` (`p3.rs`) intersects each surface's
    natural boundary curves with the other surface. Each start point is traced (§4.3), backwards too
-   when the curve is open and starts along a boundary.
+   when the curve is open and starts along a boundary. A solution on the seam of a closed
+   direction whose two surface points are apart, and from which the seam's gap to the other
+   surface grows on both sides, is the seam's closest approach to that surface and not a point of
+   the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
+   passes through a start point on a boundary it runs along, so the point put the curve's UV image
+   on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
 5. **Interior start points.** `find_interior_curves` (`adv_surface_intersector.rs`) takes one
    candidate per intersecting leaf pair from the global solve and traces it when the normals are at
    least 5 degrees apart at the guess and 2 degrees at the solution, and the point is not on a curve
@@ -383,6 +388,11 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+- **Beside a seam.** The corrector accepts a guess within the tolerance and clamps it to the
+  domains, so a step clipped onto a seam can come back as the seam's own point. Where the curve
+  runs along the seam there, the solve is run again to rounding, and a root inside the domain is
+  the trace's point (`root_beside_seam`, `p3.rs`): the curve reaches a seam only where the
+  intersection does, and does not end at one it runs beside.
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.

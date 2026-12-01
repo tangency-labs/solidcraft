@@ -1,8 +1,8 @@
 //! An as-built joint made at an origin on one of its parts follows that origin's face or hole as
 //! the design changes, instead of holding the frame where it was made.
 
-use serde_json::json;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::tests::{occ, place, run};

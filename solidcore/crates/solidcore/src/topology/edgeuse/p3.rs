@@ -6141,7 +6141,7 @@ mod tests {
         let mut pb_surface = Surface::from(pb);
         pb_surface.set_owner(owner);
         pb_surface.set_owner_zone_tol_3d(owner_tol);
-        assert!(pb_surface.content(&mut Digest::new()).is_none());
+        assert!(pb_surface.content(&mut Digest::new()).is_some());
         assert!(pb_surface.eval_content(&mut Digest::new()).is_some());
         b.face_mut(face).unwrap().surface = Some(pb_surface);
 
