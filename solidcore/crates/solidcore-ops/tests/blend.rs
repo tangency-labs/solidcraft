@@ -3349,6 +3349,53 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
     }
 }
 
+/// A record's blend face keeps the UV trims the record gives its uses: the blend is its net with
+/// the definition over it, on the net's parameters, so the trims the record holds on the net (the
+/// blend's own, as written) are its trims still. Giving the face its definition back on read
+/// (`adopt_definitions`, `SetSurface`) dropped them, and the first check or bounds of each body
+/// read made them again, dropping points on the definition S and measuring each edge's gap on S
+/// for the fit (T-1613: a fifth of a fillet feature's work).
+#[test]
+fn a_records_blend_faces_keep_their_uv_trims_on_read() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let e = edge_at(&b, [10.0, 10.0, 30.0]);
+    let start = vertex_at(&b, [10.0, 0.0, 30.0]);
+    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let (mut made, _) = solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    let blends: Vec<FaceId> = made
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            made.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)))
+        })
+        .collect();
+    assert!(
+        !blends.is_empty(),
+        "the variable round was read without its definition"
+    );
+    let before = k.work_counters.uv_trim_builds();
+    for f in blends {
+        solidcore::topology::face::p3::create_uv_trim_curves(&k, &mut made, f, false, None)
+            .unwrap();
+    }
+    assert_eq!(
+        k.work_counters.uv_trim_builds() - before,
+        0,
+        "a blend face read from its record made its UV trims again"
+    );
+}
+
 /// A law with a corner rounds its edge as the union of its balls (`docs/generic-blend.md` §3.2,
 /// "Corners in a radius law"): at a peak the two sides' rounds cross and end on their crossing,
 /// at a dip the corner ball's zone lies between them. Each removes its balls' union, integrated
