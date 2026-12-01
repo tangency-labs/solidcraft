@@ -1177,6 +1177,22 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     // resolved to a sketch curve therefore replaces any face in the selection with that curve.
     // The menu then follows the pick.
     let occ_paths = sel_occurrence_paths(app);
+    // Ground/Unground the complete multi-selection as one assembly operation. Resolve faces,
+    // edges and bodies to their owning placement too, just as Isolate and Enable do.
+    let selected_paths = viewport_selected_paths(app);
+    let selected_occurrences: std::collections::BTreeSet<u64> = selected_paths
+        .iter()
+        .filter_map(|path| app.session.occurrence_placement(path).ok().map(|placement| placement.occurrence))
+        .filter(|id| *id != 0)
+        .collect();
+    if selected_occurrences.len() > 1 {
+        let any_free = app.session.doc.active_occurrences().any(|o| selected_occurrences.contains(&o.id) && !o.grounded);
+        let label = if any_free { "Ground Selected" } else { "Unground Selected" };
+        v.push(cmd(app, "occurrence.ground_selected", label).with(json!({
+            "occurrences": selected_occurrences.iter().copied().collect::<Vec<_>>()
+        })));
+        v.push(Item::sep());
+    }
     let solid = has(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. } | Sel::Body { .. })) || !occ_paths.is_empty();
     // Faces, edges or bodies selected: the others of their kind can be selected instead (#18107).
     if has(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })) {
@@ -5358,6 +5374,34 @@ mod tests {
         run_item(&mut h.app, &edge_isolate, Pos2::ZERO);
         assert!(h.app.session.body_visible("BoxA") && h.app.session.body_visible("BoxB"));
         assert!(!h.app.session.body_visible("BoxC"));
+    }
+
+    #[test]
+    fn multi_occurrence_selection_offers_batch_ground_and_unground() {
+        let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
+        h.app.session.selection = vec![
+            Sel::Occurrence { path: vec![occ_a] },
+            Sel::Occurrence { path: vec![occ_b] },
+        ];
+
+        let menu = items(&h.app, &Target::Viewport);
+        let ground = menu.iter().find(|i| i.id == "occurrence.ground_selected").cloned()
+            .expect("multiple selected occurrences offer Ground Selected");
+        assert_eq!(ground.label, "Ground Selected");
+        assert_eq!(ground.params, Some(json!({"occurrences": [occ_a, occ_b]})));
+        run_item(&mut h.app, &ground, Pos2::ZERO);
+        assert!(h.app.session.doc.occurrences.iter().find(|o| o.id == occ_a).unwrap().grounded);
+        assert!(h.app.session.doc.occurrences.iter().find(|o| o.id == occ_b).unwrap().grounded);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_c).unwrap().grounded);
+
+        let menu = items(&h.app, &Target::Viewport);
+        let unground = menu.iter().find(|i| i.id == "occurrence.ground_selected").cloned()
+            .expect("the same selection offers Unground Selected");
+        assert_eq!(unground.label, "Unground Selected");
+        run_item(&mut h.app, &unground, Pos2::ZERO);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_a).unwrap().grounded);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_b).unwrap().grounded);
+        assert!(!h.app.session.doc.occurrences.iter().find(|o| o.id == occ_c).unwrap().grounded);
     }
 
     #[test]
