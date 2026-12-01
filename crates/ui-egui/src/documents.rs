@@ -848,10 +848,163 @@ pub(crate) fn sync_views(app: &mut SolveApp) {
     }
 }
 
+/// Embedded component views belong to the original design session, but identify one exact
+/// occurrence so repeated instances can be edited in their own assembly position.
+const EMBEDDED_PART_SUBJECT: &str = "embedded-part:";
+
+fn part_view_subject(view: &DesignView) -> Option<(&str, u64)> {
+    let (path, source) = view.subject.as_deref()?.strip_prefix(EMBEDDED_PART_SUBJECT)?.rsplit_once('@')?;
+    Some((path, source.parse().ok()?))
+}
+
+pub(crate) fn part_view_path(view: &DesignView) -> Option<Vec<u64>> {
+    let path = part_view_subject(view)?.0.split('/').map(str::parse).collect::<Result<Vec<u64>, _>>().ok()?;
+    (!path.is_empty() && path.len() <= 64).then_some(path)
+}
+
+pub(crate) fn part_workspace(app: &SolveApp) -> bool {
+    part_view_subject(app.docs.views.active()).is_some()
+}
+
+/// Open a component in a view of the same design session, preserving its precise placement.
+pub(crate) fn open_embedded_part(app: &mut SolveApp, path: &[u64]) -> Result<(), String> {
+    let placement = app.session.occurrence_placement(path).map_err(|e| e.to_string())?;
+    if app.dialog.is_some()
+        || app.tool.is_some()
+        || app.session.active_sketch.is_some()
+        || app.applying.is_some()
+        || app.file_load_holds()
+        || app.saving.is_some()
+    {
+        return Err(app.tr("ui.edit_in_place_busy").into());
+    }
+    let camera = app.cam;
+    let previous = app.docs.views.active();
+    let old_view = previous.id;
+    let source = part_view_subject(previous).map_or(old_view, |(_, source)| source);
+    let subject = format!(
+        "{EMBEDDED_PART_SUBJECT}{}@{source}",
+        path.iter().map(u64::to_string).collect::<Vec<_>>().join("/")
+    );
+    let existing = crate::view_windows::layout_views(app)
+        .into_iter()
+        .find(|(_, view)| view.subject.as_deref() == Some(subject.as_str()))
+        .map(|(window, view)| (window, view.id));
+    if let Some((window, view)) = existing {
+        return crate::view_windows::focus_view(app, view, Some(window));
+    }
+    let opened = change_views(app, |views| {
+        let id = views.open(ViewKind::Model, Some(subject.clone()), true);
+        let matches = views.active().subject.as_deref() == Some(subject.as_str());
+        if matches {
+            views.rename(id, &placement.name);
+        }
+        matches
+    });
+    if !opened {
+        return Err(app.tr("ui.embedded_part_open_failed").into());
+    }
+    if app.session.active_occurrence_path.as_deref() != Some(path)
+        && let Err(error) = app.run(
+            "component.activate",
+            json!({"component": placement.component, "occurrence": placement.occurrence, "path": path}),
+        )
+    {
+        if app.docs.views.active().id != old_view {
+            finish_embedded_part(app);
+            activate_local_view(app, old_view);
+        }
+        return Err(error);
+    }
+    app.cancel_view_animation();
+    app.cam = camera;
+    app.tree.timeline_scope = crate::timeline_scope::Scope::Follow;
+    Ok(())
+}
+
+pub(crate) fn finish_embedded_part(app: &mut SolveApp) -> bool {
+    let view = app.docs.views.active();
+    let Some((_, source)) = part_view_subject(view) else { return false };
+    let id = view.id;
+    if app.view_windows.is_child() && app.docs.views.get(source).is_none() {
+        view_close(app, id);
+        view_activate(app, source);
+        return true;
+    }
+    let assembly = app
+        .docs
+        .views
+        .get(source)
+        .filter(|view| view.kind == ViewKind::Model && part_view_subject(view).is_none())
+        .or_else(|| {
+            app.docs
+                .views
+                .views()
+                .iter()
+                .find(|view| view.kind == ViewKind::Model && part_view_subject(view).is_none())
+        })
+        .map(|view| view.id);
+    if let Some(assembly) = assembly {
+        if activate_local_view(app, assembly) {
+            view_close(app, id);
+        }
+    } else {
+        change_views(app, |views| {
+            views.open(ViewKind::Model, None, true);
+            views.close(id);
+        });
+    }
+    true
+}
+
+/// Bind the active part's placement while a native view-window host borrows its view set.
+pub(crate) struct PartReceiver {
+    session: u64,
+    component: u64,
+    occurrence: Option<Vec<u64>>,
+}
+
+impl PartReceiver {
+    pub(crate) fn bind(app: &mut SolveApp) -> Option<Self> {
+        let path = part_view_path(app.docs.views.active())?;
+        let placement = app.session.occurrence_placement(&path).ok()?;
+        let component = std::mem::replace(&mut app.session.active_component, placement.component);
+        let occurrence = app.session.active_occurrence_path.replace(path);
+        Some(Self { session: app.session.uid, component, occurrence })
+    }
+
+    pub(crate) fn restore(self, app: &mut SolveApp) {
+        if app.session.uid == self.session {
+            app.session.active_component = self.component;
+            app.session.active_occurrence_path = self.occurrence;
+        }
+    }
+}
+
+fn follow_part_view(app: &mut SolveApp, previous_part: bool, next: &DesignView) {
+    if let Some(path) = part_view_path(next) {
+        match app.session.occurrence_placement(&path) {
+            Ok(placement) => {
+                let _ = app.run(
+                    "component.activate",
+                    json!({"component": placement.component, "occurrence": placement.occurrence, "path": path}),
+                );
+            }
+            Err(error) => {
+                let _ = app.run("component.activate", json!({"component": 0}));
+                app.set_status(error.to_string(), true);
+            }
+        }
+    } else if previous_part {
+        let _ = app.run("component.activate", json!({"component": 0}));
+    }
+}
+
 /// Change the shown design's views with `change`; when that changes the active view, the app
 /// shows the new one ([`apply_view`]).
 pub(crate) fn change_views<T>(app: &mut SolveApp, change: impl FnOnce(&mut ViewSet) -> T) -> T {
     let before = app.docs.views.active().id;
+    let previous_part = part_workspace(app);
     keep_look(app);
     let result = change(&mut app.docs.views);
     app.docs.navigation.retain(|id, _| app.docs.views.has_open_or_closed(*id) || app.view_windows.keeps_view(app.docs.active_tab, *id));
@@ -868,6 +1021,7 @@ pub(crate) fn change_views<T>(app: &mut SolveApp, change: impl FnOnce(&mut ViewS
             app.ui.perspective = perspective;
         }
         show_look(app, &active);
+        follow_part_view(app, previous_part, &active);
     }
     if let Err(error) = crate::sketch_view::sync(app) {
         app.set_status(error, true);
@@ -1080,12 +1234,14 @@ pub(crate) fn move_view_to_window(
 ) -> Result<solidcraft_views::Moved, solidcraft_views::MoveError> {
     keep_look(app);
     let before = app.docs.views.active().id;
+    let before_part = part_workspace(app);
     let moved = app.docs.views.move_to_window(id, target)?;
     if before != app.docs.views.active().id {
         let active = app.docs.views.active().clone();
         switch_navigation(app, before, active.id);
         apply_view(app, &active);
         show_look(app, &active);
+        follow_part_view(app, before_part, &active);
     }
     Ok(moved)
 }
@@ -1321,6 +1477,7 @@ fn views_to_remember(app: &SolveApp, i: usize) -> Option<(String, Value)> {
         let id = views.active().id;
         views.set_spec(id, solidcraft_viewport::ViewSpec::new(camera));
     }
+    views.drop_views(|view| part_view_path(view).is_none());
     // Persist views now; native placement restoration is a later slice.
     let windows: Vec<_> = views.windows().iter().map(|window| window.id).collect();
     for window in windows {
@@ -3352,7 +3509,10 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
         save_as_key: crate::keymap::effective(app, "file.save_as").unwrap_or_default(),
     };
     let menu = tab_menu(&menu_text);
-    let views_as_tabs = child || DesignTabPrefs::from(&app.preferences).views_as_tabs || !app.docs.views.windows().is_empty();
+    let views_as_tabs = child
+        || DesignTabPrefs::from(&app.preferences).views_as_tabs
+        || !app.docs.views.windows().is_empty()
+        || app.docs.views.views().iter().any(|view| part_view_path(view).is_some());
     let current_window = app.view_windows.current_window();
     let design_views: Vec<Vec<_>> = (0..n)
         .map(|design| {
