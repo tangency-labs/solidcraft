@@ -233,10 +233,12 @@ fn is_cli_name(program: &std::ffi::OsStr) -> bool {
 /// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
 /// kernel with the `kernel-probe` feature, for testing the seam.
 pub fn compiled_kernels() -> Vec<std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>> {
-    vec![
-        #[cfg(feature = "kernel-probe")]
-        std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel) as std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>,
-    ]
+    type Kernel = std::sync::Arc<dyn solidcraft_engine::kernel::api::HeldKernel>;
+    #[cfg(feature = "kernel-probe")]
+    let probe: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    #[cfg(not(feature = "kernel-probe"))]
+    let probe: Option<Kernel> = None;
+    probe.into_iter().collect()
 }
 
 /// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
