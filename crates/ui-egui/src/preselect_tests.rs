@@ -702,6 +702,34 @@ fn transform_face_ring_drags_restore_expressions_and_compose_about_world_axes() 
 }
 
 #[test]
+fn transform_face_ring_snaps_write_whole_degrees() {
+    use crate::dialogs::transform_face::drag;
+    use crate::gizmo::{Change, Drag, Handle};
+
+    let mut app = app_with(json!([{"command":"solid.box","params":{"length":10,"width":10,"height":10}}]));
+    app.session.selection = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    app.start("solid.transform_face");
+    let mut d = app.dialog.take().unwrap();
+    // The ring snaps in 5° steps held in radians; 3 and 6 steps do not convert back exactly.
+    let ring = |d: &mut Dialog, axis, steps: f64| {
+        let change = Change::Rotate { axis, angle: steps * 5f64.to_radians() };
+        drag(&app, d, Drag { handle: Handle::Ring(axis), change, started: true, done: true });
+    };
+    let written = |d: &Dialog| apply_commands(&app, d).unwrap().remove(0).1["angle"].clone();
+    for (steps, expected) in [(3.0, "15 deg"), (6.0, "30 deg")] {
+        let Kind::TransformFace { angle, .. } = &mut d.kind else { panic!("expected face form") };
+        *angle = "0 deg".into();
+        ring(&mut d, 0, steps);
+        assert_eq!(written(&d), expected);
+    }
+    // A turn about another world axis composes into a custom axis; its angle is rounded too.
+    ring(&mut d, 1, 6.0);
+    let text = written(&d);
+    let digits = text.as_str().and_then(|t| t.strip_suffix(" deg")).and_then(|t| t.split_once('.')).map_or(0, |(_, f)| f.len());
+    assert!(digits <= 4, "{text}");
+}
+
+#[test]
 fn transform_face_pick_pivot_on_corner_middle_and_face_center() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
