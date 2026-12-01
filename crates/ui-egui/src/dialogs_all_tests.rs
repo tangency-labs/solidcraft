@@ -1153,6 +1153,51 @@ fn scale_about_follows_the_features_before_it() {
     assert!(near(b.min, Vec3::new(-10.0, -10.0, -10.0)) && near(b.max, Vec3::new(30.0, 10.0, 10.0)), "{b:?}");
 }
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
+
+/// Move Face reuses the Offset Face history feature for translation and Draft for rotation.
+#[test]
+fn move_face_translate_and_rotate_use_the_selected_planar_face() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+    let pick_top = |h: &Harness, height: f64| {
+        let model = h.app.session.world_state().unwrap();
+        let body = model.body("Box").unwrap();
+        let index = (0..body.body.record().faces.len())
+            .find(|&i| body.body.planar_face(i).is_some_and(|p| p.normal().z > 0.999))
+            .unwrap();
+        Sel::Face { body: "Box".into(), index, point: Vec3::new(5.0, 5.0, height) }
+    };
+
+    h.app.session.selection = vec![pick_top(&h, 10.0)];
+    let mut dlg = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    assert!(!dlg.preview_enabled, "Move Face uses its lightweight boundary preview by default");
+    dlg.face_move_mode = 1;
+    dlg.face_move_axis = 2;
+    let Kind::OffsetFaces { distance } = &mut dlg.kind else { panic!("expected OffsetFaces") };
+    *distance = "2 mm".into();
+    for (command, params) in apply_commands(&h.app, &dlg).unwrap() {
+        assert_eq!(command, "solid.offset_face");
+        h.app.run(&command, params).unwrap();
+    }
+    let model = h.app.session.world_state().unwrap();
+    assert!((model.body("Box").unwrap().mesh().bounds().max.z - 12.0).abs() < 1e-6);
+
+    h.app.session.selection = vec![pick_top(&h, 12.0)];
+    let mut dlg = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    dlg.face_move_mode = 2;
+    dlg.face_move_axis = 0;
+    dlg.face_move_angle = "5 deg".into();
+    assert_eq!(dlg.primary().map(|(label, _, _)| label), Some("Angle"));
+    let commands = apply_commands(&h.app, &dlg).unwrap();
+    assert_eq!(commands[0].0, "solid.draft");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let model = h.app.session.world_state().unwrap();
+    let body = model.body("Box").unwrap();
+    assert!((body.mesh().bounds().max.z - (12.0 + 5.0 * 5.0_f64.to_radians().tan())).abs() < 1e-5);
+}
+
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
 form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth"]);
