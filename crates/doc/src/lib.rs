@@ -170,6 +170,7 @@ pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
 pub mod weld_edge;
+pub mod weld_fillet_apart;
 pub mod weld_float;
 pub mod weld_fusion;
 pub mod weld_groove;

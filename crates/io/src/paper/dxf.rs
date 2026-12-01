@@ -19,8 +19,8 @@
 //! - **Pictures** (shaded views, images) can't be lines: they are left out and counted in the
 //!   report.
 
-use solidcore_record::Seg2;
 use solidcraft_geom::paper::{Item, ObjectKind, Prepared};
+use solidcraft_kernel::api::record::Seg2;
 
 use crate::dxf_out::{
     DxfEntityWeight as EntityWeight, DxfFile, DxfLayerId as LayerId, DxfLinetype, DxfPath, DxfPathStyle, DxfShape,
@@ -125,7 +125,7 @@ pub fn paper_dxf(scene: &Prepared, wide_mm: &dyn Fn(u64) -> f64) -> Result<(Stri
                         wide,
                     )?;
                     let shapes = if *closed {
-                        let lp = solidcore_record::Loop2 { segs: path.clone() };
+                        let lp = solidcraft_kernel::api::record::Loop2 { segs: path.clone() };
                         path_shapes(DxfPath::Closed(&lp), DxfPathStyle::Polyline)?
                     } else {
                         path_shapes(DxfPath::Open(path), DxfPathStyle::Polyline)?
