@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceParams};
 use crate::Session;
@@ -189,6 +190,124 @@ fn a_placed_plates_midsurface_is_where_the_plate_is() {
     }
 }
 
+/// A session that ran `commands`, each a command and its parameters.
+fn design(commands: &[(&str, Value)]) -> Session {
+    let mut s = Session::default();
+    for (cmd, p) in commands {
+        s.execute(cmd, p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    }
+    s
+}
+
+/// `body`'s midsurface built with walls up to 5 mm (and `extra` parameters): its area, from the
+/// kernel's measure of the body made, and the reply's warning.
+fn midsurface_area(s: &mut Session, body: &str, extra: Value) -> (f64, String) {
+    let mut p = json!({"body": body, "max_thickness": "5 mm", "body_name": "Mid"});
+    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+        p.extend(extra.clone());
+    }
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+    (solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area, warning)
+}
+
+/// The analysis reply's joints of one kind.
+fn joints_of(reply: &Value, kind: &str) -> Vec<Value> {
+    reply
+        .get("joints")
+        .and_then(Value::as_array)
+        .map(|j| j.iter().filter(|x| x.get("kind").and_then(Value::as_str) == Some(kind)).cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A tube of radii 8 and 10 standing on a plate 60 x 60 x 4, its bore on through the plate: the
+/// tube's sheet (radius 9) runs down to the plate's halfway plane z = 2, and the plate's sheet
+/// reaches in to radius 9. 3600 - 81 pi + 2 pi 9 (40 - 2) = 3600 + 603 pi.
+#[test]
+fn a_tube_on_a_plate_is_joined_on_a_circle() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 60, "width": 60, "height": 4, "center": [0, 0, 2], "body_name": "Part"})),
+        ("solid.cylinder", json!({"radius": 10, "height": 38, "base": [0, 0, 2], "operation": "join", "targets": ["Part"]})),
+        ("solid.cylinder", json!({"radius": 8, "height": 42, "base": [0, 0, -1], "operation": "cut", "targets": ["Part"]})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let circles = joints_of(&analysis, "circle");
+    assert_eq!(circles.len(), 1, "{analysis}");
+    let radius = circles[0].get("radius").and_then(Value::as_f64);
+    assert!(radius.is_some_and(|r| (r - 9.0).abs() < 1e-9), "{analysis}");
+    let centre_z = circles[0].get("centre").and_then(|c| c.get(2)).and_then(Value::as_f64);
+    assert!(centre_z.is_some_and(|z| (z - 2.0).abs() < 1e-9), "{analysis}");
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    let expected = 3600.0 + 603.0 * std::f64::consts::PI;
+    assert!((area - expected).abs() < expected * 1e-4, "{area} against {expected}");
+    assert!(!warning.contains("a joint") && !warning.contains("filled over"), "{warning}");
+}
+
+/// A ring of radii 10 to 30, z 18..22, round a tube of radii 8 and 10, z 0..40: a T. The ring's
+/// sheet at z = 20 reaches in to radius 9, pi (900 - 81); the tube's two halves run to z = 20,
+/// 2 pi 9 40 together. 1539 pi.
+#[test]
+fn a_ring_round_a_tube_is_a_t_joined_on_a_circle() {
+    let mut s = design(&[
+        ("solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 0], "body_name": "Part"})),
+        ("solid.cylinder", json!({"radius": 30, "height": 4, "base": [0, 0, 18], "operation": "join", "targets": ["Part"]})),
+        ("solid.cylinder", json!({"radius": 8, "height": 42, "base": [0, 0, -1], "operation": "cut", "targets": ["Part"]})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(joints_of(&analysis, "circle").len(), 2, "{analysis}");
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    let expected = 1539.0 * std::f64::consts::PI;
+    assert!((area - expected).abs() < expected * 1e-4, "{area} against {expected}");
+    assert!(!warning.contains("a joint"), "{warning}");
+}
+
+/// A plate 40 x 30 x 2 with a round hole of radius 5 through it: the sheet carries the hole,
+/// 1200 - 25 pi. With a bore of radius 3 through (20, 15, 1) tilted 30 degrees, the hole is the
+/// ellipse the bore cuts the halfway plane in: 1200 - 9 pi / cos 30.
+#[test]
+fn a_plates_round_and_slanted_holes_are_carried_exactly() {
+    let plate = || ("solid.box", json!({"length": 40, "width": 30, "height": 2, "corner": [0, 0, 0], "body_name": "Plate"}));
+    let mut s =
+        design(&[plate(), ("solid.cylinder", json!({"radius": 5, "height": 4, "base": [20, 15, -1], "operation": "cut", "targets": ["Plate"]}))]);
+    let (area, _) = midsurface_area(&mut s, "Plate", json!({}));
+    let expected = 1200.0 - 25.0 * std::f64::consts::PI;
+    assert!((area - expected).abs() < 0.05, "{area} against {expected}");
+    let (sin, cos) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+    let mut s = design(&[
+        plate(),
+        (
+            "solid.cylinder",
+            json!({"radius": 3, "height": 20, "base": [20.0 - 10.0 * sin, 15, 1.0 - 10.0 * cos], "axis": [sin, 0, cos], "operation": "cut", "targets": ["Plate"]}),
+        ),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Plate", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let expected = 1200.0 - 9.0 * std::f64::consts::PI / cos;
+    let pair_area = analysis.get("pairs").and_then(|p| p.get(0)).and_then(|p| p.get("area")).and_then(Value::as_f64);
+    assert!(pair_area.is_some_and(|a| (a - expected).abs() < 1e-6), "{analysis}");
+    let (area, warning) = midsurface_area(&mut s, "Plate", json!({}));
+    assert!((area - expected).abs() < expected * 1e-5, "{area} against {expected}");
+    assert!(!warning.contains("filled over"), "{warning}");
+}
+
+/// A rib 2 thick standing along a tube's length: its halfway plane runs along the tube's axis,
+/// a joint not made yet. The analysis says so, and so does the build's warning.
+#[test]
+fn a_rib_along_a_tube_is_reported_not_joined() {
+    let mut s = design(&[
+        ("solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 0], "body_name": "Part"})),
+        ("solid.box", json!({"length": 2, "width": 21, "height": 40, "corner": [-1, 9, 0], "operation": "join", "targets": ["Part"]})),
+        ("solid.cylinder", json!({"radius": 8, "height": 42, "base": [0, 0, -1], "operation": "cut", "targets": ["Part"]})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let open = joints_of(&analysis, "not_joined");
+    assert!(!open.is_empty() && open.iter().all(|j| j.get("why").and_then(Value::as_str).is_some()), "{analysis}");
+    assert!(joints_of(&analysis, "circle").is_empty(), "{analysis}");
+    let (_, warning) = midsurface_area(&mut s, "Part", json!({"include_review_pairs": true}));
+    assert!(warning.contains("a joint with the round wall"), "{warning}");
+}
+
 #[test]
 fn replies_match_the_output_schemas() {
     let check = |schema: schemars::Schema, reply: &Value| {
@@ -219,4 +338,195 @@ fn replies_match_the_output_schemas() {
         .execute("surface.midsurface", &json!({"body": "Plate", "pairs": [points], "exclude": [], "min_aspect": 3}))
         .unwrap_or_else(|e| panic!("{e}"));
     check(output_schema_for::<FeatureResult>(), &again);
+}
+
+/// A wall 3 thick, 30 wide and 40 tall, its face x = 3 drafted 2 degrees about the floor: the
+/// analysis pairs it as a drafted wall, says its draft and its thinnest and thickest in closed
+/// form, and the midsurface builds its sheet.
+#[test]
+fn a_drafted_wall_is_analysed_and_built_through_the_commands() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 3, "width": 30, "height": 40, "body_name": "Wall"})).unwrap_or_else(|e| panic!("{e}"));
+    s.execute("solid.draft", &json!({"body": "Wall", "faces": [[3, 15, 20]], "angle": "2 deg", "neutral": "XY"})).unwrap_or_else(|e| panic!("{e}"));
+    let reply = s.execute("surface.midsurface_analyze", &json!({"body": "Wall", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &reply), "{reply}");
+    let pairs = reply.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{reply}"));
+    let drafted: Vec<&Value> = pairs.iter().filter(|p| p.get("draft").and_then(Value::as_f64).is_some_and(|d| d > 0.0)).collect();
+    assert_eq!(drafted.len(), 1, "{reply}");
+    let p = drafted[0];
+    let num = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k}: {p}"));
+    assert!((num("draft") - 2.0).abs() < 1e-6, "{p}");
+    // Along the bisector's normal, tilted 1 degree: the sheet's bottom end comes from the corner
+    // (0, 0) of the face x = 0, which stands 3 cos 2 degrees in front of the drafted face; its top
+    // end from the drafted face's top corner, 3 - 40 tan 2 degrees from x = 0.
+    let (d, half) = (2.0_f64.to_radians(), 1.0_f64.to_radians());
+    assert!((num("thickest") - 3.0 * d.cos() / half.cos()).abs() < 1e-6, "{p}");
+    assert!((num("thinnest") - (3.0 - 40.0 * d.tan()) / half.cos()).abs() < 1e-6, "{p}");
+    assert!(num("thinnest") < num("thickness") && num("thickness") < num("thickest"), "{p}");
+    assert_eq!(p.get("confidence").and_then(Value::as_str), Some("high"), "{p}");
+    let built = s.execute("surface.midsurface", &json!({"body": "Wall", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(built.get("created_bodies").and_then(Value::as_array).is_some_and(|b| b.len() == 1), "{built}");
+}
+
+/// The acceptance stiffened panel (`examples/acceptance/midsurface_stiffened_panel.json`): a pocketed web with a
+/// thickness joggle, drafted cap walls under a cap flange, drafted stiffeners and an angled one,
+/// lightening holes, a reinforced hole, and two lofted features. The analysis pairs every wall,
+/// drafted ones with their draft and thickness range, reports the lofted faces, and leaves only
+/// the decisions that are real for review; the confident pairs build.
+#[test]
+fn the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts() {
+    let mut s = Session::default();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_stiffened_panel.json")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Panel", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &a), "{a}");
+    let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    let num = |p: &Value, k: &str| p.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k}: {p}"));
+    let high = |p: &&Value| p.get("confidence").and_then(Value::as_str) == Some("high");
+    let with_draft = |deg: f64| -> Vec<&Value> { pairs.iter().filter(|p| (num(p, "draft") - deg).abs() < 1e-6).collect() };
+    // The cap walls: five, one per side of the outline, their inner faces drafted 2 degrees, 3 thick
+    // at the floor and 3 - 28 tan 2 = 2.02 at the top (along the bisector's normal, within its
+    // half-draft factor).
+    let caps = with_draft(2.0);
+    assert_eq!(caps.len(), 5, "{a}");
+    assert!(caps.iter().all(|p| high(p) && (num(p, "thinnest") - 2.022).abs() < 0.01 && num(p, "thickest") < 3.0), "{caps:?}");
+    // The stiffeners: both sides drafted 1.5 degrees, 3 degrees between them; the crossings split
+    // them into eight walls, the angled one among them.
+    let ribs = with_draft(3.0);
+    assert_eq!(ribs.len(), 8, "{a}");
+    assert!(ribs.iter().all(|p| high(p) && num(p, "thinnest") > 1.8 && num(p, "thickest") < 3.0), "{ribs:?}");
+    // The joggle's ramp, 2 to 3 thick over 10: drafted atan(1 / 10), one pair for each bay it crosses.
+    let ramp = with_draft(0.1_f64.atan().to_degrees());
+    assert_eq!(ramp.len(), 3, "{a}");
+    assert!(ramp.iter().all(|p| high(p) && (num(p, "thinnest") - 2.0).abs() < 0.01 && (num(p, "thickest") - 3.0).abs() < 0.01), "{ramp:?}");
+    // Flat walls: the web at 2 and 3 thick, the flange at 2.5, the reinforced hole's pad at 4.
+    let flat: Vec<f64> = pairs.iter().filter(|p| num(p, "draft") == 0.0).map(|p| num(p, "thickness")).collect();
+    for t in [2.0, 2.5, 3.0, 4.0] {
+        assert!(flat.iter().any(|x| (x - t).abs() < 1e-6), "no flat wall {t} thick: {flat:?}");
+    }
+    // Only real decisions wait: the pad against the web bay it stands in (two thicknesses over the
+    // pad's footprint), and the web bay under the lofted fairing (a freeform face over it cannot
+    // be ruled out exactly).
+    let confidence = |p: &&Value| p.get("confidence").and_then(Value::as_str).map(str::to_string);
+    assert!(pairs.iter().all(|p| matches!(confidence(&p).as_deref(), Some("high" | "review"))), "{pairs:?}");
+    let review: Vec<&Value> = pairs.iter().filter(|p| confidence(p).as_deref() == Some("review")).collect();
+    assert_eq!(review.len(), 3, "{review:?}");
+    let notes = |p: &Value| {
+        p.get("notes")
+            .and_then(Value::as_array)
+            .map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    // Three distinct decisions: two pairs that compete (and are not unchecked), and a third,
+    // unchecked, that competes with nothing.
+    let has = |p: &Value, start: &str| notes(p).iter().any(|n| n.starts_with(start));
+    let competing = review.iter().filter(|p| has(p, "competes") && !has(p, "unchecked")).count();
+    let unchecked = review.iter().filter(|p| has(p, "unchecked") && !has(p, "competes")).count();
+    assert!(competing == 2 && unchecked == 1, "{review:?}");
+    // The lofted faces are reported, nothing is left out unaccounted, and no candidate failed.
+    let leftovers = a.get("leftovers").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    let reason = |r: &str| leftovers.iter().filter(|l| l.get("reason").and_then(Value::as_str) == Some(r)).count();
+    assert_eq!(reason("not_plane_or_cylinder"), 7, "{a}");
+    assert_eq!(reason("unchecked"), 0, "{a}");
+    let c = a.get("completeness").unwrap_or_else(|| panic!("{a}"));
+    let count = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or_else(|| panic!("{k}: {c}"));
+    let uncovered = c.get("uncovered").and_then(Value::as_array).map_or(0, Vec::len) as u64;
+    assert_eq!((count("faces"), count("paired") + count("rims") + uncovered), (69, 69), "{c}");
+    assert_eq!((count("paired"), count("rims")), (40, 14), "{c}");
+    // The confident pairs build: the sheets of the stiffened panel.
+    let built = s.execute("surface.midsurface", &json!({"body": "Panel", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(built.get("created_bodies").and_then(Value::as_array).is_some_and(|b| !b.is_empty()), "{built}");
+}
+
+/// The drafted iso-grid joint (`examples/acceptance/midsurface_isogrid_drafted.json`): a floor 4
+/// thick and two crossing ribs whose sides are drafted 3 degrees each, 4.048 thick at the floor,
+/// 3.0 at mid-height (z = 14) and 1.952 at the top, their mid-planes x = 0 and y = 0. The rib
+/// pairs are drafted walls at 6 degrees, and their thickness field gives the taper everywhere:
+/// what a shell model needs, where the mean alone would be wrong. The sheets build on the right
+/// planes, the floor whole and the ribs from the floor's mid-plane to the top (the T joints).
+/// Not yet: the X at the crossing. Each rib half's sheet stops on the other rib's tapered face,
+/// an edge 3 degrees off the joint line, which the joints do not move onto it (they move an edge
+/// that runs along the joint line): the build says so.
+#[test]
+fn the_drafted_isogrid_pairs_its_tapered_ribs_with_their_thickness_field() {
+    let mut s = Session::default();
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/midsurface_isogrid_drafted.json")))
+            .unwrap_or_else(|e| panic!("{e}"));
+    s.run_script(&script).unwrap_or_else(|e| panic!("{e}"));
+    let a = s.execute("surface.midsurface_analyze", &json!({"body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
+    assert!(conforms(&schema, &schema, &a), "{a}");
+    let pairs = a.get("pairs").and_then(Value::as_array).unwrap_or_else(|| panic!("{a}"));
+    let num = |p: &Value, k: &str| p.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("{k}: {p}"));
+    let vec3 = |p: &Value, k: &str| -> [f64; 3] {
+        let v: Vec<f64> = p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+        [v.first().copied().unwrap_or(f64::NAN), v.get(1).copied().unwrap_or(f64::NAN), v.get(2).copied().unwrap_or(f64::NAN)]
+    };
+    assert!(pairs.iter().all(|p| p.get("confidence").and_then(Value::as_str) == Some("high")), "{a}");
+    // The floor: four pairs 4 thick, flat (no gradient).
+    let floor: Vec<&Value> = pairs.iter().filter(|p| num(p, "draft") == 0.0).collect();
+    assert!(floor.len() == 4 && floor.iter().all(|p| (num(p, "thickness") - 4.0).abs() < 1e-9 && vec3(p, "thickness_gradient") == [0.0; 3]), "{a}");
+    // The ribs: four drafted pairs (each rib split by the other), 6 degrees between their faces,
+    // 1.952 to 4.048 thick: 3 + 2 tan 3 x 10 at the floor, 3 - 2 tan 3 x 10 at the top.
+    let k = 3.0_f64.to_radians().tan();
+    let ribs: Vec<&Value> = pairs.iter().filter(|p| num(p, "draft") > 0.0).collect();
+    assert_eq!(ribs.len(), 4, "{a}");
+    // Each pair's half-rib, from its face picks (points inside its two faces): +x, -x, +y or -y
+    // of the crossing, one of each, and its origin on that half (checked below).
+    let half_of = |q: [f64; 3]| -> (i32, i32) {
+        if q[0].abs() > q[1].abs() { (if q[0] > 0.0 { 1 } else { -1 }, 0) } else { (0, if q[1] > 0.0 { 1 } else { -1 }) }
+    };
+    let picks = |p: &Value| -> (i32, i32) {
+        let pts: Vec<[f64; 3]> = p
+            .get("points")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|q| {
+                        let v: Vec<f64> = q.as_array().map(|c| c.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+                        [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0), 0.0]
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        pts.first().map_or((0, 0), |q| half_of(*q))
+    };
+    let mut halves: Vec<(i32, i32)> = ribs.iter().map(|p| picks(p)).collect();
+    halves.sort_unstable();
+    assert_eq!(halves, vec![(-1, 0), (0, -1), (0, 1), (1, 0)], "{a}");
+    for p in &ribs {
+        assert_eq!(half_of(vec3(p, "thickness_origin")), picks(p), "{p}");
+    }
+    for p in &ribs {
+        assert!((num(p, "draft") - 6.0).abs() < 1e-9, "{p}");
+        assert!((num(p, "thinnest") - (3.0 - 20.0 * k)).abs() < 1e-6 && (num(p, "thickest") - (3.0 + 20.0 * k)).abs() < 1e-6, "{p}");
+        // The field: the thickness falls 2 tan 3 per mm up, and gives 4.048 at the floor
+        // (z = 4), 3.0 at z = 14 and 1.952 at the top (z = 24); its origin lies on the rib's
+        // mid-plane, x = 0 or y = 0.
+        let (o, g, t) = (vec3(p, "thickness_origin"), vec3(p, "thickness_gradient"), num(p, "thickness"));
+        assert!(g[0].abs() < 1e-12 && g[1].abs() < 1e-12 && (g[2] + 2.0 * k).abs() < 1e-9, "{p}");
+        // On its own half-rib: on one rib's mid-plane (x = 0 or y = 0), and along it within that
+        // half (2 to 50 out from the crossing, the centroid of the half's sheet near the middle).
+        let (on, along) = if o[0].abs() < 1e-9 { (o[0], o[1]) } else { (o[1], o[0]) };
+        assert!(on.abs() < 1e-9 && along.abs() > 20.0 && along.abs() < 30.0, "{p}");
+        let at = |z: f64| t + g[2] * (z - o[2]);
+        assert!((at(4.0) - (3.0 + 20.0 * k)).abs() < 1e-6 && (at(14.0) - 3.0).abs() < 1e-6 && (at(24.0) - (3.0 - 20.0 * k)).abs() < 1e-6, "{p}");
+    }
+    // The build: the floor whole at z = 2 (4 x 2500), the rib sheets from z = 2 to the top. The
+    // crossing's four slivers, between each half's slanted inner edge (the other rib's half-width,
+    // 1.5 + 12 tan 3 = 2.129 at z = 2 to 1.5 - 10 tan 3 = 0.976 at the top) and the other rib's
+    // mid-plane, are what the X would add: 4 x 22 x (1.5 + tan 3) = 136.6 of the 14400 the
+    // joined sheets would be.
+    let built = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+    let warning = built.get("warning").and_then(Value::as_str).unwrap_or_default();
+    assert!(warning.contains("a joint with the sheet of faces") && warning.contains("was not made"), "{built}");
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Mid"]})).unwrap_or_else(|e| panic!("{e}"));
+    let area = m.pointer("/bodies/0/area_mm2").and_then(Value::as_f64).unwrap_or_else(|| panic!("{m}"));
+    let slivers = 4.0 * 22.0 * (1.5 + k);
+    assert!((area - (14400.0 - slivers)).abs() < 1e-3, "{area} against {}", 14400.0 - slivers);
 }

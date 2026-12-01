@@ -59,7 +59,7 @@ impl JsonSchema for RenderCamera {
         let coordinate = sized(json!({"type": "number"}), MAX_LENGTH_MM);
         let mut roll = angle("Turn about the viewing direction; 0 keeps the up axis upright. Default: 0.");
         roll["default"] = json!(0.0);
-        let mut distance = json!({"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0});
+        let mut distance = json!({"description": "From the target to the eye, in mm. With fov: 0, the visible height is 0.8 times distance; mm per pixel is that height divided by the image height in pixels.", "type": "number", "exclusiveMinimum": 0});
         if given {
             distance["maximum"] = json!(MAX_LENGTH_MM);
         }
@@ -79,7 +79,7 @@ impl JsonSchema for RenderCamera {
                 "pitch": angle("Elevation above the ground plane: π/2 looks straight down."),
                 "roll": roll,
                 "distance": distance,
-                "fov": {"description": "Vertical field of view; 0 is orthographic.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI},
+                "fov": {"description": "Vertical field of view in radians; 0 is orthographic, with visible height 0.8 times distance.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI},
                 "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"},
                 "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two world axes at right angles. Omitted or null: the up axis. A frame that is not two principal axes at right angles reads as none.", "type": ["object", "null"]}
             },

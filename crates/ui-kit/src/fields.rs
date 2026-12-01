@@ -8,7 +8,7 @@ use crate::BackingTooltipExt as _;
 use crate::{Container, Surface};
 use egui::{Response, RichText, Ui, vec2};
 use solidcraft_theme::Tokens;
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// One alignment policy for every kit text input. Align the galley itself rather than
 /// approximating font metrics with integer margins (Plex Mono and Sans differ).
@@ -501,6 +501,13 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
     (enter, changed)
 }
 
+/// Plain single-line field that also accepts horizontal wheel and trackpad input.
+/// Returns (Enter, changed). Tokens: `same as field`.
+pub fn scrollable_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> (bool, bool) {
+    let (enter, changed, _) = editor_with(ui, value, hint, false, 0.0, |ui, edit| scroll_text_edit(ui, row_height(), false, edit.clip_text(false)));
+    (enter, changed)
+}
+
 /// Plain field reserving trailing space for an in-field value such as a counter.
 pub fn text_field_reserving(ui: &mut Ui, value: &mut String, hint: &str, reserve: f32) -> (bool, Response) {
     let (enter, _, response) = editor_reserving(ui, value, hint, false, reserve);
@@ -535,18 +542,71 @@ pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
 pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String) -> Response {
     super::layout::sized_row(ui, label, row_height() * 3.0, |ui| {
         let t = Tokens::get();
-        let mut response = ui.add_sized(
-            vec2(dimension(ui.available_width()), row_height() * 3.0),
-            text_input(egui::TextEdit::multiline(value))
-                .id(id)
-                .desired_rows(3)
-                .font(egui::FontId::monospace(t.font_label))
-                .background_color(t.input_fill()),
-        );
+        let edit = text_input(egui::TextEdit::multiline(value)).id(id).desired_rows(3).font(egui::FontId::monospace(t.font_label));
+        let mut response = scroll_text_edit(ui, row_height() * 3.0, true, edit);
         super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
         publish(ui, &response, egui::Role::TextInput);
         response
     })
+}
+
+/// The viewport owns the field chrome; only the editable text and caret scroll.
+fn scroll_text_edit(ui: &mut Ui, height: f32, multiline: bool, edit: egui::TextEdit<'_>) -> Response {
+    use egui::scroll_area::{DragScroll, ScrollBarVisibility, ScrollSource};
+
+    let t = Tokens::get();
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        let size = vec2(dimension(ui.available_width()), height);
+        let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+        ui.set_clip_rect(ui.clip_rect().intersect(rect));
+        ui.painter().rect_filled(rect, t.control_radius, t.input_fill());
+        // Don't turn vertical wheel input into horizontal motion (or vice versa).
+        ui.style_mut().always_scroll_the_only_direction = false;
+        let area = if multiline {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::horizontal().scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        };
+        let mut response = area
+            .max_width(size.x)
+            .max_height(size.y)
+            .min_scrolled_width(0.0)
+            .min_scrolled_height(0.0)
+            .auto_shrink(false)
+            .animated(false)
+            // A pointer drag belongs to text selection, not scrolling the viewport.
+            .scroll_source(ScrollSource { drag: DragScroll::Never, ..Default::default() })
+            .show(ui, |ui| {
+                let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.form_inset.round() as i8, 0));
+                let width = dimension(ui.available_width());
+                // `add_sized` centres overflowing widgets; grow from the top left instead.
+                let reveal_caret = ui.input(|input| input.key_pressed(egui::Key::Home) || input.key_pressed(egui::Key::End));
+                let output = edit.frame(frame).desired_width(width).min_size(vec2(width, height)).show(ui);
+                if reveal_caret
+                    && output.response.has_focus()
+                    && let Some(cursor) = output.cursor_range
+                {
+                    // TextEdit requests scrolling on cursor changes. Home or End must also
+                    // reveal a caret that was already at the boundary before a wheel scroll.
+                    let origin = output.galley_pos.to_vec2() - vec2(output.galley.rect.left(), 0.0);
+                    let caret = output.galley.pos_from_cursor(cursor.primary).translate(origin);
+                    let axis = usize::from(multiline);
+                    let clip = ui.clip_rect();
+                    if caret.min[axis] < clip.min[axis] || caret.max[axis] > clip.max[axis] {
+                        ui.scroll_to_rect(caret, None);
+                    }
+                }
+                output.response.response
+            })
+            .inner;
+        let visuals = ui.visuals();
+        let stroke = if response.has_focus() { visuals.selection.stroke } else { visuals.widgets.style(&response).bg_stroke };
+        ui.painter().rect_stroke(rect, t.control_radius, stroke, egui::StrokeKind::Inside);
+        // Keep the text editor's ID and events, but anchor menus and scenario handles to the viewport.
+        response.rect = rect;
+        response
+    })
+    .inner
 }
 
 /// Supplied entry in a searchable dropdown. Handles are optional stable application aliases.
@@ -1187,15 +1247,25 @@ fn editor(ui: &mut Ui, value: &mut String, hint: &str, completion: bool) -> (boo
 
 /// `editor` whose text stops `reserve` points short of its right edge, for controls drawn there.
 fn editor_reserving(ui: &mut Ui, value: &mut String, hint: &str, completion: bool, reserve: f32) -> (bool, bool, Response) {
+    editor_with(ui, value, hint, completion, reserve, |ui, edit| ui.add_sized(vec2(dimension(ui.available_width()), row_height()), edit))
+}
+
+fn editor_with(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    completion: bool,
+    reserve: f32,
+    show: impl FnOnce(&mut Ui, egui::TextEdit<'_>) -> Response,
+) -> (bool, bool, Response) {
     let t = Tokens::get();
-    let width = dimension(ui.available_width());
     let font = egui::FontId::monospace(t.font_label);
     let mut edit = text_input(egui::TextEdit::singleline(value)).hint_text(hint).font(font).background_color(t.input_fill()).clip_text(true);
     if reserve > 0.0 {
         let inset = t.form_inset.round() as i8;
         edit = edit.margin(egui::Margin { left: inset, right: inset.saturating_add(reserve.round() as i8), top: 0, bottom: 0 });
     }
-    let mut response = ui.add_sized(vec2(width, row_height()), edit);
+    let mut response = show(ui, edit);
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
     }
@@ -1595,7 +1665,7 @@ pub fn number_pair_preserving<T: egui::emath::Numeric>(
 /// Retains the established 0.01 step, fractional range and locale parser.
 /// Locale-aware variable-radius position editor. Tokens: `scope control/font tokens`.
 pub fn fraction_field(ui: &mut Ui, value: &mut f64) -> Response {
-    let response = ui.add(egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2).custom_parser(parse_number));
+    let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(0.01).range(0.01..=0.99).fixed_decimals(2), parse_number);
     solidcraft_ui_registry::publish_target(&format!("dialog:fraction:{}", label(ui)), response.rect);
     response
 }
@@ -2110,6 +2180,25 @@ impl Default for Slider {
     }
 }
 
+/// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
+/// ignored and "−" is a minus.
+fn typed_number(text: &str) -> Option<f64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    text.parse().ok()
+}
+
+/// Whether `event` changes the text of a focused editor.
+fn edits_text(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Cut
+            | egui::Event::Ime(egui::ImeEvent::Commit(_))
+            | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+    )
+}
+
 /// The only slider element, including stepped preferences and editor-free timeline controls.
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
@@ -2146,8 +2235,32 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
             // View-dependent ranges and blur's step should only affect edited values.
             widget = widget.clamping(egui::SliderClamping::Edits);
         }
+        // The value box reads its text back when it loses the keyboard, and that text is the
+        // value rounded for display: text nobody edited must not replace the value.
+        let edited = ui.next_auto_id().with("sc_slider_edited");
+        let shown = Rc::new(RefCell::new(String::new()));
         if options.show_value {
-            widget = widget.custom_formatter(move |v, _| (options.format)(v));
+            let (current, ctx) = (Rc::clone(&shown), ui.ctx().clone());
+            widget = widget
+                .custom_formatter(move |v, _| {
+                    let text = (options.format)(v);
+                    current.borrow_mut().clone_from(&text);
+                    text
+                })
+                .custom_parser(move |text| {
+                    // Text that matches what is shown counts only when keys made it so: one more
+                    // edit of edited text, or several in this frame. Without one it is the shown
+                    // text itself (also regenerated, as after an `f32` round trip).
+                    if *shown.borrow() == text {
+                        let keys = ctx.input(|i| i.events.iter().filter(|event| edits_text(event)).count());
+                        let was_edited = ctx.data(|data| data.get_temp::<bool>(edited).unwrap_or(false));
+                        if keys == 0 || (keys == 1 && !was_edited) {
+                            return None;
+                        }
+                    }
+                    ctx.data_mut(|data| data.insert_temp(edited, true));
+                    typed_number(text)
+                });
         }
         if let Some(step) = options.step {
             widget = widget.step_by(step);
@@ -2158,6 +2271,9 @@ pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::o
         let layer = ui.layer_id();
         let paint_start = ui.ctx().graphics(|graphics| graphics.get(layer).map_or(egui::layers::ShapeIdx(0), |list| list.next_idx()));
         let response = ui.add(widget);
+        if !response.has_focus() {
+            ui.data_mut(|data| data.remove::<bool>(edited));
+        }
         let slider = egui::Rect::from_min_size(response.rect.min, vec2(ui.spacing().slider_width, response.rect.height()));
         // egui 0.36.2 paints the rail, then the circular handle, then the value editor.
         // Suppress only a positively identified pair added by this widget. A backing
@@ -2278,19 +2394,19 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
     ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
     let before = *value;
     let parsed = std::cell::Cell::new(false);
-    let field = egui::DragValue::new(value).range(range).speed(0.01).custom_parser(|text| {
+    let parse = |text: &str| {
         let value = parse_number(text);
         parsed.set(value.is_some());
         value
-    });
+    };
+    let field = egui::DragValue::new(value).range(range).speed(0.01);
     let field = if plain { field.fixed_decimals(2) } else { field };
     let mut response = ui.add_sized(vec2(dimension(ui.available_width()), row_height()), |ui: &mut Ui| {
-        let field = if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
-            field.custom_formatter(move |_, _| mixed.to_owned())
+        if let Some(mixed) = mixed.filter(|_| !ui.ctx().is_being_dragged(ui.next_auto_id())) {
+            super::add_number(ui, field, move |_, _| mixed.to_owned(), parse)
         } else {
-            field
-        };
-        ui.add(field)
+            super::add_plain_number(ui, field, parse)
+        }
     });
     // Entering the first target's existing number still sets every mixed target.
     // Merely focusing and leaving the translated placeholder is inert.
@@ -2308,7 +2424,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
 /// Tokens: control_height, scope control/font tokens.
 pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> Response {
     let typed = std::cell::Cell::new(None);
-    let response = ui.add(length_drag(ui, value, units, decimals, &typed));
+    let response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     Tokens::get().input_bevel(ui, &response);
@@ -2319,7 +2435,7 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
     let typed = std::cell::Cell::new(None);
-    let response = ui.add(length_drag(ui, value, units, decimals, &typed).range(range).speed(speed));
+    let response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
     let typed = typed.take();
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     solidcraft_ui_registry::publish_target(&format!("dialog:length:{}", label(ui)), response.rect);
@@ -2337,7 +2453,7 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
     if let Some(last) = ui.data(|d| d.get_temp::<f64>(set)).filter(|last| (last - shown).abs() <= 1e-9 * last.abs().max(1.0)) {
         shown = last;
     }
-    let response = ui.add(egui::DragValue::new(&mut shown).speed(1.0).suffix(" deg").custom_parser(parse_number));
+    let response = super::add_plain_number(ui, egui::DragValue::new(&mut shown).speed(1.0).suffix(" deg"), parse_number);
     if response.changed() {
         *value = shown;
         ui.data_mut(|d| d.insert_temp(set, shown));
@@ -2421,12 +2537,11 @@ fn bounded_number_field<T: egui::emath::Numeric>(
     clamp_existing: bool,
     compact: bool,
 ) -> Response {
-    let mut widget =
-        egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix).custom_parser(parse_number);
-    if compact {
+    let widget = egui::DragValue::new(value).range(range).clamp_existing_to_range(clamp_existing).speed(speed).suffix(suffix);
+    let response = if compact {
         let id = ui.next_auto_id();
         let ctx = ui.ctx().clone();
-        widget = widget.custom_formatter(move |value, decimals| {
+        let format = move |value: f64, decimals| {
             if ctx.memory(|memory| memory.has_focus(id)) {
                 value.to_string()
             } else if value.abs() >= 1e6 {
@@ -2434,9 +2549,11 @@ fn bounded_number_field<T: egui::emath::Numeric>(
             } else {
                 egui::emath::format_with_decimals_in_range(value, decimals)
             }
-        });
-    }
-    let response = ui.add(widget);
+        };
+        super::add_number(ui, widget, format, parse_number)
+    } else {
+        super::add_plain_number(ui, widget, parse_number)
+    };
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
     }
@@ -2531,7 +2648,7 @@ pub fn number_fields<T: egui::emath::Numeric>(
 /// Tokens: scope control/font tokens. Values are caller data.
 pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -> Response {
     let now = *value;
-    let response = ui.add(egui::DragValue::new(value).speed(speed).fixed_decimals(decimals).custom_parser(move |s| relative_number(s, now)));
+    let response = super::add_plain_number(ui, egui::DragValue::new(value).speed(speed).fixed_decimals(decimals), move |s| relative_number(s, now));
     Tokens::get().input_bevel(ui, &response);
     super::layout::publish_geometry(ui, &response);
     response
@@ -2579,17 +2696,20 @@ pub fn message_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) 
 /// Keep the stored value untouched unless the user actually changes the field.
 /// The units, formatting and parsing come from the host's [`Expressions`]; without one the
 /// field edits plain millimetres.
-fn length_drag<'a>(ui: &Ui, value: &'a mut f64, units: &str, decimals: u8, typed: &'a std::cell::Cell<Option<String>>) -> egui::DragValue<'a> {
-    let drag = egui::DragValue::new(value).speed(0.5);
+/// A length `drag` in millimetres, shown in `units` with `decimals` places. `typed` takes the
+/// text when it was edited; shown text left as it was keeps the exact value (`add_number`).
+fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8, typed: &std::cell::Cell<Option<String>>) -> Response {
     let Some(host) = expressions(ui.ctx()) else {
-        return drag.suffix(" mm").custom_formatter(move |mm, _| format!("{mm:.*}", usize::from(decimals.min(8)))).custom_parser(parse_number);
+        let places = usize::from(decimals.min(8));
+        return super::add_number(ui, drag.suffix(" mm"), move |mm, _| format!("{mm:.places$}"), parse_number);
     };
     let (scale, unit) = host.unit_scale(units);
     let parser = Arc::clone(&host);
-    drag.suffix(format!(" {unit}")).custom_formatter(move |mm, _| host.length_number(mm, unit, decimals)).custom_parser(move |text| {
+    let parse = move |text: &str| {
         typed.set(Some(text.to_owned()));
         parser.parse_length_mm(text, scale)
-    })
+    };
+    super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| host.length_number(mm, unit, decimals), parse)
 }
 
 /// Small model-anchored value editor. Retains its focus ID and native hit height so it does
@@ -2599,7 +2719,9 @@ fn length_drag<'a>(ui: &Ui, value: &'a mut f64, units: &str, decimals: u8, typed
 /// (what stands in for a value there); `""` for none.
 pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_tab: bool, hint: &str) -> Response {
     let t = Tokens::get();
-    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0);
+    // Its frame's side margins are the theme's text-edit padding.
+    let margins = 2.0 * ui.spacing().button_padding.x;
+    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins);
     // At least that wide: in an area the space left is last frame's width, which can't grow.
     let mut edit = egui::TextEdit::singleline(value).id(id).desired_width(width).min_size(vec2(width, 0.0)).background_color(t.input_fill());
     if !hint.is_empty() {
@@ -2626,11 +2748,13 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
 }
 
 /// How wide a value field on the canvas is: `base` for a number, as wide as an expression typed
-/// into it (parameter names, a formula), up to three times `base`.
-fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
+/// into it (parameter names, a formula), up to three times `base`. `room` is what it needs beside
+/// its text: a field's own side margins, both together, which also hold the cursor after the
+/// last character. Narrower, the field slides its text left while it is edited and cuts off its
+/// first character (#21922).
+fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32, room: f32) -> f32 {
     let text = ui.fonts_mut(|fonts| fonts.layout_no_wrap(value.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x);
-    // Room for the cursor after the last character.
-    (text + Tokens::get().space_6).clamp(base, base * 3.0)
+    (text + room).clamp(base, base * 3.0)
 }
 
 /// Placement editor whose owner routes Enter and Tab (including rejected expressions).
@@ -2638,7 +2762,9 @@ fn grown_width(ui: &Ui, value: &str, font: &egui::FontId, base: f32) -> f32 {
 pub fn placement_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_body);
-    let size = placement_field_content_size(ui, value);
+    // As wide as its text with the side margins `text_input` gives it, within the room its owner
+    // keeps for it (the content size and those margins).
+    let size = vec2(grown_width(ui, value, &font, placement_base(), 2.0 * t.form_inset), placement_field_content_size(ui, value).y);
     // egui 0.37 floors a text edit's height at the theme's interact height: lower it for this one.
     let interact = std::mem::replace(&mut ui.spacing_mut().interact_size.y, size.y);
     let mut response = ui.add(
@@ -2710,7 +2836,14 @@ pub fn placement_field_content_size(ui: &Ui, value: &str) -> egui::Vec2 {
     let font = egui::FontId::proportional(t.font_body);
     // Retain the native hit target: a taller editor would intercept nearby sketch picks.
     let height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + ui.spacing().extra_text_line_spacing + t.space_4;
-    vec2(grown_width(ui, value, &font, t.control_height * 3.0 - t.space_6), height)
+    // Room for the cursor after the last character.
+    vec2(grown_width(ui, value, &font, placement_base(), t.space_6), height)
+}
+
+/// A placement editor's width for a number.
+fn placement_base() -> f32 {
+    let t = Tokens::get();
+    t.control_height * 3.0 - t.space_6
 }
 
 #[cfg(test)]

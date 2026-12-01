@@ -53,13 +53,15 @@ feature that produces that body, and become visible when it returns.
 ## Link several configurations from one file
 
 `component.insert_design` accepts `configuration` as a row name or row id. Each linked
-component can select a different row from the same source file. **Insert Design** offers the
-saved rows when the file has configurations. It starts with the row that was active when the
-file was saved, or **Saved state** when no row was active. Select **Saved state** to follow the
+component can select a different row from the same source file. After you confirm the
+**Insert Design** options, the configuration picker offers any rows saved in the source file.
+It starts with the row that was active when the file was saved, or **Saved state** when no row
+was active. Select **Saved state** to follow the
 file's saved state. Turn off **Ask for a design's configuration before inserting** in
-**Preferences > General > Dialogs** to insert that state directly. A file with no configuration
-rows inserts directly. The list comes from the saved file, including when that design is open
-in another tab with unsaved changes. Selecting a row applies it to the inserted component.
+**Preferences > General > Dialogs** to insert that state without the configuration picker.
+Insert Design also skips the picker for files with no saved rows. The list comes from the saved
+file, including when that design is open in another tab with unsaved changes. Selecting a row
+applies it to the inserted component.
 **Cancel** closes the picker. A bolt design with rows
 `M6x20` and `M6x30` can supply both sizes in one assembly:
 

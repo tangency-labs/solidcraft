@@ -34,6 +34,8 @@ env:
 jobs:
   build:
     if: ${{ !github.event.repository.private }}
+    outputs:
+      web-size: ${{ steps.web-size.outcome }}
     # Blacksmith, as CI: the web app's release build outgrew 60 minutes on GitHub's 4-core runner.
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 120
@@ -46,8 +48,10 @@ jobs:
       - name: Install mdbook and trunk
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -sSL "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOME/.local/bin"
-          curl -sSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$HOME/.local/bin"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/mdbook.tar.gz" "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/mdbook.tar.gz" -C "$HOME/.local/bin"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/trunk.tar.gz" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install a software Vulkan driver (lavapipe)
         # The book's pictures are `solidcraft-cli snapshot`s, drawn on the GPU; the runner has none.
@@ -61,6 +65,12 @@ jobs:
       - name: Build the web app
         working-directory: apps/solidcraft-web
         run: trunk build --release --public-url ./
+      - name: Check the web app's wasm sizes (xtask/web-size-budget.toml)
+        id: web-size
+        # The release build above, as it ships; seconds, no build of its own. Over budget, the run
+        # goes red in the web-size job below, while the site still deploys.
+        continue-on-error: true
+        run: cargo xtask web-size --site dist/web
       - name: Build the UI kit's component gallery
         working-directory: apps/ui-kit-gallery
         run: trunk build --release --public-url ./
@@ -93,6 +103,19 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
+  # Red when a shipped wasm grew past its budget (the build job's "Check the web app's wasm sizes"
+  # step names the file, the sizes and the table to put in xtask/web-size-budget.toml). It only
+  # reports after the merge; it never blocks a pull request or the deploy.
+  web-size:
+    needs: build
+    if: ${{ needs.build.outputs.web-size == 'failure' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - name: A shipped wasm is over its size budget
+        run: |
+          echo "::error title=Web app over its size budget::A shipped wasm grew past xtask/web-size-budget.toml. The build job's \"Check the web app's wasm sizes\" step names the file, its sizes and the budget lines to commit."
+          exit 1
 
   deploy:
     needs: build

@@ -449,6 +449,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
         }
         // Explicit sequential mode has per-command atomicity and no document
         // checkpoint; previous application changes are truthfully retained.
+        let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let result = command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| execute(app, id, step_params(step)));
@@ -457,7 +458,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
                 Err(error) => return ok(solidcraft_engine::panels::commands::sequential_failure(i, command(step), error, results)),
             }
         }
-        return ok(json!({"completed":results.len(),"results":results,"undone":0}));
+        return ok(failing_before.add_to(&app.session, json!({"completed":results.len(),"results":results,"undone":0})));
     }
     // (With the agent cursor shown, the pointer has already acted out a short summary of the
     // batch: `agent_cursor::intercept`.)
@@ -474,6 +475,7 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    let failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
@@ -519,7 +521,12 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     if let Some(id) = checkpoint {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(json!({"completed": results.len(), "results": results, "undone": 0}), timed, rows, clock.ms()))
+    ok(with_timings(
+        failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})),
+        timed,
+        rows,
+        clock.ms(),
+    ))
 }
 
 /// `engine.script {commands}` (or the bare array): each step runs as `engine.execute` runs it, so
@@ -731,7 +738,14 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
     let background = app.session.background_checks();
     app.session.set_background_checks(false);
     app.session.settle_feature_checks(true);
+    let app_only = std::mem::replace(&mut app.docs.app_only_caller, req.app_only);
+    // Links such a model brings into the design are read again later within its folders.
+    let brought_in = req.app_only.then(|| request_scope(app, &req.params).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
     let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), |app| handle_request(app, ctx, req));
+    if let Some((before, scope)) = brought_in {
+        crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
+    }
+    app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
     out
 }
@@ -1577,7 +1591,12 @@ fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
     let preset = match (id, q.params) {
         (_, Value::Null) => None,
         ("joint.drive" | "motion.study", params) => Some(params),
-        _ => return err(format!("`{id}` takes no ui.start params yet (joint.drive takes joint, values; motion.study takes study)")),
+        ("solid.extrude" | "solid.revolve", params) => return start_on_sketch(app, id, &params),
+        _ => {
+            return err(format!(
+                "`{id}` takes no ui.start params yet (joint.drive takes joint, values; motion.study takes study; solid.extrude and solid.revolve take sketch)"
+            ));
+        }
     };
     app.start(id);
     let Some(params) = preset else { return ok(started(app)) };
@@ -1600,6 +1619,26 @@ fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
         crate::dialogs::cancel(app);
         return err(e);
     }
+    ok(started(app))
+}
+
+/// `ui.start {command: "solid.extrude" | "solid.revolve", params: {sketch}}`: what Extrude and
+/// Revolve on a sketch's menu in the history tree do (#6940). The sketch, by id or name, starts
+/// with its profiles picked and stays shown while the dialog is open, even when an earlier
+/// feature uses it.
+fn start_on_sketch(app: &mut SolveApp, id: &str, params: &Value) -> Outcome {
+    let Some(o) = params.as_object() else { return err("params must be an object: {sketch}") };
+    if let Some(key) = o.keys().find(|k| k.as_str() != "sketch") {
+        return err(format!("unknown param `{key}` ({id} takes sketch)"));
+    }
+    let key = match o.get("sketch") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(name)) => name.clone(),
+        _ => return err("`sketch` must be a sketch id or name"),
+    };
+    let sketch = app.session.doc.find_feature(&key).filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }));
+    let Some(sketch) = sketch.map(|f| f.id) else { return err(format!("no sketch `{key}`")) };
+    crate::dialogs::start_from_sketch(app, id, sketch);
     ok(started(app))
 }
 
@@ -1701,7 +1740,7 @@ fn ui_at(app: &mut SolveApp, at: params::At) -> Outcome {
             crate::viewport::origin_plane_target(app, &crate::viewport::projection(app, rect), &n)
         }
         At::Axis(n) => {
-            let size = crate::selection::origin_size(app.cam.half_height());
+            let size = crate::viewport::origin_axis_size_at(app, solidcore_record::Vec3::ZERO);
             crate::viewport::origin_axes(app).into_iter().find(|(name, _)| *name == n).map(|(_, d)| d * (size * 0.8))
         }
         At::Gizmo { name, by, turn } => crate::gizmo::handle_point(&name, by, turn),
@@ -2022,6 +2061,8 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) persist_design_present: bool,
     pub(crate) open_documents: Vec<solidcraft_engine::schema::documents::OpenDocument>,
     pub(crate) active_document_id: String,
+    /// Whether the File / Start page covers the designs (`document.list`'s `start_page`).
+    pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
     pub(crate) inspection_versions: &'a mut std::collections::BTreeMap<(u64, String), usize>,
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
@@ -2070,9 +2111,14 @@ pub(crate) fn fit_background_camera(session: &solidcraft_engine::Session, cam: &
     }
 }
 
-/// Execute an admitted per-tab agent chat control request directly against a background `DocSlot`,
+/// Execute an admitted agent chat control request directly against a background `DocSlot`,
 /// never switching tabs or touching the foreground tab's session, camera, viewport, or undo stack.
-pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &mut BackgroundContext<'_>, req: &ControlRequest) -> Value {
+pub(crate) fn handle_background_slot(
+    slot: &mut crate::documents::DocSlot,
+    bg: &mut BackgroundContext<'_>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    req: &ControlRequest,
+) -> Value {
     if chat_turn_cancelled(req.chat_turn.as_deref()) {
         return cancelled_chat_response();
     }
@@ -2080,13 +2126,14 @@ pub(crate) fn handle_background_slot(slot: &mut crate::documents::DocSlot, bg: &
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
+    let chat = shared_chat.unwrap_or(agent_chat);
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
-    let reply = crate::agent_chat::with_tool_request_on(agent_chat, session, req.chat_turn.as_ref(), |session| {
+    let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
         handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
     });
-    agent_chat.clear_model_changes();
+    chat.clear_model_changes();
     session.set_background_checks(background);
     reply
 }
@@ -2302,6 +2349,7 @@ fn execute_background(
         return serde_json::to_value(solidcraft_engine::schema::documents::DocumentListResult {
             active_document_id: bg.active_document_id.clone(),
             documents,
+            start_page: bg.start_page,
             param_warnings: Vec::new(),
         })
         .map_err(|e| format!("{id}: {e}"));
@@ -2337,6 +2385,7 @@ fn execute_background(
     crate::plugins::apply_policy(session, bg.preferences);
     session.set_validation(bg.preferences.validation);
     crate::print_face_ui::sync(session, bg.preferences);
+    crate::dialogs_library::sync(session, bg.preferences);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
@@ -2452,6 +2501,7 @@ fn batch_background(
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let checkpoint = if rollback { session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
     for run in batch_params::plan(steps, coalesce) {
@@ -2504,7 +2554,7 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(json!({"completed": results.len(), "results": results, "undone": 0}), timed, rows, clock.ms()))
+    ok(with_timings(failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})), timed, rows, clock.ms()))
 }
 
 fn script_background(
@@ -4762,6 +4812,37 @@ pub(crate) mod tests {
         assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
     }
 
+    /// #24349: a batch whose steps all go through names the features it leaves failing that did
+    /// not fail before it (`failing`), so the MCP server can tell from its one request. A
+    /// parameter change makes the shell's wall thicker than the box.
+    #[test]
+    fn engine_batch_names_the_features_it_leaves_failing() {
+        let mut h = crate::scenario::Harness::new();
+        let shelled = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "parameters.add", "params": {"name": "wall", "expression": "1 mm"}},
+                {"command": "solid.box", "params": {"length": 20, "width": 10, "height": 6, "corner": [0, 0, 0]}},
+                {"command": "solid.shell", "params": {"faces": [[10, 5, 6]], "thickness": "wall", "name": "Hollow"}},
+            ]}),
+        );
+        assert!(shelled["result"]["completed"] == 3 && shelled["result"].get("failing").is_none(), "{shelled}");
+        let v = batch(&mut h, json!({"commands": [{"command": "parameters.change", "params": {"name": "wall", "expression": "30 mm"}}]}));
+        let r = &v["result"];
+        assert_eq!((&r["completed"], &r["failed"]), (&json!(1), &Value::Null), "every step went through: {v}");
+        let failing = r["failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 1, "{v}");
+        assert_eq!(
+            (&failing[0]["name"], &failing[0]["type"], &failing[0]["new_feature"]),
+            (&json!("Hollow"), &json!("ShellFeature"), &json!(false)),
+            "{v}"
+        );
+        assert!(failing[0]["error"].as_str().is_some_and(|e| e.contains("too thick")), "{v}");
+        // The shell already failed: a batch that leaves it so names nothing.
+        let v = batch(&mut h, json!({"commands": [{"command": "solid.sphere", "params": {"radius": 2, "center": [50, 0, 0]}}]}));
+        assert!(v["result"]["completed"] == 1 && v["result"].get("failing").is_none(), "{v}");
+    }
+
     #[test]
     fn failed_batches_restore_the_form_draft_and_editor() {
         let mut h = crate::scenario::Harness::new();
@@ -5467,11 +5548,15 @@ pub(crate) mod tests {
             assert_eq!(r["ok"], false, "{bad}: {r}");
             assert!(h.app.dialog.is_none(), "{bad}");
         }
-        for command in ["solid.extrude", "sketch.create", "inspect.zebra"] {
+        for command in ["solid.fillet", "sketch.create", "inspect.zebra"] {
             let r = h.call("ui.start", json!({"command": command, "params": {"distance": 5}}));
             assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("takes no ui.start params"), "{r}");
             assert!(h.app.dialog.is_none() && h.app.tool.is_none() && h.app.session.analysis.is_none(), "{command} started nothing");
         }
+        // Extrude takes a sketch (#6940) and nothing else: an unknown param is refused by name.
+        let r = h.call("ui.start", json!({"command": "solid.extrude", "params": {"distance": 5}}));
+        assert!(r["ok"] == false && r["error"].as_str().unwrap().contains("unknown param `distance`"), "{r}");
+        assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "Extrude started nothing");
     }
 
     /// #9087: the dialog is reported as data (its command, inputs and what OK runs), not as the

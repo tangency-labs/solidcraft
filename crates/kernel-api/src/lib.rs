@@ -22,6 +22,12 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+/// The record, the exchange format a body crosses kernels in (`docs/design/kernel-layer.md` §3):
+/// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
+/// dependency of its own on the record's crate.
+pub use solidcore_record as record;
+pub use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+
 pub mod affine;
 pub mod cell_grid;
 pub mod curves;
@@ -52,9 +58,12 @@ pub use cell_grid::{CellGrid, CellGridLimits};
 pub use curves::{CurveRefused, CurveSample, Curves};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
-pub use exchange::{CadirBodies, CadirFailure, CadirRead, CadirRefused, CadirWritten, Exchange};
-pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, TrimRefusal, TrimTarget};
-pub use held::{HeldBody, HeldMesh};
+pub use exchange::{Exchange, StepRefused};
+pub use frames::{Frames, GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
+pub use held::{
+    EdgeExact, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMesh, HeldPlane, HeldRegion,
+    HeldShell, HeldSurface, HeldTopology, StoredBody, Validity,
+};
 pub use hole_stacks::{HoleStacks, HoleStacksRefused};
 pub use mesh::{MeshRebuilt, MeshRefused, Meshes, ReconstructionKind};
 pub use modelling::{
@@ -127,7 +136,7 @@ pub enum OpKind {
     Loft,
     /// A cell grid planned over a profile ([`CellGrid`]).
     CellGrid,
-    /// The exchange helpers: a STEP string, CADIR read and written ([`Exchange`]).
+    /// The exchange helpers: a STEP string and a record written as STEP ([`Exchange`]).
     Exchange,
     /// Sheet development: a sheet metal part laid out flat and folded back
     /// ([`develop::Develop`]).

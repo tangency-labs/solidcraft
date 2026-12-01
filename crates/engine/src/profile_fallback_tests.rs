@@ -4,7 +4,8 @@
 //! trimmed into the outline. The feature falls back to the best match and warns; it no longer
 //! fails and takes its body (and everything after it) with it.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::Session;
@@ -328,6 +329,54 @@ fn twin_regions_picked_by_index_follow_a_change_of_the_regions() {
     let changed = volume(&s);
     let built = volume(&twin_regions("3.45 mm", &TWIN_PICKS[1..]));
     assert!((changed - built).abs() < 1e-3, "{changed} after the change, {built} built so (before {before})");
+}
+
+/// A ring between two fixed circles at the origin, `c1` (radius 12) and `c2` (radius 4), a fixed
+/// line `l1` up the y axis from inside `c2` to (0, 14.5), and a circle `c3` of radius `r` with
+/// its centre fixed at (0, 11), crossing `c1`. The line cuts the ring open into a C, which lies
+/// on both sides of it, and cuts the part of `c3` inside `c1` into mirror twins. On r = 5 mm it
+/// ends inside the part of `c3` outside `c1`; on r = 3 mm it runs through it and cuts it in two.
+fn slit_ring(r: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": r}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "s"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 12}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c1", "fixed": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c2", "fixed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 2], [0, 14.5]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1", "fixed": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 11], "radius": 5}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c3"], "type": "diameter", "value": "2*r"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "c3.center", "fixed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The C and the two twins inside `c1` and `c3`.
+const SLIT_RING_PICKS: [[f64; 2]; 3] = [[-8.0, 0.0], [-1.0, 9.5], [1.0, 9.5]];
+
+/// The C and both twins picked by index. The C lies on both sides of `l1`, and the pick is still
+/// saved by the sides of its curves, where it was saved by its indices: after the change cuts the
+/// region above `c1` in two, which moves the indices after it, the extrude builds the same three
+/// regions, not a half of that region. The twins are exactly the part of `c3` the C lacks, so
+/// together they are the whole ring, 2 mm deep, on either radius.
+#[test]
+fn twins_picked_by_index_beside_a_region_on_both_sides_of_a_line_follow_a_change() {
+    let ring = std::f64::consts::PI * (12.0 * 12.0 - 4.0 * 4.0) * 2.0;
+    let mut s = slit_ring("5 mm");
+    let indices = indices_at(&s, &SLIT_RING_PICKS);
+    assert_eq!(indices.iter().collect::<std::collections::BTreeSet<_>>().len(), 3, "three regions: {indices:?}");
+    run(&mut s, "solid.extrude", json!({"sketch": "s", "profiles": indices, "distance": 2, "name": "E"}));
+    assert_eq!(result(&s, "E").0, None);
+    let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains("\"sided_curves\"") && saved.contains("\"both\""), "saved by the sides of their curves: {saved}");
+    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved picks reopen");
+    assert!((volume(&s) - ring).abs() < 0.5, "{} on r = 5 mm (expected {ring})", volume(&s));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "3 mm"}));
+    assert_ne!(indices_at(&s, &SLIT_RING_PICKS), indices, "the change moves the indices");
+    assert_eq!(result(&s, "E"), (None, None));
+    assert!((volume(&s) - ring).abs() < 0.5, "{} on r = 3 mm (expected {ring})", volume(&s));
 }
 
 /// A fixed circle `c1` (radius 10) cut in half by a fixed line `l1`, and a circle `c2` of radius

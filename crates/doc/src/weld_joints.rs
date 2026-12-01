@@ -14,6 +14,14 @@
 //!
 //! Each joint gives the gap across it at the two ends of its run, signed (negative where the
 //! parts overlap), for the weld to apply the tolerance rule (Q135, Q190) to; finding applies none.
+//!
+//! Two plates set edge to edge (a box corner) have two joints along the one line, the inside and
+//! the outside corner; each is found once, not once from each plate's edge.
+//!
+//! [`find_joints`] sees two parts. [`find_joints_among`] takes every part picked and cuts each
+//! run where another of them stands on it (a plate standing in a wall's corner on a base, a
+//! gusset), so no run goes through a third part.
+//!
 //! The search is the kernel's (`solidcore::query::edge_contacts`, through
 //! [`Body::side_edges`], [`Body::edges_on_faces`] and [`flush_edges`]): this module only names
 //! what it finds, as apps compute no geometry.
@@ -61,11 +69,24 @@ pub struct FoundJoint {
     pub path: [[f64; 3]; 2],
     /// The gap across the joint at the path's two ends; negative where the parts overlap.
     pub gap: [f64; 2],
+    /// The unit direction off the path into the open space where the weld lies: into the inside
+    /// corner, or out of the flush faces.
+    pub air: [f64; 3],
+}
+
+/// A joint between two of the parts given to [`find_joints_among`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickedJoint {
+    /// The two parts, as indices into the parts given; the joint's `part` 0 and 1 are these.
+    pub parts: [usize; 2],
+    /// The joint, its path a stretch no other given part stands on.
+    pub joint: FoundJoint,
 }
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
-/// Inside corners first (part 0's edges, then part 1's), then flush joints. A mesh part, or a
-/// `reach` that is not finite and at least 0, has none.
+/// Inside corners first (part 0's edges, then part 1's), then flush joints. A corner found along
+/// an edge of each part (two plates edge to edge) is given once, from part 0's edge. A mesh part,
+/// or a `reach` that is not finite and at least 0, has none.
 ///
 /// # Errors
 /// The kernel's failure reading a face or an edge.
@@ -75,17 +96,16 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
         return Ok(found);
     }
     // The coarser of the two parts' own tolerances.
-    let tol = parts[0].planar_edges_tolerance().max(parts[1].planar_edges_tolerance());
+    let tol = tolerance(&parts);
     let sides = [parts[0].side_edges(tol)?, parts[1].side_edges(tol)?];
     for x in 0..2 {
         for j in parts[1 - x].edges_on_faces(&sides[x], reach, tol)? {
-            found.push(FoundJoint {
-                kind: JointKind::InsideCorner,
-                faces: [PartFace { part: 1 - x, face: j.face }, PartFace { part: x, face: j.rising }],
-                edge: (x, j.edge),
-                path: j.run,
-                gap: j.gap,
-            });
+            // The same two faces already found from the other part's edge: one corner.
+            let (on, rising) = (PartFace { part: 1 - x, face: j.face }, PartFace { part: x, face: j.rising });
+            if found.iter().any(|f: &FoundJoint| f.faces == [rising, on]) {
+                continue;
+            }
+            found.push(FoundJoint { kind: JointKind::InsideCorner, faces: [on, rising], edge: (x, j.edge), path: j.run, gap: j.gap, air: j.air });
         }
     }
     for j in flush_edges(&sides[0], &sides[1], reach, tol) {
@@ -95,9 +115,51 @@ pub fn find_joints(parts: [&Body; 2], reach: f64) -> Result<Vec<FoundJoint>> {
             edge: (0, j.edges[0]),
             path: j.run,
             gap: j.gap,
+            air: j.air,
         });
     }
     Ok(found)
+}
+
+/// The joints between every two of `parts`, as placed, no farther apart than `reach` mm
+/// ([`find_joints`] on each pair, `parts[i]` before `parts[j]` for `i < j`), each run cut where
+/// another of `parts` stands on it: where that part takes the space beside the run, the kernel's
+/// [`Body::open_stretches`], which also gives the gap at each cut end. A run wholly under another
+/// part is gone. A mesh part has no joints and cuts none (its faces are not exact).
+///
+/// # Errors
+/// The kernel's failure reading a face or an edge, or classifying a run against a part.
+pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>> {
+    let mut out = Vec::new();
+    for (i, &a) in parts.iter().enumerate() {
+        for (j, &b) in parts.iter().enumerate().skip(i + 1) {
+            let tol = tolerance(&[a, b]);
+            for joint in find_joints([a, b], reach)? {
+                let mut pieces = vec![(joint.path, joint.gap)];
+                for (k, other) in parts.iter().enumerate() {
+                    if k == i || k == j || other.is_mesh() {
+                        continue;
+                    }
+                    let mut kept = Vec::new();
+                    for (path, gap) in pieces {
+                        for open in other.open_stretches(path, gap, joint.air, tol)? {
+                            kept.push((open.run, open.gap));
+                        }
+                    }
+                    pieces = kept;
+                }
+                for (path, gap) in pieces {
+                    out.push(PickedJoint { parts: [i, j], joint: FoundJoint { path, gap, ..joint.clone() } });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The tolerance points are tested at: the coarsest of the parts' own.
+fn tolerance(parts: &[&Body]) -> f64 {
+    parts.iter().map(|p| p.planar_edges_tolerance()).fold(0.0, f64::max)
 }
 
 #[cfg(test)]

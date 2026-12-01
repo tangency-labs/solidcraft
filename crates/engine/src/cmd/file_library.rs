@@ -19,14 +19,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&TRANSFER_CONTRACT)
         .output(output_schema_for::<FileTransferResult>)
-        .params("path, destination; copies the saved design without replacing an existing file; rebases linked designs"),
+        .params("path, destination; copies the saved design without replacing an existing file; rebases linked designs → {path, destination, warnings?}: warnings reports an incomplete link check"),
     CommandSpec::new("file.move", "Move Design File", crate::checked!("file.move", move_file))
         .icon("move")
         .noundo()
         .doc_only()
         .contract(&TRANSFER_CONTRACT)
         .output(output_schema_for::<FileTransferResult>)
-        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file"),
+        .params("path, destination; also renames; refuses the current design or its linked files; never replaces an existing file → {path, destination, warnings?}: warnings reports an incomplete link check"),
     CommandSpec::new("file.trash", "Move Design File to Trash", crate::checked!("file.trash", trash))
         .icon("delete")
         .noundo()
@@ -91,6 +91,7 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
         let extensions = solidcraft_io::DESIGN_EXTS.iter().copied().chain(["json"]).map(|ext| format!(".{ext}")).collect::<Vec<_>>().join(", ");
         return Err(bad("", format!("Keep a supported design extension ({extensions})")));
     }
+    solidcraft_io::vfs::check(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
     let original = solidcraft_io::vfs::read(path, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| EngineError::Other(e.to_string()))?;
     // Validate before a filesystem mutation, and keep external component links pointing
     // to the same originals when moving a saved assembly to another folder.
@@ -98,6 +99,8 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     let doc = solidcraft_io::read_design(&original)?;
     let mut moved = std::borrow::Cow::Borrowed(&doc);
     super::design_link::filed(&mut moved, Some(path), destination);
+    let paths = moved.links.values().map(|link| link.path.clone()).collect();
+    let complete = super::design_link::check_written_component_cycles(destination, paths, moving.then_some(path))?;
     let contents = if let std::borrow::Cow::Owned(doc) = moved {
         if destination.to_lowercase().ends_with(".json") { solidcraft_io::write_design(&doc)? } else { solidcraft_io::write_design_container(&doc)? }
     } else {
@@ -105,7 +108,13 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
     };
     solidcraft_io::library_files::transfer(path, destination, &original, &contents, moving)
         .map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
-    let reply = FileTransferResult { path: path.into(), destination: destination.into(), param_warnings: Vec::new() };
+    let warnings = if complete {
+        Vec::new()
+    } else {
+        let name = Path::new(destination).file_name().and_then(|name| name.to_str()).unwrap_or(destination);
+        vec![solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)])]
+    };
+    let reply = FileTransferResult { path: path.into(), destination: destination.into(), warnings, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {

@@ -488,7 +488,14 @@ fn build_to(
             unique(&format!("{} Base", body.name), &mut used_features, false)
         };
         let id = scratch.doc_mut().add_feature(
-            FeatureKind::Import { file: format!("{} independent base", body.name), step, components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: format!("{} independent base", body.name),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             Some(&feature_name),
         )?;
         if let Some(f) = scratch.doc_mut().feature_mut(id) {
@@ -903,7 +910,11 @@ fn build_to(
         if let FeatureKind::FrameTrim { members, to, .. } = &feature.kind {
             let targets = to.iter().filter_map(|t| match t {
                 solidcraft_doc::frame::TrimTarget::Member { member, .. } => Some(member),
-                solidcraft_doc::frame::TrimTarget::Plane { .. } => None,
+                solidcraft_doc::frame::TrimTarget::Plane { .. }
+                | solidcraft_doc::frame::TrimTarget::Point { .. }
+                | solidcraft_doc::frame::TrimTarget::Line { .. }
+                | solidcraft_doc::frame::TrimTarget::Surface { .. }
+                | solidcraft_doc::frame::TrimTarget::Body { .. } => None,
             });
             for member in members.iter().chain(targets) {
                 if source.find_feature(&member.feature.0).is_some() && !names.contains_key(&member.feature.0) {
@@ -1072,6 +1083,18 @@ fn build_to(
         {
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
+    }
+    // What the source placement hides, its copy hides (#25107).
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
+        let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
+        let before = s.placed_body_names();
+        scratch.hide_copied_bodies(
+            &before,
+            &s.visibility.hidden_bodies,
+            (&from, &clone_path),
+            |b| bodies.get(b).cloned(),
+            |o| occurrences.get(&o).copied(),
+        );
     }
     scratch.selection = vec![Sel::Occurrence { path: clone_path }];
     let out = super::component::reply(PasteNewResult {

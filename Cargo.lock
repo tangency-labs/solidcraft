@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "craft-plugin"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "image",
  "naga",
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "craft-plugin-wasm"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "cap-std",
  "craft-plugin",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "craft-script"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "rhai",
  "serde",
@@ -6145,7 +6145,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "block2 0.6.2",
  "eframe",
@@ -6172,6 +6172,7 @@ dependencies = [
  "signal-hook",
  "smed-client",
  "solidcraft-3dx-client",
+ "solidcraft-cli",
  "solidcraft-control",
  "solidcraft-engine",
  "solidcraft-gpu",
@@ -6195,21 +6196,22 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-3dx-client"
-version = "0.52.0"
+version = "0.53.0"
 
 [[package]]
 name = "solidcraft-cli"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "image",
  "log",
  "serde",
  "serde_json",
- "solidcore-record",
+ "signal-hook",
  "solidcraft-engine",
  "solidcraft-exchange",
  "solidcraft-gpu",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-mcp",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
@@ -6218,11 +6220,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-color"
-version = "0.52.0"
+version = "0.53.0"
 
 [[package]]
 name = "solidcraft-control"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -6231,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-control-egui"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "egui",
  "image",
@@ -6241,7 +6243,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-derive"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6250,7 +6252,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-design-preview"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6259,20 +6261,19 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-develop"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
- "solidcore-record",
  "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "solidcraft-display-units"
-version = "0.52.0"
+version = "0.53.0"
 
 [[package]]
 name = "solidcraft-doc"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "log",
  "serde",
@@ -6295,18 +6296,18 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-dynamics"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "solidcraft-engine"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "backtrace",
  "craft-plugin",
@@ -6329,6 +6330,7 @@ dependencies = [
  "solidcore-record",
  "solidcraft-color",
  "solidcraft-control",
+ "solidcraft-derive",
  "solidcraft-develop",
  "solidcraft-doc",
  "solidcraft-dynamics",
@@ -6355,11 +6357,10 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-exchange"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcraft-doc",
  "solidcraft-geom",
  "solidcraft-io",
@@ -6370,7 +6371,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-format"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -6380,7 +6381,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-geom"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6393,7 +6394,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-gpu"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "image",
  "log",
@@ -6404,12 +6405,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-color",
  "solidcraft-engine",
  "solidcraft-geom",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-kernel-api",
  "solidcraft-render",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
@@ -6419,14 +6420,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-icon-svg"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "solidcraft-io"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -6474,7 +6475,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "cadmpeg-ir",
  "log",
@@ -6491,6 +6492,7 @@ dependencies = [
  "solidcore-tess",
  "solidcraft-geom",
  "solidcraft-kernel-api",
+ "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
  "solidcraft-profile",
  "solidcraft-smlib",
@@ -6502,9 +6504,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-api"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
- "cadmpeg-ir",
  "serde",
  "serde_json",
  "solidcore-record",
@@ -6512,18 +6513,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-kernel-probe"
+version = "0.53.0"
+dependencies = [
+ "solidcraft-kernel-api",
+]
+
+[[package]]
 name = "solidcraft-kernel-services"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "solidcore-ops",
 ]
 
 [[package]]
 name = "solidcraft-look"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "egui",
  "log",
+ "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
  "tiny-skia",
@@ -6532,7 +6541,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-mcp"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "image",
  "serde_json",
@@ -6548,14 +6557,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-mcp-server"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "solidcraft-panel-layout"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "schemars",
  "serde",
@@ -6565,7 +6574,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-profile"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "serde_json",
  "web-time",
@@ -6573,7 +6582,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-quicklook"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -6590,7 +6599,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-render"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "flate2",
  "image",
@@ -6612,7 +6621,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-sketch"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "harfrust",
  "serde",
@@ -6629,7 +6638,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-smlib"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "flate2",
  "log",
@@ -6643,18 +6652,18 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-space-mouse"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "solidcraft-testkit"
-version = "0.52.0"
+version = "0.53.0"
 
 [[package]]
 name = "solidcraft-theme"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "egui",
  "serde",
@@ -6664,10 +6673,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-egui"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "arboard",
  "craft-plugin",
+ "craft-plugin-wasm",
  "ed25519-dalek",
  "eframe",
  "egui",
@@ -6692,6 +6702,7 @@ dependencies = [
  "solidcraft-control-egui",
  "solidcraft-engine",
  "solidcraft-gpu",
+ "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
  "solidcraft-panel-layout",
@@ -6717,7 +6728,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-kit"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "arboard",
  "egui",
@@ -6744,14 +6755,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-registry"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "solidcraft-ui-text"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "flate2",
  "log",
@@ -6762,7 +6773,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-text-macros"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6772,7 +6783,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "image",
  "serde",
@@ -6784,7 +6795,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-egui"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -6795,7 +6806,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-gpu"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "log",
  "naga",
@@ -6812,7 +6823,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-views"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "schemars",
  "serde",
@@ -6822,7 +6833,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-web"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "eframe",
  "egui",
@@ -6845,7 +6856,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-window-gpu"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -7382,7 +7393,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit-gallery"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "eframe",
  "egui",
@@ -8971,7 +8982,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "flate2",
  "object 0.40.0",

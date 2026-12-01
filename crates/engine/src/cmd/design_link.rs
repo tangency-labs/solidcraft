@@ -286,6 +286,172 @@ pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     absolute(a) == absolute(b) || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
+/// A component dependency cycle, with the repeated path closing the chain.
+pub(super) fn component_cycle_error(paths: impl IntoIterator<Item = PathBuf>) -> crate::EngineError {
+    crate::EngineError::LinkCycle { paths: paths.into_iter().map(|path| path.to_string_lossy().into_owned()).collect() }
+}
+
+const MAX_LINK_EDGES: usize = 65_536;
+const MAX_LINK_PATH_BYTES: usize = 64 << 20;
+// A backstop on disk and decompression work, separate from how much link data we keep.
+const MAX_LINK_SCAN_BYTES: u64 = 2 << 30;
+
+/// A component link resolves relative paths from its file's folder. Two aliases of one
+/// file can therefore have different children if they are in different folders.
+type LinkLocation = (PathBuf, Option<PathBuf>);
+
+/// A frame holds only paths, not a model or an archive buffer.
+struct LinkFrame {
+    file: PathBuf,
+    location: LinkLocation,
+    children: std::vec::IntoIter<String>,
+}
+
+fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
+    let identity = file.canonicalize().unwrap_or_else(|_| {
+        // A missing destination already has a name in its real directory. A dangling
+        // alias can start pointing to it as soon as Save As creates the file.
+        let target = solidcraft_io::safe_write::atomic_write_path(file)
+            .ok()
+            .filter(|target| target != file && solidcraft_io::vfs::check_design_path(&target.to_string_lossy(), root).is_ok())
+            .unwrap_or_else(|| file.to_path_buf());
+        std::path::absolute(&target)
+            .ok()
+            .and_then(|target| Some(target.parent()?.canonicalize().ok()?.join(target.file_name()?)))
+            .unwrap_or_else(|| absolute(&target))
+    });
+    (identity, parent_dir(file))
+}
+
+fn path_bytes(paths: &[String]) -> usize {
+    paths.iter().fold(0usize, |bytes, path| bytes.saturating_add(path.len()))
+}
+
+/// Check a new link from the design saved at `root` to `source`: only a loop through `root` is
+/// refused. A loop below `source` that `root` is not part of is not this link's doing.
+/// `Ok(false)`: the check stopped at a limit.
+///
+/// A session with no file (`root` is `None`) cannot be on a loop either: nothing can link back to
+/// a design that has no file, so a loop below `source` is not closed by this link.
+pub(super) fn check_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>) -> crate::Result<bool> {
+    walk_component_cycles(root, source, paths, None, false)
+}
+
+/// Check the component paths as they will be stored at `path`. A move will also
+/// take `removed` off disk, so the new design cannot reach it through its old name.
+pub(super) fn check_written_component_cycles(path: &str, paths: Vec<String>, removed: Option<&str>) -> crate::Result<bool> {
+    if paths.is_empty() {
+        return Ok(true);
+    }
+    let removed = removed.map(|old| link_location(Path::new(old), Some(path)).0);
+    walk_component_cycles(Some(path), Path::new(path), paths, removed.as_deref(), false)
+}
+
+/// Walk only the component dependency graph. A missing or unavailable descendant cannot be read,
+/// and the component can still carry its saved bodies. Every visited edge goes through the same
+/// network and folder policy as a regular component link, before resolving any file alias.
+///
+/// `any_loop`: report a loop anywhere below `source` (the open warning); otherwise only one that
+/// leads back to the destination, the design being written or linked into.
+fn walk_component_cycles(root: Option<&str>, source: &Path, paths: Vec<String>, removed: Option<&Path>, any_loop: bool) -> crate::Result<bool> {
+    let mut active = BTreeMap::new();
+    let mut finished = BTreeSet::new();
+    let mut stack = Vec::new();
+    let file = link_target(source);
+    let location = link_location(source, root);
+    let mut destination = None;
+    if let Some(root) = root {
+        let base = link_target(Path::new(root));
+        if file == base {
+            destination = Some(location.0.clone());
+        } else if solidcraft_io::vfs::check_design_path(root, Some(root)).is_ok() {
+            let base_location = link_location(Path::new(root), Some(root));
+            if base_location.0 == location.0 {
+                return Err(component_cycle_error([base, file]));
+            }
+            destination = Some(base_location.0.clone());
+            active.insert(base_location.clone(), 0);
+            stack.push(LinkFrame { file: base, location: base_location, children: Vec::new().into_iter() });
+        }
+    }
+    // When opening a design, source is the root itself. When inserting a link it is the child.
+    let mut retained = path_bytes(&paths);
+    active.insert(location.clone(), stack.len());
+    stack.push(LinkFrame { file, location, children: paths.into_iter() });
+
+    let mut edges = 0;
+    let mut scan_left = MAX_LINK_SCAN_BYTES;
+    let mut complete = true;
+    while let Some(frame) = stack.last_mut() {
+        if solidcraft_doc::progress::cancelled() {
+            return Err(crate::EngineError::Cancelled("check component links".to_owned()));
+        }
+        let Some(path) = frame.children.next() else {
+            if let Some(done) = stack.pop() {
+                active.remove(&done.location);
+            }
+            continue;
+        };
+        edges += 1;
+        if edges > MAX_LINK_EDGES || retained > MAX_LINK_PATH_BYTES {
+            complete = false;
+            break;
+        }
+        let from = frame.file.to_string_lossy();
+        if solidcraft_io::vfs::design_path_refusal(&path, root).is_some() {
+            continue;
+        }
+        let file = absolute(&resolve(Some(&from), &path));
+        let shown = file.to_string_lossy();
+        if solidcraft_io::vfs::check_design_path(&shown, root).is_err() {
+            continue;
+        }
+        let location = link_location(&file, root);
+        // An alias of the destination refers to the design being edited, regardless of the
+        // alias's folder. Elsewhere the folder still determines a file's outgoing links.
+        let start = if destination.as_ref() == Some(&location.0) { Some(0) } else { active.get(&location).copied() };
+        if let Some(start) = start {
+            if destination.as_ref() == Some(&location.0) || any_loop {
+                return Err(component_cycle_error(stack.iter().skip(start).map(|frame| frame.file.clone()).chain([file])));
+            }
+            // A loop that does not pass through the destination: not closed by this write.
+            continue;
+        }
+        if removed == Some(location.0.as_path()) || !finished.insert(location.clone()) || !solidcraft_io::is_design_path(&shown) {
+            continue;
+        }
+        match solidcraft_io::read_design_link_paths_file(&shown, root, &mut scan_left) {
+            Ok(Some(children)) if !children.is_empty() => {
+                retained = retained.saturating_add(path_bytes(&children));
+                active.insert(location.clone(), stack.len());
+                stack.push(LinkFrame { file, location, children: children.into_iter() });
+            }
+            Ok(None) => complete = false,
+            _ => {}
+        }
+    }
+    if !complete {
+        log::info!("{}: could not finish checking component links within the link graph limits", source.display());
+    }
+    Ok(complete)
+}
+
+/// Opening preserves embedded bodies even when a dependency check finds a cycle.
+pub fn component_link_open_warning(doc: &Document, path: &str) -> Option<String> {
+    if doc.links.is_empty() {
+        return None;
+    }
+    let paths = doc.links.values().map(|link| link.path.clone()).collect();
+    match walk_component_cycles(Some(path), Path::new(path), paths, None, true) {
+        Err(error @ crate::EngineError::LinkCycle { .. }) => Some(format!("The design opened with its saved linked bodies. {error}")),
+        Ok(false) => {
+            let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+            Some(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)]))
+        }
+        _ => None,
+    }
+}
+
 /// Where a link stands against its file: the one set of state words every kind of link reports.
 /// Reading tells [`LinkState::Missing`], [`LinkState::Unreadable`] and [`LinkState::NotAllowed`]
 /// apart; whether a design that was read is [`LinkState::UpToDate`] or [`LinkState::OutOfDate`]

@@ -443,6 +443,51 @@ fn circles_tangent_equal_concentric() {
     assert!(sk.center(c3).unwrap().dist(sk.center(c2).unwrap()) < 1e-7);
 }
 
+/// The major and minor half-axes of ellipse `e`.
+fn ellipse_axes(sk: &Sketch, e: usize) -> (f64, f64) {
+    let CurveKind::Ellipse { c, m, r } = sk.curves[e].kind else { panic!("not an ellipse") };
+    (sk.points[c].pos.dist(sk.points[m].pos), r)
+}
+
+/// #24228: Equal on two ellipses gives them one size, both half-axes, and takes two degrees of
+/// freedom. Before, it was accepted and did nothing: it read both minor radii as 0.
+#[test]
+fn equal_ellipses_take_one_size() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let (c1, m1) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(30.0, 0.0), None).unwrap());
+    let e1 = sk.add_curve(CurveKind::Ellipse { c: c1, m: m1, r: 15.0 }, None).unwrap();
+    let (c2, m2) = (sk.add_point(v(60.0, 0.0), None).unwrap(), sk.add_point(v(80.0, 5.0), None).unwrap());
+    let e2 = sk.add_curve(CurveKind::Ellipse { c: c2, m: m2, r: 8.0 }, None).unwrap();
+    sk.add_constraint(Radius { c: e1, value: 12.0 }, None).unwrap();
+    let free = solve(&mut sk).dof;
+    sk.add_constraint(Equal { a: e1, b: e2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof + 2, free, "the major and the minor half-axis");
+    let ((major1, minor1), (major2, minor2)) = (ellipse_axes(&sk, e1), ellipse_axes(&sk, e2));
+    assert!((minor1 - 12.0).abs() < 1e-7 && (minor2 - 12.0).abs() < 1e-7, "minor {minor1} {minor2}");
+    assert!((major1 - major2).abs() < 1e-7, "major {major1} {major2}");
+}
+
+/// #24228: an Equal between two splines, as designs saved before could hold it, still solves and
+/// changes nothing. The Equal command refuses such a pair now; the sketch keeps what was saved.
+#[test]
+fn a_saved_equal_between_two_splines_still_solves_and_changes_nothing() {
+    let mut sk = Sketch::new();
+    let mut spline = |y: f64| {
+        let pts = [v(0.0, y), v(10.0, y + 5.0), v(20.0, y)].map(|p| sk.add_point(p, None).unwrap()).to_vec();
+        sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap()
+    };
+    let (s1, s2) = (spline(0.0), spline(30.0));
+    let before: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    sk.add_constraint(ConstraintKind::Equal { a: s1, b: s2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let after: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+    assert!(before.iter().zip(&after).all(|(a, b)| a.dist(*b) < 1e-9), "nothing moves");
+}
+
 /// The least and greatest of `gap` over many points along a free-form curve, read from its own
 /// definition (not the solver's polyline).
 fn freeform_gap_range(sk: &Sketch, c: usize, gap: impl Fn(Vec2) -> f64) -> (f64, f64) {
@@ -610,6 +655,54 @@ fn enclosed_gaps_are_regions_crossing_closed_loops_shut_off() {
     let ps = find_profiles(&open);
     assert_eq!(ps.len(), 1, "{ps:?}");
     assert_eq!(enclosed_gaps(&open, &ps), [false]);
+}
+
+/// Nine 5 x 5 squares in a 3 x 3 grid, 3 apart, cover [0, 11]² with no gap. The centre cell
+/// [5, 6]² is bounded only by the four squares beside the middle one, which do not hold it, but the
+/// middle square [3, 8]² holds it, so it is no gap (#24857).
+#[test]
+fn enclosed_gaps_leave_a_cell_another_crossing_loop_holds() {
+    let mut sk = Sketch::new();
+    for x in [0.0, 3.0, 6.0] {
+        for y in [0.0, 3.0, 6.0] {
+            rect(&mut sk, [v(x, y), v(x + 5.0, y), v(x + 5.0, y + 5.0), v(x, y + 5.0)]);
+        }
+    }
+    let ps = find_profiles(&sk);
+    let centre: Vec<f64> = ps.iter().filter(|p| p.region.contains(v(5.5, 5.5))).map(|p| p.area).collect();
+    assert_eq!(centre.len(), 1, "{centre:?}");
+    assert!((centre[0] - 1.0).abs() < 1e-9, "{centre:?}");
+    let gaps: Vec<f64> = ps.iter().zip(enclosed_gaps(&sk, &ps)).filter(|(_, g)| *g).map(|(p, _)| p.area).collect();
+    assert!(gaps.is_empty(), "{gaps:?}");
+}
+
+/// Only loops that cross the ones around a gap can hold it (#24857). The # of four strips from
+/// `enclosed_gaps_are_regions_crossing_closed_loops_shut_off` inside an outline [-10, 10]² that
+/// crosses none of them keeps its 6 x 6 gap: the outline counts only through nesting. A square
+/// [-5, 5]² that crosses all four strips holds the middle, so there is no gap.
+#[test]
+fn enclosed_gaps_ask_only_loops_crossing_the_ones_around_them() {
+    let strips = |sk: &mut Sketch| {
+        for (x0, y0, x1, y1) in [(-6.0, 3.0, 6.0, 4.0), (-6.0, -4.0, 6.0, -3.0), (-4.0, -6.0, -3.0, 6.0), (3.0, -6.0, 4.0, 6.0)] {
+            rect(sk, [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1)]);
+        }
+    };
+    let gaps = |sk: &Sketch| -> Vec<f64> {
+        let ps = find_profiles(sk);
+        ps.iter().zip(enclosed_gaps(sk, &ps)).filter(|(_, g)| *g).map(|(p, _)| p.area).collect()
+    };
+    let mut outlined = Sketch::new();
+    strips(&mut outlined);
+    rect(&mut outlined, [v(-10.0, -10.0), v(10.0, -10.0), v(10.0, 10.0), v(-10.0, 10.0)]);
+    let found = gaps(&outlined);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!((found[0] - 36.0).abs() < 1e-9, "{found:?}");
+
+    let mut crossed = Sketch::new();
+    strips(&mut crossed);
+    rect(&mut crossed, [v(-5.0, -5.0), v(5.0, -5.0), v(5.0, 5.0), v(-5.0, 5.0)]);
+    let found = gaps(&crossed);
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]
@@ -1483,6 +1576,57 @@ fn large_sketch_solves_fast() {
     assert_eq!(rep.dof, 300);
     assert!(ms < 10_000, "{ms} ms");
     eprintln!("large sketch: {ms} ms");
+}
+
+/// `n` line symmetries in one fixed axis, each source line fixed at its start, dimensioned to
+/// 10 and turned from vertical to 60 degrees; returns the time of that solve.
+fn turn_mirrored_lines(n: usize) -> std::time::Duration {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let axis = sk.add_line(v(0.0, 0.0), v(0.0, 1.0), None, None, None).unwrap();
+    let (a0, a1) = sk.curves[axis].kind.ends().unwrap();
+    sk.add_constraint(Fix { p: a0 }, None).unwrap();
+    sk.add_constraint(Fix { p: a1 }, None).unwrap();
+    for i in 0..n {
+        let y = 20.0 * i as f64;
+        let a = sk.add_line(v(-3.0, y), v(-3.0, y + 10.0), None, None, None).unwrap();
+        let b = sk.add_line(v(3.0, y), v(3.0, y + 10.0), None, None, None).unwrap();
+        let (s, _) = sk.curves[a].kind.ends().unwrap();
+        sk.add_constraint(Fix { p: s }, None).unwrap();
+        sk.add_constraint(Length { l: a, value: 10.0 }, None).unwrap();
+        sk.add_constraint(LineAngle { l: a, value: FRAC_PI_2 }, None).unwrap();
+        sk.add_constraint(SymmetricLines { a, b, l: axis }, None).unwrap();
+    }
+    assert!(solve(&mut sk).ok());
+    let old = sk.driving_values();
+    for c in &mut sk.constraints {
+        if let LineAngle { value, .. } = &mut c.kind {
+            *value = 60f64.to_radians();
+        }
+    }
+    let t = std::time::Instant::now();
+    let rep = solve_after_value_edit(&mut sk, &old);
+    let took = t.elapsed();
+    assert!(rep.ok(), "{rep:?}");
+    for c in &sk.constraints {
+        if let SymmetricLines { b, .. } = c.kind {
+            let (p, q) = sk.curves[b].kind.ends().unwrap();
+            let len = sk.points[p].pos.dist(sk.points[q].pos);
+            assert!((len - 10.0).abs() < 1e-9, "mirrored line length {len}");
+        }
+    }
+    took
+}
+
+/// Turning many mirrored sources at once costs about the same per symmetry at any count: eight
+/// times the symmetries take well under 32 times as long.
+#[test]
+fn many_line_symmetries_solve_in_linear_time() {
+    let best = |n: usize| (0..3).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
+    let small = best(40).max(std::time::Duration::from_millis(1));
+    let large = best(320);
+    eprintln!("line symmetries: 40 in {small:?}, 320 in {large:?}");
+    assert!(large < small * 32, "40 symmetries in {small:?}, 320 in {large:?}");
 }
 
 #[test]
@@ -2614,6 +2758,57 @@ fn pattern_upkeep_does_not_search_ids_per_copy() {
     assert!(sk.curves.iter().all(|c| c.reversed));
 }
 
+/// #23878: a rectangular pattern direction with `offsets` puts each slot at its offset along the
+/// direction, not at a multiple of the spacing, and keeps it there when the pattern is rebuilt.
+/// Offsets that don't fit the count or are out of range are refused.
+#[test]
+fn rectangular_pattern_rows_place_copies_at_their_offsets() {
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(5.0, 5.0), 1.0, None, None).unwrap();
+    let entities = vec![sk.curves[circle].id.clone()];
+    let kind = |count: usize, offsets: Vec<f64>, offsets2: Vec<f64>| SketchPatternKind::Rectangular {
+        dir: v(0.0, 1.0),
+        dir2: Some(v(1.0, 0.0)),
+        direction: None,
+        direction2: None,
+        count,
+        spacing: 10.0,
+        count2: 2,
+        spacing2: 7.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::new(SketchPatternRow { distance: PatternDistance::CountList, offsets, ..Default::default() }),
+        row2: Box::new(SketchPatternRow { offsets: offsets2, ..Default::default() }),
+    };
+    let id = sk.fresh("pat").unwrap();
+    let first = kind(3, vec![0.0, 10.0, 30.0], vec![]);
+    sk.patterns.push(SketchPattern { id, entities, kind: first.clone(), count_expression: None, instances: vec![], expressions: Default::default() });
+    sk.update_pattern(0, first).unwrap();
+    sk.validate_patterns().unwrap();
+    let centres = |sk: &Sketch| -> Vec<([usize; 2], Vec2)> {
+        sk.patterns[0].instances.iter().map(|i| (i.index, sk.point(sk.resolve_point(&format!("{}.center", i.curves[0])).unwrap()).unwrap())).collect()
+    };
+    let at = |sk: &Sketch, slot: [usize; 2]| centres(sk).into_iter().find(|(index, _)| *index == slot).unwrap().1;
+    assert!(at(&sk, [1, 0]).dist(v(5.0, 15.0)) < 1e-9 && at(&sk, [2, 0]).dist(v(5.0, 35.0)) < 1e-9);
+    // The second direction has no offsets: its slot stands at the spacing.
+    assert!(at(&sk, [2, 1]).dist(v(12.0, 35.0)) < 1e-9);
+    let ids: Vec<String> = sk.patterns[0].instances.iter().map(|i| i.curves[0].clone()).collect();
+    sk.update_pattern(0, kind(3, vec![0.0, 4.0, 6.0], vec![0.0, -3.0])).unwrap();
+    assert_eq!(sk.patterns[0].instances.iter().map(|i| i.curves[0].clone()).collect::<Vec<_>>(), ids);
+    assert!(at(&sk, [2, 1]).dist(v(2.0, 11.0)) < 1e-9);
+    sk.follow_pattern_seeds();
+    assert!(at(&sk, [1, 0]).dist(v(5.0, 9.0)) < 1e-9);
+    let before = sk.clone();
+    for (offsets, offsets2) in
+        [(vec![0.0, 4.0], vec![]), (vec![0.0, 4.0, f64::NAN], vec![]), (vec![0.0, 4.0, 1e300], vec![]), (vec![], vec![0.0, 1.0, 2.0])]
+    {
+        assert!(sk.update_pattern(0, kind(3, offsets, offsets2)).is_err());
+        assert!(sk == before, "a refused edit changes nothing");
+    }
+}
+
 /// A sketch shaped like a hostile design file. One circular pattern copy names, at every
 /// reference, the last of `n` points, `n` curves and `2n` constraints, the last a pattern relation.
 /// Then `m` patterns that need no copies (a circular one of count 1 and a 1 by 1 rectangular one
@@ -2658,6 +2853,8 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
                 alignment2: PatternAlignment::Right,
                 reversed: false,
                 reversed2: false,
+                row: Default::default(),
+                row2: Default::default(),
             }
         };
         SketchPattern {
@@ -2802,6 +2999,8 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
             alignment2: PatternAlignment::Right,
             reversed: false,
             reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
         },
         count_expression: None,
         instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec![format!("f{i}")] }],
