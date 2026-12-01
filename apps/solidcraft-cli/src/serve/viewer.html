@@ -1339,6 +1339,63 @@ button.badge:hover:not(:disabled) {
   backdrop-filter: blur(4px);
 }
 
+.viewport-selection-pill {
+  position: absolute;
+  left: 12px;
+  bottom: 46px;
+  z-index: 12;
+  background: rgba(20, 27, 39, 0.94);
+  border: 1px solid rgba(74, 158, 255, 0.55);
+  border-radius: 999px;
+  padding: 4px 8px 4px 12px;
+  font-size: 12px;
+  color: #eaf2ff;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 120px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(6px);
+}
+
+.viewport-selection-pill.visible {
+  display: inline-flex;
+}
+
+.selection-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.selection-pill-btn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #eaf2ff;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.selection-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.selection-pill-btn.ask {
+  border-color: rgba(74, 158, 255, 0.65);
+  background: rgba(74, 158, 255, 0.2);
+  color: #cfe5ff;
+}
+
+.selection-pill-btn.ask:hover {
+  background: rgba(74, 158, 255, 0.34);
+}
+
 .center-pane {
   flex: 1;
   min-width: 0;
@@ -2823,6 +2880,11 @@ button.badge:hover:not(:disabled) {
         </div>
         <div class="viewport-boxsel" id="viewport-boxsel"></div>
         <div class="viewport-move-badge" id="viewport-move-badge"></div>
+        <div class="viewport-selection-pill" id="viewport-selection-pill" role="status" aria-live="polite">
+          <span class="selection-pill-text" id="selection-pill-text"></span>
+          <button type="button" class="selection-pill-btn ask" id="btn-selection-ask" title="Insert selected body/face reference into Agent Chat">Ask Agent</button>
+          <button type="button" class="selection-pill-btn" id="btn-selection-clear" title="Clear selection (Esc)">Clear (Esc)</button>
+        </div>
         <div class="viewport-hud" id="viewport-hud">
           <span id="hud-mode">WebGL2</span>
           <span>·</span>
@@ -3138,6 +3200,10 @@ button.badge:hover:not(:disabled) {
     selectedBodies: new Set(),
     selectedNodeIds: new Set(),
     selectedFeatureId: null,
+    activePick: null,
+    hostSelection: [],
+    pickMarker: null,
+    pickSeq: 0,
     hoveredBody: null,
     hoveredBodies: new Set(),
     hoveredNodeId: null,
@@ -3147,6 +3213,8 @@ button.badge:hover:not(:disabled) {
     bodyToComponentId: new Map(),
     bodyToOccChain: new Map(),
     nodeById: new Map(),
+    nodeParentMap: new Map(),
+    featureToNodeId: new Map(),
     bodyDrag: null,
     bodyTransforms: new Map(),
     cancelActiveViewportDrag: null,
@@ -3250,6 +3318,10 @@ button.badge:hover:not(:disabled) {
     statusPill: document.getElementById("viewport-status-pill"),
     statusPillText: document.getElementById("status-pill-text"),
     btnStatusPillClose: document.getElementById("btn-status-pill-close"),
+    selectionPill: document.getElementById("viewport-selection-pill"),
+    selectionPillText: document.getElementById("selection-pill-text"),
+    btnSelectionAsk: document.getElementById("btn-selection-ask"),
+    btnSelectionClear: document.getElementById("btn-selection-clear"),
     timelineBar: document.getElementById("timeline-bar"),
     timelineTrack: document.getElementById("timeline-track"),
     timelineCount: document.getElementById("timeline-count"),
@@ -5305,11 +5377,16 @@ button.badge:hover:not(:disabled) {
     appState.bodyToComponentId.clear();
     appState.bodyToOccChain.clear();
     appState.nodeById.clear();
+    appState.nodeParentMap.clear();
+    appState.featureToNodeId.clear();
 
-    function walk(node, currentCompId, occChain) {
+    function walk(node, parentId, currentCompId, occChain) {
       if (!node) return;
       if (node.id) {
         appState.nodeById.set(node.id, node);
+        if (parentId) {
+          appState.nodeParentMap.set(node.id, parentId);
+        }
       }
       const nextComp = (node.kind === "root" || node.kind === "component") && typeof node.component_id === "number"
         ? node.component_id
@@ -5325,13 +5402,19 @@ button.badge:hover:not(:disabled) {
         appState.bodyToComponentId.set(node.vis_key, nextComp);
         appState.bodyToOccChain.set(node.vis_key, nextChain);
       }
+      if (node.kind === "feature" || node.kind === "sketch" || node.kind === "construction") {
+        const m = String(node.id || "").match(/(?:feature|s|p):(\d+)$/);
+        if (m && !appState.featureToNodeId.has(m[1])) {
+          appState.featureToNodeId.set(m[1], node.id);
+        }
+      }
       const ch = Array.isArray(node.children) ? node.children : [];
       for (let i = 0; i < ch.length; i++) {
-        walk(ch[i], nextComp, nextChain);
+        walk(ch[i], node.id || parentId, nextComp, nextChain);
       }
     }
 
-    walk(appState.browserTree, 0, []);
+    walk(appState.browserTree, null, 0, []);
   }
 
   function getImmediateOccurrenceForBody(bodyName) {
@@ -5361,6 +5444,16 @@ button.badge:hover:not(:disabled) {
     });
     if (appState.hoveredBody && !validBodies.has(appState.hoveredBody)) {
       appState.hoveredBody = null;
+    }
+    if (appState.activePick && appState.activePick.body && !validBodies.has(appState.activePick.body)) {
+      appState.activePick = null;
+      appState.pickMarker = null;
+    }
+    if (Array.isArray(appState.hostSelection) && appState.hostSelection.length > 0) {
+      appState.hostSelection = appState.hostSelection.filter(function (item) {
+        const bname = item && (item.body || item.name);
+        return !bname || validBodies.has(bname);
+      });
     }
     if (appState.focusedTarget) {
       if (appState.focusedTarget.kind === "component" && appState.focusedTarget.nodeId) {
@@ -5410,9 +5503,13 @@ button.badge:hover:not(:disabled) {
     renderInspector();
     renderTimelineBar();
     renderViewportStatusPill();
+    renderSelectionReadout();
     renderAgentHeader();
     renderAgentSwitcher();
     updateEmptyHint();
+    if (typeof rebuildSelectedFaceOverlays === "function") {
+      rebuildSelectedFaceOverlays();
+    }
     glState.needsRedraw = true;
 
     if (refreshOnRevChange !== false && prevRev !== appState.revision) {
@@ -5447,6 +5544,53 @@ button.badge:hover:not(:disabled) {
     el.statusPill.classList.remove("visible");
   }
 
+  function scrollTimelineChipIntoView(featureId) {
+    if (!el.timelineTrack || !featureId) return;
+    const chips = el.timelineTrack.querySelectorAll(".timeline-chip[data-feature-id]");
+    for (let i = 0; i < chips.length; i++) {
+      if (chips[i].getAttribute("data-feature-id") === String(featureId)) {
+        chips[i].scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+        break;
+      }
+    }
+  }
+
+  function selectFeatureFromUi(featureId, revealInTree, scrollTimeline) {
+    const fid = featureId ? String(featureId) : null;
+    const nextFid = (fid && appState.selectedFeatureId === fid) ? null : fid;
+    appState.selectedFeatureId = nextFid;
+    appState.selectedBodies.clear();
+    appState.selectedNodeIds.clear();
+    appState.activePick = null;
+    appState.hostSelection = [];
+    appState.pickMarker = null;
+
+    if (nextFid) {
+      const fNodeId = appState.featureToNodeId.get(nextFid) || ("feature:" + nextFid);
+      if (fNodeId) {
+        appState.selectedNodeIds.add(fNodeId);
+      }
+      for (let i = 0; i < appState.bodies.length; i++) {
+        if (appState.bodies[i].feature_id === nextFid) {
+          appState.selectedBodies.add(appState.bodies[i].name);
+        }
+      }
+      if (revealInTree && fNodeId) {
+        revealNodeInBrowser(fNodeId);
+      }
+    }
+    if (typeof rebuildSelectedFaceOverlays === "function") {
+      rebuildSelectedFaceOverlays();
+    }
+    renderTimelineBar();
+    if (scrollTimeline && nextFid) {
+      scrollTimelineChipIntoView(nextFid);
+    }
+    syncBrowserHighlightClasses();
+    renderSelectionReadout();
+    glState.needsRedraw = true;
+  }
+
   function renderTimelineBar() {
     if (!el.timelineTrack || !el.timelineCount) return;
     const features = appState.features || [];
@@ -5464,6 +5608,7 @@ button.badge:hover:not(:disabled) {
       const f = features[i];
       const chip = document.createElement("button");
       chip.type = "button";
+      chip.setAttribute("data-feature-id", String(f.id));
       chip.className = "timeline-chip" +
         (appState.selectedFeatureId === f.id ? " selected" : "") +
         (f.suppressed ? " suppressed" : "") +
@@ -5488,13 +5633,7 @@ button.badge:hover:not(:disabled) {
       }
 
       chip.addEventListener("click", function () {
-        appState.selectedFeatureId = appState.selectedFeatureId === f.id ? null : f.id;
-        appState.selectedNodeIds.clear();
-        if (appState.selectedFeatureId) {
-          appState.selectedNodeIds.add("feature:" + f.id);
-        }
-        renderTimelineBar();
-        syncBrowserHighlightClasses();
+        selectFeatureFromUi(f.id, true, false);
       });
 
       chip.addEventListener("contextmenu", function (ev) {
@@ -5761,9 +5900,170 @@ button.badge:hover:not(:disabled) {
     });
   }
 
+  function revealNodeInBrowser(nodeId) {
+    if (!nodeId || !appState.nodeById.has(nodeId)) return;
+    let cur = appState.nodeParentMap.get(nodeId);
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      appState.treeCollapsed.delete(cur);
+      appState.treeExpanded.add(cur);
+      cur = appState.nodeParentMap.get(cur);
+    }
+    renderBrowserTree();
+    syncBrowserHighlightClasses();
+    if (el.browserTree) {
+      const rows = el.browserTree.querySelectorAll(".browser-node-row[data-node-id]");
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].getAttribute("data-node-id") === nodeId) {
+          rows[i].scrollIntoView({ block: "nearest", behavior: "smooth" });
+          break;
+        }
+      }
+    }
+  }
+
+  function findBodyMeta(bodyName) {
+    for (let i = 0; i < appState.bodies.length; i++) {
+      if (appState.bodies[i].name === bodyName) return appState.bodies[i];
+    }
+    return null;
+  }
+
+  function findFeatureMeta(featureId) {
+    if (!featureId) return null;
+    for (let i = 0; i < appState.features.length; i++) {
+      if (appState.features[i].id === String(featureId)) return appState.features[i];
+    }
+    return null;
+  }
+
+  function renderSelectionReadout() {
+    if (!el.selectionPill || !el.selectionPillText) return;
+    const hit = appState.activePick;
+    const selItems = Array.isArray(appState.hostSelection) ? appState.hostSelection : [];
+    const bodyCount = appState.selectedBodies.size;
+
+    if (hit && selItems.length <= 1 && bodyCount <= 1) {
+      const parts = [];
+      const bodyLabel = hit.body || "";
+      if (bodyLabel) {
+        parts.push('Body "' + bodyLabel + '"');
+      }
+      if (hit.edge && typeof hit.edge.index === "number") {
+        parts.push("Edge " + hit.edge.index);
+      } else if (typeof hit.face === "number") {
+        const faceLabel = hit.face_name || ("Face " + hit.face);
+        parts.push('Face "' + faceLabel + '"');
+      }
+      if (hit.vertex && typeof hit.vertex.index === "number") {
+        parts.push("Vertex " + hit.vertex.index);
+      }
+      if (hit.feature_name) {
+        parts.push('Feature "' + hit.feature_name + '"');
+      } else if (hit.feature_id) {
+        parts.push("Feature #" + hit.feature_id);
+      }
+      if (parts.length > 0) {
+        el.selectionPillText.textContent = "Selected: " + parts.join(" · ");
+        el.selectionPill.classList.add("visible");
+        return;
+      }
+    }
+
+    if (selItems.length > 1) {
+      const bStr = bodyCount === 1 ? "1 body" : (bodyCount + " bodies");
+      el.selectionPillText.textContent = "Selected: " + selItems.length + " items" + (bodyCount > 0 ? " (" + bStr + ")" : "");
+      el.selectionPill.classList.add("visible");
+      return;
+    }
+
+    if (bodyCount > 1) {
+      el.selectionPillText.textContent = "Selected: " + bodyCount + " bodies";
+      el.selectionPill.classList.add("visible");
+      return;
+    }
+
+    if (bodyCount === 1) {
+      const bname = Array.from(appState.selectedBodies)[0];
+      const bmeta = findBodyMeta(bname);
+      const featName = bmeta && bmeta.feature_name ? bmeta.feature_name : null;
+      el.selectionPillText.textContent = 'Selected: Body "' + bname + '"' + (featName ? ' · Feature "' + featName + '"' : "");
+      el.selectionPill.classList.add("visible");
+      return;
+    }
+
+    if (appState.selectedFeatureId) {
+      const feat = findFeatureMeta(appState.selectedFeatureId);
+      const fname = feat ? (feat.name || feat.kind || appState.selectedFeatureId) : appState.selectedFeatureId;
+      el.selectionPillText.textContent = 'Selected: Feature "' + fname + '"';
+      el.selectionPill.classList.add("visible");
+      return;
+    }
+
+    el.selectionPill.classList.remove("visible");
+    el.selectionPillText.textContent = "";
+  }
+
+  function insertSelectionIntoChat() {
+    if (!el.chatInput) return;
+    let refText = "";
+    const hit = appState.activePick;
+    if (hit && appState.hostSelection.length <= 1 && appState.selectedBodies.size <= 1) {
+      const featPart = hit.feature_name ? (' (feature "' + hit.feature_name + '")') : "";
+      if (hit.edge && typeof hit.edge.index === "number") {
+        refText = 'Edge ' + hit.edge.index + ' of body "' + hit.body + '"' + featPart;
+      } else if (typeof hit.face === "number") {
+        const fLabel = hit.face_name ? ('"' + hit.face_name + '" (face ' + hit.face + ')') : ("face " + hit.face);
+        refText = 'Face ' + fLabel + ' of body "' + hit.body + '"' + featPart;
+      } else if (hit.body) {
+        refText = 'Body "' + hit.body + '"' + featPart;
+      }
+    } else if (appState.selectedBodies.size === 1) {
+      const onlyBody = Array.from(appState.selectedBodies)[0];
+      const bmeta = findBodyMeta(onlyBody);
+      refText = 'Body "' + onlyBody + '"' + (bmeta && bmeta.feature_name ? (' (feature "' + bmeta.feature_name + '")') : "");
+    } else if (appState.selectedBodies.size > 1) {
+      refText = "Bodies [" + Array.from(appState.selectedBodies).map(function (n) { return '"' + n + '"'; }).join(", ") + "]";
+    } else if (appState.selectedFeatureId) {
+      const feat = findFeatureMeta(appState.selectedFeatureId);
+      refText = 'Feature "' + (feat ? feat.name : appState.selectedFeatureId) + '"';
+    }
+    if (!refText) return;
+
+    if (el.chatSidebar && el.chatSidebar.classList.contains("collapsed")) {
+      el.chatSidebar.classList.remove("collapsed");
+      if (el.chkChat) el.chkChat.textContent = "✓";
+    }
+    const existing = el.chatInput.value;
+    if (!existing || !existing.trim()) {
+      el.chatInput.value = refText + ": ";
+    } else {
+      const sep = /\s$/.test(existing) ? "" : " ";
+      el.chatInput.value = existing + sep + refText;
+    }
+    el.chatInput.focus();
+    const len = el.chatInput.value.length;
+    el.chatInput.setSelectionRange(len, len);
+  }
+
+  function syncClearPickToHost() {
+    appState.pickSeq += 1;
+    apiJson("/api/v1/pick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear: true })
+    }).catch(function () {});
+  }
+
   function selectBody(bodyName, additive, nodeId) {
     if (!bodyName) return;
     const resolvedNodeId = nodeId || appState.bodyToNodeId.get(bodyName) || ("b:" + bodyName);
+    if (!additive) {
+      appState.activePick = null;
+      appState.hostSelection = [];
+      appState.pickMarker = null;
+    }
     if (additive) {
       if (appState.selectedBodies.has(bodyName)) {
         appState.selectedBodies.delete(bodyName);
@@ -5779,8 +6079,12 @@ button.badge:hover:not(:disabled) {
       appState.selectedBodies.add(bodyName);
       if (resolvedNodeId) appState.selectedNodeIds.add(resolvedNodeId);
     }
+    if (typeof rebuildSelectedFaceOverlays === "function") {
+      rebuildSelectedFaceOverlays();
+    }
     syncBrowserHighlightClasses();
     renderTimelineBar();
+    renderSelectionReadout();
     glState.needsRedraw = true;
   }
 
@@ -5792,6 +6096,9 @@ button.badge:hover:not(:disabled) {
       appState.selectedBodies.clear();
       appState.selectedNodeIds.clear();
       appState.selectedFeatureId = null;
+      appState.activePick = null;
+      appState.hostSelection = [];
+      appState.pickMarker = null;
     }
     if (additive && appState.selectedNodeIds.has(node.id)) {
       appState.selectedNodeIds.delete(node.id);
@@ -5800,21 +6107,41 @@ button.badge:hover:not(:disabled) {
       appState.selectedNodeIds.add(node.id);
       bodySet.forEach(function (b) { appState.selectedBodies.add(b); });
     }
+    if (typeof rebuildSelectedFaceOverlays === "function") {
+      rebuildSelectedFaceOverlays();
+    }
     syncBrowserHighlightClasses();
     renderTimelineBar();
+    renderSelectionReadout();
     glState.needsRedraw = true;
   }
 
-  function clearSelection() {
-    if (appState.selectedBodies.size === 0 && appState.selectedNodeIds.size === 0 && !appState.selectedFeatureId) {
+  function clearSelection(syncHost) {
+    const hadAny = appState.selectedBodies.size > 0 ||
+      appState.selectedNodeIds.size > 0 ||
+      Boolean(appState.selectedFeatureId) ||
+      Boolean(appState.activePick) ||
+      Boolean(appState.pickMarker) ||
+      appState.hostSelection.length > 0;
+    if (!hadAny) {
       return false;
     }
     appState.selectedBodies.clear();
     appState.selectedNodeIds.clear();
     appState.selectedFeatureId = null;
+    appState.activePick = null;
+    appState.hostSelection = [];
+    appState.pickMarker = null;
+    if (typeof rebuildSelectedFaceOverlays === "function") {
+      rebuildSelectedFaceOverlays();
+    }
     syncBrowserHighlightClasses();
     renderTimelineBar();
+    renderSelectionReadout();
     glState.needsRedraw = true;
+    if (syncHost !== false) {
+      syncClearPickToHost();
+    }
     return true;
   }
 
@@ -5832,6 +6159,7 @@ button.badge:hover:not(:disabled) {
     appState.selectedBodies.add(bodyName);
     appState.selectedNodeIds.add(nodeId);
     renderViewportStatusPill();
+    renderSelectionReadout();
     syncBrowserHighlightClasses();
     glState.needsRedraw = true;
   }
@@ -5856,6 +6184,7 @@ button.badge:hover:not(:disabled) {
     appState.selectedNodeIds.add(node.id);
     bodySet.forEach(function (b) { appState.selectedBodies.add(b); });
     renderViewportStatusPill();
+    renderSelectionReadout();
     syncBrowserHighlightClasses();
     glState.needsRedraw = true;
   }
@@ -6294,7 +6623,7 @@ button.badge:hover:not(:disabled) {
     const row = document.createElement("div");
     const isDimmed = node.visible === false || Boolean(node.suppressed);
     const isInactiveDimmed = Boolean(node.inactive_dimmed);
-    const isClickable = node.kind === "view" || node.kind === "param" || node.kind === "body" || node.kind === "component" || node.kind === "root" || hasChildren;
+    const isClickable = node.kind === "view" || node.kind === "param" || node.kind === "body" || node.kind === "component" || node.kind === "root" || node.kind === "feature" || hasChildren;
     row.className = "browser-node-row" +
       (isDimmed ? " dimmed" : "") +
       (isInactiveDimmed ? " inactive-dimmed" : "") +
@@ -6492,11 +6821,7 @@ button.badge:hover:not(:disabled) {
     } else if (node.kind === "feature") {
       row.addEventListener("click", function () {
         const fid = String(node.id || "").replace(/^.*feature:/, "");
-        appState.selectedFeatureId = appState.selectedFeatureId === fid ? null : fid;
-        appState.selectedNodeIds.clear();
-        if (appState.selectedFeatureId) appState.selectedNodeIds.add(node.id);
-        syncBrowserHighlightClasses();
-        renderTimelineBar();
+        selectFeatureFromUi(fid, false, true);
       });
     } else if (hasChildren) {
       row.addEventListener("click", function () {
@@ -6875,6 +7200,8 @@ button.badge:hover:not(:disabled) {
     meshLocs: null,
     lineLocs: null,
     bodyDraws: [],
+    faceOverlays: [],
+    pickMarkerDraw: null,
     gridDraw: null,
     gridScaleKey: null,
     needsRedraw: true
@@ -7037,7 +7364,88 @@ button.badge:hover:not(:disabled) {
     return true;
   }
 
+  function disposeFaceOverlays() {
+    const gl = glState.gl;
+    if (!gl) {
+      glState.faceOverlays = [];
+      return;
+    }
+    for (let i = 0; i < glState.faceOverlays.length; i++) {
+      const ov = glState.faceOverlays[i];
+      if (ov.vao) gl.deleteVertexArray(ov.vao);
+      if (ov.idxBuf) gl.deleteBuffer(ov.idxBuf);
+    }
+    glState.faceOverlays = [];
+  }
+
+  function rebuildSelectedFaceOverlays() {
+    disposeFaceOverlays();
+    const gl = glState.gl;
+    if (!gl || !glState.bodyDraws.length) return;
+
+    const facesByBody = new Map();
+    if (Array.isArray(appState.hostSelection)) {
+      for (let i = 0; i < appState.hostSelection.length; i++) {
+        const item = appState.hostSelection[i];
+        if (item && item.type === "face" && item.body && typeof item.index === "number") {
+          if (!facesByBody.has(item.body)) facesByBody.set(item.body, new Set());
+          facesByBody.get(item.body).add(item.index);
+        }
+      }
+    }
+    if (appState.activePick && appState.activePick.body && typeof appState.activePick.face === "number" && !appState.activePick.edge) {
+      const bname = appState.activePick.body;
+      if (!facesByBody.has(bname)) facesByBody.set(bname, new Set());
+      facesByBody.get(bname).add(appState.activePick.face);
+    }
+    if (facesByBody.size === 0) return;
+
+    for (let i = 0; i < glState.bodyDraws.length; i++) {
+      const body = glState.bodyDraws[i];
+      const faceSet = facesByBody.get(body.name);
+      if (!faceSet || !body.faceIds || !body.posBuf || !body.indices) continue;
+
+      const matched = [];
+      const triCount = Math.min(body.faceIds.length, Math.floor(body.indices.length / 3));
+      for (let t = 0; t < triCount; t++) {
+        if (faceSet.has(body.faceIds[t])) {
+          const base = t * 3;
+          matched.push(body.indices[base], body.indices[base + 1], body.indices[base + 2]);
+        }
+      }
+      if (!matched.length) continue;
+
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, body.posBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      if (body.normBuf) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, body.normBuf);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+      } else {
+        gl.disableVertexAttribArray(1);
+        gl.vertexAttrib3f(1, 0, 0, 1);
+      }
+      const idxBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(matched), gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+
+      glState.faceOverlays.push({
+        bodyName: body.name,
+        hasNormals: body.hasNormals,
+        vao: vao,
+        idxBuf: idxBuf,
+        idxCount: matched.length
+      });
+    }
+    glState.needsRedraw = true;
+  }
+
   function disposeBodyDraws() {
+    disposeFaceOverlays();
     const gl = glState.gl;
     if (!gl) return;
     for (let i = 0; i < glState.bodyDraws.length; i++) {
@@ -7122,10 +7530,11 @@ button.badge:hover:not(:disabled) {
 
       gl.bindVertexArray(null);
 
-      let bodyBounds = body.bounds && Array.isArray(body.bounds.min) && Array.isArray(body.bounds.max)
+      const bodyBounds = body.bounds && Array.isArray(body.bounds.min) && Array.isArray(body.bounds.max)
         ? body.bounds
         : null;
-      if (!bodyBounds && positions && positions.length >= 3) {
+      let pickBounds = null;
+      if (positions && positions.length >= 3) {
         const bmin = [Infinity, Infinity, Infinity];
         const bmax = [-Infinity, -Infinity, -Infinity];
         for (let p = 0; p < positions.length; p += 3) {
@@ -7137,8 +7546,21 @@ button.badge:hover:not(:disabled) {
           if (py > bmax[1]) bmax[1] = py;
           if (pz > bmax[2]) bmax[2] = pz;
         }
-        bodyBounds = { min: bmin, max: bmax };
+        if (Number.isFinite(bmin[0])) {
+          const eps = 1e-3;
+          pickBounds = {
+            min: [bmin[0] - eps, bmin[1] - eps, bmin[2] - eps],
+            max: [bmax[0] + eps, bmax[1] + eps, bmax[2] + eps]
+          };
+        }
       }
+      if (!pickBounds && bodyBounds) {
+        pickBounds = bodyBounds;
+      }
+
+      const faceIds = Array.isArray(body.face_ids) && indices && body.face_ids.length === Math.floor(indices.length / 3)
+        ? new Uint32Array(body.face_ids)
+        : null;
 
       glState.bodyDraws.push({
         name: body.name || ("Body " + (i + 1)),
@@ -7148,9 +7570,11 @@ button.badge:hover:not(:disabled) {
         isolateGhost: Boolean(body.isolate_ghost),
         color: normalizeColorRgb(body.color),
         opacity: typeof body.opacity === "number" ? Math.max(0, Math.min(1, body.opacity)) : 1.0,
-        bounds: bodyBounds,
+        bounds: bodyBounds || pickBounds,
+        pickBounds: pickBounds,
         positions: positions,
         indices: indices,
+        faceIds: faceIds,
         triVao: triVao,
         posBuf: posBuf,
         normBuf: normBuf,
@@ -7163,6 +7587,7 @@ button.badge:hover:not(:disabled) {
       });
     }
 
+    rebuildSelectedFaceOverlays();
     el.hudStats.textContent = bodies.length + (bodies.length === 1 ? " body · " : " bodies · ") + totalTris.toLocaleString() + " tris";
     glState.needsRedraw = true;
   }
@@ -7406,6 +7831,27 @@ button.badge:hover:not(:disabled) {
       gl.drawElements(gl.TRIANGLES, body.idxCount, gl.UNSIGNED_INT, 0);
     }
 
+    // 2b. Selected exact B-rep face overlays on opaque bodies
+    if (glState.faceOverlays.length > 0) {
+      gl.polygonOffset(-1.0, -1.0);
+      for (let i = 0; i < glState.faceOverlays.length; i++) {
+        const ov = glState.faceOverlays[i];
+        const bodyIdx = glState.bodyDraws.findIndex(function (bd) { return bd.name === ov.bodyName; });
+        const vis = bodyIdx >= 0 ? visuals[bodyIdx] : null;
+        if (!vis || vis.opacity < 0.999) continue;
+        gl.uniformMatrix4fv(glState.meshLocs.uBodyTransform, false, getBodyTransform(ov.bodyName));
+        gl.uniform3f(glState.meshLocs.uColor, 0.28, 0.68, 1.0);
+        gl.uniform3f(glState.meshLocs.uTintColor, 0.42, 0.84, 1.0);
+        gl.uniform1f(glState.meshLocs.uTintAmount, 0.65);
+        gl.uniform1f(glState.meshLocs.uRimBoost, 0.92);
+        gl.uniform1f(glState.meshLocs.uOpacity, 1.0);
+        gl.uniform1i(glState.meshLocs.uHasNormals, ov.hasNormals ? 1 : 0);
+        gl.bindVertexArray(ov.vao);
+        gl.drawElements(gl.TRIANGLES, ov.idxCount, gl.UNSIGNED_INT, 0);
+      }
+      gl.polygonOffset(1.0, 1.0);
+    }
+
     // 3. Sharp edge wireframes (opaque + accent highlights + ghosted edges)
     gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.useProgram(glState.lineProg);
@@ -7466,8 +7912,113 @@ button.badge:hover:not(:disabled) {
       gl.bindVertexArray(body.triVao);
       gl.drawElements(gl.TRIANGLES, body.idxCount, gl.UNSIGNED_INT, 0);
     }
+    if (glState.faceOverlays.length > 0) {
+      for (let i = 0; i < glState.faceOverlays.length; i++) {
+        const ov = glState.faceOverlays[i];
+        const bodyIdx = glState.bodyDraws.findIndex(function (bd) { return bd.name === ov.bodyName; });
+        const vis = bodyIdx >= 0 ? visuals[bodyIdx] : null;
+        if (!vis || vis.opacity >= 0.999) continue;
+        gl.uniformMatrix4fv(glState.meshLocs.uBodyTransform, false, getBodyTransform(ov.bodyName));
+        gl.uniform3f(glState.meshLocs.uColor, 0.28, 0.68, 1.0);
+        gl.uniform3f(glState.meshLocs.uTintColor, 0.42, 0.84, 1.0);
+        gl.uniform1f(glState.meshLocs.uTintAmount, 0.65);
+        gl.uniform1f(glState.meshLocs.uRimBoost, 0.92);
+        gl.uniform1f(glState.meshLocs.uOpacity, Math.min(1.0, vis.opacity + 0.25));
+        gl.uniform1i(glState.meshLocs.uHasNormals, ov.hasNormals ? 1 : 0);
+        gl.bindVertexArray(ov.vao);
+        gl.drawElements(gl.TRIANGLES, ov.idxCount, gl.UNSIGNED_INT, 0);
+      }
+    }
     gl.depthMask(true);
     gl.disable(gl.BLEND);
+    gl.bindVertexArray(null);
+
+    // 5. Crisp 3D pick marker & face-normal indicator
+    if (appState.pickMarker && Array.isArray(appState.pickMarker.point) && appState.pickMarker.point.length === 3) {
+      drawPickMarker(gl, view, proj, b.eye, appState.pickMarker);
+    }
+  }
+
+  function drawPickMarker(gl, view, proj, eye, marker) {
+    const pt = marker.point;
+    const rawN = Array.isArray(marker.normal) && marker.normal.length === 3 ? marker.normal : [0, 0, 1];
+    const nLen = Math.hypot(rawN[0], rawN[1], rawN[2]) || 1;
+    const n = [rawN[0] / nLen, rawN[1] / nLen, rawN[2] / nLen];
+    const ref = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    let ux = n[1] * ref[2] - n[2] * ref[1];
+    let uy = n[2] * ref[0] - n[0] * ref[2];
+    let uz = n[0] * ref[1] - n[1] * ref[0];
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    ux /= uLen; uy /= uLen; uz /= uLen;
+    const vx = n[1] * uz - n[2] * uy;
+    const vy = n[2] * ux - n[0] * uz;
+    const vz = n[0] * uy - n[1] * ux;
+
+    const camDist = Math.hypot(pt[0] - eye[0], pt[1] - eye[1], pt[2] - eye[2]);
+    const s = Math.max(camDist * 0.016, 0.15);
+    const lift = s * 0.04;
+    const cx = pt[0] + n[0] * lift;
+    const cy = pt[1] + n[1] * lift;
+    const cz = pt[2] + n[2] * lift;
+
+    const tipLen = s * 2.2;
+    const tx = pt[0] + n[0] * tipLen;
+    const ty = pt[1] + n[1] * tipLen;
+    const tz = pt[2] + n[2] * tipLen;
+    const headBase = s * 1.65;
+    const hbx = pt[0] + n[0] * headBase;
+    const hby = pt[1] + n[1] * headBase;
+    const hbz = pt[2] + n[2] * headBase;
+    const hw = s * 0.28;
+
+    const ringCol = marker.isEdge ? [1.0, 0.85, 0.25] : [0.35, 0.92, 1.0];
+    const normCol = [1.0, 0.82, 0.28];
+    const pos = [
+      // Diamond ring on surface
+      cx + ux * s, cy + uy * s, cz + uz * s, cx + vx * s, cy + vy * s, cz + vz * s,
+      cx + vx * s, cy + vy * s, cz + vz * s, cx - ux * s, cy - uy * s, cz - uz * s,
+      cx - ux * s, cy - uy * s, cz - uz * s, cx - vx * s, cy - vy * s, cz - vz * s,
+      cx - vx * s, cy - vy * s, cz - vz * s, cx + ux * s, cy + uy * s, cz + uz * s,
+      // Crosshair
+      cx - ux * s * 0.55, cy - uy * s * 0.55, cz - uz * s * 0.55, cx + ux * s * 0.55, cy + uy * s * 0.55, cz + uz * s * 0.55,
+      cx - vx * s * 0.55, cy - vy * s * 0.55, cz - vz * s * 0.55, cx + vx * s * 0.55, cy + vy * s * 0.55, cz + vz * s * 0.55,
+      // Normal indicator arrow
+      cx, cy, cz, tx, ty, tz,
+      tx, ty, tz, hbx + ux * hw, hby + uy * hw, hbz + uz * hw,
+      tx, ty, tz, hbx - ux * hw, hby - uy * hw, hbz - uz * hw
+    ];
+    const col = [];
+    for (let i = 0; i < 12; i++) col.push(ringCol[0], ringCol[1], ringCol[2]);
+    for (let i = 0; i < 6; i++) col.push(normCol[0], normCol[1], normCol[2]);
+
+    if (!glState.pickMarkerDraw) {
+      const vao = gl.createVertexArray();
+      const posBuf = gl.createBuffer();
+      const colBuf = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+      glState.pickMarkerDraw = { vao: vao, posBuf: posBuf, colBuf: colBuf };
+    }
+
+    const md = glState.pickMarkerDraw;
+    gl.bindBuffer(gl.ARRAY_BUFFER, md.posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, md.colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(col), gl.DYNAMIC_DRAW);
+
+    gl.useProgram(glState.lineProg);
+    gl.uniformMatrix4fv(glState.lineLocs.uView, false, view);
+    gl.uniformMatrix4fv(glState.lineLocs.uProj, false, proj);
+    gl.uniformMatrix4fv(glState.lineLocs.uBodyTransform, false, getBodyTransform(marker.body));
+    gl.uniform1i(glState.lineLocs.uUseAttrColor, 1);
+    gl.bindVertexArray(md.vao);
+    gl.drawArrays(gl.LINES, 0, pos.length / 3);
     gl.bindVertexArray(null);
   }
 
@@ -7624,8 +8175,16 @@ button.badge:hover:not(:disabled) {
 
   // --- 3D Ray-Triangle Picking (AABB + Moller-Trumbore) & Viewport Pointer Controls ---
 
+  function getViewportPickRect() {
+    if (appState.renderMode === "webgl" && el.glCanvas) {
+      const glRect = el.glCanvas.getBoundingClientRect();
+      if (glRect.width > 0 && glRect.height > 0) return glRect;
+    }
+    return el.viewportStage.getBoundingClientRect();
+  }
+
   function screenRayAt(clientX, clientY) {
-    const rect = el.viewportStage.getBoundingClientRect();
+    const rect = getViewportPickRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const ndcX = ((clientX - rect.left) / rect.width) * 2.0 - 1.0;
     const ndcY = 1.0 - ((clientY - rect.top) / rect.height) * 2.0;
@@ -7702,7 +8261,8 @@ button.badge:hover:not(:disabled) {
     for (let i = 0; i < glState.bodyDraws.length; i++) {
       const body = glState.bodyDraws[i];
       if (!isBodyDrawn(body) || !body.positions || !body.indices) continue;
-      if (body.bounds && !rayIntersectsAabb(ro, rd, body.bounds.min, body.bounds.max, bestT)) {
+      const bounds = body.pickBounds || body.bounds;
+      if (bounds && Array.isArray(bounds.min) && Array.isArray(bounds.max) && !rayIntersectsAabb(ro, rd, bounds.min, bounds.max, bestT)) {
         continue;
       }
       const pos = body.positions;
@@ -7733,7 +8293,7 @@ button.badge:hover:not(:disabled) {
   }
 
   function isViewportControlTarget(target) {
-    return Boolean(target && target.closest && target.closest(".viewport-cam-bar, .viewport-status-pill"));
+    return Boolean(target && target.closest && target.closest(".viewport-cam-bar, .viewport-status-pill, .viewport-selection-pill"));
   }
 
   function multiplyMat4(a, b) {
@@ -7854,6 +8414,9 @@ button.badge:hover:not(:disabled) {
       appState.selectedBodies.clear();
       appState.selectedNodeIds.clear();
       appState.selectedFeatureId = null;
+      appState.activePick = null;
+      appState.hostSelection = [];
+      appState.pickMarker = null;
     }
     for (let i = 0; i < matched.length; i++) {
       const name = matched[i];
@@ -7861,9 +8424,137 @@ button.badge:hover:not(:disabled) {
       const nid = appState.bodyToNodeId.get(name) || ("b:" + name);
       if (nid) appState.selectedNodeIds.add(nid);
     }
+    rebuildSelectedFaceOverlays();
     syncBrowserHighlightClasses();
     renderTimelineBar();
+    renderSelectionReadout();
     glState.needsRedraw = true;
+  }
+
+  function applyHostPickResult(data, additive) {
+    const hit = data && data.hit ? data.hit : null;
+    const selection = Array.isArray(data && data.selection) ? data.selection : [];
+    appState.hostSelection = selection;
+
+    if (!hit) {
+      if (!additive) {
+        clearSelection(false);
+      } else {
+        renderSelectionReadout();
+      }
+      return;
+    }
+
+    if (!additive) {
+      appState.selectedBodies.clear();
+      appState.selectedNodeIds.clear();
+    }
+    for (let i = 0; i < selection.length; i++) {
+      const item = selection[i];
+      const bname = item && (item.body || item.name);
+      if (bname) {
+        appState.selectedBodies.add(bname);
+        const nid = appState.bodyToNodeId.get(bname) || ("b:" + bname);
+        if (nid) appState.selectedNodeIds.add(nid);
+      }
+    }
+    if (hit.body) {
+      appState.selectedBodies.add(hit.body);
+      const hitNodeId = appState.bodyToNodeId.get(hit.body) || ("b:" + hit.body);
+      if (hitNodeId) appState.selectedNodeIds.add(hitNodeId);
+    }
+
+    appState.activePick = hit;
+    appState.pickMarker = Array.isArray(hit.point) && hit.point.length === 3
+      ? {
+          point: hit.point,
+          normal: hit.normal,
+          body: hit.body,
+          isEdge: Boolean(hit.edge)
+        }
+      : null;
+
+    if (hit.feature_id) {
+      appState.selectedFeatureId = String(hit.feature_id);
+    } else if (!additive) {
+      const bmeta = findBodyMeta(hit.body);
+      appState.selectedFeatureId = bmeta && bmeta.feature_id ? String(bmeta.feature_id) : null;
+    }
+
+    rebuildSelectedFaceOverlays();
+    const revealId = hit.body ? (appState.bodyToNodeId.get(hit.body) || ("b:" + hit.body)) : null;
+    if (revealId) {
+      revealNodeInBrowser(revealId);
+    } else {
+      syncBrowserHighlightClasses();
+    }
+    renderTimelineBar();
+    if (appState.selectedFeatureId) {
+      scrollTimelineChipIntoView(appState.selectedFeatureId);
+    }
+    renderSelectionReadout();
+    glState.needsRedraw = true;
+  }
+
+  function performSingleClickPick(clientX, clientY, additive) {
+    const ray = screenRayAt(clientX, clientY);
+    const localHit = pickBodyAtClient(clientX, clientY);
+
+    if (!localHit && appState.renderMode === "webgl") {
+      if (!additive) {
+        clearSelection(true);
+      }
+      return;
+    }
+
+    if (localHit) {
+      const bodyName = localHit.bodyDraw.name;
+      const nodeId = appState.bodyToNodeId.get(bodyName) || ("b:" + bodyName);
+      if (!additive) {
+        appState.selectedBodies.clear();
+        appState.selectedNodeIds.clear();
+        appState.activePick = null;
+        appState.hostSelection = [];
+        const bmeta = findBodyMeta(bodyName);
+        appState.selectedFeatureId = bmeta && bmeta.feature_id ? String(bmeta.feature_id) : null;
+      }
+      appState.selectedBodies.add(bodyName);
+      if (nodeId) appState.selectedNodeIds.add(nodeId);
+      appState.pickMarker = {
+        point: localHit.point,
+        normal: [0, 0, 1],
+        body: bodyName,
+        isEdge: false
+      };
+      rebuildSelectedFaceOverlays();
+      revealNodeInBrowser(nodeId);
+      renderTimelineBar();
+      if (appState.selectedFeatureId) {
+        scrollTimelineChipIntoView(appState.selectedFeatureId);
+      }
+      renderSelectionReadout();
+      glState.needsRedraw = true;
+    }
+
+    if (!ray) return;
+    const seq = ++appState.pickSeq;
+    apiJson("/api/v1/pick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        origin: ray.origin,
+        dir: ray.dir,
+        additive: Boolean(additive)
+      })
+    })
+      .then(function (data) {
+        if (seq !== appState.pickSeq) return;
+        applyHostPickResult(data, additive);
+      })
+      .catch(function (err) {
+        if (seq !== appState.pickSeq) return;
+        console.warn("Host pick failed:", err);
+      });
   }
 
   function bindViewportControls() {
@@ -8025,8 +8716,10 @@ button.badge:hover:not(:disabled) {
         planeNormal: meta.planeNormal,
         started: false,
         rejected: false,
+        rejectReason: "",
         cancelled: false,
         ended: false,
+        endTravel: null,
         inFlight: false,
         inFlightPromise: null,
         latestPoint: initialPoint,
@@ -8063,24 +8756,17 @@ button.badge:hover:not(:disabled) {
           }
           if (!data || data.ok === false || data.draggable === false) {
             session.rejected = true;
+            session.rejectReason = (data && data.reason) ? data.reason : (meta.bodyName + " cannot be dragged");
             if (appState.bodyDrag === session) {
               appState.bodyDrag = null;
             }
             appState.bodyTransforms.clear();
-            if (dragMode === "move" && pendingMove === meta) {
-              dragMode = null;
-              downButton = -1;
-              dragMoved = false;
-              pendingMove = null;
-              if (activePointerId !== null && el.viewportStage.hasPointerCapture(activePointerId)) {
-                el.viewportStage.releasePointerCapture(activePointerId);
-              }
-              activePointerId = null;
-              el.viewportStage.style.cursor = "";
-              hideMoveBadge();
-            }
+            el.viewportStage.style.cursor = "";
+            hideMoveBadge();
             glState.needsRedraw = true;
-            showToast((data && data.reason) ? data.reason : (meta.bodyName + " cannot be dragged"), "");
+            if (session.ended && session.endTravel !== null && session.endTravel > 14) {
+              showToast(session.rejectReason, "");
+            }
             return;
           }
           session.started = true;
@@ -8090,21 +8776,16 @@ button.badge:hover:not(:disabled) {
         })
         .catch(function (err) {
           session.rejected = true;
+          session.rejectReason = "Drag failed: " + err.message;
           if (appState.bodyDrag === session) {
             appState.bodyDrag = null;
           }
           appState.bodyTransforms.clear();
-          if (dragMode === "move" && pendingMove === meta) {
-            dragMode = null;
-            downButton = -1;
-            dragMoved = false;
-            pendingMove = null;
-            el.viewportStage.style.cursor = "";
-            hideMoveBadge();
-          }
+          el.viewportStage.style.cursor = "";
+          hideMoveBadge();
           glState.needsRedraw = true;
-          if (!session.cancelled) {
-            showToast("Drag failed: " + err.message, "err");
+          if (!session.cancelled && session.ended && session.endTravel !== null && session.endTravel > 14) {
+            showToast(session.rejectReason, "err");
           }
         });
 
@@ -8248,7 +8929,7 @@ button.badge:hover:not(:disabled) {
         return;
       }
 
-      const threshold = downButton === 2 ? 5 : 4;
+      const threshold = downButton === 0 ? 7 : (downButton === 2 ? 5 : 4);
       if (!dragMoved && Math.hypot(ev.clientX - downX, ev.clientY - downY) > threshold) {
         dragMoved = true;
         if (downButton === 2) {
@@ -8310,6 +8991,10 @@ button.badge:hover:not(:disabled) {
       const moveMeta = pendingMove;
       const activeBox = boxSelRect;
       const macMenu = pendingMacContextMenu;
+      const totalTravel = Math.hypot(ev.clientX - downX, ev.clientY - downY);
+      const additive = ev.ctrlKey || ev.metaKey || ev.shiftKey;
+      const upClientX = ev.clientX;
+      const upClientY = ev.clientY;
 
       dragMode = null;
       downButton = -1;
@@ -8366,18 +9051,27 @@ button.badge:hover:not(:disabled) {
           return;
         }
         if (ev.type === "pointerup") {
-          const finalPt = projectPointerToDragPlane(ev.clientX, ev.clientY, session.origin, session.planeNormal);
+          const finalPt = projectPointerToDragPlane(upClientX, upClientY, session.origin, session.planeNormal);
           if (finalPt) {
             session.latestPoint = finalPt;
           }
           session.ended = true;
+          session.endTravel = totalTravel;
           session.committing = true;
           (async function () {
             try {
               if (session.startPromise) {
                 await session.startPromise;
               }
-              if (session.cancelled || session.rejected) {
+              if (session.cancelled) {
+                return;
+              }
+              if (session.rejected) {
+                if (totalTravel <= 14 && !isViewportControlTarget(ev.target)) {
+                  performSingleClickPick(upClientX, upClientY, additive);
+                } else if (session.rejectReason) {
+                  showToast(session.rejectReason, "");
+                }
                 return;
               }
               if (session.inFlightPromise) {
@@ -8428,12 +9122,7 @@ button.badge:hover:not(:disabled) {
       }
 
       if (!wasMoved && btn === 0 && !ev.altKey && ev.type === "pointerup" && !isViewportControlTarget(ev.target)) {
-        const hit = pickBodyAtClient(ev.clientX, ev.clientY);
-        if (hit) {
-          selectBody(hit.bodyDraw.name, ev.ctrlKey || ev.metaKey || ev.shiftKey);
-        } else if (!(ev.ctrlKey || ev.metaKey || ev.shiftKey)) {
-          clearSelection();
-        }
+        performSingleClickPick(upClientX, upClientY, additive);
       } else if (wasMoved && (mode === "orbit" || mode === "pan") && appState.renderMode === "snapshot") {
         scheduleSnapshotFetch(20);
       }
@@ -9564,6 +10253,20 @@ button.badge:hover:not(:disabled) {
             showToast("Unisolate failed: " + err.message, "err");
           });
         }
+      });
+    }
+
+    if (el.btnSelectionClear) {
+      el.btnSelectionClear.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        clearSelection(true);
+      });
+    }
+
+    if (el.btnSelectionAsk) {
+      el.btnSelectionAsk.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        insertSelectionIntoChat();
       });
     }
 

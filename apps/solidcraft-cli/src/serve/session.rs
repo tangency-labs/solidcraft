@@ -94,6 +94,7 @@ enum EngineJob {
     Snapshot { query: SnapshotQuery, reply: Sender<Result<Vec<u8>, String>> },
     Execute { command: String, params: Value, reply: Sender<Result<(Value, u64), String>> },
     Drag { request: Value, reply: Sender<Result<Value, String>> },
+    Pick { request: Value, reply: Sender<Result<Value, String>> },
     Commands { reply: Sender<Value> },
     ListFiles { reply: Sender<Result<Value, String>> },
     OpenFile { rel_path: String, reply: Sender<Result<Value, String>> },
@@ -147,6 +148,12 @@ impl EngineHandle {
     pub fn drag(&self, request: Value) -> Result<Value, String> {
         let (reply, rx) = mpsc::channel();
         self.tx.send(EngineJob::Drag { request, reply }).map_err(|_| "engine thread stopped".to_string())?;
+        rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
+    }
+
+    pub fn pick(&self, request: Value) -> Result<Value, String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(EngineJob::Pick { request, reply }).map_err(|_| "engine thread stopped".to_string())?;
         rx.recv().map_err(|_| "engine thread dropped reply".to_string())?
     }
 
@@ -463,6 +470,10 @@ fn run_engine_loop(session: Session, scope: PathScope, data_dir: PathBuf, mcp_op
             }
             EngineJob::Drag { request, reply } => {
                 let res = handle_drag(&mut state, &request);
+                let _ = reply.send(res);
+            }
+            EngineJob::Pick { request, reply } => {
+                let res = handle_pick(&mut state, &request);
                 let _ = reply.send(res);
             }
             EngineJob::Commands { reply } => {
@@ -1405,6 +1416,18 @@ fn is_body_faded(s: &Session, body: &solidcraft_engine::doc::ModelBody, active_n
     }
 }
 
+fn body_owning_feature(s: &Session, body: &solidcraft_engine::doc::ModelBody) -> Option<(String, String)> {
+    if let Some(f) = s.doc.feature(body.feature) {
+        return Some((f.id.to_string(), f.name.clone()));
+    }
+    if let Some(link) = s.doc.links.get(&body.component)
+        && let Some(f) = s.doc.feature(link.feature)
+    {
+        return Some((f.id.to_string(), f.name.clone()));
+    }
+    None
+}
+
 fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Value) -> Result<Value, String> {
     let world = s.world_state().map_err(|e| e.to_string())?;
     let active_names = active_body_name_set(s);
@@ -1415,9 +1438,12 @@ fn build_state_json(s: &Session, revision: u64, auth_required: bool, agent: Valu
         let color = body_color(s, body);
         let opacity = (s.doc.model_body_opacity(body) * s.display_opacity(&body.name)) as f32;
         let bounds = bounds_json(body.mesh_bounds());
+        let owner_feature = body_owning_feature(s, body);
         bodies.push(json!({
             "name": body.name,
             "component_id": body.component,
+            "feature_id": owner_feature.as_ref().map(|(id, _)| id.as_str()),
+            "feature_name": owner_feature.as_ref().map(|(_, name)| name.as_str()),
             "visible": visible,
             "faded": faded,
             "color": color,
@@ -1564,6 +1590,7 @@ fn build_scene_json(s: &Session, revision: u64) -> Result<Value, String> {
             "positions": positions,
             "normals": normals,
             "indices": indices,
+            "face_ids": &mesh.tri_face,
             "edges": edges,
         }));
     }
@@ -2473,4 +2500,138 @@ fn drag_end(state: &mut EngineState, payload: &Value) -> Result<Value, String> {
             Ok(json!({ "ok": true, "committed": true, "revision": rev }))
         }
     }
+}
+
+fn parse_pick_vec3(payload: &Value, key: &str) -> Result<[f64; 3], String> {
+    let arr = payload.get(key).and_then(Value::as_array).ok_or_else(|| format!("`{key}` must be [x, y, z]"))?;
+    if arr.len() != 3 {
+        return Err(format!("`{key}` must have 3 coordinates"));
+    }
+    let x = arr[0].as_f64().filter(|n| n.is_finite()).ok_or_else(|| format!("`{key}` coordinates must be finite numbers"))?;
+    let y = arr[1].as_f64().filter(|n| n.is_finite()).ok_or_else(|| format!("`{key}` coordinates must be finite numbers"))?;
+    let z = arr[2].as_f64().filter(|n| n.is_finite()).ok_or_else(|| format!("`{key}` coordinates must be finite numbers"))?;
+    Ok([x, y, z])
+}
+
+fn handle_pick(state: &mut EngineState, payload: &Value) -> Result<Value, String> {
+    if !payload.is_object() {
+        return Err("request body must be a JSON object".to_string());
+    }
+    let clear = match payload.get("clear") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`clear` must be a boolean".to_string()),
+    };
+    let additive = match payload.get("additive") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`additive` must be a boolean".to_string()),
+    };
+
+    let scope_now = state.current_scope();
+    if clear {
+        vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.clear", &json!({})).map_err(|e| e.to_string()))?;
+        state.last_fingerprint = session_fingerprint(&mut state.headless.borrow_mut());
+        return Ok(json!({ "hit": null, "selection": [] }));
+    }
+
+    let origin = parse_pick_vec3(payload, "origin")?;
+    let dir = parse_pick_vec3(payload, "dir")?;
+    if dir[0] == 0.0 && dir[1] == 0.0 && dir[2] == 0.0 {
+        return Err("`dir` must be non-zero".to_string());
+    }
+
+    let pick_params = json!({
+        "rays": [{
+            "origin": origin,
+            "dir": dir,
+        }]
+    });
+    let pick_out =
+        vfs::scoped(Some(scope_now.clone()), || state.headless.borrow_mut().session.execute("view.pick", &pick_params).map_err(|e| e.to_string()))?;
+
+    let raw_hit = pick_out.get("hits").and_then(Value::as_array).and_then(|arr| arr.first()).cloned().unwrap_or(Value::Null);
+    let Some(body_name) = raw_hit.get("body").and_then(Value::as_str).map(str::to_string) else {
+        if !additive {
+            vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.clear", &json!({})).map_err(|e| e.to_string()))?;
+            state.last_fingerprint = session_fingerprint(&mut state.headless.borrow_mut());
+            return Ok(json!({ "hit": null, "selection": [] }));
+        }
+        let sel_json = {
+            let h = state.headless.borrow();
+            serde_json::to_value(&h.session.selection).map_err(|e| e.to_string())?
+        };
+        return Ok(json!({ "hit": null, "selection": sel_json }));
+    };
+
+    let face = raw_hit.get("face").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    let edge = raw_hit.get("edge").and_then(|e| e.get("index")).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+    let point = raw_hit.get("point").cloned();
+
+    let select_item = match (edge, face, point.as_ref()) {
+        (Some(edge_idx), _, Some(pt)) => json!({ "type": "edge", "body": body_name, "index": edge_idx, "point": pt }),
+        (None, Some(face_idx), Some(pt)) => json!({ "type": "face", "body": body_name, "index": face_idx, "point": pt }),
+        _ => json!({ "type": "body", "name": body_name }),
+    };
+
+    let set_params = json!({
+        "items": [select_item],
+        "add": additive,
+    });
+    vfs::scoped(Some(scope_now), || state.headless.borrow_mut().session.execute("select.set", &set_params).map_err(|e| e.to_string()))?;
+    // Update fingerprint without bumping serve_revision so clicking does not trigger a full scene reload.
+    state.last_fingerprint = session_fingerprint(&mut state.headless.borrow_mut());
+
+    let (hit_val, selection_val) = {
+        let h = state.headless.borrow();
+        let s = &h.session;
+        let world = s.world_state().map_err(|e| e.to_string())?;
+        let body_ref = world.body(&body_name);
+        let owner_feature = body_ref.and_then(|b| body_owning_feature(s, b));
+        let face_name = body_ref.and_then(|b| {
+            let idx = face?;
+            let names = solidcraft_engine::doc::naming::face_names(b);
+            names.get(idx).filter(|n| !n.is_empty()).cloned()
+        });
+
+        let mut hit_obj = serde_json::Map::new();
+        hit_obj.insert("body".to_string(), json!(body_name));
+        hit_obj.insert("face".to_string(), face.map_or(Value::Null, |f| json!(f)));
+        if let Some(fname) = face_name {
+            hit_obj.insert("face_name".to_string(), json!(fname));
+        }
+        if let Some(edge_val) = raw_hit.get("edge") {
+            hit_obj.insert("edge".to_string(), edge_val.clone());
+        }
+        if let Some(vertex_val) = raw_hit.get("vertex") {
+            hit_obj.insert("vertex".to_string(), vertex_val.clone());
+        }
+        if let Some(pt) = point {
+            hit_obj.insert("point".to_string(), pt);
+        }
+        if let Some(normal) = raw_hit.get("normal") {
+            hit_obj.insert("normal".to_string(), normal.clone());
+        }
+        if let Some(depth) = raw_hit.get("depth") {
+            hit_obj.insert("depth".to_string(), depth.clone());
+        }
+        if let Some(occurrence) = raw_hit.get("occurrence") {
+            hit_obj.insert("occurrence".to_string(), occurrence.clone());
+        }
+        if let Some(occ_name) = raw_hit.get("occurrence_name") {
+            hit_obj.insert("occurrence_name".to_string(), occ_name.clone());
+        }
+        if let Some(component) = raw_hit.get("component") {
+            hit_obj.insert("component".to_string(), component.clone());
+        }
+        hit_obj.insert("feature_id".to_string(), owner_feature.as_ref().map_or(Value::Null, |(id, _)| json!(id)));
+        hit_obj.insert("feature_name".to_string(), owner_feature.as_ref().map_or(Value::Null, |(_, name)| json!(name)));
+        let sel_json = serde_json::to_value(&s.selection).map_err(|e| e.to_string())?;
+        (Value::Object(hit_obj), sel_json)
+    };
+
+    Ok(json!({
+        "hit": hit_val,
+        "selection": selection_val,
+    }))
 }

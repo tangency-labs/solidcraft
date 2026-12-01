@@ -385,6 +385,8 @@ fn serve_auth_health_viewer_and_cors_origin_checks() {
     );
     assert_eq!(http_post_json(addr, "/api/v1/execute", None, &json!({"command": "file.new"}), &[]).status, 401);
     assert_eq!(http_post_json(addr, "/api/v1/drag", None, &json!({"phase": "cancel"}), &[]).status, 401);
+    assert_eq!(http_post_json(addr, "/api/v1/pick", None, &json!({"clear": true}), &[]).status, 401);
+    assert_eq!(http_post_json(addr, "/api/v1/pick", Some("wrong-token-0123456789abcdef0123456789"), &json!({"clear": true}), &[]).status, 401);
     for path in ["/api/v1/files/new", "/api/v1/files/open", "/api/v1/files/save"] {
         assert_eq!(http_post_json(addr, path, None, &json!({}), &[]).status, 401, "{path} without token");
         assert_eq!(
@@ -1639,4 +1641,84 @@ fn serve_assembly_drag_moves_free_chain_and_joint_reach() {
     let coupler_undone = body_bounds("CouplerBody");
     assert!((crank_undone.1[1] - crank_before.1[1]).abs() < 1e-4, "{crank_undone:?} vs {crank_before:?}");
     assert!((coupler_undone.0[1] - coupler_before.0[1]).abs() < 1e-4, "{coupler_undone:?} vs {coupler_before:?}");
+}
+
+#[test]
+fn serve_pick_updates_selection_and_clears() {
+    let dir = TempDir::new("pick");
+    let (_guard, addr, _) = spawn_serve(&dir, &["--listen", "127.0.0.1:0", "--no-token"], &[]);
+
+    // Method not allowed on GET /api/v1/pick.
+    let get_pick = http_get(addr, "/api/v1/pick", None, &[]);
+    assert_eq!(get_pick.status, 405);
+    assert_eq!(get_pick.header("allow"), Some("POST"));
+
+    // Create a box at [0..30, 0..20, 0..10].
+    let exec_resp =
+        http_post_json(addr, "/api/v1/execute", None, &json!({"command": "solid.box", "params": {"length": 30, "width": 20, "height": 10}}), &[]);
+    assert_eq!(exec_resp.status, 200, "{}", exec_resp.text());
+
+    let state = http_get(addr, "/api/v1/state", None, &[]).json();
+    let expected_feature_id = state["features"][0]["id"].as_str().unwrap().to_string();
+    let expected_feature_name = state["features"][0]["name"].as_str().unwrap().to_string();
+    let expected_body_name = state["bodies"][0]["name"].as_str().unwrap().to_string();
+    assert_eq!(state["bodies"][0]["feature_id"].as_str(), Some(expected_feature_id.as_str()));
+
+    let scene = http_get(addr, "/api/v1/scene", None, &[]).json();
+    let scene_body = &scene["bodies"][0];
+    let idx_count = scene_body["indices"].as_array().unwrap().len();
+    let face_ids_count = scene_body["face_ids"].as_array().unwrap().len();
+    assert_eq!(face_ids_count * 3, idx_count, "face_ids must align 1:1 with scene triangles");
+
+    // Pick top face (z = 10) from above.
+    let pick_top = http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [15.0, 10.0, 50.0], "dir": [0.0, 0.0, -1.0]}), &[]);
+    assert_eq!(pick_top.status, 200, "{}", pick_top.text());
+    let top_json = pick_top.json();
+    let top_hit = &top_json["hit"];
+    assert_eq!(top_hit["body"].as_str(), Some(expected_body_name.as_str()), "{top_json}");
+    let top_face = top_hit["face"].as_u64().expect("hit should have face index");
+    assert!((top_hit["point"][2].as_f64().unwrap() - 10.0).abs() < 1e-6, "{top_json}");
+    assert!((top_hit["normal"][2].as_f64().unwrap() - 1.0).abs() < 1e-6, "{top_json}");
+    assert_eq!(top_hit["feature_id"].as_str(), Some(expected_feature_id.as_str()), "{top_json}");
+    assert_eq!(top_hit["feature_name"].as_str(), Some(expected_feature_name.as_str()), "{top_json}");
+
+    let top_sel = top_json["selection"].as_array().unwrap();
+    assert_eq!(top_sel.len(), 1, "{top_json}");
+    assert_eq!(top_sel[0]["type"], "face");
+    assert_eq!(top_sel[0]["body"], expected_body_name);
+    assert_eq!(top_sel[0]["index"], top_face);
+
+    // Verify session.selection directly via selection.get.
+    let sel_get_1 = http_post_json(addr, "/api/v1/execute", None, &json!({"command": "selection.get", "params": {"detail": false}}), &[]).json();
+    assert_eq!(sel_get_1["result"]["count"], 1, "{sel_get_1}");
+    assert_eq!(sel_get_1["result"]["items"][0]["type"], "face", "{sel_get_1}");
+    assert_eq!(sel_get_1["result"]["items"][0]["body"], expected_body_name, "{sel_get_1}");
+    assert_eq!(sel_get_1["result"]["items"][0]["index"], top_face, "{sel_get_1}");
+
+    // Additive pick on +X side face (x = 30).
+    let pick_side = http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [80.0, 10.0, 5.0], "dir": [-1.0, 0.0, 0.0], "additive": true}), &[]);
+    assert_eq!(pick_side.status, 200, "{}", pick_side.text());
+    let side_json = pick_side.json();
+    let side_face = side_json["hit"]["face"].as_u64().unwrap();
+    assert_ne!(side_face, top_face);
+    assert_eq!(side_json["selection"].as_array().unwrap().len(), 2, "{side_json}");
+
+    // Clear selection via {"clear": true}.
+    let cleared = http_post_json(addr, "/api/v1/pick", None, &json!({"clear": true}), &[]);
+    assert_eq!(cleared.status, 200, "{}", cleared.text());
+    assert_eq!(cleared.json(), json!({"hit": null, "selection": []}));
+
+    let sel_get_cleared =
+        http_post_json(addr, "/api/v1/execute", None, &json!({"command": "selection.get", "params": {"detail": false}}), &[]).json();
+    assert_eq!(sel_get_cleared["result"]["count"], 0, "{sel_get_cleared}");
+
+    // Pick again then miss empty space without additive -> clears selection.
+    assert_eq!(http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [15.0, 10.0, 50.0], "dir": [0.0, 0.0, -1.0]}), &[]).status, 200);
+    let miss = http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [500.0, 500.0, 50.0], "dir": [0.0, 0.0, -1.0]}), &[]);
+    assert_eq!(miss.status, 200, "{}", miss.text());
+    assert_eq!(miss.json(), json!({"hit": null, "selection": []}));
+
+    // Invalid payloads return 400.
+    assert_eq!(http_post_json(addr, "/api/v1/pick", None, &json!({"origin": [0, 0, 10], "dir": [0, 0, 0]}), &[]).status, 400);
+    assert_eq!(http_post_json(addr, "/api/v1/pick", None, &json!({"dir": [0, 0, -1]}), &[]).status, 400);
 }
