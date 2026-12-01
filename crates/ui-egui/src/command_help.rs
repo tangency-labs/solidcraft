@@ -343,6 +343,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.thread",
     "solid.torus",
     "solid.transform_face",
+    "solid.vertex_chamfer",
     "solid.web",
     "surface.blend",
     "surface.boundary",
