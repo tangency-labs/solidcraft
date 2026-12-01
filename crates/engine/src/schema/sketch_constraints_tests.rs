@@ -534,3 +534,18 @@ fn a_list_or_an_object_for_a_tolerance_or_a_radius_is_refused_naming_the_key_at_
         }
     }
 }
+
+/// A tolerance given as an expression with a unit (`"0.05 mm"`) is valid input, accepted at the
+/// Off and Warn levels as it always was. Only the Strict check refuses a text for a number.
+#[test]
+fn an_expression_text_for_a_tolerance_is_accepted_at_off_and_warn() {
+    for (id, text) in
+        [("sketch.auto_constrain", "0.05 mm"), ("sketch.finish_auto_constrain", "0.02 mm"), ("sketch.auto_constrain_from_datum", "0.05 mm")]
+    {
+        for level in [ParamCheck::Off, ParamCheck::Warn] {
+            let mut s = editing(level);
+            let r = s.execute(id, &json!({"tolerance": text}));
+            assert!(r.is_ok(), "{level:?} {id} {text}: {:?}", r.err().map(|e| e.to_string()));
+        }
+    }
+}

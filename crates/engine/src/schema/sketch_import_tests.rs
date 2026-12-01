@@ -722,3 +722,17 @@ fn a_list_or_an_object_for_a_tolerance_or_simplify_is_refused_naming_the_key() {
         }
     }
 }
+
+/// A tolerance given as an expression with a unit (`"0.01 mm"`) is valid input, accepted at the
+/// Off and Warn levels as it always was.
+#[test]
+fn an_expression_text_for_an_import_tolerance_is_accepted_at_off_and_warn() {
+    for (id, text) in [("sketch.insert_dxf", DXF), ("sketch.insert_svg", SVG)] {
+        for level in [ParamCheck::Off, ParamCheck::Warn] {
+            let (mut s, _sketch) = editing();
+            s.param_check = level;
+            let r = s.execute(id, &json!({"text": text, "tolerance": "0.01 mm"}));
+            assert!(r.is_ok(), "{level:?} {id}: {:?}", r.err().map(|e| e.to_string()));
+        }
+    }
+}

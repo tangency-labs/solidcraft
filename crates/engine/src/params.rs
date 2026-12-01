@@ -393,12 +393,22 @@ pub fn refuse_list_or_object(cmd: &str, p: &Value, k: &str) -> Result<()> {
     }
 }
 
+/// The value of `k` is a text that reads as an expression (it holds a digit, is within the size
+/// limits and is not a number out of range): valid input for a tolerance or radius, as it is on
+/// main, so it is never refused here. The Strict check refuses a text for a number by itself.
+fn is_expression_text(p: &Value, k: &str) -> bool {
+    matches!(given(p.get(k)), Given::Text(s) if !text_out_of_range(s) && s.bytes().any(|b| b.is_ascii_digit()))
+}
+
 /// An optional number that must be greater than 0 (a tolerance, a radius): `Ok(None)` when left
 /// out, the number when it is positive, and a refusal naming the command and the key for a
 /// number of 0 or less, which was given and cannot be used, so it is never replaced by the
 /// default.
 pub fn opt_positive(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
     refuse_list_or_object(cmd, p, k)?;
+    if is_expression_text(p, k) {
+        return Ok(None);
+    }
     match opt_num(cmd, p, k)? {
         Some(x) if x <= 0.0 => Err(bad(cmd, format!("`{k}` must be greater than 0 ({x} was given)"))),
         other => Ok(other),
@@ -408,6 +418,9 @@ pub fn opt_positive(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
 /// An optional number that must be 0 or more (a distance 0 leaves off).
 pub fn opt_non_negative(cmd: &str, p: &Value, k: &str) -> Result<Option<f64>> {
     refuse_list_or_object(cmd, p, k)?;
+    if is_expression_text(p, k) {
+        return Ok(None);
+    }
     match opt_num(cmd, p, k)? {
         Some(x) if x < 0.0 => Err(bad(cmd, format!("`{k}` must be 0 or more ({x} was given)"))),
         other => Ok(other),
