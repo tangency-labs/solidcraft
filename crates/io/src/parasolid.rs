@@ -1,0 +1,241 @@
+//! Bounded, read-only parsing of Parasolid transmit files (X_T and X_B).
+//!
+//! This module is deliberately a source-model preflight, not yet a SolidCraft
+//! import. The mapped Parasolid B-rep uses source units and its assembly
+//! transforms remain separate. Converting it to `solidcore_record::brep::Brep`
+//! requires an explicit, tested topology/geometry adapter before File → Open
+//! can advertise these extensions.
+
+use std::path::Path;
+
+use parasolid_core::{
+    BuiltinProfileRegistry, DocumentLimits, InspectionLimits, SchemaKey, XbHeader, XtHeader,
+    brep::{BrepModel, map_xb_brep, map_xt_brep},
+    inspect_xb, inspect_xt, parse_xb, parse_xt,
+};
+
+/// Parasolid transmit encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParasolidFormat {
+    /// Text transmit (`.x_t`).
+    Text,
+    /// Binary transmit (`.x_b`).
+    Binary,
+}
+
+impl ParasolidFormat {
+    /// Select the format from a file name's extension, case-insensitively.
+    #[must_use]
+    pub fn from_path(path: impl AsRef<Path>) -> Option<Self> {
+        match path.as_ref().extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "x_t" => Some(Self::Text),
+            "x_b" => Some(Self::Binary),
+            _ => None,
+        }
+    }
+}
+
+/// The inspected transmit header; no geometry units are inferred from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParasolidHeader {
+    /// X_T common/internal header.
+    Text(XtHeader),
+    /// X_B binary header.
+    Binary(XbHeader),
+}
+
+impl ParasolidHeader {
+    /// Complete internal schema key, for example `SCH_3501256_35102_13006`.
+    #[must_use]
+    pub fn schema_key(&self) -> &str {
+        match self {
+            Self::Text(header) => &header.schema_key,
+            Self::Binary(header) => &header.schema_key,
+        }
+    }
+
+    /// Transmitter/modeller version string from the internal header.
+    #[must_use]
+    pub fn modeller_version(&self) -> &str {
+        match self {
+            Self::Text(header) => &header.modeller_version,
+            Self::Binary(header) => &header.modeller_version,
+        }
+    }
+}
+
+/// A successfully parsed Parasolid source B-rep.
+///
+/// Coordinates and parameters remain in the source model's units. Instance
+/// transforms are returned by the parser but are not applied to body geometry.
+/// Callers must not insert this model into a SolidCraft design without an
+/// explicit source-unit decision and a tested conversion into native records.
+#[derive(Debug)]
+pub struct ParasolidSourceModel {
+    /// Transmit encoding.
+    pub format: ParasolidFormat,
+    /// Validated file header.
+    pub header: ParasolidHeader,
+    /// Parasolid-native mapped B-rep, including topology, geometry and assembly structure.
+    pub brep: BrepModel,
+}
+
+impl ParasolidSourceModel {
+    /// Summary useful for an import gate or a diagnostics panel.
+    #[must_use]
+    pub fn summary(&self) -> ParasolidSourceSummary {
+        ParasolidSourceSummary {
+            schema_key: self.header.schema_key().to_owned(),
+            modeller_version: self.header.modeller_version().to_owned(),
+            complete: self.brep.complete,
+            topology_valid: self.brep.topology.valid,
+            bodies: self.brep.bodies.len(),
+            faces: self.brep.faces.len(),
+            edges: self.brep.edges.len(),
+            vertices: self.brep.vertices.len(),
+            assemblies: self.brep.assemblies.len(),
+            instances: self.brep.instances.len(),
+            diagnostics: self.brep.diagnostics.len(),
+        }
+    }
+}
+
+/// Compact gate result; counts describe the mapped source model, not SolidCraft records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParasolidSourceSummary {
+    /// Internal schema key.
+    pub schema_key: String,
+    /// Writer/modeller version string.
+    pub modeller_version: String,
+    /// False when the source mapper retained unsupported geometry or mapping losses.
+    pub complete: bool,
+    /// Structural topology checks passed.
+    pub topology_valid: bool,
+    /// Mapped body count.
+    pub bodies: usize,
+    /// Mapped face count.
+    pub faces: usize,
+    /// Mapped edge count.
+    pub edges: usize,
+    /// Mapped vertex count.
+    pub vertices: usize,
+    /// Assembly definition count.
+    pub assemblies: usize,
+    /// Occurrence/instance count.
+    pub instances: usize,
+    /// Number of non-fatal mapper diagnostics.
+    pub diagnostics: usize,
+}
+
+/// Failure to parse a transmit file or find a reviewed built-in schema.
+#[derive(Debug, thiserror::Error)]
+pub enum ParasolidIoError {
+    /// The transmit header, node stream or B-rep mapping failed validation.
+    #[error(transparent)]
+    Parse(#[from] parasolid_core::ParseError),
+    /// This internal schema key is not covered by a compiled exact/family profile.
+    #[error("no reviewed built-in Parasolid schema profile supports {schema_key}")]
+    UnsupportedSchema {
+        /// The schema key read from the source header.
+        schema_key: String,
+    },
+}
+
+/// Whether a path ends in `.x_t` or `.x_b`, case-insensitively.
+///
+/// This identifies a format only. It does not mean File → Open is wired to the
+/// parser or that the source can be converted into a SolidCraft B-rep.
+#[must_use]
+pub fn is_parasolid_path(path: &str) -> bool {
+    ParasolidFormat::from_path(path).is_some()
+}
+
+/// Inspect a transmit header without decoding its node stream or geometry.
+///
+/// This is the inexpensive first gate for a file picker or diagnostics flow.
+pub fn inspect_parasolid(
+    bytes: &[u8],
+    format: ParasolidFormat,
+) -> Result<ParasolidHeader, ParasolidIoError> {
+    let limits = InspectionLimits::default();
+    match format {
+        ParasolidFormat::Text => Ok(ParasolidHeader::Text(inspect_xt(bytes, limits)?)),
+        ParasolidFormat::Binary => Ok(ParasolidHeader::Binary(inspect_xb(bytes, limits)?)),
+    }
+}
+
+/// Parse and map the complete transmit B-rep with the parser's default resource bounds.
+///
+/// The function accepts source bytes so the existing file-load worker can own
+/// file IO, cancellation, progress and scratch-file lifetime. It does not
+/// modify a document, create an Import feature or convert units.
+pub fn parse_parasolid(
+    bytes: &[u8],
+    format: ParasolidFormat,
+) -> Result<ParasolidSourceModel, ParasolidIoError> {
+    parse_parasolid_with_limits(bytes, format, DocumentLimits::default())
+}
+
+/// Parse and map a complete transmit B-rep with caller-selected resource bounds.
+///
+/// Schema resolution uses only the parser's compiled, reviewed exact/family
+/// profiles. An unknown schema fails closed; this function does not guess a
+/// field layout or search the machine for a commercial Parasolid SDK catalog.
+pub fn parse_parasolid_with_limits(
+    bytes: &[u8],
+    format: ParasolidFormat,
+    limits: DocumentLimits,
+) -> Result<ParasolidSourceModel, ParasolidIoError> {
+    let header = inspect_with_limits(bytes, format, limits)?;
+    let key = SchemaKey::parse(header.schema_key())?;
+    let registry = BuiltinProfileRegistry::compiled()?;
+    let provider = registry
+        .provider_for_key(&key)
+        .ok_or_else(|| ParasolidIoError::UnsupportedSchema {
+            schema_key: header.schema_key().to_owned(),
+        })?;
+
+    let brep = match format {
+        ParasolidFormat::Text => {
+            let document = parse_xt(bytes, &provider, limits)?;
+            map_xt_brep(&document)?
+        }
+        ParasolidFormat::Binary => {
+            let document = parse_xb(bytes, &provider, limits)?;
+            map_xb_brep(&document)?
+        }
+    };
+
+    Ok(ParasolidSourceModel { format, header, brep })
+}
+
+fn inspect_with_limits(
+    bytes: &[u8],
+    format: ParasolidFormat,
+    limits: DocumentLimits,
+) -> Result<ParasolidHeader, ParasolidIoError> {
+    let inspection = InspectionLimits {
+        max_file_size: limits.max_file_size,
+        max_string_bytes: limits.max_string_bytes,
+    };
+    match format {
+        ParasolidFormat::Text => Ok(ParasolidHeader::Text(inspect_xt(bytes, inspection)?)),
+        ParasolidFormat::Binary => Ok(ParasolidHeader::Binary(inspect_xb(bytes, inspection)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_transmit_extensions_without_claiming_other_formats() {
+        assert_eq!(ParasolidFormat::from_path("part.x_t"), Some(ParasolidFormat::Text));
+        assert_eq!(ParasolidFormat::from_path("assembly.X_T"), Some(ParasolidFormat::Text));
+        assert_eq!(ParasolidFormat::from_path("part.x_b"), Some(ParasolidFormat::Binary));
+        assert_eq!(ParasolidFormat::from_path("assembly.X_B"), Some(ParasolidFormat::Binary));
+        assert_eq!(ParasolidFormat::from_path("part.step"), None);
+        assert_eq!(ParasolidFormat::from_path("part.xt"), None);
+        assert!(!is_parasolid_path("assembly.step"));
+    }
+}
