@@ -4467,6 +4467,8 @@
   "prefs.graphics_api_unavailable": "Graphics API selection is available in the desktop app.",
   "prefs.graphics_note": "Trade speed for smoothness. Each choice shows its effect on a sample.",
   "prefs.graphics_page.reference_geometry_through_bodies": "Reference geometry through bodies",
+  "prefs.graphics_page.low_spec_viewport": "Low-spec PC mode",
+  "prefs.graphics_page.low_spec_viewport_help": "Turns off ambient occlusion, sky fill and studio material finish to reduce viewport shading work. It does not change model geometry or saved design data; choose Coarse under Curved Surfaces separately to reduce display tessellation.",
   "prefs.graphics_page.single_surface_analysis": "Single surface analysis",
   "prefs.graphics_page.supersampling_adaptive": "Only while the view is still",
   "prefs.graphics_presets_note": "Presets set the choices below together.",
