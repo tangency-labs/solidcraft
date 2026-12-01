@@ -10,7 +10,10 @@
     "ui.screen_lost": "{title}: its face is gone ({problem}); select a face and choose {title} on Face",
     "ui.screen_failed": "{title} stopped: {error}",
     "ui.screen_desktop_only": "Plugin screens need the desktop app",
-    "ui.screen_unplaced": "{title}: the screen can't be laid out on this face; pick a smoother face"
+    "ui.screen_unplaced": "{title}: the screen can't be laid out on this face; pick a smoother face",
+    "cmd.plugin.screen": "Plugin Screen",
+    "cmd.plugin.screens": "List Plugin Screens",
+    "cmd.plugin.screen_run": "Run Plugin Screen"
   },
   "ar": {
     "ui.screen_on_face": "{title} على الوجه",
@@ -23,7 +26,10 @@
     "ui.screen_lost": "{title}: وجهه لم يعد موجوداً ({problem})؛ حدد وجهاً واختر {title} على الوجه",
     "ui.screen_failed": "توقف {title}: {error}",
     "ui.screen_desktop_only": "شاشات الإضافات تحتاج إلى تطبيق سطح المكتب",
-    "ui.screen_unplaced": "{title}: لا يمكن وضع الشاشة على هذا الوجه؛ اختر وجهاً أنعم"
+    "ui.screen_unplaced": "{title}: لا يمكن وضع الشاشة على هذا الوجه؛ اختر وجهاً أنعم",
+    "cmd.plugin.screen": "شاشة الإضافة",
+    "cmd.plugin.screens": "عرض شاشات الإضافات",
+    "cmd.plugin.screen_run": "تشغيل شاشة الإضافة"
   },
   "de": {
     "ui.screen_on_face": "{title} auf Fläche",
@@ -36,7 +42,10 @@
     "ui.screen_lost": "{title}: seine Fläche fehlt ({problem}); Fläche wählen und {title} auf Fläche wählen",
     "ui.screen_failed": "{title} beendet: {error}",
     "ui.screen_desktop_only": "Plugin-Bildschirme brauchen die Desktop-App",
-    "ui.screen_unplaced": "{title}: der Bildschirm passt nicht auf diese Fläche; wähle eine glattere Fläche"
+    "ui.screen_unplaced": "{title}: der Bildschirm passt nicht auf diese Fläche; wähle eine glattere Fläche",
+    "cmd.plugin.screen": "Plugin-Bildschirm",
+    "cmd.plugin.screens": "Plugin-Bildschirme auflisten",
+    "cmd.plugin.screen_run": "Plugin-Bildschirm starten"
   },
   "he": {
     "ui.screen_on_face": "{title} על פאה",
@@ -49,7 +58,10 @@
     "ui.screen_lost": "{title}: הפאה שלו נעלמה ({problem}); בחרו פאה ובחרו {title} על פאה",
     "ui.screen_failed": "{title} נעצר: {error}",
     "ui.screen_desktop_only": "מסכי תוספים דורשים את אפליקציית שולחן העבודה",
-    "ui.screen_unplaced": "{title}: אי אפשר לפרוס את המסך על הפאה הזו; בחרו פאה חלקה יותר"
+    "ui.screen_unplaced": "{title}: אי אפשר לפרוס את המסך על הפאה הזו; בחרו פאה חלקה יותר",
+    "cmd.plugin.screen": "מסך תוסף",
+    "cmd.plugin.screens": "רשימת מסכי תוספים",
+    "cmd.plugin.screen_run": "הפעלת מסך תוסף"
   },
   "ja": {
     "ui.screen_on_face": "面に{title}",
@@ -62,7 +74,10 @@
     "ui.screen_lost": "{title}: 面が見つかりません（{problem}）。面を選択して面に{title}を選んでください",
     "ui.screen_failed": "{title}が停止しました: {error}",
     "ui.screen_desktop_only": "プラグインの画面にはデスクトップアプリが必要です",
-    "ui.screen_unplaced": "{title}: この面には画面を配置できません。より滑らかな面を選んでください"
+    "ui.screen_unplaced": "{title}: この面には画面を配置できません。より滑らかな面を選んでください",
+    "cmd.plugin.screen": "プラグイン画面",
+    "cmd.plugin.screens": "プラグイン画面の一覧",
+    "cmd.plugin.screen_run": "プラグイン画面を実行"
   },
   "vi": {
     "ui.screen_on_face": "{title} trên mặt",
@@ -75,7 +90,10 @@
     "ui.screen_lost": "{title}: mặt của nó không còn ({problem}); hãy chọn một mặt rồi chọn {title} trên mặt",
     "ui.screen_failed": "{title} đã dừng: {error}",
     "ui.screen_desktop_only": "Màn hình của plugin cần ứng dụng máy tính",
-    "ui.screen_unplaced": "{title}: không thể đặt màn hình lên mặt này; hãy chọn một mặt trơn hơn"
+    "ui.screen_unplaced": "{title}: không thể đặt màn hình lên mặt này; hãy chọn một mặt trơn hơn",
+    "cmd.plugin.screen": "Màn hình plugin",
+    "cmd.plugin.screens": "Liệt kê màn hình plugin",
+    "cmd.plugin.screen_run": "Chạy màn hình plugin"
   },
   "zh": {
     "ui.screen_on_face": "在面上{title}",
@@ -88,6 +106,9 @@
     "ui.screen_lost": "{title}：它的面已不存在（{problem}）；请选择一个面并选择在面上{title}",
     "ui.screen_failed": "{title}已停止：{error}",
     "ui.screen_desktop_only": "插件屏幕需要桌面应用",
-    "ui.screen_unplaced": "{title}：无法在此面上放置屏幕；请选择更平滑的面"
+    "ui.screen_unplaced": "{title}：无法在此面上放置屏幕；请选择更平滑的面",
+    "cmd.plugin.screen": "插件屏幕",
+    "cmd.plugin.screens": "列出插件屏幕",
+    "cmd.plugin.screen_run": "运行插件屏幕"
   }
 }
