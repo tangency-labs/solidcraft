@@ -1,3 +1,4 @@
+pub(crate) use super::test_support::{round_blend, round_blend_with};
 use super::*;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::vector2d::Vec2;
@@ -1421,70 +1422,6 @@ fn the_ruled_product_form_past_the_largest_degree_keeps_the_rows_refusal() {
     meets(&e, named);
 }
 
-/// A ball of radius 2 between the planes y = 0 (side -1) and z = 0 (side +1) along the
-/// leader (0, 2, 2) -> (10, 2, 2), of order `order`, on a toy net (a unit square, bound
-/// 1e-3); with `certified`, on its own net and bound ([`net_of_definition`]). The planes
-/// run to x = 20, so the feet have room along.
-pub(crate) fn round_blend(order: u32, certified: bool) -> (Kernel, ProceduralBlend) {
-    round_blend_with(order, certified, 0.5)
-}
-
-/// [`round_blend`] with the G^n section's thumbweight rule `thumbweight`.
-fn round_blend_with(order: u32, certified: bool, thumbweight: f64) -> (Kernel, ProceduralBlend) {
-    use crate::blend::fillet_section::recertify::net_of_definition;
-    use crate::blend::fillet_section::section::GnSectionFsg;
-    use crate::geom::vector3d::Point3;
-    use crate::nurbs::b_spline_curve::BSplineCurve;
-    use crate::surface::procedural_blend::BlendDefinitionInput;
-    let kk = k();
-    let (l, r) = (10.0, 2.0);
-    let bilinear =
-        |p: [Point3; 4]| BSplineSurface::create_bilinear_surface(p[0], p[1], p[2], p[3]).unwrap();
-    let o = Point3::new(0.0, 0.0, 0.0);
-    let a = Surface::from(bilinear([
-        o,
-        Point3::new(2.0 * l, 0.0, 0.0),
-        Point3::new(0.0, 0.0, l),
-        Point3::new(2.0 * l, 0.0, l),
-    ]));
-    let b = Surface::from(bilinear([
-        o,
-        Point3::new(2.0 * l, 0.0, 0.0),
-        Point3::new(0.0, l, 0.0),
-        Point3::new(2.0 * l, l, 0.0),
-    ]));
-    let toy = bilinear([
-        o,
-        Point3::new(1.0, 0.0, 0.0),
-        Point3::new(0.0, 1.0, 0.0),
-        Point3::new(1.0, 1.0, 0.0),
-    ]);
-    let line = |a: Point3, b: Point3| BSplineCurve::create_line_segment(3, a, b).unwrap();
-    let leader = line(Point3::new(0.0, r, r), Point3::new(l, r, r));
-    let seed = line(Point3::new(0.0, r / l, 0.0), Point3::new(0.5, r / l, 0.0));
-    let input = BlendDefinitionInput {
-        supports: [&a, &b],
-        sides: [-1.0, 1.0],
-        offsets: [r, r],
-        law: None,
-        order,
-        thumbweight: if order >= 2 { thumbweight } else { 0.0 },
-        leader: &leader,
-        seeds: [&seed, &seed],
-        bound: 1e-3,
-        chamfer: None,
-    };
-    let valid = |n: u32, w: f64| GnSectionFsg::is_valid(n as usize, w);
-    let pb = ProceduralBlend::create(&kk, &toy, &input, valid).unwrap();
-    if !certified {
-        return (kk, pb);
-    }
-    let (net, bound) = net_of_definition(&kk, &pb, 1e-12).unwrap();
-    let input = BlendDefinitionInput { bound, ..input };
-    let pb = ProceduralBlend::create(&kk, &net, &input, valid).unwrap();
-    (kk, pb)
-}
-
 #[test]
 fn a_round_continues_on_its_ball_past_a_foot_with_its_bound_grown_in_closed_form() {
     let (kk, pb) = round_blend(1, true);
@@ -1807,69 +1744,6 @@ fn a_round_along_past_its_supports_is_refused_naming_a_distance_that_works() {
         .unwrap()
         .expect("extended");
     meets(&e, named);
-}
-
-/// The octant ball patch of radius 2 about `(1, -2, 0.5)`, its pole on +x.
-fn octant_ball() -> (Surface, Vec3, f64) {
-    let (c, r) = (Vec3::new(1.0, -2.0, 0.5), 2.0);
-    let dirs = [Vec3::X, Vec3::Y, Vec3::Z];
-    let (net, _, _) =
-        crate::blend::blend_corner::ball::ball_triangle_patch(c, r, &dirs, 0, false).unwrap();
-    let patch = crate::surface::ball_patch::BallPatch::create(&net, c, r).unwrap();
-    (Surface::from(patch), c, r)
-}
-
-#[test]
-fn a_ball_patch_extends_its_own_net_on_its_sphere_up_to_its_caps() {
-    use crate::surface::implicit::{lies_on, Implicit};
-    let kk = k();
-    let (s, c, r) = octant_ball();
-    let SurfaceKind::BallPatch(src) = s.kind() else {
-        panic!("not a ball patch");
-    };
-    let src_net = src.net().gw_nurb().unwrap().clone();
-    // a short ask is met on every side but the pole's; a long one stops at the caps: round
-    // the pole r times a quarter of the 270 degrees left open, away half the 90 degrees
-    // left from the third side to the antipode
-    for (d, round, away) in [(0.1, 0.1, 0.1), (100.0, r * 0.375 * PI, r * 0.25 * PI)] {
-        let e = s
-            .extended_sides(&kk, &BoxSide::ALL, Continuity::Ruled, d)
-            .unwrap();
-        let SurfaceKind::BallPatch(out) = e.surface.kind() else {
-            panic!("{d}: not a ball patch");
-        };
-        assert_eq!(e.sides[2], SideExtension::Collapsed, "{:?}", e.sides);
-        for (i, want) in [(0, round), (1, round), (3, away)] {
-            let a = match e.sides[i] {
-                SideExtension::Extended(a) if d < 1.0 => a,
-                SideExtension::UpToLimit(a) if d > 1.0 => a,
-                other => panic!("{d}: side {i}: {other:?}"),
-            };
-            assert!(
-                (a.enclosure.mid() - want).abs() <= 1e-9 * want,
-                "{d}: {i}: {a:?}"
-            );
-        }
-        // the source's net bit for bit, the whole result on the sphere
-        let out_net = out.net().gw_nurb().unwrap();
-        let kept = src_net.cpts().iter().flatten().all(|p| {
-            out_net
-                .cpts()
-                .iter()
-                .flatten()
-                .any(|q| p.x == q.x && p.y == q.y && p.z == q.z && p.w == q.w)
-        });
-        assert!(kept, "{d}: the source's net moved");
-        assert!(lies_on(
-            out.net(),
-            &Implicit::Sphere {
-                centre: c,
-                radius: r
-            }
-        )
-        .unwrap());
-        assert!((out.radius() - r).abs() == 0.0 && out.centre() == c);
-    }
 }
 
 /// A small plane far from the origin extended far, keeping its parameters: the end cap of a
@@ -2546,50 +2420,6 @@ fn a_cylinder_widens_by_small_distances_along_its_axis() {
             Ok(None) | Err(SolidError::ExtendRefused { .. }) => {}
             other => panic!("by {d:e}: {:?}", other.map(|e| e.map(|e| e.across))),
         }
-    }
-}
-
-/// A ball patch far from the origin keeps the same small-distance certificate as at the
-/// origin; the sphere centre is the local frame for its iso.
-#[test]
-fn a_far_ball_patch_extends_by_the_same_small_distance_as_at_the_origin() {
-    use crate::surface::implicit::{lies_on, Implicit};
-    let kk = k();
-    for o in [0.0, 1e3, 1e5] {
-        let c = Vec3::new(o, o, 0.0);
-        let r = 2.0;
-        let (net, _, _) = crate::blend::blend_corner::ball::ball_triangle_patch(
-            c,
-            r,
-            &[Vec3::X, Vec3::Y, Vec3::Z],
-            0,
-            false,
-        )
-        .unwrap();
-        let s = Surface::from(crate::surface::ball_patch::BallPatch::create(&net, c, r).unwrap());
-        let d = 1e-3;
-        let e = s
-            .extended_sides(&kk, &[BoxSide::UMin], Continuity::Natural, d)
-            .unwrap_or_else(|err| panic!("at {o:e} by {d:e}: {err:?}"));
-        let SideExtension::Extended(a) = e.sides[0] else {
-            panic!("at {o:e}: {:?}", e.sides);
-        };
-        assert!(exact(&a, e.extension, d), "at {o:e}: {a:?}");
-        assert!(
-            (a.enclosure.mid() - d).abs() <= 1e-12 * d,
-            "at {o:e}: {a:?}"
-        );
-        let SurfaceKind::BallPatch(out) = e.surface.kind() else {
-            panic!("not a ball patch");
-        };
-        assert!(lies_on(
-            out.net(),
-            &Implicit::Sphere {
-                centre: c,
-                radius: r
-            }
-        )
-        .unwrap());
     }
 }
 

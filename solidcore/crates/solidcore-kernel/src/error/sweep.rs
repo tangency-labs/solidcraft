@@ -673,7 +673,7 @@ impl core::fmt::Display for SweepFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a sweep routine that fails with `failure`.
     #[must_use]
-    pub(crate) fn sweep(operation: &'static str, failure: SweepFailure) -> Self {
+    pub fn sweep(operation: &'static str, failure: SweepFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 
@@ -692,7 +692,7 @@ impl crate::SolidError {
 
     /// A reviewed sweep defect ([`SweepFailure::Defect`]) with status [`SM_ERR`].
     #[must_use]
-    pub(crate) fn sweep_defect(operation: &'static str, why: &'static str) -> Self {
+    pub fn sweep_defect(operation: &'static str, why: &'static str) -> Self {
         Self::sweep(operation, SweepFailure::Defect { why })
     }
 
