@@ -1220,26 +1220,10 @@ fn slit_bracket(split: bool) -> Sheet {
     if split {
         hole.push((-1.5, 2.0));
     }
-    hole.extend([
-        (-13.5, 18.0),
-        (-15.0, 18.0),
-        (0.0, -2.0),
-        (0.0, -60.0),
-        (100.0, -60.0),
-        (100.0, -2.0),
-    ]);
-    let ring = |pts: &[(f64, f64)]| {
-        ccw(polygon(
-            &pts.iter()
-                .map(|&(x, y)| Vec2::new(x, y))
-                .collect::<Vec<_>>(),
-        ))
-    };
+    hole.extend([(-13.5, 18.0), (-15.0, 18.0), (0.0, -2.0), (0.0, -60.0), (100.0, -60.0), (100.0, -2.0)]);
+    let ring = |pts: &[(f64, f64)]| ccw(polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()));
     if let Some(plate) = sheet.panels.get_mut(0) {
-        plate.region = Region2 {
-            outer: ring(&[(-60.0, -80.0), (140.0, -80.0), (140.0, 60.0), (-60.0, 60.0)]),
-            holes: vec![ring(&hole).reversed()],
-        };
+        plate.region = Region2 { outer: ring(&[(-60.0, -80.0), (140.0, -80.0), (140.0, 60.0), (-60.0, 60.0)]), holes: vec![ring(&hole).reversed()] };
     }
     sheet
 }
@@ -1257,23 +1241,11 @@ fn a_straight_side_split_at_a_vertex_bounds_the_band_as_one_side() {
             Ok(d) => d,
             Err(e) => panic!("the bracket lays out (split {split}): {e:?}"),
         };
-        dev.trims
-            .iter()
-            .find(|t| t.panel == 0)
-            .map(|t| {
-                t.region
-                    .outer
-                    .segs
-                    .iter()
-                    .map(Seg2::start)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+        dev.trims.iter().find(|t| t.panel == 0).map(|t| t.region.outer.segs.iter().map(Seg2::start).collect::<Vec<_>>()).unwrap_or_default()
     };
     let (whole, split) = (trim(false), trim(true));
     assert!(
-        whole.iter().any(|p| p.dist(Vec2::new(-3.0, 4.0)) < 2e-3)
-            && whole.iter().any(|p| p.dist(Vec2::new(1.5, -2.0)) < 2e-3),
+        whole.iter().any(|p| p.dist(Vec2::new(-3.0, 4.0)) < 2e-3) && whole.iter().any(|p| p.dist(Vec2::new(1.5, -2.0)) < 2e-3),
         "the side whole: the band's end follows it across: {whole:?}"
     );
     assert!(

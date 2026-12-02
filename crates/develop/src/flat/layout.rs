@@ -1393,8 +1393,7 @@ fn add_zone(
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
         let side = |relief: &Relief, u: f64, way: f64| match relief {
             Relief::Outline if tail == Tail::Keep => {
-                side_reach(sheet, panel, place, frame, (line, depth), u, way)
-                    .map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL))
+                side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL))
             }
             _ => None,
         };
@@ -1405,20 +1404,14 @@ fn add_zone(
             (Tail::Keep, Some((lo, hi))) => (
                 if let Some((x, y)) = sides.0 {
                     x.min(y)
-                } else if lo >= u0 - EDGE_TOL
-                    || relieved(&bend.relief.0)
-                    || narrow(&bend.relief.0, u0 - lo)
-                {
+                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) || narrow(&bend.relief.0, u0 - lo) {
                     u0 - reach
                 } else {
                     u0
                 },
                 if let Some((x, y)) = sides.1 {
                     x.max(y)
-                } else if hi <= u1 + EDGE_TOL
-                    || relieved(&bend.relief.1)
-                    || narrow(&bend.relief.1, hi - u1)
-                {
+                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) || narrow(&bend.relief.1, hi - u1) {
                     u1 + reach
                 } else {
                     u1
@@ -1762,9 +1755,7 @@ fn carried(sheet: &Sheet, panel: usize, place: &Rigid2, frame: &JointFrame, map:
     };
     let (tangent, way) = map.side(on_b);
     let sharp = tangent + way * map.setback;
-    let walk = match walk_region(&p.region, place, frame.at(at, tangent), |q: Vec2| {
-        ((q - frame.origin).dot(frame.toward_b) - tangent) * way
-    }) {
+    let walk = match walk_region(&p.region, place, frame.at(at, tangent), |q: Vec2| ((q - frame.origin).dot(frame.toward_b) - tangent) * way) {
         Walk::Round(walk) => walk,
         Walk::NotOn => return Carried::Off,
         Walk::Along => return Carried::Astray,
@@ -1969,20 +1960,10 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
 /// past the zone's start, 1 past its end), never short of `at`, read off the points that hold
 /// each segment ([`extremes`]). `None` where the crossing is on no loop of the panel (a sheet
 /// whose ends are not settled yet, see [`carried`]).
-fn side_reach(
-    sheet: &Sheet,
-    panel: usize,
-    place: &Rigid2,
-    frame: &JointFrame,
-    (line, depth): (f64, f64),
-    at: f64,
-    way: f64,
-) -> Option<(f64, f64)> {
+fn side_reach(sheet: &Sheet, panel: usize, place: &Rigid2, frame: &JointFrame, (line, depth): (f64, f64), at: f64, way: f64) -> Option<(f64, f64)> {
     let region = &sheet.panels.get(panel)?.region;
     let sign = depth.signum();
-    let walk = match walk_region(region, place, frame.at(at, line), |q: Vec2| {
-        ((q - frame.origin).dot(frame.toward_b) - line) * sign
-    }) {
+    let walk = match walk_region(region, place, frame.at(at, line), |q: Vec2| ((q - frame.origin).dot(frame.toward_b) - line) * sign) {
         Walk::Round(walk) => straight_start(walk),
         Walk::Along => Vec::new(),
         Walk::NotOn => return None,
@@ -1993,8 +1974,7 @@ fn side_reach(
         let met = first_meeting(s, frame, &[line, line + depth]);
         // Straight across: its first segment, a line, leaves through the far line, or ends on it.
         if let (0, Seg2::Line { .. }) = (k, s) {
-            let ends_on_far =
-                ((s.end() - frame.origin).dot(frame.toward_b) - (line + depth)).abs() <= EDGE_TOL;
+            let ends_on_far = ((s.end() - frame.origin).dot(frame.toward_b) - (line + depth)).abs() <= EDGE_TOL;
             match met {
                 Some((t, 1)) => return Some((at, along(s.point_at(t)))),
                 None if ends_on_far => return Some((at, along(s.end()))),
@@ -2026,10 +2006,7 @@ fn straight_start(walk: Vec<Seg2>) -> Vec<Seg2> {
         let Some(dir) = (end - a).normalized() else {
             break;
         };
-        if p.dist(end) > EDGE_TOL
-            || dir.cross(q - a).abs() > EDGE_TOL
-            || (q - end).dot(dir) <= EDGE_TOL
-        {
+        if p.dist(end) > EDGE_TOL || dir.cross(q - a).abs() > EDGE_TOL || (q - end).dot(dir) <= EDGE_TOL {
             break;
         }
         end = q;
@@ -2038,9 +2015,7 @@ fn straight_start(walk: Vec<Seg2>) -> Vec<Seg2> {
     if k == 1 {
         return walk;
     }
-    std::iter::once(Seg2::Line { a, b: end })
-        .chain(walk.into_iter().skip(k))
-        .collect()
+    std::iter::once(Seg2::Line { a, b: end }).chain(walk.into_iter().skip(k)).collect()
 }
 
 /// What [`carried`] makes of a panel's outline at a bend's end.
