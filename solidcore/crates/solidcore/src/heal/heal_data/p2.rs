@@ -3360,7 +3360,7 @@ impl<O: LoopObject> HealData<O> {
         // below the limit the raise gives it, so every vertex the raised body leaves at or past
         // the size class's limit is proved clear here, at the tolerance the step will give it,
         // or the body keeps its size class
-        let edges = self.raised_edge_tolerances(k, b, &reset, &remeasured, raised)?;
+        let edges = Self::raised_edge_tolerances(k, b, &reset, &remeasured, raised)?;
         for (v, t) in self.raised_vertex_tolerances(k, b, &edges, raised)? {
             if t >= limit && !ball_clears(k, b, v, t)? {
                 return Ok(None);
@@ -3379,7 +3379,6 @@ impl<O: LoopObject> HealData<O> {
     ///
     /// Those of the topology and gap queries.
     fn raised_edge_tolerances(
-        &self,
         k: &Kernel,
         b: &Brep,
         reset: &std::collections::BTreeSet<FaceId>,

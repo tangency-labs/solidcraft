@@ -1627,7 +1627,7 @@ fn a_raise_proves_each_end_vertex_ball_at_the_tolerance_its_edge_gets_under_it()
     assert_eq!(failed(&body), Vec::<u32>::new());
     let body_tol = body.tolerance().unwrap();
     assert!(
-        0.03 / 990.0 <= body_tol && body_tol <= (0.03 + 1e-4) / 990.0,
+        (0.03 / 990.0..=(0.03 + 1e-4) / 990.0).contains(&body_tol),
         "body {body_tol}"
     );
 }
