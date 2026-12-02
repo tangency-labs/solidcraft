@@ -13,13 +13,14 @@
 //! stays a revolution, which the import sends as its exact rational B-spline; any other spline
 //! stays a spline.
 
-use solidcraft_geom::prelude::*;
+use solidcore::math::det;
+use crate::isolated::vec::Vec3Geom as _;
 use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use crate::isolated::eval::{CurveEval, SurfaceEval};
 
 use super::{R, Unsupported};
 
@@ -157,7 +158,7 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         let (from, to) = (*span.first()?, *span.get(1)?);
         for i in 1..=SAMPLES_PER_SPAN {
             let q = arc.point(from + (to - from) * f64::from(i) / f64::from(SAMPLES_PER_SPAN))? - center;
-            let mut a = q.dot(y).atan2(q.dot(x));
+            let mut a = det::atan2(q.dot(y), q.dot(x));
             while a - prev > std::f64::consts::PI {
                 a -= TAU;
             }
@@ -190,7 +191,7 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
 /// circular arc turning as little has 1 − 1.7e-9, yet lies within 4.2e-6 mm of the circle of
 /// radius 41 m through three of its points (an allowance of 10⁻⁹ of that radius is 4.1e-5 mm).
 fn circular_spans(knots: &[f64], row: &[[f64; 4]], tol: f64) -> bool {
-    use solidcraft_geom::bspline::{HPoint, segment};
+    use crate::isolated::bspline::{HPoint, segment};
     let ctrl: Vec<HPoint> = row.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect();
     let (Some(&lo), Some(&hi)) = (knots.get(2), knots.get(row.len())) else { return false };
     let mut ends: Vec<f64> = vec![lo];
@@ -240,7 +241,7 @@ fn trimmed(brep: &b::Brep, f: &b::Face) -> R<[[f64; 2]; 2]> {
 /// greatest from below, and its control points' (weights positive) from above; halves whose
 /// control points can't beat the best found are dropped, the others halved, until the two meet.
 fn pcurve_box(c: &b::Curve2, interval: [f64; 2]) -> Option<[[f64; 2]; 2]> {
-    use solidcraft_geom::bspline::{HPoint, bezier_segment, segment};
+    use crate::isolated::bspline::{HPoint, bezier_segment, segment};
     let (knots, ctrl): (&[f64], Vec<HPoint>) = match c {
         b::Curve2::Spline { knots, points } => (knots, points.iter().map(|p| HPoint { x: p[0], y: p[1], z: 0.0, w: 1.0 }).collect()),
         b::Curve2::RationalSpline { knots, homogeneous } => {
@@ -308,7 +309,7 @@ fn turn_frame(s: &mut b::Surface, angle: f64) {
         s
     {
         let (x, y) = (v3(frame.x_axis), v3(frame.y_axis));
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = det::sin_cos(angle);
         frame.x_axis = arr(x * cos + y * sin);
         frame.y_axis = arr(y * cos - x * sin);
     }
@@ -330,7 +331,7 @@ fn extent(brep: &b::Brep) -> f64 {
             hi[k] = hi[k].max(v.point[k]);
         }
     }
-    let d = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
+    let d = (0..3).map(|k| det::powi(hi[k] - lo[k], 2)).sum::<f64>().sqrt();
     if d.is_finite() && d > 0.0 { d } else { 1.0 }
 }
 
@@ -453,7 +454,7 @@ impl Revolution {
                     angles.push(q);
                     q += FRAC_PI_2;
                 }
-                let corners: Vec<[f64; 2]> = angles.iter().flat_map(|a| [ra, rb].map(|r| [r * a.cos(), r * a.sin()])).collect();
+                let corners: Vec<[f64; 2]> = angles.iter().flat_map(|a| [ra, rb].map(|r| [r * det::cos(*a), r * det::sin(*a)])).collect();
                 let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
                 let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
                 let plane = b::Surface::Plane { origin: arr(foot), u_axis: arr(x), v_axis: arr(y) };
@@ -472,7 +473,7 @@ impl Revolution {
             if r(v[0]) < 0.0 || r(v[1]) < 0.0 {
                 return Err(NOT_ANALYTIC);
             }
-            let cone = b::Surface::Cone { frame: frame(foot), radius_at_origin: r0, half_angle: (dr / dh).atan() };
+            let cone = b::Surface::Cone { frame: frame(foot), radius_at_origin: r0, half_angle: det::atan(dr / dh) };
             return Ok((cone, [angle, v]));
         }
         // A circular profile.
@@ -485,7 +486,7 @@ impl Revolution {
         // The meridian angle of each sample about the circle's centre in the (x, z) plane, unwrapped.
         let meridian = |p: Vec3| {
             let q = p - center;
-            q.dot(self.z).atan2(q.dot(x))
+            det::atan2(q.dot(self.z), q.dot(x))
         };
         let mut angles = Vec::with_capacity(samples.len());
         for p in &samples {
@@ -546,11 +547,11 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
     let z = x.cross(y);
     let q = p - v3(frame.origin);
     let (qx, qy, qz) = (q.dot(x), q.dot(y), q.dot(z));
-    let u = unwrap(qy.atan2(qx), near[0]);
-    let r = qx.hypot(qy);
+    let u = unwrap(det::atan2(qy, qx), near[0]);
+    let r = det::hypot(qx, qy);
     Some(match s {
-        b::Surface::Sphere { .. } => [u, qz.atan2(r)],
-        b::Surface::Torus { .. } => [u, unwrap(qz.atan2(r - round) - tube, near[1])],
+        b::Surface::Sphere { .. } => [u, det::atan2(qz, r)],
+        b::Surface::Torus { .. } => [u, unwrap(det::atan2(qz, r - round) - tube, near[1])],
         _ => [u, qz],
     })
 }

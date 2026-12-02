@@ -2,6 +2,7 @@
 //! volume, and the record comes back to an equal body. A body with a sealed void crosses with each region's enclosing shell first,
 //! whatever order its arrays list the shells in (the capi's `PutEnclosingShellsFirst`).
 
+use solidcore::math::det;
 use std::f64::consts::PI;
 
 use solidcore_record::brep as b;
@@ -403,7 +404,7 @@ fn nurbs_weights_far_from_the_origin_compare_within_their_rounding() {
 #[test]
 fn a_drafted_circle_far_from_the_origin_comes_back_as_written() {
     let (big, h, angle) = (0.5, 1000.0, 0.02f64.to_radians());
-    let small = big - h * angle.tan();
+    let small = big - h * det::tan(angle);
     let cyl = make_cylinder([0.0, 0.0, -1600.0], big, h).unwrap();
     let drafted = super::offset::draft(&cyl, &[[big, 0.0, -1100.0]], 1e-5, [0.0, 0.0, -1600.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], angle).unwrap();
     let back = from_arrays(&to_arrays(&drafted).unwrap()).unwrap();
@@ -453,7 +454,7 @@ fn run_out_tool(arc_deg: f64, cutter_radius: f64) -> Body {
     use crate::isolated::sweeps::Curve;
     let (root, out_to, z) = (13.725_f64, 16.0_f64, 40.0);
     let half = (0.5 * arc_deg).to_radians();
-    let at = |a: f64| [root * a.cos(), root * a.sin(), z];
+    let at = |a: f64| [root * det::cos(a), root * det::sin(a), z];
     let (after, before) = (at(FRAC_PI_2 + half), at(FRAC_PI_2 - half));
     let (high_before, high_after) = ([before[0], out_to, z], [after[0], out_to, z]);
     let line = |start, end| Curve::Line { start, end };
@@ -462,7 +463,7 @@ fn run_out_tool(arc_deg: f64, cutter_radius: f64) -> Body {
         Curve::Arc {
             center: [0.0, 0.0, z],
             axis: [0.0, 0.0, -1.0],
-            reference: [(FRAC_PI_2 + half).cos(), (FRAC_PI_2 + half).sin(), 0.0],
+            reference: [det::cos(FRAC_PI_2 + half), det::sin(FRAC_PI_2 + half), 0.0],
             radius: root,
             start: 0.0,
             end: 2.0 * half,
@@ -685,7 +686,7 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
 #[test]
 fn a_planar_body_record_stabilizes_after_one_import() {
     use crate::isolated::Brep;
-    let (s, c) = 0.37_f64.sin_cos();
+    let (s, c) = det::sin_cos(0.37_f64);
     let matrix = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
     let body = Brep::make_box([1., -2., 3.], [10., 20., 30.]).unwrap().transformed(&matrix).unwrap();
     let mut rec = body.to_native().unwrap();

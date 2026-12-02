@@ -1,11 +1,12 @@
 //! Surface/surface intersection (`capi/include/smlib.h`, "Surface/surface intersection"): two
 //! surfaces described in plain numbers, intersected by one of SMLib's SSI entry points, each
-//! intersection curve exactly as SMLib holds it: schema 4 B-splines (`solidcraft_geom::brep`).
+//! intersection curve exactly as SMLib holds it: schema 4 B-splines (the B-rep record).
 //!
 //! The constructors take exactly the fields of an SSI corpus case (`tests/ssi-corpus`), angles in
 //! degrees. Each surface's UV domain is SMLib's natural one ([`Surface::domain`]): (u, v) itself
 //! for planes, the parameterisation of SMLib's internal NURBS form for the other analytic kinds.
 
+use solidcore::math::det;
 use solidcore_record::brep as b;
 
 use std::sync::OnceLock;
@@ -222,7 +223,7 @@ impl Surface {
             S::PlaneThrough { origin, u_point, v_point } => plane(*origin, sub(*u_point, *origin), sub(*v_point, *origin)),
             S::Cylinder { frame, radius } => Surface::cylinder(frame.origin, frame.x_axis, frame.y_axis, *radius, deg(u), v),
             S::Cone { frame, radius_at_origin, half_angle } => {
-                let t = half_angle.tan();
+                let t = det::tan(*half_angle);
                 if !(t != 0.0 && t.is_finite()) || !(u[1] - u[0] >= std::f64::consts::TAU * (1.0 - 1e-12)) {
                     return Err(Error::Unsupported);
                 }
@@ -235,7 +236,7 @@ impl Surface {
                 let at = -radius_at_origin / t;
                 let z = cross(frame.x_axis, y_axis);
                 let apex = [0, 1, 2].map(|k| frame.origin[k] + z[k] * at);
-                Surface::cone(apex, frame.x_axis, y_axis, t.atan().to_degrees(), [(v[0] - at).max(0.0), v[1] - at])
+                Surface::cone(apex, frame.x_axis, y_axis, det::atan(t).to_degrees(), [(v[0] - at).max(0.0), v[1] - at])
             }
             S::Sphere { frame, radius } => Surface::sphere(frame.origin, frame.x_axis, frame.y_axis, *radius, deg(u), deg(v)),
             S::Torus { frame, major_radius, minor_radius, tube_start } => {
@@ -383,8 +384,8 @@ mod tests {
                 for j in 0..=8 {
                     let p = s.evaluate(u0 + (u1 - u0) * f64::from(i) / 8.0, v0 + (v1 - v0) * f64::from(j) / 8.0).unwrap();
                     let h = p[2] - 3.0;
-                    let r = ((p[0] - 1.0).powi(2) + (p[1] - 2.0).powi(2)).sqrt();
-                    assert!((r - (5.0 + h * half.tan())).abs() < 1e-9, "half {half}: ({},{},{}) r {r} at h {h}", p[0], p[1], p[2]);
+                    let r = (det::powi(p[0] - 1.0, 2) + det::powi(p[1] - 2.0, 2)).sqrt();
+                    assert!((r - (5.0 + h * det::tan(half))).abs() < 1e-9, "half {half}: ({},{},{}) r {r} at h {h}", p[0], p[1], p[2]);
                     lo = lo.min(h);
                     hi = hi.max(h);
                 }
@@ -407,11 +408,11 @@ mod tests {
             let r = intersect(&plane, &sphere, method, 1e-6).unwrap();
             assert!(!r.curves.is_empty(), "{method:?}");
             for c in &r.curves {
-                let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+                let eval = crate::isolated::eval::CurveEval::new(&c.curve).unwrap();
                 let [t0, t1] = c.interval;
                 for k in 0..=100 {
                     let p = eval.point(t0 + (t1 - t0) * f64::from(k) / 100.0).unwrap();
-                    assert!((p.x.hypot(p.y) - 1.0).abs() < 1e-5 && p.z.abs() < 1e-5, "{method:?}: {p:?}");
+                    assert!((det::hypot(p.x, p.y) - 1.0).abs() < 1e-5 && p.z.abs() < 1e-5, "{method:?}: {p:?}");
                 }
             }
         }

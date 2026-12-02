@@ -216,7 +216,7 @@ impl Brep {
 
     /// The number of separate solid regions (voids not counted).
     pub fn solid_count(&self) -> Result<usize> {
-        crate::isolated::core::solid_count(self.core())
+        core::solid_count(self.core())
     }
 
     /// The edges nearest to `edges` (each within `tolerance`), exactly those, rounded

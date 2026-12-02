@@ -103,6 +103,7 @@ impl Brep {
 /// The closed forms of the primitives' measures, for the tests.
 #[cfg(test)]
 pub(crate) mod closed {
+    use solidcore::math::det;
     use std::f64::consts::PI;
 
     /// Area, volume, centroid, Ixx, Iyy, Izz about it (products are 0 for all), and the exact box.
@@ -168,7 +169,7 @@ pub(crate) mod closed {
         }
         let zc = mz / v;
         let ixx = izz / 2.0 + zz - v * zc * zc;
-        let s = ((rb - rt).powi(2) + h * h).sqrt();
+        let s = (det::powi(rb - rt, 2) + h * h).sqrt();
         let m = rb.max(rt);
         Closed {
             area: PI * (rb * rb + rt * rt + (rb + rt) * s),
@@ -205,7 +206,7 @@ mod tests {
     /// tests/oracle/01-box: the analytic values its expected.json gives, plus the box's inertia.
     #[test]
     fn the_oracle_box_measures_exactly() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/oracle/01-box/expected.json");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle/01-box/expected.json");
         let expected: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir).unwrap()).unwrap();
         assert_eq!(expected["source"], "analytic");
         let max = &expected["bbox"]["max"];
@@ -246,7 +247,7 @@ mod tests {
     /// Reads `tests/oracle/<case>/expected.json`.
     #[allow(clippy::unwrap_used)] // test fixture
     fn oracle(case: &str) -> serde_json::Value {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/oracle").join(case).join("expected.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/oracle").join(case).join("expected.json");
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(v["source"], "analytic", "{case}");
         v

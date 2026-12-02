@@ -4,7 +4,7 @@
 //! every trim it needs (`SmEdgeuse::GetOrCreateUVTrimCurve`, when the body is exported). They are
 //! SMLib's, relayed as it holds them on the record's parameters; nothing here fits a curve.
 
-use solidcraft_geom::prelude::*;
+use crate::isolated::vec::Vec3Geom as _;
 use std::collections::HashSet;
 
 use crate::pcurve::{SURFACE_GAP_MARGIN, TrimFace, Trims};
@@ -173,7 +173,7 @@ pub(crate) fn on_our_interval(
     if a == c && b == d {
         return Ok(pc);
     }
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(ours.nurbs.unwrap_or(ours.curve)).map_err(|e| e.to_string())?;
+    let curve = crate::isolated::eval::CurveEval::new(ours.nurbs.unwrap_or(ours.curve)).map_err(|e| e.to_string())?;
     let at = |t: f64| curve.point(t).ok_or_else(|| format!("the edge's curve has no point at {t}"));
     let moved = [at(a)?.dist(at(c)?), at(b)?.dist(at(d)?)];
     let within = moved.iter().zip(reach).all(|(m, r)| *m <= tolerance.max(r));

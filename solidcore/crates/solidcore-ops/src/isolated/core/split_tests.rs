@@ -71,7 +71,7 @@ enum Measured {
     NoCut,
 }
 
-type Got = std::result::Result<Measured, Error>;
+type Got = Result<Measured, Error>;
 
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs()

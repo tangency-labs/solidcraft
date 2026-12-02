@@ -25,7 +25,7 @@ pub const SM_SUCCESS: i64 = 1000;
 
 /// The corpus directory: `tests/ssi-corpus/cases`.
 pub fn cases_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ssi-corpus/cases")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/ssi-corpus/cases")
 }
 
 /// Every case id, sorted.
@@ -310,11 +310,12 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
     let exp = &case.expected;
     let cov_tol = case.cov_tol;
     let mut cov_eff = cov_tol;
-    if let (Some(ill), Some(acc)) = (case.ill_cond, tol.acc_tol)
-        && ill != 0.0
-        && acc != 0.0
-    {
-        cov_eff = py_max(cov_tol, geom::py_min(0.5, 2.0 * acc * ill));
+    if let (Some(ill), Some(acc)) = (case.ill_cond, tol.acc_tol) {
+        if ill != 0.0 {
+            if acc != 0.0 {
+                cov_eff = py_max(cov_tol, geom::py_min(0.5, 2.0 * acc * ill));
+            }
+        }
     }
     cov_eff = py_max(cov_eff, tol.cov_floor);
     let join_tol = py_max(cov_tol, tol.cov_floor);
@@ -533,12 +534,13 @@ pub fn score_case(case: &Case, outcome: &Outcome, tol: Tolerances) -> Score {
     r.expected_topology = sig_exp;
     r.output_topology = sig_out;
     r.verdict = verdict;
-    if tol.cov_floor != 0.0
-        && let Some(fs) = case.feature_size
-        && fs < tol.cov_floor
-    {
-        r.flags.insert(0, format!("feature size {} below the {} judging floor of default-tolerance runs", fmt_e(fs, 1), fmt_e(tol.cov_floor, 0)));
-        r.verdict = Verdict::NotApplicable;
+    if tol.cov_floor != 0.0 {
+        if let Some(fs) = case.feature_size {
+            if fs < tol.cov_floor {
+                r.flags.insert(0, format!("feature size {} below the {} judging floor of default-tolerance runs", fmt_e(fs, 1), fmt_e(tol.cov_floor, 0)));
+                r.verdict = Verdict::NotApplicable;
+            }
+        }
     }
     r
 }

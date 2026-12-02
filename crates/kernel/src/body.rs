@@ -1484,6 +1484,7 @@ impl Body {
             return own.smlib();
         }
         self.require_brep("an SMLib operation")?;
+        crate::profile::kernel_calls_are_spans();
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
@@ -1525,6 +1526,7 @@ impl Body {
             return own.smlib_to_consume();
         }
         self.require_brep("an SMLib operation")?;
+        crate::profile::kernel_calls_are_spans();
         if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
             return self.smlib();
         }
@@ -1874,6 +1876,7 @@ impl Body {
         let releases = self.ops.releases();
         // solidcore-ops' calls on this body run with the kernel's fix set.
         solidcore_ops::isolated::start();
+        crate::profile::kernel_calls_are_spans();
         // Converted outside the cell, and without taking the turn to make it: a failure callback
         // that asked about this body again would otherwise wait for the form it is part of making.
         let fast = self.unchecked_faces();

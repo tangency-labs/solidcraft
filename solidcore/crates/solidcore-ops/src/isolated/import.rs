@@ -16,6 +16,7 @@
 //! the record (`crate::isolated::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
 //! through [`arrays_touching`], which gives them back to SMLib shared (`touching`).
 
+use solidcore::math::det;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore_record::brep as b;
@@ -40,7 +41,7 @@ impl std::fmt::Display for Unsupported {
     }
 }
 
-type R<T> = std::result::Result<T, Unsupported>;
+type R<T> = Result<T, Unsupported>;
 
 /// The flat arrays of one B-rep, by array id.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -480,7 +481,7 @@ fn quarter_param(phi: f64) -> f64 {
     let c = std::f64::consts::FRAC_1_SQRT_2;
     let angle = |s: f64| {
         let (b0, b1, b2) = ((1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s) * c, s * s);
-        (b1 + b2).atan2(b0 + b1)
+        det::atan2(b1 + b2, b0 + b1)
     };
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for _ in 0..64 {
@@ -548,11 +549,11 @@ fn revolution(
         let x0 = sub(*p, centre);
         let y0 = cross(z, x0);
         // Start at the face's first angle.
-        let (s0, c0) = a0.sin_cos();
+        let (s0, c0) = det::sin_cos(a0);
         let (x, y) = (add(scale(x0, c0), scale(y0, s0)), sub(scale(y0, c0), scale(x0, s0)));
         let row = (0..9)
             .map(|k| {
-                let (sk, ck) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                let (sk, ck) = det::sin_cos(k as f64 * std::f64::consts::FRAC_PI_4);
                 let (f, wk) = if k % 2 == 1 { (1.0 / c, c) } else { (1.0, 1.0) };
                 (place(add(centre, scale(add(scale(x, ck), scale(y, sk)), f))), w * wk)
             })

@@ -104,7 +104,7 @@ impl Brep {
     /// divides no face, a curve that lands on no face and a point as near one region as another are
     /// [`crate::isolated::Error::Refused`] with solidcore-ops' own refusal (`CurveDoesNotCut`, `Unsupported`).
     pub fn trim_by_dropped_curves(&self, chains: &[Vec<Curve>], points: &[[f64; 3]], tolerance: f64) -> Result<Brep> {
-        let dropped: Vec<Vec<crate::sweep::Curve>> = chains.iter().map(|chain| chain.iter().map(ops_curve).collect()).collect();
+        let dropped: Vec<Vec<Curve>> = chains.iter().map(|chain| chain.iter().map(ops_curve).collect()).collect();
         let r = core::call::ops_as("trim_by_dropped_curves", &[("brep", self.core())], trim_refusal, || {
             crate::trim::trim_by_dropped_curves(self.core(), &dropped, points, tolerance)
         })
@@ -129,7 +129,7 @@ fn trim_refusal(call: &'static str, e: crate::Error, detail: Option<String>) -> 
 }
 
 /// This crate's curve as solidcore-ops' (the same lines, arcs and NURBS, field for field).
-fn ops_curve(c: &Curve) -> crate::sweep::Curve {
+fn ops_curve(c: &Curve) -> Curve {
     use crate::sweep::Curve as Ops;
     match c {
         Curve::Line { start, end } => Ops::Line { start: *start, end: *end },

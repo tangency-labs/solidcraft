@@ -24,6 +24,7 @@
 // The SmBrepData records are filled field by field, as FlatToBrepData fills them after ReSet.
 #![allow(clippy::field_reassign_with_default)]
 
+use solidcore::math::det;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -799,12 +800,11 @@ fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> Result<bool> {
 fn shells_in_order(b: &Brep) -> Result<Vec<ShellId>> {
     let mut regions = bl::regions(b, None).map_err(sc("GetRegions"))?;
     let infinite = b.infinite_region();
-    if regions.len() > 1
-        && regions.first().copied() != infinite
-        && let Some(i) = regions.iter().skip(1).position(|&r| Some(r) == infinite)
-    {
-        let r = regions.remove(i + 1);
-        regions.insert(0, r);
+    if regions.len() > 1 && regions.first().copied() != infinite {
+        if let Some(i) = regions.iter().skip(1).position(|&r| Some(r) == infinite) {
+            let r = regions.remove(i + 1);
+            regions.insert(0, r);
+        }
     }
     let mut shells = Vec::new();
     for r in regions {
@@ -1120,15 +1120,16 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         // Circles and ellipses go out on their NURBS form, whose parameter the trims are in.
         let mut remap = None;
         let ei = index_u64(eu.edge)?;
-        if nurb.is_some()
-            && let Some(ex) = exports.get(ei)
-            && ex.ty == CURVE_LINE_I
-        {
-            if ex.affine {
-                let ivl = bd.edges.get(ei).ok_or_else(|| bad("edge record"))?.interval;
-                remap = Some([ivl.min(), ivl.max(), ex.sm_lo, ex.sm_hi]);
-            } else {
-                nurb = None;
+        if nurb.is_some() {
+            if let Some(ex) = exports.get(ei) {
+                if ex.ty == CURVE_LINE_I {
+                    if ex.affine {
+                        let ivl = bd.edges.get(ei).ok_or_else(|| bad("edge record"))?.interval;
+                        remap = Some([ivl.min(), ivl.max(), ex.sm_lo, ex.sm_hi]);
+                    } else {
+                        nurb = None;
+                    }
+                }
             }
         }
         let affine = loop_plane_map.get(li).copied().flatten();
@@ -2246,8 +2247,8 @@ fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut 
         let d = p - o;
         let (u, v) = (d.dot(*x) / rx, d.dot(y) / ry);
         // (hypot - 1) scaled by the larger radius bounds the point's distance off the conic in its plane
-        let on = ((u.hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
-        on.then(|| v.atan2(u) * 180.0 / std::f64::consts::PI)
+        let on = ((det::hypot(u, v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
+        on.then(|| det::atan2(v, u) * 180.0 / std::f64::consts::PI)
     };
     let n = 16;
     let (mut a0, mut prev) = (0.0, 0.0);
@@ -2469,7 +2470,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // the finite segment, built at its bottom and its axial parameter then [0, height]
                 let (vmin, vmax) = (domain.v_min(), domain.v_max());
                 let height = vmax - vmin;
-                let tan = deg2rad(semi).tan();
+                let tan = det::tan(deg2rad(semi));
                 let (bottom, top) = (radius + vmin * tan, radius + vmax * tan);
                 if height > EFF_ZERO && bottom >= -EFF_ZERO && top >= -EFF_ZERO {
                     origin += z * vmin;
@@ -2579,11 +2580,11 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             eu.mate_next_eu = here;
         }
         eu.uv_curve = NO_OBJECT;
-        if s.uv_curves
-            && let Some(trim) = bspline_curve_2d(f, &mut uv_cursor, kk, face_has_nurbs(f, get(&eu_face, kk)?), same)?
-        {
-            eu.uv_curve = d.uv_curves.len() as u64;
-            d.uv_curves.push(Keyed { key: key(), object: Curve::from(trim) });
+        if s.uv_curves {
+            if let Some(trim) = bspline_curve_2d(f, &mut uv_cursor, kk, face_has_nurbs(f, get(&eu_face, kk)?), same)? {
+                eu.uv_curve = d.uv_curves.len() as u64;
+                d.uv_curves.push(Keyed { key: key(), object: Curve::from(trim) });
+            }
         }
         // the primary edgeuse is the first on the radial list (its mate the second)
         let slot = prim_eu.get_mut(index_u64(eu.edge)?).ok_or_else(|| bad("edgeuse edge"))?;

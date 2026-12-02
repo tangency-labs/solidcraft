@@ -1,14 +1,53 @@
 //! The B-rep kernel, solidcore (tangency-labs/solidcore, the Rust port of NVIDIA's SMLib,
-//! Apache-2.0), behind a safe wrapper. Only `crates/kernel` uses this crate (ADR 0002).
+//! Apache-2.0), behind a safe wrapper. Only `crates/kernel` uses this module (ADR 0002).
 //!
 //! Every call runs in a solidcore kernel of its own, never changes its inputs, turns solidcore's
 //! errors into [`Error`] and catches its panics ([`Error::Internal`]).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+// The module is the adapter's geometry checks, moved in unchanged from the crate it came from:
+// ops' no-geometry bans (`disallowed_methods`, `float_arithmetic`) do not hold for it. Libm calls
+// go through `solidcore::math::det`.
+#![allow(clippy::disallowed_methods, clippy::float_arithmetic)]
+// Its indexing is of arrays whose lengths the record checks fixed; each site becomes `get` when
+// its call moves into the kernel.
+#![allow(clippy::indexing_slicing)]
+// Its public constants, fields and methods were documented where they are used, not at their item.
+#![allow(missing_docs)]
+// Style lints of the moved code, which a mechanical change would touch at every site (the kernel's
+// own port allows the NaN-refusing `!(a < b)` the same way).
+#![allow(
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::nonminimal_bool,
+    clippy::items_after_statements,
+    clippy::doc_markdown,
+    clippy::single_match_else,
+    clippy::or_fun_call,
+    clippy::type_complexity,
+    clippy::needless_pass_by_value,
+    clippy::format_push_string,
+    clippy::redundant_closure_for_method_calls,
+    clippy::cast_lossless,
+    clippy::needless_for_each,
+    clippy::semicolon_if_nothing_returned,
+    clippy::bool_to_int_with_if,
+    clippy::map_unwrap_or,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_imports,
+    clippy::match_same_arms,
+    clippy::default_trait_access,
+    clippy::assigning_clones,
+    clippy::option_option,
+    clippy::stable_sort_primitive,
+    clippy::large_stack_arrays,
+    clippy::case_sensitive_file_extension_comparisons
+)]
 
 use std::path::Path;
 
+mod bspline;
 mod check;
 mod core;
+mod eval;
 pub mod export;
 pub mod failure;
 pub mod flat;
@@ -24,6 +63,7 @@ pub mod stop;
 pub mod sweeps;
 pub mod trace;
 pub mod trim;
+mod vec;
 
 pub use check::CheckLevel;
 pub use check::CheckReport;
@@ -293,6 +333,23 @@ pub fn start() {
     core::start();
 }
 
+/// A scope a caller keeps open around each kernel call of this module (a profiler's span): given
+/// the call's name, it returns a value dropped when the call ends.
+pub type CallScope = fn(&'static str) -> Box<dyn std::any::Any>;
+
+static CALL_SCOPE: std::sync::OnceLock<CallScope> = std::sync::OnceLock::new();
+
+/// Names the scope opened around every kernel call from now on. The first call wins; later ones
+/// do nothing. Without one, a call opens no scope.
+pub fn set_call_scope(scope: CallScope) {
+    let _ = CALL_SCOPE.set(scope);
+}
+
+/// The caller's scope for the kernel call `call`, if one was named ([`set_call_scope`]).
+pub(crate) fn call_scope(call: &'static str) -> Option<Box<dyn std::any::Any>> {
+    CALL_SCOPE.get().map(|scope| scope(call))
+}
+
 /// Where failing calls leave their inputs for replay ([`core::dump`]); `None` turns that off.
 pub fn set_dump_dir(dir: Option<&Path>) {
     core::dump::set_dir(dir.map(Path::to_path_buf));
@@ -317,19 +374,19 @@ pub fn in_call() -> bool {
 }
 
 /// Every pooled kernel's profile (solidcore's `profile` feature), written as JSON Lines: the
-/// scopes and counted work of its calls so far (feature `solidcore-profile`).
+/// scopes and counted work of its calls so far (feature `profile`).
 ///
 /// # Errors
 ///
 /// Those of writing to `w`.
-#[cfg(feature = "solidcore-profile")]
+#[cfg(feature = "profile")]
 pub fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Result<()> {
     core::write_kernel_profiles(w)
 }
 
 /// [`crate::session::profiled`], re-exported so the applications can dump each
-/// solidcore-ops call's kernel profile (feature `solidcore-profile`).
-#[cfg(feature = "solidcore-profile")]
+/// solidcore-ops call's kernel profile (feature `profile`).
+#[cfg(feature = "profile")]
 pub use crate::session::profiled;
 
 /// A panic inside a solidcore call, which the call catches as it catches any
