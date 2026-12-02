@@ -1,24 +1,24 @@
 //! Attached gusset profiles: choose the support material, check both contact strips,
-//! and return the kernel's exact outline and extrusion levels. All coordinate
-//! calculations are in `crate::gusset`; this layer converts and sequences.
+//! and return the exact outline and extrusion levels. All coordinate calculations are in
+//! `crate::gusset`; this layer sequences them with the kernel's planar boolean.
 
+use cad_values::{Plane, Region2, Seg2, Vec3};
+use solidcraft_kernel::{BoolOp, planar_regions_boolean};
+
+use crate::frames_api::GussetFailure;
 use crate::gusset as geometry;
-use solidcore_convert as convert;
-use solidcore_record::{Plane, Region2, Seg2, Vec3};
-
-use solidcore_ops::error::status;
-use solidcore_ops::{BooleanOp, Error, Result};
 
 pub use crate::frame_data::{Dimensions, Placement, Prepared, SupportData, SupportFrames};
+pub use crate::gusset::{Error, Result};
 
 /// Exact support material with its captured placement.
-pub struct Support(geometry::Face);
+pub struct Support(SupportData);
 
 impl Support {
     /// Its frames, tolerance and material, field for field.
     #[must_use]
     pub fn data(&self) -> SupportData {
-        crate::convert::record_support(&self.0)
+        self.0.clone()
     }
 
     /// The support whose data is `data`: every support's own [`Support::data`] makes that
@@ -32,7 +32,7 @@ impl Support {
         if data.regions.is_empty() {
             return Err(refused("gusset support has no material"));
         }
-        Ok(Self(crate::convert::support_face(&data.frames, &data.regions)))
+        Ok(Self(data.clone()))
     }
 }
 
@@ -53,7 +53,7 @@ fn sound(frames: &SupportFrames) -> Result<()> {
 }
 
 fn refused(reason: &'static str) -> Error {
-    Error::Refused { operation: "frame_gusset", reason }
+    GussetFailure::Refused(reason.to_string())
 }
 
 /// Select the common source plane, refusing non-coplanar split faces.
@@ -62,7 +62,7 @@ fn refused(reason: &'static str) -> Error {
 /// The kernel's refusal when the candidate is not on the first face's plane.
 pub fn support_plane(first: Option<&Plane>, candidate: &Plane, size: f64, tolerance: f64) -> Result<Plane> {
     if let Some(first) = first {
-        geometry::same_plane(&convert::plane(first), &convert::plane(candidate), size, tolerance).map_err(status)?;
+        geometry::same_plane(first, candidate, size, tolerance)?;
         Ok(*first)
     } else {
         Ok(*candidate)
@@ -90,11 +90,10 @@ pub fn support(frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<Suppo
             if pieces.len() > 65536 {
                 return Err(refused("gusset support face has too many edge pieces"));
             }
-            let pieces = pieces.iter().map(convert::seg2).collect();
-            let lp = geometry::chain(pieces, frames.tolerance).map_err(status)?;
-            loops.push(geometry::counter_clockwise(lp).map_err(status)?);
+            let lp = geometry::chain(pieces.clone(), frames.tolerance)?;
+            loops.push(geometry::counter_clockwise(lp)?);
         }
-        let areas = loops.iter().map(geometry::loop_signed_area).collect::<solidcore::Result<Vec<_>>>().map_err(status)?;
+        let areas = loops.iter().map(geometry::loop_signed_area).collect::<Result<Vec<_>>>()?;
         let outer = areas
             .iter()
             .enumerate()
@@ -102,23 +101,23 @@ pub fn support(frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<Suppo
             .map(|(i, _)| i)
             .ok_or_else(|| refused("gusset support face has no boundary"))?;
         // `outer` came from this nonempty list, in exactly the same order as `loops`.
-        let material = Region2 { outer: convert::record_loop2(&loops.swap_remove(outer)), holes: Vec::new() };
-        let holes: Vec<_> = loops.iter().map(|outer| Region2 { outer: convert::record_loop2(outer), holes: Vec::new() }).collect();
+        let material = Region2 { outer: loops.swap_remove(outer), holes: Vec::new() };
+        let holes: Vec<_> = loops.into_iter().map(|outer| Region2 { outer, holes: Vec::new() }).collect();
         let material = if holes.is_empty() {
             vec![material]
         } else {
-            solidcore_ops::prism::planar_regions_boolean(&[material], &holes, BooleanOp::Subtract, frames.tolerance)?
+            planar_regions_boolean(&[material], &holes, BoolOp::Cut, frames.tolerance).map_err(GussetFailure::Kernel)?
         };
         regions = if regions.is_empty() {
             material
         } else {
-            solidcore_ops::prism::planar_regions_boolean(&regions, &material, BooleanOp::Union, frames.tolerance)?
+            planar_regions_boolean(&regions, &material, BoolOp::Union, frames.tolerance).map_err(GussetFailure::Kernel)?
         };
     }
     if regions.is_empty() {
         return Err(refused("gusset support has no material"));
     }
-    Ok(Support(crate::convert::support_face(frames, &regions)))
+    Ok(Support(SupportData { frames: *frames, regions }))
 }
 
 /// Construct the plate outline and prove both contact strips fit on their
@@ -129,32 +128,29 @@ pub fn support(frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<Suppo
 /// underlying planar Boolean's error. No document state is modified.
 pub fn prepare(supports: [&Support; 2], dimensions: Dimensions, placement: Placement) -> Result<Prepared> {
     let [a, b] = supports;
-    let (dimensions, placement) = (crate::convert::dimensions(&dimensions), crate::convert::placement(placement));
-    let plan = geometry::plan([&a.0, &b.0], dimensions, placement).map_err(status)?;
+    let plan = geometry::plan([&a.0, &b.0], dimensions, placement)?;
     for (support, contact) in [a, b].into_iter().zip(&plan.contacts) {
-        let strip = convert::record_region2(&contact.region);
-        let regions: Vec<_> = support.0.regions.iter().map(convert::record_region2).collect();
-        let left = solidcore_ops::prism::planar_regions_boolean(&[strip], &regions, BooleanOp::Subtract, support.0.tolerance)?;
-        let left: Vec<_> = left.iter().map(convert::region2).collect();
-        let uncovered = geometry::regions_area(&left).map_err(status)?;
+        let strip = std::slice::from_ref(&contact.region);
+        let left = planar_regions_boolean(strip, &support.0.regions, BoolOp::Cut, support.0.frames.tolerance).map_err(GussetFailure::Kernel)?;
+        let uncovered = geometry::regions_area(&left)?;
         if !uncovered.is_finite() || uncovered > contact.maximum_uncovered {
             return Err(refused("gusset contact must fit entirely on both selected faces; reduce the legs/thickness or change the joint offset"));
         }
     }
-    Ok(Prepared { plane: convert::record_plane(&plan.plane), profile: convert::record_region2(&plan.profile), start: plan.start, end: plan.end })
+    Ok(Prepared { plane: plan.plane, profile: plan.profile, start: plan.start, end: plan.end })
 }
 
 /// Return a saved support pick on the current exact plane, for an edit dialog.
 #[must_use]
 pub fn support_pick(plane: &Plane, at: Vec3) -> Vec3 {
-    convert::record_vec3(geometry::support_pick(&convert::plane(plane), convert::vec3(at)))
+    geometry::support_pick(plane, at)
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 

@@ -32,31 +32,31 @@
 //! The volume of a dome is `(2/3) A h` for any star-shaped outline, because the section at
 //! height `h sin s` is the outline scaled by `cos s` about `C`.
 
-use solidcore::curve::curve::p2::evaluate_continuity;
-use solidcore::curve::curve::{Curve, CurveKind};
-use solidcore::error::EntityRef;
-pub use solidcraft_kernel::{DomeRefusal, DomeShape};
-use solidcore::geom::extent1d::Extent1d;
-use solidcore::geom::geom_utility::p2::ContinuityType;
-use solidcore::geom::tol::ANG_TOL_DEG;
-use solidcore::geom::tol::USE_DEFAULT;
-use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::face_centroid;
-use solidcore::nurbs::b_spline_curve::BSplineCurve;
-use solidcore::nurbs::b_spline_curve_n_lib::TrimMode;
-use solidcore::nurbs::b_spline_surface::BSplineSurface;
-use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use solidcore::nurbs::math::{CPoint, NOW};
-use solidcore::query::api_queries::{edge_curve_copy, face_normal_at_edge};
-use solidcore::surface::surface::Surface;
-use solidcore::topology::brep::p2::ArenaNotifyState;
-use solidcore::topology::brep::p3::new_brep;
-use solidcore::topology::brep::p4::stitch_faces;
-use solidcore::topology::brep::p7::{FaceCurvesInput, make_face_with_curves};
-use solidcore::topology::face::p2 as face_p2;
-use solidcore::topology::loopuse;
-use solidcore::topology::{Brep, FaceId};
-use solidcore::{Result, SolidError};
+use crate::curve::curve::p2::evaluate_continuity;
+use crate::curve::curve::{Curve, CurveKind};
+use crate::error::EntityRef;
+pub use crate::error::dome::{DomeRefusal, DomeShape};
+use crate::geom::extent1d::Extent1d;
+use crate::geom::geom_utility::p2::ContinuityType;
+use crate::geom::tol::ANG_TOL_DEG;
+use crate::geom::tol::USE_DEFAULT;
+use crate::kernel::Kernel;
+use crate::mass::integrator::properties::face_centroid;
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::math::{CPoint, NOW};
+use crate::query::api_queries::{edge_curve_copy, face_normal_at_edge};
+use crate::surface::surface::Surface;
+use crate::topology::brep::p2::ArenaNotifyState;
+use crate::topology::brep::p3::new_brep;
+use crate::topology::brep::p4::stitch_faces;
+use crate::topology::brep::p7::{FaceCurvesInput, make_face_with_curves};
+use crate::topology::face::p2 as face_p2;
+use crate::topology::loopuse;
+use crate::topology::{Brep, FaceId};
+use crate::{Result, SolidError};
 
 const OP: &str = "topology::brep::dome";
 
@@ -249,7 +249,7 @@ fn outline(k: &mut Kernel, b: &mut Brep, f: FaceId, centre: [f64; 3], normal: [f
 }
 
 /// The radius of the one edge of the outline when it is a whole circle about `centre`.
-fn circle_about(edges: &[solidcore::topology::EdgeId], k: &Kernel, b: &Brep, centre: [f64; 3]) -> Result<Option<f64>> {
+fn circle_about(edges: &[crate::topology::EdgeId], k: &Kernel, b: &Brep, centre: [f64; 3]) -> Result<Option<f64>> {
     let [edge] = edges else {
         return Ok(None);
     };
@@ -423,7 +423,7 @@ fn binomial(n: usize, k: usize) -> f64 {
 
 /// The outward unit normal of the planar face `f`, as the body's own sense gives it.
 fn outward_normal(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<[f64; 3]> {
-    let e = *solidcore::topology::face::edges(b, f, None, false, None)?
+    let e = *crate::topology::face::edges(b, f, None, false, None)?
         .first()
         .ok_or_else(|| SolidError::invalid_input(OP, "a planar face with no edge"))?;
     let fu = face_p2::outer_faceuse(b, f)?.ok_or_else(|| SolidError::invalid_input(OP, "a face without its outer use"))?;
@@ -475,15 +475,15 @@ fn cap_surface(outline: &BSplineCurve, centre: [f64; 3], normal: [f64; 3], merid
     BSplineSurface::from_data(n, 2, degree, 2, r, 5, &rows, &knots, &MERIDIAN_KNOTS)
 }
 
-fn point_of(p: solidcore::geom::vector3d::Point3) -> [f64; 3] {
+fn point_of(p: crate::geom::vector3d::Point3) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
-fn point_of_vec(v: solidcore::geom::vector3d::Vec3) -> [f64; 3] {
+fn point_of_vec(v: crate::geom::vector3d::Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-fn distance(a: solidcore::geom::vector3d::Point3, b: solidcore::geom::vector3d::Point3) -> f64 {
+fn distance(a: crate::geom::vector3d::Point3, b: crate::geom::vector3d::Point3) -> f64 {
     let (a, b) = (point_of(a), point_of(b));
     dot(sub(a, b), sub(a, b)).sqrt()
 }

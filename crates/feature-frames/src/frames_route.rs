@@ -1,135 +1,177 @@
-//! The router's frame geometry ([`solidcraft_kernel_api::Frames`]): frame-stock paths, member
-//! trims and gusset plates, their values the record's (`crate::frame_data`).
+//! Frame geometry on the record's values (`crate::frame_data`): frame-stock paths, member
+//! trims and gusset plates. A piece, member or support comes in as its data and is checked
+//! again from it (`from_data`) before it is used.
+
+use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::KernelError;
 
 use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
-use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
-use crate::frames_api::{Frames, GussetFailure, MemberRefusal, PathFailure, RunOn, TrimRefusal, TrimTarget};
+use crate::frames_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
+use crate::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
 
-use solidcraft_kernel::KernelError;
-use solidcraft_kernel::backend::Solidcore;
+/// The most a stock member may lean from vertical and still have its section follow world up.
+pub const FRAME_VERTICAL_TOLERANCE: f64 = stock::VERTICAL_TOLERANCE;
 
-/// The most a stock member may lean from vertical and still have its section follow world up:
-/// the kernel's. This build holds solidcore only, so it is solidcore's.
-pub const FRAME_VERTICAL_TOLERANCE: f64 = <Solidcore as Frames>::VERTICAL_TOLERANCE;
+/// The farthest (mm) a member's end may move from its line's start.
+pub const FRAME_MAX_REACH: f64 = trim::MAX_REACH;
 
-/// The farthest (mm) a member's end may move from its line's start: solidcore's.
-pub const FRAME_MAX_REACH: f64 = <Solidcore as Frames>::MAX_REACH;
+/// A stock path's refusal, its kind and its words.
+fn refused(why: PathRefusal) -> PathFailure {
+    PathFailure::Refused { why, words: why.to_string() }
+}
+
+fn piece(data: &PieceData) -> Result<stock::Piece, PathFailure> {
+    stock::Piece::from_data(data).map_err(refused)
+}
+
+fn pieces(path: &[PieceData]) -> Result<Vec<stock::Piece>, PathFailure> {
+    path.iter().map(piece).collect()
+}
+
+fn made(p: Result<stock::Piece, PathRefusal>) -> Result<PieceData, PathFailure> {
+    p.map(|p| p.data()).map_err(refused)
+}
+
+fn member(data: &MemberData) -> Result<trim::Member, MemberRefusal> {
+    trim::Member::from_data(data)
+}
 
 /// One finite straight piece of stock from `a` to `b`.
 pub fn stock_line(a: Vec3, b: Vec3) -> Result<PieceData, PathFailure> {
-    Solidcore.stock_line(a, b)
+    made(stock::line(a, b))
 }
 
 /// One open spatial arc from `a` to `b` on the circle of `center`, unit `normal` and `radius`.
 pub fn stock_spatial_arc(a: Vec3, b: Vec3, center: Vec3, normal: Vec3, radius: f64) -> Result<PieceData, PathFailure> {
-    Solidcore.stock_spatial_arc(a, b, center, normal, radius)
+    made(stock::spatial_arc(a, b, center, normal, radius))
 }
 
 /// A sketch line or arc on `plane`, placed in world coordinates.
 pub fn stock_planar(plane: &Plane, segment: &Seg2) -> Result<PieceData, PathFailure> {
-    Solidcore.stock_planar(plane, segment)
+    made(stock::planar(plane, segment))
 }
 
 /// The line from `start` to `end` over its parameter `interval`.
 pub fn stock_retained_line(start: Vec3, end: Vec3, interval: [f64; 2]) -> Result<PieceData, PathFailure> {
-    Solidcore.stock_retained_line(start, end, interval)
+    made(stock::retained_line(start, end, interval))
 }
 
 /// The length of `piece` when it is a line; `None` for a bend.
-pub fn stock_line_length(piece: &PieceData) -> Result<Option<f64>, PathFailure> {
-    Solidcore.stock_line_length(piece)
+pub fn stock_line_length(piece_data: &PieceData) -> Result<Option<f64>, PathFailure> {
+    Ok(piece(piece_data)?.line_length())
 }
 
 /// `pieces` turned as needed to run along one open tangent chain in the order given; unchanged
 /// on a refusal.
-pub fn orient_stock(pieces: &mut [PieceData]) -> Result<(), PathFailure> {
-    Solidcore.orient_stock(pieces)
+pub fn orient_stock(path: &mut [PieceData]) -> Result<(), PathFailure> {
+    let mut oriented = pieces(path)?;
+    stock::orient(&mut oriented).map_err(refused)?;
+    for (d, p) in path.iter_mut().zip(oriented) {
+        *d = p.data();
+    }
+    Ok(())
 }
 
 /// A section's axes for a member along `direction`, y as near world up as it can be, turned by
 /// `turn` about the path.
 pub fn member_axes(direction: Vec3, turn: f64) -> Result<Option<(Vec3, Vec3)>, PathFailure> {
-    Solidcore.member_axes(direction, turn)
+    Ok(stock::member_axes(direction, turn))
 }
 
 /// The section plane at the start of `first`, anchored at `at` and turned by `turn`.
 pub fn stock_section_plane(first: &PieceData, at: Vec2, turn: f64) -> Result<Plane, PathFailure> {
-    Solidcore.stock_section_plane(first, at, turn)
+    stock::section_plane(&piece(first)?, at, turn).map_err(refused)
 }
 
 /// The section planes at both ends of `path`, using the sweep's transported frame.
 pub fn stock_terminal_planes(path: &[PieceData], at: Vec2, turn: f64) -> Result<[Plane; 2], PathFailure> {
-    Solidcore.stock_terminal_planes(path, at, turn)
+    stock::terminal_planes(&pieces(path)?, at, turn).map_err(refused)
 }
 
 /// Whether `region`, anchored at `at` and turned by `turn`, clears every bend of `path`.
 pub fn check_bend_clearance(path: &[PieceData], region: &Region2, at: Vec2, turn: f64) -> Result<(), PathFailure> {
-    Solidcore.check_bend_clearance(path, region, at, turn)
+    stock::check_bend_clearance(&pieces(path)?, region, at, turn).map_err(refused)
 }
 
 /// The member along the line from `start` to `end`, its section in `section` with the box
 /// `lo`..`hi`.
 pub fn member_along(section: &Plane, start: Vec3, end: Vec3, lo: Vec2, hi: Vec2) -> Result<MemberData, MemberRefusal> {
-    Solidcore.member_along(section, start, end, lo, hi)
+    trim::Member::along(section, start, end, lo, hi).map(|m| m.data())
 }
 
 /// The middle line of `member` and where its `ends` cross it.
-pub fn member_axis(member: &MemberData, ends: &[Option<Plane>; 2]) -> Result<Axis, MemberRefusal> {
-    Solidcore.member_axis(member, ends)
+pub fn member_axis(m: &MemberData, ends: &[Option<Plane>; 2]) -> Result<Axis, MemberRefusal> {
+    trim::axis(&member(m)?, ends)
 }
 
 /// The range `member`'s section is extruded over for its `ends`, and which ends are cut at a
 /// slant.
-pub fn member_extent(member: &MemberData, ends: &[Option<Plane>; 2]) -> Result<Extent, MemberRefusal> {
-    Solidcore.member_extent(member, ends)
+pub fn member_extent(m: &MemberData, ends: &[Option<Plane>; 2]) -> Result<Extent, MemberRefusal> {
+    trim::extent(&member(m)?, ends)
 }
 
 /// Where the ends of `member` are cut after trimming it to `targets`.
-pub fn trim_member(
-    member: &MemberData,
-    ends: &[Option<Plane>; 2],
-    end: End,
-    targets: &[TrimTarget<'_>],
-    gap: f64,
-) -> Result<[Option<Cut>; 2], TrimRefusal> {
-    Solidcore.trim_member(member, ends, end, targets, gap)
+pub fn trim_member(m: &MemberData, ends: &[Option<Plane>; 2], end: End, targets: &[TrimTarget<'_>], gap: f64) -> Result<[Option<Cut>; 2], TrimRefusal> {
+    let refused = |target: Option<usize>| move |why| TrimRefusal::Member { target, why };
+    let trimmed = member(m).map_err(refused(None))?;
+    // The target members checked first, each refusal naming its target as the trim's would.
+    let mut members = Vec::with_capacity(targets.len());
+    for (k, t) in targets.iter().enumerate() {
+        members.push(match t {
+            TrimTarget::Member { member: data, .. } => Some(member(data).map_err(refused(Some(k)))?),
+            TrimTarget::Plane(_) | TrimTarget::Point(_) | TrimTarget::Line { .. } => None,
+        });
+    }
+    let mut checked = Vec::with_capacity(targets.len());
+    for (k, (t, m)) in targets.iter().zip(&members).enumerate() {
+        checked.push(match (t, m) {
+            (TrimTarget::Member { ends, side, .. }, Some(member)) => trim::Target::Member { member, ends, side: *side },
+            (TrimTarget::Plane(plane), _) => trim::Target::Plane(plane),
+            (TrimTarget::Point(at), _) => trim::Target::Point(*at),
+            (TrimTarget::Line { at, along }, _) => trim::Target::Line { at: *at, along: *along },
+            // Every member target was checked above, in order.
+            (TrimTarget::Member { .. }, None) => return Err(refused(Some(k))(MemberRefusal::Degenerate)),
+        });
+    }
+    trim::trim(&trimmed, ends, end, &checked, gap)
 }
 
 /// The end of `member` run on past a body whose box runs `lo` to `hi`, to be coped to it.
-pub fn member_run_on(member: &MemberData, ends: &[Option<Plane>; 2], end: End, lo: Vec3, hi: Vec3, inside: Vec2) -> Result<RunOn, MemberRefusal> {
-    Solidcore.member_run_on(member, ends, end, lo, hi, inside)
+pub fn member_run_on(m: &MemberData, ends: &[Option<Plane>; 2], end: End, lo: Vec3, hi: Vec3, inside: Vec2) -> Result<RunOn, MemberRefusal> {
+    trim::run_on(&member(m)?, ends, end, lo, hi, inside)
 }
 
 /// How far to move copies of a coping target to stand `gap` off its flat faces.
 pub fn cope_gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
-    Solidcore.cope_gap_moves(normals, gap)
+    trim::gap_moves(normals, gap)
 }
 
 /// The plane a gusset support's faces share.
 pub fn gusset_support_plane(first: Option<&Plane>, candidate: &Plane, size: f64, tolerance: f64) -> Result<Plane, GussetFailure<KernelError>> {
-    Solidcore.gusset_support_plane(first, candidate, size, tolerance)
+    gusset::support_plane(first, candidate, size, tolerance)
 }
 
 /// A gusset support's material from its faces' trimmed loops.
 pub fn gusset_support(frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<SupportData, GussetFailure<KernelError>> {
-    Solidcore.gusset_support(frames, faces)
+    gusset::support(frames, faces).map(|s| s.data())
 }
 
 /// The gusset plate between `supports`.
-pub fn gusset_prepare(supports: [&SupportData; 2], dimensions: Dimensions, placement: Placement) -> Result<Prepared, GussetFailure<KernelError>> {
-    Solidcore.gusset_prepare(supports, dimensions, placement)
+pub fn gusset_prepare([a, b]: [&SupportData; 2], dimensions: Dimensions, placement: Placement) -> Result<Prepared, GussetFailure<KernelError>> {
+    let a = gusset::Support::from_data(a)?;
+    let b = gusset::Support::from_data(b)?;
+    gusset::prepare([&a, &b], dimensions, placement)
 }
 
 /// A saved support pick `at` put back on `plane`.
 pub fn gusset_support_pick(plane: &Plane, at: Vec3) -> Vec3 {
-    Solidcore.gusset_support_pick(plane, at)
+    gusset::support_pick(plane, at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::{frame_member as stock, frame_trim as trim};
-    use crate::frames_api::PathRefusal;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)

@@ -23,10 +23,12 @@
 //!
 //! Deviations: no upstream counterpart.
 
-use solidcore::error::{Result, SolidError};
-use solidcore::geom::vector3d::sqrt;
-use solidcore::math::Vec3;
-use solidcore::math::det;
+use cad_values::Vec3;
+use solidcraft_math::prelude::*;
+
+pub use crate::tube_cope_api::{CopeRefusal as Refusal, TemplateRefusal};
+pub use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
+use crate::{Refused, Result};
 
 const OP: &str = "query::tube_cope";
 
@@ -39,62 +41,24 @@ const CLEAR: f64 = 1e-5;
 /// Fewest template segments, however loose the tolerance.
 const MIN_SEGMENTS: f64 = 16.0;
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::invalid_input(OP, reason)
+fn invalid(reason: &'static str) -> Refused {
+    Refused { operation: OP, reason }
 }
 
-/// A tube's straight end: the original path endpoint, the unit direction into the stock, the
-/// section's unit `x` and `y` there (`y = axis × x`), and the straight length from the endpoint.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Terminal {
-    /// The original path endpoint.
-    pub origin: Vec3,
-    /// Unit direction from the endpoint into the stock.
-    pub axis: Vec3,
-    /// The section's unit x.
-    pub x: Vec3,
-    /// The section's unit y, `axis × x`.
-    pub y: Vec3,
-    /// The straight length from the endpoint (mm).
-    pub length: f64,
+/// The square root of `x`, zero for an `x` not above zero: a cosine a rounding past 1 gives a
+/// sine of zero.
+fn sqrt(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else { x.sqrt() }
 }
 
-/// A mate's outside cylinder: its start, the unit direction from it, radius and length, and how
-/// far the mate's own copes reach in from its start and its end (0 where an end is not coped).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Mate {
-    /// The cylinder's start, on its axis.
-    pub origin: Vec3,
-    /// Unit direction from the start.
-    pub axis: Vec3,
-    /// Outside radius (mm).
-    pub radius: f64,
-    /// Length (mm).
-    pub length: f64,
-    /// How far the mate's copes reach in from its start (mm).
-    pub coped_start: f64,
-    /// How far the mate's copes reach in from its end (mm).
-    pub coped_end: f64,
+/// `v` at unit length.
+fn unitize(v: Vec3) -> Result<Vec3> {
+    v.unitized().ok_or(Refused { operation: "geom::vector3d::Vec3::unitize", reason: "zero-length vector" })
 }
 
-/// An axis-aligned box.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Box3 {
-    /// The smallest corner.
-    pub min: Vec3,
-    /// The largest corner.
-    pub max: Vec3,
-}
-
-impl Box3 {
-    fn meets(&self, o: &Box3) -> bool {
-        self.min.x <= o.max.x
-            && o.min.x <= self.max.x
-            && self.min.y <= o.max.y
-            && o.min.y <= self.max.y
-            && self.min.z <= o.max.z
-            && o.min.z <= self.max.z
-    }
+/// Whether two boxes meet, touching counted.
+fn meets(a: &Box3, o: &Box3) -> bool {
+    a.min.x <= o.max.x && o.min.x <= a.max.x && a.min.y <= o.max.y && o.min.y <= a.max.y && a.min.z <= o.max.z && o.min.z <= a.max.z
 }
 
 fn padded(min: Vec3, max: Vec3, pad: f64) -> Box3 {
@@ -132,7 +96,7 @@ fn unit(v: Vec3) -> bool {
 /// unit length, but the cut's formulas assume unit axes, and near [`MIN_SINE`] the sine taken from
 /// `1 - cosine^2` magnifies that error.
 fn unit_axes(t: &Terminal) -> Result<Terminal> {
-    Ok(Terminal { axis: t.axis.unitize()?, x: t.x.unitize()?, y: t.y.unitize()?, ..*t })
+    Ok(Terminal { axis: unitize(t.axis)?, x: unitize(t.x)?, y: unitize(t.y)?, ..*t })
 }
 
 trait Finite {
@@ -188,47 +152,6 @@ pub fn terminal_at(origin: Vec3, x: Vec3, y: Vec3, length: f64, at_end: bool) ->
     if terminal_ok(&t) { Ok(t) } else { Err(invalid("the section plane at a tube's end is not orthonormal or its length is out of range")) }
 }
 
-/// Why a mate cannot cut a tube's end.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Refusal {
-    /// The mate's axis passes this far (mm) from the endpoint.
-    OffAxis {
-        /// The distance from the endpoint to the mate's axis (mm).
-        distance: f64,
-    },
-    /// The mate is smaller than the tube.
-    Smaller {
-        /// The mate's outside diameter (mm).
-        mate_diameter: f64,
-        /// The tube's outside diameter (mm).
-        tube_diameter: f64,
-    },
-    /// The mate runs almost parallel to the tube.
-    Parallel {
-        /// The joint's sine.
-        sine: f64,
-    },
-    /// The cut may reach the tube's other end or its next bend.
-    PastTerminal,
-    /// The cut may meet one of the mate's end caps.
-    MateEnd,
-    /// The joint reaches one of the mate's own copes.
-    MateCope,
-    /// The mate's cylinder may also meet a bend or another portion of the tube.
-    MeetsOther,
-}
-
-/// A mate fitted to a tube's end: its cylinder start moved onto the line through the endpoint
-/// square to its axis (removing only sketch roundoff), and how far into the tube the cut can
-/// reach, over every point of the tube's section.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fit {
-    /// The cylinder's start, snapped so its axis passes through the endpoint.
-    pub origin: Vec3,
-    /// How far from the endpoint into the tube the cut can reach (mm).
-    pub depth: f64,
-}
-
 /// Fit mate `m` to end `t` of a tube of outside radius `radius`, whose other swept pieces lie in
 /// the boxes `others`. A mate the cut cannot use is answered as a [`Refusal`].
 ///
@@ -245,7 +168,7 @@ pub fn fit(t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<core:
         return Err(invalid("a tube end, mate cylinder or tube radius is out of range"));
     }
     let t = &unit_axes(t)?;
-    let axis = m.axis.unitize()?;
+    let axis = unitize(m.axis)?;
     let q = t.origin - m.origin;
     let along = q.dot(axis);
     let distance = (q - axis * along).length();
@@ -274,49 +197,10 @@ pub fn fit(t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<core:
         return Ok(Err(Refusal::MateCope));
     }
     let tool = line_box(origin, origin + axis * m.length, m.radius);
-    if others.iter().any(|b| b.meets(&tool)) {
+    if others.iter().any(|b| meets(b, &tool)) {
         return Ok(Err(Refusal::MeetsOther));
     }
     Ok(Ok(Fit { origin, depth }))
-}
-
-/// A cope unwrapped onto a tube's outside.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Template {
-    /// `[arc length on the outside from the seam, station into the stock]`, both mm, from the
-    /// seam once round to the seam again (both seam copies).
-    pub points: Vec<[f64; 2]>,
-    /// The unit radial direction of the seam.
-    pub seam_direction: Vec3,
-    /// The tube's outside circumference (mm).
-    pub circumference: f64,
-    /// The tube's outside diameter (mm).
-    pub outer_diameter: f64,
-}
-
-/// Why a cope cannot be unwrapped.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TemplateRefusal {
-    /// The sampling bound needs more than the allowed segments.
-    TooManySegments,
-    /// A station left the cut's retained depth: the record does not describe this cut.
-    OutsideDepth,
-    /// The caller stopped it.
-    Cancelled,
-}
-
-/// A retained cope: the tube's end and outside radius, its mates (each a unit axis and outside
-/// radius, every axis through the endpoint) and how far the cut reaches into the tube.
-#[derive(Clone, Copy, Debug)]
-pub struct Cope<'a> {
-    /// The coped end.
-    pub end: &'a Terminal,
-    /// The tube's outside radius (mm).
-    pub radius: f64,
-    /// Each mate's unit axis and outside radius.
-    pub mates: &'a [(Vec3, f64)],
-    /// How far the cut reaches into the tube from the endpoint (mm).
-    pub depth: f64,
 }
 
 /// `cope` unwrapped from `seam` (radians from the end's `x`, right-handed about its axis) with at
@@ -358,7 +242,7 @@ pub fn template(
         if !unit(axis) {
             return Err(invalid("a cope template's mate is not a unit axis at least the tube's size, off parallel"));
         }
-        let cosine = t.axis.dot(axis.unitize()?).clamp(-1.0, 1.0);
+        let cosine = t.axis.dot(unitize(axis)?).clamp(-1.0, 1.0);
         let sine = sqrt(1.0 - cosine * cosine);
         if !r.is_finite() || sine < MIN_SINE || r < radius {
             return Err(invalid("a cope template's mate is not a unit axis at least the tube's size, off parallel"));
@@ -378,10 +262,10 @@ pub fn template(
             return Ok(Err(TemplateRefusal::Cancelled));
         }
         let theta = seam + TAU * (if i == n { 0.0 } else { i as f64 / n as f64 });
-        let radial = (t.x * det::cos(theta) + t.y * det::sin(theta)) * radius;
+        let radial = (t.x * theta.cos() + t.y * theta.sin()) * radius;
         let mut station = 0.0_f64;
         for &(axis, r) in mates {
-            let axis = axis.unitize()?;
+            let axis = unitize(axis)?;
             let cosine = t.axis.dot(axis);
             let a = 1.0 - cosine * cosine;
             let w = radial.dot(axis);
@@ -395,7 +279,7 @@ pub fn template(
     }
     Ok(Ok(Template {
         points,
-        seam_direction: t.x * det::cos(seam) + t.y * det::sin(seam),
+        seam_direction: t.x * seam.cos() + t.y * seam.sin(),
         circumference: TAU * radius,
         outer_diameter: 2.0 * radius,
     }))
@@ -474,7 +358,7 @@ mod tests {
         assert_eq!(t.points.len(), 2515);
         for (i, p) in t.points.iter().enumerate() {
             let theta = core::f64::consts::TAU * (i % 2514) as f64 / 2514.0;
-            assert!((p[1] - 20.0 * det::cos(theta).abs()).abs() < 1e-9, "{i}: {p:?}");
+            assert!((p[1] - 20.0 * theta.cos().abs()).abs() < 1e-9, "{i}: {p:?}");
         }
         assert!((t.circumference - 40.0 * core::f64::consts::PI).abs() < 1e-12);
         assert_eq!(t.seam_direction, Y);

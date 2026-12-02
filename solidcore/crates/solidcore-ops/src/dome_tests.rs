@@ -15,11 +15,11 @@ use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_bounding_box;
 
-use crate::ops::dome::dome;
-use solidcore_ops::boolean::boolean;
-use solidcore_ops::session;
-use solidcore_ops::sweep::{Curve, DraftCorner, extrude};
-use solidcore_ops::{Body, BooleanOp, Error, Order, make_box, make_cylinder};
+use crate::dome::dome;
+use crate::boolean::boolean;
+use crate::session;
+use crate::sweep::{Curve, DraftCorner, extrude};
+use crate::{Body, BooleanOp, Error, Order, make_box, make_cylinder};
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
