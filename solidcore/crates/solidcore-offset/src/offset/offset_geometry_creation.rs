@@ -811,6 +811,13 @@ pub trait OffsetExecutive<O> {
         let _ = face;
         false
     }
+    /// Not upstream: the two rails (original edges) of collapsed face `face` where it is a
+    /// plane strip whose inset is empty between them (`eliminated_strip`); `None` for any
+    /// other face, whose rails are its tangent edges.
+    fn strip_rails(&self, face: O) -> Option<[O; 2]> {
+        let _ = face;
+        None
+    }
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
     /// one is (`m_vEUToEU` is a many-to-many `SmRelation`; none or several give `None`).
     fn offset_edgeuse(&self, original: O) -> Option<O>;
@@ -6249,6 +6256,27 @@ impl OffsetGeometryCreation {
         Ok(())
     }
 
+    /// Not upstream: whether original edge use `edgeuse`, on a collapsed face, is one of
+    /// the face's rails, the edges its neighbours' offsets are mated across: a recorded
+    /// rail of a plane strip ([`OffsetExecutive::strip_rails`]), else a tangent edge.
+    fn collapsed_rail<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edgeuse: O,
+        tan_tol_deg: f64,
+    ) -> Result<bool> {
+        if let Some(rails) = brep
+            .edgeuse_face(edgeuse)?
+            .and_then(|f| executive.strip_rails(f))
+        {
+            return Ok(brep
+                .edgeuse_edge(edgeuse)?
+                .is_some_and(|e| rails.contains(&e)));
+        }
+        brep.edgeuse_is_tangent_sector(k, edgeuse, tan_tol_deg)
+    }
+
     /// Not upstream (WR-346, `SmOffsetExecutive::GetEdgeuseAcrossCollapsedFace`): the
     /// original edge use beyond a collapsed face, seen from its edge use `edgeuse`.
     /// Across a rail (a tangent edge of a four-sided round) it is the radial of the
@@ -6280,7 +6308,7 @@ impl OffsetGeometryCreation {
             _ => return Ok(None),
         }
         let tan_tol_deg = self.tangency_tol_degrees();
-        let next = if brep.edgeuse_is_tangent_sector(k, edgeuse, tan_tol_deg)? {
+        let next = if Self::collapsed_rail(k, brep, executive, edgeuse, tan_tol_deg)? {
             // a four-sided loop (bounded walk: a fifth step means more sides)
             let mut sides = 1;
             let mut cur = brep
@@ -6312,7 +6340,7 @@ impl OffsetGeometryCreation {
                     if steps > MAX_COLLAPSED_ROUND_SIDES {
                         return Ok(None);
                     }
-                    if brep.edgeuse_is_tangent_sector(k, cur, tan_tol_deg)? {
+                    if Self::collapsed_rail(k, brep, executive, cur, tan_tol_deg)? {
                         let beyond = match brep.edgeuse_radial(cur)? {
                             Some(r) if r != cur => brep.edgeuse_face(r)?,
                             _ => None,

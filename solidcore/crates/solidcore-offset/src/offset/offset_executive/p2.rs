@@ -1877,14 +1877,8 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if !eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? || marked.contains(&edgeuse)
+                    if !self.is_collapsed_rail(kernel, original, radial)?
+                        || marked.contains(&edgeuse)
                     {
                         continue;
                     }
@@ -2068,14 +2062,7 @@ impl OffsetExecutive {
                     let Some(collapsed) = self.radial_collapsed_face(original, radial)? else {
                         continue;
                     };
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        radial,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    if self.is_collapsed_rail(kernel, original, radial)? {
                         continue;
                     }
                     if !self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)? {
@@ -2766,6 +2753,29 @@ impl OffsetExecutive {
         // Not upstream: the margin this face's surface is extended by, from its edges'
         // sector angles and the offset (upstream extends by five offsets).
         self.record_extension_reach(kernel, original, id, faceuse)?;
+        // Not upstream (solidcraft#17130): a plane strip between two plane faces (a chamfer)
+        // whose inset is empty between its rails gets no offset face either: the faces
+        // beside it are mated across it, as across a collapsed round below
+        if extended
+            && self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() != OffsetOperation::LocalOperation
+        {
+            let unmoved = self.shell_faces().to_vec();
+            if let Some(rails) = super::eliminated_strip::rails(
+                kernel,
+                original,
+                id,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+                &unmoved,
+            )? {
+                self.collapsed_faces.push(id);
+                self.eliminated_strips.insert(id, rails);
+                return Ok(());
+            }
+        }
         let (mut surface, ssi) = if self.local_faces.is_empty() {
             let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
                 self.offset_distance(),
