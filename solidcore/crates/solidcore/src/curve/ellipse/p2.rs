@@ -70,6 +70,11 @@
 //!   STEP interval restored, so the temporary full-circle domain does not leak.
 //!   An open arc's (WR-719, the fork's cbeb14b) end angles are its ends' own polar angles rather than
 //!   `STEPInversion`'s, whose seam rule turns an end just short of 360 into 0.
+//!   A NURB end angle keeps the STEP interval's end where the two are one point to the
+//!   scaled zero of the end point's coordinates (`SM_EFF_ZERO * (1 + |p|)`), as well as
+//!   where they are within upstream's 1e-9 degrees (#18461): a measured angle is off by the
+//!   rounding of the point's coordinates over the radius, which grows with the distance
+//!   from the origin, so a small arc far from it lost its own interval to rounding.
 //!   [`PolarConversion::angle_param_to_nurb_param`] takes the span's end weights and
 //!   maps the standard-form root to the span's own parameter, exact for a span whose
 //!   end weights differ (an arc split off a longer arc away from its middle); upstream
@@ -2557,6 +2562,21 @@ impl Ellipse {
     }
 }
 
+/// Not upstream (#18461): whether the angles `a_deg` and `b_deg` of `e` are one point to the
+/// scaled zero of coordinates as large as `scale`, `SM_EFF_ZERO * (1 + scale)`: the chord
+/// between them, at most the larger radius times the angle between them, is within it. An
+/// angle measured from a point is off by the rounding of its coordinates over the radius, so
+/// a small ellipse far from the origin cannot tell such angles apart. The angles are never
+/// more than `SM_EFF_ZERO_DEG` apart, the angle within which the table set-up takes a knot's
+/// angle as an interval end: an ellipse no larger than the zero has every angle at one point.
+#[must_use]
+pub(crate) fn same_point_angles(e: &Ellipse, a_deg: f64, b_deg: f64, scale: f64) -> bool {
+    // (a radius may be signed)
+    let radius = max2(e.radius_x.abs(), e.radius_y.abs());
+    let apart_deg = (a_deg - b_deg).abs();
+    apart_deg <= EFF_ZERO_DEG && radius * (apart_deg * PI / 180.0) <= EFF_ZERO * (1.0 + scale)
+}
+
 /// `SmPolarConversion::SetUpPolarConversion(cpQuadCircle, .., ..)` of `pc` for the
 /// ellipse `e`: the ellipse's own table (taken out for the call), or the table of a
 /// surface of revolution that owns the circle
@@ -2712,14 +2732,18 @@ pub(crate) fn set_up_polar_conversion(
                 this_mid = next_mid;
             }
 
-            // watch out for tolerance creep
-            let low_change_deg = lowest_deg - anal_ivl.min();
-            if low_change_deg < EFF_ZERO * 1000.0 && low_change_deg > -EFF_ZERO * 1000.0 {
+            // watch out for tolerance creep: a measured end that is the STEP end to rounding
+            // keeps the STEP end, by its angle (upstream) or, not upstream (#18461), where the
+            // two are one point to the scaled zero of the measured point's coordinates
+            let same_end = |measured_deg: f64, step_deg: f64, pnt: Point3| {
+                let change_deg = measured_deg - step_deg;
+                (change_deg < EFF_ZERO * 1000.0 && change_deg > -EFF_ZERO * 1000.0)
+                    || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+            };
+            if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
             }
-
-            let high_change_deg = highest_deg - anal_ivl.max();
-            if high_change_deg < EFF_ZERO * 1000.00 && high_change_deg > -EFF_ZERO * 1000.0 {
+            if same_end(highest_deg, anal_ivl.max(), pnt2) {
                 highest_deg = anal_ivl.max();
             }
 

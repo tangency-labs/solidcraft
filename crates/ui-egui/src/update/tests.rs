@@ -210,6 +210,16 @@ fn release() -> Release {
 }
 
 #[test]
+fn a_lone_exe_falls_back_to_the_raw_exe_when_a_release_has_no_portable_zip() {
+    let mut r = release();
+    r.assets.retain(|a| !a.name.ends_with("-portable.zip"));
+    let name = |arch: &str| r.asset_for(&InstallKind::WindowsExe, arch).map(|a| a.name.clone());
+    assert_eq!(name("x86_64").as_deref(), Some("SolidCraft-0.10.0-windows-x64.exe"));
+    // Only x64 ever had the raw .exe.
+    assert_eq!(name("aarch64"), None);
+}
+
+#[test]
 fn each_installation_gets_its_own_file() {
     let r = release();
     let name = |k: InstallKind, arch: &str| r.asset_for(&k, arch).map(|a| a.name.clone());
@@ -222,7 +232,8 @@ fn each_installation_gets_its_own_file() {
     assert_eq!(name(InstallKind::WindowsMsi, "aarch64").as_deref(), Some("solidcraft-windows-arm64.msi"));
     assert_eq!(name(InstallKind::WindowsMsi, "x86").as_deref(), Some("solidcraft-windows-x86.msi"));
     assert_eq!(name(InstallKind::WindowsPortable, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
-    assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("SolidCraft-0.10.0-windows-x64.exe"));
+    // The lone .exe updates from the portable zip (the same app, compressed).
+    assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
     assert_eq!(name(InstallKind::WindowsExe, "aarch64").as_deref(), Some("solidcraft-windows-arm64-portable.zip"));
     assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-universal.dmg"));
     assert_eq!(name(InstallKind::Other, "x86_64"), None);
@@ -313,6 +324,62 @@ fn every_launch_checks_and_the_open_app_checks_daily() {
     assert!(!m.due(now + 60.0, false));
     assert!(m.due(now + RETRY_AFTER_FAILURE_S, false));
     assert!(m.due(now + 60.0, true));
+}
+
+#[test]
+fn the_policy_interval_sets_the_hours_between_automatic_checks() {
+    let now = 1_800_000_000.0;
+    // Unset, and every value outside 1 to 168, is today's day.
+    assert_eq!(check_interval_s(None), CHECK_INTERVAL_S);
+    assert_eq!(check_interval_s(Some(24)), CHECK_INTERVAL_S);
+    for bad in [0, 169, u32::MAX] {
+        assert_eq!(check_interval_s(Some(bad)), CHECK_INTERVAL_S, "{bad}");
+    }
+    assert_eq!(check_interval_s(Some(1)), 3600.0);
+    assert_eq!(check_interval_s(Some(168)), 168.0 * 3600.0);
+    // A policy of 6 hours: the next check is six hours after a success, the start still checks.
+    let six = check_interval_s(Some(6));
+    let mut m = Memo::default();
+    m.checked_every(now, &Ok(release()), six);
+    assert_eq!(m.next_check, now + 6.0 * 3600.0);
+    assert!(!m.due_every(now + 5.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 6.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 60.0, true, six), "the check at start stays");
+    // Unset: exactly the day that checked() and due() always used.
+    let mut unset = Memo::default();
+    unset.checked_every(now, &Ok(release()), check_interval_s(None));
+    let mut plain = Memo::default();
+    plain.checked(now, &Ok(release()));
+    assert_eq!(unset.next_check, plain.next_check);
+    assert!(!unset.due_every(now + CHECK_INTERVAL_S - 1.0, false, check_interval_s(None)));
+    assert!(unset.due_every(now + CHECK_INTERVAL_S, false, check_interval_s(None)));
+    // A failure retries after an hour and a rate limit waits as GitHub says, whatever the interval.
+    let week = check_interval_s(Some(168));
+    m.checked_every(now, &Err(FetchError::Failed("offline".into())), week);
+    assert_eq!(m.next_check, now + RETRY_AFTER_FAILURE_S);
+    m.checked_every(now, &Err(FetchError::RateLimited { retry_after_s: 1800 }), week);
+    assert_eq!(m.next_check, now + 1800.0);
+    assert!(!m.due_every(now + 1700.0, true, week), "the rate limit holds at launch");
+    // A next check further off than the interval (an earlier run's day, then a policy of 2 hours) is due.
+    let mut old = Memo { next_check: now + CHECK_INTERVAL_S, ..Memo::default() };
+    assert!(old.due_every(now, false, check_interval_s(Some(2))));
+    old.next_check = now + 3600.0;
+    assert!(!old.due_every(now, false, check_interval_s(Some(2))));
+}
+
+#[test]
+fn the_policy_interval_reaches_the_scheduler_in_the_app() {
+    let dir = scratch();
+    let (feed, _version) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateCheckInterval": 6}"#);
+    h.app.updater.feed = Some(feed);
+    let now = unix_now();
+    h.frame();
+    assert_eq!(h.app.updater.status, Status::Checking, "the launch checks at once");
+    wait_for_check(&mut h);
+    let next = h.app.preferences.update.next_check;
+    assert!(next > now + 6.0 * 3600.0 - 60.0 && next < now + 6.0 * 3600.0 + 600.0, "six hours later, not a day");
 }
 
 #[test]
@@ -937,6 +1004,20 @@ fn release_notes_read_as_markdown() {
         ))
     );
     assert_eq!(b.get(5), Some(&Block::Paragraph(vec![Span::Text("See https://example.com/x.".into())])));
+    assert_eq!(
+        parse_markdown("<details>\n<summary>Install</summary>\n\nText\n\n</details>"),
+        vec![Block::Heading(vec![Span::Text("Install".into())]), Block::Paragraph(vec![Span::Text("Text".into())])]
+    );
+    assert_eq!(
+        parse_markdown("Before\n<details>\n<summary> **Install** </summary>  \n- Text\n</details>\n## Changes\nAfter"),
+        vec![
+            Block::Paragraph(vec![Span::Text("Before".into())]),
+            Block::Heading(vec![Span::Strong("Install".into())]),
+            Block::Item(0, vec![Span::Text("Text".into())]),
+            Block::Heading(vec![Span::Text("Changes".into())]),
+            Block::Paragraph(vec![Span::Text("After".into())]),
+        ]
+    );
     // Unclosed markers and odd input show as written, without panicking.
     for s in ["**open", "`tick", "[a](b", "[a]", "#", "- ", "é**", "https://github.com/", "**[x](y)**"] {
         let _ = parse_markdown(s);
@@ -1443,4 +1524,122 @@ fn graphics_restart_without_a_native_host_never_closes_the_app() {
     assert!(!h.app.quit_requested && h.app.docs.quitting.is_none());
     assert!(take_launch(&mut h.app).is_none());
     assert!(!take_graphics_restart(&mut h.app));
+}
+
+const FEED: &str = "https://updates.example.org/solidcraft/latest.json";
+
+/// The least a feed has to say: a tag, the checksum list and one package, on the organization's server.
+fn feed_json(with_sums: bool) -> Vec<u8> {
+    let mut assets = vec![
+        json!({"name": "solidcraft-linux-x86_64.AppImage", "browser_download_url": "https://updates.example.org/solidcraft/1.2.3/solidcraft-linux-x86_64.AppImage", "size": 3}),
+    ];
+    if with_sums {
+        assets.push(json!({"name": "SHA256SUMS.txt", "browser_download_url": "https://updates.example.org/solidcraft/1.2.3/SHA256SUMS.txt"}));
+    }
+    json!({"tag_name": "v1.2.3", "prerelease": false, "draft": false, "assets": assets}).to_string().into_bytes()
+}
+
+/// A network that records what it was asked and answers `feed` at [`FEED`] and `github` at GitHub.
+fn fetcher(feed: Result<Vec<u8>, FetchError>, github: Vec<u8>, asked: Arc<std::sync::Mutex<Vec<String>>>) -> HttpGet {
+    Arc::new(move |url: &str| {
+        asked.lock().unwrap().push(url.to_string());
+        match url {
+            FEED => feed.clone(),
+            LATEST_API => Ok(github.clone()),
+            other => Err(FetchError::Failed(format!("unexpected {other}"))),
+        }
+    })
+}
+
+#[test]
+fn a_feed_answers_with_the_least_github_does_and_its_packages_may_live_on_its_own_server() {
+    let r = Release::parse_feed(&feed_json(true)).unwrap();
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v1.2.3", "1.2.3", 2));
+    assert!(r.assets.iter().all(|a| a.url.starts_with("https://updates.example.org/")));
+    assert_eq!(r.page, RELEASES_PAGE, "no page given: the releases page");
+    // GitHub's own parser still takes only GitHub's links.
+    assert!(Release::parse(&feed_json(true)).unwrap().assets.is_empty());
+    // Not https, or not a release: refused.
+    let http =
+        json!({"tag_name": "v1.2.3", "assets": [{"name": "SHA256SUMS.txt", "browser_download_url": "http://updates.example.org/SHA256SUMS.txt"}]});
+    assert!(Release::parse_feed(http.to_string().as_bytes()).is_err(), "an http asset is dropped, leaving no checksum list");
+    assert!(Release::parse_feed(json!({"tag_name": "v1.2.3", "prerelease": true}).to_string().as_bytes()).is_err());
+    assert!(Release::parse_feed(json!({"tag_name": "v1.2.3", "draft": true}).to_string().as_bytes()).is_err());
+    assert!(Release::parse_feed(b"<html>").is_err());
+}
+
+#[test]
+fn a_feed_without_the_checksum_list_or_any_assets_is_a_failed_feed() {
+    assert!(Release::parse_feed(&feed_json(false)).is_err());
+    assert!(Release::parse_feed(br#"{"tag_name":"v1.2.3"}"#).is_err());
+    assert!(Release::parse_feed(br#"{"tag_name":"v1.2.3","assets":[]}"#).is_err());
+}
+
+#[test]
+fn a_feed_may_spell_https_in_any_case() {
+    let upper = String::from_utf8(feed_json(true)).unwrap().replace("https://", "HTTPS://");
+    let r = Release::parse_feed(upper.as_bytes()).unwrap();
+    assert!(r.from_feed && r.assets.iter().all(|a| a.url.starts_with("HTTPS://")), "{r:?}");
+    let github = br#"{"tag_name":"v1.2.3","assets":[{"name":"a","browser_download_url":"HTTPS://example.org/a"}]}"#;
+    assert!(Release::parse(github).unwrap().assets.is_empty(), "GitHub's allowlist is unchanged");
+}
+
+#[test]
+fn the_check_asks_the_feed_and_never_github_while_the_feed_works() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+    let r = fetch_latest(None, Some(&get), Some(FEED)).unwrap();
+    assert_eq!(r.tag, "v1.2.3");
+    assert_eq!(*asked.lock().unwrap(), [FEED]);
+}
+
+#[test]
+fn without_a_feed_the_check_asks_github_exactly_as_before() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+    assert_eq!(fetch_latest(None, Some(&get), None).unwrap().tag, "v9.9.9");
+    assert_eq!(*asked.lock().unwrap(), [LATEST_API]);
+}
+
+#[test]
+fn a_failed_feed_fails_the_check_and_github_is_never_asked() {
+    for (case, feed) in [
+        ("network error", Err(FetchError::Failed("no route".into()))),
+        ("not 200", Err(FetchError::Failed("HTTP 503".into()))),
+        ("rate limited", Err(FetchError::RateLimited { retry_after_s: 60 })),
+        ("unparsable", Ok(b"<html>not json</html>".to_vec())),
+        ("not a version", Ok(br#"{"tag_name":"latest","assets":[]}"#.to_vec())),
+        ("no assets", Ok(br#"{"tag_name":"v1.2.3"}"#.to_vec())),
+        ("no checksum list", Ok(feed_json(false))),
+    ] {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let get = fetcher(feed, br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+        assert!(fetch_latest(None, Some(&get), Some(FEED)).is_err(), "{case}: the feed's failure is reported");
+        assert_eq!(*asked.lock().unwrap(), [FEED], "{case}: GitHub is never asked");
+    }
+}
+
+#[test]
+fn the_test_feed_file_wins_over_the_policy_feed() {
+    let dir = scratch();
+    let file = dir.0.join("feed.json");
+    std::fs::write(&file, br#"{"tag_name":"v3.0.0","assets":[]}"#).unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
+    assert_eq!(fetch_latest(Some(&file), Some(&get), Some(FEED)).unwrap().tag, "v3.0.0");
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_check_started_by_the_app_reads_the_policy_feed() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.http_get = Some(fetcher(Ok(feed_json(true)), Vec::new(), asked.clone()));
+    h.app.policy = crate::policy::Policy::from_json(&format!(r#"{{"UpdateFeedUrl": "{FEED}"}}"#));
+    assert_eq!(h.app.policy.update_feed_url(), Some(FEED));
+    let ctx = egui::Context::default();
+    start(&mut h.app, &ctx, true);
+    wait_for_check(&mut h);
+    assert_eq!(*asked.lock().unwrap(), [FEED]);
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some("v1.2.3"));
 }

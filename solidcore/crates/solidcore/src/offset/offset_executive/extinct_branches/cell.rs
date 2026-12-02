@@ -98,17 +98,6 @@ fn same(a: &Halfspace, b: &Halfspace) -> bool {
     a.outward == b.outward && a.origin == b.origin
 }
 
-pub(super) fn normal_defines_plane(normal: Vec3, x: Vec3, y: Vec3) -> bool {
-    let proof = || {
-        Some(
-            ex::is_zero(&checked(ex::dot(normal, x)?)?)
-                && ex::is_zero(&checked(ex::dot(normal, y)?)?)
-                && ex::sign(&checked(ex::det3(x, y, normal)?)?) > 0,
-        )
-    };
-    proof() == Some(true)
-}
-
 /// Certify a closed convex polyhedron from a simple source incidence complex.
 /// All analytic vertices are intersections of exactly three incident planes.
 /// Each facet's edges must strictly support all its other vertices; this also
@@ -222,6 +211,26 @@ pub(super) fn convex(
 /// A certified convex source cell: the convex hull of its exact vertices.
 pub(super) struct Cell {
     points: Vec<Point>,
+}
+
+impl Cell {
+    /// The convex hull of a branch's own vertices, as the body stores them: a branch that is
+    /// not convex lies inside it, so a crossing [`Cell::separates`] certifies on it holds on
+    /// the branch too. `None` when a coordinate is not finite.
+    pub(super) fn hull_of(points: &[Point3]) -> Option<Self> {
+        let mut out = Vec::new();
+        for p in points {
+            out.push(Point {
+                numerator: [
+                    checked(vec![p.x])?,
+                    checked(vec![p.y])?,
+                    checked(vec![p.z])?,
+                ],
+                denominator: vec![1.0],
+            });
+        }
+        Some(Self { points: out })
+    }
 }
 
 /// An offset sheet's plane as it is defined: through `origin`, spanned by its axes

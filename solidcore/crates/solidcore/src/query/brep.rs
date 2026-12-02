@@ -44,13 +44,15 @@
 //!   the vertex and edge passes have taken, or passed over where an edge's loose box lay
 //!   inside. Upstream solves it, and with it each of the face's edges again. A failure
 //!   only that second solve of an edge would meet is not met.
-//! - **Cone and cylinder faces.** Nor does it solve the tight box of a cone or cylinder
-//!   face whose edges all have curves: such a face's box is its vertices, its edges' boxes
-//!   and the cone's candidate points that classify inside it (#22664), and only those
-//!   points are tested, against the box so far (`query::face::p3::cone_face_into_brep_box`).
-//!   The face's levels along the axis are read from its edges' loose boxes, which give the
-//!   same level for a rim square to the axis. Upstream solves the face's surface, and with
-//!   it each of the face's edges again.
+//! - **Cone, cylinder and sphere faces.** Nor does it solve the tight box of a cone,
+//!   cylinder or sphere face whose edges all have curves: such a face's box is its
+//!   vertices, its edges' boxes and its analytic candidate points that classify inside it
+//!   (#22664, #24861), and only those points are tested against the box so far
+//!   (`query::face::p3::cone_face_into_brep_box`,
+//!   `query::face::p3::sphere_face_into_brep_box`). For cones the face's levels along the
+//!   axis are read from its edges' loose boxes, which give the same level for a rim square
+//!   to the axis. Upstream solves the face's surface, and with it each of the face's edges
+//!   again.
 //! - **Passed-on statuses.** Upstream [`calculate_tight_bounding_box`] ignores the
 //!   statuses of the edge and face boxes and keeps what a failed call leaves. As the
 //!   fork does (60a8a51), the four statuses are passed on instead.
@@ -279,23 +281,41 @@ pub fn calculate_tight_bounding_box<'a>(
     k: &Kernel,
     b: impl Into<LazyBrep<'a>>,
 ) -> Result<Extent3d> {
+    use crate::query::face::bounds_memo;
+
     let mut lb = b.into();
     let b = lb.get();
     let mut brep_bbox = Extent3d::new();
+    let mut all_verts_in_bound = true;
 
     for v in bp1::vertices(b, None)? {
-        let v_bbox = Extent3d::from_point(vertex::point(b, v)?);
+        let pt = vertex::point(b, v)?;
+        if crate::limits::exceeds_coordinate_bound(pt.x)
+            || crate::limits::exceeds_coordinate_bound(pt.y)
+            || crate::limits::exceeds_coordinate_bound(pt.z)
+        {
+            all_verts_in_bound = false;
+        }
+        let v_bbox = Extent3d::from_point(pt);
         brep_bbox = brep_bbox.union(&v_bbox);
     }
 
-    // Union all of the Tight Edge bounding boxes. (not upstream) cooperative cancellation
-    // once per edge and face (solidcore#3247).
+    // Union all of the Tight Edge bounding boxes. Keep each edge's loose box so the face pass
+    // does not recompute every curve's bounding box for each adjacent face. (not upstream)
+    // cooperative cancellation once per edge and face (solidcore#3247).
+    let mut edge_boxes: std::collections::HashMap<crate::topology::EdgeId, Extent3d> =
+        std::collections::HashMap::new();
+    let mut all_edges_in_bound = true;
     for e in bp1::edges(b, None)? {
         k.check_cancelled(OP_TIGHT_BOX)?;
         // (CalculateBoundingBox initialises the box first)
         let mut edge_bbox = qe::calculate_bounding_box(k, b, e, NORMAL_BOX, false)?
             .normal
             .unwrap_or_default();
+        if qf3::box_exceeds_coordinate_bound(&edge_bbox) {
+            all_edges_in_bound = false;
+        }
+        edge_boxes.insert(e, edge_bbox);
         if edge_bbox.is_contained_by(&brep_bbox, 0.0) {
             continue;
         }
@@ -306,26 +326,91 @@ pub fn calculate_tight_bounding_box<'a>(
         brep_bbox = brep_bbox.union(&edge_bbox);
     }
 
+    let coords_checked = all_verts_in_bound && all_edges_in_bound;
+    let prepared_only = matches!(lb, LazyBrep::Prepared(_));
+    let memo_salt = bounds_memo::salt(k, b);
+    let record_face_box = |lb: &LazyBrep<'_>, f: FaceId, entry: bounds_memo::FaceBox| {
+        if let Some(after) = memo_salt.and_then(|s| bounds_memo::face_digest(lb.get(), f, s)) {
+            bounds_memo::insert(k, after, entry);
+        }
+    };
+
     // Union all of the Tight Face bounding boxes (upstream keeps `rFaceBBox` from face
     // to face, which matters only after a failure; the fork passes failures on).
     for f in bp1::faces(b, None)? {
         k.check_cancelled(OP_TIGHT_BOX)?;
-        let mut face_bbox = qf1::calculate_bounding_box(k, lb.get(), f, false)?;
+        // Not upstream (#25037): an analytic planar face with a curved/lined edge adds nothing
+        // beyond the vertices and edges already in `brep_bbox` (checked in O(1) without
+        // recomputing every edge's loose box).
+        if qf3::analytic_plane_adds_nothing(k, lb.get(), f, coords_checked)? {
+            continue;
+        }
+        // Not upstream (#25037): reuse an unchanged face's memoized tight box (or certified
+        // contained upper bound) from an earlier body. `LazyBrep::Prepared` skips the lookup so
+        // warm entries can never hide `PreparationRequired` (missing UV trims or trim-cache trees).
+        if !prepared_only {
+            if let Some(d) = memo_salt.and_then(|s| bounds_memo::face_digest(lb.get(), f, s)) {
+                if let Some(cached) = bounds_memo::lookup(k, d) {
+                    match cached {
+                        bounds_memo::FaceBox::Exact(exact) => {
+                            brep_bbox = brep_bbox.union(&exact);
+                            continue;
+                        }
+                        bounds_memo::FaceBox::Contained(upper) => {
+                            if upper.is_contained_by(&brep_bbox, 0.0) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut face_bbox = qf1::calculate_bounding_box_with_edges(k, lb.get(), f, &edge_boxes)?;
         if face_bbox.is_contained_by(&brep_bbox, 0.0) {
             continue;
         }
-        // Not upstream: a planar face's box is its vertices' and edges', which the box has
-        // already, and solving it would solve each of its curved edges again.
-        if qf3::adds_nothing_to_brep_box(k, lb.get(), f)? {
-            continue;
+        // Not upstream: a cone, cylinder or sphere face adds to the box only its analytic
+        // candidate points that classify inside it; its edges' boxes are in the box already,
+        // and solving the face would solve each of its edges again (#23166, #24861). Checked
+        // before `adds_nothing_to_brep_box` so cones and spheres do not run a NURBS planarity
+        // PseudoBox check on every hole wall (#25037).
+        match qf3::cone_face_into_brep_box(
+            k,
+            &mut lb,
+            f,
+            coords_checked,
+            &edge_boxes,
+            &mut brep_bbox,
+        )? {
+            qf3::AnalyticFaceBox::Contained(upper) => {
+                record_face_box(&lb, f, bounds_memo::FaceBox::Contained(upper));
+                continue;
+            }
+            qf3::AnalyticFaceBox::Handled => continue,
+            qf3::AnalyticFaceBox::NotHandled => {}
         }
-        // Not upstream: a cone or cylinder face adds to the box only its cone's candidate
-        // points that classify inside it; its edges' boxes are in the box already, and
-        // solving the face would solve each of its edges again (#23166's hole walls).
-        if qf3::cone_face_into_brep_box(k, &mut lb, f, &mut brep_bbox)? {
+        match qf3::sphere_face_into_brep_box(
+            k,
+            &mut lb,
+            f,
+            coords_checked,
+            &edge_boxes,
+            &mut brep_bbox,
+        )? {
+            qf3::AnalyticFaceBox::Contained(upper) => {
+                record_face_box(&lb, f, bounds_memo::FaceBox::Contained(upper));
+                continue;
+            }
+            qf3::AnalyticFaceBox::Handled => continue,
+            qf3::AnalyticFaceBox::NotHandled => {}
+        }
+        // Not upstream: a planar face (e.g. a flat B-spline) adds nothing beyond its vertices
+        // and edges, which the box has already.
+        if qf3::adds_nothing_to_brep_box(k, lb.get(), f, coords_checked)? {
             continue;
         }
         qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?;
+        record_face_box(&lb, f, bounds_memo::FaceBox::Exact(face_bbox));
         brep_bbox = brep_bbox.union(&face_bbox);
     }
 

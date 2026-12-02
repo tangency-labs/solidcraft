@@ -2,6 +2,7 @@
 //! [`std::fmt::Display`] here is a plain statement of the variant for logs and tests.
 
 use solidcore::error::blend::BlendFailure;
+use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
 
@@ -481,7 +482,8 @@ pub enum Error {
     },
     /// An offset, shell, thicken, sheet offset or draft the kernel refuses with a reason of
     /// its own (its `OffsetFailure`, other than those [`Error::WallsTouch`],
-    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry): why, and the face it names, by
+    /// [`Error::WallFolds`] and [`Error::Unsupported`] carry, or a surface extension it
+    /// refuses, [`OffsetRefusal::NotExtended`]): why, and the face it names, by
     /// its record index where the call takes the body's [`crate::Order`] (else by its index
     /// among the body's faces), when it names one the body holds.
     OffsetRefused {
@@ -692,7 +694,9 @@ pub enum OpenLoop {
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
-/// `OffsetFailure` names it. More reasons get names of their own, so match it with a wildcard.
+/// `OffsetFailure` names it, or its refusal to extend a face's surface
+/// ([`OffsetRefusal::NotExtended`]). More reasons get names of their own, so match it with a
+/// wildcard.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OffsetRefusal {
@@ -783,6 +787,20 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// The moved face's new surface and a face beside it that stays (`side`) have no common
+    /// point within `clear` of `vertex`, where their edge ends: their meeting turns back short
+    /// of it (a notch's wall passed by a drafted side), so no extension of that face reaches
+    /// the moved one there, and it would have to be cut back, a change of topology the
+    /// operation does not make (solidcraft#18252). `side` and `vertex` by their record
+    /// indices, `None` where the call's order does not hold them.
+    SideMissesFace {
+        /// The face beside it.
+        side: Option<usize>,
+        /// The end of their edge.
+        vertex: Option<usize>,
+        /// How far from the vertex they are proved to have no common point.
+        clear: f64,
+    },
     /// Where a face the shell opens is tangent to a closed face (a round's tangent edge on the
     /// open face), the offset edges on the two sides of the step between them do not both end
     /// on their curves within tolerance: a feature that crosses the tangent edge (a hole or a
@@ -792,6 +810,17 @@ pub enum OffsetRefusal {
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
+    /// A face's surface cannot be extended past its edges as far as the faces beside it need
+    /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
+    /// B-spline's weight would not stay positive within the distance, a sphere would run past
+    /// its pole, a cone past its apex, a length was not measured). `largest` is an extension
+    /// the kernel found to work, where it names one; not proved the largest.
+    NotExtended {
+        /// Why the kernel refuses the extension.
+        refusal: ExtendRefusal,
+        /// An extension that works, where the kernel names one.
+        largest: Option<f64>,
+    },
     /// The body built fails what the input did not: what.
     Unsound {
         /// What the built body fails.
@@ -884,6 +913,19 @@ impl std::fmt::Display for OffsetRefusal {
                     "a gap in its offset's loops cannot be bridged within tolerance"
                 )
             }
+            OffsetRefusal::SideMissesFace {
+                side,
+                vertex,
+                clear,
+            } => write!(
+                f,
+                "{} beside it never meets its new surface within {} of {}, where their \
+                 edge ends: no extension of that face reaches it there, and the offset does \
+                 not cut the face back",
+                named("face", *side, "a face"),
+                down_to_4_places(*clear),
+                named("vertex", *vertex, "a vertex")
+            ),
             OffsetRefusal::TangentGapUncertified => write!(
                 f,
                 "where it is tangent to an open face, an end of its offset edge lies off the edge's \
@@ -893,9 +935,47 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
             ),
+            OffsetRefusal::NotExtended { refusal, largest } => {
+                let why = match refusal {
+                    ExtendRefusal::WeightVanishes => "a weight of its B-spline would not stay positive",
+                    ExtendRefusal::PastPole => "it would run past a sphere's pole",
+                    ExtendRefusal::PastApex => "it would run past a cone's apex",
+                    ExtendRefusal::OverATurn => "it would run over a full turn",
+                    ExtendRefusal::NotExact => {
+                        "its length across the side could not be measured to the kernel's stop"
+                    }
+                    ExtendRefusal::LengthNotMet => "the extended length is not certified",
+                    _ => "the kernel refuses the extension",
+                };
+                write!(
+                    f,
+                    "a face's surface cannot be extended past its edges as far as the faces \
+                     beside it need to meet it: {why}"
+                )?;
+                match largest {
+                    Some(l) => write!(f, "; an extension of {} works", down_to_4_places(*l)),
+                    None => Ok(()),
+                }
+            }
             OffsetRefusal::Unsound { what } => write!(f, "{what}"),
             OffsetRefusal::Phrase { phrase, .. } => f.write_str(phrase),
         }
+    }
+}
+
+/// "face 3" for a record index, else `none` ("a face").
+fn named(kind: &str, index: Option<usize>, none: &str) -> String {
+    index.map_or_else(|| none.to_owned(), |i| format!("{kind} {i}"))
+}
+
+/// A proved distance bound for a message, cut to 4 decimal places: written to 12 places, then
+/// truncated, which rounds a non-negative bound down, so the shorter claim still holds. The text
+/// is the same on every platform, where the full value's last digit is not.
+fn down_to_4_places(bound: f64) -> String {
+    let full = format!("{bound:.12}");
+    match full.find('.') {
+        Some(dot) => full.get(..dot + 5).unwrap_or(&full).to_owned(),
+        None => full,
     }
 }
 

@@ -2,7 +2,8 @@ use solidcraft_geom::{MeshGeom, Vec3Geom};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -136,6 +137,25 @@ fn a_mirror_meets_its_body_when_the_copy_touches_or_overlaps_it() {
     assert_eq!(slanted(25.0), Some(false), "slanted, apart");
     assert_eq!(s.mirror_meets(&json!({"features": ["Box1"], "plane": "YZ"})).unwrap(), None, "a Mirror of features");
     assert_eq!(s.model.state().bodies.len(), 1, "nothing is made");
+}
+
+/// The read-only Mirror operation choice must understand the same exact face
+/// picks as the command itself, without committing an attachment or adding a copy.
+#[test]
+fn a_mirror_face_pick_decides_contact_without_editing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0,0,0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30,0,0], "body_name": "Other"}));
+    let before = s.doc.to_json();
+    for fixed in [false, true] {
+        let on_face = json!({"bodies":["Block"],"plane":{"face":[10,5,5],"fixed":fixed}});
+        assert_eq!(s.mirror_meets(&on_face).unwrap(), Some(true));
+        let apart = json!({"bodies":["Block"],"plane":{"face":[30,5,5],"fixed":fixed}});
+        assert_eq!(s.mirror_meets(&apart).unwrap(), Some(false));
+    }
+    assert!(s.mirror_meets(&json!({"bodies":["Block"],"plane":{"face":[100,100,100]}})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.model.state().bodies.len(), 2);
 }
 
 /// A 100 x 50 x 5 plate with a hole at the start of a straight path (10,10) → (90,10).
@@ -4010,6 +4030,32 @@ fn pattern_on_path_with_a_gap_is_still_refused() {
     }
 }
 
+/// #24969: a sketch picked with the features built from it is left out of a mirror or pattern,
+/// which copies those features, instead of failing with "Sketch cannot be patterned or mirrored
+/// yet". A pin of radius 3 and height 10 on a 100 x 40 x 10 plate is patterned 3 times 10 apart
+/// (x = 20, 30, 40) and mirrored across x = 50 with its sketch picked: six pins. A pick of the
+/// sketch alone still fails.
+#[test]
+fn mirror_and_pattern_leave_out_a_picked_sketch() {
+    let pin = std::f64::consts::PI * 9.0 * 10.0;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Boss"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Boss", "distance": 10, "operation": "join", "name": "Pin"}));
+    let r =
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss", "Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    assert!(r["error"].is_null(), "pattern: {r}");
+    assert!(rel(volume(&mut s), 40000.0 + 3.0 * pin) < 1e-6, "pattern: {}", volume(&mut s));
+    let plane = json!({"origin": [50, 0, 0], "normal": [1, 0, 0]});
+    let error = s.execute("solid.mirror", &json!({"features": ["Boss"], "plane": plane})).map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("Boss"), "{error}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["Boss", "Pin", "Row"], "plane": plane}));
+    assert!(r["error"].is_null(), "mirror: {r}");
+    assert!(rel(volume(&mut s), 40000.0 + 6.0 * pin) < 1e-6, "mirror: {}", volume(&mut s));
+}
+
 /// #12585: a pattern or mirror of an Offset Face repeats it at the copied faces instead of
 /// failing with "cannot be patterned or mirrored yet". A 40 x 30 x 20 box whose top is split into
 /// strips at x = 10 and x = 30 has its left strip raised 5; the copy raises the right strip.
@@ -4785,6 +4831,42 @@ fn a_patterns_join_makes_one_body_of_the_copies_that_touch() {
     assert!(error.is_err(), "{error:?}");
 }
 
+/// A pattern or mirror of a plate and a boss joined onto it: each copied boss joins its own copied
+/// plate. Before, every copy of the boss was joined to the original plate, so a copy that didn't
+/// touch it was left out (or floated as a body of its own) and the copied plate had no boss.
+#[test]
+fn a_copied_join_lands_on_the_copy_of_its_own_body() {
+    let plate_and_boss = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+        run(
+            s,
+            "solid.box",
+            json!({"corner": [4, 2, 5], "length": 4, "width": 4, "height": 3, "operation": "join", "targets": ["Plate"], "name": "Boss"}),
+        );
+    };
+    let one = 20.0 * 10.0 * 5.0 + 4.0 * 4.0 * 3.0;
+    let copies = [
+        (
+            "rectangular pattern",
+            "solid.pattern.rectangular",
+            json!({"features": ["PlateBox", "Boss"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40}),
+        ),
+        ("mirror", "solid.mirror", json!({"features": ["PlateBox", "Boss"], "plane": {"origin": [-10, 0, 0], "normal": [1, 0, 0]}})),
+    ];
+    for (what, id, params) in copies {
+        let mut s = Session::default();
+        plate_and_boss(&mut s);
+        run(&mut s, id, params);
+        let names = body_names(&s);
+        let want = if id == "solid.mirror" { 2 } else { 3 };
+        assert_eq!(names.len(), want, "{what}: a body per plate, no loose boss: {names:?}");
+        for name in &names {
+            let v = s.model.state().bodies.iter().find(|b| &b.name == name).and_then(|b| solidcraft_kernel::measure(&b.body).ok()).map(|m| m.volume);
+            assert!(v.is_some_and(|v| rel(v, one) < 1e-6), "{what}: {name} is a plate with its boss: {v:?} vs {one}");
+        }
+    }
+}
+
 /// Regression (#21548): deleting sibling occurrences of a component whose body was patterned and
 /// then mirrored must not break the mirror when `mirror_copy_frame` migrates the pattern copy
 /// between the root and the now-single-placed component (and adding a sibling occurrence back
@@ -5463,6 +5545,58 @@ fn a_body_pattern_redefined_to_picked_placements_says_why_it_is_refused() {
     assert!(!err.contains("did not make a feature"), "{err}");
     assert_eq!(s.doc, doc, "the refused edit leaves the design as it was");
     assert_eq!(s.doc.occurrences.len(), occurrences, "no placement is added");
+}
+
+#[test]
+fn a_mirror_across_a_picked_face_follows_the_source_parameter() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"height", "expression":"10 mm"}));
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":"height","body_name":"Block"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[10,10,10]},"combine":true}));
+    let feature = s.doc.features.last().unwrap();
+    assert!(matches!(&feature.kind, solidcraft_doc::FeatureKind::Mirror { plane: solidcraft_doc::PlaneRef::Face { .. }, .. }));
+    let max_z = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        state.bodies[0].body.exact_bounds().unwrap().max.z
+    };
+    assert!((max_z(&s) - 20.).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"15 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    assert!((max_z(&s) - 30.).abs() < 1e-6);
+}
+
+/// The feature owner changes from root to the component of the copied seed.
+/// The picked face and its anchor must both be authored in that frame.
+#[test]
+fn a_root_mirror_of_a_placed_feature_keeps_the_face_anchor_in_its_owner() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"height","expression":"10 mm"}));
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    let component = part["component"].as_u64().unwrap();
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":"height","corner":[0,0,0],"name":"Seed","body_name":"Block"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,30],"capture":true}));
+    run(&mut s, "solid.mirror", json!({"features":["Seed"],"plane":{"face":[10,10,40]},"name":"FaceMirror"}));
+    let f = s.doc.find_feature("FaceMirror").unwrap();
+    assert_eq!(f.component, component);
+    let solidcraft_doc::FeatureKind::Mirror { plane: solidcraft_doc::PlaneRef::Face { anchor: Some(anchor), .. }, .. } = &f.kind else {
+        panic!("expected a durable face reference");
+    };
+    assert_eq!(anchor.author_path, vec![occurrence]);
+    let max_z = |s: &Session| {
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 2);
+        st.bodies.iter().map(|b| b.body.exact_bounds().unwrap().max.z).fold(f64::NEG_INFINITY, f64::max)
+    };
+    assert!((max_z(&s) - 20.).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"15 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!((max_z(&s) - 30.).abs() < 1e-6);
+    let fresh = fresh_no_cache_model(&s.doc);
+    let bounds = fresh.state().bodies.iter().map(|b| b.body.exact_bounds().unwrap().max.z).fold(f64::NEG_INFINITY, f64::max);
+    assert!((bounds - max_z(&s)).abs() < 1e-6);
 }
 
 #[test]
@@ -6390,4 +6524,245 @@ fn feature_template_names_a_block_with_its_tapped_hole_through_count_changes() {
             );
         }
     }
+}
+
+#[test]
+fn chained_component_pattern_of_rectangular_pattern_updates_parametrically() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "nx", "expression": "3", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "ny", "expression": "4", "unit": ""}));
+
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "center": [10, 5, 5], "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    run(&mut s, "component.create", json!({"name": "Sleeve"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 6, "base": [10, 5, 0], "body_name": "SleeveBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    let rect = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({
+            "components": ["Pin", "Sleeve"],
+            "dir1": [1, 0, 0],
+            "count1": "nx",
+            "spacing1": 10,
+            "dir2": [0, 1, 0],
+            "count2": "ny",
+            "spacing2": 10,
+            "name": "RectCompPat"
+        }),
+    );
+    let rect_id = rect["feature"].as_u64().expect("rect pattern feature");
+    let rect_occs = rect["occurrences"].as_array().expect("rect occurrences");
+    assert_eq!(rect_occs.len(), 22, "2 components * (3*4 - 1) copies: {rect}");
+    let first_rect_occ = rect_occs[0].as_u64().unwrap();
+
+    // Pattern the rectangular component pattern circularly (2x around Z at 360 deg -> 180 deg copy).
+    let circ = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({
+            "features": ["RectCompPat"],
+            "axis": "Z",
+            "count": 2,
+            "angle": "360 deg",
+            "name": "CircCompPat"
+        }),
+    );
+    let circ_id = circ["feature"].as_u64().expect("circ pattern feature");
+    let circ_occs = circ["occurrences"].as_array().expect("circ occurrences");
+    assert_eq!(circ_occs.len(), 24, "2 components * 12 occurrences rotated by 180 deg: {circ}");
+    let first_circ_occ = circ_occs[0].as_u64().unwrap();
+
+    let count_comp = |s: &Session, name: &str| -> usize {
+        let comp_id = s.doc.resolve_component(name).unwrap().unwrap();
+        s.doc.active_occurrences().filter(|o| o.component == comp_id).count()
+    };
+    assert_eq!(count_comp(&s, "Pin"), 24);
+    assert_eq!(count_comp(&s, "Sleeve"), 24);
+
+    // Verify Pin centroids lie at both +x/+y (10..30, 5..35) and mirrored/rotated -x/-y (-30..-10, -35..-5).
+    let pin_centers = |s: &mut Session| -> Vec<(i64, i64)> {
+        let measured = run(s, "inspect.measure", json!({}));
+        let mut pts: Vec<(i64, i64)> = measured["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["name"].as_str().is_some_and(|n| n.starts_with("PinBody")))
+            .map(|b| {
+                let cx = (b["bbox"]["min"][0].as_f64().unwrap() + b["bbox"]["max"][0].as_f64().unwrap()) / 2.0;
+                let cy = (b["bbox"]["min"][1].as_f64().unwrap() + b["bbox"]["max"][1].as_f64().unwrap()) / 2.0;
+                (cx.round() as i64, cy.round() as i64)
+            })
+            .collect();
+        pts.sort();
+        pts
+    };
+    let mut expected_24 = Vec::new();
+    for ix in 0..3 {
+        for iy in 0..4 {
+            let x = 10 + ix * 10;
+            let y = 5 + iy * 10;
+            expected_24.push((x, y));
+            expected_24.push((-x, -y));
+        }
+    }
+    expected_24.sort();
+    assert_eq!(pin_centers(&mut s), expected_24);
+
+    // Parametric shrink: 3x4 -> 2x2 automatically updates outer circular pattern to 2*2*2 = 8 per component.
+    run(&mut s, "parameters.change", json!({"name": "nx", "expression": "2"}));
+    run(&mut s, "parameters.change", json!({"name": "ny", "expression": "2"}));
+    assert_eq!(count_comp(&s, "Pin"), 8);
+    assert_eq!(count_comp(&s, "Sleeve"), 8);
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first_rect_occ), "surviving inner occ keeps id");
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first_circ_occ), "surviving outer occ keeps id");
+    let mut expected_8 = Vec::new();
+    for ix in 0..2 {
+        for iy in 0..2 {
+            let x = 10 + ix * 10;
+            let y = 5 + iy * 10;
+            expected_8.push((x, y));
+            expected_8.push((-x, -y));
+        }
+    }
+    expected_8.sort();
+    assert_eq!(pin_centers(&mut s), expected_8);
+
+    // Suppress outer -> 4 per component; unsuppress -> 8 per component with preserved ids.
+    run(&mut s, "timeline.suppress", json!({"feature": circ_id, "suppressed": true}));
+    assert_eq!(count_comp(&s, "Pin"), 4);
+    assert_eq!(count_comp(&s, "Sleeve"), 4);
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first_circ_occ), "inactive outer occ stays stored");
+    run(&mut s, "timeline.suppress", json!({"feature": circ_id, "suppressed": false}));
+    assert_eq!(count_comp(&s, "Pin"), 8);
+    assert_eq!(count_comp(&s, "Sleeve"), 8);
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first_circ_occ), "reactivated outer occ keeps id");
+
+    // Rollback between RectCompPat and CircCompPat -> 4 per component; roll to end -> 8 per component.
+    let circ_pos = s.doc.feature_index(circ_id).unwrap();
+    run(&mut s, "timeline.roll_to", json!({"position": circ_pos}));
+    assert_eq!(count_comp(&s, "Pin"), 4);
+    assert_eq!(count_comp(&s, "Sleeve"), 4);
+    run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+    assert_eq!(count_comp(&s, "Pin"), 8);
+    assert_eq!(count_comp(&s, "Sleeve"), 8);
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first_circ_occ), "rolled-back outer occ keeps id");
+
+    // Suppress inner RectCompPat -> only the 1 seed per component remains active; unsuppress -> 8 per component.
+    run(&mut s, "timeline.suppress", json!({"feature": rect_id, "suppressed": true}));
+    assert_eq!(count_comp(&s, "Pin"), 1);
+    assert_eq!(count_comp(&s, "Sleeve"), 1);
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first_rect_occ), "inactive inner occ stays stored");
+    run(&mut s, "timeline.suppress", json!({"feature": rect_id, "suppressed": false}));
+    assert_eq!(count_comp(&s, "Pin"), 8);
+    assert_eq!(count_comp(&s, "Sleeve"), 8);
+    assert!(s.doc.occurrences.iter().any(|o| o.id == first_rect_occ), "reactivated inner occ keeps id");
+}
+
+#[test]
+fn chained_component_pattern_validates_inputs_and_cross_component_frames() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "BaseBox"}));
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    let sub_occ = s.doc.occurrences.last().unwrap().id;
+    run(&mut s, "component.create", json!({"name": "Peg", "parent": "Sub", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "center": [10, 0, 2], "body_name": "PegBody"}));
+    run(&mut s, "component.activate", json!({"component": "Sub"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "SubRectPat"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": sub_occ, "translate": [100, 0, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+
+    // Mixing component pattern with solid feature or join: true must fail cleanly.
+    let mixed = s.execute("solid.pattern.circular", &json!({"features": ["SubRectPat", "BaseBox"], "axis": "Z", "count": 2})).unwrap_err();
+    assert!(mixed.to_string().contains("cannot be mixed"), "{mixed}");
+    let joined = s.execute("solid.pattern.circular", &json!({"features": ["SubRectPat"], "axis": "Z", "count": 2, "join": true})).unwrap_err();
+    assert!(joined.to_string().contains("joins bodies"), "{joined}");
+
+    // Outer circular pattern in root rotates Sub's 2 occurrences (world x = 110, 120) by 180 deg to x = -110, -120.
+    let circ = run(&mut s, "solid.pattern.circular", json!({"features": ["SubRectPat"], "axis": "Z", "count": 2, "angle": "360 deg"}));
+    assert_eq!(circ["occurrences"].as_array().map(Vec::len), Some(2), "{circ}");
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let mut peg_xs: Vec<i64> = measured["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["name"].as_str().is_some_and(|n| n.starts_with("PegBody")))
+        .map(|b| ((b["bbox"]["min"][0].as_f64().unwrap() + b["bbox"]["max"][0].as_f64().unwrap()) / 2.0).round() as i64)
+        .collect();
+    peg_xs.sort();
+    assert_eq!(peg_xs, vec![-120, -110, 110, 120]);
+}
+
+#[test]
+fn circular_pattern_of_rectangular_body_pattern_duplicates_all_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 6, "center": [20, 5, 3], "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "dir2": [0, 1, 0], "count2": 2, "spacing2": 10, "name": "BodyRectPat"}),
+    );
+    let circ = run(&mut s, "solid.pattern.circular", json!({"features": ["BodyRectPat"], "axis": "Z", "count": 2, "angle": "360 deg"}));
+    assert!(circ["warning"].is_null(), "{circ}");
+
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 8, "4 from BodyRectPat + 4 from circular pattern: {measured}");
+    let mut centers: Vec<(i64, i64)> = measured["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let cx = (b["bbox"]["min"][0].as_f64().unwrap() + b["bbox"]["max"][0].as_f64().unwrap()) / 2.0;
+            let cy = (b["bbox"]["min"][1].as_f64().unwrap() + b["bbox"]["max"][1].as_f64().unwrap()) / 2.0;
+            (cx.round() as i64, cy.round() as i64)
+        })
+        .collect();
+    centers.sort();
+    assert_eq!(centers, vec![(-30, -15), (-30, -5), (-20, -15), (-20, -5), (20, 5), (20, 15), (30, 5), (30, 15)]);
+
+    // Joined rectangular body pattern -> circular pattern with `join: true` merges overlapping copies cleanly.
+    let mut s2 = Session::default();
+    run(&mut s2, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [5, -5, 0], "body_name": "Tab"}));
+    run(
+        &mut s2,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Tab"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 6, "join": true, "name": "JoinedRectPat"}),
+    );
+    let circ_joined =
+        run(&mut s2, "solid.pattern.circular", json!({"features": ["JoinedRectPat"], "axis": "Z", "count": 2, "angle": "360 deg", "join": true}));
+    assert!(circ_joined["warning"].is_null(), "{circ_joined}");
+    let m2 = run(&mut s2, "inspect.measure", json!({}));
+    assert_eq!(m2["body_count"], 2, "each 16x10x10 side is disjoint across Z: {m2}");
+    assert!(rel(volume(&mut s2), 2.0 * 16.0 * 10.0 * 10.0) < 1e-6);
+}
+
+#[test]
+fn circular_pattern_of_rectangular_feature_pattern_duplicates_patterned_cuts() {
+    use crate::Vec3;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [-50, -50, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 15], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "through_all": true, "operation": "cut", "name": "Pocket"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15, "dir2": [0, 1, 0], "count2": 2, "spacing2": 15, "name": "FeatRectPat"}),
+    );
+    let circ = run(&mut s, "solid.pattern.circular", json!({"features": ["Pocket", "FeatRectPat"], "axis": "Z", "count": 2, "angle": "360 deg"}));
+    assert!(circ["warning"].is_null(), "{circ}");
+
+    let st = s.world_state().unwrap();
+    assert_eq!(st.bodies.len(), 1);
+    let body = &st.bodies[0].body;
+    for (x, y) in [(15.0, 15.0), (30.0, 15.0), (15.0, 30.0), (30.0, 30.0), (-15.0, -15.0), (-30.0, -15.0), (-15.0, -30.0), (-30.0, -30.0)] {
+        assert_eq!(body.classify_point(Vec3::new(x, y, 5.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "hole at ({x}, {y})");
+    }
+    let hole_vol = PI * 4.0 * 10.0;
+    assert!(rel(volume(&mut s), 100_000.0 - 8.0 * hole_vol) < 1e-5);
 }

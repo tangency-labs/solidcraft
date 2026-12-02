@@ -86,7 +86,7 @@ pub(super) fn export_with_budget(
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
     }
     let (palette, transparent) = animation_palette(background.as_ref());
-    let (default, motion) = match (p.get("view"), p.get("study").or(p.get("joint"))) {
+    let (default, mut motion) = match (p.get("view"), p.get("study").or(p.get("joint"))) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give an exploded `view`, a `study` or a `joint`: one of them")),
         (Some(_), None) => {
             let back = flag("back", false)?;
@@ -173,7 +173,8 @@ pub(super) fn export_with_budget(
         height,
         cmd,
         active_seq: None,
-        seq_attempted: false,
+        seq_disabled: false,
+        seq_model: None,
     };
     let (mut bytes, mut drawn_by) = (0, "");
     // The frame where the motion stopped short, and what stopped it: a loop, or a contact set.
@@ -192,7 +193,7 @@ pub(super) fn export_with_budget(
                     t1.clear_pending_moves();
                     let mut ignored_stop = None;
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
-                        advance_frame(&mut t1, &motion, k, n, &mut ignored_stop)?;
+                        advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop)?;
                         if sample {
                             let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                             let pic = ctx.render_frame(&t1, &frame_cam)?;
@@ -207,7 +208,7 @@ pub(super) fn export_with_budget(
                 let mut t2 = s.scratch();
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
-                    advance_frame(&mut t2, &motion, k, n, &mut stop)?;
+                    advance_frame(&mut t2, &mut motion, k, n, &mut stop)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t2, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -219,7 +220,7 @@ pub(super) fn export_with_budget(
                 let mut t = s.scratch();
                 t.clear_pending_moves();
                 for k in 0..n {
-                    advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                    advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -240,7 +241,7 @@ pub(super) fn export_with_budget(
             let mut t = s.scratch();
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
-                advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -256,7 +257,7 @@ pub(super) fn export_with_budget(
             let mut t = s.scratch();
             t.clear_pending_moves();
             for k in 0..n {
-                advance_frame(&mut t, &motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -404,6 +405,18 @@ fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotM
     out
 }
 
+type ModelStateKey = (Option<String>, Vec<(String, String)>);
+
+fn model_state_key(t: &Session) -> ModelStateKey {
+    (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
+}
+
+fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {
+    t.doc.configs.active == key.0
+        && t.doc.params.len() == key.1.len()
+        && t.doc.params.iter().zip(&key.1).all(|(p, (n, e))| p.name == *n && p.expr == *e)
+}
+
 struct RenderCtx<'a> {
     section: &'a [crate::SectionPlane],
     guides: crate::view::Guides,
@@ -416,7 +429,8 @@ struct RenderCtx<'a> {
     height: u32,
     cmd: &'a str,
     active_seq: Option<(Box<dyn Sequence>, Vec<TrackedOccurrence>)>,
-    seq_attempted: bool,
+    seq_disabled: bool,
+    seq_model: Option<ModelStateKey>,
 }
 
 impl RenderCtx<'_> {
@@ -429,11 +443,15 @@ impl RenderCtx<'_> {
     }
 
     fn render_frame(&mut self, t: &Session, cam: &Camera) -> Result<capture::Picture> {
+        if self.active_seq.is_some() && !self.seq_model.as_ref().is_some_and(|k| model_state_matches(t, k)) {
+            self.active_seq = None;
+            self.seq_model = None;
+        }
         if self.can_reuse_seq
-            && !self.seq_attempted
+            && self.active_seq.is_none()
+            && !self.seq_disabled
             && let Some(sr) = self.seq_renderer
         {
-            self.seq_attempted = true;
             let (mut base_scene, tracked) = crate::view::scene_with_motion_slots(t, cam, self.section, self.palette, self.guides)?;
             base_scene.transparent = self.transparent;
             if let Some(tracked) = tracked {
@@ -444,15 +462,24 @@ impl RenderCtx<'_> {
                                 unpremultiply_rgba(&mut pic.rgba);
                             }
                             self.active_seq = Some((seq, tracked));
+                            self.seq_model = Some(model_state_key(t));
                             return Ok(pic);
                         }
-                        Err(_) if self.renderer.is_some() => {}
+                        Err(_) if self.renderer.is_some() => {
+                            self.seq_disabled = true;
+                        }
                         Err(e) => return Err(bad(self.cmd, e)),
                     },
-                    Ok(None) => {}
-                    Err(_) if self.renderer.is_some() => {}
+                    Ok(None) => {
+                        self.seq_disabled = true;
+                    }
+                    Err(_) if self.renderer.is_some() => {
+                        self.seq_disabled = true;
+                    }
                     Err(e) => return Err(bad(self.cmd, e)),
                 }
+            } else {
+                self.seq_disabled = true;
             }
             return self.capture_scene(&mut base_scene, cam);
         }
@@ -467,6 +494,8 @@ impl RenderCtx<'_> {
                 }
                 Err(_) if self.renderer.is_some() => {
                     self.active_seq = None;
+                    self.seq_model = None;
+                    self.seq_disabled = true;
                 }
                 Err(e) => return Err(bad(self.cmd, e)),
             }
@@ -521,7 +550,7 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
 
 fn advance_frame(
     t: &mut Session,
-    motion: &Motion,
+    motion: &mut Motion,
     k: usize,
     n: usize,
     stop: &mut Option<(usize, Option<Map<String, Value>>, Option<Map<String, Value>>)>,
@@ -531,7 +560,7 @@ fn advance_frame(
     match motion {
         Motion::None => {}
         Motion::Drive(given, plan) => {
-            let want = plan(t, k, n);
+            let want = plan(t, k, n)?;
             let (r, _) = drive_with_contact(t, &want, given)?;
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {
                 *stop = Some((k, r["stopped_by_loop"].as_object().cloned(), r["stopped_by_contact"].as_object().cloned()));

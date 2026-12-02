@@ -5,11 +5,11 @@
 //! are the kernel's own forms ([`Develop::Fold`], [`Develop::Bent`], [`Develop::Smooth`]), held
 //! by the router; the refusals are mirrored here.
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::Curve;
 use solidcore_record::develop::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 use crate::Backend;
 
@@ -421,6 +421,8 @@ pub trait Develop: Backend {
     ) -> Result<Vec<HoleMass>, HoleRefusal>;
     /// The middle of a bend's zone in the flat: the mean of its edges' ends.
     fn zone_middle(&self, zone: &Zone) -> Vec2;
+    /// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`.
+    fn region_extent_along(&self, region: &Region2, direction: Vec2, eps: f64) -> Option<(f64, f64)>;
     /// Whether the lines of two bends in the flat cross: both have a length and they are not
     /// parallel.
     fn zones_cross(&self, a: &Zone, b: &Zone) -> bool;

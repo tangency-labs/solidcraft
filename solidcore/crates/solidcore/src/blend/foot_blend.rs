@@ -286,6 +286,14 @@ impl FootBlend {
         &self.interval
     }
 
+    /// Whether the joint is a straight edge between two planes, as the planar bead's frame
+    /// reads it ([`FootBlend::of_edge`]): there the planar bead is built, exact
+    /// ([`crate::blend::weld_bead::bead_body`]).
+    #[must_use]
+    pub fn is_planar(&self) -> bool {
+        self.planar.is_some()
+    }
+
     /// The two supports, support 1 first.
     #[must_use]
     pub fn sides(&self) -> &[FootSide; 2] {
@@ -4074,6 +4082,51 @@ impl FootBlend {
         Ok(made)
     }
 
+    /// Whether every span of `within` (the weld's spans as leader parameters) is long enough
+    /// for its shaped ends at the sagitta `sagitta`, with the shapes the build gives each span
+    /// ([`FootBlend::add_span_capped`]: none where two spans meet across a closed joint's seam,
+    /// none on the whole of a closed joint). A refusal for a sagitta too large names a fit
+    /// whose retry is built at that sagitta; an end's zone depends on the sagitta (a taper's is
+    /// the bead's height, a rounded end's its reach), so the fit is checked here before it is
+    /// named (#23931).
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a span shorter than its ends' zones at `sagitta`; those of
+    /// the lengths and the end sections.
+    pub fn ends_fit(
+        &self,
+        k: &Kernel,
+        legs: [f64; 2],
+        sagitta: f64,
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+    ) -> Result<()> {
+        if ends == [BeadEnd::Square; 2] {
+            return Ok(());
+        }
+        let across = self.meets_across_seam(within);
+        let [start, end] = ends;
+        for (j, &span) in within.iter().enumerate() {
+            let shapes = [
+                if across && j == 0 {
+                    BeadEnd::Square
+                } else {
+                    start
+                },
+                if across && j + 1 == within.len() {
+                    BeadEnd::Square
+                } else {
+                    end
+                },
+            ];
+            if !self.cuts(span).1 {
+                self.span_segments(k, legs, sagitta, span, shapes)?;
+            }
+        }
+        Ok(())
+    }
+
     /// An open span's segments `(from, to, leg law)` in order: a shaped end's zone at each end
     /// that has one ([`FootRamp`], its length by arc length: the bead's height for a taper, its
     /// reach for a rounded end, both read at that end's whole section), and the rest between.
@@ -4407,14 +4460,11 @@ fn strip_face(
     k: &mut Kernel,
     body: &mut Brep,
     surface: Surface,
-    mut lp: Vec<crate::blend::fillet_cliff_overflow::LoopCurve>,
+    lp: Vec<crate::blend::fillet_cliff_overflow::LoopCurve>,
     start: Point2,
 ) -> Result<FaceId> {
-    use crate::error::EntityRef;
     use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-    use crate::topology::brep::p3::with_kernel_callbacks;
-    use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
     let natural = surface.natural_uv_domain_with_nurb(k)?;
     let (lo, hi) = (natural.min(), natural.max());
     let periods = [
@@ -4459,25 +4509,6 @@ fn strip_face(
             prev = uv;
         }
     }
-    let mut area = 0.0;
-    for (i, a) in uvs.iter().enumerate() {
-        let Some(b) = (i + 1).checked_rem(uvs.len()).and_then(|n| uvs.get(n)) else {
-            return Err(defect(
-                "the face's parameter polygon had no next point inside its own walk",
-            ));
-        };
-        area += a.x * b.y - b.x * a.y;
-    }
-    if area < 0.0 {
-        lp.reverse();
-        for c in &mut lp {
-            c.orient = if c.orient == OrientType::Same {
-                OrientType::Opposite
-            } else {
-                OrientType::Same
-            };
-        }
-    }
     // the strip's own domain in a periodic direction: its samples' box moved by whole periods
     // into the natural domain, a little wider, inside it; the natural domain where the box
     // does not fit in it (a strip across the seam)
@@ -4512,31 +4543,8 @@ fn strip_face(
     let (u0, u1) = span(|uv| uv.x, pu, (lo.x, hi.x));
     let (v0, v1) = span(|uv| uv.y, pv, (lo.y, hi.y));
     let domain = Extent2d::from_bounds(u0, v0, u1, v1);
-    let input = FaceCurvesInput {
-        loops: vec![lp.len()],
-        curves_3d: Some(lp.iter().map(|c| Some(c.curve.clone())).collect()),
-        uv_curves: None,
-        orientations: lp.iter().map(|c| c.orient).collect(),
-        loop_points: Vec::new(),
-    };
-    let made = with_kernel_callbacks(k, body, |k, b, env| {
-        let region_id = b.infinite_region();
-        let key_of = env.key_of;
-        let face_ref = |f: FaceId| key_of(EntityRef::Face(f));
-        make_face_with_curves(
-            k,
-            b,
-            region_id,
-            input,
-            surface,
-            &domain,
-            OrientType::Same,
-            None,
-            &face_ref,
-            env,
-        )
-    })?;
-    made.face
+    // the turn by the samples' winding and the face construction: `face_of_loop`'s
+    crate::blend::fillet_cliff_overflow::face_over_uv_loop(k, body, surface, lp, &uvs, &domain)?
         .ok_or_else(|| defect("making a bead face from its boundary curves returned no face, though the call succeeded"))
 }
 

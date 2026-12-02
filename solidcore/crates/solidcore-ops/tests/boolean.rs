@@ -4961,6 +4961,91 @@ fn two_pins_overlapping_by_the_tolerance_join_under_a_half_torus() {
     }
 }
 
+/// The band past `two_cylinders_overlapping_by_up_to_the_tolerance_unite_as_touching`
+/// (tangency-labs/solidcraft#18235): the same two cylinders (radius 5, z −30..30, at x = 26
+/// and x = 36 − ε), with SolidCraft's seam (`rod`, through records), overlapping past
+/// touching by ε more than the contact tolerance (1e-5) and up to the intersection tolerance
+/// (2e-5). The walls cross in two lines √(20ε − ε²) apart, and between them each lies within ε
+/// of the other along a thin strip whose edge points lie on the other cylinder's boundary
+/// (docs/booleans.md §6, "Circles a hair less than tangent"): since the remaining faces'
+/// edge points are classified with the boundary solve (#24065) the strips took no class, and
+/// at 1.99e-5 the radial sector at the crossing lines read them outside; the union was not a
+/// closed solid. They are merged now where their distance from the other wall is proved
+/// within the tolerance (`wall_strips`): each union, in either order, is one valid solid of
+/// the two cylinders less their lens, 2·π·5²·60 − 60·L(5, 10 − ε), L the two circles' common area
+/// (`lens_area`; 9424.77795037708 at 1.5e-5). With solidcore's seam (`make_cylinder`, its seam on the line the walls touch
+/// along) the unions that built before, the first operand at x = 26 for ε 1.01e-5 and 1.2e-5,
+/// still do.
+#[test]
+fn two_cylinders_overlapping_a_hair_past_the_contact_tolerance_join_as_one_solid() {
+    all_fixes();
+    for eps in [1.01e-5, 1.2e-5, 1.5e-5, 1.8e-5, 1.99e-5] {
+        let want = 60.0 * (2.0 * PI * 25.0 - lens_area(5.0, 10.0 - eps));
+        let a = round_tripped(&rod([26.0, 0.0, -30.0], 5.0, 60.0));
+        let b = round_tripped(&rod([36.0 - eps, 0.0, -30.0], 5.0, 60.0));
+        let mut cases = vec![
+            ("x = 26 first", a.copy().unwrap(), b.copy().unwrap()),
+            ("x = 36 - eps first", b, a),
+        ];
+        if eps <= 1.2e-5 {
+            cases.push((
+                "solidcore's seam, x = 26 first",
+                solidcore_ops::make_cylinder([26.0, 0.0, -30.0], 5.0, 60.0).unwrap(),
+                solidcore_ops::make_cylinder([36.0 - eps, 0.0, -30.0], 5.0, 60.0).unwrap(),
+            ));
+        }
+        for (first, a, b) in cases {
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{eps}, {first}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{eps}, {first}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), 1, "{eps}, {first}");
+            assert!(
+                (volume(&u) - want).abs() <= 1e-9 * want,
+                "{eps}, {first}: {}, closed form {want}",
+                volume(&u)
+            );
+        }
+    }
+}
+
+/// The half-torus pair of tangency-labs/solidcraft#18235 (the 0.46.1 regression) in the band
+/// past `two_pins_overlapping_by_the_tolerance_join_under_a_half_torus`: two pins of radius 0.95
+/// and height 1.9 under the flat face of a half torus (radii 30 and 8) at x = 36.4, their axes
+/// 1.9 − ε apart, overlapping past touching by ε, joined one after the other, in either order.
+/// Each join is one valid solid of the volumes added less the pins' lens,
+/// π²·30·8² + 2·π·0.95²·1.9 − 1.9·L(0.95, 1.9 − ε), L the
+/// two circles' common area (`lens_area`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn two_pins_overlapping_a_hair_past_the_tolerance_join_under_a_half_torus() {
+    all_fixes();
+    for eps in [1.01e-5, 1.2e-5, 1.5e-5, 1.8e-5, 1.99e-5] {
+        let want =
+            PI * PI * 30.0 * 64.0 + 2.0 * PI * 0.95 * 0.95 * 1.9 - 1.9 * lens_area(0.95, 1.9 - eps);
+        let pin =
+            |side: f64| round_tripped(&rod([36.4, side * (0.95 - eps / 2.0), -1.9], 0.95, 1.9));
+        for (first, second) in [(-1.0, 1.0), (1.0, -1.0)] {
+            let torus = round_tripped(&torus_above(30.0, 8.0, 0.0));
+            let one = boolean(torus, pin(first), BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let two = boolean(round_tripped(&one), pin(second), BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{eps}, the pin at y {first} first: {e:?}"))
+                .unwrap();
+            let report = two.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{eps}, {first}: {}", report.text);
+            assert_eq!(two.solid_count().unwrap(), 1, "{eps}, {first}");
+            assert!(
+                (volume(&two) - want).abs() <= 1e-10 * want,
+                "{eps}, {first}: {}, closed form {want}",
+                volume(&two)
+            );
+        }
+    }
+}
+
 /// Stress corpus S2170: a boss of radius 0.12 and height 0.24 joined on the top face (z = 3,
 /// a rim of radius 1) of a frustum of radii 2 and 1, at x = 0.88001, so that it overhangs the
 /// rim by exactly the contact tolerance (1e-5); the operands through their records, as
@@ -6860,4 +6945,284 @@ fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
     assert!(near(volume(&plate), want), "{} {want}", volume(&plate));
     assert_eq!(plate.solid_count().unwrap(), 1);
     assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
+}
+
+/// The volume a round notch of radius `r` takes out of a torus of ring radius `ring` and tube
+/// radius `tube`: the notch's axis is parallel to the torus's and passes through its outer
+/// equator, and the notch is cut from the equator's plane to one side, deeper than the tube. At
+/// the distance rho from the torus's axis the notch covers the angle
+/// 2 acos((rho² + b² − r²) / (2 rho b)), b = ring + tube the equator's radius, over the tube's
+/// half height sqrt(tube² − (rho − ring)²). The integral over rho from b − r to b, by the
+/// midpoint rule in t, rho = b − r (1 − cos t) / 2 (the integrand ends in a square root at
+/// both ends).
+#[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
+fn notch_in_a_torus_s_equator(ring: f64, tube: f64, r: f64) -> f64 {
+    let b = ring + tube;
+    let n = 20_000;
+    let mut v = 0.0;
+    for i in 0..n {
+        let t = (f64::from(i) + 0.5) * PI / f64::from(n);
+        let rho = b - r * (1.0 - det::cos(t)) / 2.0;
+        let cover = 2.0 * det::acos(((rho * rho + b * b - r * r) / (2.0 * rho * b)).min(1.0));
+        let height = (tube * tube - det::powi(rho - ring, 2)).max(0.0).sqrt();
+        v += height * rho * cover * r * det::sin(t) / 2.0;
+    }
+    v * PI / f64::from(n)
+}
+
+/// tangency-labs/solidcraft#19261: a whole torus of radii 1.8 and 0.6 as SolidCraft revolves
+/// it (about −z, from the profile circle's outer point: the seam meridian in the xz plane on
+/// +x, the other seam the outer equator), and a round notch of radius 0.07 cut 0.3 deep under
+/// the equator's plane, its axis through the outer equator at the arc length 0.07 + `d` from
+/// the seam, on either side of it; both through their records, as SolidCraft hands them on.
+/// The notch's wall lies 2.4 sin((0.07 + d) / 2.4) − 0.07 = d − 9.93e-6 from the seam
+/// meridian's plane: it crosses the seam for d = 1e-6 and 5e-6, and passes it without meeting
+/// it 7.14e-8 away for d = 1e-5, 1.01e-5 for 2e-5 and 4.0e-5 for 5e-5. At d = 1e-5 the
+/// torus's intersection with the wall runs beside the seam, 7.14e-8 from it at its nearest
+/// (0.035 under the equator), and reaches the equator 7.5e-6 from the seam's end there.
+///
+/// There the surface intersection took the seam's nearest point to the wall, within its
+/// approximation tolerance of the wall, for a point of the curve: as a start point the trace
+/// passed through (the wall on the side the torus's parameter ends at), or as the end of a
+/// trace that stopped there as at a boundary (the other side). The cut's edge then lay on the
+/// seam in the face's parameters where the intersection never is, and the check refused the
+/// result ("Face crosses Seam", face test 29). A trace now has a point on a seam only where
+/// the intersection does.
+///
+/// The notch is deeper than the tube under its whole footprint (the tube's half height there
+/// is at most sqrt(0.6² − 0.53²) = 0.281), so it takes [`notch_in_a_torus_s_equator`] out of
+/// the torus's 2 π² 1.8 0.6², wherever on the equator it is: V = 12.7896771. Three faces: the
+/// torus, the notch's wall and its top in the equator's plane.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
+    all_fixes();
+    let (ring, tube, r, depth) = (1.8, 0.6, 0.07, 0.3);
+    let rim = ring + tube;
+    let want = 2.0 * PI * PI * ring * tube * tube - notch_in_a_torus_s_equator(ring, tube, r);
+    assert!((want - 12.789_677_1).abs() < 5e-8, "{want}");
+    let torus = || {
+        let profile = [Curve::Arc {
+            center: [ring, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: tube,
+            start: 0.0,
+            end: TAU,
+        }];
+        revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap()
+    };
+    // the notch as SolidCraft extrudes its sketch circle: the wall's seam on +x of its axis
+    let notch = |x: f64, y: f64| {
+        let circle = [Curve::Arc {
+            center: [x, y, -depth],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            depth,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    for d in [1e-6, 5e-6, 1e-5, 2e-5, 5e-5] {
+        for side in [1.0, -1.0] {
+            let (sin, cos) = det::sin_cos((r + d) / rim);
+            let (x, y) = (rim * cos, rim * sin);
+            let cut = boolean(
+                round_tripped(&torus()),
+                round_tripped(&notch(x, side * y)),
+                BooleanOp::Subtract,
+            )
+            .unwrap_or_else(|e| panic!("d {d} side {side}: {e:?}"))
+            .unwrap();
+            let report = cut.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "d {d} side {side}: {}", report.text);
+            assert_eq!(cut.solid_count().unwrap(), 1, "d {d} side {side}");
+            assert_eq!(cut.counts().unwrap()[0], 3, "d {d} side {side}");
+            let v = volume(&cut);
+            assert!(
+                (v - want).abs() <= 1e-8 * want,
+                "d {d} side {side}: {v} vs {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #24635: a tilted sketch extrusion cuts the tube close to its seam.
+/// In the cutter's circular cross section, each axial interval runs through the
+/// radial wall from `sqrt(36 − z²)` to `sqrt(144 − z²)`, divided
+/// by the y component of the cutter axis. Where the cutter starts inside the
+/// wall, its start plane clips that interval. Integrating over the disk gives
+/// a remaining volume of 2932.707733 mm³ throughout the tested offsets.
+#[test]
+#[allow(clippy::disallowed_methods)] // unit normalization of the issue's sketch frame
+fn a_tilted_extrusion_cuts_the_tube_just_off_its_seam() {
+    all_fixes();
+    let mut failures = Vec::new();
+    let x = [1.0, 0.0, 0.0];
+    let stock_rim = |radius, axis| Curve::Arc {
+        center: [-4.0, 0.0, 0.0],
+        axis,
+        reference: [0.0, 1.0, 0.0],
+        radius,
+        start: 0.0,
+        end: TAU,
+    };
+    let stock = extrude(
+        &[stock_rim(12.0, x), stock_rim(6.0, [-1.0, 0.0, 0.0])],
+        x,
+        9.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+
+    let length = (0.984_808_f64 * 0.984_808 + 0.173_648_f64 * 0.173_648).sqrt();
+    let (s, c) = (0.173_648 / length, 0.984_808 / length);
+    let direction = [s, c, 0.0];
+    for (offset, seam) in [
+        (0.0, 0.0),
+        (5e-6, 0.0),
+        (10e-6, 0.0),
+        (20e-6, 0.0),
+        (30e-6, 0.0),
+        (12e-6, 0.0),
+        (15e-6, 0.0),
+        (-12e-6, 0.0),
+        (-15e-6, 0.0),
+        (12e-6, 0.6131),
+        (15e-6, 0.6131),
+        (20e-6, 0.6131),
+    ] {
+        let hole = Curve::Arc {
+            center: [0.910_402 - 1.939_873 * c, 5.163_145 + 1.939_873 * s, offset],
+            axis: direction,
+            reference: [c, -s, 0.0],
+            radius: 2.5,
+            start: seam,
+            end: seam + TAU,
+        };
+        let cutter = extrude(&[hole], direction, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        match boolean(stock.copy().unwrap(), cutter, BooleanOp::Subtract) {
+            Ok(Some(result)) => {
+                let record = result.to_record().unwrap().0;
+                let decoded = Body::from_record(&record, true).unwrap().0;
+                for (representation, body) in [("held", result), ("decoded", decoded)] {
+                    let report = body.check(CheckLevel::All).unwrap();
+                    let measured = volume(&body);
+                    if !report.is_valid()
+                        || body.solid_count().unwrap() != 1
+                        || (measured - 2_932.707_732_997).abs() > 1e-6
+                    {
+                        failures.push(format!(
+                            "{representation}, offset {offset}, seam {seam}: volume {measured}; {}",
+                            report.text
+                        ));
+                    }
+                }
+            }
+            outcome => failures.push(format!(
+                "offset {offset}, seam {seam}: {}; {:?}",
+                outcome
+                    .err()
+                    .map_or_else(|| "empty cut".into(), |e| format!("{e:?}")),
+                session::take_failure_detail()
+            )),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A bored and coned body revolved about z (bore r 5 from z 0 to -4, a cone out to r 6.5 at
+/// z = -20, outer r 9), cut by a ball-ended hole of radius 4 revolved about the line
+/// (x, y) = (0, -2.5): a cylinder from the bottom face up to its ball centre at
+/// z = -(4 + sqrt 9.75) + d, and the half ball above it. At d = 0 the ball touches the circle
+/// where the bore turns into the cone, at (0, -5, -4): the centre is 2.5 from that point in y
+/// and sqrt 9.75 in z, and 2.5² + 9.75 = 4². The ball's seam (the profile's plane) passes
+/// through that point, and a ball lifted by d > 0 cuts across the circle a cap of height about
+/// d over a width of about 5e-5 at d = 2e-10.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn ball_hole_cut(d: f64) -> Result<Body, String> {
+    let line = |s: [f64; 3], e: [f64; 3]| Curve::Line { start: s, end: e };
+    let body_profile = [
+        line([0.0, 9.0, 0.0], [0.0, 5.0, 0.0]),
+        line([0.0, 5.0, 0.0], [0.0, 5.0, -4.0]),
+        line([0.0, 5.0, -4.0], [0.0, 6.5, -20.0]),
+        line([0.0, 6.5, -20.0], [0.0, 9.0, -20.0]),
+        line([0.0, 9.0, -20.0], [0.0, 9.0, 0.0]),
+    ];
+    let body = revolve(&body_profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap();
+    let zc = -(4.0 + 9.75f64.sqrt()) + d;
+    let hole_profile = [
+        Curve::Arc {
+            center: [0.0, -2.5, zc],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 4.0,
+            start: PI,
+            end: 1.5 * PI,
+        },
+        line([0.0, -6.5, zc], [0.0, -6.5, -20.0]),
+        line([0.0, -6.5, -20.0], [0.0, -2.5, -20.0]),
+        line([0.0, -2.5, -20.0], [0.0, -2.5, zc + 4.0]),
+    ];
+    let hole = revolve(&hole_profile, [0.0, -2.5, 0.0], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    match boolean(body, hole, BooleanOp::Subtract) {
+        Ok(Some(b)) => Ok(b),
+        other => Err(format!(
+            "{:?}; {:?}",
+            other.err(),
+            session::take_failure_detail()
+        )),
+    }
+}
+
+/// A ball-ended hole whose ball touches a circular edge of the body, or cuts across it by a
+/// hair (1e-10 or 2e-10, where the crossing near the ball's seam is known only to far more than
+/// its width), builds one valid solid at every lift d, with the volume the touch bounds.
+/// Lifting the hole by d adds to the tool exactly a slab of its cylinder, radius 4 and height
+/// d, so the cut's volume differs from the touch's by at most 16π|d|, and falls as d grows;
+/// 1e-12 of the volume (3e-9) covers the volume integration's rounding.
+#[test]
+fn a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch() {
+    all_fixes();
+    let mut failures = Vec::new();
+    let mut volumes = Vec::new();
+    for d in [-1e-9, 0.0, 1e-10, 2e-10, 1e-9] {
+        match ball_hole_cut(d) {
+            Ok(b) => {
+                let report = b.check(CheckLevel::All).unwrap();
+                if !report.is_valid() || b.solid_count().unwrap() != 1 {
+                    failures.push(format!("d {d}: {}", report.text));
+                }
+                volumes.push((d, volume(&b)));
+            }
+            Err(e) => failures.push(format!("d {d}: {e}")),
+        }
+    }
+    if let Some(&(_, touch)) = volumes.iter().find(|(d, _)| *d == 0.0) {
+        let rounding = 1e-12 * touch;
+        for &(d, v) in &volumes {
+            if (v - touch).abs() > 16.0 * PI * d.abs() + rounding {
+                failures.push(format!("d {d}: volume {v} against the touch's {touch}"));
+            }
+        }
+        for pair in volumes.windows(2) {
+            if let [(d0, v0), (d1, v1)] = pair {
+                if *v1 > *v0 + rounding {
+                    failures.push(format!("volume {v1} at d {d1} above {v0} at d {d0}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

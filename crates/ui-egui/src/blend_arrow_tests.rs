@@ -698,3 +698,47 @@ fn an_unchanged_snapped_chamfer_drag_takes_focus_from_the_other_distance() {
         }
     }
 }
+
+/// #18722: a fillet's radius arrow dragged far past what the faces beside its edge allow stops at
+/// the largest radius that fits, as the preview's refusal names it, not at the size under the
+/// pointer. The first drag comes back to it once the preview names it; a later drag stops there
+/// at once. A typed radius is not limited: the window names the size that fits instead.
+#[test]
+fn a_fillet_arrow_dragged_past_the_largest_radius_that_fits_stops_there() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.app.session.selection = vec![edge(&h, Vec3::new(20.0, 0.0, 20.0))];
+    h.app.start("solid.fillet");
+    h.frames_after_preview(3);
+    let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let dir = dir.unwrap();
+    // 1000 mm along the arrow, far off the window: no round of that radius fits a 40 x 30 x 20
+    // box.
+    let far = at + dir * 1000.0;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [far.x, far.y, far.z]}], "ctrl": true})).unwrap();
+    for _ in 0..40 {
+        h.frames_after_preview(1);
+        if value(&h) < 900.0 {
+            break;
+        }
+    }
+    let Some(fit) = h.app.preview.largest_fit().and_then(solidcraft_engine::kernel::BlendFit::length_mm) else {
+        panic!("the preview names the largest radius that fits: {} mm, {:?}", value(&h), h.app.preview.error)
+    };
+    assert!(fit > 2.0 && fit < 900.0, "the largest radius that fits: {fit}");
+    assert!((value(&h) - fit).abs() < 1e-9, "the drag ends at the largest radius that fits: {} vs {fit}", value(&h));
+    h.frames_after_preview(3);
+    assert!(h.app.preview.error.is_none(), "the radius it stopped at builds: {:?}", h.app.preview.error);
+    // A second drag past it stops there at once, without waiting for a preview.
+    let (at, dir) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let far = at + dir.unwrap() * 1000.0;
+    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [far.x, far.y, far.z]}], "ctrl": true})).unwrap();
+    assert!((value(&h) - fit).abs() < 1e-9, "the second drag stops at the fit: {} vs {fit}", value(&h));
+    // A typed radius stays as typed.
+    let Some(Kind::Fillet { radius, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a fillet window") };
+    *radius = "950 mm".into();
+    h.frames_after_preview(4);
+    assert!((value(&h) - 950.0).abs() < 1e-9, "a typed radius is not limited: {}", value(&h));
+}
