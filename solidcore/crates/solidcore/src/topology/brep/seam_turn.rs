@@ -11,6 +11,7 @@
 //! |---------------|-------------------------------------------------------------------|
 //! | [`turn_seam`] | the face's seam edges out, the turned surface in, its seam made   |
 //! | [`join_split_ends`] | a face's vertices a seam split taken out, its edges joined   |
+//! | [`join_across_seam`] | two faces a seam splits apart turned and joined into one    |
 //!
 //! Deviations: none (not a port). No recursion.
 
@@ -149,6 +150,40 @@ fn join_at(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, ends: &[Vertex
         p5::delete_topological_vertex_joining(k, b, true, Some(v), None, Some(&mut *env))?;
     }
     Ok(())
+}
+
+/// Faces `faces` of `b`, two faces on one closed surface that its seam splits apart across
+/// edge `e` (its vertices `ends`), joined into one face in place: both given the surface
+/// `turned`, theirs turned about its axis so that its seam crosses neither ([`turn_seam`]),
+/// `e` taken out and the faces merged ([`p5::remove_topological_joins`], which takes out only
+/// a join that needs no tolerance to grow), and `ends` taken out where they split one curve of
+/// the joined face's boundary ([`join_split_ends`]). The joined face, one of `faces`.
+///
+/// # Errors
+/// [`SolidError::Unsupported`] where the faces do not join across `e`; those of the turns,
+/// the merge and the joins. On an error the body is left as the failing step left it: the
+/// caller works on a copy.
+pub fn join_across_seam(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    faces: [FaceId; 2],
+    ends: [VertexId; 2],
+    turned: &Surface,
+) -> Result<FaceId> {
+    for f in faces {
+        turn_seam(k, b, f, turned.clone())?;
+    }
+    p5::remove_topological_joins(k, b, &[e], &ends)?;
+    let survivor = faces.into_iter().find(|&f| b.face(f).is_ok());
+    let (true, Some(joined)) = (b.edge(e).is_err(), survivor) else {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "the two faces of a seam split do not join across it",
+        });
+    };
+    join_split_ends(k, b, joined, &ends)?;
+    Ok(joined)
 }
 
 /// The vertices `ends` of face `f` of `b` taken out where a seam split the edges through

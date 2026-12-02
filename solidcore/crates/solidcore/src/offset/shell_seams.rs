@@ -88,15 +88,12 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
-use crate::topology::brep::p5;
-use crate::topology::brep::seam_turn::{join_split_ends, turn_seam};
+use crate::topology::brep::seam_turn::{join_across_seam, turn_seam};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
 use crate::topology::face::p4 as face4;
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
-
-const OP: &str = "offset::shell_seams";
 
 /// A full turn, in radians.
 const TURN: f64 = 2.0 * PI;
@@ -242,12 +239,12 @@ pub(crate) fn seams_clear_of_loops(
 /// the two faces are given, turned so that its seam lies in the middle of the widest gap
 /// they leave round the axis.
 #[derive(Debug, Clone)]
-struct SeamSplit {
-    edge: EdgeId,
-    faces: [FaceId; 2],
-    ends: [VertexId; 2],
-    was: Surface,
-    turned: Surface,
+pub(crate) struct SeamSplit {
+    pub(crate) edge: EdgeId,
+    pub(crate) faces: [FaceId; 2],
+    pub(crate) ends: [VertexId; 2],
+    pub(crate) was: Surface,
+    pub(crate) turned: Surface,
 }
 
 /// Every seam split of `b` ([`seam_split`]) whose faces are not `open` joined into one face
@@ -314,7 +311,12 @@ fn join_seam_splits(
 ///
 /// Those of the queries of the edge, its faces, their surfaces, edges and vertices, of the
 /// edges' trimmed B-splines, and of placing the turned surface.
-fn seam_split(k: &Kernel, b: &mut Brep, e: EdgeId, open: &[FaceId]) -> Result<Option<SeamSplit>> {
+pub(crate) fn seam_split(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    open: &[FaceId],
+) -> Result<Option<SeamSplit>> {
     let faces = edge::faces(b, e, None)?;
     let &[f, g] = faces.as_slice() else {
         return Ok(None);
@@ -382,33 +384,25 @@ fn seam_split(k: &Kernel, b: &mut Brep, e: EdgeId, open: &[FaceId]) -> Result<Op
 }
 
 /// The seam split `split` joined on a copy of `b`, which replaces `b` where the join
-/// builds: both faces given the turned surface ([`turn_seam`]), whose seam then crosses
-/// neither, the edge between them taken out, the faces merged ([`p5::remove_topological_joins`],
-/// which takes out only a join that needs no tolerance to grow), and the edge's two vertices
-/// taken out where they split one curve of the joined face's boundary ([`join_split_ends`]).
-/// `None` then; otherwise the cause, and `b` as it was.
+/// builds: both faces given the turned surface, whose seam then crosses neither, and joined
+/// across the edge between them ([`join_across_seam`]). `None` then; otherwise the cause, and
+/// `b` as it was.
 ///
 /// # Errors
 ///
 /// Those of copying `b`; a cancellation, or an unported step, of a turn or the join.
 fn join_on_copy(k: &mut Kernel, b: &mut Brep, split: &SeamSplit) -> Result<Option<SolidError>> {
     let mut trial = b.clone_standing_for_self_keeping_definitions()?;
-    let mut join = || -> Result<()> {
-        for f in split.faces {
-            turn_seam(k, &mut trial, f, split.turned.clone())?;
-        }
-        p5::remove_topological_joins(k, &mut trial, &[split.edge], &split.ends)?;
-        let survivor = split.faces.into_iter().find(|&f| trial.face(f).is_ok());
-        let (true, Some(joined)) = (trial.edge(split.edge).is_err(), survivor) else {
-            return Err(SolidError::Unsupported {
-                operation: OP,
-                reason: "the two faces of a seam split do not join across it",
-            });
-        };
-        join_split_ends(k, &mut trial, joined, &split.ends)
-    };
-    match join() {
-        Ok(()) => {
+    let join = join_across_seam(
+        k,
+        &mut trial,
+        split.edge,
+        split.faces,
+        split.ends,
+        &split.turned,
+    );
+    match join {
+        Ok(_) => {
             *b = trial;
             Ok(None)
         }

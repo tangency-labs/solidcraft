@@ -2,7 +2,8 @@
 //! a cone or cylinder, a torus) where the seam's vertex cuts off a piece of the chain shorter
 //! than the blend reaches.
 //!
-//! Upstream: none (SolidCraft #19691; cones and tori #23648, #19689). A seam is the surface's parameterisation, not a feature
+//! Upstream: none (SolidCraft #19691; cones and tori #23648, #19689; a seam between two faces
+//! #23833). A seam is the surface's parameterisation, not a feature
 //! of the body (#2864). The session blends a chain across a seam's vertex with two solvers
 //! joined there. Where the seam cuts a piece off the chain shorter than the blend's sizes (a
 //! notch cut 0.0001 mm past the seam of an extruded spline outline leaves a 0.0001 mm piece of
@@ -12,12 +13,14 @@
 //! there, which only the seam splits. A cone's rim notched 2.788e-5 rad past its seam leaves a
 //! piece whose rails are within the part's resolution at every size (#23648); a half torus's
 //! flat rim notched 9.75e-5 mm past its seam puts the corner at the notch past the seam, on the
-//! next piece's rail (#19689).
+//! next piece's rail (#19689). A boss's cylinder whose seam lies 6.68 degrees short of a pocket's
+//! side wall leaves a 0.70 mm piece of the pocket floor's edge along it, under a round of 1.5
+//! (#23833).
 //!
 //! | Rust                            | What                                                   |
 //! |---------------------------------|--------------------------------------------------------|
 //! | [`chain_off_short_seam_pieces`] | each such face's seam moved into the widest gap the chain leaves on it, the pieces joined |
-//! | [`short_seam_piece_faces`]      | the faces it would turn, `b` not edited (for a caller that turns on a copy) |
+//! | [`short_seam_piece_faces`]      | the faces it would turn or join, `b` not edited (for a caller that turns on a copy) |
 //!
 //! **The face and its seam.** The seam's face is closed in u. Its seam is moved into the middle
 //! of the widest gap the chain's edges on it leave in u, by [`turn_seam`]: the face keeps its
@@ -32,6 +35,14 @@
 //!   closed edge of the chain on the face (a whole circle) is left out: any seam crosses it,
 //!   and it keeps one vertex wherever the seam is. A torus is turned only about its axis.
 //!
+//! **A seam between two faces.** A face that crosses its surface's seam is split there, into
+//! two faces on the one surface (the boss's side face of #23833: its seam's ruling is an edge
+//! between the two, and the seam cuts the floor edge along the boss into two). There the two
+//! faces are given their surface turned about its axis into the middle of the widest gap they
+//! leave round it and joined across the split ([`join_across_seam`]), as the shell joins them
+//! before its offset ([`seam_split`], a cone or cylinder): the face is one again, and the
+//! pieces of each edge the seam split are one edge again.
+//!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
 //! after the blend: put back, it would split the blend's rail on the face at the old seam's
@@ -39,7 +50,9 @@
 //!
 //! **Which pieces.** A chain edge that ends at a seam's vertex where the chain runs on into its
 //! next piece across the seam ([`side_edgeuse_across_seam_vertex`]: the only other edge there
-//! is the seam, the two pieces G1 between the same two faces), the two asked at one reach and
+//! is the seam, the two pieces G1 between the same two faces; or [`across_seam_split`]: the
+//! only other edge there is a seam split's, the two pieces G1 between one face and the
+//! split's two), the two asked at one reach and
 //! one of them proved no longer than it ([`Curve::proved_length_at_most`]). A chain whose
 //! pieces at a seam are all longer, or asked at different sizes (joined, they are one edge,
 //! which takes one size), is blended as before: the Join at the seam holds.
@@ -55,10 +68,11 @@ use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Point3;
+use crate::offset::shell_seams::{seam_split, SeamSplit};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::seam_turn::turn_seam;
+use crate::topology::brep::seam_turn::{join_across_seam, turn_seam};
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// The most halvings a piece's certified length takes ([`Curve::proved_length_at_most`]).
 ///
@@ -89,8 +103,8 @@ pub fn chain_off_short_seam_pieces(
     edges: &[EdgeId],
     reach: &[f64],
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
-    let faces = short_seam_piece_faces(k, b, edges, reach)?;
-    if faces.is_empty() {
+    let Pieces { faces, splits } = pieces(k, b, edges, reach)?;
+    if faces.is_empty() && splits.is_empty() {
         return Ok(None);
     }
     // each chain edge's faces and its middle, for the edge that takes its place
@@ -101,6 +115,17 @@ pub fn chain_off_short_seam_pieces(
         marks.push((on, middle(k, b, e)?));
     }
     let mut moved = false;
+    // each face a join took out, and the face it is part of now
+    let mut joined: Vec<(FaceId, FaceId)> = Vec::new();
+    for split in splits {
+        let into = join_across_seam(k, b, split.edge, split.faces, split.ends, &split.turned)?;
+        for f in split.faces {
+            if f != into {
+                joined.push((f, into));
+            }
+        }
+        moved = true;
+    }
     for f in faces {
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
@@ -133,13 +158,18 @@ pub fn chain_off_short_seam_pieces(
         let Some((on, Some(at))) = marks.get(i) else {
             continue;
         };
+        let mut on: Vec<FaceId> = on
+            .iter()
+            .map(|&f| joined.iter().find(|&&(g, _)| g == f).map_or(f, |&(_, j)| j))
+            .collect();
+        on.sort();
         for &x in &now {
             if left.iter().any(|&(_, y)| y == x) {
                 continue;
             }
             let mut faces = edge::faces(b, x, None)?;
             faces.sort();
-            if faces != *on {
+            if faces != on {
                 continue;
             }
             let near = b.tolerance().max(b.edge(x)?.tolerance);
@@ -166,8 +196,8 @@ fn middle(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
 
 /// The faces of `b` whose seam [`chain_off_short_seam_pieces`] would move off the chain
 /// `edges` (`reach` as it takes it): each seam's face at a vertex where the seam cuts off a
-/// piece of the chain no longer than the blend reaches, whatever its surface. Empty where there
-/// is none; `b` is not edited.
+/// piece of the chain no longer than the blend reaches, whatever its surface, and the two
+/// faces of each seam split there it would join. Empty where there is none; `b` is not edited.
 ///
 /// # Errors
 /// As [`chain_off_short_seam_pieces`], but for the turns.
@@ -177,6 +207,28 @@ pub fn short_seam_piece_faces(
     edges: &[EdgeId],
     reach: &[f64],
 ) -> Result<Vec<FaceId>> {
+    let Pieces { mut faces, splits } = pieces(k, b, edges, reach)?;
+    for split in splits {
+        faces.extend(split.faces);
+    }
+    Ok(faces)
+}
+
+/// The seams a chain is taken off ([`pieces`]).
+#[derive(Default)]
+struct Pieces {
+    /// Each face whose seam edge (both its sides on the face) cuts off a short piece.
+    faces: Vec<FaceId>,
+    /// Each seam split ([`seam_split`]) whose edge cuts off a short piece.
+    splits: Vec<SeamSplit>,
+}
+
+/// The seams that cut off a piece of the chain `edges` no longer than `reach`, as
+/// [`chain_off_short_seam_pieces`] takes them (module docs, "Which pieces"); `b` is not edited.
+///
+/// # Errors
+/// As [`short_seam_piece_faces`].
+fn pieces(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: &[f64]) -> Result<Pieces> {
     if !(reach.len() == 1 || reach.len() == edges.len()) {
         return Err(SolidError::invalid_input(
             OP,
@@ -191,18 +243,22 @@ pub fn short_seam_piece_faces(
     }
     let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
     let tol_deg = k.tolerances.ang_tol_deg;
-    let mut faces: Vec<FaceId> = Vec::new();
+    let mut out = Pieces::default();
     for (i, &e) in edges.iter().enumerate() {
         let Some(&eu) = edge::edgeuses(b, e, None, None)?.first() else {
             continue;
         };
         let (start, end) = edge::start_end_vertices(b, e)?;
         for at in [start, end].into_iter().flatten() {
-            let Some(next) = side_edgeuse_across_seam_vertex(k, b, eu, at, tol_deg)? else {
-                continue;
-            };
-            let Some(n) = eu1::edge(b, next)? else {
-                continue;
+            let (n, split) = match side_edgeuse_across_seam_vertex(k, b, eu, at, tol_deg)? {
+                Some(next) => match eu1::edge(b, next)? {
+                    Some(n) => (n, None),
+                    None => continue,
+                },
+                None => match across_seam_split(k, b, e, at, tol_deg)? {
+                    Some((n, split)) => (n, Some(split)),
+                    None => continue,
+                },
             };
             // two pieces joined are one edge, which takes one size
             let Some(reach) = edges
@@ -216,20 +272,94 @@ pub fn short_seam_piece_faces(
             if !(no_longer_than(k, b, e, reach)? || no_longer_than(k, b, n, reach)?) {
                 continue;
             }
+            if let Some(split) = split {
+                if !out.splits.iter().any(|s| s.edge == split.edge) {
+                    out.splits.push(split);
+                }
+                continue;
+            }
             for x in vertex::edges(b, at, None)? {
                 if x == e || x == n {
                     continue;
                 }
                 let on = edge::faces(b, x, None)?;
                 if let [f] = on.as_slice() {
-                    if !faces.contains(f) && edge::is_seam(k, b, x)? {
-                        faces.push(*f);
+                    if !out.faces.contains(f) && edge::is_seam(k, b, x)? {
+                        out.faces.push(*f);
                     }
                 }
             }
         }
     }
-    Ok(faces)
+    Ok(out)
+}
+
+/// The chain edge `e` continued across its end `at` where a seam split ([`seam_split`]: two
+/// faces on one closed cone or cylinder that its seam splits apart) cuts it: `at`'s only other
+/// edges are the split's edge and N, `e` between one of the split's faces and a face P, N
+/// between the other and P, G1 at `at` (within `ang_tol_deg`). N and the split; `None`
+/// otherwise, for a closed `e`, and where the split cannot be read (a seam is only the
+/// surface's parameterisation: the chain is then blended across it as it is).
+///
+/// # Errors
+/// A cancellation of reading the split; those of the topology walks and the tangent test.
+fn across_seam_split(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    ang_tol_deg: f64,
+) -> Result<Option<(EdgeId, SeamSplit)>> {
+    if edge::is_closed(b, e)? {
+        return Ok(None);
+    }
+    let at_edges = vertex::edges(b, at, None)?;
+    if at_edges.len() != 3 || !at_edges.contains(&e) {
+        return Ok(None);
+    }
+    for &x in &at_edges {
+        if x == e {
+            continue;
+        }
+        let Some(&n) = at_edges.iter().find(|&&y| y != e && y != x) else {
+            continue;
+        };
+        let split = match seam_split(k, b, x, &[]) {
+            Ok(Some(split)) => split,
+            Ok(None) => continue,
+            Err(c) if c.is_cancelled() => return Err(c),
+            Err(_) => continue,
+        };
+        if edge::is_closed(b, n)? {
+            continue;
+        }
+        let [f, g] = split.faces;
+        let (on_e, on_n) = (edge::faces(b, e, None)?, edge::faces(b, n, None)?);
+        // the face beside `face` across an edge on `on`, neither of the split's faces
+        let beside = |on: &[FaceId], face: FaceId| match on {
+            [p, q] if *q == face && *p != f && *p != g => Some(*p),
+            [p, q] if *p == face && *q != f && *q != g => Some(*q),
+            _ => None,
+        };
+        let across = |one: FaceId, other: FaceId| {
+            beside(&on_e, one).is_some_and(|p| beside(&on_n, other) == Some(p))
+        };
+        if !(across(f, g) || across(g, f)) {
+            continue;
+        }
+        let (g1, _) = crate::blend::fillet_corner::p1::test_g1_continuity(
+            k,
+            b,
+            Some(at),
+            Some(e),
+            Some(n),
+            ang_tol_deg,
+        )?;
+        if g1 {
+            return Ok(Some((n, split)));
+        }
+    }
+    Ok(None)
 }
 
 const OP: &str = "blend::seam_pieces::chain_off_short_seam_pieces";

@@ -11834,36 +11834,42 @@ fn pocket_with_boss(wall: f64, seam: f64) -> (Body, Vec<usize>) {
 
 /// #23833: the floor of a pocket with a round boss on its end wall, rounded r 1.5. With the
 /// boss's seam inside the pocket at 35.13 degrees (where solidcraft-cli puts it), 6.68 degrees
-/// short of the pocket's corner on the boss, the floor edge along the boss is two edges, and
-/// the round of the short one ends 15.66 degrees past the seam, where it meets the side wall's
-/// round: the class of that round read the ball's centre on the cylinder's offset there but
-/// its foot on the cylinder at the seam (7.5 cos(15.66 degrees) - 6 = 1.2217 for a ball of
-/// 1.5), and the round failed ("Fillet Surface Computation Failure"). The seam changes no
-/// geometry, so with it there, in the middle of the boss's exposed arc (0), in the wall (180)
-/// and on the mirror image (the boss on the other end wall, the seam in the wall), the round
-/// builds a valid solid and adds the same volume: each body's faces lie within the body's
-/// tolerance (1e-5) of the same exact surfaces, so the volumes differ by at most that
-/// tolerance times the body's area, under 2 (80 50 + 80 8 + 50 8) + 2 pi 6 6 = 10306.
+/// short of the pocket's corner on the boss, the seam splits the boss's side face, its floor
+/// edge and its top edge in two, and the floor edge's piece between the seam and the corner is
+/// 6 (6.68 degrees) = 0.70 mm long, shorter than the round. The round failed there ("Fillet
+/// Surface Computation Failure"): the join section at the seam leaves the floor inside the side
+/// wall round's corner. The seam is only the cylinder's parameterisation, so the round turns it
+/// about the boss's axis into the middle of the gap the side face leaves (in the wall), and the
+/// two faces and the pieces of each edge are one again: it rounds the body as with the seam in
+/// the wall. With the seam in the middle of the boss's exposed arc (0) both pieces are 41.81
+/// degrees, 4.38 mm, longer than the round, and stay. Each case, the seam in the wall (180) and
+/// the mirror image (the boss on the other end wall, the seam in the wall) builds a valid solid
+/// and adds the same volume: each body's faces lie within the body's tolerance (1e-5) of the
+/// same exact surfaces, so the volumes differ by at most that tolerance times the body's area,
+/// under 2 (80 50 + 80 8 + 50 8) + 2 pi 6 6 = 10306.
 ///
 /// The counts: the plate and its pocket have 11 faces; the boss covers the pocket's near end
 /// wall (radius 6 against its half-width 4), so its side face takes that wall's place, and a
 /// seam inside the pocket splits that face, its floor edge and its top edge in two (12 faces,
-/// 27 edges, 18 vertices; 11, 24, 16 with the seam in the wall). Each of the loop's n edges
-/// becomes a round, bounded by its two rails and by a section edge at each end shared with the
-/// next round, and each of the loop's n vertices splits into the floor rails' meeting and the
-/// wall rails' meeting: n faces, 3n - n edges and n vertices more. The rounds between two
-/// planes are cylinders, those along the boss tori about its axis.
+/// 27 edges, 18 vertices; 11, 24, 16 with the seam in the wall, or once the round has joined
+/// them). Each of the m edges of the loop the round sees becomes a round, bounded by its two
+/// rails and by a section edge at each end shared with the next round, and each of the loop's
+/// m vertices splits into the floor rails' meeting and the wall rails' meeting: m faces,
+/// 3m - m edges and m vertices more. The rounds between two planes are cylinders; the one
+/// along the boss is the section's arc turned about the boss's axis, a surface of revolution
+/// (the solver's round along a circular edge, `calc_torus_fillet_geom`).
 #[test]
 fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
     all_fixes();
     let r = 1.5;
     let bound = 1e-5 * 10306.0;
     let mut added = Vec::new();
-    for (wall, seam, n) in [
-        (-15.0, 35.13, 5),
-        (-15.0, 0.0, 5),
-        (-15.0, 180.0, 4),
-        (15.0, 35.13, 4),
+    // (the boss's wall, its seam, the floor loop's edges, the rounds)
+    for (wall, seam, n, m) in [
+        (-15.0, 35.13, 5, 4),
+        (-15.0, 0.0, 5, 5),
+        (-15.0, 180.0, 4, 4),
+        (15.0, 35.13, 4, 4),
     ] {
         let case = format!("the boss on x = {wall}, its seam at {seam} degrees");
         let (b, picks) = pocket_with_boss(wall, seam);
@@ -11880,20 +11886,29 @@ fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
         assert!(b.is_manifold_solid().unwrap(), "{case}");
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{case}: {report}");
+        let split = m - 4;
         assert_eq!(
             b.counts().unwrap(),
-            [11 + split + n, 24 + 3 * split + 2 * n, 16 + 2 * split + n],
+            [11 + split + m, 24 + 3 * split + 2 * m, 16 + 2 * split + m],
             "{case}: after"
         );
         let (_, brep) = kernel_copy(&b);
         let mut kinds: Vec<&str> = made
             .made
             .iter()
-            .map(|&f| surface_kind_name(brep.face(brep.face_list()[f]).unwrap().surface.as_ref().unwrap()))
+            .map(|&f| {
+                surface_kind_name(
+                    brep.face(brep.face_list()[f])
+                        .unwrap()
+                        .surface
+                        .as_ref()
+                        .unwrap(),
+                )
+            })
             .collect();
         kinds.sort_unstable();
         let mut want = vec!["cone"; 3];
-        want.extend(vec!["torus"; n - 3]);
+        want.extend(vec!["surface-of-revolution"; m - 3]);
         want.sort_unstable();
         assert_eq!(kinds, want, "{case}: the rounds' surfaces");
         added.push(b.volume(1e-10).unwrap() - before);

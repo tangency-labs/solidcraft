@@ -4558,14 +4558,39 @@ fn chamfer_sides_impl(
         // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
         // the seam moved off the chain first, the pieces joined (#19691)
         let reach = size.right_wedge_reach();
+        // each edge's face across from the one the chamfer runs along, for a face a seam
+        // split's join takes out (#23833)
+        let mut across = Vec::new();
+        for (&e, &f) in picked.iter().zip(&faces) {
+            across.push(edge::faces(b, e, None)?.into_iter().find(|&x| x != f));
+        }
         let off = chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach));
         let (picked, faces) = match off? {
-            Some(kept) => (
-                kept.iter().map(|&(_, e)| e).collect(),
-                kept.iter()
-                    .filter_map(|&(i, _)| faces.get(i).copied())
-                    .collect(),
-            ),
+            Some(kept) => {
+                let mut along = Vec::new();
+                for &(i, e) in &kept {
+                    let Some(&f) = faces.get(i) else {
+                        continue;
+                    };
+                    if b.face(f).is_ok() {
+                        along.push(f);
+                        continue;
+                    }
+                    // the face joined across the seam took its place on the edge
+                    let other = across.get(i).copied().flatten();
+                    let Some(joined) = edge::faces(b, e, None)?
+                        .into_iter()
+                        .find(|&x| Some(x) != other)
+                    else {
+                        return Err(SolidError::invalid_input(
+                            "chamfer_sides",
+                            "no face took the place of one a seam's join took out",
+                        ));
+                    };
+                    along.push(joined);
+                }
+                (kept.iter().map(|&(_, e)| e).collect(), along)
+            }
             None => (picked, faces),
         };
         let p = Pass {
