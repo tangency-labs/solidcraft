@@ -5841,6 +5841,8 @@ mod tests {
         ])));
         h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(choices.lock().unwrap().pop_front()))));
         control(&mut h.app, &json!({"action":"close_all", "answer":"save"}));
+        // The save worker finds the file changed on disk; the question opens when its answer is read.
+        crate::save_job::tick(&mut h.app, true);
         assert!(h.app.disk_prompt);
         control(&mut h.app, &json!({"changed_on_disk":"save_copy"}));
         crate::file_picker::tick(&mut h.app, &h.ctx);
@@ -5874,6 +5876,8 @@ mod tests {
             Box::pin(std::future::ready(None))
         }));
         control(&mut h.app, &json!({"action":"close_all", "answer":"save"}));
+        // The save worker finds the file changed on disk; the question opens when its answer is read.
+        crate::save_job::tick(&mut h.app, true);
         assert!(h.app.disk_prompt);
         control(&mut h.app, &json!({"changed_on_disk":"save_copy"}));
         crate::file_picker::tick(&mut h.app, &h.ctx);

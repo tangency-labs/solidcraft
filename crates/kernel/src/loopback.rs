@@ -105,6 +105,28 @@ impl LoopbackKernel {
         Some(made.map(Self::hold_made).map_err(BackendError::from))
     }
 
+    /// [`LoopbackKernel::held`] for several bodies.
+    fn held_each(made: crate::Result<Vec<Body>>) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        Some(made.map(|bodies| bodies.into_iter().map(Self::hold_made).collect()).map_err(BackendError::from))
+    }
+
+    /// The loopback's face ids as record indices (its ids are its record's indices).
+    fn indices(ids: &[u64]) -> Option<Vec<usize>> {
+        ids.iter().map(|&id| usize::try_from(id).ok()).collect()
+    }
+
+    /// A split tool as solidcore takes it: a face tool's body the loopback's own form. `None`
+    /// for a face of a body the loopback does not hold.
+    fn tool<'a>(tool: &solidcraft_kernel_api::HeldSplitTool<'a>) -> Option<crate::SplitTool<'a>> {
+        use solidcraft_kernel_api::HeldSplitTool;
+        Some(match *tool {
+            HeldSplitTool::Plane(p) => crate::SplitTool::Plane(p),
+            HeldSplitTool::Face { body, face } => crate::SplitTool::Face { body: Self::own(body)?, face: usize::try_from(face).ok()? },
+            HeldSplitTool::Curves { plane, curves, along } => crate::SplitTool::Curves { plane, curves: curves.to_vec(), along },
+            HeldSplitTool::Curves3d { wires } => crate::SplitTool::Curves3d { wires: wires.to_vec() },
+        })
+    }
+
     /// One body solidcore made on the loopback's own forms, held by the loopback.
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
         let body = own(&body).cloned().unwrap_or(body);
@@ -233,6 +255,54 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         angle: f64,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::draft(Self::own(body)?, faces, neutral, pull, angle))
+    }
+
+    fn split_faces(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[u64],
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let faces = Self::indices(faces)?;
+        Self::held(crate::split_faces(Self::own(body)?, &faces, &Self::tool(tool)?))
+    }
+
+    fn split_body(
+        &self,
+        body: &dyn HeldBody,
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        Self::held_each(crate::split_body(Self::own(body)?, &Self::tool(tool)?))
+    }
+
+    fn split_body_by_faces(
+        &self,
+        body: &dyn HeldBody,
+        sheet: &dyn HeldBody,
+        face: u64,
+        faces: &[u64],
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        let (face, faces) = (usize::try_from(face).ok()?, Self::indices(faces)?);
+        Self::held_each(crate::split_body_by_faces(Self::own(body)?, Self::own(sheet)?, face, &faces))
+    }
+
+    fn split_body_by_sheet_where_it_cuts(
+        &self,
+        body: &dyn HeldBody,
+        sheet: &dyn HeldBody,
+        face: u64,
+    ) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
+        let made = crate::split_body_by_sheet_where_it_cuts(Self::own(body)?, Self::own(sheet)?, usize::try_from(face).ok()?);
+        Some(made.map(|parts| parts.map(|p| p.into_iter().map(Self::hold_made).collect())).map_err(BackendError::from))
+    }
+
+    fn trim_keep(
+        &self,
+        body: &dyn HeldBody,
+        tool: &solidcraft_kernel_api::HeldSplitTool<'_>,
+        keep: solidcraft_kernel_api::TrimKeep<'_>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::trim_keep(Self::own(body)?, &Self::tool(tool)?, keep))
     }
 
     fn sweep(
@@ -873,6 +943,50 @@ mod tests {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, splits of a body it holds (its faces, the body into parts,
+    /// by a plane or by a face of another body it holds) are made by it, held by it, with
+    /// solidcore's faces, parts and history renumbered, and the face map read from that history.
+    #[test]
+    fn a_registered_kernel_splits_the_bodies_it_holds() {
+        use solidcore_record::Plane;
+        let solid = boxed();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let at = Plane { origin: Vec3::new(0.0, 0.0, 12.0), ..Plane::XY };
+        let plane = crate::SplitTool::Plane(at);
+        // The faces the plane crosses: the four sides.
+        let sides: Vec<usize> = (0..solid.face_count()).filter(|&f| crate::split_faces(&solid, &[f], &plane).is_ok()).collect();
+        assert_eq!(sides.len(), 4);
+        let cutter = crate::box_solid(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(15.0, 25.0, 12.0)).unwrap();
+        let top = (0..cutter.face_count())
+            .find(|&f| crate::split_body(&solid, &crate::SplitTool::Face { body: &cutter, face: f }).is_ok_and(|p| p.len() == 2))
+            .expect("a face of the cutter cuts the box");
+        let held_cutter = hold(Body::from_record_unheld(cutter.record().clone()).unwrap());
+        let want_faces = crate::split_faces_with_map(&solid, &sides, &plane).unwrap();
+        let want_parts = crate::split_body(&solid, &plane).unwrap();
+        let want_by_face = crate::split_body(&solid, &crate::SplitTool::Face { body: &cutter, face: top }).unwrap();
+        let (got_faces, got_parts, got_by_face) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::split_faces_with_map(&held, &sides, &plane).unwrap(),
+                crate::split_body(&held, &plane).unwrap(),
+                crate::split_body(&held, &crate::SplitTool::Face { body: &held_cutter, face: top }).unwrap(),
+            )
+        });
+        let ours = |b: &Body| b.held_body().is_some_and(|b| b.as_any().is::<Loopback>());
+        assert!(ours(&got_faces.0), "split_faces: the loopback holds the result");
+        assert_eq!(got_faces.0.face_count(), want_faces.0.face_count());
+        assert_eq!(got_faces.0.history(), want_faces.0.history(), "split_faces: solidcore's history, renumbered");
+        assert_eq!(got_faces.1, want_faces.1, "split_faces: the face map, read from the history");
+        for (what, got, want) in [("split_body by a plane", &got_parts, &want_parts), ("split_body by a face", &got_by_face, &want_by_face)] {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (g, w) in got.iter().zip(want) {
+                assert!(ours(g), "{what}: the loopback holds each part");
+                assert_eq!((g.face_count(), g.edge_count()), (w.face_count(), w.edge_count()), "{what}");
+                assert_eq!(g.history(), w.history(), "{what}: solidcore's history, renumbered");
+            }
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
