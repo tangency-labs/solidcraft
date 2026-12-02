@@ -439,13 +439,15 @@ fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
     ui.label(egui::RichText::new(text).size(t.font_small).color(count_ink(&t)))
 }
 
-/// The loose end counts' ink: the theme's `warning_note` where it reads on the panel at 4.5:1. A
-/// theme's own ink on a tab's opaque panel can fall short, and neither may change there (a tab
-/// changes surfaces only, an authored colour stays), so the count then takes the ink
-/// [`Tokens::derived_warning_note`] gives on that panel, still a warning colour.
+/// The loose end counts' ink: the theme's `warning_note` where it reads on the panel at 4.5:1, as
+/// drawn there (a translucent ink over the panel). A theme's own ink on a tab's opaque panel can
+/// fall short, and neither may change there (a tab changes surfaces only, an authored colour
+/// stays), so the count then takes the ink [`Tokens::derived_warning_note`] gives on that panel,
+/// still a warning colour.
 fn count_ink(t: &Tokens) -> egui::Color32 {
     let panel = t.panel.to_opaque();
-    if solidcraft_theme::contrast_ratio(t.warning_note.to_opaque(), panel) >= 4.5 { t.warning_note } else { t.derived_warning_note() }
+    let drawn = solidcraft_theme::composite(t.warning_note, panel);
+    if solidcraft_theme::contrast_ratio(drawn, panel) >= 4.5 { t.warning_note } else { t.derived_warning_note() }
 }
 
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
@@ -1368,8 +1370,9 @@ mod tests {
     }
 
     /// A theme's own `warning_note` that does not read on a tab's opaque panel (white text, a grey
-    /// count, the panel lightened from #202020 to #444444) leaves the count readable: it takes the
-    /// ink derived on that panel. Where the theme's ink reads, the count keeps it.
+    /// count, the panel lightened from #202020 to #444444), or a translucent one that does not read
+    /// as drawn over it, leaves the count readable: it takes the ink derived on that panel. Where
+    /// the theme's ink reads, the count keeps it.
     #[test]
     fn the_count_reads_on_a_tab_panel_a_themes_own_ink_does_not() {
         use egui::Color32;
@@ -1384,6 +1387,13 @@ mod tests {
         let ink = count_ink(&t);
         assert!(contrast_ratio(ink, t.panel) >= 4.5, "{ink:?}: {}", contrast_ratio(ink, t.panel));
         assert_ne!(ink, t.text, "still a warning colour, not plain text");
+        // A translucent theme ink is read as drawn over the panel: white at half alpha on #444444
+        // is about 3.8:1, though opaque white would be 9.7:1.
+        t.warning_note = Color32::from_rgba_unmultiplied(255, 255, 255, 0x80);
+        let drawn = |ink: Color32| solidcraft_theme::composite(ink, t.panel);
+        assert!(contrast_ratio(drawn(t.warning_note), t.panel) < 4.5);
+        let ink = count_ink(&t);
+        assert!(contrast_ratio(drawn(ink), t.panel) >= 4.5, "{ink:?}: {}", contrast_ratio(drawn(ink), t.panel));
         assert_eq!(count_ink(&Tokens::dark()), Tokens::dark().warning_note);
         assert_eq!(count_ink(&Tokens::light()), Tokens::light().warning_note);
     }
