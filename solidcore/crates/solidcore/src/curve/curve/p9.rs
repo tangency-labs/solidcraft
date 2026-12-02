@@ -117,8 +117,8 @@ use crate::curve::curve::p2::{
     proj_signed_angle, CcGlobalSolver, CciGlobalSolver, Curve, CurveKind, CurvePropertyType,
     BSPLINE_CURVE_TYPE, LINE_TYPE,
 };
-use crate::curve::curve::p3::local_curve_intersect;
 use crate::curve::curve::p3::PointSolveOptions;
+use crate::curve::curve::p3::{curve_solve_newton, local_curve_intersect};
 use crate::curve::curve::p4::proj_dist;
 use crate::curve::curve::p5::{local_property_analysis, make_curve_cache};
 use crate::curve::curve::p6::is_measurable_box;
@@ -950,18 +950,36 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
         for (&g1, &g2) in guesses1.iter().zip(&guesses2) {
             // call LocalCurveSolve (status ignored upstream; passed on as the fork,
             // tangency-labs/smlib 8311f8e)
-            let found = match curve1.local_curve_solve::<O>(
-                k,
-                &ivl1,
-                curve2,
-                &ivl2,
-                local_solver_op,
-                tol,
-                Some(self.base.at_distance),
-                opt_slice,
-                [g1, g2],
-                handles,
-            )? {
+            let result = if local_solver_op == Op::ProjectedMinimize {
+                curve_solve_newton(
+                    k,
+                    curve1,
+                    &ivl1,
+                    curve2,
+                    &ivl2,
+                    local_solver_op,
+                    tol,
+                    Some(self.base.at_distance),
+                    opt_slice,
+                    [g1, g2],
+                    handles,
+                    Some(&mut self.rejected_projected_distance),
+                )
+            } else {
+                curve1.local_curve_solve::<O>(
+                    k,
+                    &ivl1,
+                    curve2,
+                    &ivl2,
+                    local_solver_op,
+                    tol,
+                    Some(self.base.at_distance),
+                    opt_slice,
+                    [g1, g2],
+                    handles,
+                )
+            };
+            let found = match result? {
                 (true, s) => Some(s),
                 (false, _) => None,
             };
@@ -1651,6 +1669,17 @@ impl Curve {
             &mut sols,
         )?;
 
+        // A rejected pair is still a feasible witness. Do not claim a global
+        // minimum farther than a point that the search itself evaluated.
+        if op == Op::ProjectedMinimize && gs.rejected_projected_distance.is_finite() {
+            for index in (0..sols.len()).rev() {
+                if sols.at(index)?.start.solution_value > gs.rejected_projected_distance + dist_tol
+                {
+                    sols.remove_at(index, 1);
+                }
+            }
+        }
+
         Ok(sols)
     }
 
@@ -1736,6 +1765,15 @@ impl Curve {
                 .unwrap_or_else(Extent3d::new));
         }
 
+        // Not upstream (#25037): content-keyed memo of curve tight boxes across bodies
+        // (gated on `Kernel::memoize_curve_caches`, shared via `SharedMemos`).
+        let memo_key = crate::query::face::bounds_memo::curve_digest(k, self, interval);
+        if let Some(key) = memo_key {
+            if let Some(cached) = crate::query::face::bounds_memo::lookup_curve(k, key) {
+                return Ok(cached);
+            }
+        }
+
         let mut tight_box = Extent3d::new();
 
         // First put in the end points.
@@ -1765,12 +1803,32 @@ impl Curve {
             }
         }
 
+        // Not upstream (#25037): if a certified loose box of the curve over `interval`
+        // already lies inside `tight_box` along axis `i`, no point of the curve can
+        // extend coordinate `i` beyond `tight_box`. Skipping `PerpendicularToVector`
+        // along that axis avoids degenerate all-zero subdivision (e.g. a planar circle
+        // in z = c tested against ±z) while keeping every exact coordinate extremum.
+        let certified_loose = match self.certified_bounding_box(k, interval) {
+            Ok(b) => b,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => None,
+        };
+
         // Now solve along curve.
-        for dir in [
-            Vec3::new(1.0, 0.0, 0.0), // +/- x
-            Vec3::new(0.0, 1.0, 0.0), // +/- y
-            Vec3::new(0.0, 0.0, 1.0), // +/- z
+        for (axis, dir) in [
+            (0usize, Vec3::new(1.0, 0.0, 0.0)), // +/- x
+            (1usize, Vec3::new(0.0, 1.0, 0.0)), // +/- y
+            (2usize, Vec3::new(0.0, 0.0, 1.0)), // +/- z
         ] {
+            if let Some(ref loose) = certified_loose {
+                if loose.is_defined()
+                    && tight_box.is_defined()
+                    && loose.min_at(axis) >= tight_box.min_at(axis)
+                    && loose.max_at(axis) <= tight_box.max_at(axis)
+                {
+                    continue;
+                }
+            }
             self.add_perpendicular_points(k, interval, dir, &mut pt, &mut |p| {
                 tight_box.add_point(p);
             })?;
@@ -1781,6 +1839,10 @@ impl Curve {
         self.add_turning_points(k, interval, &mut pt, &mut |p| {
             tight_box.add_point(p);
         })?;
+
+        if let Some(key) = memo_key {
+            crate::query::face::bounds_memo::insert_curve(k, key, tight_box);
+        }
 
         Ok(tight_box)
     }

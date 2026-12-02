@@ -1963,6 +1963,11 @@ pub const ELEMENTS: &[Element] = &[
             dropdown_picked(ui, "gallery_picked", &mut s.selected, &["One", "Two"]);
         });
     }),
+    element!("dropdown_grouped", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        row(ui, "Gallery", |ui| {
+            dropdown_grouped(ui, "gallery_grouped", &mut s.selected, &["One", "Two"], &[(0, "Group")]);
+        });
+    }),
     element!("selection_field", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
         row(ui, "Gallery", |ui| {
             selection_field(ui, "Point 1", Selection { active: true, filled: true });
@@ -2659,6 +2664,7 @@ fn gallery_covers_every_inline_element() {
                         | "scrub_text"
                         | "scrubbed"
                         | "selection_ink"
+                        | "gradient_strip"
                 ) {
                     assert!(names.contains(name.as_str()), "{file}: {name} needs a gallery entry");
                 }

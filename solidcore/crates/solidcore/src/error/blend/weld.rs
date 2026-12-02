@@ -10,8 +10,10 @@ use super::BlendFailure;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WeldGap {
-    /// Beads that meet at a vertex need a corner piece (#17916); the failure's site names the
-    /// vertex.
+    /// Beads that meet at a vertex in a way their corner is not built for yet (#17916): not two
+    /// beads at an outside corner, beads at a vertex with spans or a shaped end there, faces
+    /// not planar at the vertex, a wall not square to the face both beads lie on, or sections
+    /// that differ at an outside corner; the failure's site names the vertex.
     BeadsMeetAtVertex,
     /// A concave bead (sagitta below 0) on a face where the bound on its sagitta is not proved
     /// to keep the arc off the face between the toe and the edge: any face but a plane and the
@@ -29,12 +31,6 @@ pub enum WeldGap {
     /// ([`crate::blend::weld_bead::beads_apart`]); the bead on any joint is the foot blend's
     /// ([`crate::blend::weld_bead::bead_body`]). The failure's site names the edge.
     CurvedJoint,
-    /// A tapered or rounded end of a flat bead (sagitta 0): the planar sweep that cuts those
-    /// ends takes only a bead with a sagitta so far, even straight between two planes.
-    EndShapeOfFlatBead,
-    /// A tapered or rounded end of a bead on a joint that is not straight between two planes:
-    /// only the planar sweep cuts those ends so far; the foot blend ends square.
-    EndShapeOnCurvedJoint,
     /// A convex bead (sagitta above 0), on a joint that is not a straight edge between two
     /// planes, where another face of the part stands over the bead beyond a toe: it crosses
     /// the toe's normal within the arc's reach (an undercut lip, a dovetail, a hem;

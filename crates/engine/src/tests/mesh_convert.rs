@@ -1,5 +1,6 @@
 use super::*;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 
 /// A design whose only feature imports a 10 x 20 x 30 mm box as the mesh body `Mesh`. The

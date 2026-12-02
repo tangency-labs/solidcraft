@@ -68,6 +68,13 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
+To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
+turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
+shows their count and combined length, including arc lengths, and updates as the selection changes.
+The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
+For one or two items, use the readout or the Measure tool (I); two items show their distance and
+angle rather than a cumulative path length.
+
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
 number (1, 2 or 5 times a power of ten) in the design's units, and it changes as you zoom. In an
@@ -310,9 +317,20 @@ With **Hole Type** Countersink and Clearance, **Screw head** offers a countersun
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
 
+A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
+face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
+section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
+**Far counterbore depth**, or **Far countersink Ø** and **Far countersink angle**. The seat is cut
+back into the part from the face where the hole comes out of the bodies it cuts for the last time:
+through two plates with a gap, it is on the second plate's far face. Each copy of a patterned hole
+has its seat on its own far face, and a copy that misses the part is only a miss. Scripts use
+`far: {type: "countersink", cs_diameter, cs_angle}`, `far: {type: "counterbore", cb_diameter, cb_depth}`
+or `far: "same"` (the hole's own counterbore or countersink) on `solid.hole`.
+
 The **Thread** feature's **Hand** is **Right** (the default), **Left**, or **Both** (a right- and
 a left-handed groove crossing, as on a reversing screw). Scripts use `hand: "left"` (or `"right"`,
-`"both"`) on `solid.thread`; omitted, a thread is right-handed. Tapped holes are right-handed.
+`"both"`) on `solid.thread`; omitted, a thread is right-handed, unless its designation ends in LH
+(`M8x1-LH`). A tapped hole's **Hand** is Right or Left.
 
 **Shaft Spline** (MODEL › CREATE, in the Create menu) is one History feature that cuts a spline into a
 picked round shaft or bore, or, with nothing picked, makes a new splined shaft, a hub or both. Pick
@@ -573,7 +591,7 @@ still be added through `set`. The fields of the common features:
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body` |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
-| Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each) |
+| Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
 | Offset face | `distance`, `faces`, `body` |

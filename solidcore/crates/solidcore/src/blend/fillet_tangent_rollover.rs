@@ -81,6 +81,9 @@ pub struct Rollover {
     /// is the round's section all along the edge on it too (#18411). `false` for a rollover
     /// proposed from the ball's sections.
     pub prismatic_beyond: bool,
+    /// The ball rolls on `edge` itself, a sharp far edge: `face` is the face beyond it that
+    /// keeps the edge, and the rolled support is the edge's pipe ([`crate::blend::edge_support`]).
+    pub onto_edge: bool,
 }
 
 /// The faces a constant round's ball rolls onto across a smooth far edge of the face on each
@@ -195,6 +198,7 @@ pub fn tangent_rollover_supports(
                 face: beyond,
                 opposite_normals,
                 prismatic_beyond,
+                onto_edge: false,
             });
             break;
         }
@@ -864,6 +868,7 @@ fn cylinder_rollover_supports(
             face: beyond,
             opposite_normals,
             prismatic_beyond: true,
+            onto_edge: false,
         });
     }
     Ok(Some(out))

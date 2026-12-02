@@ -54,6 +54,16 @@
 //! | [`JacobianSurfaces`]                                     | the `rpSurface1`, `rpSurface2` arguments of `LoadJacobian` |
 //!
 //! Deviations:
+//! - **The edge curve continued as its end span.** (not upstream, tangency-labs/solidcraft#20705)
+//!   [`CurveBasedFs::evaluate_base_curve`] continues the edge curve past its ends C-infinity
+//!   (its end span's polynomial, `CreateExtendedCurve`'s precise extension), where upstream
+//!   continues it G1. The variable radius solver reads the curve's parameter as the radius
+//!   law's argument, and the law is continued past the edge as its end span's polynomial
+//!   (#2706): a G1 extension keeps the curve's tangent at the joint but not its speed, so the
+//!   radius by distance along the round turned there, a corner of the balls that neither the
+//!   law nor the faces have. The skin's hold (`FlushCurve`, #15256) cannot prove a skin of
+//!   smooth spans over that corner, and split the spans about it to its station cap (minutes
+//!   of work before the refusal). A rational arc's continuation stays on its conic.
 //! - **Rails that meet end at one point.** (WR-594, the fork's tangency-labs/smlib
 //!   `5fdefb9`; no longer opt-in) `CircularCrossSectionFsg::create_surface_from_curves`
 //!   moves both rails' end control points to their midpoint at an end where they lie
@@ -1876,8 +1886,10 @@ impl CurveBasedFs {
     /// `0..=num_derivs` of the extended curve (when there is one) or the original
     /// curve at `parameter`. A parameter within `SM_EFF_ZERO * (1 + |min| + |max|)`
     /// outside that curve's interval snaps to its end; one further out extends the
-    /// original (a B-spline based curve) with `G1` continuity to twice the overshoot,
-    /// at least a tenth of the interval length past the end, and keeps the extension.
+    /// original (a B-spline based curve) as its end span's polynomial (C-infinity, not
+    /// upstream's G1: the parameter runs on past the end at the speed it has there, as the
+    /// radius law read by it does, #2706) to twice the overshoot, at least a tenth of the
+    /// interval length past the end, and keeps the extension.
     ///
     /// # Errors
     ///
@@ -1951,7 +1963,11 @@ impl CurveBasedFs {
                 } else if extend_param < ivl.max() + len / 10.0 {
                     extend_param = ivl.max() + len / 10.0;
                 }
-                let extended = bsc.create_extended_curve(extend_param, ContinuityType::G1, true)?;
+                // (not upstream's G1, which keeps the tangent but not the speed: the radius law
+                // read by this parameter would turn at the joint, a corner of the balls; the
+                // module's Deviations)
+                let extended =
+                    bsc.create_extended_curve(extend_param, ContinuityType::CInfinity, true)?;
                 // (upstream evaluates a NULL extension: it is always made here, the
                 // parameter lies outside the original's interval)
                 let extended = extended.ok_or_else(|| {
@@ -2863,6 +2879,153 @@ fn equalise_singular_rows(
     Ok(surface)
 }
 
+/// Not upstream (WR-20446): makes a skin C1 across its seam when its first and last sections
+/// are one section (a round closing smoothly on itself along a closed edge). Upstream skins
+/// the ring as an open strip, so the rows next to its two ends come from independent end
+/// conditions and the ring kinks across its seam, which an offset opens into a gap of the
+/// distance times the kink. The last row is set to the first (a move within the zone
+/// tolerance, rail ends included) and each interior column's end legs to one derivative, the
+/// span-weighted mean of the two, which moves both rows next to the seam by the same, least
+/// amount. In homogeneous form, with equal end weights, so the projection is C1 too. The rail
+/// columns' legs are left as they are: the gate holds them C1 within the zone tolerance.
+///
+/// Left alone where the end rows differ by more than the zone tolerance, where a `u` side is
+/// singular (`[B597]` has made its first interior row one point), where a rail closes at a
+/// corner or is not C1 across the seam, or where the surface would move by more than
+/// `approx_tol_3d` next to the seam (an interior far from C1 is not this defect).
+fn equalise_closed_seam_rows(
+    k: &Kernel,
+    surface: BSplineSurface,
+    approx_tol_3d: f64,
+    op: &'static str,
+) -> Result<BSplineSurface> {
+    let num_u = surface.number_control_points(SurfParamType::U);
+    let num_v = surface.number_control_points(SurfParamType::V);
+    let degree = surface.degree(SurfParamType::U);
+    let (knots, mults) = surface.knots(SurfParamType::U, None)?;
+    let clamped = mults.first() == Some(&(degree + 1)) && mults.last() == Some(&(degree + 1));
+    if num_u < 4 || num_v < 2 || knots.len() < 2 || !clamped {
+        return Ok(surface);
+    }
+    let last = num_u - 1;
+    let h0 = knot(&knots, 1, op)? - knot(&knots, 0, op)?;
+    let h1 = knot(&knots, knots.len() - 1, op)? - knot(&knots, knots.len() - 2, op)?;
+    let whole = Surface::from(surface);
+    let tol = zone_tol_3d(k, &whole)?;
+    let singular = u64::from(whole.get_singularities(k, false, false)?.approx_singular);
+    let SurfaceKind::BSpline(surface) = whole.into_kind() else {
+        return Err(defect(
+            op,
+            "a surface made from a B-spline surface stays one",
+        ));
+    };
+    if singular & (SS_UMIN | SS_UMAX) != 0 {
+        return Ok(surface);
+    }
+    let home = ControlPointForm::HomogeneousRational;
+    let euclid = ControlPointForm::EuclideanRational;
+    let leg = |s: &BSplineSurface, i: usize, j: usize| -> Result<(Vec3, f64)> {
+        let (a, wa) = s.control_point(home, i, j)?;
+        let (b, wb) = s.control_point(home, i + 1, j)?;
+        Ok((b - a, wb - wa))
+    };
+    for j in 0..num_v {
+        let (p0, w0) = surface.control_point(euclid, 0, j)?;
+        let (pn, wn) = surface.control_point(euclid, last, j)?;
+        if !p0.closer_than(tol, pn) || (w0 - wn).abs() > EFF_ZERO * w0.abs().max(1.0) {
+            return Ok(surface);
+        }
+    }
+    let max_turn = crate::math::det::sin(crate::geom::tol::ANG_TOL_RAD);
+    for j in [0, num_v - 1] {
+        let (p0, _) = surface.control_point(euclid, 0, j)?;
+        let (p1, _) = surface.control_point(euclid, 1, j)?;
+        let (pm, _) = surface.control_point(euclid, last - 1, j)?;
+        let (pn, _) = surface.control_point(euclid, last, j)?;
+        let (ea, eb) = (p1 - p0, pn - pm);
+        let turn = ea.cross(eb).length() / (ea.length() * eb.length());
+        if turn.is_nan() || turn > max_turn || ea.dot(eb) <= 0.0 {
+            return Ok(surface);
+        }
+        let (a, wa) = leg(&surface, 0, j)?;
+        let (b, wb) = leg(&surface, last - 1, j)?;
+        let (a, wa, b, wb) = (a / h0, wa / h0, b / h1, wb / h1);
+        if (a - b).length() > tol / h0.min(h1)
+            || (wa - wb).abs() > EFF_ZERO_SQRT * wa.abs().max(1.0)
+        {
+            return Ok(surface);
+        }
+    }
+    let start = (0..num_v)
+        .map(|j| surface.control_point(home, 0, j))
+        .collect::<Result<Vec<_>>>()?;
+    let mut edited = surface.clone();
+    let mut largest: f64 = 0.0;
+    for (j, &(p, w)) in start.iter().enumerate() {
+        edited.set_control_point(home, last, j, p, w)?;
+    }
+    for (j, &(p, w)) in start.iter().enumerate().take(num_v - 1).skip(1) {
+        let (a, wa) = leg(&surface, 0, j)?;
+        let (b, wb) = leg(&surface, last - 1, j)?;
+        let d = (a + b) / (h0 + h1);
+        let dw = (wa + wb) / (h0 + h1);
+        for (i, q, wq) in [
+            (1, p + d * h0, w + dw * h0),
+            (last - 1, p - d * h1, w - dw * h1),
+        ] {
+            let (old, _) = surface.control_point(euclid, i, j)?;
+            largest = largest.max((old - q / wq).length());
+            edited.set_control_point(home, i, j, q, wq)?;
+        }
+    }
+    // With the weights all but unchanged, the surface moves about no more than its control
+    // points; past the fit tolerance, measure it over the spans the moved rows reach.
+    if largest > approx_tol_3d
+        && seam_edit_moves(k, &surface, &edited, &knots, degree)? > approx_tol_3d
+    {
+        return Ok(surface);
+    }
+    Ok(edited)
+}
+
+/// How far `edited` lies from `skin` over the first and last `degree` `u` spans (`knots` the
+/// distinct `u` knots), sampled eight times in each of those spans and in each `v` span.
+fn seam_edit_moves(
+    k: &Kernel,
+    skin: &BSplineSurface,
+    edited: &BSplineSurface,
+    knots: &[f64],
+    degree: usize,
+) -> Result<f64> {
+    let (v_knots, _) = skin.knots(SurfParamType::V, None)?;
+    if v_knots.len() < 2 {
+        return Ok(f64::INFINITY);
+    }
+    let eighths = |lo: f64, hi: f64| (0..=8).map(move |a| lo + (hi - lo) * f64::from(a) / 8.0);
+    let mut vs = Vec::new();
+    for pair in v_knots.windows(2) {
+        let &[lo, hi] = pair else { continue };
+        vs.extend(eighths(lo, hi));
+    }
+    let (before, after) = (Surface::from(skin.clone()), Surface::from(edited.clone()));
+    let spans = knots.len().saturating_sub(1);
+    let mut worst: f64 = 0.0;
+    for (s, pair) in knots.windows(2).enumerate() {
+        if s >= degree && s + degree < spans {
+            continue;
+        }
+        let &[lo, hi] = pair else { continue };
+        for u in eighths(lo, hi) {
+            for &v in &vs {
+                let uv = Point2::new(u, v);
+                let gap = before.evaluate_point(k, uv)? - after.evaluate_point(k, uv)?;
+                worst = worst.max(gap.length());
+            }
+        }
+    }
+    Ok(worst)
+}
+
 impl CircularCrossSectionFsg {
     /// `GetFilletSurfaceGeneratorType`.
     #[must_use]
@@ -3209,7 +3372,8 @@ impl CircularCrossSectionFsg {
         // internal points on that first internal row that are not the same.  We fix this
         // by making them all the same.  This means that all of the u-derivatives at the
         // singularity will be parallel: that's legal and doesn't cause problems. [B597]
-        equalise_singular_rows(k, fillet_surface, OP)
+        let fillet_surface = equalise_singular_rows(k, fillet_surface, OP)?;
+        equalise_closed_seam_rows(k, fillet_surface, approx_tol_3d, OP)
     }
 
     /// One cross section of `CreateSurfaceFromCurves` (the body of its loop over
@@ -3572,6 +3736,81 @@ mod tests {
             expected
         );
     }
+
+    /// A closed skin over a ring whose rails close C1 (the section's end legs are equal), its
+    /// interior column at `v = 1/2` with its first interior point moved off by `off`: six rows,
+    /// cubic in `u` on equal end spans, three columns.
+    fn closed_ring(off: f64) -> BSplineSurface {
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let ring = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (2.0, 5.0),
+            (-2.0, 5.0),
+            (-1.0, 0.0),
+            (0.0, 0.0),
+        ];
+        let net = ring
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| {
+                (0..3)
+                    .map(|j| {
+                        let lift = if i == 1 && j == 1 { off } else { 0.0 };
+                        CPoint::new(x, y + lift, f64::from(j), NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        BSplineSurface::from_gw_nurb(&NurbSurface::new(net, 3, 2, u, v).expect("net"))
+    }
+
+    fn net_of(s: &BSplineSurface) -> Vec<(Point3, f64)> {
+        let form = ControlPointForm::HomogeneousRational;
+        (0..6)
+            .flat_map(|i| (0..3).map(move |j| (i, j)))
+            .map(|(i, j)| s.control_point(form, i, j).expect("point"))
+            .collect()
+    }
+
+    /// WR-20446: a closed skin whose interior is far from C1 across its seam (the edit would
+    /// move it far past the fit tolerance) is left exactly as it was; one off by 1e-7 is made
+    /// C1 there, its rails untouched; one off by 3e-5 moves a control point 1.5e-5, past the
+    /// 1e-5 tolerance, but the surface by less, so it is made C1 too.
+    #[test]
+    fn closed_seam_rows_are_equalised_only_within_the_fit_tolerance() {
+        let k = Kernel::default();
+        let far = closed_ring(1.0);
+        let kept = equalise_closed_seam_rows(&k, far.clone(), 1e-5, "test").expect("kept");
+        assert_eq!(net_of(&kept), net_of(&far));
+
+        let near = closed_ring(1e-7);
+        let made = equalise_closed_seam_rows(&k, near.clone(), 1e-5, "test").expect("made");
+        let form = ControlPointForm::EuclideanRational;
+        let pt = |s: &BSplineSurface, i, j| s.control_point(form, i, j).expect("point").0;
+        let start = pt(&made, 1, 1) - pt(&made, 0, 1);
+        let end = pt(&made, 5, 1) - pt(&made, 4, 1);
+        assert!((start - end).length() <= 1e-15, "{start:?} {end:?}");
+        for j in [0, 2] {
+            for i in 0..6 {
+                assert_eq!(pt(&made, i, j), pt(&near, i, j));
+            }
+        }
+
+        let past = closed_ring(3e-5);
+        let made = equalise_closed_seam_rows(&k, past.clone(), 1e-5, "test").expect("made");
+        let moved = (pt(&made, 1, 1) - pt(&past, 1, 1)).length();
+        let (knots, _) = past.knots(SurfParamType::U, None).expect("knots");
+        let surface = seam_edit_moves(&k, &past, &made, &knots, 3).expect("moves");
+        eprintln!("closed ring 3e-5: control move {moved:e}, surface move {surface:e}");
+        assert!(moved > 1e-5 && surface < 1e-5, "{moved:e} {surface:e}");
+        let start = pt(&made, 1, 1) - pt(&made, 0, 1);
+        let end = pt(&made, 5, 1) - pt(&made, 4, 1);
+        assert!((start - end).length() <= 1e-15, "{start:?} {end:?}");
+    }
+
     use crate::blend::fillet_solver::p1::OffsetSurfaceSlot;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
@@ -3958,6 +4197,60 @@ mod tests {
             SolidError::blend_trace(OP_BASE, TraceFailure::CurveNotExtendable)
         );
         assert_eq!(fs.type_string(), "SmCurveBasedFS_TYPE");
+    }
+
+    /// tangency-labs/solidcraft#20705: past an arc's end the edge curve runs on as its end
+    /// span's polynomial, so it stays on the arc's circle and its parameter keeps the speed it
+    /// has at the end. A variable round reads its radius law by that parameter: with upstream's
+    /// G1 extension (tangent kept, speed not) the radius by distance turned at the edge's end,
+    /// and the skin's hold split the spans about the turn to its station cap.
+    #[test]
+    fn base_curve_runs_on_past_an_arc_on_its_circle_at_its_end_speed() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+        let k = &Kernel::default();
+        let radius = 960.0;
+        let frame = Axis2Placement::new(p(0.0, 0.0, 720.0), Vec3::X, Vec3::Y);
+        let arc = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            radius,
+            -90.0,
+            0.0,
+            NurbCircleParam::Quadratic,
+        )
+        .expect("arc");
+        let ivl = arc.natural_interval();
+        let at_end = arc.evaluate(ivl.max(), 1, true, true).expect("end");
+        let at_start = arc.evaluate(ivl.min(), 1, true, true).expect("start");
+        let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
+        fs.set_original_curve(Some(Curve::from(arc)));
+        let len = ivl.length();
+        for (t, end) in [(ivl.max(), &at_end), (ivl.min(), &at_start)] {
+            let out = if t == ivl.max() { 1.0 } else { -1.0 };
+            // well past the end: on the circle (z = 720, at the radius from its axis)
+            let far = fs
+                .evaluate_base_curve(k, t + out * 0.05 * len, 0)
+                .expect("extend");
+            let q = far[0];
+            assert!(
+                (q.z - 720.0).abs() < 1e-9 * radius,
+                "{q:?} leaves the arc's plane"
+            );
+            let off = (det::hypot(q.x, q.y) - radius).abs();
+            assert!(off < 1e-9 * radius, "{q:?} is {off} off the arc's circle");
+            // just past the end: the end's first derivative, its speed included
+            let near = fs
+                .evaluate_base_curve(k, t + out * 1e-7 * len, 1)
+                .expect("near");
+            let (d, d_end) = (near[1], end[1]);
+            let jump = (d - d_end).length() / d_end.length();
+            assert!(
+                jump < 1e-5,
+                "the parameter's derivative jumps by {jump} past the end: {d:?} after {d_end:?}"
+            );
+            fs.extended = None;
+        }
     }
 
     #[test]

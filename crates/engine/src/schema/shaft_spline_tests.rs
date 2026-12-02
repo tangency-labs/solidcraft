@@ -1,6 +1,7 @@
 //! Tests of the contract and reply of `shaft_spline.insert`.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{ShaftSplineAdded, ShaftSplineParams};
 use crate::Session;

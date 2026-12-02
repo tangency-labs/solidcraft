@@ -3000,6 +3000,7 @@ fn press_in_hardware_preview_says_what_the_sheet_cannot_hold() {
         lost: [6; 4],
         selected: [7; 4],
         mirrored: [6; 4],
+        wireframe: false,
         edge: [5; 4],
         ghost: false,
         glass_new: false,

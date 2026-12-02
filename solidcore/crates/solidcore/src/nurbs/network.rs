@@ -27,9 +27,10 @@
 //!   (within tolerance) is closed by moving each curve onto the crossing's mid-point, the move
 //!   spread linearly between crossings.
 //! - All curves of one direction, and the cross-boundary derivative functions, are fitted in one
-//!   common cubic spline space whose breaks include every crossing parameter (refined until each
-//!   is within tolerance): so they are compatible from the start and pass exactly through the
-//!   crossing points.
+//!   common cubic spline space whose breaks include every crossing parameter (refined where a
+//!   fit misses, until each is within tolerance at the quarter points and the midpoint of every
+//!   span: a sampled check, not a bound, [`fit_direction`]): so they are compatible from the
+//!   start and pass exactly through the crossing points.
 //! - The surface is Gordon's `S = P_u + P_v − P_uv` (W. J. Gordon, "Spline-blended surface
 //!   interpolation through curve networks", 1969; the NURBS Book, ch. 10, interpolation of a
 //!   bidirectional curve network): `P_u` interpolates the u-curves across v (skinning: the same
@@ -238,15 +239,12 @@ const MAX_SPANS: usize = 512;
 /// about 1e-13 of rounding from the curves' crossings, so finer breaks resolve nothing. A
 /// corner's graded mesh ([`fit_weighted`]) stops above it.
 const BREAK_GAP: f64 = 1e-12;
-/// Where a corner's weighted terms are checked in each cell ([`fit_weighted`]), as fractions of
-/// the cell: the quarter points and the midpoint. The error of a cubic that meets its data at a
+/// Where the fits of one direction are checked in each span ([`fit_direction`]) and a corner's
+/// weighted terms in each cell ([`fit_weighted`]), as fractions of the span or cell: the quarter
+/// points and the midpoint. The error of a cubic that meets its data at a
 /// cell's ends is `f⁗ h⁴ t²(1 − t)² / 24` (NURBS Book §9.2, Hermite remainder), largest at the
 /// midpoint; at the quarter points alone a check sees `t²(1 − t)²` at 9/16 of that peak.
 const SAMPLES: [f64; 3] = [0.25, 0.5, 0.75];
-/// Where the fits of one direction ([`fit_direction`]) are checked in each span: the quarter
-/// points, as in the construction this module was moved from. Checking them at [`SAMPLES`] too
-/// is a separate change.
-const DIRECTION_SAMPLES: [f64; 2] = [0.25, 0.75];
 /// The largest value, over the cells of a mesh graded by halving toward an end ([`graded`]),
 /// of the cubic spline with values 0 at every break, slope 1 at that end and slope 0 at the
 /// other, in units of the smallest cell's width `ε` ([`fit_weighted`]). The slopes `m_k` at the
@@ -265,6 +263,39 @@ const CORNER_PEAK: f64 = 0.171;
 /// the one before), `|m₁| < 1/2` for any next span `h₁` (`2 − √3` on even spans), and the cubic
 /// stays below `0.193 h`.
 const LEAN_PEAK: f64 = 0.2;
+/// The misfit a kink leaves at the quarter point nearer it, in units of `h J` (`h` the span's
+/// width, `J` the jump of the slope), when the kink sits at a break of equal spans
+/// ([`fit_direction`]'s length floor). Take `|x|` (`J = 2`) on breaks at the integers: the
+/// spline is even, so its slope at 0 is 0 and the error `e = s − |x|` has the slope `m₀ = −1`
+/// there from the right, values 0 at every break, and continuous second derivative at the
+/// others: `m_(k−1) + 4 m_k + m_(k+1) = 0`, whose decaying solution is `m_k = m₀ (√3 − 2)^k`.
+/// On `[0, 1]`, `e(τ) = m₀ τ (1 − τ)² − m₁ τ² (1 − τ)` with `m₁ = 2 − √3`, which is
+/// `−(9 + 3 (2 − √3)) / 64 = −0.1532` at `τ = 1/4`: `0.0766 h J`. Between two pieces of speed
+/// `σ` that meet at an angle `θ`, `J = 2 σ sin(θ/2)`, so the misfit is `2 · 0.0766 · L
+/// sin(θ/2)` for a span of length `L = σ h`. At `τ = 1/2` the same error is
+/// `−(1 + (2 − √3)) / 8`: `0.0792 h J`, 1.035 times this. The late-miss rules judge the quarter
+/// points only ([`fit_direction`]).
+///
+/// It is that value, not a lower bound. Computed for the review of #24604: a kink inside a
+/// span leaves as little as 0.060 `h J` on equal spans (17 % into the span), 0.040 on the
+/// meshes grading makes, and less in the first spans from the network's end. So the floor
+/// stops a kink above [`TANGENT_TOL`] at a break of equal spans; one up to about 1.3 times
+/// `TANGENT_TOL` inside the network, and larger ones in the first spans from an end, can be
+/// split far enough past the last level of equal spans to be fitted. A lower constant would
+/// stop those too, but would also refuse valid smooth input that builds with this one: a line
+/// with an arc of radius 1 mm between 20 mm lines, smooth 45° turns of radius 0.5 mm on curves
+/// of 80 to 200 mm, at the fit tolerance of 1e-4 mm.
+const KINK_QUARTER: f64 = 0.0766;
+/// The narrowest half width of an end span where a target gives two derivatives (G2), once
+/// the span is at [`fit_direction`]'s last level of equal spans or past it. Its interpolation
+/// system has rows of second
+/// derivatives that grow as the inverse square of that span's width, and the LU's pivot floor
+/// (1e-13 of its largest entry, `crate::geom::spline_space`) refuses the system as singular,
+/// an untyped failure, when the end span is about 2.7e-6 wide (a prototype of the system on
+/// 8 spans with the end span halved, measured for the design in #24604). A miss
+/// splits such an end span only while its half width is at least the floor, which leaves it at
+/// least 1e-4 wide, 37 times that; grading leaves it at least 2e-4 wide.
+const G2_END_FLOOR: f64 = 1e-4;
 /// Fewest spans the fitting starts with in one direction.
 const MIN_SPANS: usize = 8;
 /// Samples of a curve's arc-length table (its joints are added to them).
@@ -808,9 +839,13 @@ fn dist_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 /// A curve measured by arc length: `point(s)` with `s` in `[0, 1]` (reversed when `flipped`).
 ///
 /// The arc length is measured along a table of samples: evenly spaced in the curve's parameter,
-/// with the curve's joints added. Between the samples the curve's parameter follows a cubic
-/// spline through them, one per piece between joints ([`Piece`]), so the curve is as smooth along
-/// `s` as it is along its own parameter.
+/// with the curve's joints added. An inner even sample within half a cell of a joint is left out,
+/// so no cell is longer than one and a half even cells and none between a joint and an even sample
+/// is shorter than half of one: a cell much smaller than its neighbour would amplify the rounding
+/// in its chord and in a piece's end slope read inside it, or make its piece's spline singular.
+/// Between the samples the curve's parameter follows a cubic spline through them, one per piece
+/// between joints ([`Piece`]), so the curve is as smooth along `s` as it is along its own
+/// parameter.
 struct Track<'a> {
     id: CurveId,
     curve: Box<dyn NetCurve + 'a>,
@@ -826,7 +861,7 @@ struct Track<'a> {
     /// A side collapsed to a point ([`PointCurve`]).
     point: bool,
     /// The finite-difference step of [`Track::ders`]: a quarter of the smallest cell between
-    /// the evenly spaced samples.
+    /// the evenly spaced samples the table keeps.
     step: f64,
     /// The curve's sharpest joint ([`NetCurve::sharpest_joint`]).
     joint: Option<(Vec3, f64)>,
@@ -909,11 +944,18 @@ impl<'a> Track<'a> {
         joints.retain(|j| j.is_finite() && *j > 0.0 && *j < 1.0);
         joints.sort_by(f64::total_cmp);
         joints.dedup();
-        // The evenly spaced samples, less any within 1e-9 of a joint, and the joints.
+        // The evenly spaced samples and the joints. An inner sample within half a cell of a joint
+        // is left out, so no cell between a joint and an even sample is shorter than half an even
+        // cell, and none is longer than one and a half. An end sample is left out only for a
+        // joint within 1e-9 of it.
+        let half = 0.5 / TABLE as f64;
         let mut t: Vec<(f64, bool)> = (0..=TABLE)
-            .map(|k| k as f64 / TABLE as f64)
-            .filter(|tk| !joints.iter().any(|j| (j - tk).abs() < 1e-9))
-            .map(|tk| (tk, false))
+            .filter(|&k| {
+                let tk = k as f64 / TABLE as f64;
+                let near = if k == 0 || k == TABLE { 1e-9 } else { half };
+                !joints.iter().any(|j| (j - tk).abs() <= near)
+            })
+            .map(|k| (k as f64 / TABLE as f64, false))
             .chain(joints.iter().map(|j| (*j, true)))
             .collect();
         t.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1358,6 +1400,9 @@ struct Target<'f> {
     tol: f64,
     /// The sharpest joint of the curve it follows, named when it cannot be fitted.
     joint: Option<(Vec3, f64)>,
+    /// The network parameters of the joints of the curve it follows (for a cross-boundary
+    /// field, the conditioned curve's): breaks of the fit, where its derivatives may jump.
+    joints: Vec<f64>,
     /// At each end, where the curve crosses a conditioned curve: how its own tangent leans out
     /// of that curve's face.
     lean: [Option<Lean>; 2],
@@ -1425,38 +1470,399 @@ impl EndFit {
     }
 }
 
-/// The common cubic space of a direction and each target's control points in it: breaks at
-/// `base` (increasing, from 0 to 1) each split into equal parts, refined until every target is
-/// within its tolerance at [`DIRECTION_SAMPLES`] of every span. A G2 end gets one more knot in its end
-/// span, room for its second derivative. `ders` counts the derivatives at each end; a target
-/// that gives fewer there (a cross-boundary field at a corner, which is fitted free, #23840) is
-/// matched with values inside the end span in their place.
+/// One span of a direction's mesh ([`fit_direction`]): part `index` of base interval `interval`
+/// cut into `m₀ 2^level` equal parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    interval: usize,
+    level: u32,
+    index: u64,
+}
+
+/// How many grading passes [`Mesh::grade`] makes at most. A pass splits every span more than
+/// twice as wide as a refined neighbour, so a refinement's grading moves one span outward per
+/// pass and needs at most as many passes as the mesh has levels. The levels stay below 40: a
+/// span past the last equal level is split only while its half is at least `2 BREAK_GAP` wide
+/// ([`fit_direction`]), and `2^-40` of an interval no wider than 1 is below that; a narrow base
+/// interval's refined spans grade a wide neighbour down by one level per pass too, at most
+/// `log₂(1 / BREAK_GAP)` (40) levels.
+const GRADE_PASSES: usize = 64;
+
+/// A direction's mesh: its base intervals, each cut into equal parts at the levels of its spans.
+struct Mesh<'b> {
+    base: &'b [f64],
+    m0: u64,
+    spans: Vec<Span>,
+}
+
+impl Mesh<'_> {
+    /// How many parts of its interval a span at `level` is: `m₀ 2^level` (below `2^53`, so it
+    /// and every index are exact as floats).
+    fn parts(&self, level: u32) -> Step<u64> {
+        1u64.checked_shl(level)
+            .and_then(|p| p.checked_mul(self.m0))
+            .filter(|p| *p < 1u64 << 53)
+            .ok_or_else(|| internal("a span past the mesh's levels"))
+    }
+
+    /// The ends of base interval `i`.
+    fn interval(&self, i: usize) -> Step<(f64, f64)> {
+        match (self.base.get(i), self.base.get(i + 1)) {
+            (Some(&a), Some(&b)) => Ok((a, b)),
+            _ => Err(internal("a base interval index")),
+        }
+    }
+
+    /// Break `i` of `interval` cut at `level`: `a + (b − a) i / (m₀ 2^level)`, and the
+    /// interval's ends exactly. The equal cuts of the construction before refinement use the
+    /// same expression, so a mesh that is not refined has its breaks bit for bit; and a break
+    /// is the same float at every level that has it (`2i / 2n` rounds as `i / n`: both are
+    /// the same quotient of exact values).
+    fn at(&self, interval: usize, level: u32, i: u64) -> Step<f64> {
+        let (a, b) = self.interval(interval)?;
+        let n = self.parts(level)?;
+        Ok(if i == 0 {
+            a
+        } else if i >= n {
+            b
+        } else {
+            a + (b - a) * i as f64 / n as f64
+        })
+    }
+
+    /// The breaks: each span's start and the last span's end.
+    fn breaks(&self) -> Step<Vec<f64>> {
+        let mut out = Vec::new();
+        for s in &self.spans {
+            out.push(self.at(s.interval, s.level, s.index)?);
+        }
+        if let Some(s) = self.spans.last() {
+            out.push(self.at(s.interval, s.level, s.index.saturating_add(1))?);
+        }
+        Ok(out)
+    }
+
+    /// A span's width, from its interval and level (so spans of one interval compare exactly).
+    fn width(&self, s: Span) -> Step<f64> {
+        let (a, b) = self.interval(s.interval)?;
+        Ok((b - a) / self.parts(s.level)? as f64)
+    }
+
+    /// The mesh with each span flagged in `cut` split into its two halves.
+    fn split(&mut self, cut: &[bool]) -> Step<()> {
+        let mut out = Vec::new();
+        for (s, c) in self.spans.iter().zip(cut) {
+            if *c {
+                let level = s
+                    .level
+                    .checked_add(1)
+                    .ok_or_else(|| internal("a span past the mesh's levels"))?;
+                let index = s
+                    .index
+                    .checked_mul(2)
+                    .ok_or_else(|| internal("a span past the mesh's levels"))?;
+                self.parts(level)?;
+                out.push(Span { level, index, ..*s });
+                out.push(Span {
+                    level,
+                    index: index + 1,
+                    ..*s
+                });
+            } else {
+                out.push(*s);
+            }
+        }
+        self.spans = out;
+        Ok(())
+    }
+
+    /// Splits every span more than twice as wide as a neighbour that has been refined (level
+    /// above 0), pass by pass, until none is or [`GRADE_PASSES`] are made. Neighbouring spans
+    /// then differ by at most a factor 2 where the mesh was refined: the interpolant's
+    /// Lebesgue constant on a mesh graded over 10 levels is 3.2 at ratio 2, 19 at ratio 3 and
+    /// 153 at ratio 4 (computed for the design in #24604), so the misfit a span leaves does
+    /// not grow into its coarser neighbours. Spans of the start mesh are not split for each
+    /// other: neighbouring base intervals may differ by any factor, as without refinement. Nor
+    /// are spans across a joint where a target breaks (`corners`, [`breaks_at`]): equal spans
+    /// never graded across a base break, and a corner's misfit is judged on the spans its
+    /// misses make ([`fit_direction`]). An end flagged in `floor` (a target gives two
+    /// derivatives there) keeps an end span that halving would take below [`G2_END_FLOOR`] in
+    /// half width: a neighbour refined for its own misses must not narrow it toward the width
+    /// at which its interpolation system is singular.
+    fn grade(&mut self, corners: &[f64], floor: [bool; 2]) -> Step<()> {
+        for _ in 0..GRADE_PASSES {
+            let widths: Vec<f64> = self
+                .spans
+                .iter()
+                .map(|s| self.width(*s))
+                .collect::<Step<_>>()?;
+            let breaks = self.breaks()?;
+            // the break between span `i` and span `i + 1` is a corner
+            let corner = |i: usize| {
+                breaks
+                    .get(i + 1)
+                    .is_some_and(|x| corners.iter().any(|c| (c - x).abs() <= BREAK_GAP))
+            };
+            let finer = |w: f64, j: Option<usize>| {
+                j.and_then(|j| self.spans.get(j).zip(widths.get(j)))
+                    .is_some_and(|(n, wn)| n.level > 0 && w > 2.0 * wn)
+            };
+            let last = widths.len().saturating_sub(1);
+            let kept = |i: usize, w: f64| {
+                w / 4.0 < G2_END_FLOOR && ((i == 0 && floor[0]) || (i == last && floor[1]))
+            };
+            let cut: Vec<bool> = widths
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    let left = i.checked_sub(1).filter(|&j| !corner(j));
+                    let right = i.checked_add(1).filter(|_| !corner(i));
+                    !kept(i, w) && (finer(w, left) || finer(w, right))
+                })
+                .collect();
+            if !cut.contains(&true) {
+                return Ok(());
+            }
+            self.split(&cut)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether target `tg` breaks at its joint `j`: a curve whose one-sided tangents there turn by
+/// more than [`TANGENT_TOL`] (a corner), or a field whose one-sided values there differ by more
+/// than its tolerance. Each side is read with its own step, a 64th of `reach` on that side but
+/// at most a 64th of the way to the next joint or the network's end (the step of the
+/// arc-length table's end slopes, [`Track::new`]), so a short piece beside a long one is read
+/// inside itself: the tangents by second-order one-sided differences, the values extrapolated
+/// linearly from two points, off by about `|f‴| d²` or `|f″| d²` for the step `d`, against a
+/// turn or a jump of the first order. Only a joint at the network's end itself has no side
+/// there, and is no break. A tangent joint, where the misfit falls as `h²`, is split as any
+/// span is.
+fn breaks_at(tg: &mut Target, j: f64, reach: [f64; 2]) -> Step<bool> {
+    let (mut below, mut above) = (0.0f64, 1.0f64);
+    for &x in &tg.joints {
+        if x < j - BREAK_GAP {
+            below = below.max(x);
+        } else if x > j + BREAK_GAP {
+            above = above.min(x);
+        }
+    }
+    let (gl, gr) = (j - below, above - j);
+    if !(gt(gl, BREAK_GAP) && gt(gr, BREAK_GAP)) {
+        return Ok(false);
+    }
+    let (a, b) = (reach[0].min(gl) / 64.0, reach[1].min(gr) / 64.0);
+    let mut f = |x: f64| (tg.value)(x);
+    let (m2, m1, c, p1, p2) = (
+        f(j - 2.0 * a)?,
+        f(j - a)?,
+        f(j)?,
+        f(j + b)?,
+        f(j + 2.0 * b)?,
+    );
+    Ok(match tg.what {
+        Fitted::Curve(_) => {
+            let left = c * 3.0 - m1 * 4.0 + m2;
+            let right = p1 * 4.0 - c * 3.0 - p2;
+            // the angle between them; not a number (a side that stands still) breaks
+            let angle = det::atan2(left.cross(right).length(), left.dot(right));
+            angle.is_nan() || gt(angle, TANGENT_TOL)
+        }
+        Fitted::CrossTangent(_) => {
+            let jump = (m1 * 2.0 - m2).distance(p1 * 2.0 - p2);
+            jump.is_nan() || gt(jump, tg.tol)
+        }
+    })
+}
+
+/// Whether target `tg` breaks ([`breaks_at`]) at one of its joints at an end of the span
+/// `[lo, hi]`, each side read within the span's width.
+fn breaks_at_joint(tg: &mut Target, lo: f64, hi: f64) -> Step<bool> {
+    let h = hi - lo;
+    let near: Vec<f64> = tg
+        .joints
+        .iter()
+        .copied()
+        .filter(|j| (j - lo).abs() <= BREAK_GAP || (j - hi).abs() <= BREAK_GAP)
+        .collect();
+    for j in near {
+        if breaks_at(tg, j, [h, h])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The refusal for the worst fit: a curve whose misfit its lean out of a face accounts for is
+/// refused as leaning; else not fitted, naming the curve's sharpest joint where it turns.
+fn not_fitted((_, what, off, joint, lean): Worst) -> NetworkSurfaceRefusal {
+    if let (Fitted::Curve(curve), Some(l)) = (what, lean) {
+        return NetworkSurfaceRefusal::LeansOffFace {
+            curve,
+            boundary: l.boundary,
+            degrees: l.degrees,
+            strength: l.strength,
+        };
+    }
+    NetworkSurfaceRefusal::NotFitted {
+        what,
+        off,
+        joint: named(joint),
+    }
+}
+
+/// A joint named in a refusal: only one that turns (pieces that meet tangent are no corner).
+fn named(joint: Option<(Vec3, f64)>) -> Option<([f64; 3], f64)> {
+    joint
+        .filter(|(_, angle)| *angle > TANGENT_TOL)
+        .map(|(p, a)| (p.to_array(), a))
+}
+
+/// A target's misfit past its tolerance in one span ([`fit_direction`]).
+#[derive(Clone, Copy)]
+struct Miss {
+    span: usize,
+    target: usize,
+    /// The largest misfit past the tolerance at the span's samples ([`SAMPLES`]).
+    off: f64,
+    /// `off` over the target's tolerance.
+    ratio: f64,
+    /// The largest misfit past the tolerance at the span's quarter points; 0 where only the
+    /// midpoint misses.
+    quarter: f64,
+}
+
+/// The common cubic space of a direction and each target's control points in it, refined
+/// where the fit misses (#24604).
+///
+/// The start mesh cuts each interval of `base` (increasing, from 0 to 1) into `m₀` equal parts,
+/// `m₀ = ⌈MIN_SPANS / intervals⌉`. Each round fits every target in the mesh's space and checks
+/// it at [`SAMPLES`] of every span, the quarter points and the midpoint; every span where a
+/// target is off by more than its tolerance at one of them is split in half, and the mesh is
+/// graded ([`Mesh::grade`]). A G2 end gets one more knot in its end span, room for its second
+/// derivative. `ders` counts the derivatives at each end; a target that gives fewer there (a
+/// cross-boundary field at a corner, which is fitted free, #23840) is matched with values
+/// inside the end span in their place. A mesh that fits on its start is the start mesh, so
+/// such a network is built as with equal spans, bit for bit.
+///
+/// A fit that returns is within its tolerance at the quarter points and the midpoint of every
+/// span. That is a sampled check, not a bound (`u` runs across a span):
+/// - where the error has the shape of the Hermite remainder `u²(1 − u)²`, the midpoint is its
+///   peak;
+/// - where the target is a quartic on a span that the fit takes as one cubic piece, the error
+///   there is `u (1 − u) q(u)` with `q` quadratic (the fit meets the target at every break),
+///   and it is at most 1.8601 times the largest of its three samples: the Lebesgue constant
+///   `max Σᵢ |u (1 − u) ℓᵢ(u) / (uᵢ (1 − uᵢ))|`, `ℓᵢ` the quadratic Lagrange basis on
+///   `uᵢ = 1/4, 1/2, 3/4`, reached at `u = 0.128` and `0.872`. The quarter points alone give no
+///   such constant: `u (1 − u)(u − 1/4)(u − 3/4)` is 0 at both;
+/// - a feature narrower than a quarter of a span that lies between the samples and the breaks
+///   is not seen.
+///
+/// The level `K` is the last one equal spans doubled reached: the smallest `k` with
+/// `intervals m₀ 2^k · 2 > MAX_SPANS`. Up to it a span is split freely. The rules below judge a
+/// span's misfit at its quarter points only. [`KINK_QUARTER`] and the length floor are
+/// quarter-point values: the same kink reads 1.035 times as much at the midpoint, and so does a
+/// lean's end-span misfit on equal spans. Judged with them, a midpoint miss refuses networks
+/// that a check at the quarter points builds (a declared corner of 1.01° between lines of 18.4
+/// to 18.8 mm, at 1e-4 mm). So a span at `K` or past it that misses only at its midpoint is
+/// split, and refused as not fitted only where the floors of the last item forbid the split.
+///
+/// A span at `K` or past it that misses at a quarter point beside a joint where its target
+/// breaks ([`breaks_at_joint`]: a corner, or a field that jumps) refuses the network at once:
+/// the misfit there falls with `h` or not at all, and a coarser span across the joint only
+/// lowers it on this side, so the miss is a miss on equal spans at this level too. A tangent
+/// joint is split as any span is.
+/// Any other miss at `K` or past it is judged only when both its neighbours are at `K` or past
+/// it, as on equal spans at `K`: the misfit beside a jump of a derivative depends on the spans
+/// on both sides, and a coarser neighbour makes it larger. A coarser neighbour is split with
+/// it instead, and the miss is judged in a later round. A miss that is judged refuses the
+/// network instead of splitting when
+/// - it is an end span where the curve leans out of a conditioned face by more than its fit
+///   takes there, `LEAN_PEAK h |d1| sin θ` past the tolerance ([`LEAN_PEAK`]): a lean's misfit
+///   falls with `h`, so splitting would build a lean that equal spans refused. It is refused
+///   as leaning where that allowance is at least the misfit past the tolerance, as not fitted
+///   where it is not;
+/// - half the target's polyline through the span's ends and its quarter points is shorter than
+///   `L* = tol / (2 · 0.0766 sin(TANGENT_TOL / 2))` (about 746 tol). A kink of angle `θ` at a
+///   break of equal spans leaves `2 · 0.0766 · L sin(θ/2)` in a span of length `L`
+///   ([`KINK_QUARTER`]), so a span split only while half its polyline is at least `L*` does not
+///   fit a kink above [`TANGENT_TOL`] there. Inside a span, on graded spans and near the
+///   network's end a kink leaves less, so an undeclared kink up to about 1.3 times
+///   `TANGENT_TOL`, and larger ones in the first spans from an end, can be fitted past `K`. The
+///   polyline, not the chord, so that a hairpin is split;
+/// - it is an end span at an end where a target gives two derivatives and its half width is
+///   below [`G2_END_FLOOR`] (the mesh is shared, so a miss of any target there counts, and
+///   grading leaves such an end span as it is), or any span whose half width is below
+///   `2 BREAK_GAP` ([`BREAK_GAP`]).
+///
+/// More than [`MAX_SPANS`] spans refuse as the worst misfit of the round. Each round that does
+/// not return splits a span or refuses, so at most `MAX_SPANS` rounds run; the kernel's cancel
+/// token is polled each round and for each target.
+#[allow(clippy::too_many_lines)] // one refinement loop: fit, check, refuse or split
 fn fit_direction(
+    k: &Kernel,
     base: &[f64],
     ders: [usize; 2],
     targets: &mut [Target],
 ) -> Step<(Space, Vec<Vec<Vec3>>)> {
     let intervals = base.len().saturating_sub(1).max(1);
     // `intervals` is at least 1: a ceiling division, by a divisor that is never 0
-    let mut m = (MIN_SPANS + intervals - 1)
+    let m0 = (MIN_SPANS + intervals - 1)
         .checked_div(intervals)
         .unwrap_or(1);
-    loop {
-        let mut breaks = Vec::new();
-        for w in base.windows(2) {
-            if let [a, b] = w {
-                for k in 0..m {
-                    breaks.push(if k == 0 {
-                        *a
-                    } else {
-                        a + (b - a) * k as f64 / m as f64
-                    });
-                }
+    // The last level of equal spans: at most 6, as `intervals m₀` is at least MIN_SPANS.
+    let mut last = 0u32;
+    for level in 0..u32::BITS {
+        last = level;
+        let spans = intervals
+            .checked_mul(m0)
+            .and_then(|n| n.checked_mul(1usize.checked_shl(level)?))
+            .and_then(|n| n.checked_mul(2));
+        if spans.is_none_or(|n| n > MAX_SPANS) {
+            break;
+        }
+    }
+    let mut mesh = Mesh {
+        base,
+        m0: u64::try_from(m0).map_err(|_| internal("a span count"))?,
+        spans: Vec::new(),
+    };
+    for interval in 0..base.len().saturating_sub(1) {
+        for index in 0..mesh.m0 {
+            mesh.spans.push(Span {
+                interval,
+                level: 0,
+                index,
+            });
+        }
+    }
+    let kink = 2.0 * KINK_QUARTER * det::sin(TANGENT_TOL / 2.0);
+    // The joints where a target breaks, each side read at the last level of equal spans of its
+    // base interval: grading does not cross them.
+    let mut corners: Vec<f64> = Vec::new();
+    let level_k = mesh.parts(last)? as f64;
+    for tg in targets.iter_mut() {
+        k.check_cancelled(OP)?;
+        let joints = tg.joints.clone();
+        for j in joints {
+            let at = base.iter().position(|b| (b - j).abs() <= BREAK_GAP);
+            let side = |d: isize| {
+                let i = at?;
+                Some((base.get(i.checked_add_signed(d)?)? - base.get(i)?).abs())
+            };
+            let (Some(l), Some(r)) = (side(-1), side(1)) else {
+                continue;
+            };
+            if breaks_at(tg, j, [l / level_k, r / level_k])? {
+                corners.push(j);
             }
         }
-        if let Some(&last) = base.last() {
-            breaks.push(last);
-        }
+    }
+    let mut worst_seen: Option<Worst> = None;
+    for _ in 0..=MAX_SPANS {
+        k.check_cancelled(OP)?;
+        let breaks = mesh.breaks()?;
         let spans = breaks.len().saturating_sub(1);
         let mut space = Space::with_breaks(3, &breaks)?;
         let br = |k: usize| breaks.get(k).copied().unwrap_or(0.0);
@@ -1472,20 +1878,24 @@ fn fit_direction(
         let mut fits: Vec<EndFit> = Vec::new();
         let mut ctrls = Vec::new();
         let mut worst: Option<Worst> = None;
-        for tg in targets.iter_mut() {
+        let mut misses: Vec<Miss> = Vec::new();
+        let mut givens: Vec<[usize; 2]> = Vec::new();
+        for (ti, tg) in targets.iter_mut().enumerate() {
+            k.check_cancelled(OP)?;
             let given = [0, 1].map(|e| {
                 tg.ders
                     .get(e)
                     .map_or(0, Vec::len)
                     .min(ders.get(e).copied().unwrap_or(0))
             });
-            let k = if let Some(k) = fits.iter().position(|f| f.given == given) {
-                k
+            givens.push(given);
+            let fi = if let Some(fi) = fits.iter().position(|f| f.given == given) {
+                fi
             } else {
                 fits.push(EndFit::new(&space, &breaks, ders, given)?);
                 fits.len() - 1
             };
-            let fit = fits.get(k).ok_or_else(|| internal("an end fit index"))?;
+            let fit = fits.get(fi).ok_or_else(|| internal("an end fit index"))?;
             let data: Vec<Vec3> = fit
                 .interp
                 .conds()
@@ -1502,53 +1912,180 @@ fn fit_direction(
                 })
                 .collect::<Step<_>>()?;
             let ctrl = fit.interp.fit(&data)?;
-            for k in 0..spans {
-                let h = br(k + 1) - br(k);
+            for s in 0..spans {
+                let h = br(s + 1) - br(s);
                 // A lean at the crossing this span ends at, if it accounts for a misfit here:
                 // the end slope error leaves at most LEAN_PEAK h |d1| sin θ in the end span, and
                 // that is at least the part of the misfit past the tolerance, so without the lean
                 // the span would be within it.
-                let end = match (k == 0, k + 1 == spans) {
+                let end = match (s == 0, s + 1 == spans) {
                     (true, _) => Some(0),
                     (_, true) => Some(1),
                     _ => None,
                 };
                 let lean = end.and_then(|e| tg.lean.get(e).copied().flatten());
-                for q in DIRECTION_SAMPLES {
-                    let t = br(k) + h * q;
+                let (mut miss, mut quarter) = (0.0f64, 0.0f64);
+                for q in SAMPLES {
+                    let t = br(s) + h * q;
                     let off = space.eval(&ctrl, t, 0)?.distance((tg.value)(t)?);
-                    if off > tg.tol && worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
-                        let lean = lean.filter(|l| LEAN_PEAK * h * l.slope >= off - tg.tol);
-                        worst = Some((off / tg.tol, tg.what, off, tg.joint, lean));
+                    if off > tg.tol {
+                        miss = miss.max(off);
+                        // the late-miss rules judge the quarter points only
+                        if q != 0.5 {
+                            quarter = quarter.max(off);
+                        }
+                        if worst.as_ref().is_none_or(|(w, ..)| off / tg.tol > *w) {
+                            let lean = lean.filter(|l| LEAN_PEAK * h * l.slope >= off - tg.tol);
+                            worst = Some((off / tg.tol, tg.what, off, tg.joint, lean));
+                        }
                     }
+                }
+                if miss > 0.0 {
+                    misses.push(Miss {
+                        span: s,
+                        target: ti,
+                        off: miss,
+                        ratio: miss / tg.tol,
+                        quarter,
+                    });
                 }
             }
             ctrls.push(ctrl);
         }
-        match worst {
-            None => return Ok((space, ctrls)),
-            Some((_, what, off, joint, lean)) if spans * 2 > MAX_SPANS => {
-                // A curve whose misfit its lean out of a face accounts for is refused as leaning.
-                if let (Fitted::Curve(curve), Some(l)) = (what, lean) {
-                    return refuse(NetworkSurfaceRefusal::LeansOffFace {
-                        curve,
-                        boundary: l.boundary,
-                        degrees: l.degrees,
-                        strength: l.strength,
+        let Some(worst) = worst else {
+            return Ok((space, ctrls));
+        };
+        // Misses at the last level of equal spans or past it, the worst first: refuse where
+        // splitting would build what equal spans refused.
+        let mut late: Vec<Miss> = misses
+            .iter()
+            .filter(|m| mesh.spans.get(m.span).is_some_and(|sp| sp.level >= last))
+            .copied()
+            .collect();
+        late.sort_by(|a, b| b.ratio.total_cmp(&a.ratio));
+        // An end where some target gives two derivatives: its end span has a floor.
+        let g2 = [0, 1].map(|e| givens.iter().any(|g| g.get(e).is_some_and(|n| *n >= 2)));
+        let mut cut = vec![false; mesh.spans.len()];
+        for m in &misses {
+            if let Some(c) = cut.get_mut(m.span) {
+                *c = true;
+            }
+        }
+        for Miss {
+            span: s,
+            target: ti,
+            off,
+            quarter,
+            ..
+        } in late
+        {
+            let (lo, hi) = (br(s), br(s + 1));
+            let h = hi - lo;
+            let end = match (s == 0, s + 1 == spans) {
+                (true, _) => Some(0),
+                (_, true) => Some(1),
+                _ => None,
+            };
+            let two = end.and_then(|e| g2.get(e)).copied().unwrap_or(false);
+            let floor = (two && h / 2.0 < G2_END_FLOOR) || h / 2.0 < 2.0 * BREAK_GAP;
+            // A miss at the midpoint only is split, unless a floor forbids it: the rules below
+            // take quarter-point values (KINK_QUARTER, the length floor).
+            if quarter <= 0.0 {
+                if floor {
+                    let tg = targets.get(ti).ok_or_else(|| internal("a target index"))?;
+                    return refuse(NetworkSurfaceRefusal::NotFitted {
+                        what: tg.what,
+                        off,
+                        joint: named(tg.joint),
                     });
                 }
-                // A joint is named only when it turns: pieces that meet tangent are no corner.
-                return refuse(NetworkSurfaceRefusal::NotFitted {
-                    what,
-                    off,
-                    joint: joint
-                        .filter(|(_, angle)| *angle > TANGENT_TOL)
-                        .map(|(p, a)| (p.to_array(), a)),
-                });
+                continue;
             }
-            Some(_) => m *= 2,
+            let off = quarter;
+            {
+                let tg = targets
+                    .get_mut(ti)
+                    .ok_or_else(|| internal("a target index"))?;
+                // A corner first: a coarser span across it lowers the misfit on this side, so a
+                // miss here is a miss on equal spans at this level too.
+                if breaks_at_joint(tg, lo, hi)? {
+                    return refuse(NetworkSurfaceRefusal::NotFitted {
+                        what: tg.what,
+                        off,
+                        joint: named(tg.joint),
+                    });
+                }
+            }
+            // A miss is judged only between spans at the last level or past it, where equal
+            // spans had the same mesh on both sides: the misfit beside a jump of a derivative
+            // depends on the spans on both sides. A coarser neighbour is split with it instead.
+            let mut coarse = false;
+            for j in [s.checked_sub(1), s.checked_add(1)].into_iter().flatten() {
+                if mesh.spans.get(j).is_some_and(|sp| sp.level < last) {
+                    coarse = true;
+                    if let Some(c) = cut.get_mut(j) {
+                        *c = true;
+                    }
+                }
+            }
+            if coarse {
+                continue;
+            }
+            let tg = targets
+                .get_mut(ti)
+                .ok_or_else(|| internal("a target index"))?;
+            if let (Fitted::Curve(curve), Some(l)) =
+                (tg.what, end.and_then(|e| tg.lean.get(e).copied().flatten()))
+            {
+                let allowance = LEAN_PEAK * h * l.slope;
+                if allowance > tg.tol {
+                    // named as the cause only where it accounts for the misfit past the
+                    // tolerance, as for the worst misfit
+                    return refuse(if allowance >= off - tg.tol {
+                        NetworkSurfaceRefusal::LeansOffFace {
+                            curve,
+                            boundary: l.boundary,
+                            degrees: l.degrees,
+                            strength: l.strength,
+                        }
+                    } else {
+                        NetworkSurfaceRefusal::NotFitted {
+                            what: tg.what,
+                            off,
+                            joint: named(tg.joint),
+                        }
+                    });
+                }
+            }
+            let refusal = NetworkSurfaceRefusal::NotFitted {
+                what: tg.what,
+                off,
+                joint: named(tg.joint),
+            };
+            let mut length = 0.0;
+            let mut prev: Option<Vec3> = None;
+            for t in [lo, lo + h * 0.25, lo + h * 0.75, hi] {
+                let p = (tg.value)(t)?;
+                if let Some(q) = prev {
+                    length += p.distance(q);
+                }
+                prev = Some(p);
+            }
+            if !gt(length / 2.0 * kink, tg.tol) || floor {
+                return refuse(refusal);
+            }
         }
+        mesh.split(&cut)?;
+        mesh.grade(&corners, g2)?;
+        if mesh.spans.len() > MAX_SPANS {
+            return refuse(not_fitted(worst));
+        }
+        worst_seen = Some(worst);
     }
+    Err(worst_seen.map_or_else(
+        || internal("a fit that neither fits nor misses"),
+        |w| Stop::Refused(not_fitted(w)),
+    ))
 }
 
 /// Linear interpolation at `x` of `values` given at the increasing parameters `xs` (held
@@ -2079,11 +2616,11 @@ fn build(
         end_order_v,
         both,
     };
-    let made = construct(&mut us, &mut vs, &network, tol)?;
+    let made = construct(k, &mut us, &mut vs, &network, tol)?;
     if made.checks.is_empty() {
         return surface(&made.su, &made.sv, &made.net);
     }
-    let mut at_one = || at_strength_one(&mut us, &mut vs, &network, tol);
+    let mut at_one = || at_strength_one(k, &mut us, &mut vs, &network, tol);
     check_folds(k, &made, &mut at_one, extra)?;
     surface(&made.su, &made.sv, &made.net)
 }
@@ -2115,6 +2652,7 @@ struct Made {
 /// [`construct`] with every tangent strength set to 1, then put back: the surface the fold
 /// check compares with ([`check_folds`]).
 fn at_strength_one<'a>(
+    kernel: &Kernel,
     us: &mut [Track<'a>],
     vs: &mut [Track<'a>],
     network: &Network,
@@ -2127,7 +2665,7 @@ fn at_strength_one<'a>(
             c.strength = 1.0;
         }
     }
-    let made = construct(us, vs, network, tol);
+    let made = construct(kernel, us, vs, network, tol);
     let mut given = given.into_iter();
     for t in us.iter_mut().chain(vs.iter_mut()) {
         if let Some(c) = t.condition.as_mut() {
@@ -2141,6 +2679,7 @@ fn at_strength_one<'a>(
 /// fields, the fits and the sum, as a net with its spaces.
 #[allow(clippy::too_many_lines)] // one construction, kept in the shape it was moved in
 fn construct<'a>(
+    kernel: &Kernel,
     mut us: &mut [Track<'a>],
     mut vs: &mut [Track<'a>],
     network: &Network,
@@ -2313,7 +2852,8 @@ fn construct<'a>(
     if let Some(au) = &plain_u {
         base_u.extend(au.knots());
     }
-    base_u.extend(joint_breaks(us, &up));
+    let u_joints = joint_breaks(us, &up);
+    base_u.extend(u_joints.iter().flatten());
     let base_u = sorted_breaks(base_u);
     let (u_space, u_ctrl) = {
         let us_cell = std::cell::RefCell::new(&mut us);
@@ -2345,6 +2885,7 @@ fn construct<'a>(
                 ders,
                 tol: tol.fit,
                 joint,
+                joints: u_joints.get(i).cloned().unwrap_or_default(),
                 lean: leans(&ends_v, &v_ids, i),
             });
         }
@@ -2374,11 +2915,12 @@ fn construct<'a>(
                     ders: [Vec::new(), Vec::new()],
                     tol: tolerance,
                     joint: None,
+                    joints: u_joints.get(cond.curve).cloned().unwrap_or_default(),
                     lean: [None, None],
                 });
             }
         }
-        fit_direction(&base_u, end_order_v, &mut targets)?
+        fit_direction(kernel, &base_u, end_order_v, &mut targets)?
     };
     // Which fitted function is which: the u-curves, then per conditioned end its derivatives.
     let mut der_index: [[Option<usize>; 2]; 2] = [[None; 2]; 2];
@@ -2436,7 +2978,8 @@ fn construct<'a>(
     if let Some(av) = &plain_v {
         base_v.extend(av.knots());
     }
-    base_v.extend(joint_breaks(vs, &vp));
+    let v_joints = joint_breaks(vs, &vp);
+    base_v.extend(v_joints.iter().flatten());
     let base_v = sorted_breaks(base_v);
     let (v_space, v_ctrl) = {
         let vs_cell = std::cell::RefCell::new(&mut vs);
@@ -2466,6 +3009,7 @@ fn construct<'a>(
                 ders,
                 tol: tol.fit,
                 joint,
+                joints: v_joints.get(j).cloned().unwrap_or_default(),
                 lean: leans(&ends, &u_ids, j),
             });
         }
@@ -2491,10 +3035,11 @@ fn construct<'a>(
                 ders: [Vec::new(), Vec::new()],
                 tol: tolerance,
                 joint: None,
+                joints: v_joints.get(cond.curve).cloned().unwrap_or_default(),
                 lean: [None, None],
             });
         }
-        fit_direction(&base_v, end_order, &mut targets)?
+        fit_direction(kernel, &base_v, end_order, &mut targets)?
     };
     // Which fitted function is which: the v-curves, then per conditioned end its field.
     let mut der_index_v: [Option<usize>; 2] = [None; 2];
@@ -4199,15 +4744,20 @@ fn transpose(m: &[Vec<Vec3>]) -> Vec<Vec<Vec3>> {
         .collect()
 }
 
-/// The network parameters of the curves' joints. A curve's derivatives may jump at a joint (a
+/// The network parameters of each curve's joints. A curve's derivatives may jump at a joint (a
 /// natural cubic's third derivative does at each of its fit points), and a cubic spline follows
 /// such a jump only where it has a knot: without one there it converges slowly, and a curve that
 /// bends tightly at a joint can't be fitted within the tolerance at all.
-fn joint_breaks(tracks: &[Track], places: &[Placement]) -> Vec<f64> {
+fn joint_breaks(tracks: &[Track], places: &[Placement]) -> Vec<Vec<f64>> {
     tracks
         .iter()
         .zip(places)
-        .flat_map(|(t, p)| t.joint_params().into_iter().map(|s| p.param_of(s)))
+        .map(|(t, p)| {
+            t.joint_params()
+                .into_iter()
+                .map(|s| p.param_of(s))
+                .collect()
+        })
         .collect()
 }
 
@@ -5661,8 +6211,9 @@ mod tests {
     /// ([`Weighted`]) the corners' twists cancel, and the height is `β(u) ρ_v(v) w_v` with `ρ_v`
     /// that field less its values at the crossings (0 at y = 0, below 1e-8 at y = 10). Beyond
     /// 5 r the field is below 10 c 5 r e^-25 (1e-8 for c, r ≤ 10) plus its fit error: within
-    /// `SHARP_TOL_DER` at the quarter points of each span, so within 16/9 of it at the midpoint
-    /// (the Hermite remainder `t²(1 − t)²`, [`SAMPLES`]). `β` is at most 1/4 (`u (1 − u)`; with
+    /// `SHARP_TOL_DER` at the fit's samples of each span ([`SAMPLES`]), and taken as 16/9 of it
+    /// between them (the Hermite remainder `t²(1 − t)²` seen at the quarter points alone; the
+    /// samples bound no other shape). `β` is at most 1/4 (`u (1 − u)`; with
     /// both v-curves conditioned `u (1 − u)²`, at most 4/27) and `w_v` at most 1. The weighted
     /// terms' fit adds up to `TOL.fit`.
     const SHARP_FLAT: f64 = 0.25 * (16.0 / 9.0 * SHARP_TOL_DER + 1e-8) + TOL.fit;
@@ -5677,9 +6228,15 @@ mod tests {
     /// stays local: beyond 5 r from it, where both faces are flat, the surface is the plane.
     /// (Fed into the blends across the patch, the faces' mean twist made the middle sag by up
     /// to 9 mm.)
+    ///
+    /// Test change (#24604): c = 30 was refused as not fitted, its bending face's field (slope
+    /// up to 3000 per unit at the corner, varying on the scale r) beyond 512 equal spans of the
+    /// v-direction. The fit now refines only where it misses, which fits that field near the
+    /// corner in few spans; the bounds below are derived for any c, so c = 30 is held to them
+    /// as the others are.
     #[test]
     fn a_face_bending_sharply_at_a_corner_is_local() {
-        for c in [0.3, 1.0, 3.0, 10.0] {
+        for c in [0.3, 1.0, 3.0, 10.0, 30.0] {
             for r in [0.5, 1.0, 2.0] {
                 let (s, slope) = sharp_corner(c, r);
                 let (du, dv) = domain(&s);
@@ -5735,31 +6292,11 @@ mod tests {
                 }
             }
         }
-        // c = 30: the bending face's own field (up to 64 per unit, with its slope 3000 at the
-        // corner) is not fitted within 512 spans of the v-direction, before any weighting.
-        //
         // No test reaches CornerNotFitted, and none can cheaply: the corner's cell needs
         // `tol_der / (CORNER_PEAK s)` for a residual slope `s` at the corner, and goes below the
-        // break floor (4e-12) only for `s` near 1e9 times the fields' tolerance, while a field
-        // whose slope at the corner is 3000 times its size already fails its own fit, as here.
-        // Away from the corner the terms are the fields' splines times a weight that is smooth
-        // at the scale of the distance to the corner, which the graded mesh resolves.
-        for r in [0.5, 1.0, 2.0] {
-            let (us, vs) = sharp_curves(30.0, r, [false, false]);
-            let got = network_surface(&Kernel::default(), us, vs, TOL).unwrap();
-            assert!(
-                matches!(
-                    got,
-                    Err(NetworkSurfaceRefusal::NotFitted {
-                        what: Fitted::CrossTangent(id),
-                        joint: None,
-                        ..
-                    }) if id == v_id(0)
-                ),
-                "c = 30, r = {r}: {:?}",
-                got.map(|_| "built")
-            );
-        }
+        // break floor (4e-12) only for `s` near 1e9 times the fields' tolerance. Away from the
+        // corner the terms are the fields' splines times a weight that is smooth at the scale of
+        // the distance to the corner, which the graded mesh resolves.
     }
 
     /// The bounds (degrees) on the tilt of [`sharp_curves`]'s surface at the fraction `f` along
@@ -6980,8 +7517,11 @@ mod tests {
     }
 
     /// The fold check's work is bounded and cancellable (#24168 review). A cancelled kernel stops
-    /// the check of a strength above 1 at its first cell, as a cancel, not a refusal; strength 1
-    /// takes no check and builds. With no cells beyond one per patch, the fold of
+    /// the construction as a cancel, not a refusal. Strength 1 takes no fold check, but the fit
+    /// of each direction polls the cancel token before its first fit and each round after
+    /// (#24604: its rounds refine the spans where it misses, a count that depends on the
+    /// network), so strength 1 stops as a cancel too; it built here before the fit polled. With
+    /// no cells beyond one per patch, the fold of
     /// [`a_strength_that_would_fold_a_loft_is_refused`] at 3 cannot be quartered down to: it is
     /// refused as not proved, naming nothing it did not show (largest 1), not built and not
     /// called a fold.
@@ -6997,10 +7537,15 @@ mod tests {
         let token = CancelToken::new();
         token.cancel();
         k.set_cancel_token(token);
-        let r = network_surface(&k, loft(3.0), vec![], TOL);
-        assert!(r.as_ref().is_err_and(SolidError::is_cancelled), "{r:?}");
+        for sigma in [3.0, 1.0] {
+            let r = network_surface(&k, loft(sigma), vec![], TOL);
+            assert!(
+                r.as_ref().is_err_and(SolidError::is_cancelled),
+                "σ = {sigma}: {r:?}"
+            );
+        }
         assert!(matches!(
-            network_surface(&k, loft(1.0), vec![], TOL),
+            network_surface(&Kernel::default(), loft(1.0), vec![], TOL),
             Ok(Ok(_))
         ));
         let r = surface_within(&Kernel::default(), loft(3.0), vec![], TOL, 0).unwrap();
@@ -7130,21 +7675,21 @@ mod tests {
     }
 
     /// How far a surface iso-line `at(t)` is from the curve `c` ([`dist_to`]), `t` running over
-    /// the surface's knots `knots` in that direction: the largest at a quarter and three
-    /// quarters of each span, where its fit is checked ([`DIRECTION_SAMPLES`]), and the largest
-    /// at 400 even steps. The fit checks the distance to the placed curve's point at the same
-    /// parameter, which is at least the distance to the curve.
+    /// the surface's knots `knots` in that direction: the largest at the quarter points and the
+    /// midpoint of each span, where its fit is checked ([`SAMPLES`]), and the largest at 400 even
+    /// steps. The fit checks the distance to the placed curve's point at the same parameter,
+    /// which is at least the distance to the curve.
     ///
-    /// A fit within the tolerance at those samples can be further off between them. On a span
-    /// where its error has the shape of a cubic Hermite's, `f⁗ h⁴ s² (1 − s)² / 24`, the error
-    /// at the samples is `(3/16)²` of the peak's scale and at the middle `(1/4)²`: the fit is
-    /// within `16/9` of the tolerance on the whole span.
+    /// A fit within the tolerance at those samples can be further off between them: the check
+    /// is sampled, not a bound. The tests allow `16/9` of the tolerance between samples, the
+    /// factor for an error of the cubic Hermite's shape `f⁗ h⁴ s² (1 − s)² / 24` seen at the
+    /// quarter points alone (`(3/16)²` of the peak's scale there, `(1/4)²` at the middle).
     fn iso_off(knots: &[f64], at: impl Fn(f64) -> Vec3, c: &dyn Fn(f64) -> Vec3) -> [f64; 2] {
         let off = |t: f64| dist_to(at(t), c);
         let samples = knots
             .windows(2)
             .filter(|k| k[1] > k[0])
-            .flat_map(|k| DIRECTION_SAMPLES.map(|q| k[0] + (k[1] - k[0]) * q))
+            .flat_map(|k| SAMPLES.map(|q| k[0] + (k[1] - k[0]) * q))
             .map(off)
             .fold(0.0, f64::max);
         let (lo, hi) = (knots[0], knots[knots.len() - 1]);
@@ -7178,9 +7723,9 @@ mod tests {
     /// σ = 0.5 and 1.5, and 2.3e-5 mm at 2, with 512 spans, past the 1e-5 mm tolerance, so these
     /// were refused as not fitted (at 0.75 and 1.25 the fit needed 289 spans). The end interval
     /// now runs its strength-1 cubic at another speed ([`Monotone::with_end_factors`]), as
-    /// smooth at the inner node as at strength 1. Every case builds (37 spans across at 0.5, 1.25
-    /// and 2). The curves lie on the surface within the tolerance at
-    /// the fit's samples and within `16/9` of it between them ([`iso_off`]). The surface leaves
+    /// smooth at the inner node as at strength 1. Every case builds (25 to 30 spans across). The
+    /// curves lie on the surface within the tolerance at the fit's samples and within `16/9` of
+    /// it between them ([`iso_off`]). The surface leaves
     /// the face tangent to it within 0.01° (the field's tolerance, as at strength 1), with the
     /// face's normal curvature `−1/r` within 1e-6 relative. Across the line at 0.6 rad the
     /// surface's pieces meet with the same normal and the same second derivative ([`jump`]):
@@ -7362,10 +7907,10 @@ mod tests {
     /// scaling the end cubic's slope left at the inner node
     /// ([`g2_with_three_nodes_and_a_strength`]) held the v fit to its finest refinement:
     /// [`MAX_SPANS`] spans at strength 3 against 8 at strength 1 (on the arcs of that test with a
-    /// G1 edge: 256 spans at 0.5, [`MAX_SPANS`] at 2 and 3). Now every
-    /// case builds in fewer than [`MAX_SPANS`] (32 at 0.25 to 2, 64 at 3); the curves lie on the
-    /// surface within the tolerance at the fit's samples and within `16/9` of it between them
-    /// ([`iso_off`]); the surface leaves the plane tangent to it within 0.01°; and across the
+    /// G1 edge: 256 spans at 0.5, [`MAX_SPANS`] at 2 and 3). Now every case builds in fewer than
+    /// [`MAX_SPANS`] (24 to 28 at 0.25 to 2, 43 at 3); the curves lie on the surface within the
+    /// tolerance at the fit's samples and within `16/9` of it between them ([`iso_off`]); the
+    /// surface leaves the plane tangent to it within 0.01°; and across the
     /// inner curves its pieces meet with the same normal and second derivative: it is C2 there.
     #[test]
     fn g1_with_curves_inside_and_a_strength() {
@@ -7464,6 +8009,723 @@ mod tests {
         assert!(
             matches!(r, NetworkSurfaceRefusal::LeansOffFace { curve, boundary, strength, .. }
                 if curve == v_id(0) && boundary == u_id(0) && strength == 2.0),
+            "{r:?}"
+        );
+    }
+
+    /// The bow profile of a 10 m hull (#24604): the cubic Bézier with control points
+    /// (73.47, 1200), (55.96, −59.92), (49.44, −160), (0, −160) in the plane x = 0 (a sketch on
+    /// YZ: its x along world y, its y along world z). It runs about 1260 mm nearly straight and
+    /// turns 90° into the keel within its last 100 mm.
+    fn bow(t: f64) -> Vec3 {
+        let p = [
+            (73.47, 1200.0),
+            (55.96, -59.92),
+            (49.44, -160.0),
+            (0.0, -160.0),
+        ];
+        let s = 1.0 - t;
+        let w = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        let (y, z) = p
+            .iter()
+            .zip(w)
+            .fold((0.0, 0.0), |(y, z), (q, w)| (y + q.0 * w, z + q.1 * w));
+        v(0.0, y, z)
+    }
+
+    /// The distance from `p` to the curve `f` over `[0, 1]`: the nearest of 4000 even samples,
+    /// then a golden-section search on the two cells beside it. The search's bracket shrinks to
+    /// 1e-12 of the cells, so on a curve of any length here (2 m at most) its error is far below
+    /// a fit tolerance (1e-5 mm); a polyline's chord error ([`dist_to`]) is not.
+    fn off_curve(p: Vec3, f: &dyn Fn(f64) -> Vec3) -> f64 {
+        let n = 4000;
+        let d = |t: f64| f(t).distance(p);
+        let k = (0..=n)
+            .min_by(|a, b| {
+                d(f64::from(*a) / f64::from(n)).total_cmp(&d(f64::from(*b) / f64::from(n)))
+            })
+            .unwrap();
+        let (mut lo, mut hi) = (
+            (f64::from(k) - 1.0).max(0.0) / f64::from(n),
+            (f64::from(k) + 1.0).min(f64::from(n)) / f64::from(n),
+        );
+        let g = (5.0_f64.sqrt() - 1.0) / 2.0;
+        for _ in 0..60 {
+            let (a, b) = (hi - g * (hi - lo), lo + g * (hi - lo));
+            if d(a) < d(b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        d((lo + hi) / 2.0)
+    }
+
+    /// [`iso_off`] with [`off_curve`]: how far the iso-line `at(t)` is from the curve `c`, at the
+    /// fit's samples of each span of `knots` ([`SAMPLES`]) and at 400 even steps.
+    fn iso_off_exact(knots: &[f64], at: impl Fn(f64) -> Vec3, c: &dyn Fn(f64) -> Vec3) -> [f64; 2] {
+        let off = |t: f64| off_curve(at(t), c);
+        let samples = knots
+            .windows(2)
+            .filter(|k| k[1] > k[0])
+            .flat_map(|k| SAMPLES.map(|q| k[0] + (k[1] - k[0]) * q))
+            .map(off)
+            .fold(0.0, f64::max);
+        let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+        let dense = (0..=400)
+            .map(|k| off(lo + (hi - lo) * f64::from(k) / 400.0))
+            .fold(0.0, f64::max);
+        [samples, dense]
+    }
+
+    /// A curve given by a function of its parameter, with joints (pieces that meet tangent).
+    struct Jointed<G: FnMut(f64) -> Vec3>(G, Vec<f64>);
+    impl<G: FnMut(f64) -> Vec3> NetCurve for Jointed<G> {
+        fn point(&mut self, t: f64) -> Option<Vec3> {
+            Some((self.0)(t))
+        }
+
+        fn joints(&self) -> Vec<f64> {
+            self.1.clone()
+        }
+    }
+
+    /// The hyperbola `y = √((x − x₀)² + ρ²)` in the plane z = `z`, from `x = a` to `x = b`: two
+    /// lines at 45° joined by a smooth 90° turn of radius `ρ` at its vertex `x₀`. Run by
+    /// `x − x₀ = c sinh u` with `u` even in the parameter, so the samples of the curve's
+    /// arc-length table crowd at the turn, `c` setting how much.
+    fn hyperbola(
+        z: f64,
+        [a, b]: [f64; 2],
+        x0: f64,
+        rho: f64,
+        c: f64,
+    ) -> impl Fn(f64) -> Vec3 + Clone {
+        let (u0, u1) = (det::asinh((a - x0) / c), det::asinh((b - x0) / c));
+        move |t: f64| {
+            let x = c * det::sinh(u0 + (u1 - u0) * t);
+            v(x0 + x, (x * x + rho * rho).sqrt(), z)
+        }
+    }
+
+    /// The smallest span of a knot vector.
+    fn narrowest(knots: &[f64]) -> f64 {
+        knots
+            .windows(2)
+            .map(|k| k[1] - k[0])
+            .filter(|w| *w > 0.0)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// #24604: the bow profile of a 10 m hull ([`bow`]), nearly straight for 1260 mm and then
+    /// turning 90° into the keel within 100 mm, lofted to a curve 5 m aft that turns as tightly
+    /// at its other end (the bow upside down) and has the joints of the issue's fit point spline
+    /// there (at its chord-length fractions, 0.234 and 0.429). The joints give the u-direction
+    /// three base intervals, as in the issue, where equal spans doubled until the fit passed
+    /// reached 288 spans 1.71e-4 mm off at the fit tolerance of 1e-4 mm, and the next doubling
+    /// (576) passed [`MAX_SPANS`]: refused as a curve that turns too sharply. Spans refined only
+    /// where the fit misses put short spans at both turns in the one mesh the curves share and
+    /// leave the straight parts coarse: the loft builds with fewer than 116 spans, and both
+    /// curves lie on the surface within the tolerance at the fit's samples and within `16/9` of
+    /// it between them ([`iso_off`]). The bound was 100 while the fit was checked at the quarter
+    /// points alone (#24683). For an error of the Hermite remainder's shape the midpoint check
+    /// is 16/9 stricter, and with the error falling as `h⁴` that takes up to
+    /// `(16/9)^(1/4) = 1.155` times the spans: `100 · 1.155 = 115.5`.
+    #[test]
+    fn curves_that_turn_tightly_near_their_ends_are_lofted() {
+        let (fit, most) = (1e-4, 116);
+        let aft = |t: f64| {
+            let p = bow(t);
+            v(5000.0, p.y, 1040.0 - p.z)
+        };
+        let chords: [f64; 3] = [
+            det::hypot(677.78, 32.06),
+            det::hypot(539.35, 169.74),
+            det::hypot(432.87, 1596.47),
+        ];
+        let total: f64 = chords.iter().sum();
+        let joints = vec![chords[0] / total, (chords[0] + chords[1]) / total];
+        let made = network_surface(
+            &Kernel::default(),
+            vec![
+                curve(bow),
+                NetworkCurve {
+                    curve: Box::new(Jointed(aft, joints)),
+                    condition: None,
+                },
+            ],
+            vec![],
+            Tolerances { cross: 1e-3, fit },
+        )
+        .unwrap();
+        let s = match made {
+            Ok(s) => s.nurb.as_ref().unwrap().clone(),
+            Err(r) => panic!("refused {r:?}"),
+        };
+        let (_, dv) = domain(&s);
+        let ku = s.u_knots();
+        let off = worst_of(&[
+            iso_off_exact(ku, |u| eval(&s, u, dv[0]), &bow),
+            iso_off_exact(ku, |u| eval(&s, u, dv[1]), &aft),
+        ]);
+        let count = spans(ku);
+        eprintln!(
+            "#24604 at {fit:e}: {count} spans; curves off by {:.3e} at the samples ({:.2} of the tolerance), {:.3e} between ({:.2})",
+            off[0],
+            off[0] / fit,
+            off[1],
+            off[1] / fit
+        );
+        assert!(count < most, "{fit:e}: {count} spans");
+        assert!(
+            off[0] <= fit && off[1] <= fit * 16.0 / 9.0,
+            "{fit:e}: curves off by {off:?}"
+        );
+    }
+
+    /// A smooth turn inside one span of the start mesh that needs spans past the last level of
+    /// equal spans: the loft of two hyperbolas ([`hyperbola`]) 1414 mm long, their 90° turn of
+    /// radius 5 mm at 40 % of their length, inside the start span from 3/8 to 1/2. At the fit
+    /// tolerance of 1e-5 mm a cubic spline meets a circle of radius `ρ` with spans of about
+    /// `(384/5 tol ρ³)^(1/4)` (the spline's error `5/384 h⁴ |f⁗|`, `|f⁗| = 1/ρ³` by arc
+    /// length): 0.56 mm at the turn against 2.8 mm at 1/512. Such spans are far longer than the
+    /// length floor ([`fit_direction`], spans of about 746 tol: 0.0075 mm), which stops only
+    /// what bends within less (a kink, or a turn of radius below about 0.016 mm here, where
+    /// `(384/5 tol ρ³)^(1/4)` reaches that length): the loft builds, with
+    /// spans past 1/512, and the curves lie on it within the tolerance at the fit's samples and
+    /// within `16/9` of it between them.
+    #[test]
+    fn a_tight_smooth_turn_is_split_past_the_last_equal_level() {
+        let a = hyperbola(0.0, [-400.0, 600.0], 0.0, 5.0, 100.0);
+        let b = hyperbola(300.0, [-400.0, 600.0], 0.0, 5.0, 100.0);
+        let s = built(vec![curve(a.clone()), curve(b.clone())], vec![]);
+        let (_, dv) = domain(&s);
+        let ku = s.u_knots();
+        let off = worst_of(&[
+            iso_off_exact(ku, |u| eval(&s, u, dv[0]), &a),
+            iso_off_exact(ku, |u| eval(&s, u, dv[1]), &b),
+        ]);
+        let narrow = narrowest(ku);
+        eprintln!(
+            "tight turn: {} spans, the narrowest {narrow:e}; curves off by {:.3e} at the samples, {:.3e} between",
+            spans(ku),
+            off[0],
+            off[1]
+        );
+        assert!(narrow < 1.0 / 512.0, "{narrow}");
+        assert!(
+            off[0] <= TOL.fit && off[1] <= TOL.fit * 16.0 / 9.0,
+            "curves off by {off:?}"
+        );
+    }
+
+    /// A line of length `l`, a tangent arc of radius `r` turning left by 90°, and a line of
+    /// length `l`, in the plane z = `z`: three pieces run by length, with a joint where each
+    /// meets the next (tangent, the curvature jumping there).
+    #[derive(Clone, Copy)]
+    struct Fillet {
+        l: f64,
+        r: f64,
+        z: f64,
+    }
+
+    impl Fillet {
+        fn arc(&self) -> f64 {
+            self.r * std::f64::consts::FRAC_PI_2
+        }
+
+        fn at(&self, t: f64) -> Vec3 {
+            let s = t.clamp(0.0, 1.0) * (2.0 * self.l + self.arc());
+            if s <= self.l {
+                v(s, 0.0, self.z)
+            } else if s <= self.l + self.arc() {
+                let a = (s - self.l) / self.r;
+                v(
+                    self.l + self.r * det::sin(a),
+                    self.r * (1.0 - det::cos(a)),
+                    self.z,
+                )
+            } else {
+                v(self.l + self.r, self.r + s - self.l - self.arc(), self.z)
+            }
+        }
+    }
+
+    impl NetCurve for Fillet {
+        fn point(&mut self, t: f64) -> Option<Vec3> {
+            Some(self.at(t))
+        }
+
+        fn joints(&self) -> Vec<f64> {
+            let total = 2.0 * self.l + self.arc();
+            vec![self.l / total, (self.l + self.arc()) / total]
+        }
+    }
+
+    /// Fillets between lines (#24604 review): the loft of a line, a tangent 90° arc and a line
+    /// ([`Fillet`]) and its copy 10 mm up, at the fit tolerance of 1e-4 mm. The curvature jumps
+    /// at each joint, which a cubic spline with a knot there follows with a misfit falling as
+    /// `h²`. Line 17 + R5 + line 17: equal spans built it at 288; a miss judged at the last
+    /// level of equal spans beside a coarser span (whose misfit beside the jump is larger than
+    /// on equal spans) refused it, 1.33e-4 off. Line 500 + R10 + line 500: equal spans refused
+    /// it, and so did a miss beside a joint at the last level, though the joint is tangent and
+    /// splitting converges. Both build, the curves on the surface within the tolerance at the
+    /// fit's samples and within `16/9` of it between them.
+    #[test]
+    fn fillets_between_lines_are_lofted() {
+        let fit = 1e-4;
+        for (l, r) in [(17.0, 5.0), (500.0, 10.0)] {
+            let (a, b) = (Fillet { l, r, z: 0.0 }, Fillet { l, r, z: 10.0 });
+            let made = network_surface(
+                &Kernel::default(),
+                vec![
+                    NetworkCurve {
+                        curve: Box::new(a),
+                        condition: None,
+                    },
+                    NetworkCurve {
+                        curve: Box::new(b),
+                        condition: None,
+                    },
+                ],
+                vec![],
+                Tolerances { cross: 1e-3, fit },
+            )
+            .unwrap();
+            let s = match made {
+                Ok(s) => s.nurb.as_ref().unwrap().clone(),
+                Err(e) => panic!("line {l} + R{r}: refused {e:?}"),
+            };
+            let (_, dv) = domain(&s);
+            let ku = s.u_knots();
+            let off = worst_of(&[
+                iso_off_exact(ku, |u| eval(&s, u, dv[0]), &|t| a.at(t)),
+                iso_off_exact(ku, |u| eval(&s, u, dv[1]), &|t| b.at(t)),
+            ]);
+            eprintln!(
+                "line {l} + R{r} + line {l}: {} spans; curves off by {:.3e} at the samples, {:.3e} between",
+                spans(ku),
+                off[0],
+                off[1]
+            );
+            assert!(
+                off[0] <= fit && off[1] <= fit * 16.0 / 9.0,
+                "line {l} + R{r}: curves off by {off:?}"
+            );
+        }
+    }
+
+    /// A fillet ([`Fillet`], R5) whose first joint falls 2e-9 or 2e-8 of the parameter past
+    /// even sample 104 of the arc-length table (lines of `l = (π r / 2) x / (1 − 2x)` put the
+    /// joint at `x`, about 17 mm). Kept beside the joint, that sample left a table cell about
+    /// 1e-6 of its neighbour: the piece's spline through it was singular at 2e-9 (the curve
+    /// failed to measure), and at 2e-8 it amplified the rounding in that cell's chord and end
+    /// slope (the placed curve's speed 1 % off beside the joint). An inner sample within half a
+    /// cell of a joint is left out, so each cell here is 0.5 to 1.5 even cells. The placed curve
+    /// then runs at steady speed: `|P(s + η) − P(s − η)| / (2η · length)` is within 1e-3 of 1 for
+    /// two cells each side of the joint. On the lines a chord is the arc, the map from length to
+    /// parameter is linear and the cubic reproduces it: 1 to rounding. On the arc a chord of a
+    /// cell turning θ is short by θ²/24 relative, with θ ≤ 1.5 L / (256 r) = 0.049 rad for the
+    /// length L = 41.9 mm: at most 1.0e-4. The bound leaves ten times that for the spline's swing
+    /// between its end slopes (the curve's own speed) and the chords. The fillet then lofts as
+    /// the 17 + R5 + 17 fillet does ([`fillets_between_lines_are_lofted`]).
+    #[test]
+    fn a_joint_just_past_a_table_sample_is_placed_at_steady_speed() {
+        let (r, fit) = (5.0, 1e-4);
+        let cell = 1.0 / TABLE as f64;
+        for past in [2e-9, 2e-8] {
+            let x = 104.0 * cell + past;
+            let l = r * std::f64::consts::FRAC_PI_2 * x / (1.0 - 2.0 * x);
+            let (a, b) = (Fillet { l, r, z: 0.0 }, Fillet { l, r, z: 10.0 });
+            let mut t = match Track::new(
+                v_id(0),
+                NetworkCurve {
+                    curve: Box::new(a),
+                    condition: None,
+                },
+            ) {
+                Ok(t) => t,
+                Err(e) => panic!("{past:e} past: not measured, {e:?}"),
+            };
+            let joint = t.joints[0];
+            let eta = 1e-7;
+            let mut worst = 0.0f64;
+            for i in -200..=200 {
+                let s = joint + cell * f64::from(i) / 100.0;
+                let speed = t
+                    .point(s + eta)
+                    .unwrap()
+                    .distance(t.point(s - eta).unwrap())
+                    / (2.0 * eta * t.length);
+                worst = worst.max((speed - 1.0).abs());
+            }
+            let made = network_surface(
+                &Kernel::default(),
+                vec![
+                    NetworkCurve {
+                        curve: Box::new(a),
+                        condition: None,
+                    },
+                    NetworkCurve {
+                        curve: Box::new(b),
+                        condition: None,
+                    },
+                ],
+                vec![],
+                Tolerances { cross: 1e-3, fit },
+            )
+            .unwrap();
+            let s = match made {
+                Ok(s) => s.nurb.as_ref().unwrap().clone(),
+                Err(e) => panic!("{past:e} past: refused {e:?}"),
+            };
+            let (_, dv) = domain(&s);
+            let ku = s.u_knots();
+            let off = worst_of(&[
+                iso_off_exact(ku, |u| eval(&s, u, dv[0]), &|t| a.at(t)),
+                iso_off_exact(ku, |u| eval(&s, u, dv[1]), &|t| b.at(t)),
+            ]);
+            eprintln!(
+                "joint {past:e} past a sample: speed off by {worst:.3e} beside it; {} spans, curves off by {:.3e} at the samples, {:.3e} between",
+                spans(ku),
+                off[0],
+                off[1]
+            );
+            assert!(worst < 1e-3, "{past:e} past: speed off by {worst:e}");
+            assert!(
+                off[0] <= fit && off[1] <= fit * 16.0 / 9.0,
+                "{past:e} past: curves off by {off:?}"
+            );
+        }
+    }
+
+    /// A declared corner beside a short piece (#24604 review): a line 100 mm long, a joint where
+    /// it turns by 2°, and a line 0.2 mm long, lofted with its copy 10 mm up at the fit
+    /// tolerance of 1e-4 mm. Equal spans refused it, 2.08e-3 off at their last level. The short
+    /// piece is one base interval, its spans much narrower than the long side's at the same
+    /// level: a rule that took it for the coarser side postponed the miss beside the joint, and
+    /// grading then split the long side past the last level, where it was fitted. A miss beside
+    /// a joint where the curve turns is refused at once, naming the joint.
+    #[test]
+    fn a_corner_beside_a_short_piece_is_refused() {
+        struct Bent(f64);
+        impl NetCurve for Bent {
+            fn point(&mut self, t: f64) -> Option<Vec3> {
+                let s = t.clamp(0.0, 1.0) * 100.2;
+                let (sn, cs) = det::sin_cos(2.0_f64.to_radians());
+                Some(if s <= 100.0 {
+                    v(s, 0.0, self.0)
+                } else {
+                    v(100.0 + (s - 100.0) * cs, (s - 100.0) * sn, self.0)
+                })
+            }
+
+            fn joints(&self) -> Vec<f64> {
+                vec![100.0 / 100.2]
+            }
+
+            fn sharpest_joint(&self) -> Option<(Vec3, f64)> {
+                Some((v(100.0, 0.0, self.0), 2.0_f64.to_radians()))
+            }
+        }
+        let r = network_surface(
+            &Kernel::default(),
+            vec![
+                NetworkCurve {
+                    curve: Box::new(Bent(0.0)),
+                    condition: None,
+                },
+                NetworkCurve {
+                    curve: Box::new(Bent(10.0)),
+                    condition: None,
+                },
+            ],
+            vec![],
+            Tolerances {
+                cross: 1e-3,
+                fit: 1e-4,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                r,
+                Err(NetworkSurfaceRefusal::NotFitted {
+                    what: Fitted::Curve(_),
+                    joint: Some(([x, ..], angle)),
+                    ..
+                }) if (x - 100.0).abs() < 1e-9 && (angle - 2.0_f64.to_radians()).abs() < 1e-12
+            ),
+            "{:?}",
+            r.map(|_| "built")
+        );
+    }
+
+    /// A declared corner that misses only at a midpoint is split (#24683): two lines of 18.6 mm
+    /// that meet at a joint where the curve turns by 1.01°, just past [`TANGENT_TOL`], lofted
+    /// with its copy 10 mm up at the fit tolerance of 1e-4 mm. Checked at the quarter points it
+    /// built with 36 spans. The midpoint check finds a miss beside the joint at the last level of
+    /// equal spans and splits it: 38 spans. Judged by the late-miss rules, that midpoint miss
+    /// would refuse the network as a corner, 1.02e-4 off: those rules take quarter-point values
+    /// ([`KINK_QUARTER`]), and the same kink reads 1.035 times as much at the midpoint.
+    #[test]
+    fn a_corner_that_misses_only_at_a_midpoint_is_split() {
+        #[derive(Clone, Copy)]
+        struct Bent(f64);
+        impl Bent {
+            fn at(self, t: f64) -> Vec3 {
+                let s = t.clamp(0.0, 1.0) * 37.2;
+                let (sn, cs) = det::sin_cos(1.01_f64.to_radians());
+                if s <= 18.6 {
+                    v(s, 0.0, self.0)
+                } else {
+                    v(18.6 + (s - 18.6) * cs, (s - 18.6) * sn, self.0)
+                }
+            }
+        }
+        impl NetCurve for Bent {
+            fn point(&mut self, t: f64) -> Option<Vec3> {
+                Some(self.at(t))
+            }
+
+            fn joints(&self) -> Vec<f64> {
+                vec![0.5]
+            }
+
+            fn sharpest_joint(&self) -> Option<(Vec3, f64)> {
+                Some((v(18.6, 0.0, self.0), 1.01_f64.to_radians()))
+            }
+        }
+        let (a, b) = (Bent(0.0), Bent(10.0));
+        let fit = 1e-4;
+        let made = network_surface(
+            &Kernel::default(),
+            vec![
+                NetworkCurve {
+                    curve: Box::new(a),
+                    condition: None,
+                },
+                NetworkCurve {
+                    curve: Box::new(b),
+                    condition: None,
+                },
+            ],
+            vec![],
+            Tolerances { cross: 1e-3, fit },
+        )
+        .unwrap();
+        let s = match made {
+            Ok(s) => s.nurb.as_ref().unwrap().clone(),
+            Err(r) => panic!("refused {r:?}"),
+        };
+        let (_, dv) = domain(&s);
+        let ku = s.u_knots();
+        let off = worst_of(&[
+            iso_off_exact(ku, |u| eval(&s, u, dv[0]), &|t| a.at(t)),
+            iso_off_exact(ku, |u| eval(&s, u, dv[1]), &|t| b.at(t)),
+        ]);
+        eprintln!(
+            "corner of 1.01° between lines of 18.6 mm: {} spans; curves off by {:.3e} at the samples, {:.3e} between",
+            spans(ku),
+            off[0],
+            off[1]
+        );
+        assert!(off[0] <= fit, "curves off by {off:?}");
+    }
+
+    /// The start mesh is not graded for neighbouring base intervals of very different width:
+    /// curves crossed at 0, 1 and 10 mm along x, so the two base intervals are about 1:9 and the
+    /// start mesh cuts each into 4 spans, nine times as wide in the second. Straight lines fit
+    /// there: the surface has those 8 spans, as with equal spans. With a turn near the far end
+    /// (a hyperbola, radius 2 mm, at 9.5 mm along) the fit refines and grades the far spans;
+    /// the narrow interval keeps the start mesh's breaks bit for bit (`a + (b − a) k / 4`), and
+    /// the wide interval's first span stays more than twice as wide as them: grading splits a
+    /// span only beside a refined one, never for a span of the start mesh.
+    #[test]
+    fn the_start_mesh_is_not_graded_between_its_intervals() {
+        let start = |ku: &[f64]| {
+            let b = knot_near(ku, 0.1);
+            let want: Vec<f64> = (0..=4)
+                .map(|k| match k {
+                    0 => 0.0,
+                    4 => b,
+                    _ => b * f64::from(k) / 4.0,
+                })
+                .collect();
+            (b, want)
+        };
+        let lines = |z: f64| line(v(0.0, 0.0, z), v(10.0, 0.0, z));
+        let side = |p: Vec3| line(p, p + v(0.0, 0.0, 5.0));
+        let s = built(
+            vec![lines(0.0), lines(5.0)],
+            [0.0, 1.0, 10.0]
+                .iter()
+                .map(|&x| side(v(x, 0.0, 0.0)))
+                .collect(),
+        );
+        let mut ku = s.u_knots().to_vec();
+        ku.dedup();
+        let (b, want) = start(&ku);
+        assert_eq!(spans(&ku), 8, "{ku:?}");
+        assert_eq!(&ku[..5], want.as_slice());
+        assert!((b - 0.1).abs() < 1e-9, "{b}");
+        let rho = 2.0;
+        let along = |z: f64| hyperbola(z, [0.0, 10.0], 9.5, rho, rho);
+        let at = |x: f64| v(x, ((x - 9.5) * (x - 9.5) + rho * rho).sqrt(), 0.0);
+        let s = built(
+            vec![curve(along(0.0)), curve(along(5.0))],
+            [0.0, 1.0, 10.0].iter().map(|&x| side(at(x))).collect(),
+        );
+        let mut ku = s.u_knots().to_vec();
+        ku.dedup();
+        let (b, want) = start(&ku);
+        eprintln!(
+            "1:9 intervals and a turn: crossing at {b}, {} spans, breaks {ku:?}",
+            spans(&ku)
+        );
+        assert!((b - 0.1).abs() < 0.03, "{b}");
+        assert!(spans(&ku) > 8, "the turn is refined: {ku:?}");
+        assert_eq!(&ku[..5], want.as_slice());
+        // the wide interval's first span stays more than twice as wide as the narrow spans
+        // beside it: grading splits a span beside a refined one only
+        assert!(ku[5] - b > 2.0 * (b / 4.0), "{ku:?}");
+    }
+
+    /// The floor of an end span where two derivatives are given ([`G2_END_FLOOR`]) holds for
+    /// every target of the direction (#24604 review). The targets share the mesh: a line that
+    /// gives two derivatives at the start, and a field that gives none there, running at 1e5
+    /// per unit (so half the polyline of a span 2e-7 wide is past the length floor, 746 tol at
+    /// 1e-5) with a smooth step of 10 within the first 2e-5. A cubic spline meets the step only
+    /// with spans of about `(384/5 tol / |f⁗|)^(1/4)`, `|f⁗| ≈ 10 / (2e-5)⁴`: 1.9e-6, narrower
+    /// than the 2.7e-6 at which the line's interpolation system with two end derivatives is
+    /// singular to the LU's pivot floor. The field's misses split the end span until it is at
+    /// the floor, and then refuse as not fitted, never failed.
+    ///
+    /// Grading keeps that floor too. Base breaks at 0, 3e-4, 3.5e-4, 0.2, … give a start mesh
+    /// of one span per interval: an end span 3e-4 wide beside one 5e-5 wide. The field has a
+    /// bump of 2e-5 (width 8e-6) at 3.375e-4, in the narrow span: that span is split, the end
+    /// span never misses, and grading would halve it (3e-4 against twice 2.5e-5) to a half
+    /// width of 7.5e-5. It is left 3e-4 wide: the space's first knot, the G2 end's extra knot
+    /// at the end span's middle, is at least the floor.
+    #[test]
+    fn a_g2_end_span_keeps_its_floor_for_every_target() {
+        let tol = 1e-5;
+        let ramp = |x: f64| {
+            let e = |y: f64| if y > 0.0 { det::exp(-1.0 / y) } else { 0.0 };
+            e(x) / (e(x) + e(1.0 - x))
+        };
+        let target = |what: Fitted, value: Box<dyn FnMut(f64) -> Step<Vec3>>, ders| Target {
+            what,
+            value,
+            ders,
+            tol,
+            joint: None,
+            joints: Vec::new(),
+            lean: [None, None],
+        };
+        let mut targets = [
+            target(
+                Fitted::Curve(u_id(0)),
+                Box::new(|x: f64| Ok(v(1000.0 * x, 0.0, 0.0))),
+                [vec![v(1000.0, 0.0, 0.0), Vec3::ZERO], Vec::new()],
+            ),
+            target(
+                Fitted::CrossTangent(u_id(0)),
+                Box::new(move |x: f64| Ok(v(1e5 * x, 10.0 * ramp(x / 2e-5), 0.0))),
+                [Vec::new(), Vec::new()],
+            ),
+        ];
+        let r = fit_direction(&Kernel::default(), &[0.0, 1.0], [2, 0], &mut targets);
+        assert!(
+            matches!(
+                r,
+                Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
+                    what: Fitted::CrossTangent(_),
+                    ..
+                }))
+            ),
+            "{:?}",
+            r.map(|_| "fitted")
+        );
+        let mut targets = [
+            target(
+                Fitted::Curve(u_id(0)),
+                Box::new(|x: f64| Ok(v(1000.0 * x, 0.0, 0.0))),
+                [vec![v(1000.0, 0.0, 0.0), Vec3::ZERO], Vec::new()],
+            ),
+            target(
+                Fitted::CrossTangent(u_id(0)),
+                Box::new(move |x: f64| {
+                    let y = (x - 3.375e-4) / 8e-6;
+                    Ok(v(1e5 * x, 2e-5 * det::exp(-y * y), 0.0))
+                }),
+                [Vec::new(), Vec::new()],
+            ),
+        ];
+        let base = [0.0, 3e-4, 3.5e-4, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0];
+        let r = fit_direction(&Kernel::default(), &base, [2, 0], &mut targets);
+        let first = r.as_ref().map(|(space, _)| {
+            let mut k = space.knots().to_vec();
+            k.dedup();
+            k.get(1).copied().unwrap_or(0.0)
+        });
+        assert!(
+            first.as_ref().is_ok_and(|k| *k >= G2_END_FLOOR),
+            "{first:?}"
+        );
+    }
+
+    /// A lean is named as the cause of a late miss only where it accounts for it (#24605
+    /// review). A line rising at 0.5° from a G1 face, fitted with the face's tangent as its
+    /// end derivative ([`a_curve_leaning_out_of_a_face_is_refused_as_leaning`]'s v-curve, as
+    /// the fit of one direction sees it): its end span's misfit at the last level of equal
+    /// spans is the lean's, within `LEAN_PEAK h |d1| sin θ`, and it is refused as leaning. The
+    /// same line with an undeclared 5° kink 0.01 mm from the face, inside that end span: the
+    /// lean still forbids splitting it, but the misfit there is the kink's, several times the
+    /// lean's allowance, and it is refused as not fitted.
+    #[test]
+    fn a_lean_is_named_only_where_it_accounts_for_the_misfit() {
+        let lean = Lean {
+            boundary: u_id(0),
+            slope: 10.0 * det::sin(0.5_f64.to_radians()),
+            degrees: 0.5,
+            strength: 1.0,
+        };
+        let rise = det::tan(0.5_f64.to_radians());
+        let kink = det::tan(5.0_f64.to_radians());
+        let fitted = |bend: f64| {
+            let mut targets = [Target {
+                what: Fitted::Curve(v_id(0)),
+                value: Box::new(move |x: f64| {
+                    Ok(v(
+                        0.0,
+                        10.0 * x,
+                        10.0 * (rise * x + bend * (x - 1e-3).max(0.0)),
+                    ))
+                }),
+                ders: [vec![v(0.0, 10.0, 0.0)], Vec::new()],
+                tol: TOL.fit,
+                joint: None,
+                joints: Vec::new(),
+                lean: [Some(lean), None],
+            }];
+            fit_direction(&Kernel::default(), &[0.0, 1.0], [1, 0], &mut targets).map(|_| "fitted")
+        };
+        let r = fitted(0.0);
+        assert!(
+            matches!(r, Err(Stop::Refused(NetworkSurfaceRefusal::LeansOffFace { curve, .. })) if curve == v_id(0)),
+            "{r:?}"
+        );
+        let r = fitted(kink);
+        assert!(
+            matches!(
+                r,
+                Err(Stop::Refused(NetworkSurfaceRefusal::NotFitted {
+                    what: Fitted::Curve(id),
+                    joint: None,
+                    ..
+                })) if id == v_id(0)
+            ),
             "{r:?}"
         );
     }

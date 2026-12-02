@@ -45,22 +45,24 @@
 //! which takes one size), is blended as before: the Join at the seam holds.
 //!
 //! Deviations: not a port. No recursion.
+//!
+//! [`Curve::proved_length_at_most`]: crate::curve::curve::Curve::proved_length_at_most
+//! [`spline_seam_at`]: crate::surface::spline_seam::spline_seam_at
+//! [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
 
 use crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex;
-use crate::blend::blend_corner::rollover::step_arc;
-use crate::curve::curve::Curve;
+use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::Point3;
-use crate::surface::spline_seam::spline_seam_at;
-use crate::surface::step_seam::seam_into_widest_gap;
-use crate::surface::step_window::BoundaryEdge;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::turn_seam;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
 /// The most halvings a piece's certified length takes ([`Curve::proved_length_at_most`]).
+///
+/// [`Curve::proved_length_at_most`]: crate::curve::curve::Curve::proved_length_at_most
 const LENGTH_PIECES: usize = 256;
 
 /// The chain `edges` of a blend taken off the seams of closed faces where a seam's vertex cuts
@@ -79,6 +81,8 @@ const LENGTH_PIECES: usize = 256;
 /// neither one nor one an edge; those of the topology walks, the seam and tangency tests, the
 /// length enclosure, [`seam_into_widest_gap`] and [`turn_seam`]. After an error `b` may have a
 /// seam moved: the caller works on a copy.
+///
+/// [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
 pub fn chain_off_short_seam_pieces(
     k: &mut Kernel,
     b: &mut Brep,
@@ -102,12 +106,9 @@ pub fn chain_off_short_seam_pieces(
             continue;
         };
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
-            turned_about_axis(k, b, f, &surface, edges)?
+            turned_about_axis(k, b, f, edges)?
         } else {
-            match widest_gap_middle(k, b, f, edges)? {
-                Some(u) => spline_seam_at(k, &surface, u, b.tolerance())?,
-                None => None,
-            }
+            spline_seam_in_gap(k, b, f, edges)?
         };
         let Some(turned) = turned else {
             continue;
@@ -246,90 +247,19 @@ fn no_longer_than(k: &Kernel, b: &Brep, e: EdgeId, limit: f64) -> Result<bool> {
     }
 }
 
-/// A cone's or a torus's `surface` (that of face `f`) turned about its axis so that its seam is
-/// in the middle of the widest gap the chain's arcs on `f` leave about the axis
-/// ([`seam_into_widest_gap`], the arcs as its boundary, each there and back; closed edges left
-/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap.
-fn turned_about_axis(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    surface: &Surface,
-    edges: &[EdgeId],
-) -> Result<Option<Surface>> {
-    let tol = b.tolerance();
-    let mut curves = Vec::new();
+/// The surface of face `f`, a cone or a torus, turned about its axis so that its seam is in the
+/// middle of the widest gap the chain's arcs on `f` leave about the axis ([`analytic_seam_in_gap`],
+/// the arcs as its boundary, each there and back; closed edges left out). `None` where the chain
+/// has no arc on `f` that is not closed, or its arcs leave no gap.
+fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
+    let mut arcs = Vec::new();
     for &e in edges {
-        if !edge::faces(b, e, None)?.contains(&f) || edge::is_closed(b, e)? {
-            continue;
+        if edge::faces(b, e, None)?.contains(&f) && !edge::is_closed(b, e)? {
+            arcs.push(e);
         }
-        curves.push(step_arc(k, b, e, tol)?);
     }
-    if curves.is_empty() {
+    if arcs.is_empty() {
         return Ok(None);
     }
-    // each arc there and back: a closed boundary whose window is the arc's own
-    let loops: Vec<Vec<BoundaryEdge<'_>>> = curves
-        .iter()
-        .map(|(curve, interval)| {
-            [true, false]
-                .into_iter()
-                .map(|forward| BoundaryEdge {
-                    curve,
-                    interval: *interval,
-                    forward,
-                })
-                .collect()
-        })
-        .collect();
-    let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    Ok(placed.u.angle.map(|_| placed.surface))
-}
-
-/// The middle of the widest gap, inside `f`'s u domain, that the chain's edges on `f` leave in
-/// u: each edge's u is enclosed by its trim curve's certified box. `None` where an edge on `f`
-/// has no trim curve or no certified box, or no gap is left.
-fn widest_gap_middle(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<f64>> {
-    let Some(surface) = b.face(f)?.surface.as_ref() else {
-        return Ok(None);
-    };
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let (u0, u1) = (domain.u_min(), domain.u_max());
-    let mut spans: Vec<(f64, f64)> = Vec::new();
-    for &e in edges {
-        if !edge::faces(b, e, None)?.contains(&f) {
-            continue;
-        }
-        let Some(eu) = edge::edgeuse_of_face(b, e, Some(f))? else {
-            return Ok(None);
-        };
-        let Some(pcurve) = eu1::uv_trim_curve(b, eu)?.0 else {
-            return Ok(None);
-        };
-        let Some(bounds) = pcurve_u(k, pcurve)? else {
-            return Ok(None);
-        };
-        spans.push(bounds);
-    }
-    spans.sort_by(|a, z| a.0.total_cmp(&z.0));
-    let mut best: Option<(f64, f64)> = None;
-    let mut reached = u0;
-    for (lo, hi) in spans {
-        if lo > reached && best.is_none_or(|(a, z)| lo - reached > z - a) {
-            best = Some((reached, lo));
-        }
-        reached = reached.max(hi);
-    }
-    // the gaps at the domain's ends are one gap across the seam, where the seam already is
-    Ok(best
-        .filter(|&(a, z)| a > u0 && z < u1 && z > a)
-        .map(|(a, z)| a + (z - a) / 2.0))
-}
-
-/// The u extent of a trim curve, from its certified box over its whole interval.
-fn pcurve_u(k: &Kernel, pcurve: &Curve) -> Result<Option<(f64, f64)>> {
-    let Some(bounds) = pcurve.certified_bounding_box(k, &pcurve.natural_interval())? else {
-        return Ok(None);
-    };
-    Ok(Some((bounds.min().x, bounds.max().x)))
+    Ok(analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())?.map(|(turned, _)| turned))
 }

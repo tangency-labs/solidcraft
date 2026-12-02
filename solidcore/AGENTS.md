@@ -248,7 +248,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
   goldens your fix moves with their justification (§1). Never loosen a tolerance.
 - **Cases with images.** A pull request that makes a kernel case pass, or turns a known failure
   into a correct refusal, updates the case's entry (its expectation, and its `gallery_note` if the
-  gallery needs to say more), its line in `known_failing.json` and its render beside it
+  gallery needs to say more), its file in `kernel_cases_known_failing/` and its render beside it
   (`crates/solidcore/tests/kernel_cases/<area>/<case>.jpg`) in the same change, never a doc: the
   site's case gallery is generated from them. No status changes without a new render. Choose the
   render's view from the case's geometry so it shows the issue (the corner, the seam, the spot
@@ -307,7 +307,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
 
 ## 5. Where things go
 
-- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes; ops decides and sequences, and never computes a geometric quantity itself. Two implementations of one job are a bug.
+- **Which layer a job belongs to:** [docs/layers.md](docs/layers.md). Each job lives in one layer: kernel, record, ops, tess, or the applications. The kernel computes; ops decides and sequences, and never computes a geometric quantity itself. Two implementations of one job are a bug. Only kernel operations belong here: a job one application's feature needs and no other CAD app would (a cam profile, a flat pattern, shaft spline teeth) stays in that application (layers.md, "Kernel operations, not features").
 - `crates/solidcore/tests/kernel_cases/<area>/<case>.json`: a kernel-operation case (an entry, its operand records and exact expected values), one file per case; new ones come here, not to SolidCraft's rig (its README, "Adding a case").
 - `plan/units/<id>.toml`: one unit's plan entry (status, claims, notes). Edit only
   your unit's file. Every tool reads them through `harness/plan/units.py` (Rust:
