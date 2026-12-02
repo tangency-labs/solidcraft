@@ -95,6 +95,13 @@ const NO_READ_BACK: &[&str] = &[];
 /// whole-turn cone faces that close on their seams beside a quarter line.
 /// `bent_strip_micrometre_cuts.step` is new (#22579): SolidCraft's export of a bent strip with two
 /// cuts, which the reader reads finer than the file states.
+/// A vertex at the end of an edge that lies off a face now covers its gap from that face at the
+/// check's factor for a vertex, a quarter of its tolerance (solidcore#3508), so the widest such
+/// vertex sets line #8, the uncertainty, and nothing else moves:
+/// `rounded-cube-conic-corners.step` 1.0310795324751082e-4 -> 1.2789435273066215e-4,
+/// `cylinder_rim_off_its_wall.step` 6.000000000056722e-4 -> 1.1999999999972033e-3 (which now
+/// reads without the Vertex/Face Bad Gaps it needed repair for) and
+/// `tube_patch_shorter_than_its_face.step` 0.015000000000002345 -> 0.03000000000000469.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -140,7 +147,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "2b7d457b87394f2c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "ca6fc53bccb81942"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "fc69a5154f525f58"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "48265d82ba693827"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "8e711137d0d840fc"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "d933f881bf7cd710"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "580fd86750a6eb21"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "30a183e14f3b58b3"),
@@ -176,7 +183,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/washer.step", "490ba83889e1002f"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "7455340237d821cc"),
     ("tests/step-regressions/block_edge_off_its_face.step", "8e25cc9a701de87d"),
-    ("tests/step-regressions/cylinder_rim_off_its_wall.step", "e07c2fdbef7cc0c6"),
+    ("tests/step-regressions/cylinder_rim_off_its_wall.step", "87df449c1ae0a37d"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
@@ -190,7 +197,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/torus_patch_and_rest.step", "a82c8cbad7038460"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6b2f15c1dc602029"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "ded747bda316bbb6"),
-    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "d4d26d8feb9acc2e"),
+    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "fb3871bc4126a806"),
     ("(assembly)", "45b6ef6cf64529e2"),
 ];
 
@@ -259,6 +266,13 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "5545d4ee93431803", "{name}: fixed input export changed");
         return Some("ca6fc53bccb81942".to_string());
+    }
+    // `cylinder_rim_off_its_wall.scbrep` is the record read before solidcore#3508 covered its
+    // vertices' gaps from their faces: the writer stays byte-identical on it, while `DIGESTS` pins
+    // the live Linux digest, whose only change is line #8, the uncertainty.
+    if name == "tests/step-regressions/cylinder_rim_off_its_wall.step" {
+        assert_eq!(digest(&bytes), "e07c2fdbef7cc0c6", "{name}: fixed input export changed");
+        return Some("87df449c1ae0a37d".to_string());
     }
     Some(digest(&bytes))
 }
