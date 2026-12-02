@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-mesh-fit = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

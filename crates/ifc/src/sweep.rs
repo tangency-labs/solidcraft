@@ -1,7 +1,7 @@
 //! Adapt decoded profiles to the exact swept regions used by the modelling importer.
 
+use crate::faceted_exchange::sweep;
 use crate::geometry::{CIRCLE_SIDES, Extrusion};
-use solidcraft_kernel::services::faceted_exchange::sweep;
 pub use sweep::{Frame, Region, Ring, Sweep};
 
 /// A straight extrusion as a prism, within the caller's design limit.

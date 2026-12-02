@@ -1,10 +1,10 @@
 //! Source-facet Boolean policy for IFC import. SolidCore orients the operands
 //! and computes the difference; an empty result is not a refusal.
 
+use crate::faceted_exchange::difference::{self, Difference, Refusal};
+use crate::faceted_exchange::geometry::Bounds;
 use crate::geometry::Mesh;
 use crate::mend::outward;
-use solidcraft_kernel::services::faceted_exchange::difference::{self, Difference, Refusal};
-use solidcraft_kernel::services::faceted_exchange::geometry::Bounds;
 
 /// Maximum triangle count in either operand.
 pub const MOST_TRIANGLES: usize = 6_000;

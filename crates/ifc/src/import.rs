@@ -11,13 +11,13 @@ use crate::{
     ProfileKind, PropertySet, Storey,
 };
 
+use crate::faceted_exchange::decode_geometry::{self as geometry, CurvePlane, Frame, HalfSpacePlane, RightPrism};
+use crate::faceted_exchange::geometry::Bounds;
 use crate::geometry::{Extrusion, Mesh, Placement, repair_outer_bound, triangulate_face};
 use crate::schema::IfcVersion;
 use crate::step::{StepEntity, StepFile, StepValue, parse_watched};
 use crate::watch::{Unwatched, Watch, check};
 use crate::{advanced, shapes};
-use solidcraft_kernel::services::faceted_exchange::decode_geometry::{self as geometry, CurvePlane, Frame, HalfSpacePlane, RightPrism};
-use solidcraft_kernel::services::faceted_exchange::geometry::Bounds;
 
 #[derive(Debug, Clone)]
 pub enum ImportedGeometry {
@@ -1659,13 +1659,13 @@ fn read_item(
                 return None;
             }
             let mesh = match item.attr(2) {
-                StepValue::Null => Mesh::tube(&path, radius, crate::geometry::CIRCLE_SIDES as u32),
+                StepValue::Null => crate::faceted_exchange::tube::tube(&path, radius, crate::geometry::CIRCLE_SIDES as u32),
                 value => {
                     let Some(inner) = value.as_f64().map(|r| r * units.length_to_mm).filter(|r| r.is_finite() && *r > 0. && *r < radius) else {
                         issues.push(format!("#{element_id}: swept-disk inner radius must be positive and smaller than the outer radius"));
                         return None;
                     };
-                    Mesh::hollow_tube(&path, radius, inner, crate::geometry::CIRCLE_SIDES as u32)
+                    crate::faceted_exchange::tube::hollow_tube(&path, radius, inner, crate::geometry::CIRCLE_SIDES as u32)
                 }
             };
             let mut mesh = mesh

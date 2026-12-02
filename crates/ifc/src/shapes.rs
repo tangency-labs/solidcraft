@@ -3,8 +3,8 @@
 //! Everything here is in the item's own coordinates, scaled to millimetres;
 //! `import` places the results in the world.
 
+use crate::faceted_exchange::decode_geometry::{self as geometry, CurvePlane, ParametricLine};
 use crate::step::{StepEntity, StepFile, StepValue};
-use solidcraft_kernel::services::faceted_exchange::decode_geometry::{self as geometry, CurvePlane, ParametricLine};
 
 /// Unit sizes the readers need: lengths to millimetres, angles to radians.
 pub(crate) struct Scales<'a> {

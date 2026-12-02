@@ -436,7 +436,7 @@ pub fn build_watched(text: &str, watch: &dyn Watch) -> Result<Built, String> {
 
 /// Whether two boxes, each by its low and its high corner, overlap.
 fn overlap((low, high): ([f64; 3], [f64; 3]), (other_low, other_high): ([f64; 3], [f64; 3])) -> bool {
-    solidcraft_kernel::services::faceted_exchange::geometry::boxes_overlap((low, high), (other_low, other_high), 1e-6)
+    crate::faceted_exchange::geometry::boxes_overlap((low, high), (other_low, other_high), 1e-6)
 }
 
 /// The openings whose boxes meet the extrusion's: a part is given every

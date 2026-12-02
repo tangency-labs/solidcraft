@@ -40,7 +40,7 @@ impl Georeference {
     /// X-axis abscissa/ordinate pair of the rotation, as IfcMapConversion
     /// stores it (unit vector of the local X axis expressed in the CRS).
     pub fn x_axis(&self) -> (f64, f64) {
-        solidcraft_kernel::services::faceted_exchange::geometry::heading_direction(self.rotation_deg.to_radians())
+        crate::faceted_exchange::geometry::heading_direction(self.rotation_deg.to_radians())
     }
 
     /// Split decimal degrees into an IFC compound plane angle

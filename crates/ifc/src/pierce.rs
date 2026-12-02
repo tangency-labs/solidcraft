@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
+use crate::faceted_exchange::geometry::signed_area as area;
 use crate::geometry::{Extrusion, Placement};
-use solidcraft_kernel::services::faceted_exchange::geometry::signed_area as area;
 
 type V3 = [f64; 3];
 type V2 = [f64; 2];

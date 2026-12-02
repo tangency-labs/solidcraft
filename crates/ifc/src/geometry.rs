@@ -3,10 +3,11 @@
 //! the cutting of faces into triangles are SolidCore's; this crate keeps what
 //! IFC says about them.
 
-pub use solidcraft_kernel::services::faceted_exchange::geometry::Placement;
-use solidcraft_kernel::services::faceted_exchange::geometry::{ProfileExtrusion, signed_area as ring_area};
+pub use crate::faceted_exchange::geometry::Placement;
+use crate::faceted_exchange::geometry::{ProfileExtrusion, signed_area as ring_area};
+pub use crate::faceted_exchange::triangulate::repair_outer_bound;
 pub use solidcraft_kernel::services::faceted_exchange::mesh::{Mesh, Refusal};
-pub use solidcraft_kernel::services::faceted_exchange::triangulate::{repair_outer_bound, triangulate, triangulate_face};
+pub use solidcraft_kernel::services::faceted_exchange::triangulate::{triangulate, triangulate_face};
 
 /// The sides a whole analytic circle of a file is sampled into.
 pub const CIRCLE_SIDES: usize = 36;

@@ -1,7 +1,7 @@
 //! Entry-face rise and run-on column re-entry queries forwarded to `solidcore-ops` / `solidcore`.
 
-use solidcore_ops::entry_rise as ops;
 use solidcore_record::Vec3;
+use solidcraft_features_holes::ops::entry_rise as ops;
 use solidcraft_geom::PlaneGeom;
 
 use crate::{Body, FaceLabel, FaceSurface, PointClass};

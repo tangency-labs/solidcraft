@@ -12,7 +12,7 @@ The geometry is built once, at import: the design stores the resulting meshes an
 - **Elements as bodies.** Every element with a shape becomes a body under the element's name: walls, slabs, roofs, beams, columns, members, plates, footings, coverings, stairs, railings, windows, doors, curtain walls, furniture, reinforcement, fasteners, building services and proxies. An element whose parts have different surface styles is one body for each (a window's frame and its glass), the others named after their style: `Window`, `Window (Glass)`. An element its openings cut apart is a body for each piece (a wall a doorway goes right through: `Wall`, `Wall (2)`); the element is shown by all of them.
 - **Shapes.** Extruded area solids (arbitrary profiles with voids, rectangles and circles, solid or hollow, and the I, U and C shapes), triangulated and polygonal face sets, faceted breps and surface models as their facets, advanced breps (their flat faces as their facets; one with curved faces, such as a column whose rims are whole circles, read exactly by the kernel and then meshed), swept disks, mapped items and boolean results, half spaces among them (a wall cut to a roof's slope). Curved outlines are sampled into polygons, a whole circle into 36 sides; where the kernel builds the body, a ring of 36 points evenly round a circle is that circle again. A polygon the file itself gives (a pile written as twenty sides) stays that polygon.
 - **Openings.** An element's openings (`IfcRelVoidsElement`) are cut out of it, so a wall comes in with its door and window holes, and so is what its own boolean results take away (the holes punched in a cold-formed profile). An opening may be an extrusion, the faces of a prism, or any other closed solid given as faces (a splayed reveal, an arched head): the last is taken out of the element as a mesh, so an element it reaches is a mesh in both representations. An opening that has no body, only an outline that marks its place (the element's shape is already cut), is recorded and cuts nothing. One the reader can't read (not a closed solid, or of more than 6000 triangles) cuts nothing either: a single warning names the elements it leaves whole.
-- **Closed bodies.** The parts an element's shape is given in are joined into one mesh that is closed wherever they bound a solid (`solidcore::faceted_exchange::mend`): corners a hair's breadth apart become one (along open edges, as far apart as a file written in single precision puts them), faces that meet part way along each other's edges are split there, a facet left out of a shell is put in, a face two solids share is taken out, and solids that only touch along an edge, or lie in each other, each stay closed. A surface model's faces are turned to look outwards where that closes it. A closed body has a volume and a mass. Open results include source surfaces (open shells, fittings and furniture whose faces do not meet, trees drawn as cards) and unresolved faceted Boolean cuts described under Limits.
+- **Closed bodies.** The parts an element's shape is given in are joined into one mesh that is closed wherever they bound a solid (`../crates/ifc/src/faceted_exchange/mend.rs`): corners a hair's breadth apart become one (along open edges, as far apart as a file written in single precision puts them), faces that meet part way along each other's edges are split there, a facet left out of a shell is put in, a face two solids share is taken out, and solids that only touch along an edge, or lie in each other, each stay closed. A surface model's faces are turned to look outwards where that closes it. A closed body has a volume and a mass. Open results include source surfaces (open shells, fittings and furniture whose faces do not meet, trees drawn as cards) and unresolved faceted Boolean cuts described under Limits.
 - **Looks.** A surface style's colour and transparency become the body's look, under the style's name; an element without a style of its own takes its material's. What the file makes wholly clear is shown at 10 % opacity, so it can still be seen and picked.
 - **Structure.** Each storey is a component, in the building's component when the file has several buildings. An element that has parts, or several bodies, is a component in its storey holding them. An element on no storey (the ground, a tree, a footing given to the building) lies in the file's own component, and the model keeps what holds it: the site, or a building. The components are held together by rigid joints, as an imported assembly's are; `component.unlock` releases them.
 - **Placement and units.** Coordinates are converted to millimetres and kept where the file places them. Map-conversion offsets and SI or conversion-based map units are converted to metres. A body that lies further from the origin than a design holds is left out with a warning.
@@ -131,12 +131,12 @@ IFC_BENCH=<file.ifc> cargo test --release -p solidcraft-io --lib ifc_in -- --ign
 
 ## Where the code is
 
-IFC decodes the schema, units, relationships and analytic-curve provenance. SolidCore handles
-placements, sampled curves, profile construction, source bounds and exact sweep preparation.
+IFC decodes the schema, units, relationships and analytic-curve provenance. Its
+`faceted_exchange` modules handle IFC placements, sampled curves, profile construction,
+source bounds and sweep preparation.
 Opening selection uses the bounds of the swept source profile, not a display triangulation.
-The adapter exposes these calculations through `solidcraft_kernel::services::faceted_exchange`.
 Edge-connected shell classification is structural and lives in `solidcore_record::facets`,
-exposed by the same adapter service. Kernel input values come through
+exposed through `solidcraft_kernel::services::faceted_exchange`. Kernel input values come through
 `solidcraft_kernel::api`; the IFC crate has no direct dependency on a solidcore crate.
 On export, SolidCore joins coplanar source triangles at the precision written in the IFC
 context; open sheets, thin rims and unresolved rings keep their source facets. IFC selects
@@ -150,10 +150,9 @@ winding alone does not turn a separate part (for example one part of a fastener)
 cutter. For a faceted body with an owned cavity, all three schemas write the outer solid
 minus its voids as an `IfcCsgSolid`; internal decomposition faces are not exported.
 
-On import, SolidCore welds source vertices, triangulates source faces, builds swept-disk
-tubes, joins an element's parts into closed meshes, orients Boolean operands and subtracts
-their facets (`solidcore::faceted_exchange::{mesh, triangulate, mend, difference}`). The IFC
-adapter (`crates/ifc/src/csg.rs`) chooses what to cut and sets the operand and work limits.
+On import, IFC uses the kernel's mesh and face triangulation services. The swept-disk tubes,
+element mesh repairs and Boolean operations specific to IFC live in `crates/ifc/src/faceted_exchange`.
+The IFC adapter (`crates/ifc/src/csg.rs`) chooses what to cut and sets the operand and work limits.
 Exceeding either is a refusal, not an empty solid.
 
 Sweep meshing returns a typed refusal for an invalid boundary. Exact circular profiles are checked against the design's coordinate limit using their placed analytic extrema, not only their sample points. Cavity ownership uses referenced shell vertices; unused positions do not change which solid owns a void. Coplanar overlap repair visits candidates lazily rather than storing a quadratic table of facet pairs.
@@ -164,10 +163,10 @@ Sweep meshing returns a typed refusal for an invalid boundary. Exact circular pr
 | Shared ISO 10303-21 parsing; IFC record adaptation | `solidcore_record::step::p21`; `crates/ifc/src/step.rs` |
 | Advanced breps with curved faces, read by the kernel's STEP reader | `crates/ifc/src/advanced.rs` |
 | Source meshes, their measures and triangulation of source faces | `solidcore::faceted_exchange::{mesh, triangulate}` |
-| An element's parts joined into closed meshes | `solidcore::faceted_exchange::mend` |
-| Source-facet subtraction and precision-aware reconstruction of export faces | `solidcore::faceted_exchange::{difference, faces, boundary, mesh}` |
+| An element's parts joined into closed meshes | `crates/ifc/src/faceted_exchange/mend.rs` |
+| Source-facet subtraction; precision-aware reconstruction of export faces | `crates/ifc/src/faceted_exchange/difference.rs`; `solidcore::faceted_exchange::{faces, boundary, mesh}` |
 | The Cancel and progress a running import is given | `crates/ifc/src/watch.rs`; `crates/io/src/ifc_in.rs` (`Watched`) puts the kernel's watch in its place, all steps on one bar |
-| Elements → bodies, storeys → components, the kernel-built solids | `crates/ifc/src/bodies.rs`, `solidcore::faceted_exchange::sweep` (source extrusion and opening sweeps), `crates/io/src/ifc_in.rs` |
+| Elements → bodies, storeys → components, the kernel-built solids | `crates/ifc/src/bodies.rs`, `crates/ifc/src/faceted_exchange/sweep.rs` (source extrusion and opening sweeps), `crates/io/src/ifc_in.rs` |
 | Design → IFC | `crates/io/src/ifc_out.rs` |
 | The model in the design (`Document::ifc`), following body renames | `crates/doc/src/ifc.rs` |
 | `doc.open` for `.ifc`, `file.export`, `ifc.model`, `ifc.element`, `ifc.property.set` | `crates/engine/src/cmd/ifc.rs`, schemas in `crates/engine/src/schema/ifc.rs` |
