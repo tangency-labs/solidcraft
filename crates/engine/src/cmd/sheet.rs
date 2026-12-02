@@ -895,6 +895,7 @@ const HOLE_SHAPE_KEYS: &[&str] = &[
     "bridge",
     "thread_depth",
     "thread_class",
+    "series",
     "hand",
     "modeled",
     "ease_out",

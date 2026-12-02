@@ -327,6 +327,62 @@ fn every_launch_checks_and_the_open_app_checks_daily() {
 }
 
 #[test]
+fn the_policy_interval_sets_the_hours_between_automatic_checks() {
+    let now = 1_800_000_000.0;
+    // Unset, and every value outside 1 to 168, is today's day.
+    assert_eq!(check_interval_s(None), CHECK_INTERVAL_S);
+    assert_eq!(check_interval_s(Some(24)), CHECK_INTERVAL_S);
+    for bad in [0, 169, u32::MAX] {
+        assert_eq!(check_interval_s(Some(bad)), CHECK_INTERVAL_S, "{bad}");
+    }
+    assert_eq!(check_interval_s(Some(1)), 3600.0);
+    assert_eq!(check_interval_s(Some(168)), 168.0 * 3600.0);
+    // A policy of 6 hours: the next check is six hours after a success, the start still checks.
+    let six = check_interval_s(Some(6));
+    let mut m = Memo::default();
+    m.checked_every(now, &Ok(release()), six);
+    assert_eq!(m.next_check, now + 6.0 * 3600.0);
+    assert!(!m.due_every(now + 5.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 6.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 60.0, true, six), "the check at start stays");
+    // Unset: exactly the day that checked() and due() always used.
+    let mut unset = Memo::default();
+    unset.checked_every(now, &Ok(release()), check_interval_s(None));
+    let mut plain = Memo::default();
+    plain.checked(now, &Ok(release()));
+    assert_eq!(unset.next_check, plain.next_check);
+    assert!(!unset.due_every(now + CHECK_INTERVAL_S - 1.0, false, check_interval_s(None)));
+    assert!(unset.due_every(now + CHECK_INTERVAL_S, false, check_interval_s(None)));
+    // A failure retries after an hour and a rate limit waits as GitHub says, whatever the interval.
+    let week = check_interval_s(Some(168));
+    m.checked_every(now, &Err(FetchError::Failed("offline".into())), week);
+    assert_eq!(m.next_check, now + RETRY_AFTER_FAILURE_S);
+    m.checked_every(now, &Err(FetchError::RateLimited { retry_after_s: 1800 }), week);
+    assert_eq!(m.next_check, now + 1800.0);
+    assert!(!m.due_every(now + 1700.0, true, week), "the rate limit holds at launch");
+    // A next check further off than the interval (an earlier run's day, then a policy of 2 hours) is due.
+    let mut old = Memo { next_check: now + CHECK_INTERVAL_S, ..Memo::default() };
+    assert!(old.due_every(now, false, check_interval_s(Some(2))));
+    old.next_check = now + 3600.0;
+    assert!(!old.due_every(now, false, check_interval_s(Some(2))));
+}
+
+#[test]
+fn the_policy_interval_reaches_the_scheduler_in_the_app() {
+    let dir = scratch();
+    let (feed, _version) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateCheckInterval": 6}"#);
+    h.app.updater.feed = Some(feed);
+    let now = unix_now();
+    h.frame();
+    assert_eq!(h.app.updater.status, Status::Checking, "the launch checks at once");
+    wait_for_check(&mut h);
+    let next = h.app.preferences.update.next_check;
+    assert!(next > now + 6.0 * 3600.0 - 60.0 && next < now + 6.0 * 3600.0 + 600.0, "six hours later, not a day");
+}
+
+#[test]
 fn the_rate_limit_holds_at_launch_too() {
     let mut m = Memo::default();
     let now = 1_800_000_000.0;
@@ -948,6 +1004,20 @@ fn release_notes_read_as_markdown() {
         ))
     );
     assert_eq!(b.get(5), Some(&Block::Paragraph(vec![Span::Text("See https://example.com/x.".into())])));
+    assert_eq!(
+        parse_markdown("<details>\n<summary>Install</summary>\n\nText\n\n</details>"),
+        vec![Block::Heading(vec![Span::Text("Install".into())]), Block::Paragraph(vec![Span::Text("Text".into())])]
+    );
+    assert_eq!(
+        parse_markdown("Before\n<details>\n<summary> **Install** </summary>  \n- Text\n</details>\n## Changes\nAfter"),
+        vec![
+            Block::Paragraph(vec![Span::Text("Before".into())]),
+            Block::Heading(vec![Span::Strong("Install".into())]),
+            Block::Item(0, vec![Span::Text("Text".into())]),
+            Block::Heading(vec![Span::Text("Changes".into())]),
+            Block::Paragraph(vec![Span::Text("After".into())]),
+        ]
+    );
     // Unclosed markers and odd input show as written, without panicking.
     for s in ["**open", "`tick", "[a](b", "[a]", "#", "- ", "é**", "https://github.com/", "**[x](y)**"] {
         let _ = parse_markdown(s);

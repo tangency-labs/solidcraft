@@ -3561,8 +3561,9 @@ fn arch_section(scale: f64, cuts: &[f64]) -> Loop2 {
 }
 
 /// A cut across a loft's wall over a spline passes the kernel's check however the spline is
-/// divided into spans (#22319). The sections are one arch at two sizes ([`arch_section`]), so the
-/// loft is the same body for every division of the arch. Each piece of a section used to be one
+/// divided into spans (#22319), the spans given as the one drawn curve they are. The sections are
+/// one arch at two sizes ([`arch_section`]), so the loft is the same body for every division of
+/// the arch. Each piece of a section used to be one
 /// unit of the wall's parameter whatever its length, so where pieces of different lengths met
 /// the wall's first derivative jumped, and the trim of a cut's edge that crossed that knot line
 /// turned its corner beside the line: with the arch in pieces of 1/4 and 3/4 of its parameter,
@@ -3583,7 +3584,9 @@ fn loft_wall_over_a_spline_takes_a_slanted_cut_however_the_spline_is_divided() {
     let mut left: Option<f64> = None;
     for cuts in divisions {
         let secs = [(Plane::XY, arch_section(1.0, cuts)), (Plane::XY.offset(30.0), arch_section(0.6, cuts))];
-        let (body, _) = validating(Validation::EachStep, || loft(&secs));
+        // The arch's pieces are one drawn curve, as the app says of a spline's spans (#17014).
+        let joins: Vec<bool> = secs.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0 && i + 1 < l.segs.len())).collect();
+        let (body, _) = validating(Validation::EachStep, || crate::loft_with_rails_joined(&secs, &joins, &[], crate::RailFit::Scale));
         let body = body.unwrap_or_else(|e| panic!("{cuts:?}: {e}"));
         // One wall over the arch, one on the line, and the two caps.
         assert_eq!(body.face_count(), 4, "{cuts:?}");

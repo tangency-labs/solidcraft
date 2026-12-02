@@ -58,6 +58,20 @@ impl Movable {
 pub(crate) struct Placing {
     movable: std::sync::OnceLock<Movable>,
     identity: std::sync::OnceLock<std::sync::Arc<crate::history::History>>,
+    /// The faces (indices in the record's face order, sorted) the kernel built with
+    /// [`crate::rigor::Rigor::Fast`] and has not proved ([`Body::unchecked_faces`]); empty: every
+    /// face is proved, as every body was before the setting. Kept here, on the application's
+    /// side and not in the record, with what else a body's placed copies share: they have its
+    /// faces. Handed to the kernel whenever the record goes in again, so the kernel takes those
+    /// faces as built and never refuses them for want of a proof.
+    pub(crate) fast: Vec<usize>,
+}
+
+impl Placing {
+    /// A record's placing, nothing worked out yet, its faces `fast` unchecked.
+    pub(crate) fn unchecked(fast: Vec<usize>) -> Placing {
+        Placing { fast, ..Placing::default() }
+    }
 }
 
 /// A record moved by a rigid motion when first read ([`RecordCell::Moved`]).
@@ -977,7 +991,14 @@ impl Body {
     /// record's import, and a body evaluated afresh would then differ from the same body read
     /// back from a file. Every operation starts from the record's import ([`Body::smlib`]).
     pub(crate) fn from_smlib_record(record: Brep) -> Result<Body> {
-        Ok(Body::made(Body::bare(solid_record(record)?, None)))
+        Body::from_smlib_record_unchecked(record, Vec::new())
+    }
+
+    /// [`Body::from_smlib_record`], the faces `fast` (record face indices) built with
+    /// [`crate::rigor::Rigor::Fast`] and not proved ([`Body::unchecked_faces`]): kept with the
+    /// body as the build keeps it, held or not.
+    pub(crate) fn from_smlib_record_unchecked(record: Brep, fast: Vec<usize>) -> Result<Body> {
+        Ok(Body::made(Body::bare(solid_record(record)?, None).with_unchecked_faces(fast)))
     }
 
     /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
@@ -1424,7 +1445,20 @@ impl Body {
     pub(crate) fn kernel_record(&self) -> &std::sync::Arc<Brep> {
         match self.own() {
             Some(own) => own.record.arc(),
-            None => self.record.arc(),
+            None => {
+                // Solidcore's operation on a body another kernel holds: its record is made and
+                // the operation runs on solidcore, a fallback counted by where it was asked.
+                if let RecordCell::Held(cell) = &self.record {
+                    let at = std::panic::Location::caller();
+                    crate::route::held_kernel::fell_back(&format!(
+                        "a solidcore operation on a body of {} ({}:{})",
+                        cell.body.backend(),
+                        at.file(),
+                        at.line()
+                    ));
+                }
+                self.record.arc()
+            }
         }
     }
 
@@ -1458,7 +1492,7 @@ impl Body {
             return answer;
         }
         let releases = self.smlib.releases();
-        match solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record(&self.record, true)) {
+        match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
             Ok(b) => Ok(self.smlib.keep(b, releases)),
             Err(e) => {
                 let why = Refusal::of(&self.record, &e);
@@ -1485,7 +1519,7 @@ impl Body {
         if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
             return self.smlib();
         }
-        match solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record(&self.record, true)) {
+        match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
             Ok(b) => Ok(std::sync::Arc::new(b)),
             // the refusal as [`Body::smlib`] gives it, and keeps it
             Err(_) => self.smlib(),
@@ -1571,6 +1605,7 @@ impl Body {
 
     /// The very same shape (shared record or mesh), whatever its colour, paint or face splits.
     pub fn same_shape(&self, other: &Body) -> bool {
+        let _span = solidcraft_profile::span("kernel", "same_shape");
         self.record.same(&other.record)
             && match (&self.mesh, &other.mesh) {
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -1832,7 +1867,8 @@ impl Body {
         solidcraft_smlib::start();
         // Converted outside the cell, and without taking the turn to make it: a failure callback
         // that asked about this body again would otherwise wait for the form it is part of making.
-        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record(&self.record, true)) {
+        let fast = self.unchecked_faces();
+        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
                 Err(ops_failure(what, e))
             }
@@ -2218,7 +2254,10 @@ impl Body {
             return own.require_brep(what);
         }
         if let RecordCell::Held(h) = &self.record {
-            let _ = h.record(std::panic::Location::caller());
+            // Solidcore's operation on a body another kernel holds: a fallback, counted.
+            let at = std::panic::Location::caller();
+            crate::route::held_kernel::fell_back(&format!("a solidcore operation on a body of {} ({}:{})", h.body.backend(), at.file(), at.line()));
+            let _ = h.record(at);
             if let Some(why) = h.failure() {
                 return Err(KernelError::Failed(format!("{what}: {why}")));
             }
@@ -2571,6 +2610,7 @@ impl Body {
     /// is its triangles'. Measured once per record: a boolean asks for the box of every body it
     /// meets, and the same bodies come back feature after feature. A failure is not kept.
     pub fn exact_bounds(&self) -> Result<Aabb3> {
+        let _span = solidcraft_profile::span("kernel", "exact_bounds");
         // Another kernel's box, when it gives one: a tight box, as this is.
         if let Some(held) = self.held_bounds() {
             return Ok(held);
@@ -3288,6 +3328,7 @@ impl Body {
     /// within the record's tolerance of a triangle, else inside when rays from the point cross
     /// it an odd number of times.
     pub fn classify_point(&self, p: Vec3) -> Result<PointClass> {
+        let _span = solidcraft_profile::span("kernel", "classify_point");
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(KernelError::Invalid(format!("point classification: the point {p} is not finite")));
         }
@@ -3396,7 +3437,7 @@ impl Body {
     pub fn face_normal_at(&self, face_index: usize, point: Vec3) -> Result<Option<Vec3>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
-        if face_index >= self.record.faces.len() {
+        if face_index >= self.face_count() {
             return Ok(None);
         }
         match body.face_normal_at_point(order, face_index, [point.x, point.y, point.z]) {
@@ -4022,6 +4063,7 @@ impl Body {
     /// several carry their history over `[self]` (their faces and edges are its own), so
     /// whoever names them can follow it.
     pub fn lumps(&self) -> Result<Vec<Body>> {
+        let _span = solidcraft_profile::span("kernel", "lumps");
         // A body in one piece is itself, with no record read when its topology says so.
         if self.is_mesh() || self.material_region_count() < 2 {
             return Ok(vec![self.clone()]);

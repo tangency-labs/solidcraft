@@ -242,9 +242,15 @@ impl Picked {
         self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
     }
 
-    /// One end of a straight edge as a corner, by its point in the design's frame.
+    /// One end of a straight edge as a corner: named by the edges of this body that meet there
+    /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
+    /// start point if no unique edge set names an end.
     fn end(&self, app: &SolveApp) -> Option<Value> {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
+            let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
+            return Some(json!({"edges": edges, "path": self.path}));
+        }
         let [start, _]: [Vec3; 2] = app.session.doc.edge_line(&app.session.model, &pick, &self.path).ok()?;
         Some(json!({"point": [start.x, start.y, start.z], "path": self.path}))
     }
@@ -615,5 +621,82 @@ mod tests {
             let kind = kind_for(&app, &picks, Vec2::new(30.0, 5.0)).unwrap();
             add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         }
+    }
+
+    /// Dimensioning across edges whose corners touch another body names each corner by its body's
+    /// edges instead of a bare point, avoiding "is a corner of more than one body" (#25108).
+    #[test]
+    fn touching_bodies_at_a_shared_corner_can_be_dimensioned() {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Lower", "operation": "new"}))
+            .unwrap();
+        s.execute("solid.hole", &json!({"position": [10, 0, 5], "direction": [0, 1, 0], "diameter": 4, "targets": ["Lower"]})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 15, "corner": [0, 0, 10], "body_name": "Upper", "operation": "new"}))
+            .unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+
+        // Sanity: a bare point at the shared corner is indeed refused as ambiguous.
+        let bare = add(&mut app, &view, json!({"linear": {"a": [0, 0, 10], "b": [0, 0, 25], "direction": "vertical"}})).unwrap_err();
+        assert!(bare.contains("is a corner of more than one body"), "{bare}");
+
+        let edge_on = |app: &SolveApp, body: &str, on: &dyn Fn(Vec3) -> bool| -> usize {
+            let state = app.session.model.state();
+            let mesh = state.body(body).unwrap().mesh();
+            mesh.edges.iter().position(|line| line.iter().all(|p| on(*p))).unwrap()
+        };
+        let pick = |body: &str, index: usize, shape| Picked { body: body.into(), of: Of::Edge(index), path: Vec::new(), shape, stroke: Vec::new() };
+        let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
+
+        let upper_seam = edge_on(&app, "Upper", &|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
+        let upper_top = edge_on(&app, "Upper", &|p| p.y.abs() < 1e-9 && (p.z - 25.0).abs() < 1e-9);
+        let lower_seam = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9);
+        let lower_bot = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
+        let hole_rim = edge_on(&app, "Lower", &|p| p.y.abs() < 1e-9 && ((p.x - 10.0).hypot(p.z - 5.0) - 2.0).abs() < 1e-6);
+
+        for (picks, want_value) in [
+            ([pick("Upper", upper_seam, line(10.0)), pick("Upper", upper_top, line(25.0))], 15.0),
+            ([pick("Lower", lower_bot, line(0.0)), pick("Lower", lower_seam, line(10.0))], 10.0),
+            ([pick("Lower", hole_rim, Shape::Round(Vec2::new(10.0, 5.0))), pick("Lower", lower_seam, line(10.0))], 5.0),
+        ] {
+            let kind = kind_for(&app, &picks, Vec2::new(30.0, 12.0)).unwrap();
+            let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+            assert!((value - want_value).abs() < 1e-6, "got {value}, expected {want_value}: {added}");
+        }
+    }
+
+    /// Touching component occurrences sharing a world corner can also be dimensioned across (#25108).
+    #[test]
+    fn touching_component_occurrences_at_a_shared_corner_can_be_dimensioned() {
+        let mut s = solidcraft_engine::Session::default();
+        let occ1 = s.execute("component.create", &json!({"name": "Board"})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Board", "operation": "new"}))
+            .unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        let occ2 = s.execute("occurrence.copy", &json!({"component": "Board", "translate": [0, 0, 10]})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+
+        let state = app.session.model.state();
+        let mesh = state.body("Board").unwrap().mesh();
+        let seam = mesh.edges.iter().position(|l| l.iter().all(|p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9)).unwrap();
+        let top = mesh.edges.iter().position(|l| l.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9)).unwrap();
+        let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
+        let picks = [
+            Picked { body: "Board".into(), of: Of::Edge(seam), path: vec![occ2], shape: line(10.0), stroke: Vec::new() },
+            Picked { body: "Board".into(), of: Of::Edge(top), path: vec![occ2], shape: line(20.0), stroke: Vec::new() },
+        ];
+        let _ = occ1;
+        let kind = kind_for(&app, &picks, Vec2::new(30.0, 15.0)).unwrap();
+        let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+        assert!((value - 10.0).abs() < 1e-6, "got {value}, expected 10.0: {added}");
     }
 }

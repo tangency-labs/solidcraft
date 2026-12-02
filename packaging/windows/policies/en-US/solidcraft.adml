@@ -19,6 +19,16 @@ Disabled: SolidCraft never checks for updates, and Check now is unavailable. Use
 Not configured: each person chooses in Preferences, General, Updates.
 
 In Preferences the setting shows as set by the organization. The change applies the next time SolidCraft starts.</string>
+      <string id="UpdateCheckInterval">Hours between update checks</string>
+      <string id="UpdateCheckInterval_Explain">How often an open SolidCraft asks GitHub for the latest release. The check at start stays.
+
+Enabled: enter 1 to 168 hours (one hour to one week). A value outside that range counts as Not configured.
+
+Disabled or Not configured: SolidCraft checks every 24 hours.
+
+GitHub allows 60 anonymous requests an hour for each IP address, which every computer behind one address shares. After a failed check SolidCraft still tries again an hour later, and it still waits as long as GitHub says after a rate limit. This changes nothing when Check for updates is disabled.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="UsageStatistics">Anonymous usage statistics</string>
       <string id="UsageStatistics_Explain">Controls whether SolidCraft may send anonymous usage statistics: a random installation ID, the version, operating system and architecture, the minutes of use and how often each command ran, at most once a day.
 
@@ -334,6 +344,9 @@ In the export dialog the setting shows as set by the organization. The person's 
     </stringTable>
     <presentationTable>
       <presentation id="CheckForUpdates" />
+      <presentation id="UpdateCheckInterval">
+        <decimalTextBox refId="UpdateCheckInterval" defaultValue="24">Hours between checks (1 to 168):</decimalTextBox>
+      </presentation>
       <presentation id="UsageStatistics" />
       <presentation id="OrganizationName">
         <textBox refId="OrganizationName">

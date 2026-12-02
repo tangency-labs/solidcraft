@@ -1,6 +1,7 @@
 {
   "CheckForUpdates": 0,
   "UsageStatistics": 0,
+  "UpdateCheckInterval": 24,
   "OrganizationName": "Example Corp",
   "SettingsProfile": "/etc/solidcraft/profile.json"
 }

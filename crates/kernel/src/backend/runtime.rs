@@ -3,6 +3,7 @@
 
 use solidcore_ops::cancel::CancelToken;
 use solidcore_ops::{ErrorClass as OpsClass, FailureCode as OpsCode, session};
+use solidcraft_kernel_api::Rigor;
 use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode, Runtime};
 
 use super::Solidcore;
@@ -36,6 +37,11 @@ impl Runtime for Solidcore {
 
     fn take_failure_code(&self) -> Option<FailureCode> {
         session::take_failure_code().map(failure_code)
+    }
+
+    /// solidcore's "Certify geometry" for this thread's calls (`session::set_thread_certify`).
+    fn set_thread_rigor(&self, rigor: Rigor) -> Rigor {
+        if session::set_thread_certify(rigor == Rigor::Certified) { Rigor::Certified } else { Rigor::Fast }
     }
 }
 
