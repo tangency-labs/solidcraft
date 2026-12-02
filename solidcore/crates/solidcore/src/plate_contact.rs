@@ -647,11 +647,9 @@ pub fn footprint_across(
             return false;
         };
         ((near(sa, sb) && near(ea, eb)) || (near(sa, eb) && near(ea, sb)))
-            && a
-                .iter()
+            && a.iter()
                 .all(|s| b.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
-            && b
-                .iter()
+            && b.iter()
                 .all(|s| a.iter().any(|o| seg_distance(o, s.point_at(0.5)) <= tol))
     };
     let mut kept: Vec<Vec<Seg2>> = Vec::new();
