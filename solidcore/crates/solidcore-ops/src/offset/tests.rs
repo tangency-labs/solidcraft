@@ -5377,7 +5377,7 @@ mod drafts {
     /// with the boss clear of the round before the draft and across it after: the drafted
     /// sides lean in under the top, so the round's contact line on the top moves in (on the
     /// block from x 28 to 30 - 25 t - 2 tan(43.5 degrees) = 26.79, on the cylinder from rho
-    /// 18 to rho_c = 20 - 58 t - 2 sqrt(1 + t^2) = 14.96, t = tan 3 degrees). The boss on the
+    /// 18 to `rho_c` = 20 - 58 t - 2 sqrt(1 + t^2) = 14.96, t = tan 3 degrees). The boss on the
     /// block at x 25 spans x 22.6 to 27.4; on the cylinder at rho 15 it spans rho 12.6 to
     /// 17.4, at rho 14 rho 11.6 to 16.4. Each cylinder both as [`make_cylinder`] builds it and
     /// as SolidCraft does ([`app_cylinder`], its seams elsewhere round the axis). The body is
@@ -5385,7 +5385,10 @@ mod drafts {
     /// top's plane: [`ROUNDED_DRAFTED_BLOCK`] or [`ROUNDED_RIM_IN`], and pi 2.4^2 4.8. Before,
     /// the round put back ran into the boss: refused ("no room", or a bare status), or built
     /// with the round stopping at the boss's wall, the material under the boss left on
-    /// (SolidCraft's cylinder, boss at rho 15: 2.947 too much).
+    /// (SolidCraft's cylinder, boss at rho 15: 2.947 too much). The cylinder as
+    /// [`make_cylinder`] builds it is still refused, as with a boss the round never reaches
+    /// ([`a_boss_the_round_never_reaches_stays_on_the_top_as_before`]): the local operation's
+    /// boolean fails at its seam's vertex on the top's rim. The refusal now names the step.
     #[test]
     fn a_boss_the_round_reaches_only_once_the_sides_lean_in_stays_on_the_top() {
         all_fixes();
@@ -5454,21 +5457,123 @@ mod drafts {
             };
             // (an older failure's detail is not this call's)
             drop(crate::session::take_failure_detail());
-            match draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE) {
-                Err(e) => wrong.push(format!(
+            let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
+            if part == "cylinder" {
+                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
+                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
+                }
+                continue;
+            }
+            if let Err(e) = r {
+                wrong.push(format!(
                     "{part} {at:?}: {e:?} ({:?})",
                     crate::session::take_failure_detail()
-                )),
-                Ok(()) => {
-                    let got = volume(&b);
-                    let report = b.check(crate::CheckLevel::All).unwrap();
-                    if rel(got, want) >= 1e-9 || report.failures != 0 {
-                        wrong.push(format!(
-                            "{part} {at:?}: volume {got}, want {want}; {}",
-                            report.text
-                        ));
-                    }
+                ));
+                continue;
+            }
+            let got = volume(&b);
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            if rel(got, want) >= 1e-9 || report.failures != 0 {
+                wrong.push(format!(
+                    "{part} {at:?}: volume {got}, want {want}; {}",
+                    report.text
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #25310's parts with the boss where the round never reaches it: on the block at the
+    /// top's middle (x -2.4 to 2.4, the round's contact lines after the draft at x and y
+    /// +-26.79, +-16.79), on the cylinder at rho 5 (rho 2.6 to 7.4, the contact circle after
+    /// the draft at rho 14.96). The body is the one drafted first, rounded after and the boss
+    /// joined on, as when the boss is reached: [`ROUNDED_DRAFTED_BLOCK`] or
+    /// [`ROUNDED_RIM_IN`], and pi 2.4^2 4.8, valid at every check level, as before #25310:
+    /// the draft leaves such a boss where it is and never takes it off. The cylinder as
+    /// [`make_cylinder`] builds it (its seams at +x) is refused there, before and after: the
+    /// local operation's boolean fails at the seam's vertex on the top's rim once the round is
+    /// off. The refusal now names the step instead of the kernel's bare status.
+    #[test]
+    fn a_boss_the_round_never_reaches_stays_on_the_top_as_before() {
+        all_fixes();
+        let boss = PI * 2.4 * 2.4 * 4.8;
+        let block_sides = [[30.0, 0.0], [-30.0, 0.0], [0.0, 20.0], [0.0, -20.0]];
+        let mut wrong = Vec::new();
+        for (part, at) in [
+            ("block", [0.0, 0.0]),
+            ("cylinder", [5.0, 0.0]),
+            ("app cylinder", [5.0, 0.0]),
+        ] {
+            let cylinder = part != "block";
+            let (b, post, want) = match part {
+                "block" => (
+                    make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap(),
+                    make_cylinder([at[0], at[1], 25.0], 2.4, 4.8).unwrap(),
+                    ROUNDED_DRAFTED_BLOCK + boss,
+                ),
+                "cylinder" => (
+                    make_cylinder([0.0; 3], 20.0, 60.0).unwrap(),
+                    make_cylinder([at[0], at[1], 60.0], 2.4, 4.8).unwrap(),
+                    ROUNDED_RIM_IN + boss,
+                ),
+                _ => (
+                    app_cylinder([0.0; 3], 20.0, 60.0),
+                    app_cylinder([at[0], at[1], 60.0], 2.4, 4.8),
+                    ROUNDED_RIM_IN + boss,
+                ),
+            };
+            let rims: Vec<usize> = if cylinder {
+                vec![super::edge_at(&b, [0.0, -20.0, 60.0])]
+            } else {
+                block_sides
+                    .iter()
+                    .map(|&[x, y]| super::edge_at(&b, [x, y, 25.0]))
+                    .collect()
+            };
+            crate::blend::blend(
+                &b,
+                crate::blend::Blend::Round,
+                &rims,
+                &[2.0],
+                &[],
+                crate::blend::Corners::Filled,
+            )
+            .unwrap();
+            let b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let sides: Vec<usize> = if cylinder {
+                vec![face(&b, &o, |bx| {
+                    bx.min().z.abs() < 1e-9 && bx.max().z < 60.0 - 1e-6 && bx.max().z > 50.0
+                })]
+            } else {
+                block_sides
+                    .iter()
+                    .map(|&[x, y]| {
+                        let (axis, at) = if x == 0.0 { (1, y) } else { (0, x) };
+                        side(&b, &o, axis, at)
+                    })
+                    .collect()
+            };
+            let r = draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE);
+            if part == "cylinder" {
+                if !matches!(r, Err(Error::BlendsNotFollowed { .. })) {
+                    wrong.push(format!("{part} {at:?}: {r:?}, want a named refusal"));
                 }
+                continue;
+            }
+            if let Err(e) = r {
+                wrong.push(format!("{part} {at:?}: {e:?}"));
+                continue;
+            }
+            let got = volume(&b);
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            if rel(got, want) >= 1e-9 || report.failures != 0 {
+                wrong.push(format!(
+                    "{part} {at:?}: volume {got}, want {want}; {}",
+                    report.text
+                ));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

@@ -60,7 +60,11 @@
 //!   standing on a plane that stays, across the contact line of a round between it and a
 //!   moved face (a boss on a block's rounded top edge, the sides drafted), and joins it back
 //!   on where it was. A feature standing on a plane the move turns is still refused, as a
-//!   contact line in pieces.
+//!   contact line in pieces. Nor in the fork (#25310): a feature standing wholly on such a
+//!   plane that the round, put back beside the face's new surface, will reach (the sides lean
+//!   in under a boss near the rim) comes off and goes back on the same way
+//!   (`reached_features`, `round_reaches`); taking it off or putting it back failing, the
+//!   move goes as without it (the body rolled back), so it never refuses a move that builds.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -127,6 +131,7 @@ use crate::geom::attribute::{
     ids, ApplicationValue, Attribute, AttributeHandle, AttributeHandlers, AttributeValue,
     AttributeView, Behavior, ObjectKey, Placement,
 };
+use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -136,7 +141,7 @@ use crate::nurbs::math::gamma;
 use crate::offset::offset_executive::consumed;
 use crate::offset::offset_executive::p2::local_operation_simple;
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
-use crate::surface::implicit::AnalyticSupport;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -1956,17 +1961,33 @@ impl OffsetFacesExecutive {
         // that follows: off first, and back on after where they were
         let tol = b.tolerance();
         let features = self.standing_features(k, b, faces, tol, StandsOn::Stays)?;
-        if !features.is_empty() {
-            for (i, &f) in faces.iter().enumerate() {
-                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_MOVED)?;
-                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), onto_code(i))?;
+        // (not in the fork, #25310) and those on such a plane that the blend, put back
+        // beside the moved face, will reach: off too, unless taking them off or putting
+        // them back fails, when the move goes as without them
+        let reached = match Self::reached_features(k, b, faces, &surfaces, tol, &features) {
+            Ok(reached) => reached,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        if !reached.is_empty() {
+            let mut all = features.clone();
+            all.extend(reached);
+            let tried = b.with_rollback(
+                |b| self.move_onto_without(k, b, faces, &surfaces, &all, tol),
+                Result::is_ok,
+            );
+            match tried {
+                Ok(()) => return Ok(()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {
+                    self.refusal = OffsetFacesRefusal::None;
+                    self.reason.clear();
+                    self.followed = 0;
+                }
             }
-            let editing = b.editing_enabled();
-            b.set_editing_enabled(true);
-            let r = self.move_without_features(k, b, &features, Move::Onto(&surfaces), tol);
-            b.set_editing_enabled(editing);
-            b.refresh_cached_topology();
-            return r;
+        }
+        if !features.is_empty() {
+            return self.move_onto_without(k, b, faces, &surfaces, &features, tol);
         }
         // 1. The blends that follow.
         let blends = self.collect(k, b, faces, tol)?;
@@ -1980,6 +2001,34 @@ impl OffsetFacesExecutive {
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
         let r = self.follow(k, b, blends, Move::Onto(&surfaces));
+        b.set_editing_enabled(editing);
+        b.refresh_cached_topology();
+        r
+    }
+
+    /// [`Self::move_onto`] with `features` taken off first and put back after
+    /// ([`Self::move_without_features`]), each moved face `faces[i]` marked to go onto
+    /// `surfaces[i]`, editing enabled for the call.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_without_features`] and of the marks.
+    fn move_onto_without(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: &[Surface],
+        features: &[(Vec<FaceId>, Standing)],
+        tol: f64,
+    ) -> Result<()> {
+        for (i, &f) in faces.iter().enumerate() {
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_MOVED)?;
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), onto_code(i))?;
+        }
+        let editing = b.editing_enabled();
+        b.set_editing_enabled(true);
+        let r = self.move_without_features(k, b, features, Move::Onto(surfaces), tol);
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
         r
@@ -2496,6 +2545,282 @@ impl OffsetFacesExecutive {
             }
         }
     }
+}
+
+impl OffsetFacesExecutive {
+    /// (not in the fork, #25310) The features [`Self::move_onto`] takes off besides those of
+    /// [`Self::standing_features`] (`have`, which it leaves out): a boss or pad standing on a
+    /// plane that stays, across a round from a moved face, that the round will reach once it
+    /// is put back beside the face's new surface (the side drafted so that the round moves in
+    /// under the boss). Each is the faces reached from a face standing up from the plane
+    /// across a concave edge without crossing the plane (`feature_on`), with the plane.
+    ///
+    /// Reached, for a round of radius r onto a plane, cylinder or cone (`round_reaches`): a
+    /// point of the feature's foot on the plane whose ball of radius r, touching the plane
+    /// there from inside, comes within r of the new surface. Taken as reached, so taken off
+    /// and put back as they were (the body the same): every such feature beside a round onto
+    /// another kind of surface, or of another kind of blend.
+    ///
+    /// # Errors
+    ///
+    /// Those of `IdentifyFillet`, the topology queries and the evaluations.
+    #[allow(clippy::too_many_lines)] // one walk: blends, the planes beside them, their features
+    fn reached_features(
+        k: &Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        surfaces: &[Surface],
+        tol: f64,
+        have: &[(Vec<FaceId>, Standing)],
+    ) -> Result<Vec<(Vec<FaceId>, Standing)>> {
+        let mut features: Vec<(Vec<FaceId>, Standing)> = Vec::new();
+        let mut blends: Vec<FaceId> = Vec::new();
+        // each plane that stays beside a followed blend, with the rounds that will reach
+        // over it: (the plane's face, its plane, the radius and the new surface's equation,
+        // or `None` where the reach is not bounded)
+        let mut beside: Vec<(FaceId, consumed::Plane, Option<Reach>)> = Vec::new();
+        for (&moved, onto) in faces.iter().zip(surfaces) {
+            let implicit = AnalyticSupport::of(onto)
+                .filter(|s| {
+                    matches!(
+                        s,
+                        AnalyticSupport::Plane { .. }
+                            | AnalyticSupport::Cylinder { .. }
+                            | AnalyticSupport::Cone { .. }
+                    )
+                })
+                .map(|s| s.implicit());
+            for e in face_edges(b, moved)? {
+                if !edge::is_manifold(b, e)?
+                    || !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?
+                {
+                    continue;
+                }
+                let Some(blend) = face_across(b, e, moved)? else {
+                    continue;
+                };
+                if faces.contains(&blend) {
+                    continue;
+                }
+                let id = identify_fillet(
+                    k,
+                    b,
+                    blend,
+                    &IdentifyFilletOptions {
+                        tol_3d: tol,
+                        tangency_tol_deg: TANGENCY_TOL_DEG,
+                        require_tangent: true,
+                        require_manifold: true,
+                        want_min_max_radii: false,
+                    },
+                )?;
+                if !id.is_fillet
+                    || !(id.rail_edges_min.contains(&e) || id.rail_edges_max.contains(&e))
+                {
+                    continue;
+                }
+                if !blends.contains(&blend) {
+                    blends.push(blend);
+                }
+                // (a round: its radius; another blend's reach is not bounded here)
+                let reach = match implicit {
+                    Some(i) if id.solver_type == 0 && id.radius > 0.0 => Some((id.radius, i)),
+                    _ => None,
+                };
+                for piece in face_edges(b, blend)? {
+                    let Some(stand) = face_across(b, piece, blend)? else {
+                        continue;
+                    };
+                    if faces.contains(&stand)
+                        || !edge::is_tangent_edge(k, b, piece, TANGENCY_TOL_DEG, false)?
+                    {
+                        continue;
+                    }
+                    let Some(plane) = consumed::plane(b, stand)? else {
+                        continue;
+                    };
+                    beside.push((stand, plane, reach));
+                }
+            }
+        }
+        let all = crate::topology::brep::p1::faces(b, None)?.len();
+        let taken = |f: FaceId, features: &[(Vec<FaceId>, Standing)]| {
+            have.iter()
+                .chain(features)
+                .any(|(feature, _)| feature.contains(&f))
+        };
+        let mut stands: Vec<(FaceId, consumed::Plane)> = Vec::new();
+        for &(stand, plane, _) in &beside {
+            if !stands.iter().any(|(s, _)| *s == stand) {
+                stands.push((stand, plane));
+            }
+        }
+        for (stand, plane) in stands {
+            for foot in face_edges(b, stand)? {
+                let Some(up) = face_across(b, foot, stand)? else {
+                    continue;
+                };
+                if up == stand
+                    || faces.contains(&up)
+                    || blends.contains(&up)
+                    || taken(up, &features)
+                    || !crate::blend::fillet_solver::p5::is_concave_edge(k, b, foot)?
+                {
+                    continue;
+                }
+                let Some((feature, feet)) = feature_on(k, b, up, stand, faces, &blends, all)?
+                else {
+                    continue;
+                };
+                // reached by some round beside the plane, or by one whose reach is unknown
+                let mut reached = false;
+                for &(other, _, r) in &beside {
+                    if other != stand || reached {
+                        continue;
+                    }
+                    reached = match r {
+                        None => true,
+                        Some((radius, onto)) => {
+                            let mut any = false;
+                            for &f in &feet {
+                                if round_reaches(k, b, f, plane, &onto, radius, tol)? {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                            any
+                        }
+                    };
+                }
+                if reached {
+                    features.push((
+                        feature,
+                        Standing {
+                            plane,
+                            stays: Some(stand),
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(features)
+    }
+}
+
+/// (not in the fork, #25310) How far a round put back beside a moved face reaches over a
+/// plane that stays ([`round_reaches`]): its radius, and the equation of the face's new surface.
+type Reach = (f64, Implicit);
+
+/// (not in the fork, #25310) The feature standing up from face `stand` at face `up`: the
+/// faces reached from `up` without crossing `stand`, with its foot (its edges on `stand`).
+/// `None` where they are no feature that can come off on its own: one reaching a moved face
+/// (`faces`) or a followed blend (`blends`), meeting `stand` at a tangent edge (a round at
+/// its foot), or holding every face of the body (`all` of them) but `stand`, the moved
+/// faces and the blends.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn feature_on(
+    k: &Kernel,
+    b: &mut Brep,
+    up: FaceId,
+    stand: FaceId,
+    faces: &[FaceId],
+    blends: &[FaceId],
+    all: usize,
+) -> Result<Option<(Vec<FaceId>, Vec<EdgeId>)>> {
+    let bounds = faces.len().saturating_add(blends.len()).saturating_add(1);
+    let mut feature = vec![up];
+    let mut feet: Vec<EdgeId> = Vec::new();
+    let mut at = 0;
+    while let Some(&f) = feature.get(at) {
+        for fe in face_edges(b, f)? {
+            let Some(across) = face_across(b, fe, f)? else {
+                continue;
+            };
+            if across == stand {
+                if edge::is_tangent_edge(k, b, fe, TANGENCY_TOL_DEG, false)? {
+                    return Ok(None);
+                }
+                if !feet.contains(&fe) {
+                    feet.push(fe);
+                }
+                continue;
+            }
+            if faces.contains(&across) || blends.contains(&across) {
+                return Ok(None);
+            }
+            if !feature.contains(&across) {
+                feature.push(across);
+            }
+        }
+        at += 1;
+        if feature.len().saturating_add(bounds) >= all {
+            return Ok(None);
+        }
+    }
+    Ok(Some((feature, feet)))
+}
+
+/// How many pieces [`round_reaches`] splits an edge into before it takes the round as
+/// reaching the edge.
+const REACH_PIECES: usize = 512;
+
+/// (not in the fork, #25310) Whether a round of radius `r` rolled between the plane `plane`
+/// (with its outward normal) and the surface `onto` reaches edge `e` on the plane: whether
+/// a point p of the edge has its ball of radius r, touching the plane at p from inside
+/// (centre p - r n), within r of `onto`, to `tol`. Where the round is put back, every point
+/// of its band on the plane is such a point, and no point off it is.
+///
+/// Certified on the edge's curve: the distance of the centre to `onto` changes by at most
+/// the distance the point moves (the distance to a plane is 1-Lipschitz, and to a cone
+/// about an axis, `|rho - (R + t h)| / sqrt(1 + t^2)`, too, its radial and axial parts
+/// moving orthogonally), and a point of a piece of the curve is no farther from the piece's
+/// middle parameter than the longer half's arc length. A piece whose middle is reached
+/// decides it; one whose middle stays farther than r by more than that length is clear;
+/// others are split, and an edge still undecided after [`REACH_PIECES`] pieces is taken as
+/// reached.
+///
+/// # Errors
+///
+/// Those of the edge's curve, its lengths and evaluations.
+fn round_reaches(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    plane: consumed::Plane,
+    onto: &Implicit,
+    r: f64,
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge::curve(b, e)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeHasNoCurve { edge: Some(e) }))?;
+    let interval = edge::interval(b, e)?;
+    let reach = r + tol;
+    let length = |lo: f64, hi: f64| curve.length(k, &Extent1d::from_min_max(lo, hi), 1e-9);
+    let mut pieces = vec![(interval.min(), interval.max())];
+    let mut split = 1usize;
+    while let Some((lo, hi)) = pieces.pop() {
+        let mid = 0.5 * (lo + hi);
+        let p = curve.evaluate_point(k, mid)?;
+        let away = onto.distance(p - plane.normal * r);
+        // (a NaN distance decides nothing: reached)
+        if away.is_nan() || away < reach {
+            return Ok(true);
+        }
+        let half = length(lo, mid)?.max(length(mid, hi)?);
+        if away - half >= reach {
+            continue;
+        }
+        if split >= REACH_PIECES {
+            return Ok(true);
+        }
+        split += 1;
+        pieces.push((lo, mid));
+        pieces.push((mid, hi));
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
