@@ -746,9 +746,9 @@ vertex's reach (`seam_straddle.rs`, `topology_intersector`). Before, whether the
 definition hung on accidents of the surface intersection: a short curve of the touch split at the
 seam, or an isolated tangent point. Without either, the vertex was imprinted inside the face at
 one of the two points and the face's loop through it jumped a whole period. A ball-ended hole whose
-ball crossed a circular edge of the body by 2e-10, 5e-5 either side of its seam, failed so, while
-1e-10 and 1e-9 built
-(`a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch`).
+ball crossed a circular edge of the body by 2e-10, 5e-5 either side of its seam, failed so (its
+face's loop had a gap); by 1e-10, relating the operands' entities failed; at the touch and by 1e-9
+it built (`a_ball_ended_hole_cutting_a_hair_across_a_circular_edge_cuts_like_the_touch`).
 
 The region depends on what fixes the curve. An edge's curve is given: it is known to its
 tolerance. An intersection curve of two surfaces is known across itself only to
