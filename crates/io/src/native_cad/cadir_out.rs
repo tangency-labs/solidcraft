@@ -13,7 +13,7 @@
 //! placement that is not a rigid one (a mirror, or a number that is not finite), the bodies are
 //! written where the design shows them, all in that root definition.
 //!
-//! Each body: its exact B-rep ([`solidcore_cadir::write_body`], from the body's record), and the
+//! Each body: its exact B-rep ([`solidcraft_kernel::write_cadir`], from the body's record), and the
 //! mesh the design is drawn with at the export's quality ([`crate::display_mesh_at`]) as a
 //! tessellation of it, so the writer writes SolidCraft's mesh rather than meshing again. A mesh
 //! body has the mesh alone, as is every body of an export asked for meshes only
@@ -395,16 +395,10 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// The mass of body `b` (its geometry `geometry` in its component's frame) for component
-    /// `component`, from its material's density and its closed mesh; a body that does not close
-    /// adds none, with a warning.
-    fn add_mass(&mut self, b: &ModelBody, geometry: &solidcraft_kernel::Body, component: u64) {
-        match crate::mass_properties(geometry) {
-            Ok(Some(mp)) => {
-                // g/cm³ to kg/mm³.
-                let rho = self.doc.density(&b.name) * 1e-6;
-                self.masses.entry(component).or_default().push((rho * mp.volume, mp.centroid, mp.inertia.map(|r| r.map(|x| x * rho))));
-            }
+    /// The mass of a body in its component's frame, independent of export mesh quality.
+    fn add_mass(&mut self, b: &ModelBody, model: &ModelState, component: u64) {
+        match crate::urdf::measured_body_mass(self.doc, model, b) {
+            Ok(Some(mp)) => self.masses.entry(component).or_default().push(mp),
             Ok(None) => self.warnings.push(format!("{}: not a closed solid: it adds no mass", clean(&b.name).unwrap_or_else(|| "a body".into()))),
             Err(e) => self.warnings.push(format!("{}: its mass could not be measured: {e}", clean(&b.name).unwrap_or_else(|| "a body".into()))),
         }
@@ -748,7 +742,7 @@ impl<'a> Builder<'a> {
                 }
                 list.push(id);
                 if self.physics {
-                    self.add_mass(b, framed.as_ref().unwrap_or(&b.body), owner);
+                    self.add_mass(b, model, owner);
                 }
             }
         }
@@ -1119,12 +1113,12 @@ impl<'a> Builder<'a> {
 
     /// `geometry`'s exact shape written as body `name` under `prefix`, once the writer takes it
     /// ([`Writes::admit`]).
-    fn brep(&mut self, geometry: &solidcraft_kernel::Body, prefix: &str, name: &str) -> Result<solidcore_cadir::Written, String> {
+    fn brep(&mut self, geometry: &solidcraft_kernel::Body, prefix: &str, name: &str) -> Result<solidcraft_kernel::CadirWritten, String> {
         let record = solidcraft_kernel::brep_record(geometry).map_err(|e| e.to_string())?;
         let tolerance = record.tolerance;
         if let Some(admit) = self.writes.admit {
             let mut alone = CadIr::empty();
-            solidcore_cadir::write_body(&mut alone.model, &record, prefix, Some(name)).map_err(|e| e.to_string())?;
+            solidcraft_kernel::write_cadir(&mut alone.model, &record, prefix, Some(name)).map_err(|e| e.to_string())?;
             if let Some(t) = PositiveLength::new(tolerance) {
                 alone.tolerances.linear = t;
             }
@@ -1134,7 +1128,7 @@ impl<'a> Builder<'a> {
             alone.finalize();
             admit(&alone).map_err(|e| format!("cadmpeg's {} writer cannot write it yet ({e})", self.writes.label))?;
         }
-        let w = solidcore_cadir::write_body(&mut self.ir.model, &record, prefix, Some(name)).map_err(|e| e.to_string())?;
+        let w = solidcraft_kernel::write_cadir(&mut self.ir.model, &record, prefix, Some(name)).map_err(|e| e.to_string())?;
         if tolerance.is_finite() && tolerance > 0.0 {
             self.tolerance = Some(self.tolerance.map_or(tolerance, |t| t.max(tolerance)));
         }
@@ -1344,7 +1338,7 @@ mod tests {
         let doc = Document::new("Unwritten");
         let hidden = crate::Hidden::default();
         let mut b = Builder::new(&doc, MeshQuality::Standard, Writes::USD, &hidden);
-        let mesh = solidcraft_geom::Mesh { positions: vec![solidcore_record::Vec3::new(0.0, 0.0, 0.0); 3], ..Default::default() };
+        let mesh = solidcraft_geom::Mesh { positions: vec![solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0); 3], ..Default::default() };
         assert!(b.charge(mesh.positions.len(), mesh.triangles.len()).is_some());
         assert_eq!(b.bytes, 3 * BYTES_PER_POINT);
         assert!(b.tessellation("solidcraft:body-000000000", None, &mesh, &BTreeMap::new(), None).is_err());

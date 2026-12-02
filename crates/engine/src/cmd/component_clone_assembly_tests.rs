@@ -16,7 +16,7 @@ fn secondary_construction_axis_clone_remaps_the_feature_identity() {
         Snap::Plane {
             plane: Box::new(solidcraft_doc::PlaneRef::Origin { name: "XY".into() }),
             pick: None,
-            x: Some(serde_json::from_value(serde_json::json!({"reference": {"type": "construction", "feature": 17}})).unwrap()),
+            x: Some(serde_json::from_value(solidcraft_derive::json!({"reference": {"type": "construction", "feature": 17}})).unwrap()),
         },
     );
     let doc = Document::default();
@@ -42,7 +42,10 @@ fn joint(id: u64, a: u64, b: u64) -> Joint {
         exprs: Default::default(),
         offset_xy: [3.0, -4.0],
         captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
         constraint: None,
+        dynamics: Vec::new(),
     }
 }
 
@@ -53,6 +56,7 @@ fn occurrence(id: u64) -> Occurrence {
         parent: 0,
         name: format!("Occurrence{id}"),
         transform: IDENTITY,
+        base_transform: None,
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
@@ -73,25 +77,27 @@ fn documents() -> (Document, Document) {
                     x: Some(XRef::Face { face: "F10:side".into(), pick: None }),
                 },
             ),
+            export_frame: false,
         },
         NamedOrigin {
             name: "Foreign geometry".into(),
             origin: JointOrigin::new(1, Snap::CircleCenter { pick: Vec3::ZERO, face: Some("F99:end".into()), end: None, x: None }),
+            export_frame: false,
         },
-        NamedOrigin { name: "Outside".into(), origin: at(9) },
+        NamedOrigin { name: "Outside".into(), origin: at(9), export_frame: false },
     ];
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new() },
-        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new() },
+        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.3, coupling: None, lift: Vec::new(), carried_cam: false },
+        MotionLink { a: 1, ia: 0, b: 3, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false },
     ];
     source.assembly.contact_sets = vec![
         ContactSet { id: 1, name: "Internal contact".into(), occurrences: vec![1, 2], suppressed: true },
         ContactSet { id: 2, name: "Cross contact".into(), occurrences: vec![1, 9], suppressed: false },
     ];
-    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)] };
+    let key = |joint| StudyKey { joint, index: 0, points: vec![(0.0, 0.0), (10.0, 0.5)], exprs: Vec::new(), easings: Vec::new(), curves: Vec::new() };
     source.assembly.studies = vec![
-        MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)] },
-        MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)] },
+        MotionStudy { id: 3, name: "Internal study".into(), steps: 10, keys: vec![key(1), key(2)], configs: Vec::new(), params: Vec::new() },
+        MotionStudy { id: 4, name: "Cross study".into(), steps: 10, keys: vec![key(1), key(3)], configs: Vec::new(), params: Vec::new() },
     ];
     source.assembly.exploded = vec![
         ExplodedView { id: 5, name: "Internal explode".into(), moves: vec![(1, Vec3::X * 10.0), (2, Vec3::Y * 20.0)] },
@@ -128,8 +134,10 @@ fn secondary_alignment_circle_center_clone_remaps_both_rim_identities() {
         pick: Vec3::ZERO,
         face: Some("F1:top".into()),
         x: Some(XRef::Reference {
-            reference: serde_json::from_value::<AlignmentRef>(serde_json::json!({"type":"circle_center","name":"F10:bore:side:0","end":"F1:top"}))
-                .unwrap(),
+            reference: serde_json::from_value::<AlignmentRef>(
+                solidcraft_derive::json!({"type":"circle_center","name":"F10:bore:side:0","end":"F1:top"}),
+            )
+            .unwrap(),
             reverse: true,
         }),
     };
@@ -217,8 +225,28 @@ fn copied_gears_take_their_picked_faces_along() {
     };
     let gear = |ra| Coupling::Gear { ra, rb: Size::Length(5.0), internal: false, reverse: false };
     source.assembly.links = vec![
-        MotionLink { a: 1, ia: 0, b: 2, ib: 0, ratio: -2.0, offset: 0.0, coupling: Some(gear(circle("F1:side"))), lift: Vec::new() },
-        MotionLink { a: 2, ia: 0, b: 1, ib: 0, ratio: -0.5, offset: 0.0, coupling: Some(gear(circle("F99:side"))), lift: Vec::new() },
+        MotionLink {
+            a: 1,
+            ia: 0,
+            b: 2,
+            ib: 0,
+            ratio: -2.0,
+            offset: 0.0,
+            coupling: Some(gear(circle("F1:side"))),
+            lift: Vec::new(),
+            carried_cam: false,
+        },
+        MotionLink {
+            a: 2,
+            ia: 0,
+            b: 1,
+            ib: 0,
+            ratio: -0.5,
+            offset: 0.0,
+            coupling: Some(gear(circle("F99:side"))),
+            lift: Vec::new(),
+            carried_cam: false,
+        },
     ];
     let mut destination = source.clone();
     destination.occurrences.extend([101, 102].map(occurrence));
@@ -293,7 +321,8 @@ fn second_copy_has_unique_names_and_keeps_global_contact_switches_unchanged() {
 
 #[test]
 fn paste_new_internal_motion_study_drives_only_the_copied_assembly_and_reopens() {
-    use serde_json::{Value, json};
+    use serde_json::Value;
+    use solidcraft_derive::json;
     fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
     }
@@ -352,6 +381,7 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
                 axis: None,
             },
         ),
+        export_frame: false,
     }];
     destination.assembly.origins.clear();
     clone_assembly(&mut destination, &source, &BTreeMap::from([(1, 101), (2, 102)]), &BTreeMap::from([(1, 11), (10, 110)]), &BTreeMap::new())

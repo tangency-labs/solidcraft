@@ -17,7 +17,8 @@
 //! hidden text input whenever a text field takes or gives up the keyboard, as a value box does
 //! while its manipulator is dragged.
 //! (A shim here, not a patch to eframe: its listeners stay as they are, this only adds what
-//! they miss.)
+//! they miss.) What made the input (a mouse, a pen, a finger) is not tracked here: the raw
+//! pointer stream (`pointer_stream`, `solidcraft_ui_egui::input_sources`) keeps it.
 
 use egui::{Event, Modifiers, NUM_POINTER_BUTTONS, PointerButton, Pos2};
 use solidcraft_ui_egui::context_menu::BrowserMenu;
@@ -94,18 +95,6 @@ pub struct Tracker {
     /// The buttons held now went down on the canvas.
     on_canvas: bool,
     pending: Option<Observed>,
-    /// The active pen tip began a primary press on the canvas.
-    pen_contact: Option<i32>,
-    /// Position of a completed pen press, for matching eframe's primary release.
-    pen_release: Option<Pos2>,
-    /// Position of a pen press awaiting the next frame.
-    pen_press: Option<Pos2>,
-    /// Where a finger last went down on the canvas, for the next frame. eframe runs a frame on
-    /// `pointerdown` before the touch events arrive, so the app learns of a finger from here.
-    finger_down: Option<Pos2>,
-    /// Touches the browser names a stylus's (`touchType: "stylus"`, an Apple Pencil in Safari),
-    /// noted from `touchstart` before eframe turns the touch into egui's, for the next frame.
-    stylus: Vec<egui::TouchId>,
     /// Whether the secondary (right) mouse button is currently held according to pointer events.
     secondary_down: bool,
     /// Monotonic identifier for each secondary press, to ignore stale post-release timers.
@@ -114,66 +103,13 @@ pub struct Tracker {
     right_menu: RightMenu,
     /// Pending confirmation timer id created when a secondary press ended without `contextmenu`.
     pending_menu_check: Option<u64>,
+    /// Shift was held during the current or most recent right-click. Only then may a missing
+    /// `contextmenu` mean the browser took the click (Firefox's Shift+right-click, #20011): a
+    /// plain right-click whose `contextmenu` comes late is still the page's (#21302).
+    right_shift: bool,
 }
 
-/// The most stylus touches waiting for a frame.
-const MAX_STYLUS: usize = 32;
-
 impl Tracker {
-    /// Track the pen tip independently of mouse chords and other pointer contacts.
-    fn note_pen(&mut self, id: i32, pressed: bool, on_canvas: bool, pos: Pos2) {
-        if pressed && on_canvas {
-            self.pen_contact = Some(id);
-            self.pen_press = Some(pos);
-        } else if !pressed && self.pen_contact == Some(id) {
-            self.pen_contact = None;
-            self.pen_release = Some(pos);
-        }
-    }
-
-    /// A finger went down on the canvas.
-    fn note_finger(&mut self, on_canvas: bool, pos: Pos2) {
-        if on_canvas {
-            self.finger_down = Some(pos);
-        }
-    }
-
-    /// A touch the browser names a stylus's.
-    fn note_stylus(&mut self, id: egui::TouchId) {
-        if self.stylus.len() < MAX_STYLUS && !self.stylus.contains(&id) {
-            self.stylus.push(id);
-        }
-    }
-
-    /// Where a finger went down since the last frame, once.
-    fn take_finger_down(&mut self) -> Option<Pos2> {
-        self.finger_down.take()
-    }
-
-    /// A lost or cancelled contact must never be interpreted as a pen tap.
-    fn cancel_pen(&mut self, id: Option<i32>) {
-        if id.is_none() || self.pen_contact == id {
-            self.pen_contact = None;
-            self.pen_release = None;
-            self.pen_press = None;
-        }
-    }
-
-    /// Match the actual release before adding any button corrections or synthetic input: the
-    /// frame's last primary release is the pen's when it is near the lift. Safari reports an Apple
-    /// Pencil's lift twice (`pointerup` and `touchend`), a few points apart.
-    fn take_pen_release(&mut self, events: &[Event]) -> Option<Pos2> {
-        let at = self.pen_release.take()?;
-        events
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => Some(*pos),
-                _ => None,
-            })
-            .filter(|pos| pos.distance(at) <= solidcraft_ui_egui::pencil::PEN_RELEASE_SLOP)
-    }
-
     /// Finish an active secondary press when the button is released or the pointer is lost.
     fn finish_secondary_press(&mut self) {
         match self.right_menu {
@@ -208,6 +144,7 @@ impl Tracker {
                     self.right_click_id = self.right_click_id.wrapping_add(1);
                     self.right_menu = RightMenu::Pressed { id: self.right_click_id };
                     self.pending_menu_check = None;
+                    self.right_shift = false;
                 } else if !secondary && self.secondary_down {
                     self.finish_secondary_press();
                 }
@@ -274,12 +211,26 @@ impl Tracker {
         self.right_menu == RightMenu::AwaitingContextMenu { id }
     }
 
-    /// Mark right-click `id` as taken by the browser if it is still awaiting `contextmenu`.
+    /// Note whether Shift is held, from a pointer event of the current right-click (#21302).
+    pub fn note_shift(&mut self, shift: bool) {
+        if matches!(self.right_menu, RightMenu::Pressed { .. } | RightMenu::AwaitingContextMenu { .. }) {
+            self.right_shift |= shift;
+        }
+    }
+
+    /// Mark right-click `id` as taken by the browser if it is still awaiting `contextmenu` and
+    /// was made with Shift held, the click Firefox takes for itself (#20011). Without Shift the
+    /// browser takes no click, so a `contextmenu` that is only late (a slow frame on a large
+    /// design) leaves the click the page's and its menu open (#21302).
     pub fn confirm_menu_missing(&mut self, id: u64) -> bool {
-        if self.awaiting_menu(id) {
+        if !self.awaiting_menu(id) {
+            return false;
+        }
+        if self.right_shift {
             self.right_menu = RightMenu::Taken;
             true
         } else {
+            self.right_menu = RightMenu::Idle;
             false
         }
     }
@@ -329,18 +280,10 @@ pub fn egui_down(ctx: &egui::Context) -> [bool; NUM_POINTER_BUTTONS] {
 }
 
 #[cfg(target_arch = "wasm32")]
-/// Add missing button events and return what the platform says about this frame's taps: where a
-/// pen tip was lifted and where a finger went down.
-pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw: &mut egui::RawInput) -> solidcraft_ui_egui::pencil::PlatformTaps {
+/// Add the button events egui is missing to hold what the browser holds.
+pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw: &mut egui::RawInput) {
     let mut tracker = tracker.borrow_mut();
-    let taps = solidcraft_ui_egui::pencil::PlatformTaps {
-        pen_press: tracker.pen_press.take(),
-        pen_release: tracker.take_pen_release(&raw.events),
-        finger_down: tracker.take_finger_down(),
-        pen_down: tracker.pen_contact.is_some(),
-        stylus: std::mem::take(&mut tracker.stylus),
-    };
-    let Some(observed) = tracker.take() else { return taps };
+    let Some(observed) = tracker.take() else { return };
     let pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).unwrap_or_default();
     let modifiers = ctx.input(|i| i.modifiers);
     let fixes = corrections(egui_down(ctx), &raw.events, observed, pos, modifiers);
@@ -348,7 +291,6 @@ pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw
         log::debug!("mouse buttons: {fixes:?} to match the browser's {:#07b}", observed.buttons);
     }
     raw.events.extend(fixes);
-    taps
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -402,21 +344,8 @@ mod web {
                 name,
                 Box::new(move |e: web_sys::Event| {
                     let Some(e) = e.dyn_ref::<web_sys::PointerEvent>() else { return };
-                    // The canvas fills the page without padding. Match eframe's points at the
-                    // current UI zoom, with room for the browser's coordinate rounding.
-                    let at = || {
-                        let rect = canvas.get_bounding_client_rect();
-                        let zoom = ctx.zoom_factor();
-                        egui::pos2((e.client_x() as f32 - rect.left() as f32) / zoom, (e.client_y() as f32 - rect.top() as f32) / zoom)
-                    };
                     // Touches reach egui through touch events; their buttons aren't tracked here.
-                    // A finger going down on the canvas is noted for Pencil mode.
-                    let source = e.pointer_type();
-                    if source == "touch" {
-                        if name == "pointerdown" {
-                            let on_canvas = e.target().is_some_and(|t| canvas.is_same_node(t.dyn_ref::<web_sys::Node>()));
-                            tracker.borrow_mut().note_finger(on_canvas, at());
-                        }
+                    if e.pointer_type() == "touch" {
                         return;
                     }
                     let mut down_on_canvas = false;
@@ -427,10 +356,9 @@ mod web {
                     }
                     let (changed, confirm) = {
                         let mut tracker = tracker.borrow_mut();
-                        if source == "pen" && web_sys::MouseEvent::button(e) == 0 && name != "pointermove" {
-                            tracker.note_pen(e.pointer_id(), name == "pointerdown", down_on_canvas, at());
-                        }
-                        (tracker.note(Happened::Pointer { buttons: e.buttons(), down_on_canvas }), tracker.take_pending_menu_check())
+                        let changed = tracker.note(Happened::Pointer { buttons: e.buttons(), down_on_canvas });
+                        tracker.note_shift(e.shift_key());
+                        (changed, tracker.take_pending_menu_check())
                     };
                     if changed {
                         ctx.request_repaint();
@@ -453,30 +381,11 @@ mod web {
                 }),
             );
         }
-        // Safari also sends touch events for an Apple Pencil, and eframe hands them on as egui
-        // touches: name the ones from a stylus, so Pencil mode does not take them for fingers.
-        {
-            let tracker = tracker.clone();
-            listen(
-                "touchstart",
-                Box::new(move |e: web_sys::Event| {
-                    let Some(list) = e.dyn_ref::<web_sys::TouchEvent>().map(web_sys::TouchEvent::changed_touches) else { return };
-                    for i in 0..list.length() {
-                        let Some(touch) = list.get(i) else { continue };
-                        let kind = js_sys::Reflect::get(&touch, &"touchType".into()).ok().and_then(|v| v.as_string());
-                        if kind.as_deref() == Some("stylus") {
-                            tracker.borrow_mut().note_stylus(egui::TouchId::from(touch.identifier()));
-                        }
-                    }
-                }),
-            );
-        }
         let lost = {
             let (tracker, ctx, win) = (tracker.clone(), ctx.clone(), window.clone());
-            move |id| {
+            move || {
                 let (changed, confirm) = {
                     let mut tracker = tracker.borrow_mut();
-                    tracker.cancel_pen(id);
                     (tracker.note(Happened::Lost), tracker.take_pending_menu_check())
                 };
                 if changed {
@@ -489,7 +398,7 @@ mod web {
         };
         for name in ["pointercancel", "lostpointercapture"] {
             let lost = lost.clone();
-            listen(name, Box::new(move |e| lost(e.dyn_ref::<web_sys::PointerEvent>().map(web_sys::PointerEvent::pointer_id))));
+            listen(name, Box::new(move |_| lost()));
         }
         // `blur` doesn't bubble, but a capture listener on the window hears every element's on
         // its way down, not only the window's own.
@@ -501,10 +410,6 @@ mod web {
                     let of_window = e.target().is_some_and(|t| t.dyn_ref::<web_sys::Window>().is_some());
                     let (changed, confirm) = {
                         let mut tracker = tracker.borrow_mut();
-                        // A pen tip held while the window loses the focus is never heard lifted.
-                        if of_window {
-                            tracker.cancel_pen(None);
-                        }
                         (tracker.note(Happened::Blur { of_window }), tracker.take_pending_menu_check())
                     };
                     if changed {
@@ -521,7 +426,7 @@ mod web {
             "visibilitychange",
             Box::new(move |_| {
                 if document.as_ref().is_some_and(|d| d.visibility_state() == web_sys::VisibilityState::Hidden) {
-                    lost(None);
+                    lost();
                 }
             }),
         );
@@ -574,89 +479,6 @@ mod tests {
 
     fn pointer(buttons: u16, down_on_canvas: bool) -> Happened {
         Happened::Pointer { buttons, down_on_canvas }
-    }
-
-    /// A finger down on the canvas is reported to the next frame once; one down elsewhere on the
-    /// page is not reported at all.
-    #[test]
-    fn finger_down_is_reported_once_and_only_on_the_canvas() {
-        let mut tracker = Tracker::default();
-        tracker.note_finger(false, P);
-        assert_eq!(tracker.take_finger_down(), None);
-        tracker.note_finger(true, P);
-        assert_eq!(tracker.take_finger_down(), Some(P));
-        assert_eq!(tracker.take_finger_down(), None);
-    }
-
-    /// Stylus touches are reported to the next frame once, each once, and at most `MAX_STYLUS`.
-    #[test]
-    fn stylus_touches_are_reported_once() {
-        let mut tracker = Tracker::default();
-        tracker.note_stylus(egui::TouchId(3));
-        tracker.note_stylus(egui::TouchId(3));
-        assert_eq!(std::mem::take(&mut tracker.stylus), vec![egui::TouchId(3)]);
-        for i in 0..100 {
-            tracker.note_stylus(egui::TouchId(i));
-        }
-        assert_eq!(tracker.stylus.len(), MAX_STYLUS);
-    }
-
-    /// An Apple Pencil tap on an iPad, as Safari reported it: `pointerup` at (197, 272) and
-    /// `touchend` at (199.5, 274), and eframe's two releases in one frame. It is a pen tap.
-    #[test]
-    fn safari_reports_a_pencil_lift_twice_a_few_points_apart() {
-        let mut tracker = Tracker::default();
-        let (up, end) = (egui::pos2(197.0, 272.0), egui::pos2(199.5, 274.0));
-        let release = |pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
-        tracker.note_pen(-652_795_160, true, true, egui::pos2(198.5, 277.0));
-        tracker.note_pen(-652_795_160, false, false, up);
-        assert_eq!(tracker.take_pen_release(&[release(up), Event::PointerGone, release(end)]), Some(end));
-    }
-
-    /// A pen tap is matched once, and only after the same canvas contact releases.
-    #[test]
-    fn pen_release_matches_only_the_canvas_contact() {
-        let mut tracker = Tracker::default();
-        let release = [press(PointerButton::Primary, false)];
-        tracker.note_pen(7, true, false, P);
-        tracker.note_pen(7, false, false, P);
-        assert_eq!(tracker.take_pen_release(&release), None);
-
-        tracker.note_pen(7, true, true, P);
-        tracker.note_pen(8, false, true, P);
-        assert_eq!(tracker.take_pen_release(&release), None);
-        tracker.note_pen(7, false, true, P);
-        assert_eq!(tracker.take_pen_release(&release), Some(P));
-        assert_eq!(tracker.take_pen_release(&release), None);
-    }
-
-    /// Lost, unmatched and cancelled contacts cannot mark a later mouse click as a pen tap.
-    #[test]
-    fn cancelled_or_unmatched_pen_release_is_discarded() {
-        let mut tracker = Tracker::default();
-        let release = [press(PointerButton::Primary, false)];
-        tracker.note_pen(7, true, true, P);
-        tracker.cancel_pen(Some(8));
-        tracker.note_pen(7, false, false, P);
-        assert_eq!(tracker.take_pen_release(&release), Some(P));
-
-        tracker.note_pen(7, true, true, P);
-        tracker.cancel_pen(Some(7));
-        tracker.note_pen(7, false, false, P);
-        assert_eq!(tracker.take_pen_release(&release), None);
-
-        tracker.note_pen(7, true, true, P);
-        tracker.note_pen(7, false, false, P + egui::vec2(40.0, 0.0));
-        assert_eq!(tracker.take_pen_release(&release), None);
-        assert_eq!(tracker.take_pen_release(&release), None);
-
-        tracker.note_pen(7, true, true, P);
-        tracker.note_pen(7, false, false, P);
-        let mut later = press(PointerButton::Primary, false);
-        if let Event::PointerButton { pos, .. } = &mut later {
-            *pos += egui::vec2(40.0, 0.0);
-        }
-        assert_eq!(tracker.take_pen_release(&[release[0].clone(), later]), None);
     }
 
     /// Right, then left, held together; right let go, then left. The browser fires pointerdown
@@ -805,6 +627,7 @@ mod tests {
         let mut t = Tracker::default();
         assert_eq!(t.menu(), BrowserMenu::Offered, "no click yet: the page may open its menu");
         t.note(pointer(0b10, true));
+        t.note_shift(true);
         assert_eq!(t.menu(), BrowserMenu::Offered, "menus stay allowed during press for radial holds and Windows release");
         t.note(pointer(0, false));
         let id = t.take_pending_menu_check().expect("release without contextmenu schedules a post-release check");
@@ -820,6 +643,7 @@ mod tests {
     fn a_move_keeps_the_browser_having_taken_the_click() {
         let mut t = Tracker::default();
         t.note(pointer(0b10, true));
+        t.note_shift(true);
         assert_eq!(t.menu(), BrowserMenu::Offered);
         t.note(pointer(0b10, false));
         assert_eq!(t.menu(), BrowserMenu::Offered, "moving while held keeps menus allowed");
@@ -849,6 +673,7 @@ mod tests {
         // Even once `Taken` is latched, a left press clears it.
         t.note(pointer(0, false));
         t.note(pointer(0b10, true));
+        t.note_shift(true);
         t.note(pointer(0, false));
         let id2 = t.take_pending_menu_check().unwrap();
         assert!(t.confirm_menu_missing(id2));
@@ -895,11 +720,39 @@ mod tests {
         let mut t = Tracker::default();
         t.note(pointer(0b10, true));
         t.note(pointer(0, false));
+        t.note_shift(true);
         let id = t.take_pending_menu_check().unwrap();
         t.note(Happened::Lost);
         assert!(t.confirm_menu_missing(id));
         assert_eq!(t.take_menu(), BrowserMenu::Taken);
         assert_eq!(t.take_menu(), BrowserMenu::Offered);
+    }
+
+    /// #21302: a right-click without Shift is never one the browser took. On a large design a
+    /// slow frame can hold `contextmenu` past the confirmation, and the Browser panel's menu
+    /// then said the browser took the click; the click stays the page's, its menu open.
+    #[test]
+    fn a_late_contextmenu_without_shift_leaves_the_click_the_pages() {
+        let mut t = Tracker::default();
+        t.note(pointer(0b10, true));
+        t.note_shift(false);
+        t.note(pointer(0, false));
+        t.note_shift(false);
+        let id = t.take_pending_menu_check().expect("release schedules confirmation");
+        assert!(!t.confirm_menu_missing(id), "no Shift: the browser took nothing");
+        assert_eq!(t.take_menu(), BrowserMenu::Offered);
+        // Shift from an earlier right-click does not carry over to the next one.
+        t.note(pointer(0b10, true));
+        t.note_shift(true);
+        t.note(pointer(0, false));
+        let id = t.take_pending_menu_check().unwrap();
+        assert!(t.confirm_menu_missing(id));
+        assert_eq!(t.take_menu(), BrowserMenu::Taken);
+        t.note(pointer(0b10, true));
+        t.note(pointer(0, false));
+        let id = t.take_pending_menu_check().unwrap();
+        assert!(!t.confirm_menu_missing(id), "this click had no Shift");
+        assert_eq!(t.menu(), BrowserMenu::Offered);
     }
 
     /// A stale confirmation id from an earlier right-click cannot mark a newer click as taken.

@@ -11,6 +11,8 @@
 //! - [`session`]: the one process kernel, the fixes the application names, the panic guard, the
 //!   call running now and the failure callback;
 //! - [`cancel`]: stopping the calls of work nobody waits for any more ([`Error::Cancelled`]);
+//! - [`fuel`]: a deterministic work budget per call, so a call going nowhere stops early
+//!   ([`Error::OutOfFuel`]);
 //! - [`Error`]: why an operation failed, as data (the application words it);
 //! - [`Body`]: a kernel body, with primitives, copy and transform, counts and volume, `.smb`
 //!   bytes ([`file`]) and the validity check ([`check`]), and the record both ways
@@ -24,7 +26,8 @@
 //! distances and normals), [`contact`] (whether bodies meet, their boundary distance),
 //! [`pick`] (the edge or vertex nearest a point), [`boolean`], [`stitch`], [`prism`] (planar
 //! region booleans and extrusion, prism sections),
-//! [`cell_grid`] (the cells of a grid over a profile).
+//! [`cell_grid`] (the cells of a grid over a profile), [`profile`] (line families clipped to a
+//! region), [`shaft_spline`] (the outlines of a splined shaft and its hub from plain numbers).
 //!
 //! Operations change the body they are given, as the kernel does. An application that keeps
 //! its input copies it first ([`Body::copy`]).
@@ -39,11 +42,12 @@ pub mod blend_definition;
 pub mod blend_surface;
 pub mod body;
 pub mod boolean;
+pub mod bspline;
 pub mod cancel;
 pub mod cap;
-pub mod cell_grid;
 pub mod check;
 pub mod conic_projection;
+pub mod constraint;
 pub mod contact;
 pub mod continuity;
 pub mod curve;
@@ -51,51 +55,88 @@ pub mod curve_fit;
 pub mod curve_gap;
 pub mod curve_knots;
 pub mod curve_plane;
+pub mod curve_sweep;
 pub mod cylinder_wall;
-pub mod develop;
+pub mod datum;
+pub mod dxf;
+pub mod edge_contacts;
 pub mod error;
-pub mod export_geometry;
+pub mod eval_curve;
 pub mod extend;
+pub mod extended_levels;
+pub mod face_pair;
 pub mod face_surface;
 pub mod faceted;
+pub mod faceted_exchange;
 pub mod facing_trough;
 pub mod file;
 pub mod fit_projection;
-pub mod frame_gusset;
-pub mod frame_member;
-pub mod frame_trim;
-pub mod hatch;
+pub mod footprint;
+pub mod form_cage;
+pub mod form_curves;
+pub mod form_fill;
+pub mod form_guide_curves;
+pub mod form_match;
+pub mod form_pipe;
+pub mod form_subdivision;
+pub mod form_surface_replace;
+pub mod form_transform;
+pub mod forms_view_queries;
+pub mod fuel;
+pub mod gap_wedge;
 pub mod heal;
 pub mod history;
 pub mod hlr;
-pub mod import_geometry;
+pub mod joint_offset;
 pub mod joint_turn;
+pub mod keep_edge;
 pub mod label;
+pub mod line_split;
 pub mod measure;
-pub mod member_turn;
+pub mod mesh_edit;
+pub mod mid_joint;
+pub mod mid_sheet;
+pub mod morph;
 pub mod network;
 pub mod offset;
 pub mod order;
+pub mod ordered_solve;
 pub mod outline;
-pub mod path_export;
+pub mod parameter_line;
+pub mod path_plane;
 pub mod pcurve;
 pub mod pick;
 pub mod point_identity;
 pub mod prism;
+pub mod profile;
 pub mod provenance;
 pub mod query;
+pub mod rational_rim;
+#[doc(hidden)]
+pub use solidcore::eval::ray_spline;
+#[doc(hidden)]
+pub use solidcore::eval::ray_tensor;
 pub mod record_check;
+pub mod ruled_strip;
+pub mod section_corners;
 pub mod session;
+pub mod sketch_arc;
 pub mod spline_projection;
+pub mod spline_space;
 pub mod split;
 pub mod step_assembly;
 pub mod stitch;
+pub mod stop;
 pub mod surface;
 pub mod surface_cvs;
+pub mod surface_intersection;
 pub mod sweep;
+pub mod sweep_definition;
 pub mod tangent;
+pub mod threads;
 pub mod trim;
 pub mod untrim;
+pub mod vertex_chamfer;
 pub mod vertex_meet;
 
 pub use blend::band_room;
@@ -114,6 +155,7 @@ pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
 pub use blend::edges_share_wedge;
 pub use blend::fillet_variable;
+pub use blend::fillet_variable_chain_from;
 pub use blend::fillet_variable_from;
 pub use blend::fillet_variable_from_with;
 pub use blend::fillet_variable_ordered;
@@ -146,11 +188,14 @@ pub use body::TurnedOver;
 pub use boolean::BooleanOp;
 pub use check::CheckLevel;
 pub use check::CheckReport;
+pub use contact::flush_contact_points;
 pub use contact::Gap;
 pub use error::Error;
+pub use error::ErrorClass;
 pub use error::FailureCode;
 pub use error::FitKind;
 pub use error::OffsetRefusal;
+pub use error::OpenLoop;
 pub use error::RecordEntity;
 pub use error::Result;
 pub use error::RoomReason;
@@ -158,10 +203,14 @@ pub use error::SolidTest;
 pub use error::Unblendable;
 pub use error::Unsoundness;
 pub use faceted::faceted_volume;
+pub use measure::centroid_and_mean_radius;
+pub use measure::distance_across_surface;
+pub use measure::nearer_line_meeting;
+pub use measure::point_along_line;
 pub use measure::point_displacement;
 pub use measure::point_distance;
-pub use measure::point_set_summary;
 pub use measure::points_meet;
+pub use measure::unit_direction;
 pub use measure::ClassifiedPoint;
 pub use measure::Distance;
 pub use measure::EdgeCurve;
@@ -171,9 +220,11 @@ pub use measure::FaceCentroid;
 pub use measure::FaceRayHit;
 pub use measure::GapSample;
 pub use measure::MassPropertiesEstimate;
+pub use measure::MaterialSides;
 pub use measure::MembersClosest;
 pub use measure::Normal;
 pub use measure::PointClass;
+pub use measure::PointLocation;
 pub use measure::PointNormalFace;
 pub use measure::PointSetSummary;
 pub use measure::RayEntity;
@@ -198,7 +249,7 @@ pub fn reduce_mesh(
     corner_normals: Option<&[[f64; 3]]>,
     target_triangles: usize,
 ) -> Result<ReducedMesh> {
-    solidcore::mesh_reduce::reduce_mesh_with_cancel(
+    solidcore::mesh_reduce::reduce_mesh_normalized_outward_with_cancel(
         positions,
         indices,
         corner_normals,

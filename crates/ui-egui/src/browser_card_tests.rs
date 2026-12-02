@@ -24,7 +24,7 @@ fn clicked_browser_folders_toggle_visibility_with_v() {
             ("Bodies", "c0/bodies".into()),
             ("Sketches", "c0/sketches".into()),
             ("Construction", "c0/construction".into()),
-            ("Group (1)", format!("c0/g{group}")),
+            ("Group", format!("c0/g{group}")),
         ] {
             h.app.run("select.set", json!({"items":[Sel::Body {name:"One".into()}]})).unwrap();
             let before = h.app.session.visibility.clone();
@@ -72,10 +72,10 @@ fn a_new_group_in_a_folder_with_nothing_in_it_yet_shows() {
     group_action(&mut h.app, "ui.newGroup", &json!({"component": 0}));
     h.settle();
     let group = h.app.session.doc.browser_groups.first().map(|g| (g.id, g.name.clone())).expect("New Group makes a group");
-    assert!(handle_at(&format!("row:{} (0)", group.1)).is_some(), "the new group shows in the Browser");
+    assert!(handle_at(&format!("row:{}", group.1)).is_some(), "the new group shows in the Browser");
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
     h.settle();
-    h.step(&json!({"drag":[{"handle":"row:One"},{"handle":format!("row:{} (0)", group.1)}]})).unwrap();
+    h.step(&json!({"drag":[{"handle":"row:One"},{"handle":format!("row:{}", group.1)}]})).unwrap();
     h.settle();
     let items = h.app.session.doc.browser_group(group.0).map(|g| g.items.len()).unwrap_or(0);
     assert_eq!(items, 1, "the body went into the group");
@@ -105,7 +105,7 @@ fn f2_on_a_clicked_browser_group_renames_the_group() {
         h.settle();
         let world_body = crate::open_meshing::session_world(&h.app.session).bodies[0].name.clone();
         h.app.run("select.set", json!({"items":[Sel::Body { name: world_body.clone() }]})).unwrap();
-        h.step(&json!({"click":{"handle":"row:Group (1)"}})).unwrap();
+        h.step(&json!({"click":{"handle":"row:Group"}})).unwrap();
         h.step(&json!({"key":"F2"})).unwrap();
         h.frames(2);
         let what = h.app.menu.rename.as_ref().map(|r| (r.what.clone(), r.text.clone()));
@@ -162,9 +162,9 @@ fn a_refused_inline_group_rename_keeps_the_editor() {
     let group = h.app.run("browser.group", json!({"folder":"bodies","items":["A"],"name":"Held"})).unwrap()["group"].as_u64().unwrap();
     h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
     h.settle();
-    h.step(&json!({"click":{"handle":"row:Held (1)"}})).unwrap();
+    h.step(&json!({"click":{"handle":"row:Held"}})).unwrap();
     h.frames(30);
-    h.step(&json!({"click":{"handle":"row:Held (1)"}})).unwrap();
+    h.step(&json!({"click":{"handle":"row:Held"}})).unwrap();
     h.frames(30);
     assert!(h.app.menu.rename.as_ref().is_some_and(|r| r.inline), "the group's row is being renamed");
     h.step(&json!({"text":"x".repeat(200)})).unwrap();
@@ -177,6 +177,42 @@ fn a_refused_inline_group_rename_keeps_the_editor() {
     h.step(&json!({"key":"Enter"})).unwrap();
     h.frames(2);
     assert_eq!(h.app.session.doc.browser_group(group).map(|g| g.name.as_str()), Some("Kept"));
+}
+
+/// #25301: a group made with Group Selected shows the exact name typed in the Browser row rather
+/// than baking " (2)" into its label, while its item count stays in the muted trailing count slot.
+#[test]
+fn group_selected_and_renamed_shows_exact_name_without_count_suffix_in_label() {
+    let mut h = Harness::new();
+    for (name, x) in [("Left", 0), ("Right", 20)] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    group_action(&mut h.app, "ui.groupSelected", &json!({"component": 0, "folder": "bodies", "items": ["Left", "Right"]}));
+    h.settle();
+    let group = h.app.session.doc.browser_groups.first().expect("Group Selected creates a group");
+    let id = group.id;
+    assert_eq!(group.name, "Group1");
+    assert!(handle_at("row:Group1").is_some(), "initial group row uses its plain name");
+    assert!(handle_at("row:Group1 (2)").is_none(), "item count is not baked into the group label");
+
+    h.step(&json!({"click":{"handle":"row:Group1"}})).unwrap();
+    h.step(&json!({"key":"F2"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text":"Brackets"})).unwrap();
+    h.frames(1);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+
+    assert_eq!(h.app.session.doc.browser_group(id).map(|g| g.name.as_str()), Some("Brackets"));
+    assert!(handle_at("row:Brackets").is_some(), "renamed group row shows the exact typed name");
+    assert!(handle_at("row:Brackets (2)").is_none(), "renamed two-item group must not look like a duplicate (2)");
+    assert!(rect_of("row_label:Brackets").is_some(), "the painted row label is Brackets");
+    let rows = super::arrange(&h.app.session.doc, 0, "bodies", "c0", super::entries(&h.app, 0, "bodies"));
+    let grouped = rows.iter().find_map(|row| match row {
+        super::cache::Row::Group(g) if g.id == id => Some((g.label.as_str(), g.count)),
+        _ => None,
+    });
+    assert_eq!(grouped, Some(("Brackets", 2)), "cached group keeps exact label and separate item count");
 }
 
 /// Renaming a component to a name another component has takes the next free number; a name
@@ -565,7 +601,7 @@ fn card_and_column_keep_body_eyes_menus_and_group_drops() {
         h.step(&json!({"click":{"handle":"row:Two"},"button":"right"})).unwrap();
         assert!(matches!(&h.app.menu.target, crate::context_menu::Target::Body { name } if name == "Two"));
         h.step(&json!({"key":"Escape"})).unwrap();
-        h.step(&json!({"drag":[{"handle":"row:Two"},{"handle":"row:Group (1)"}]})).unwrap();
+        h.step(&json!({"drag":[{"handle":"row:Two"},{"handle":"row:Group"}]})).unwrap();
         h.settle();
         let group = h.app.session.doc.browser_groups.iter().find(|g| g.id == group).unwrap();
         assert!(group.has_item("Two"), "body drop into the folder failed in {mode:?}");
@@ -729,8 +765,8 @@ fn mesh_and_solid_body_rows_have_different_icons_and_tooltips() {
     let row = |name: &str| rows.iter().find(|e| e.key == name).unwrap_or_else(|| panic!("no {name} row in {:?}", body_rows(&h.app)));
     assert_eq!((row("Mesh").icon, row("Mesh").tip), ("mesh_body", Some("ui.body_kind_mesh")));
     assert_eq!((row("Solid").icon, row("Solid").tip), ("body", Some("ui.body_kind_solid")));
-    assert_eq!(solidcraft_ui_text::tr("ui.body_kind_mesh"), "Mesh body");
-    assert_eq!(solidcraft_ui_text::tr("ui.body_kind_solid"), "Solid body");
+    assert_eq!(solidcraft_ui_text::tr_by_id("ui.body_kind_mesh"), "Mesh body");
+    assert_eq!(solidcraft_ui_text::tr_by_id("ui.body_kind_solid"), "Solid body");
     // Its own drawing in the mesh colours, not the solid body's grey cube.
     let icon = crate::icon_svg::resolve("mesh_body");
     assert!(!icon.placeholder);
@@ -890,11 +926,11 @@ fn a_group_dragged_onto_another_group_nests_in_it_or_goes_before_it() {
         h.settle();
     };
     let parent = |h: &Harness, id: u64| h.app.session.doc.browser_group(id).unwrap().parent;
-    drag(&mut h, "row:Alpha (1)", "row:Beta (1)", 0.0);
+    drag(&mut h, &format!("row:group:{alpha}"), &format!("row:group:{beta}"), 0.0);
     assert_eq!(parent(&h, alpha), Some(beta));
-    drag(&mut h, "row:Beta (2)", "row:Alpha (1)", 0.0);
+    drag(&mut h, &format!("row:group:{beta}"), &format!("row:group:{alpha}"), 0.0);
     assert_eq!(parent(&h, beta), None, "a group does not go into its own group");
-    drag(&mut h, "row:Gamma (1)", "row:Beta (2)", -10.0);
+    drag(&mut h, &format!("row:group:{gamma}"), &format!("row:group:{beta}"), -10.0);
     assert_eq!(h.app.session.doc.ordered_entries(0, "bodies", None), [BrowserEntry::Group(gamma), BrowserEntry::Group(beta)]);
 }
 
@@ -908,6 +944,47 @@ fn three_bodies(h: &mut Harness) {
 
 fn body_hidden(h: &Harness, name: &str) -> bool {
     h.app.session.visibility.hidden_bodies.iter().any(|b| b == name)
+}
+
+/// Ctrl-clicking a body eye isolates it, while plain clicks retain their normal toggle.
+/// Each gesture is undoable as one visibility change (#17864).
+#[test]
+fn ctrl_click_body_eye_isolates_while_plain_click_toggles() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Two"},"ctrl":true})).unwrap();
+    h.settle();
+    assert!(!body_hidden(&h, "Two"));
+    assert!(body_hidden(&h, "One") && body_hidden(&h, "Three"), "only Two remains visible");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "isolation is one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(!body_hidden(&h, "One") && !body_hidden(&h, "Two") && !body_hidden(&h, "Three"));
+    h.step(&json!({"click":{"handle":"eye:Two"}})).unwrap();
+    h.settle();
+    assert!(body_hidden(&h, "Two") && !body_hidden(&h, "One") && !body_hidden(&h, "Three"), "plain click toggles only Two");
+}
+
+/// Ctrl-clicking a placement eye isolates that occurrence without hiding its own bodies.
+#[test]
+fn ctrl_click_placement_eye_isolates_the_selected_copy() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    let a = h.app.run("component.create", json!({"name":"First"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"First body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let b = h.app.run("component.create", json!({"name":"Second"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Second body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":format!("eye:occurrence:{a}")},"ctrl":true})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[a]));
+    assert!(h.app.session.occurrence_hidden(&[b]), "other placement is hidden");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!h.app.session.occurrence_hidden(&[a]) && !h.app.session.occurrence_hidden(&[b]));
 }
 
 /// #9680: a press on an eye that drags over other eyes sets each eye it passes to the first eye's
@@ -1440,7 +1517,7 @@ fn semantic_drop_runs_once_in_either_owner_submission_order() {
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
             }
             let from = semantic_at(owner, "One");
-            let to = semantic_at(owner, "Destination (0)");
+            let to = semantic_at(owner, "Destination");
             let undo = h.app.session.undo.len();
             semantic_frame(&mut h, &owners, vec![egui::Event::PointerMoved(from)], egui::Modifiers::NONE);
             semantic_frame(
@@ -1632,7 +1709,7 @@ fn switching_documents_cancels_body_payloads_before_matching_incoming_groups_can
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
             }
             let from = semantic_at(owner, "One");
-            let to = semantic_at(owner, "Destination (0)");
+            let to = semantic_at(owner, "Destination");
             semantic_drag_start(&mut h, &owners, from);
             let outgoing = h.app.session.uid;
             let payload = egui::DragAndDrop::payload::<Dragged>(&h.ctx).unwrap();
@@ -1829,8 +1906,8 @@ fn hidden_body_or_group_drag_source_cannot_drop_through_a_surviving_history_targ
             for _ in 0..3 {
                 semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
             }
-            let from = semantic_at(ContentOwner::BROWSER, if group_source { "Source (1)" } else { "One" });
-            let to = semantic_at(ContentOwner::HISTORY, "Destination (0)");
+            let from = semantic_at(ContentOwner::BROWSER, if group_source { "Source" } else { "One" });
+            let to = semantic_at(ContentOwner::HISTORY, "Destination");
             let document = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
             semantic_drag_start(&mut h, &owners, from);
@@ -1912,7 +1989,7 @@ fn session_switch_after_target_rows_render_discards_their_already_queued_drop() 
         semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
     }
     let from = semantic_at(ContentOwner::BROWSER, "One");
-    let to = semantic_at(ContentOwner::HISTORY, "Destination (0)");
+    let to = semantic_at(ContentOwner::HISTORY, "Destination");
     semantic_drag_start(&mut h, &owners, from);
     semantic_frame_transitions(
         &mut h,
@@ -1942,7 +2019,7 @@ fn semantic_entrypoints_reject_replaced_sessions_even_without_a_documents_hook()
     }
     let from = semantic_at(ContentOwner::BROWSER, "One");
     semantic_click(&mut h, &owners, from, egui::Modifiers::NONE);
-    let to = semantic_at(ContentOwner::BROWSER, "Destination (0)");
+    let to = semantic_at(ContentOwner::BROWSER, "Destination");
     semantic_drag_start(&mut h, &owners, from);
     assert!(egui::DragAndDrop::has_payload_of_type::<Dragged>(&h.ctx));
     h.app.session.replace_design(incoming);
@@ -1977,6 +2054,7 @@ fn reveal_browser_at_height(h: &mut Harness, height: f32) {
 fn assert_no_pending_reveals(h: &Harness) {
     assert!(h.app.tree.reveal.is_none());
     assert!(h.app.tree.reveal_source.is_none());
+    assert!(h.app.tree.reveal_occurrence.is_none());
     assert!(h.app.tree.reveal_feature.is_none());
     assert!(h.app.tree.timeline_reveal.is_none());
     assert!(h.app.tree.view_pick.is_none());
@@ -2176,7 +2254,7 @@ fn unpresented_app_requests_have_provenance_before_a_direct_session_replacement(
     let mut h = Harness::new();
     three_bodies(&mut h);
     let document = (*h.app.session.doc).clone();
-    h.app = crate::SolveApp::new(solidcraft_engine::Session::new(document.clone()), crate::Services::default());
+    *h.app = crate::SolveApp::new(solidcraft_engine::Session::new(document.clone()), crate::Services::default());
     // Existing callers can set the public request fields before the first UI frame.
     h.app.tree.reveal = Some("Three".into());
     h.app.tree.timeline_reveal = Some(document.features[2].id);
@@ -2247,25 +2325,72 @@ fn the_browser_lists_one_body_per_placement() {
     assert_eq!(body_rows, 2, "a body row per placement: {rows:?}");
 }
 
+/// A body dropped on the row of a component placed twice, or on that placement's Bodies folder,
+/// moves into the component, placed by that placement, so it stays where it is in the world: the
+/// move refuses a component placed more than once unless the drop names the placement.
+#[test]
+fn a_body_dropped_on_a_placements_row_moves_into_its_component() {
+    for on_folder in [false, true] {
+        let (mut h, component, _) = crate::test_support::component_box();
+        h.app.preferences.browser_components_open = true;
+        if on_folder {
+            h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
+        }
+        let second = h.app.run("occurrence.copy", json!({"component": "Block", "translate": [0, 40, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,40],"operation":"new_body","body_name":"Loose"})).unwrap();
+        h.settle();
+        let centre = |h: &mut Harness, body: &str| {
+            h.app.session.selection = vec![Sel::Body { name: body.into() }];
+            let c = crate::viewport::selection_bounds(&h.app).unwrap().center();
+            h.app.session.selection.clear();
+            [c.x, c.y, c.z]
+        };
+        let before = centre(&mut h, "Loose");
+        let owners = [ContentOwner::BROWSER];
+        for _ in 0..3 {
+            semantic_frame(&mut h, &owners, Vec::new(), egui::Modifiers::NONE);
+        }
+        let row = semantic_occurrence_at(ContentOwner::BROWSER, second);
+        let to = if on_folder {
+            let rows = semantic_content::output(ContentOwner::BROWSER).rows;
+            rows.iter().find(|(name, rect, ..)| name == "Bodies" && rect.min.y > row.y).map(|(_, rect, ..)| rect.center()).unwrap()
+        } else {
+            row
+        };
+        let from = semantic_at(ContentOwner::BROWSER, "Loose");
+        semantic_drag_start(&mut h, &owners, from);
+        semantic_frame(&mut h, &owners, vec![egui::Event::PointerMoved(to)], egui::Modifiers::NONE);
+        semantic_frame(&mut h, &owners, vec![semantic_button(to, egui::PointerButton::Primary, false, egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        let state = h.app.session.model.state();
+        let moved = state.bodies.iter().find(|b| b.name == "Loose").map(|b| h.app.session.doc.model_body_component(b));
+        assert_eq!(moved, Some(component), "dropped on the Bodies folder: {on_folder}");
+        let placed = h.app.session.occurrence_bodies(&[second], false).unwrap();
+        let kept = placed.iter().any(|body| centre(&mut h, body).iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(kept, "seen through the placement it was dropped on, the body is where it was: {placed:?}");
+    }
+}
+
+/// Frames until the link badges' answer is back.
+fn link_answer(h: &mut Harness) {
+    h.frames(1);
+    for _ in 0..2000 {
+        if !h.app.tree.links.busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frames(1);
+    }
+    h.frames(1);
+    assert!(!h.app.tree.links.busy(), "the answer never came");
+}
+
 /// #14024: a linked component's row says which file it comes from and how that file is, asked
 /// beside the window: once for a design, and again when the window comes back to the front.
 #[test]
 fn a_linked_components_row_shows_the_state_of_its_file() {
-    fn answer(h: &mut Harness) {
-        h.frames(1);
-        for _ in 0..2000 {
-            if !h.app.tree.links.busy() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            h.frames(1);
-        }
-        h.frames(1);
-        assert!(!h.app.tree.links.busy(), "the answer never came");
-    }
     fn back_to_the_front(h: &mut Harness) {
         h.app.synthetic.push(egui::Event::WindowFocused(true));
-        answer(h);
+        link_answer(h);
     }
     let mut h = Harness::new();
     h.frames(2);
@@ -2279,7 +2404,7 @@ fn a_linked_components_row_shows_the_state_of_its_file() {
     let ctx = h.ctx.clone();
     let _ = ctx.run_ui(egui::RawInput::default(), |ui| h.app.logic(ui.ctx()));
     assert!(h.app.tree.links.busy(), "asked without painting the Browser");
-    answer(&mut h);
+    link_answer(&mut h);
 
     let link = h.app.tree.links.get(component).expect("the link's badge").clone();
     assert_eq!((link.state, link.note), (LinkState::Linked, None));
@@ -2314,4 +2439,204 @@ fn a_linked_components_row_shows_the_state_of_its_file() {
     h.app.run("component.break_link", json!({"component": component})).unwrap();
     h.frames(2);
     assert!(h.app.tree.links.get(component).is_none(), "a design with no links shows no badge");
+}
+
+/// A KiCad board's link, which names no importer plugin, gets the same badges as any other: the
+/// badge is only looked at again when the window returns to the front, like every link's.
+#[test]
+fn a_changed_kicad_boards_link_gets_the_changed_badge() {
+    let mut h = Harness::new();
+    h.frames(2);
+    let board = h.dir.join("board.kicad_pcb");
+    let write = |width: &str| {
+        std::fs::write(&board, format!("(kicad_pcb (general (thickness 1.6)) (gr_rect (start 0 0) (end {width} 10) (layer \"Edge.Cuts\")))"))
+            .unwrap();
+    };
+    write("20");
+    let component = h.app.run("doc.open", json!({"path": board})).unwrap()["component"].as_u64().unwrap();
+    let ctx = h.ctx.clone();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| h.app.logic(ui.ctx()));
+    link_answer(&mut h);
+    let badge = h.app.tree.links.get(component).expect("the board's badge");
+    assert_eq!((badge.state, badge.note), (LinkState::Linked, None));
+
+    write("30.5");
+    h.frames(2);
+    assert_eq!(h.app.tree.links.get(component).unwrap().note, None, "not looked at until the window returns");
+    h.app.synthetic.push(egui::Event::WindowFocused(true));
+    link_answer(&mut h);
+    let changed = h.app.tree.links.get(component).unwrap();
+    assert_eq!((changed.state, changed.note), (LinkState::Changed, Some("ui.link_changed")));
+}
+
+/// A design opened from its file reads its link next to that file, and asks once.
+#[test]
+fn a_saved_designs_linked_component_shows_its_badge() {
+    let mut h = Harness::new();
+    let part = h.dir.join("part.solidcraft");
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    let component = h.app.run("component.insert_design", json!({"path": part})).unwrap()["component"].as_u64().unwrap();
+    let host = h.dir.join("host.solidcraft");
+    h.app.run("file.save", json!({"path": host})).unwrap();
+    h.app.run("doc.open", json!({"path": host})).unwrap();
+    assert_eq!(h.app.session.design().links[&component].path, "part.solidcraft", "the file keeps the link relative");
+
+    link_answer(&mut h);
+    let link = h.app.tree.links.get(component).expect("the link's badge");
+    assert_eq!((link.state, link.note), (LinkState::Linked, None));
+    h.frames(5);
+    assert!(!h.app.tree.links.busy(), "one answer, no asking again every frame");
+}
+
+/// The option is a ticked or unticked row in the View section of the Browser panel's ⋯ menu,
+/// and a click on the row turns the saved setting over.
+#[test]
+fn the_hide_folder_options_are_rows_of_the_browser_menu() {
+    let mut h = Harness::new();
+    assert!(!h.app.preferences.browser_hide_sketches_folder, "off by default");
+    assert!(
+        crate::browser::menu_toggles(&h.app).contains(&("hide-sketches-folder", "prefs.browser_hide_sketches_folder", false)),
+        "a row of the menu, unticked"
+    );
+    crate::browser::menu_action(&mut h.app, "hide-sketches-folder").unwrap();
+    assert!(h.app.preferences.browser_hide_sketches_folder, "a click turns it on");
+    assert!(crate::browser::menu_toggles(&h.app).contains(&("hide-sketches-folder", "prefs.browser_hide_sketches_folder", true)), "ticked");
+    crate::browser::menu_action(&mut h.app, "hide-sketches-folder").unwrap();
+    assert!(!h.app.preferences.browser_hide_sketches_folder, "a second click turns it off");
+    assert!(!h.app.preferences.browser_hide_construction_folder, "off by default");
+    assert!(
+        crate::browser::menu_toggles(&h.app).contains(&("hide-construction-folder", "prefs.browser_hide_construction_folder", false)),
+        "a row of the menu, unticked"
+    );
+    crate::browser::menu_action(&mut h.app, "hide-construction-folder").unwrap();
+    assert!(h.app.preferences.browser_hide_construction_folder, "a click turns it on");
+    assert!(crate::browser::menu_toggles(&h.app).contains(&("hide-construction-folder", "prefs.browser_hide_construction_folder", true)), "ticked");
+    crate::browser::menu_action(&mut h.app, "hide-construction-folder").unwrap();
+    assert!(!h.app.preferences.browser_hide_construction_folder, "a second click turns it off");
+}
+
+/// "Hide the Sketches folder": the History lists the sketches, so the Browser leaves its Sketches
+/// folder out, except while searching.
+#[test]
+fn the_sketches_folder_hides_when_the_preference_is_on() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY", "name":"Outline"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Sketches").is_some(), "off by default: the folder is there");
+    h.app.preferences.browser_hide_sketches_folder = true;
+    h.settle();
+    assert!(handle_at("row:Sketches").is_none(), "on: no Sketches folder");
+    assert!(handle_at("row:Bodies").is_some() || handle_at("row:Origin").is_some(), "the rest of the tree still draws");
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Outline".to_string();
+    h.frames(2);
+    assert!(handle_at("row:Sketches").is_some(), "a search still finds sketches in their folder");
+}
+
+/// "Hide the Construction folder": the History lists the construction planes, axes and points, so
+/// the Browser leaves its Construction folder out, except while searching.
+#[test]
+fn the_construction_folder_hides_when_the_preference_is_on() {
+    let mut h = Harness::new();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Lid plane"})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Construction").is_some(), "off by default: the folder is there");
+    h.app.preferences.browser_hide_construction_folder = true;
+    h.settle();
+    assert!(handle_at("row:Construction").is_none(), "on: no Construction folder");
+    h.app.tree.search.show();
+    h.app.tree.search.text = "Lid plane".to_string();
+    h.frames(2);
+    assert!(handle_at("row:Construction").is_some(), "a search still finds the plane in its folder");
+}
+
+/// With the Construction folder hidden, Find in Browser on a plane goes to its History row instead
+/// of waiting for a folder that is not drawn, with the History in the Browser or in its own panel;
+/// and a Construction folder hidden by its own eye stays listed, so that eye can show its planes again.
+#[test]
+fn a_hidden_construction_folder_leaves_find_and_its_eye_working() {
+    let mut h = Harness::new();
+    let plane = h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Lid plane"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.preferences.browser_hide_construction_folder = true;
+    for dock in ["left", "browser"] {
+        h.app.run("view.history_layout", json!({ "dock": dock })).unwrap();
+        h.settle();
+        reveal_construction(&mut h.app, plane);
+        assert!(h.app.tree.reveal_construction.is_none(), "{dock}: no request left waiting for the hidden folder");
+        h.frames(8);
+        assert!(h.app.tree.reveal_feature.is_none(), "{dock}: the plane's History row in the Browser was reached");
+        assert!(h.app.tree.timeline_reveal.is_none(), "{dock}: the plane's History row was reached");
+    }
+
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/construction"], "visible": false})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Construction").is_some(), "hidden by its eye, the folder stays listed");
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/construction"], "visible": true})).unwrap();
+    h.settle();
+    assert!(handle_at("row:Construction").is_none(), "shown again, the option hides it");
+}
+
+/// The option is a ticked or unticked row in the View section of the Browser panel's ⋯ menu,
+/// and a click on the row turns the saved setting over.
+#[test]
+fn the_fold_option_is_a_row_of_the_browser_menu() {
+    let mut h = Harness::new();
+    assert!(!h.app.preferences.browser_fold_other_components, "off by default");
+    assert!(
+        crate::browser::menu_toggles(&h.app).contains(&("fold-other-components", "prefs.browser_fold_other_components", false)),
+        "a row of the menu, unticked"
+    );
+    crate::browser::menu_action(&mut h.app, "fold-other-components").unwrap();
+    assert!(h.app.preferences.browser_fold_other_components, "a click turns it on");
+    assert!(crate::browser::menu_toggles(&h.app).contains(&("fold-other-components", "prefs.browser_fold_other_components", true)), "ticked");
+    crate::browser::menu_action(&mut h.app, "fold-other-components").unwrap();
+    assert!(!h.app.preferences.browser_fold_other_components, "a second click turns it off");
+}
+
+/// "Fold other components on activate": activating one component folds every other placement's
+/// row and opens the active one's; off, activating leaves the rows as they are.
+#[test]
+fn activating_a_component_folds_the_others_when_the_preference_is_on() {
+    let mut h = Harness::new();
+    let made = |h: &mut Harness, name: &str, x: f64| {
+        let reply = h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        (reply["component"].as_u64().unwrap(), reply["occurrence"].as_u64().unwrap())
+    };
+    let (a, a_at) = made(&mut h, "A", 0.0);
+    let (b, b_at) = made(&mut h, "B", 20.0);
+    let (a_key, b_key) = (occurrence_key(&[a_at]), occurrence_key(&[b_at]));
+    let open_both = |h: &mut Harness| {
+        h.app.tree.open_row(&a_key);
+        h.app.tree.open_row(&b_key);
+        h.settle();
+        assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
+    };
+    open_both(&mut h);
+    h.app.run("component.activate", json!({"component":a})).unwrap();
+    h.settle();
+    assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true), "off by default: the rows stay as they were");
+
+    h.app.preferences.browser_fold_other_components = true;
+    h.app.run("component.activate", json!({"component":b})).unwrap();
+    h.settle();
+    assert!(!fold_open(&h.app, &a_key, true), "the component left folds");
+    assert!(fold_open(&h.app, &b_key, true), "the active one stays open");
+    h.app.run("component.activate", json!({"component":a})).unwrap();
+    h.settle();
+    assert!(fold_open(&h.app, &a_key, true) && !fold_open(&h.app, &b_key, true), "activating opens the one made active");
+    // The design itself active: every placement folds.
+    open_both(&mut h);
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.settle();
+    assert!(!fold_open(&h.app, &a_key, true) && !fold_open(&h.app, &b_key, true));
+    // A row opened by hand afterwards stays open until the next activation.
+    open_both(&mut h);
+    h.frames(3);
+    assert!(fold_open(&h.app, &a_key, true) && fold_open(&h.app, &b_key, true));
 }

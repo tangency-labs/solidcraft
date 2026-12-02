@@ -138,13 +138,15 @@ macro_rules! sketch_preferences {
             /// Opening or editing a sketch turns the view to face it (the default). Off: the view stays as
             /// it is, and Look At faces the sketch when asked.
             sketch_open_look_at: bool = true, PAGE_SKETCH;
+            /// Reopen an edited sketch at its last view or only its last finished view (#18998).
+            /// Face retains the existing behaviour; new sketches always use the old choice.
             /// Snap a drawing point to where the two most recent centre or midpoint guides cross.
             /// Off: the guides stay visual and the cursor does not move (#8694).
             sketch_recent_snap: bool = false, PAGE_SKETCH;
             /// A point snaps to the crossings of the lines the grid draws, and to the finer lattice
             /// between them. Off: the point snaps to the finer lattice only.
             sketch_snap_to_visible_grid: bool = true, PAGE_SKETCH;
-            /// Shift while drawing a Two-Point or Center Rectangle makes it a square and adds an Equal
+            /// Shift while drawing a Two-Point, Center, Rounded or 3-Point Rectangle makes it a square and adds an Equal
             /// constraint (#18114). Off (the default): Shift prefers a line midpoint there, as it always has.
             sketch_square_rectangles: bool = false, PAGE_SKETCH => check_tr("prefs.sketch_square_rectangles");
             /// A sketch's icon in History and the browser takes the colour of its solve state, and its

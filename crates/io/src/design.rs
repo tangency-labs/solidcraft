@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(test)]
 use std::io::Write;
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 mod drawing;
@@ -15,7 +15,7 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::read_design_geometry;
+pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -32,6 +32,9 @@ use crate::{IoError, Result, design_metadata::replace};
 const VERSION: &str = "solidcraft-container/1";
 const LEGACY_VERSION: &str = "solvecraft-container/1";
 const PREVIEW_VERSION: &str = "solidcraft-preview/1";
+const FORM_DRAFT_ENTRY: &str = "recovery/form.json";
+/// Maximum expanded size of the editor source in a recovery package.
+pub const MAX_FORM_DRAFT_BYTES: usize = 64 << 20;
 const MAX_ENTRIES: usize = 10_000;
 /// The design file limit in force ([`crate::limits`]): the largest design file read or saved.
 fn max_design() -> usize {
@@ -136,7 +139,7 @@ const SAVE_LIMITS: Limits = Limits { max_expanded: || usize::MAX, part_limit: |_
 
 /// [`LIMITS`] for reading back a container this process just wrote: no open-size check, since the
 /// bytes don't come from outside and a save may be over that limit (#18686).
-const WRITTEN_LIMITS: Limits = Limits { max_expanded: || usize::MAX, check_size: |_| Ok(()), ..LIMITS };
+const WRITTEN_LIMITS: Limits = Limits { check_size: |_| Ok(()), ..SAVE_LIMITS };
 
 /// The Deflate level of a part: STEP sources take [`STEP_LEVEL`], and so does a mesh past the file
 /// limit: level 1 of a large payload leaves more on disk, and that part exists only because
@@ -164,7 +167,9 @@ impl std::ops::DerefMut for PackageWriter {
 /// The uncompressed size a part may have. STEP, import record and mesh blobs may be larger than
 /// the design file because they are stored compressed when they would not fit otherwise.
 fn part_limit(name: &str) -> usize {
-    if name.ends_with(".step") || name.ends_with(".records") {
+    if name == FORM_DRAFT_ENTRY {
+        MAX_FORM_DRAFT_BYTES
+    } else if name.ends_with(".step") || name.ends_with(".records") {
         max_step_part()
     } else if name.ends_with(".mesh") {
         max_mesh_part()
@@ -175,7 +180,7 @@ fn part_limit(name: &str) -> usize {
 
 impl PackageWriter {
     fn new() -> PackageWriter {
-        PackageWriter(Writer::new(SAVE_LIMITS))
+        PackageWriter(Writer::for_save(SAVE_LIMITS, max_expanded))
     }
     fn finish(self) -> Result<Vec<u8>> {
         Ok(self.0.finish()?)
@@ -186,7 +191,12 @@ impl PackageWriter {
 /// its format, not the design file's (#2721): a STEP within the import limit is imported, and
 /// the design file limit applies to the design that is saved, which refuses it there.
 pub fn check_step_importable(step: &str) -> Result<()> {
-    crate::limits::check(crate::limits::Kind::Step, step.len() as u64).map_err(|e| IoError::Invalid(format!("STEP {e}")))?;
+    check_step_importable_bytes(step.len())
+}
+
+/// [`check_step_importable`] from a known serialised UTF-8 byte length, without allocating text.
+pub fn check_step_importable_bytes(bytes: usize) -> Result<()> {
+    crate::limits::check(crate::limits::Kind::Step, bytes as u64).map_err(|e| IoError::Invalid(format!("STEP {e}")))?;
     Ok(())
 }
 
@@ -230,7 +240,56 @@ pub fn write_design_container_with_thumbnail(
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
-    write_container(doc, compression, preview, geometry, thumbnail, max_design(), None)
+    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+}
+
+/// The design as it is, for a report (a crash, a bug report): written even when this build would
+/// not open it again, since that may be the fault being reported. Saving uses the writers above.
+pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+}
+
+/// Design file bytes, refused when this build would not open them again (a value a command let
+/// through that the reader refuses): the save says why instead of writing a file that will not
+/// reopen. They are read as opening the file reads them, but without the size limits for opening
+/// a file: a save is never refused for its size (#18686).
+pub(crate) fn reopens(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    crate::limits::reading_back(|| crate::read_design(&bytes))
+        .map_err(|e| IoError::Invalid(format!("this design would not open again, so it was not written: {e}")))?;
+    Ok(bytes)
+}
+
+/// Write an autosave. The recovery-only editor data and base design are in the
+/// same package so a single atomic replacement can never mix their revisions.
+pub fn write_recovery_container(doc: &Document, draft: Option<&[u8]>) -> Result<Vec<u8>> {
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Recovery(draft), None)
+}
+
+/// [`write_design_container_with_thumbnail`] reusing what `reuse` already holds: `reuse` is the
+/// container the design was opened from, and an import's blob it holds is copied as it is stored
+/// there instead of being encoded again, when its entry carries the content this save writes (its
+/// name is the content's SHA-256, and its length, CRC-32 and compression match). When that part
+/// was written by this writer the bytes are identical; any other container's entry is the same
+/// content kept as it was saved, which reads back the same. A part that does not match is
+/// encoded, so `reuse` can never put content other than the document's into the file.
+#[allow(clippy::too_many_arguments)]
+pub fn write_design_container_reusing(
+    doc: &Document,
+    compression: DesignCompression,
+    preview: Option<&DesignPreview>,
+    geometry: Option<&solidcraft_doc::SavedModel>,
+    thumbnail: Option<&[u8]>,
+    reuse: &[u8],
+) -> Result<Vec<u8>> {
+    let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
+    // Reusing is only ever a shortcut: a source that cannot be copied from (damaged or cut short
+    // on disk) never fails a save the document alone would make.
+    reopens(match write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, Some(reuse)) {
+        Err(_) if !crate::safe_write::cancelled() => {
+            write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)
+        }
+        result => result,
+    }?)
 }
 
 /// Write a container with one signed provenance record appended to `save.chain` (see
@@ -245,11 +304,17 @@ pub fn write_design_container_with_provenance(
     save: &ProvenanceSave<'_>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_provenance");
-    write_container(doc, compression, preview, geometry, thumbnail, max_design(), Some(save))
+    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Signed(save), None)?)
 }
 
-/// The common container writer. `provenance` records a signed record when present; the budget
-/// bounds the optional caches (tests pass less).
+enum ContainerContents<'a> {
+    Design,
+    Recovery(Option<&'a [u8]>),
+    Signed(&'a ProvenanceSave<'a>),
+}
+
+/// The common container writer. The budget bounds the optional caches (tests pass less).
+#[allow(clippy::too_many_arguments)]
 fn write_container(
     doc: &Document,
     compression: DesignCompression,
@@ -257,11 +322,14 @@ fn write_container(
     geometry: Option<&solidcraft_doc::SavedModel>,
     thumbnail: Option<&[u8]>,
     budget: usize,
-    provenance: Option<&ProvenanceSave<'_>>,
+    contents: ContainerContents<'_>,
+    reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     doc.render.validate().map_err(invalid)?;
+    // A source that is not a container it can read is not reused; it never fails the save.
+    let mut reuse = reuse.and_then(|bytes| PackageReader::new(Cursor::new(bytes)).ok());
     let mut writer = PackageWriter::new();
-    if provenance.is_some() {
+    if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
     let mut features = Vec::with_capacity(doc.features.len());
@@ -270,13 +338,13 @@ fn write_container(
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large
                 // as MAX_STEP_BYTES still fits in a design file.
-                let blob = writer.blob(step.as_bytes(), "step", true)?;
+                let blob = blob_reusing(&mut writer, reuse.as_mut(), step.as_bytes(), "step", true)?;
                 let mut replaced = fields([("step", Value::String(String::new())), ("step_blob", blob)]);
                 // An import kept as records: they go in a part of their own, compressed as STEP.
                 if let Some(r) = records {
                     let text = solidcraft_kernel::records_text(r)?;
                     replaced.insert("records".into(), Value::Null);
-                    replaced.insert("records_blob".into(), writer.blob(text.as_bytes(), "records", true)?);
+                    replaced.insert("records_blob".into(), blob_reusing(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?);
                 }
                 replaced
             }
@@ -389,13 +457,24 @@ fn write_container(
     let metadata = serde_json::to_vec(&metadata).map_err(invalid)?;
     writer.part("document.json", &metadata, true)?;
     // What a newer build's file holds beside the design goes back as it came.
-    let container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
+    let mut container = doc.newer_file.as_ref().and_then(|file| file.container.clone()).unwrap_or_else(|| json!({"format": VERSION}));
+    if let Some(generator) = &doc.container_generator {
+        if !is_generator_metadata(generator) {
+            return Err(invalid("container generator must be a string or object"));
+        }
+        if let Some(fields) = container.as_object_mut() {
+            fields.insert("generator".into(), generator.clone());
+        }
+    }
     let container_bytes = serde_json::to_vec(&container).map_err(invalid)?;
+    if container_bytes.len() > 4096 {
+        return Err(invalid("container metadata too large"));
+    }
     writer.part("container.json", &container_bytes, false)?;
     for (name, bytes) in doc.newer_file.iter().flat_map(|file| &file.parts) {
         // A signed save writes the chain the caller carries; older raw records cannot be checked
         // here, so they are replaced rather than kept beside the new entry.
-        if provenance.is_some() && name.starts_with("provenance/") {
+        if matches!(contents, ContainerContents::Signed(_)) && name.starts_with("provenance/") {
             continue;
         }
         writer.part(name, bytes, true)?;
@@ -406,16 +485,28 @@ fn write_container(
     }
     // The signature binds every authoritative part written above (never the optional caches), and
     // is written before them so their budget sees its bytes.
-    if let Some(save) = provenance {
-        provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?;
+    match contents {
+        ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
+        ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
+        ContainerContents::Design | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
     if crate::safe_write::cancelled() {
         return Err(cancelled());
     }
-    let cache = geometry.and_then(|g| native_cache::encode_model(g, &metadata, writer.space(2, budget)).ok());
+    native_cache::take_last_cache_refusal();
+    native_cache::take_last_cache_partial();
+    let cache = match geometry {
+        Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
+            Ok(cache) => Some(cache),
+            Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
+            Err(_) => None,
+        },
+        None => None,
+    };
     if let Some((manifest, data)) = cache {
+        native_cache::take_last_cache_refusal();
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
         // than the extra bytes would be written and read.
@@ -426,7 +517,9 @@ fn write_container(
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
     {
         writer.part("cache/preview.json", &manifest, false)?;
-        writer.part("cache/preview.bin", &data, false)?;
+        // Deflated: the window's saves keep it in every design (#19328), and the meshes shrink
+        // well, so a design grows by much less than the meshes' raw size.
+        writer.part("cache/preview.bin", &data, true)?;
     }
     if let Some(png) = thumbnail {
         thumbnail::write(&mut writer, png, &metadata)?;
@@ -617,15 +710,6 @@ fn decode_complex(bytes: &[u8], complex: &mut solidcraft_doc::point_cloud::Compl
     Ok(())
 }
 
-/// Each point cloud's `complex` (segments, triangles and properties), taken out of the metadata
-/// with the cloud's index.
-fn take_cloud_complexes(metadata: &mut Value) -> Vec<(usize, Value)> {
-    let Some(clouds) = metadata.get_mut("point_clouds").and_then(Value::as_array_mut) else {
-        return Vec::new();
-    };
-    clouds.iter_mut().enumerate().filter_map(|(index, cloud)| Some((index, cloud.as_object_mut()?.remove("complex")?))).collect()
-}
-
 fn decode_cloud(bytes: &[u8], cloud: &mut solidcraft_doc::point_cloud::PointCloud) -> Result<()> {
     use solidcraft_doc::point_cloud::{Colors, MAX_POINTS, Points};
     if bytes.get(..8) != Some(POINTS_MAGIC.as_slice()) {
@@ -669,6 +753,20 @@ impl<R: Read + Seek> std::ops::DerefMut for PackageReader<R> {
     fn deref_mut(&mut self) -> &mut Reader<R> {
         &mut self.0
     }
+}
+
+/// Add `bytes` as a blob, or copy it from `reuse` — the container the design was opened from —
+/// when that holds this content stored as this writer stores it ([`Writer::blob_reusing`] checks
+/// the part's name, length and CRC-32 against `bytes`): the bytes written either way read back
+/// as the same content.
+fn blob_reusing(
+    writer: &mut PackageWriter,
+    reuse: Option<&mut PackageReader<Cursor<&[u8]>>>,
+    bytes: &[u8],
+    extension: &str,
+    compressed: bool,
+) -> Result<Value> {
+    writer.blob_reusing(bytes, extension, compressed, reuse.map(|r| &mut r.0)).map_err(IoError::from)
 }
 
 impl<R: Read + Seek> PackageReader<R> {
@@ -732,10 +830,10 @@ pub fn read_design_provenance(bytes: &[u8]) -> Option<ProvenanceReport> {
 /// The provenance records a container carries, without verifying them. That is what a save
 /// appends to; verification is [`read_design_provenance`].
 pub fn read_design_provenance_chain(bytes: &[u8]) -> Option<ProvenanceChain> {
-    if bytes.len() > max_design() {
+    if bytes.len() > max_design() || !is_design_container(bytes) {
         return None;
     }
-    written_design_provenance_chain(bytes)
+    DesignContainerReader::new(Cursor::new(bytes)).ok()?.provenance_chain()
 }
 
 /// [`read_design_provenance_chain`] for a container this process just wrote: no open-size limit,
@@ -745,7 +843,7 @@ pub fn written_design_provenance_chain(bytes: &[u8]) -> Option<ProvenanceChain> 
     if !is_design_container(bytes) {
         return None;
     }
-    provenance::read_chain(&mut PackageReader(Reader::new(Cursor::new(bytes), WRITTEN_LIMITS).ok()?))
+    DesignContainerReader::from_written_bytes(bytes).ok()?.provenance_chain()
 }
 
 /// [`read_design_provenance`] for a file on disk (or the browser's storage).
@@ -863,6 +961,19 @@ pub struct DesignContainerReader<R: Read + Seek> {
     reader: PackageReader<R>,
 }
 
+impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
+    /// Inspect only bytes this process just wrote. Report the expanded opening limit separately so
+    /// an oversized save can still inspect its cache and keep its provenance chain.
+    pub fn from_written_bytes(bytes: &'a [u8]) -> Result<Self> {
+        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?) })
+    }
+
+    /// Whether the directory of the just-written container exceeds a part or total opening limit.
+    pub fn exceeds_expanded_open_limit(&self) -> bool {
+        self.reader.exceeds_expanded_open_limit
+    }
+}
+
 impl<R: Read + Seek> DesignContainerReader<R> {
     /// Open a container (not plain JSON), enforcing the same budgets as byte IO.
     pub fn new(source: R) -> Result<Self> {
@@ -921,6 +1032,14 @@ impl<R: Read + Seek> DesignContainerReader<R> {
 
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
+        match self.cache_before_document()? {
+            (model, CacheStanding::Current) => Some(model),
+            (_, CacheStanding::Stale) => None,
+        }
+    }
+
+    /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
+    fn cache_before_document(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
         if !self.has_model_cache() {
             return None;
         }
@@ -931,8 +1050,141 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     }
 }
 
+/// Fingerprint the authored design. A container contributes its document and every other
+/// authoritative part, by name and uncompressed content. Model/display caches, signatures,
+/// container packaging metadata, compression and entry order do not contribute.
+pub fn design_content_sha256(bytes: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
+    let mut hash = Sha256::new();
+    if is_design_container(bytes) {
+        let mut reader = PackageReader::new(Cursor::new(bytes))?;
+        if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+            return Err(invalid("this file is a SolidCraft drawing, not a design"));
+        }
+        hash.update(b"container\0");
+        hash.update(provenance::sha256(&reader.document(max_design())?));
+        let mut names = reader.part_names();
+        names.sort_unstable();
+        for name in names.into_iter().filter(|name| provenance::is_authoritative(name)) {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(provenance::sha256(&reader.limited_part(&name, part_limit(&name))?));
+        }
+    } else {
+        // Plain designs have no cache entries. Ignore layout of JSON text and object order.
+        let doc: Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        if !doc.get("format").and_then(Value::as_str).is_some_and(|f| solidcraft_doc::format::version_of(f).is_some()) {
+            return Err(invalid("this JSON is not a SolidCraft design"));
+        }
+        hash.update(b"json\0");
+        hash.update(serde_json::to_vec(&doc).map_err(invalid)?);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+#[derive(serde::Deserialize)]
+struct LinkPath {
+    path: String,
+}
+
+/// Serde skips the rest of the document, including any inline geometry.
+#[derive(serde::Deserialize)]
+struct ComponentLinks {
+    #[serde(default, deserialize_with = "design_format_tag")]
+    format: Option<String>,
+    #[serde(default)]
+    links: std::collections::BTreeMap<u64, LinkPath>,
+}
+
+fn design_format_tag<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(input).map(Some)
+}
+
+impl ComponentLinks {
+    fn paths(self) -> Result<Vec<String>> {
+        // The design reader also accepts untagged format 1 documents.
+        if self.format.as_deref().is_some_and(|tag| solidcraft_doc::format::version_of(tag).is_none_or(|n| n == 0)) {
+            return Err(invalid("this file is not a SolidCraft design"));
+        }
+        Ok(self.links.into_values().map(|link| link.path).collect())
+    }
+}
+
+fn read_package_component_links(reader: &mut PackageReader<impl Read + Seek>) -> Result<ComponentLinks> {
+    reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))
+}
+
+/// Read only the component links from an already read design. There is no evaluation or blob
+/// hydration.
+pub fn read_design_link_paths_bytes(bytes: &[u8]) -> Result<Vec<String>> {
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).map_err(invalid)?;
+    let links: ComponentLinks = if is_design_container(bytes) {
+        read_package_component_links(&mut PackageReader::new(Cursor::new(bytes))?)?
+    } else {
+        serde_json::from_slice(bytes).map_err(invalid)?
+    };
+    links.paths()
+}
+
+/// Read a dependency's component links without buffering its document or reading its other
+/// container payloads. Paths a design names must pass the design-path policy first. Skip a
+/// document that would exceed the remaining scan budget and return `None`.
+pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &mut u64) -> Result<Option<Vec<String>>> {
+    let mut charge = |length| {
+        let Some(left) = scan_left.checked_sub(length) else { return false };
+        *scan_left = left;
+        true
+    };
+    crate::vfs::check_design_path(path, from).map_err(invalid)?;
+    let mut source = open_regular_file(path)?;
+    let links: ComponentLinks = if is_container_source(&mut source)? {
+        let mut reader = PackageReader::new(source)?;
+        if !charge(reader.part_length("document.json")?) {
+            return Ok(None);
+        }
+        read_package_component_links(&mut reader)?
+    } else {
+        let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
+        crate::limits::check(crate::limits::Kind::Design, length).map_err(invalid)?;
+        if !charge(length) {
+            return Ok(None);
+        }
+        source.seek(SeekFrom::Start(0)).map_err(invalid)?;
+        let mut source = source.take(length + 1);
+        let links = serde_json::from_reader(BufReader::new(&mut source)).map_err(invalid)?;
+        if source.limit() != 1 {
+            return Err(invalid("design length changed while checking links"));
+        }
+        links
+    };
+    links.paths().map(Some)
+}
+
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {
     DesignContainerReader::new(Cursor::new(bytes))?.read_document()
+}
+
+/// Whether a recovery container holds an unfinished Form draft. This reads
+/// only the bounded part directory, without hydrating design or draft data.
+pub fn has_form_recovery_draft(bytes: &[u8]) -> Result<bool> {
+    if !is_design_container(bytes) {
+        return Ok(false);
+    }
+    Ok(PackageReader::new(Cursor::new(bytes))?.has_part(FORM_DRAFT_ENTRY))
+}
+
+/// Read the document and its editor source from one recovery package.
+/// Legacy plain JSON and packages without an editor open normally.
+pub fn read_recovery_container(bytes: &[u8]) -> Result<(Document, Option<Vec<u8>>)> {
+    if !is_design_container(bytes) {
+        return Ok((crate::read_design(bytes)?, None));
+    }
+    let mut reader = PackageReader::new(Cursor::new(bytes))?;
+    let doc = read_document(&mut reader)?;
+    let draft = reader.has_part(FORM_DRAFT_ENTRY).then(|| reader.limited_part(FORM_DRAFT_ENTRY, MAX_FORM_DRAFT_BYTES)).transpose()?;
+    Ok((doc, draft))
 }
 
 /// Open from disk (or browser VFS), publishing only provisional display before
@@ -977,6 +1229,8 @@ pub fn read_design_with_model(bytes: &[u8]) -> Result<(Document, Option<solidcra
 /// one reading of the file.
 pub struct DesignFile {
     pub doc: Document,
+    /// The native file this design came from, for checking external changes before a save.
+    pub disk: Option<crate::design_lock::FileStamp>,
     /// The model the file keeps; `None` for a signed file, which is evaluated from its timeline
     /// (its signature does not cover the cache).
     pub model: Option<solidcraft_doc::SavedModel>,
@@ -986,6 +1240,63 @@ pub struct DesignFile {
     pub chain: Option<ProvenanceChain>,
     /// The signature check, when asked for; `None` for a file without an entry.
     pub report: Option<ProvenanceReport>,
+    /// The model cache another build wrote for exactly this document (another version, or the
+    /// same one on another platform: [`CacheStanding::Stale`]), when the file keeps no current
+    /// one. Its bodies may be shown while this build evaluates the design; it is never the
+    /// design's model, never saved as one, and `None` for a signed file.
+    pub stale: Option<solidcraft_doc::SavedModel>,
+}
+
+/// A container file's bytes, for a save to copy blobs whose content has not changed since the
+/// design was opened; `None` when the file is not a container or cannot be read. Bounded by the
+/// design limit, which bounds what a container can be.
+pub fn read_container_bytes(path: &str) -> Option<Vec<u8>> {
+    let mut source = open_regular_file(path).ok()?;
+    if !is_container_source(&mut source).ok()? {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The file each component link of a design names, as the design stores it (relative to its own
+/// folder once saved), read from `document.json` alone: no geometry, blob, cache or preview is
+/// read or evaluated, so scanning a folder of designs for what they link costs one small part
+/// each. A link to a design that came from the session names no file and is left out. A drawing
+/// names no component links. The file is read as opening one reads it: inside the folders this
+/// process may use, a regular file, within the design size limit.
+pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
+    use serde::Deserialize;
+    /// The part of a design's JSON that names its links' files.
+    #[derive(Deserialize)]
+    struct Links {
+        #[serde(default)]
+        links: BTreeMap<String, Link>,
+    }
+    #[derive(Deserialize)]
+    struct Link {
+        #[serde(default)]
+        path: String,
+    }
+    let mut source = open_regular_file(path)?;
+    let links: Links = if is_container_source(&mut source)? {
+        let mut reader = PackageReader::new(source)?;
+        if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+            return Ok(Vec::new());
+        }
+        // Read where the reader keeps it: the document's bytes are not copied again.
+        let document = reader.document(max_design())?;
+        serde_json::from_slice(&document).map_err(invalid)?
+    } else {
+        let mut bytes = Vec::new();
+        source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+        if bytes.len() > max_design() {
+            return Err(invalid("design too large"));
+        }
+        serde_json::from_slice(&bytes).map_err(invalid)?
+    };
+    Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
 }
 
 /// [`read_design_file`] for opening a design: the document, model, signature presence,
@@ -994,14 +1305,30 @@ pub struct DesignFile {
 pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = crate::design_lock::FileStamp::from_file(&source);
+    #[cfg(target_arch = "wasm32")]
+    let disk: Option<crate::design_lock::FileStamp> = None;
     if !is_container_source(&mut source)? {
         let mut bytes = Vec::new();
         source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
-        return Ok(DesignFile { doc: crate::read_design(&bytes)?, model: None, signed: false, chain: None, report: None });
+        return Ok(DesignFile {
+            doc: crate::read_design(&bytes)?,
+            disk: disk.map(|stamp| stamp.with_bytes(&bytes)),
+            model: None,
+            signed: false,
+            chain: None,
+            report: None,
+            stale: None,
+        });
     }
-    let mut reader = DesignContainerReader::new(source)?;
+    let mut reader = DesignContainerReader::new(&mut source)?;
     let signed = reader.has_provenance();
-    let model = if signed { None } else { reader.geometry_before_document() };
+    let (model, stale) = match if signed { None } else { reader.cache_before_document() } {
+        Some((model, CacheStanding::Current)) => (Some(model), None),
+        Some((model, CacheStanding::Stale)) => (None, Some(model)),
+        None => (None, None),
+    };
     if let Some(notify) = notify
         && model.is_none()
         && let Ok(preview) = read_preview(&mut reader.reader)
@@ -1010,7 +1337,12 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     }
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
-    Ok(DesignFile { doc: reader.read_document()?, model, signed, chain, report })
+    let doc = reader.read_document()?;
+    // Read the same open file, after notifying the caller of its preview. The container
+    // reader seeks between entries, so the bytes it visits need not cover the whole file.
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
+    Ok(DesignFile { doc, disk, model, signed, chain, report, stale })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1097,9 +1429,14 @@ impl RecordsParts {
 
     /// The records of the part the feature `value` names in its `records_blob`.
     fn get<R: Read + Seek>(&mut self, reader: &mut PackageReader<R>, value: &Value) -> Result<Arc<solidcraft_kernel::ImportRecords>> {
-        // Every reference still counts against what a design may expand to.
-        let text = reader.blob(value, "records_blob", "records")?;
         let name = value.get("records_blob").and_then(Value::as_str).ok_or_else(|| invalid("missing `records_blob` reference"))?;
+        self.get_named(reader, name)
+    }
+
+    /// The records of the part named `name`.
+    fn get_named<R: Read + Seek>(&mut self, reader: &mut PackageReader<R>, name: &str) -> Result<Arc<solidcraft_kernel::ImportRecords>> {
+        // Every reference still counts against what a design may expand to.
+        let text = reader.blob_named(name, "records")?;
         if let Some(read) = self.read.get(name) {
             return read.clone().map_err(IoError::Invalid);
         }
@@ -1206,7 +1543,7 @@ fn hydrate_newer<R: Read + Seek>(
         }
     }
     for name in &names {
-        let ours = matches!(name.as_str(), "document.json" | "container.json")
+        let ours = matches!(name.as_str(), "document.json" | "container.json" | FORM_DRAFT_ENTRY)
             || name.starts_with("cache/")
             || name.starts_with("drawings/")
             || plugin_part(name).is_some();
@@ -1238,11 +1575,19 @@ fn hydrate_plugin_data<R: Read + Seek>(doc: &mut Document, reader: &mut PackageR
     }
 }
 
-/// A `container.json` that says only a format this build writes or wrote.
+/// An optional, self-declared generator label or record.
+fn is_generator_metadata(value: &Value) -> bool {
+    value.is_string() || value.is_object()
+}
+
+/// A `container.json` whose format and fields this build understands.
 fn is_known_container(container: &Value) -> bool {
-    *container == json!({"format": VERSION})
-        || *container == json!({"format": LEGACY_VERSION})
-        || container.get("content").is_some_and(|c| c == "drawing")
+    container.get("content").is_some_and(|c| c == "drawing")
+        || container.as_object().is_some_and(|fields| {
+            matches!(fields.get("format").and_then(Value::as_str), Some(VERSION | LEGACY_VERSION))
+                && fields.keys().all(|key| matches!(key.as_str(), "format" | "generator"))
+                && fields.get("generator").is_none_or(is_generator_metadata)
+        })
 }
 
 /// A container format of ours, this build's or a later one's: `solidcraft-container/N`.
@@ -1261,70 +1606,182 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
         return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
     }
     let bytes = reader.document(max_design())?;
-    let mut metadata: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
-    // What the drawings' images are, for a release that can't read the drawings: this build reads
-    // them from the drawings and writes the list again on every save.
-    let named_drawing_parts = metadata.as_object_mut().and_then(|object| object.remove("drawing_parts")).is_some();
-    // A newer build's file opens whatever it holds: what doesn't read here is kept (`newer_file`).
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
     let newer_container = !is_known_container(&container);
-    let newer = newer_container || std::str::from_utf8(&bytes).is_ok_and(solidcraft_doc::format::says_newer);
-    // HDR's typed JSON representation is deliberately strict: no empty placeholders or
-    // container-only blob fields may reach the document deserializer. A newer build's section that
-    // doesn't pass stays as it is, which the document reader then leaves out.
-    // Their files are the container's parts, handed to the reader as bytes: never text.
-    let mut parts = solidcraft_doc::render_resources::ContainerParts::default();
-    let hydrated = if newer {
-        let mut copy = metadata.clone();
-        let mut found = solidcraft_doc::render_resources::ContainerParts::default();
-        let done = check_hdr_manifest(&bytes).and_then(|()| check_texture_manifest(&bytes)).and_then(|()| {
-            let hdr = hydrate_hdr_resources(&mut copy, reader, &mut found)?;
-            Ok(hydrate_texture_resources(&mut copy, reader, &mut found)? || hdr)
+    // Recognizing generator must not lose extension parts that previously went through
+    // the newer-file preservation path. A generator by itself needs no such path.
+    let unknown_parts = !newer_container
+        && container.get("generator").is_some()
+        && reader.part_names().iter().any(|name| {
+            !matches!(name.as_str(), "document.json" | "container.json" | provenance::ENTRY)
+                && !name.starts_with("blobs/")
+                && !name.starts_with("cache/")
+                && !name.starts_with("drawings/")
+                && plugin_part(name).is_none()
         });
-        if done.is_ok() {
-            metadata = copy;
-            parts = found;
+    let generator = container.get("generator").filter(|value| is_generator_metadata(value)).cloned();
+    let text = std::str::from_utf8(&bytes).map_err(invalid)?;
+    let newer = newer_container || unknown_parts || solidcraft_doc::format::says_newer(text);
+
+    let check_empty_mesh = |mesh: &MeshData| {
+        if !mesh.positions.is_empty() || !mesh.triangles.is_empty() {
+            return Err(invalid("ambiguous embedded mesh and blob"));
         }
-        done.unwrap_or(false)
-    } else {
-        check_hdr_manifest(&bytes)?;
-        check_texture_manifest(&bytes)?;
-        let hdr = hydrate_hdr_resources(&mut metadata, reader, &mut parts)?;
-        hydrate_texture_resources(&mut metadata, reader, &mut parts)? || hdr
+        Ok(())
     };
-    // A cloud's points are in its blob, so its segments, triangles and properties are read and
-    // checked with them below (`decode_cloud`), not against the empty points the metadata holds
-    // (#14572). The metadata keeps them for what a newer build's file holds. A newer build's file
-    // reads them as before: what doesn't read here is kept whole (`newer_file`), unknown fields too.
-    let complexes = if newer { Vec::new() } else { take_cloud_complexes(&mut metadata) };
-    let hydrated_text;
-    let text = if hydrated || named_drawing_parts || !complexes.is_empty() {
-        hydrated_text = serde_json::to_string(&metadata).map_err(invalid)?;
-        &hydrated_text
+    let mut doc = if newer {
+        read_newer_document(reader, &bytes, container, newer_container, unknown_parts, record_bodies, &check_empty_mesh)?
     } else {
-        std::str::from_utf8(&bytes).map_err(invalid)?
+        read_known_document(reader, &bytes, text, record_bodies, &check_empty_mesh)?
     };
-    // Migrations and all document validation run on the small parametric metadata.
-    // Binary arrays have their own equivalent numeric/index validation below.
+    doc.container_generator = generator;
+    let (drawings, kept) = drawing::read(reader)?;
+    doc.drawings = drawings;
+    // A drawing a newer build saved that this build can't read is kept as it came: the rest of the
+    // design opens, the notice names it, and saving writes it and its parts back.
+    if !kept.is_empty() {
+        let file = doc.newer_file.get_or_insert_with(|| {
+            let current = solidcraft_doc::format::FORMAT;
+            Arc::new(solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
+                format: current,
+                reads_up_to: current,
+                unknown_changes: vec!["a newer drawing format".into()],
+            }))
+        });
+        let file = Arc::make_mut(file);
+        for drawing in kept {
+            file.not_understood.push(drawing.note);
+            for (name, bytes) in drawing.parts {
+                if !file.parts.iter().any(|(known, _)| *known == name) {
+                    file.parts.push((name, bytes));
+                }
+            }
+        }
+    }
+    Ok(doc)
+}
+
+/// Fast, zero-DOM container document reader for designs this build knows: extracts only the tiny
+/// blob-reference fields from `document.json` without allocating a whole-document `Value` tree.
+fn read_known_document<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    bytes: &[u8],
+    text: &str,
+    record_bodies: usize,
+    check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
+) -> Result<Document> {
+    check_hdr_manifest(bytes)?;
+    check_texture_manifest(bytes)?;
+    let refs = extract_container_refs(bytes)?;
+    let mut parts = solidcraft_doc::render_resources::ContainerParts { defer_point_cloud_complex: true, ..Default::default() };
+    hydrate_hdr_from_refs(&refs.hdr_blobs, reader, &mut parts)?;
+    hydrate_texture_from_refs(&refs.texture_blobs, reader, &mut parts)?;
+    // Migrations and all document validation run directly on the JSON text without an extra Value
+    // round-trip; binary arrays have their own equivalent numeric/index validation below.
     let mut doc = solidcraft_doc::render_resources::with_container_parts(parts, || Document::from_json(text))?;
     if !doc.drawings.is_empty() {
         return Err(invalid("ambiguous drawings in document.json and in their own entries"));
     }
-    for (index, complex) in complexes {
-        if let Some(cloud) = doc.point_clouds.get_mut(index) {
-            // A record with a part has empty numbers; an older one has them inline, base64.
-            cloud.complex = serde::Deserialize::deserialize(&complex).map_err(invalid)?;
-            if let Some(record) = metadata.get("point_clouds").and_then(|v| v.get(index)).filter(|v| v.get("complex_blob").is_some()) {
-                decode_complex(reader.blob(record, "complex_blob", "complex")?, &mut cloud.complex)?;
+    let mut records_parts = RecordsParts::new(false, record_bodies);
+    hydrate_plugin_data(&mut doc, reader);
+    for (index, feature) in doc.features.iter_mut().enumerate() {
+        let fref = refs.features.get(&index);
+        match &mut feature.kind {
+            FeatureKind::Import { step, records, .. } => {
+                if !step.is_empty() {
+                    return Err(invalid("ambiguous embedded STEP and blob"));
+                }
+                let step_name = fref.and_then(|r| r.step_blob.as_deref()).ok_or_else(|| invalid("missing `step_blob` reference"))?;
+                *step = std::str::from_utf8(reader.blob_named(step_name, "step")?).map_err(invalid)?.into();
+                if let Some(BlobField::Present(opt)) = fref.map(|r| &r.records_blob) {
+                    if records.is_some() {
+                        return Err(invalid("ambiguous embedded import records and blob"));
+                    }
+                    let rec_name = opt.as_deref().ok_or_else(|| invalid("missing `records_blob` reference"))?;
+                    *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get_named(reader, rec_name)?));
+                }
             }
-        }
-        if let Some(cloud) = metadata.get_mut("point_clouds").and_then(|v| v.get_mut(index)).and_then(Value::as_object_mut) {
-            cloud.insert("complex".into(), complex);
+            FeatureKind::MeshImport { meshes, .. } => {
+                for (mi, mesh) in meshes.iter_mut().enumerate() {
+                    check_empty_mesh(mesh)?;
+                    let mesh_name =
+                        fref.and_then(|r| r.meshes.get(&mi)).map(String::as_str).ok_or_else(|| invalid("missing `mesh_blob` reference"))?;
+                    decode_mesh(reader.blob_named(mesh_name, "mesh")?, mesh)?;
+                }
+            }
+            _ => {}
         }
     }
-    if newer_container && doc.newer_file.is_none() {
+    for (index, canvas) in doc.canvases.iter_mut().enumerate() {
+        if !canvas.data.is_empty() || !matches!(canvas.format.as_str(), "png" | "jpeg") {
+            return Err(invalid("invalid canvas metadata"));
+        }
+        let img_name = refs.canvases.get(&index).map(String::as_str).ok_or_else(|| invalid("missing `image_blob` reference"))?;
+        let bytes = reader.blob_named(img_name, &canvas.format)?;
+        if bytes.len() > solidcraft_doc::canvas::MAX_CANVAS_BYTES {
+            return Err(invalid("canvas too large"));
+        }
+        canvas.data = bytes.into();
+    }
+    for (index, cloud) in doc.point_clouds.iter_mut().enumerate() {
+        if !cloud.points.is_empty() || !cloud.colors.is_empty() {
+            return Err(invalid("ambiguous embedded points and blob"));
+        }
+        let cref = refs.point_clouds.get(&index);
+        if let Some(BlobField::Present(opt)) = cref.map(|c| &c.complex_blob) {
+            let complex_name = opt.as_deref().ok_or_else(|| invalid("missing `complex_blob` reference"))?;
+            decode_complex(reader.blob_named(complex_name, "complex")?, &mut cloud.complex)?;
+        }
+        let points_name = cref.and_then(|c| c.points_blob.as_deref()).ok_or_else(|| invalid("missing `points_blob` reference"))?;
+        decode_cloud(reader.blob_named(points_name, "points")?, cloud)?;
+    }
+    Ok(doc)
+}
+
+/// Newer-format container reader: preserves unknown fields, features and parts through `newer_file`,
+/// bounding `Value` heap expansion so a crafted newer-tagged file cannot exhaust memory.
+fn read_newer_document<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    bytes: &[u8],
+    container: Value,
+    newer_container: bool,
+    unknown_parts: bool,
+    record_bodies: usize,
+    check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
+) -> Result<Document> {
+    let mut metadata: Value =
+        solidcraft_doc::json_budget::from_slice_bounded(bytes, solidcraft_doc::json_budget::MAX_VALUE_MEMORY_BYTES).map_err(invalid)?;
+    // What the drawings' images are, for a release that can't read the drawings: this build reads
+    // them from the drawings and writes the list again on every save.
+    let named_drawing_parts = metadata.as_object_mut().and_then(|object| object.remove("drawing_parts")).is_some();
+    // HDR's typed JSON representation is deliberately strict: no empty placeholders or
+    // container-only blob fields may reach the document deserializer. A newer build's section that
+    // doesn't pass stays as it is, which the document reader then leaves out.
+    let mut parts = solidcraft_doc::render_resources::ContainerParts::default();
+    let mut found = solidcraft_doc::render_resources::ContainerParts::default();
+    let done = check_hdr_manifest(bytes).and_then(|()| check_texture_manifest(bytes)).and_then(|()| {
+        let hdr = hydrate_hdr_resources(&metadata, reader, &mut found)?;
+        Ok(hydrate_texture_resources(&metadata, reader, &mut found)? || hdr)
+    });
+    if done.is_ok() {
+        parts = found;
+    }
+    let hydrated_text;
+    let text = if named_drawing_parts {
+        hydrated_text = serde_json::to_string(&metadata).map_err(invalid)?;
+        &hydrated_text
+    } else {
+        std::str::from_utf8(bytes).map_err(invalid)?
+    };
+    let mut doc = solidcraft_doc::render_resources::with_container_parts(parts, || Document::from_json(text))?;
+    if !doc.drawings.is_empty() {
+        return Err(invalid("ambiguous drawings in document.json and in their own entries"));
+    }
+    if (newer_container || unknown_parts) && doc.newer_file.is_none() {
         let current = solidcraft_doc::format::FORMAT;
-        let says = container.get("format").and_then(Value::as_str).unwrap_or("a later container").to_string();
+        let says =
+            if newer_container { container.get("format").and_then(Value::as_str).unwrap_or("a later container") } else { "unknown container parts" }
+                .to_string();
         let file = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
             format: current,
             reads_up_to: current,
@@ -1349,14 +1806,12 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
                     if records.is_some() {
                         return Err(invalid("ambiguous embedded import records and blob"));
                     }
-                    *records = Some(records_parts.get(reader, value)?);
+                    *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get(reader, value)?));
                 }
             }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (index, mesh) in meshes.iter_mut().enumerate() {
-                    if !mesh.positions.is_empty() || !mesh.triangles.is_empty() {
-                        return Err(invalid("ambiguous embedded mesh and blob"));
-                    }
+                    check_empty_mesh(mesh)?;
                     let value = value.get("meshes").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing mesh metadata"))?;
                     decode_mesh(reader.blob(value, "mesh_blob", "mesh")?, mesh)?;
                 }
@@ -1382,30 +1837,636 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
         let value = metadata.get("point_clouds").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing point cloud metadata"))?;
         decode_cloud(reader.blob(value, "points_blob", "points")?, cloud)?;
     }
-    let (drawings, kept) = drawing::read(reader)?;
-    doc.drawings = drawings;
-    // A drawing a newer build saved that this build can't read is kept as it came: the rest of the
-    // design opens, the notice names it, and saving writes it and its parts back.
-    if !kept.is_empty() {
-        let file = doc.newer_file.get_or_insert_with(|| {
-            let current = solidcraft_doc::format::FORMAT;
-            Arc::new(solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
-                format: current,
-                reads_up_to: current,
-                unknown_changes: vec!["a newer drawing format".into()],
-            }))
-        });
-        let file = Arc::make_mut(file);
-        for drawing in kept {
-            file.not_understood.push(drawing.note);
-            for (name, bytes) in drawing.parts {
-                if !file.parts.iter().any(|(known, _)| *known == name) {
-                    file.parts.push((name, bytes));
+    Ok(doc)
+}
+
+#[derive(Default)]
+enum BlobField {
+    #[default]
+    Absent,
+    Present(Option<String>),
+}
+
+#[derive(Default)]
+struct FeatureBlobRefs {
+    step_blob: Option<String>,
+    records_blob: BlobField,
+    meshes: BTreeMap<usize, String>,
+}
+
+impl FeatureBlobRefs {
+    fn is_empty(&self) -> bool {
+        self.step_blob.is_none() && matches!(self.records_blob, BlobField::Absent) && self.meshes.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct PointCloudBlobRefs {
+    points_blob: Option<String>,
+    complex_blob: BlobField,
+}
+
+impl PointCloudBlobRefs {
+    fn is_empty(&self) -> bool {
+        self.points_blob.is_none() && matches!(self.complex_blob, BlobField::Absent)
+    }
+}
+
+#[derive(Default)]
+struct ContainerRefs {
+    hdr_blobs: BTreeMap<solidcraft_doc::render_resources::HdrId, String>,
+    texture_blobs: BTreeMap<solidcraft_doc::render_resources::HdrId, String>,
+    features: BTreeMap<usize, FeatureBlobRefs>,
+    canvases: BTreeMap<usize, String>,
+    point_clouds: BTreeMap<usize, PointCloudBlobRefs>,
+}
+
+/// Stream-extract only container blob reference fields from `document.json`, ignoring all other
+/// sections without allocating a `serde_json::Value` DOM.
+fn extract_container_refs(bytes: &[u8]) -> Result<ContainerRefs> {
+    use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use solidcraft_doc::render_resources::HdrId;
+
+    struct OptStringSeed;
+    impl<'de> DeserializeSeed<'de> for OptStringSeed {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Option<String>, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Option<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("optional string")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Option<String>, E> {
+                    Ok(Some(v.to_owned()))
+                }
+                fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Option<String>, E> {
+                    Ok(Some(v))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Option<String>, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Option<String>, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(None)
                 }
             }
+            d.deserialize_any(V)
         }
     }
-    Ok(doc)
+
+    struct MeshItemSeed;
+    impl<'de> DeserializeSeed<'de> for MeshItemSeed {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Option<String>, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Option<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("mesh metadata")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Option<String>, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Option<String>, A::Error> {
+                    let mut blob = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "mesh_blob" {
+                            blob = map.next_value_seed(OptStringSeed)?;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(blob)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct MeshesSeed;
+    impl<'de> DeserializeSeed<'de> for MeshesSeed {
+        type Value = BTreeMap<usize, String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<BTreeMap<usize, String>, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = BTreeMap<usize, String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("meshes array")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(BTreeMap::new())
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = BTreeMap::new();
+                    let mut idx = 0usize;
+                    while let Some(item) = seq.next_element_seed(MeshItemSeed)? {
+                        if let Some(blob) = item {
+                            out.insert(idx, blob);
+                        }
+                        idx += 1;
+                    }
+                    Ok(out)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct FeatureItemSeed;
+    impl<'de> DeserializeSeed<'de> for FeatureItemSeed {
+        type Value = FeatureBlobRefs;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<FeatureBlobRefs, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = FeatureBlobRefs;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("feature metadata")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(FeatureBlobRefs::default())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut refs = FeatureBlobRefs::default();
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "step_blob" => refs.step_blob = map.next_value_seed(OptStringSeed)?,
+                            "records_blob" => refs.records_blob = BlobField::Present(map.next_value_seed(OptStringSeed)?),
+                            "meshes" => refs.meshes = map.next_value_seed(MeshesSeed)?,
+                            _ => {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(refs)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct FeaturesSeed;
+    impl<'de> DeserializeSeed<'de> for FeaturesSeed {
+        type Value = BTreeMap<usize, FeatureBlobRefs>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<BTreeMap<usize, FeatureBlobRefs>, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = BTreeMap<usize, FeatureBlobRefs>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("features array")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(BTreeMap::new())
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = BTreeMap::new();
+                    let mut idx = 0usize;
+                    while idx <= solidcraft_doc::MAX_FEATURES {
+                        let Some(item) = seq.next_element_seed(FeatureItemSeed)? else { break };
+                        if !item.is_empty() {
+                            out.insert(idx, item);
+                        }
+                        idx += 1;
+                    }
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(out)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct CanvasItemSeed;
+    impl<'de> DeserializeSeed<'de> for CanvasItemSeed {
+        type Value = Option<String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Option<String>, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Option<String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("canvas metadata")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Option<String>, E> {
+                    Ok(None)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Option<String>, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Option<String>, A::Error> {
+                    let mut blob = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "image_blob" {
+                            blob = map.next_value_seed(OptStringSeed)?;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(blob)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct CanvasesSeed;
+    impl<'de> DeserializeSeed<'de> for CanvasesSeed {
+        type Value = BTreeMap<usize, String>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<BTreeMap<usize, String>, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = BTreeMap<usize, String>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("canvases array")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(BTreeMap::new())
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = BTreeMap::new();
+                    let mut idx = 0usize;
+                    while let Some(item) = seq.next_element_seed(CanvasItemSeed)? {
+                        if let Some(blob) = item {
+                            out.insert(idx, blob);
+                        }
+                        idx += 1;
+                    }
+                    Ok(out)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct CloudItemSeed;
+    impl<'de> DeserializeSeed<'de> for CloudItemSeed {
+        type Value = PointCloudBlobRefs;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<PointCloudBlobRefs, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = PointCloudBlobRefs;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("point cloud metadata")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(PointCloudBlobRefs::default())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut refs = PointCloudBlobRefs::default();
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "points_blob" => refs.points_blob = map.next_value_seed(OptStringSeed)?,
+                            "complex_blob" => refs.complex_blob = BlobField::Present(map.next_value_seed(OptStringSeed)?),
+                            _ => {
+                                map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    Ok(refs)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct CloudsSeed;
+    impl<'de> DeserializeSeed<'de> for CloudsSeed {
+        type Value = BTreeMap<usize, PointCloudBlobRefs>;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<BTreeMap<usize, PointCloudBlobRefs>, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = BTreeMap<usize, PointCloudBlobRefs>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("point_clouds array")
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(BTreeMap::new())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(BTreeMap::new())
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut out = BTreeMap::new();
+                    let mut idx = 0usize;
+                    while let Some(item) = seq.next_element_seed(CloudItemSeed)? {
+                        if !item.is_empty() {
+                            out.insert(idx, item);
+                        }
+                        idx += 1;
+                    }
+                    Ok(out)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct HdrBlobEntry {
+        hdr_blob: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct TextureBlobEntry {
+        texture_blob: String,
+    }
+    #[derive(Default, serde::Deserialize)]
+    struct RenderBlobs {
+        #[serde(default)]
+        resources: BTreeMap<HdrId, HdrBlobEntry>,
+        #[serde(default)]
+        texture_resources: BTreeMap<HdrId, TextureBlobEntry>,
+    }
+
+    struct RootVisitor;
+    impl<'de> Visitor<'de> for RootVisitor {
+        type Value = ContainerRefs;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("document JSON")
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<ContainerRefs, E> {
+            Ok(ContainerRefs::default())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<ContainerRefs, E> {
+            Ok(ContainerRefs::default())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<ContainerRefs, E> {
+            Ok(ContainerRefs::default())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<ContainerRefs, E> {
+            Ok(ContainerRefs::default())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<ContainerRefs, E> {
+            Ok(ContainerRefs::default())
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<ContainerRefs, E> {
+            Ok(ContainerRefs::default())
+        }
+        fn visit_none<E: de::Error>(self) -> std::result::Result<ContainerRefs, E> {
+            Ok(ContainerRefs::default())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<ContainerRefs, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(ContainerRefs::default())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<ContainerRefs, A::Error> {
+            let mut refs = ContainerRefs::default();
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "render" => {
+                        let render: RenderBlobs = map.next_value()?;
+                        refs.hdr_blobs = render.resources.into_iter().map(|(id, e)| (id, e.hdr_blob)).collect();
+                        refs.texture_blobs = render.texture_resources.into_iter().map(|(id, e)| (id, e.texture_blob)).collect();
+                    }
+                    "features" => refs.features = map.next_value_seed(FeaturesSeed)?,
+                    "canvases" => refs.canvases = map.next_value_seed(CanvasesSeed)?,
+                    "point_clouds" => refs.point_clouds = map.next_value_seed(CloudsSeed)?,
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(refs)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let refs = de.deserialize_any(RootVisitor).and_then(|r| de.end().map(|()| r)).map_err(invalid)?;
+    Ok(refs)
+}
+
+fn hydrate_hdr_from_refs<R: Read + Seek>(
+    blobs: &BTreeMap<solidcraft_doc::render_resources::HdrId, String>,
+    reader: &mut PackageReader<R>,
+    parts: &mut solidcraft_doc::render_resources::ContainerParts,
+) -> Result<()> {
+    use solidcraft_doc::render_resources::{HdrId, MAX_HDR_BYTES, MAX_HDR_RESOURCE_BYTES, MAX_HDR_RESOURCES};
+    if blobs.len() > MAX_HDR_RESOURCES {
+        return Err(invalid("at most 64 embedded HDR resources"));
+    }
+    let mut total = 0usize;
+    for (id, blob_name) in blobs {
+        let remaining = MAX_HDR_RESOURCE_BYTES.saturating_sub(total).min(MAX_HDR_BYTES);
+        let bytes = reader.limited_blob_named(blob_name, "hdr", remaining)?;
+        if HdrId::of(bytes) != *id {
+            return Err(invalid("HDR resource key does not match its blob hash"));
+        }
+        total = total.checked_add(bytes.len()).ok_or_else(|| invalid("HDR resource size overflow"))?;
+        parts.hdr.insert(*id, bytes.to_vec());
+    }
+    Ok(())
+}
+
+fn hydrate_texture_from_refs<R: Read + Seek>(
+    blobs: &BTreeMap<solidcraft_doc::render_resources::HdrId, String>,
+    reader: &mut PackageReader<R>,
+    parts: &mut solidcraft_doc::render_resources::ContainerParts,
+) -> Result<()> {
+    use solidcraft_doc::{
+        render_resources::HdrId,
+        render_texture_resources::{MAX_TEXTURE_BYTES, MAX_TEXTURE_RESOURCE_BYTES, MAX_TEXTURE_RESOURCES},
+    };
+    if blobs.len() > MAX_TEXTURE_RESOURCES {
+        return Err(invalid("at most 32 embedded texture resources"));
+    }
+    let mut total = 0usize;
+    for (id, blob_name) in blobs {
+        let remaining = MAX_TEXTURE_RESOURCE_BYTES.saturating_sub(total).min(MAX_TEXTURE_BYTES);
+        let bytes = reader.limited_blob_named(blob_name, "texture", remaining)?;
+        if HdrId::of(bytes) != *id {
+            return Err(invalid("texture resource key does not match its blob hash"));
+        }
+        total = total.checked_add(bytes.len()).ok_or_else(|| invalid("texture resource size overflow"))?;
+        parts.textures.insert(*id, bytes.to_vec());
+    }
+    Ok(())
 }
 
 /// Admit the resource map before Value allocation or duplicate-key coalescing. Encoded
@@ -1492,21 +2553,21 @@ fn check_hdr_manifest(bytes: &[u8]) -> Result<()> {
 
 /// Takes each HDR's part out for the reader (`parts`), leaving its record `{kind, data: ""}`.
 fn hydrate_hdr_resources<R: Read + Seek>(
-    metadata: &mut Value,
+    metadata: &Value,
     reader: &mut PackageReader<R>,
     parts: &mut solidcraft_doc::render_resources::ContainerParts,
 ) -> Result<bool> {
     use solidcraft_doc::render_resources::{HdrId, MAX_HDR_RESOURCE_BYTES, MAX_HDR_RESOURCES};
 
-    let Some(resources) = metadata.get_mut("render").and_then(|render| render.get_mut("resources")) else {
+    let Some(resources) = metadata.get("render").and_then(|render| render.get("resources")) else {
         return Ok(false);
     };
-    let resources = resources.as_object_mut().ok_or_else(|| invalid("HDR resources must be an object"))?;
+    let resources = resources.as_object().ok_or_else(|| invalid("HDR resources must be an object"))?;
     if resources.len() > MAX_HDR_RESOURCES {
         return Err(invalid("at most 64 embedded HDR resources"));
     }
     let mut total = 0usize;
-    for (key, value) in resources.iter_mut() {
+    for (key, value) in resources {
         let id: HdrId = serde_json::from_value(Value::String(key.clone())).map_err(invalid)?;
         if !value.as_object().is_some_and(|fields| fields.len() == 3)
             || value.get("kind").and_then(Value::as_str) != Some("radiance_hdr")
@@ -1623,7 +2684,7 @@ fn check_texture_manifest(bytes: &[u8]) -> Result<()> {
 }
 /// Takes each texture's part out for the reader (`parts`), as [`hydrate_hdr_resources`].
 fn hydrate_texture_resources<R: Read + Seek>(
-    metadata: &mut Value,
+    metadata: &Value,
     reader: &mut PackageReader<R>,
     parts: &mut solidcraft_doc::render_resources::ContainerParts,
 ) -> Result<bool> {
@@ -1631,15 +2692,15 @@ fn hydrate_texture_resources<R: Read + Seek>(
         render_resources::HdrId,
         render_texture_resources::{MAX_TEXTURE_BYTES, MAX_TEXTURE_RESOURCE_BYTES, MAX_TEXTURE_RESOURCES},
     };
-    let Some(resources) = metadata.get_mut("render").and_then(|render| render.get_mut("texture_resources")) else {
+    let Some(resources) = metadata.get("render").and_then(|render| render.get("texture_resources")) else {
         return Ok(false);
     };
-    let resources = resources.as_object_mut().ok_or_else(|| invalid("texture resources must be an object"))?;
+    let resources = resources.as_object().ok_or_else(|| invalid("texture resources must be an object"))?;
     if resources.len() > MAX_TEXTURE_RESOURCES {
         return Err(invalid("at most 32 embedded texture resources"));
     }
     let mut total = 0usize;
-    for (key, value) in resources.iter_mut() {
+    for (key, value) in resources {
         let id: HdrId = serde_json::from_value(Value::String(key.clone())).map_err(invalid)?;
         if !value.as_object().is_some_and(|fields| fields.len() == 4)
             || value.get("kind").and_then(Value::as_str) != Some("opaque_texture")
@@ -1661,7 +2722,59 @@ fn hydrate_texture_resources<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
+
+    /// A save copies an import's source blob from the container the design came from when the
+    /// content has not changed: the file it writes is the one encoding the content writes, and an
+    /// edited import is a new blob, so a copied one can never carry old geometry into a design.
+    #[test]
+    fn a_save_reuses_an_unchanged_import_blob_and_an_edit_writes_a_new_one() {
+        let step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(64);
+        let mut doc = Document::new("Reuse");
+        doc.add_feature(
+            FeatureKind::Import {
+                file: "reuse.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
+        .unwrap();
+        let first = write_design_container(&doc).unwrap();
+        let reused = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, &first).unwrap();
+        assert_eq!(first, reused, "a save that copies the blob writes the same container");
+        let back = DesignContainerReader::new(Cursor::new(reused)).unwrap().read_document().unwrap();
+        assert_eq!(back.to_json(), doc.to_json());
+
+        let mut edited = Document::new("Reuse");
+        edited
+            .add_feature(
+                FeatureKind::Import {
+                    file: "reuse.step".into(),
+                    step: format!("{step}/* edited */\n").into(),
+                    components: Vec::new(),
+                    skip: Vec::new(),
+                    records: None,
+                    body_index: None,
+                },
+                None,
+            )
+            .unwrap();
+        let fresh = write_design_container_reusing(&edited, DesignCompression::Fast, None, None, None, &first).unwrap();
+        assert_ne!(fresh, first, "an edited import is a new blob");
+        let back = DesignContainerReader::new(Cursor::new(fresh)).unwrap().read_document().unwrap();
+        assert_eq!(back.to_json(), edited.to_json(), "the edit is what the file holds");
+
+        // A source damaged or cut short on disk is not copied from, and never fails the save.
+        let broken = [&first[..first.len() / 2], b"not a container".as_slice(), &[]];
+        for source in broken {
+            let saved = write_design_container_reusing(&doc, DesignCompression::Fast, None, None, None, source).unwrap();
+            assert_eq!(saved, first, "a source that cannot be read is a save that encodes");
+        }
+    }
 
     #[test]
     fn a_missing_design_file_is_a_check_error_not_an_unsigned_design() {
@@ -1744,14 +2857,25 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "huge.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "huge.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
         let bytes = write_design_container(&doc).unwrap();
         assert!(bytes.len() > max_design(), "{} bytes is not past the limit", bytes.len());
         assert!(is_design_container(&bytes));
+        // Opening it is refused under this limit, so the save's check that it opens again
+        // (`reopens`) reads it without the limits for opening a file.
+        assert!(crate::read_design(&bytes).unwrap_err().to_string().contains("too large"));
         crate::limits::test_cap::set(None);
+        assert!(crate::read_design(&bytes).is_ok());
     }
 
     /// A coloured cloud is 15 bytes a point, so one a cloud may hold can be over the open limit; the
@@ -1766,11 +2890,12 @@ mod tests {
             id: 1,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0; n * 3].into()),
             colors: Colors(vec![128; n * 3].into()),
             source_points: n as u64,
             units: "mm".into(),
+            up: Default::default(),
             transform: solidcraft_doc::IDENTITY,
             point_size: 2.0,
             color_by: ColorBy::File,
@@ -1796,7 +2921,14 @@ mod tests {
         let mut doc = Document::new("Deferred source");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -1870,7 +3002,10 @@ mod tests {
     }
 
     fn native_geometry() -> solidcraft_doc::SavedModel {
-        saved_model(vec![solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10., 20., 30.)).unwrap()])
+        saved_model(vec![
+            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))
+                .unwrap(),
+        ])
     }
 
     #[test]
@@ -1894,8 +3029,15 @@ mod tests {
             workspace.lines().find_map(|l| l.strip_prefix(prefix.as_str())?.split('"').next().map(str::to_string))
         };
         let keyed: Vec<&str> = env!("SOLIDCRAFT_EVALUATION_CRATES").split(',').collect();
+        // The display crates are deliberately not keyed (see `EVALUATION_CRATES`): the cache holds
+        // the kernel-encoded bodies and the placement shares, and the display plans are derived on
+        // open from those, so a change to either cannot change a cached model.
+        const DISPLAY: [&str; 2] = ["viewport", "render"];
         let (mut todo, mut seen) = (vec!["doc".to_string()], BTreeSet::new());
         while let Some(krate) = todo.pop() {
+            if DISPLAY.contains(&krate.as_str()) {
+                continue;
+            }
             if !seen.insert(krate.clone()) {
                 continue;
             }
@@ -1976,6 +3118,11 @@ mod tests {
         put("vendor/README.md", "updated notes\n");
         assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
 
+        // An edit to a Rust file's comments alone keeps the digest (#23132).
+        put("crates/doc/src/lib.rs", "/// The crate's name.\npub const CRATE: &str = \"doc\"; // noted\n");
+        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()), "a comment computes no model");
+        put("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc\";\n");
+
         // Every model-computing input invalidates the digest when changed.
         for (rel, altered, original) in [
             ("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc_v2\";\n".to_string(), "pub const CRATE: &str = \"doc\";\n".to_string()),
@@ -2005,9 +3152,312 @@ mod tests {
         std::fs::remove_file(dir.0.join("crates/doc/src/target_x.rs")).unwrap();
         assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
 
+        // A vendored package has no source workspace: neither digest path may trust it.
+        let missing = dir.0.join("vendored-io");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert_eq!(build_script::evaluation_source(&missing), None);
+        assert_eq!(build_script::evaluation_source_from_disk(&missing, false), None);
+
         // Missing required inputs fail closed (`None` -> `"unknown"`).
         std::fs::remove_file(dir.0.join("Cargo.lock")).unwrap();
         assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false), None);
+    }
+
+    /// What the model cache's key covers in a git checkout (`crates/io/build.rs`): the source a
+    /// model is computed from, committed and uncommitted, and nothing else.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod evaluation_scope {
+        use crate::build_script;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        fn git_in(root: &Path, args: &[&str]) {
+            let out = Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        fn write(root: &Path, path: &str, text: &str) {
+            let p = root.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+
+        fn repo(name: &str) -> PathBuf {
+            let root = std::env::temp_dir().join(format!("solidcraft-evaluation-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            for krate in build_script::EVALUATION_CRATES {
+                write(&root, &format!("crates/{krate}/src/lib.rs"), "pub fn x() {}\n");
+            }
+            write(&root, "crates/io/build.rs", "fn main() {}\n");
+            write(&root, "crates/viewport/src/lib.rs", "pub fn camera() {}\n");
+            write(&root, "crates/render/src/lib.rs", "pub fn look() {}\n");
+            write(&root, "crates/io/src/design/native_cache.rs", "pub fn y() {}\n");
+            write(&root, ".cargo/config.toml", "[build]\n");
+            write(&root, "solidcore/Cargo.toml", "[workspace]\n");
+            write(&root, "solidcore/Cargo.lock", "version = 4\n");
+            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() {}\n");
+            write(&root, "solidcore/crates/solidcore/tests/a.rs", "fn t() {}\n");
+            write(&root, "solidcore/crates/goldens/src/lib.rs", "pub fn g() {}\n");
+            write(&root, "solidcore/docs/reference.md", "# reference\n");
+            write(&root, "solidcore/plan/STATUS.md", "status\n");
+            write(&root, "solidcore/fixtures/a/b.step", "ISO\n");
+            write(&root, "vendor/README.md", "notes\n");
+            write(&root, "vendor/egui/src/lib.rs", "pub fn e() {}\n");
+            write(&root, "Cargo.lock", "version = 4\n");
+            write(&root, "Cargo.toml", "[workspace.package]\nversion = \"0.46.2\"\n");
+            git_in(&root, &["init", "-q"]);
+            commit(&root, "one");
+            root
+        }
+
+        fn commit(root: &Path, message: &str) {
+            git_in(root, &["add", "-A"]);
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", message])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        /// A change to a file the kernel's model is not computed from keeps the digest, and a change
+        /// to one it is computed from moves it; a clean tree has one digest.
+        #[test]
+        fn only_the_source_the_model_is_computed_from_is_keyed() {
+            let root = repo("scope");
+            let clean = build_script::evaluation_source(&root).expect("a clean digest");
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a clean tree has one digest");
+            for outside in [
+                "solidcore/docs/reference.md",
+                "solidcore/plan/STATUS.md",
+                "solidcore/fixtures/a/b.step",
+                "solidcore/crates/solidcore/tests/a.rs",
+                "solidcore/crates/goldens/src/lib.rs",
+            ] {
+                write(&root, outside, "changed\n");
+                commit(&root, outside);
+                assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "{outside} computes no model");
+            }
+            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { }\n");
+            commit(&root, "kernel");
+            let kernel = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(kernel, clean, "the kernel computes the model");
+            // A file whose name git would quote (not ASCII) is keyed like any other.
+            write(&root, "solidcore/crates/solidcore/src/\u{66f2}\u{7dda}.rs", "pub fn curve() {}\n");
+            commit(&root, "curve");
+            let curve = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(curve, kernel, "a new kernel file with a non-ASCII name");
+            write(&root, "solidcore/crates/solidcore/src/\u{66f2}\u{7dda}.rs", "pub fn curve() { }\n");
+            commit(&root, "curve edited");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(curve.as_str()), "an edit to it");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// An edit to comments alone, committed or not, keeps the digest: the model it computes is
+        /// the same, so every saved cache stays valid after an update (#23132). An edit to code,
+        /// a string literal that looks like a comment included, moves it.
+        #[test]
+        fn comments_alone_keep_the_digest() {
+            let root = repo("comments");
+            let clean = build_script::evaluation_source(&root).expect("a clean digest");
+            let documented = "//! The kernel.\n\n/// Does nothing.\npub fn x() {} // yet\n/* a /* nested */ note */\n";
+            write(&root, "crates/kernel/src/lib.rs", documented);
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "an uncommitted comment");
+            commit(&root, "comments");
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a committed comment");
+            write(&root, "solidcore/crates/solidcore/src/lib.rs", "/// The kernel.\npub fn kernel() {}\n");
+            commit(&root, "kernel comment");
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a comment in the kernel");
+            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// yet\"; }\n");
+            let literal = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(literal, clean, "a string literal is code, though it reads as a comment");
+            commit(&root, "literal");
+            let literal = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(literal, clean, "and so is the commit of it");
+            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// now\"; }\n");
+            commit(&root, "literal edited");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(literal.as_str()), "an edit to the literal");
+            write(&root, "crates/kernel/Cargo.toml", "# a comment in TOML is hashed as it is\n");
+            commit(&root, "manifest");
+            let manifest = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/Cargo.toml", "# edited\n");
+            commit(&root, "manifest edited");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(manifest.as_str()), "only Rust files are read without comments");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// What the digest reads of a Rust file: comments and spacing go, literals stay as written.
+        #[test]
+        fn rust_code_drops_comments_and_keeps_literals() {
+            let code = build_script::rust_code;
+            assert_eq!(code("/// Doc.\nfn f() {} // end\n"), "fn f() {}");
+            assert_eq!(code("//! Crate.\n/** Block doc. */ fn f() {}"), "fn f() {}");
+            assert_eq!(code("a /* one /* two */ still */ b"), "a b");
+            assert_eq!(code("a/*x*/b"), "a b", "a comment between tokens still separates them");
+            assert_eq!(code("let  s =\n\t\"a  // b\";"), "let s = \"a  // b\";");
+            assert_eq!(code("let s = \"a \\\" /* b */\";"), "let s = \"a \\\" /* b */\";", "an escaped quote");
+            assert_eq!(code("let s = r#\"a \" // b\"#; // c"), "let s = r#\"a \" // b\"#;");
+            assert_eq!(code("let s = br\"/* x */\";"), "let s = br\"/* x */\";");
+            assert_eq!(code("let r#type = 1; // c"), "let r#type = 1;", "a raw identifier");
+            assert_eq!(code("let c = '\"'; // c\nlet d = '/';"), "let c = '\"'; let d = '/';");
+            assert_eq!(code("let q = '\\''; // c"), "let q = '\\'';");
+            assert_eq!(code("fn f<'a>(x: &'a str) {} // c"), "fn f<'a>(x: &'a str) {}", "a lifetime is not a character");
+            assert_eq!(code("let e = '\u{e9}'; let u = \"\u{2014}\"; // c"), "let e = '\u{e9}'; let u = \"\u{2014}\";");
+            assert_ne!(code("fn f() { 1 }"), code("fn f() { 2 }"));
+        }
+
+        /// A working tree with uncommitted changes has a digest of its own, and the committed one comes
+        /// back when they are reverted: a build from a changed tree cannot write a cache a clean build
+        /// of the same commit trusts. Two different changes have different digests, so a build with
+        /// one cannot write a cache a build with the other trusts, and a new file a change adds counts.
+        #[test]
+        fn a_changed_working_tree_has_its_own_digest() {
+            let root = repo("dirty");
+            let clean = build_script::evaluation_source(&root).expect("a clean digest");
+            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { edited }\n");
+            let one = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(one, clean, "a changed working tree is not the commit");
+            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { other }\n");
+            let other = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(other, clean, "a changed working tree is not the commit");
+            assert_ne!(other, one, "two changes are two digests");
+            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() {}\n");
+            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "reverting restores the commit's digest");
+            write(&root, "crates/kernel/src/new.rs", "pub fn one() {}\n");
+            let added = build_script::evaluation_source(&root).expect("a digest");
+            assert_ne!(added, clean, "an untracked file in a crate that computes models counts");
+            write(&root, "crates/kernel/src/new.rs", "pub fn two() {}\n");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(added.as_str()), "and so does its content");
+            fs::remove_file(root.join("crates/kernel/src/new.rs")).unwrap();
+            // A change outside what computes models keeps the commit's digest, as a commit of it does.
+            write(&root, "solidcore/docs/reference.md", "# changed\n");
+            write(&root, "solidcore/crates/solidcore/tests/a.rs", "fn t() { edited }\n");
+            write(&root, "solidcore/crates/goldens/src/lib.rs", "pub fn g() { edited }\n");
+            write(&root, "crates/viewport/src/lib.rs", "pub fn camera() { edited }\n");
+            assert_eq!(
+                build_script::evaluation_source(&root).as_deref(),
+                Some(clean.as_str()),
+                "the interface, notes, tests and goldens compute no model"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// Each working-tree record names its file and length, so the bytes of one changed file can
+        /// never read as the next record: two working trees whose records run together into the same
+        /// bytes still have two digests, and so do a deleted file and one that holds `deleted`.
+        #[test]
+        fn working_tree_records_never_run_together() {
+            let root = repo("records");
+            write(&root, "crates/kernel/a.bin", "a");
+            write(&root, "crates/kernel/b.bin", "b");
+            commit(&root, "data");
+            write(&root, "crates/kernel/a.bin", "xworking crates/kernel/b.bin\ny");
+            let one = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/a.bin", "x");
+            write(&root, "crates/kernel/b.bin", "y");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(one.as_str()), "one file's bytes are not the next record");
+            write(&root, "crates/kernel/b.bin", "b");
+            fs::remove_file(root.join("crates/kernel/a.bin")).unwrap();
+            let deleted = build_script::evaluation_source(&root).expect("a digest");
+            write(&root, "crates/kernel/a.bin", "deleted\n");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(deleted.as_str()), "a deleted file is not one that says so");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// The display crates derive plans, and plans are not cached: a change there keeps the model
+        /// cache, while a change to a crate that computes the bodies moves it.
+        #[test]
+        fn a_display_crate_does_not_move_the_digest() {
+            let root = repo("display");
+            let clean = build_script::evaluation_source(&root).expect("a clean digest");
+            for outside in ["crates/viewport/src/lib.rs", "crates/render/src/lib.rs"] {
+                write(&root, outside, "pub fn changed() {}\n");
+                commit(&root, outside);
+                assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "{outside} derives plans, which are not cached");
+            }
+            write(&root, "crates/kernel/src/lib.rs", "pub fn kernel() { }\n");
+            commit(&root, "kernel");
+            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "the kernel computes the bodies");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        /// doc stores display values, and these are the modules that carry them. A model is computed
+        /// by doc's own code, which must not name the display crates: the cache is keyed by doc and
+        /// its geometry crates, not by the display ones, so a body or a plan derived from viewport or
+        /// render code would change something the cache cannot see.
+        ///
+        /// What this guard does not catch: a call through a re-export in a document-value module
+        /// (allowed, and the module is where the reference lives), a macro-generated path, and a
+        /// semantic change that arrives through a keyed crate's constant. A document-value module that
+        /// starts computing a model moves off this list, and one that stops using the display crates
+        /// fails here until it is removed from it.
+        #[test]
+        fn a_model_is_computed_without_the_display_crates() {
+            const DOCUMENT_VALUES: [&str; 13] = [
+                "appearance.rs",
+                "document.rs",
+                "drawing_view.rs",
+                "drawing/view.rs",
+                "pbr_appearance.rs",
+                "render_aging.rs",
+                "render_coat.rs",
+                "render_job.rs",
+                "render_optics.rs",
+                "render_resources.rs",
+                "render_settings.rs",
+                "render_surface.rs",
+                "render_texture_resources.rs",
+            ];
+            let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/doc/src");
+            let mut pending = vec![src.clone()];
+            let mut allowed: Vec<String> = Vec::new();
+            while let Some(dir) = pending.pop() {
+                for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        pending.push(path);
+                        continue;
+                    }
+                    let Some(name) = path.to_str() else { continue };
+                    if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
+                        continue;
+                    }
+                    let text = fs::read_to_string(&path).unwrap();
+                    let Some((line, text)) = text
+                        .lines()
+                        .enumerate()
+                        .find_map(|(i, l)| (l.contains("solidcraft_viewport") || l.contains("solidcraft_render")).then_some((i + 1, l.trim())))
+                    else {
+                        continue;
+                    };
+                    let relative = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                    if !DOCUMENT_VALUES.contains(&relative.as_str()) {
+                        panic!("{relative}:{line}: doc computes models without the display crates, but this file names one: {text}");
+                    }
+                    allowed.push(relative);
+                }
+            }
+            for name in DOCUMENT_VALUES {
+                assert!(
+                    allowed.iter().any(|a| a.as_str() == name),
+                    "crates/doc/src/{name} no longer names a display crate: remove it from DOCUMENT_VALUES"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn form_draft_detection_reads_only_the_recovery_directory() {
+        let doc = Document::new("Recovery");
+        let draft = br#"{"test":"draft"}"#;
+        let recovery = write_recovery_container(&doc, Some(draft)).unwrap();
+        assert!(has_form_recovery_draft(&recovery).unwrap());
+        assert_eq!(read_recovery_container(&recovery).unwrap().1.as_deref(), Some(draft.as_slice()));
+        assert!(!has_form_recovery_draft(&write_design_container(&doc).unwrap()).unwrap());
+        assert!(!has_form_recovery_draft(doc.to_json().as_bytes()).unwrap());
     }
 
     #[test]
@@ -2015,7 +3465,14 @@ mod tests {
         let mut doc = Document::new("Native cache");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2036,7 +3493,7 @@ mod tests {
 
     #[test]
     fn model_cache_stores_repeated_parts_once_and_keeps_placed_copies() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let mut bodies = vec![part.clone(), part.clone()];
@@ -2067,7 +3524,7 @@ mod tests {
     /// same (sorted) order, the same numbers.
     #[test]
     fn the_model_cache_manifest_is_what_a_json_tree_writes() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let share = solidcraft_kernel::DisplayShare::new(part.clone());
         let t = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50.5, -0.25, 1e-7, 1.]];
@@ -2085,7 +3542,7 @@ mod tests {
     /// a part of its own and opens with the same records, which build the same body.
     #[test]
     fn an_import_kept_as_records_survives_saving_and_opening() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let body = solidcraft_kernel::RecordBody {
@@ -2110,14 +3567,15 @@ mod tests {
             left_out: Vec::new(),
             children: Vec::new(),
         }];
-        let records = Arc::new(solidcraft_kernel::ImportRecords { bodies: vec![body], tree, warnings: Vec::new(), system: "FreeCAD".into() });
+        let records = Arc::new(solidcraft_kernel::ImportRecords::new(vec![body], tree, Vec::new(), "FreeCAD".into()));
         let mut doc = Document::new("Records");
         let kind = FeatureKind::Import {
             file: "block.FCStd".into(),
             step: "".into(),
             components: Vec::new(),
             skip: Vec::new(),
-            records: Some(records.clone()),
+            records: Some(records.clone().into()),
+            body_index: None,
         };
         doc.add_feature(kind, None).unwrap();
         let volume = |doc: &Document| {
@@ -2146,15 +3604,26 @@ mod tests {
     /// it from that cache: the kernel bodies' own encoding keeps no names, the records do.
     #[test]
     fn model_cache_keeps_the_names_of_imported_colours() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let faces = vec![solidcraft_kernel::FacePaint { face: 0, color: [0., 0., 1.], opacity: 1., name: Some("Accent".into()) }];
-        let named =
-            part.with_color(Some([0.5, 0.5, 0.5])).with_paint(Some(solidcraft_kernel::Paint { opacity: 1., faces, name: Some("Body grey".into()) }));
+        let named = part.with_color(Some([0.5, 0.5, 0.5])).with_paint(Some(solidcraft_kernel::Paint {
+            opacity: 1.,
+            faces,
+            name: Some("Body grey".into()),
+            layer: None,
+        }));
         let step = solidcraft_kernel::step_export(&[&named], "named").unwrap();
         let mut doc = Document::new("Named colours");
         doc.add_feature(
-            FeatureKind::Import { file: "named.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "named.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2177,12 +3646,12 @@ mod tests {
 
     #[test]
     fn model_cache_keeps_mesh_bodies_with_the_rest_of_the_model() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let corners = [Vec3::ZERO, Vec3::new(10., 0., 0.), Vec3::new(0., 10., 0.), Vec3::new(0., 0., 10.)];
         let tetra = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
             .unwrap()
             .with_color(Some([0.25, 0.5, 0.75]))
-            .with_paint(Some(solidcraft_kernel::Paint { opacity: 0.5, faces: Vec::new(), name: None }));
+            .with_paint(Some(solidcraft_kernel::Paint { opacity: 0.5, faces: Vec::new(), name: None, layer: None }));
         let block = solidcraft_kernel::box_solid(Vec3::new(40., 0., 0.), Vec3::new(60., 20., 20.)).unwrap();
         let model = saved_model(vec![block, tetra.clone()]);
         let doc = document();
@@ -2234,15 +3703,208 @@ mod tests {
     #[test]
     fn a_model_cache_too_big_for_the_file_is_left_out_not_a_failed_save() {
         let doc = document();
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&native_geometry()), None, 70_000, None).unwrap();
+        let bytes =
+            write_container(&doc, DesignCompression::Fast, None, Some(&native_geometry()), None, 70_000, ContainerContents::Design, None).unwrap();
         assert!(!parts(&bytes).contains_key("cache/model.json") && !parts(&bytes).contains_key("cache/bodies.bin"));
         assert!(!DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache(), "the omitted cache is observable without decoding");
         assert!(read_design_geometry(&bytes).is_none());
         assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
         // With room for it, the same model is kept.
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&native_geometry()), None, crate::MAX_DESIGN_BYTES, None).unwrap();
+        let bytes = write_container(
+            &doc,
+            DesignCompression::Fast,
+            None,
+            Some(&native_geometry()),
+            None,
+            crate::MAX_DESIGN_BYTES,
+            ContainerContents::Design,
+            None,
+        )
+        .unwrap();
         assert!(read_design_geometry(&bytes).is_some());
         assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
+    }
+
+    #[test]
+    fn optional_caches_keep_a_compressible_design_within_the_expanded_open_limit() {
+        let mut doc = Document::new("Compressible imports");
+        for pad in ["a", "b"] {
+            doc.add_feature(
+                FeatureKind::Import {
+                    file: format!("{pad}.step"),
+                    step: pad.repeat(2 << 20).into(),
+                    components: Vec::new(),
+                    skip: Vec::new(),
+                    records: None,
+                    body_index: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let required = write_design_container_with_cache(&doc, DesignCompression::Fast, None, None).unwrap();
+        let expanded: usize = parts(&required).values().map(Vec::len).sum();
+        // Both imports fit individually. Together the required entries leave at most one
+        // byte for optional parts, despite plenty of space in the compressed file.
+        crate::limits::test_cap::set(Some(expanded.div_ceil(2)));
+        let preview = DesignPreview { meshes: vec![mesh()] };
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, Some(&preview), Some(&native_geometry())).unwrap();
+        let reopened = crate::read_design(&bytes);
+        assert!(!DesignContainerReader::from_written_bytes(&bytes).unwrap().exceeds_expanded_open_limit());
+
+        // Lower the cap just enough that only the sum of the required entries exceeds it.
+        crate::limits::test_cap::set(Some((expanded - 1) / 2));
+        assert!(bytes.len() < max_design());
+        assert!(DesignContainerReader::new(Cursor::new(&bytes)).is_err());
+        assert!(DesignContainerReader::from_written_bytes(&bytes).unwrap().exceeds_expanded_open_limit());
+        crate::limits::test_cap::set(None);
+        assert_eq!(reopened.unwrap().to_json(), doc.to_json());
+        assert_eq!(bytes, required);
+    }
+
+    /// When an imported body fails round-trip encoding or decoding, the refusal specifically identifies
+    /// the failing body and feature rather than misdiagnosing the refusal as file size budget (#21610).
+    #[test]
+    fn unencodable_body_refusal_identifies_body_and_feature_name() -> Result<()> {
+        use solidcraft_kernel::api::record::Vec3;
+        let broken = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.))?.with_paint(Some(solidcraft_kernel::Paint {
+            opacity: 1.0,
+            faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
+            name: None,
+            layer: None,
+        }));
+        let mut model = saved_model(vec![broken]);
+        model.records["model_bodies"][0]["name"] = json!("CoolingFin");
+        let doc_json = json!({
+            "features": [{"id": 1, "name": "GPU Cooler Import"}]
+        });
+        let doc_bytes = serde_json::to_vec(&doc_json).map_err(invalid)?;
+        let err = native_cache::encode_model(&model, &doc_bytes, usize::MAX).err().ok_or_else(|| invalid("expected encode error"))?;
+        assert!(
+            err.to_string().contains("body 'CoolingFin' in feature 'GPU Cooler Import' could not be stored exactly"),
+            "unexpected error message: {err}"
+        );
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("refusal reason was captured"))?;
+        assert!(refusal.contains("body 'CoolingFin' in feature 'GPU Cooler Import' could not be stored exactly"), "unexpected refusal: {refusal}");
+        assert!(!refusal.contains("design file budget"), "must not blame budget: {refusal}");
+
+        let mut doc = document();
+        doc.features[0].id = 1;
+        doc.features[0].name = "GPU Cooler Import".into();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model))?;
+        assert!(!DesignContainerReader::new(Cursor::new(&bytes))?.has_model_cache());
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("refusal captured after write_design_container"))?;
+        assert!(refusal.contains("CoolingFin") && refusal.contains("GPU Cooler Import"), "write_design_container captured refusal: {refusal}");
+        Ok(())
+    }
+
+    /// A box the cache cannot store exactly (a paint on a face it does not have).
+    fn unencodable_box() -> solidcraft_kernel::Body {
+        solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 10., 10.))
+            .unwrap()
+            .with_paint(Some(solidcraft_kernel::Paint {
+                opacity: 1.0,
+                faces: vec![solidcraft_kernel::FacePaint { face: usize::MAX, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None }],
+                name: None,
+                layer: None,
+            }))
+    }
+
+    /// A model of one feature per entry of `held`, whose state holds the first `held[i]` bodies:
+    /// body `k` is made by feature `k + 1` (named `Body{k}`).
+    fn held_timeline_model(bodies: Vec<solidcraft_kernel::Body>, held: &[usize]) -> solidcraft_doc::SavedModel {
+        let mut model = saved_model(bodies);
+        for k in 0..held.iter().copied().max().unwrap_or(0) {
+            model.records["model_bodies"][k]["feature"] = json!(k + 1);
+        }
+        let state = |n: usize| {
+            json!({
+                "bodies": [[0, n]], "sketches": [], "body_counter": 7, "sheets": [], "construct": [], "threads": [],
+                "sketch_key_set": 0, "blend_edges": {}, "fitted": {}, "tapered": {}, "named_faces": [],
+            })
+        };
+        model.records["states"] = json!(held.iter().map(|n| state(*n)).collect::<Vec<_>>());
+        model.records["features"] = json!(
+            (0..held.len())
+                .map(|i| json!({"id": i + 1, "fingerprint": "0000000000000000", "ms": 0.0, "skipped": false, "state": i}))
+                .collect::<Vec<_>>()
+        );
+        model
+    }
+
+    /// #21610: one body that fails the round-trip does not cost the whole cache. The states that
+    /// hold it are left out (a state lists all of its bodies), the others are kept and read back,
+    /// and the note names the body, its feature and why, never the design file budget.
+    #[test]
+    fn a_body_that_fails_the_round_trip_leaves_out_only_the_states_holding_it() -> Result<()> {
+        let healthy =
+            || solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.));
+        // Feature 1 makes a healthy body, feature 2 a body that cannot be stored, feature 3 merges
+        // it away: the final state is healthy, the state of feature 2 is not.
+        let mut model = held_timeline_model(vec![healthy()?, unencodable_box()], &[1, 2, 1]);
+        model.records["model_bodies"][1]["name"] = json!("CoolingFin");
+        let metadata =
+            serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}, {"id": 3, "name": "Merge"}]}))
+                .map_err(invalid)?;
+        take_last_cache_refusal();
+        take_last_cache_partial();
+        let (manifest, _) = native_cache::encode_model(&model, &metadata, usize::MAX)?;
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        let features = manifest["model"]["features"].as_array().ok_or_else(|| invalid("features"))?;
+        let kept: Vec<bool> = features.iter().map(|f| f.get("state").is_some()).collect();
+        assert_eq!(kept, [true, false, true], "only the feature whose state holds the failing body is left out");
+        assert_eq!(manifest["bodies"].as_array().map(Vec::len), Some(1), "the failing body is not stored");
+        let note = take_last_cache_partial().ok_or_else(|| invalid("a note of what was left out"))?;
+        assert!(note.contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{note}");
+        assert!(note.contains("1 feature left without a cached state"), "{note}");
+        assert!(!note.contains("design file budget"), "{note}");
+        assert!(take_last_cache_refusal().is_none(), "a partial cache is not a refusal");
+
+        // Written to a file and read back: the cache is there and sound, the final state is the
+        // healthy one, and the body that failed is not in it.
+        let mut doc = document();
+        assert_eq!(doc.features.len(), 3);
+        for ((feature, id), name) in doc.features.iter_mut().zip(1..).zip(["Base", "Fin Import", "Merge"]) {
+            feature.id = id;
+            feature.name = name.into();
+        }
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model))?;
+        assert!(DesignContainerReader::new(Cursor::new(&bytes))?.has_model_cache());
+        let back = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("the partial cache reads back"))?;
+        assert_eq!(back.bodies.len(), 1);
+        assert_eq!(back.final_state()?.bodies.len(), 1);
+        assert!(take_last_cache_partial().is_some());
+        Ok(())
+    }
+
+    /// When the final state holds the body that fails, nothing sound is left to keep: no cache,
+    /// and the refusal names the body and the reason, not the design file budget (#21610).
+    #[test]
+    fn a_failing_body_in_the_final_state_still_refuses_the_cache_naming_it() -> Result<()> {
+        let healthy =
+            solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10., 20., 30.))?;
+        let mut model = held_timeline_model(vec![healthy, unencodable_box()], &[1, 2]);
+        model.records["model_bodies"][1]["name"] = json!("CoolingFin");
+        let metadata = serde_json::to_vec(&json!({"features": [{"id": 1, "name": "Base"}, {"id": 2, "name": "Fin Import"}]})).map_err(invalid)?;
+        take_last_cache_partial();
+        let err = native_cache::encode_model(&model, &metadata, usize::MAX).err().ok_or_else(|| invalid("expected a refusal"))?;
+        assert!(err.to_string().contains("body 'CoolingFin' in feature 'Fin Import' could not be stored exactly"), "{err}");
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("a refusal reason"))?;
+        assert!(refusal.contains("CoolingFin") && refusal.contains("Fin Import") && !refusal.contains("design file budget"), "{refusal}");
+        assert!(take_last_cache_partial().is_none());
+        Ok(())
+    }
+
+    /// A model that is too big for the file is still refused for its size, and says so, not as a
+    /// body that could not be stored.
+    #[test]
+    fn a_real_size_overflow_is_still_reported_as_one() -> Result<()> {
+        let model = native_geometry();
+        take_last_cache_refusal();
+        assert!(native_cache::encode_model(&model, b"{}", 16).is_err());
+        let refusal = take_last_cache_refusal().ok_or_else(|| invalid("a size refusal"))?;
+        assert!(refusal.contains("room in the file") && !refusal.contains("could not be stored exactly"), "{refusal}");
+        Ok(())
     }
 
     /// #20724: the cap on the cache's manifest follows the design file limit (an eighth of it, the
@@ -2259,13 +3921,13 @@ mod tests {
         let doc = document();
         // At the default limit: left out, as before.
         assert!(native_cache::encode_model(&model, b"{}", usize::MAX).is_err());
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, 2 << 30, None).unwrap();
+        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, 2 << 30, ContainerContents::Design, None).unwrap();
         assert!(!DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
         // With a limit that allows it: kept, and read back from the cache.
         crate::limits::test_cap::set(Some(1 << 30));
         let (manifest, _) = native_cache::encode_model(&model, b"{}", usize::MAX).unwrap();
         assert!(manifest.len() > 32 << 20, "{} bytes is not past the default cap", manifest.len());
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, 2 << 30, None).unwrap();
+        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, 2 << 30, ContainerContents::Design, None).unwrap();
         assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
         // Read back under the larger cap. The 40 MiB body name is only padding for the manifest, so
         // the check is that the cache reads, not a model built from that name.
@@ -2314,11 +3976,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
+        use solidcraft_kernel::api::record::Vec3;
+        use solidcraft_kernel::{DisplayShare, FacePaint, Paint};
+
+        let base = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
+        let share = DisplayShare::new(base.clone());
+        let shared_placed = base.clone().with_display_share(&share, solidcraft_doc::IDENTITY);
+        let colored = base.clone().with_color(Some([0.2, 0.4, 0.6]));
+        let painted = base.clone().with_paint(Some(Paint {
+            opacity: 0.5,
+            faces: vec![FacePaint { face: 0, color: [1.0, 0.0, 0.0], opacity: 0.8, name: None }],
+            name: None,
+            layer: None,
+        }));
+        // Clearing face paint keeps inherited `regularization_protected = true`, so this body
+        // shares `base`'s record and has `color == None, paint == None` yet encodes differently.
+        let protected = painted.clone().with_paint(None);
+
+        let model =
+            saved_model(vec![base.clone(), base.clone(), base.clone(), base.clone(), base.clone(), shared_placed, colored, painted, protected]);
+
+        let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+        let (manifest_bytes, payload_bytes) = native_cache::encode_model(&model, b"{}", usize::MAX)?;
+        let encoded_unique = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before;
+        assert_eq!(encoded_unique, 4, "9 bodies + 1 share with 4 distinct encodings must encode only 4 times");
+
+        let manifest: Value = serde_json::from_slice(&manifest_bytes).map_err(invalid)?;
+        assert_eq!(manifest["slices"].as_array().map(Vec::len), Some(4));
+        let body_entries = manifest["bodies"].as_array().ok_or_else(|| invalid("bodies"))?;
+        assert_eq!(body_entries.len(), 9);
+        for entry in &body_entries[..6] {
+            assert_eq!(entry[0], json!(0), "identical body copies must map to slice 0");
+        }
+        assert_eq!(manifest["shares"], json!([0]), "display share of base must reuse slice 0");
+        assert_ne!(body_entries[6][0], json!(0), "colored body must keep its own slice");
+        assert_ne!(body_entries[7][0], json!(0), "painted body must keep its own slice");
+        assert_ne!(body_entries[8][0], json!(0), "boundary-protected body must not collapse into base's slice");
+        assert!(!payload_bytes.is_empty());
+
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&model))?;
+        let round_tripped = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        assert_eq!(round_tripped.bodies.len(), 9);
+        assert_eq!(round_tripped.bodies[0].color(), None);
+        assert!(round_tripped.bodies[5].display_share().is_some());
+        assert_eq!(round_tripped.bodies[6].color(), Some([0.2, 0.4, 0.6]));
+        assert_eq!(round_tripped.bodies[7].paint().map(|p| p.faces.len()), Some(1));
+        assert_eq!(round_tripped.bodies[8].paint(), None);
+        Ok(())
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn opening_adopts_the_model_with_a_large_point_clouds_properties() {
-        use solidcore_record::Vec3;
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, On, PointCloud, Points};
+        use solidcraft_kernel::api::record::Vec3;
 
         let mut doc = Document::new("With a scan");
         doc.add_feature(FeatureKind::MeshImport { file: "reference.obj".into(), meshes: vec![mesh()] }, None).unwrap();
@@ -2336,6 +4050,7 @@ mod tests {
             colors: Colors::default(),
             source_points: count as u64,
             units: "mm".into(),
+            up: Default::default(),
             transform: solidcraft_doc::IDENTITY,
             point_size: 2.0,
             color_by: ColorBy::File,
@@ -2379,7 +4094,13 @@ mod tests {
     /// document evaluated it.
     fn timeline_model() -> solidcraft_doc::SavedModel {
         let bodies: Vec<_> = (0..40)
-            .map(|i| solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10. + f64::from(i), 20., 30.)).unwrap())
+            .map(|i| {
+                solidcraft_kernel::box_solid(
+                    solidcraft_kernel::api::record::Vec3::ZERO,
+                    solidcraft_kernel::api::record::Vec3::new(10. + f64::from(i), 20., 30.),
+                )
+                .unwrap()
+            })
             .collect();
         let records: Vec<Value> = (0..40)
             .map(|i| json!({"name": format!("Body{i}"), "feature": 1 + i / 8, "component": 0, "key": "0000000000000001", "names": 0, "body": i}))
@@ -2514,6 +4235,68 @@ mod tests {
         assert!(all > space);
         let (manifest, _) = native_cache::encode_model(&model, document, space).unwrap();
         assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), vec![false, false, false, true]);
+    }
+
+    /// #18815: the design file budget is checked against the Deflate-compressed cache size, while
+    /// still enforcing the reader's unpacked expanded-package budget so opening never fails with
+    /// `expanded package too large`.
+    #[test]
+    fn model_cache_budget_uses_compressed_size_while_enforcing_expanded_limit() {
+        // Part 1: multi-state B-rep cache whose uncompressed size exceeds `file_space`, while its
+        // Deflate-compressed size fits cleanly within `file_space` and unpacked fits `expanded_space`.
+        let model = timeline_model();
+        let doc_bytes = b"{}";
+        let (full_manifest, full_payload) = native_cache::encode_model(&model, doc_bytes, usize::MAX).unwrap();
+        let raw = full_manifest.len() + full_payload.len();
+        let [manifest_entry, payload_entry] = native_cache::ENTRIES;
+        let compressed =
+            native_cache::deflated_len(&full_manifest, manifest_entry).unwrap() + native_cache::deflated_len(&full_payload, payload_entry).unwrap();
+        assert!(compressed * 2 < raw, "B-rep cache compresses significantly: {compressed} vs {raw}");
+
+        let file_space = compressed + (raw - compressed) / 2;
+        assert!(compressed < file_space && file_space < raw);
+        let (kept_manifest, kept_payload) = native_cache::encode_model_with_budget(&model, doc_bytes, file_space, raw).unwrap();
+        assert_eq!(kept_manifest.len() + kept_payload.len(), raw, "all states fit once compressed");
+        assert_eq!(kept_states(&serde_json::from_slice::<Value>(&kept_manifest).unwrap()["model"]), vec![true; 4]);
+
+        // When even the compressed final state exceeds `file_space`, it is dropped with a clear refusal.
+        take_last_cache_refusal();
+        assert!(native_cache::encode_model_with_budget(&model, doc_bytes, 1, raw).is_err());
+        let refusal = take_last_cache_refusal().expect("compressed-size refusal recorded");
+        assert!(refusal.contains("compressed"), "{refusal}");
+
+        // When the unpacked size exceeds `expanded_space`, the reader's unpacked limit still wins.
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        let (last_only, _, _) = model.thinned(&pieces, 16 * BODY + BODY / 2).unwrap();
+        let (one_manifest, one_payload) = native_cache::encode_model(&last_only, doc_bytes, usize::MAX).unwrap();
+        let one_raw = one_manifest.len() + one_payload.len();
+        take_last_cache_refusal();
+        assert!(native_cache::encode_model_with_budget(&model, doc_bytes, raw, one_raw - 1).is_err());
+        let refusal = take_last_cache_refusal().expect("unpacked-size refusal recorded");
+        assert!(refusal.contains("unpacked"), "{refusal}");
+
+        // Part 2: end-to-end `write_container` keeps a compressible cache whose raw bytes exceed
+        // the remaining file budget (`file_space`), and `read_design_with_model` reads it back.
+        let doc = document();
+        let mut compressible = native_geometry();
+        compressible.records["model_bodies"][0]["name"] = json!("x".repeat(2 << 20));
+        // `file_space` deducts ~1 MiB + directory overhead (~66 KiB), leaving ~384 KiB of compressed
+        // budget for a 1.5 MiB container budget — far below the ~2 MiB raw cache, well above its
+        // ~10 KiB compressed size.
+        let budget = 1_500_000;
+        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, budget, ContainerContents::Design, None).unwrap();
+        assert!(bytes.len() <= budget, "written container ({} bytes) fits within budget ({budget})", bytes.len());
+        assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
+        let (opened, cached) = read_design_with_model(&bytes).unwrap();
+        assert_eq!(opened.to_json(), doc.to_json());
+        assert!(cached.is_some(), "reader accepts the compressed cache cleanly");
+
+        // Truly over budget even compressed: omitted with a clear refusal reason.
+        take_last_cache_refusal();
+        let dropped =
+            write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, 70_000, ContainerContents::Design, None).unwrap();
+        assert!(!DesignContainerReader::new(Cursor::new(&dropped)).unwrap().has_model_cache());
+        assert!(take_last_cache_refusal().is_some());
     }
 
     #[test]
@@ -2727,6 +4510,19 @@ mod tests {
             let bytes = with(&[("evaluation", changed)]);
             assert!(read_design_geometry(&bytes).is_none(), "{changed}");
             assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+            // Opening reads it as stale: its bodies may be shown while the design is evaluated,
+            // never taken as the model.
+            let mut reader = DesignContainerReader::new(Cursor::new(&bytes)).unwrap();
+            let (stale, standing) = reader.cache_before_document().expect("a stale cache is read for showing");
+            assert_eq!(standing, CacheStanding::Stale, "{changed}");
+            assert_eq!(stale.bodies[0].face_count(), geometry.bodies[0].face_count());
+            assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry_before_document().is_none());
+        }
+        assert_eq!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().map(|(_, s)| s), Some(CacheStanding::Current));
+        // Another format, producer, kernel or document is not shown either.
+        for (key, value) in [("format", "solidcraft-model-cache/9"), ("producer", "other"), ("kernel", "smlib"), ("document", "0")] {
+            let bytes = with(&[("evaluation", other_source.as_str()), (key, value)]);
+            assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().is_none(), "{key}");
         }
         // An older build's cache (no evaluation source recorded) is evaluated again.
         let mut entries = original.clone();
@@ -2736,7 +4532,7 @@ mod tests {
         assert!(read_design_geometry(&package(&entries)).is_none());
         // The kernel that computed it is recorded, and a model the C++ kernel computed (an earlier
         // build's) is evaluated again (a cache without one is a miss too).
-        assert_eq!(written(&original)["kernel"], json!(native_cache::KERNEL));
+        assert_eq!(written(&original)["kernel"], json!(solidcraft_kernel::active_backend()));
         let bytes = with(&[("kernel", "smlib")]);
         assert!(read_design_geometry(&bytes).is_none(), "the C++ kernel's cache");
         assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
@@ -2745,6 +4541,38 @@ mod tests {
         manifest.as_object_mut().unwrap().remove("kernel");
         entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
         assert!(read_design_geometry(&package(&entries)).is_none());
+    }
+
+    #[test]
+    fn model_and_import_caches_distinguish_geometry_kernels() {
+        let doc = document();
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
+        let mut entries = parts(&bytes);
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        let active = solidcraft_kernel::active_backend();
+        assert_eq!(manifest["kernel"], json!(active));
+        assert!(read_design_geometry(&bytes).is_some());
+
+        let legacy_identity = json!([manifest["format"], manifest["producer"], manifest["app"], manifest["build"]]);
+        assert_eq!(native_cache::identity_for_kernel("solidcore"), legacy_identity);
+        let mut occt_identity = legacy_identity;
+        occt_identity.as_array_mut().unwrap().push(json!("occt"));
+        assert_eq!(native_cache::identity_for_kernel("occt"), occt_identity);
+        assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
+
+        let other = if active == "solidcore" { "occt" } else { "solidcore" };
+        manifest["kernel"] = json!(other);
+        for evaluation in [manifest["evaluation"].clone(), json!("other-evaluation")] {
+            manifest["evaluation"] = evaluation;
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let bytes = package(&entries);
+            assert!(read_design_geometry(&bytes).is_none());
+            assert!(
+                DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().is_none(),
+                "another backend must not even appear as stale geometry"
+            );
+            assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+        }
     }
 
     #[test]
@@ -2846,6 +4674,28 @@ mod tests {
         }
     }
 
+    /// A design this build would not open again is refused by the writers a save uses, with the
+    /// reason, instead of written to a file that cannot be reopened; a report still keeps it.
+    #[test]
+    fn a_design_that_would_not_reopen_is_not_written() {
+        // The payloads (images among them) need a container; a plain design is also a .json one.
+        let (mut payloads, mut plain) = (document(), Document::new("Plain"));
+        assert!(write_design_container(&payloads).is_ok() && crate::write_design(&plain).is_ok());
+        let far = solidcraft_doc::NamedView {
+            name: "Far".into(),
+            target: solidcraft_kernel::api::record::Vec3::new(1e12, 0.0, 0.0),
+            distance: 1.0,
+            ..Default::default()
+        };
+        payloads.named_views.push(far.clone());
+        plain.named_views.push(far);
+        for error in [write_design_container(&payloads).unwrap_err(), crate::write_design(&plain).unwrap_err()] {
+            assert!(error.to_string().contains("would not open again"), "{error}");
+        }
+        let kept = write_design_container_as_is(&payloads).unwrap();
+        assert!(crate::read_design(&kept).is_err());
+    }
+
     fn document() -> Document {
         let mut doc = Document::new("Payloads");
         for _ in 0..2 {
@@ -2856,6 +4706,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -3004,7 +4855,7 @@ mod tests {
     /// Records this build wrote read whole.
     #[test]
     fn a_newer_builds_records_this_build_cannot_read_cost_only_their_import() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let part = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
         let brep = solidcraft_kernel::brep_record(&part).unwrap();
         let face_origin = (0..brep.faces.len() as u64).collect();
@@ -3022,11 +4873,16 @@ mod tests {
             copy_of: None,
             mesh: None,
         };
-        let records =
-            Arc::new(solidcraft_kernel::ImportRecords { bodies: vec![body], tree: Vec::new(), warnings: Vec::new(), system: String::new() });
+        let records = Arc::new(solidcraft_kernel::ImportRecords::new(vec![body], Vec::new(), Vec::new(), String::new()));
         let mut doc = document();
-        let kind =
-            FeatureKind::Import { file: "block.FCStd".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: Some(records) };
+        let kind = FeatureKind::Import {
+            file: "block.FCStd".into(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: Some(records.into()),
+            body_index: None,
+        };
         doc.add_feature(kind, Some("Imported block")).unwrap();
         let entries = parts(&write_design_container(&doc).unwrap());
         let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
@@ -3090,7 +4946,8 @@ mod tests {
             let records = Arc::new(tiny_records(count, ""));
             let mut doc = Document::new("Records");
             doc.add_feature(records_import(&records), Some("Many bodies")).unwrap();
-            let mut entries = parts(&write_design_container(&doc).unwrap());
+            // Written as it is: past the bound this design does not open again, so a save refuses it.
+            let mut entries = parts(&write_design_container_as_is(&doc).unwrap());
             if newer {
                 mark_newer(&mut entries);
             }
@@ -3137,12 +4994,19 @@ mod tests {
             copy_of: None,
             sheet: false,
         };
-        solidcraft_kernel::ImportRecords { bodies: vec![tiny; count], tree: Vec::new(), warnings: Vec::new(), system: system.into() }
+        solidcraft_kernel::ImportRecords::new(vec![tiny; count], Vec::new(), Vec::new(), system.into())
     }
 
     /// An import kept as these records.
     fn records_import(records: &Arc<solidcraft_kernel::ImportRecords>) -> FeatureKind {
-        FeatureKind::Import { file: "many.FCStd".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: Some(records.clone()) }
+        FeatureKind::Import {
+            file: "many.FCStd".into(),
+            step: "".into(),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: Some(records.clone().into()),
+            body_index: None,
+        }
     }
 
     /// The parts of a design made a newer build's, by a container format this build does not know.
@@ -3152,7 +5016,10 @@ mod tests {
 
     /// The records of each import of a design, by feature.
     fn read_records(doc: &Document) -> Vec<Option<&Arc<solidcraft_kernel::ImportRecords>>> {
-        doc.features.iter().map(|f| if let FeatureKind::Import { records, .. } = &f.kind { records.as_ref() } else { None }).collect()
+        doc.features
+            .iter()
+            .map(|f| if let FeatureKind::Import { records, .. } = &f.kind { records.as_ref().map(|r| r.as_arc()) } else { None })
+            .collect()
     }
 
     /// Imports with the same records name one records part, since parts are named by their
@@ -3355,11 +5222,12 @@ mod tests {
             id: 7,
             name: "Scan".into(),
             file: "scan.ply".into(),
-            origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+            origin: solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0),
             points: Points::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into()),
             colors: Colors::default(),
             source_points: 3,
             units: "mm".into(),
+            up: Default::default(),
             transform: solidcraft_doc::IDENTITY,
             point_size: 2.0,
             color_by: ColorBy::File,
@@ -3448,8 +5316,9 @@ mod tests {
     fn portable_thumbnail_is_keyed_bounded_and_does_not_read_sources() {
         // IO validates an opaque PNG header/hash; UI tests exercise real PNG decoding.
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend(240u32.to_be_bytes());
-        png.extend(150u32.to_be_bytes());
+        for side in crate::THUMBNAIL_SIZE {
+            png.extend((side as u32).to_be_bytes());
+        }
         let mut doc = Document::from_json(&document().to_json()).unwrap();
         if let FeatureKind::Import { step, .. } = &mut doc.features[0].kind {
             *step = "source data".repeat(250_000).into();
@@ -3461,7 +5330,7 @@ mod tests {
         assert!(count.get() < 256 * 1024);
         assert_eq!(reader.read_document().unwrap(), doc);
         let original = parts(&bytes);
-        for field in ["format", "app", "document", "payload"] {
+        for field in ["format", "document", "payload"] {
             let mut entries = original.clone();
             let mut key: Value = serde_json::from_slice(&entries["cache/thumbnail.json"]).unwrap();
             key[field] = json!("mismatch");
@@ -3470,6 +5339,12 @@ mod tests {
             assert!(read_design_thumbnail(&changed).is_none());
             assert_eq!(crate::read_design(&changed).unwrap(), doc);
         }
+        // A picture another version saved is still the design's picture: an update hides none.
+        let mut entries = original.clone();
+        let mut key: Value = serde_json::from_slice(&entries["cache/thumbnail.json"]).unwrap();
+        key["app"] = json!("0.0.1");
+        entries.insert("cache/thumbnail.json".into(), serde_json::to_vec(&key).unwrap());
+        assert_eq!(read_design_thumbnail(&package(&entries)), Some(png.clone()));
         let mut entries = original.clone();
         let source = entries.keys().find(|k| k.ends_with(".step")).unwrap().clone();
         entries.insert(source, b"corrupt source".to_vec());
@@ -3662,6 +5537,55 @@ mod tests {
     }
 
     #[test]
+    fn generator_metadata_round_trips_without_a_newer_file_warning() {
+        let original = Document::new("Generated");
+        let mut entries = parts(&write_design_container(&original).unwrap());
+        for generator in [json!("ExampleTool 1.2.3"), json!({"name": "ExampleTool", "version": "1.2.3", "source": {"id": 7, "tags": ["example"]}})] {
+            let header = json!({"format": VERSION, "generator": generator});
+            entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+            let mut opened = crate::read_design(&package(&entries)).unwrap();
+            assert!(opened.newer_file.is_none());
+            assert_eq!(opened.container_generator.as_ref(), Some(&generator));
+            opened.name = "Renamed".into();
+            let resaved = parts(&write_design_container(&opened).unwrap());
+            assert_eq!(serde_json::from_slice::<Value>(&resaved["container.json"]).unwrap(), header);
+            let document: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
+            assert!(document.get("generator").is_none());
+            assert!(document.get("container_generator").is_none());
+            let reopened = crate::read_design(&package(&resaved)).unwrap();
+            assert_eq!(reopened, opened);
+        }
+    }
+
+    #[test]
+    fn generator_does_not_hide_unknown_container_fields_or_versions() {
+        let mut entries = parts(&write_design_container(&Document::new("Generated")).unwrap());
+        for header in [
+            json!({"format": VERSION, "generator": {"name": "ExampleTool"}, "future": {"value": 42}}),
+            json!({"format": VERSION, "generator": "ExampleTool"}),
+            json!({"format": "solidcraft-container/999", "generator": "ExampleTool"}),
+            json!({"format": VERSION, "generator": 42}),
+        ] {
+            entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+            entries.insert("extra/note.txt".into(), b"keep me".to_vec());
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert!(opened.newer_file.is_some());
+            let resaved = parts(&write_design_container(&opened).unwrap());
+            assert_eq!(serde_json::from_slice::<Value>(&resaved["container.json"]).unwrap(), header);
+            assert_eq!(resaved["extra/note.txt"], b"keep me");
+        }
+    }
+
+    #[test]
+    fn invalid_or_oversized_generator_cannot_be_written() {
+        let mut doc = Document::new("Generated");
+        doc.container_generator = Some(json!(42));
+        assert!(write_design_container(&doc).is_err());
+        doc.container_generator = Some(json!("x".repeat(4096)));
+        assert!(write_design_container(&doc).is_err());
+    }
+
+    #[test]
     fn hostile_archive_paths_versions_and_truncations_are_errors() {
         let bytes = write_design_container(&document()).unwrap();
         let mut entries = parts(&bytes);
@@ -3722,7 +5646,7 @@ mod tests {
     /// A valid STEP cube, padded with a comment to `length` bytes. `noisy` padding barely
     /// compresses; otherwise it is repetitive like the text of a real large export.
     fn padded_step(length: usize, noisy: bool) -> String {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let cube = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let step = solidcraft_kernel::step_export(&[&cube], "padded").unwrap();
         let (head, tail) = step.split_at(step.find("DATA;").unwrap() + 5);
@@ -3870,7 +5794,10 @@ mod tests {
                 legacy.start_file(name, zip::write::SimpleFileOptions::default().compression_method(method)).unwrap();
                 legacy.write_all(&data).unwrap();
             }
-            assert_eq!(crate::read_design(&legacy.finish().unwrap().into_inner()).unwrap(), doc);
+            // Its features keep the order of the pieces they split bodies into (#21552).
+            let mut upgraded = doc.clone();
+            upgraded.features.iter_mut().for_each(|f| f.least_face_piece_order = true);
+            assert_eq!(crate::read_design(&legacy.finish().unwrap().into_inner()).unwrap(), upgraded);
         }
     }
 
@@ -3906,7 +5833,14 @@ mod tests {
         let mut doc = Document::new("Bomb");
         let step = format!("ISO-10303-21;{}", " ".repeat(64 << 20));
         doc.add_feature(
-            FeatureKind::Import { file: "bomb.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "bomb.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3980,6 +5914,26 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn saved_sections_round_trip_and_an_old_design_has_none() {
+        use solidcraft_kernel::api::record::Vec3;
+        let mut doc = Document::new("Sections");
+        assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
+        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false };
+        doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
+        doc.saved_sections.push(solidcraft_doc::SavedSection {
+            name: "Hidden".into(),
+            planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
+            hatch: false,
+        });
+        let back = crate::read_design(&crate::write_design(&doc).unwrap()).unwrap();
+        assert_eq!(back.saved_sections, doc.saved_sections);
+        assert_eq!(crate::read_design(&write_design_container(&doc).unwrap()).unwrap().saved_sections, doc.saved_sections);
+        // A design written before sections could be saved opens with none.
+        let old = Document::new("Old");
+        assert!(crate::read_design(&crate::write_design(&old).unwrap()).unwrap().saved_sections.is_empty());
     }
 
     #[test]
@@ -4095,7 +6049,7 @@ mod tests {
         for _ in 0..8 {
             hdr.extend_from_slice(&[128, 64, 32, 129]);
         }
-        let texture = include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let texture = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let provenance = TextureProvenance {
             author: "Original SolidCraft test".into(),
             source: "original bundled diagnostic".into(),
@@ -4133,7 +6087,7 @@ mod tests {
             render_surface::{EmbeddedSurfaceKind, EmbeddedSurfaceSource, RenderBodyTarget, SavedSurface, SurfaceSource},
             render_texture_resources::{TextureProvenance, TextureResource},
         };
-        let source = include_bytes!("../../../assets/render/starter/materials/exports/SURF-027/base_color.png").to_vec();
+        let source = solidcraft_doc::SURF_027_BASE_COLOR.to_vec();
         let resource = TextureResource::new(
             source.clone(),
             TextureProvenance {
@@ -4263,7 +6217,7 @@ mod tests {
     #[test]
     #[ignore = "manual IO performance measurement"]
     fn benchmark_step_storage() {
-        use solidcore_record::Vec3;
+        use solidcraft_kernel::api::record::Vec3;
         let bodies: Vec<_> = (0..512)
             .map(|i| {
                 let corner = Vec3::new((i % 32) as f64 * 12.0, (i / 32) as f64 * 12.0, 0.0);
@@ -4273,7 +6227,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&bodies.iter().collect::<Vec<_>>(), "SolidCraft storage benchmark").unwrap();
         let mut doc = Document::new("Generated STEP benchmark");
         doc.add_feature(
-            FeatureKind::Import { file: "generated.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "generated.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -4329,5 +6290,44 @@ mod tests {
             times.sort_by(f64::total_cmp);
         }
         eprintln!("{label}: median atomic-save ms json={:.3} container={:.3}", saves[0][4], saves[1][4]);
+    }
+
+    /// Issue #21257: reading a current-version `.sc` container never builds a whole-document
+    /// `serde_json::Value` tree in `read_document_within` or `format::read`, even when
+    /// `document.json` holds a large unknown array of tiny objects and blob-backed features.
+    #[test]
+    fn container_with_large_unknown_json_field_opens_directly_and_round_trips() {
+        let doc = document();
+        let bytes = write_design_container(&doc).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).unwrap();
+            entries.insert(file.name().unwrap().into_owned(), buf);
+        }
+        let orig = String::from_utf8(entries.get("document.json").unwrap().clone()).unwrap();
+        let close = orig.rfind('}').unwrap();
+        let mut padded = String::with_capacity(orig.len() + 450_000);
+        padded.push_str(&orig[..close]);
+        padded.push_str(r#","crafted_padding":["#);
+        for i in 0..50_000 {
+            if i > 0 {
+                padded.push(',');
+            }
+            padded.push_str(r#"{"a":0}"#);
+        }
+        padded.push_str("]}");
+        entries.insert("document.json".into(), padded.into_bytes());
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in &entries {
+            writer.start_file(name.as_str(), zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        let modified = writer.finish().unwrap().into_inner();
+        let restored = crate::read_design(&modified).unwrap();
+        assert_eq!(restored.to_json(), doc.to_json());
     }
 }

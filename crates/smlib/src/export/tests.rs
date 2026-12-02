@@ -359,7 +359,10 @@ mod native_tests {
         let mut pts: Vec<[f64; 2]> = Vec::new();
         for (pc, &(e, forward)) in curves.first().map(Vec::as_slice).unwrap_or(&[]).iter().zip(outer) {
             let [a, z] = edges.get(e as usize).unwrap().interval;
-            let mut run: Vec<[f64; 2]> = (0..=32).filter_map(|i| point2(pc, a + (z - a) * f64::from(i) / 32.0)).collect();
+            let Some([lo, hi]) = pc.interval() else { continue };
+            let mut run: Vec<[f64; 2]> = (0..=32)
+                .filter_map(|i| solidcore_ops::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
+                .collect();
             if !forward {
                 run.reverse();
             }
@@ -600,7 +603,8 @@ mod mapped_tests {
             points: vec![[0.0, 0.0, 0.0], [6.0, 1.0, 0.0], [6.0, 9.0, 0.0], [0.0, 10.0, 0.0]],
         };
         assert!((k0 + edge[1]) - edge[1] < k0, "the rounding this case is about");
-        let on_edge = |s: f64, t: f64| match (point3(&curve, s), point3(&curve, t)) {
+        let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&curve).unwrap();
+        let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
             (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= 2.5e-3,
             _ => false,
         };
@@ -646,12 +650,13 @@ mod mapped_tests {
                 .collect(),
         };
         let end = 1.0 + 1.2e-7;
-        let (p, q) = (point3(&circle, 1.0).unwrap(), point3(&circle, end).unwrap());
+        let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&circle).unwrap();
+        let (p, q) = (edge_eval.point(1.0).unwrap(), edge_eval.point(end).unwrap());
         assert!(((p[0] - 0.0).abs() + (p[1] - r).abs()) < 1e-9, "{p:?}");
         let gap = (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt();
         assert!(gap > 1e-9 && gap < 1e-4, "{gap}");
         let tolerance = 1e-3;
-        let on_edge = |s: f64, t: f64| match (point3(&circle, s), point3(&circle, t)) {
+        let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
             (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= tolerance,
             _ => false,
         };
@@ -680,7 +685,8 @@ mod mapped_tests {
         let line = b::Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
         let edge = [0.0, 0.5];
         let reach = 1e-6;
-        let along = |c: &b::Curve2| along_edge(c, &plane, &line, edge, reach);
+        let line_eval = solidcore_ops::pcurve::EdgePointEval::new(&line).unwrap();
+        let along = |c: &b::Curve2| along_edge(c, &plane, Some(&line_eval), edge, reach);
         let unit = |to: f64| b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [to, 0.0]] };
         // The edge's own unit trim: the plane's x runs 0 to 0.5 along it.
         let out = mapped(&unit(0.5), true, [1.0, 0.0], edge, &|_, _| false, &along).unwrap();
@@ -692,7 +698,7 @@ mod mapped_tests {
         let e = mapped(&unit(1.0), true, [1.0, 0.0], edge, &|_, _| false, &along).unwrap_err().to_string();
         assert!(e.contains("its end 0.5 from the edge's") && e.contains("more than a rounding"), "{e}");
         // The same trim on the same edge, off its face by a hair within the tolerance, is the edge's.
-        let near = |c: &b::Curve2| along_edge(c, &plane, &line, edge, 1e-3);
+        let near = |c: &b::Curve2| along_edge(c, &plane, Some(&line_eval), edge, 1e-3);
         let hair = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5 + 1e-4, 0.0]] };
         assert!(mapped(&hair, true, [1.0, 0.0], edge, &|_, _| false, &near).is_ok());
     }
@@ -717,6 +723,103 @@ mod mapped_tests {
             let t = 3.0 + 2.0 * f64::from(i) / 8.0 * (1.0 - 1e-6);
             let (p, q) = (eval(&out, t).unwrap(), eval(&trim, t).unwrap());
             assert!((p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5, "at {t}: {p:?} vs {q:?}");
+        }
+    }
+}
+
+/// Compare the shared curve evaluators against the former independent de Boor reference.
+/// Plain and rational splines cover degrees 1 to 3 and the maximum record degree (16),
+/// endpoints and parameters outside the knot range. Degree 17 is refused for record edges.
+/// The kernel uses basis-function sums, so compare coordinates to rounding rather than bits.
+mod spline_point_tests {
+    use super::*;
+
+    fn reference<const D: usize>(knots: &[f64], pts: &[[f64; D]], t: f64, clamp: bool) -> Option<Vec<f64>> {
+        let n = pts.len();
+        let p = knots.len().checked_sub(n + 1)?;
+        let t = if clamp { t.clamp(*knots.get(p)?, *knots.get(n)?) } else { t };
+        if !clamp && !(*knots.get(p)? <= t && t <= *knots.get(n)?) {
+            return None;
+        }
+        let mut s = p;
+        while s + 1 < n && *knots.get(s + 1)? <= t {
+            s += 1;
+        }
+        let mut d: Vec<[f64; D]> = (0..=p).map(|j| pts.get(s + j - p).copied()).collect::<Option<_>>()?;
+        for r in 1..=p {
+            for j in (r..=p).rev() {
+                let i = s + j - p;
+                let den = knots.get(i + p + 1 - r)? - knots.get(i)?;
+                let a = if den == 0.0 { 0.0 } else { (t - knots.get(i)?) / den };
+                let (lo, hi) = (*d.get(j - 1)?, *d.get(j)?);
+                *d.get_mut(j)? = std::array::from_fn(|c| (1.0 - a) * lo[c] + a * hi[c]);
+            }
+        }
+        let q = d.get(p)?;
+        let w = q[D - 1];
+        (w != 0.0).then(|| q[..D - 1].iter().map(|x| x / w).collect())
+    }
+
+    fn knots(n: usize, p: usize) -> Vec<f64> {
+        let mut k = vec![0.0; p + 1];
+        let inner = n - p - 1;
+        k.extend((1..=inner).map(|i| i as f64 / (inner + 1) as f64 * 3.0));
+        k.extend(vec![3.0; p + 1]);
+        k
+    }
+
+    fn assert_same_point(got: Option<Vec<f64>>, want: Option<Vec<f64>>, p: usize, t: f64) {
+        match (&got, &want) {
+            (Some(got), Some(want)) => {
+                assert_eq!(got.len(), want.len());
+                // Both algorithms evaluate the same positive-weight spline, with different
+                // floating-point operation order. The bound is 1e-12 relative, with an
+                // absolute floor at unit scale, far below the trim tolerances in these tests.
+                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-12 * b.abs().max(1.0)), "p {p} t {t}: {got:?} vs {want:?}");
+            }
+            _ => assert_eq!(got, want, "p {p} t {t}"),
+        }
+    }
+
+    #[test]
+    fn spline_points_match_de_boor_on_copied_points() {
+        for p in [1usize, 2, 3, 16, 17] {
+            let n = p + 6;
+            let k = knots(n, p);
+            let p3: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, (i as f64).sin(), (i as f64 * 0.7).cos()]).collect();
+            let h4: Vec<[f64; 4]> = p3
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    let w = 1.0 + 0.1 * i as f64;
+                    [q[0] * w, q[1] * w, q[2] * w, w]
+                })
+                .collect();
+            let p2: Vec<[f64; 2]> = p3.iter().map(|q| [q[0], q[1]]).collect();
+            let h3: Vec<[f64; 3]> = h4.iter().map(|q| [q[0], q[1], q[3]]).collect();
+            let spline3 = b::Curve::Spline { knots: k.clone(), points: p3.clone() };
+            let rational3 = b::Curve::RationalSpline { knots: k.clone(), homogeneous: h4.clone() };
+            let spline2 = b::Curve2::Spline { knots: k.clone(), points: p2.clone() };
+            let rational2 = b::Curve2::RationalSpline { knots: k.clone(), homogeneous: h3.clone() };
+            let w3: Vec<[f64; 4]> = p3.iter().map(|q| [q[0], q[1], q[2], 1.0]).collect();
+            let w2: Vec<[f64; 3]> = p2.iter().map(|q| [q[0], q[1], 1.0]).collect();
+            let spline_eval = solidcore_ops::pcurve::EdgePointEval::new(&spline3);
+            let rational_eval = solidcore_ops::pcurve::EdgePointEval::new(&rational3);
+            if p > solidcore_record::brep::MAX_SPLINE_DEGREE {
+                assert!(spline_eval.is_none() && rational_eval.is_none(), "unsupported record degree {p}");
+            } else {
+                assert!(spline_eval.is_some() && rational_eval.is_some(), "record degree {p}");
+            }
+            for i in -3..=33 {
+                let t = f64::from(i) * 0.1;
+                if let (Some(spline), Some(rational)) = (&spline_eval, &rational_eval) {
+                    assert_same_point(spline.point(t).map(|q| q.to_vec()), reference(&k, &w3, t, false), p, t);
+                    assert_same_point(rational.point(t).map(|q| q.to_vec()), reference(&k, &h4, t, false), p, t);
+                }
+                let clamped = t.clamp(0.0, 3.0);
+                assert_same_point(solidcore_ops::pcurve::eval(&spline2, clamped).map(|q| q.to_vec()), reference(&k, &w2, t, true), p, t);
+                assert_same_point(solidcore_ops::pcurve::eval(&rational2, clamped).map(|q| q.to_vec()), reference(&k, &h3, t, true), p, t);
+            }
         }
     }
 }

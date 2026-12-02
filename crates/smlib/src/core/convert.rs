@@ -11,8 +11,11 @@
 //! from the edges' and vertices' own ([`own_tolerances`]). Each entity keeps its tolerance across
 //! the kernels instead of every one taking the largest at each crossing.
 //!
-//! A face whose surface is not a B-spline kind (an offset) exports its approximation, as
-//! `FlatFromBrep` does (`SmSurface::ApproximateSurface`).
+//! A face whose surface is not a B-spline kind (an offset) exports a B-spline in its place, as
+//! `FlatFromBrep` does, but fitted within half the face's own tolerance rather than half the
+//! body's largest (#21926): an implicit offset gets the kernel's certified net, proved within it
+//! at every parameter, where that net has no `C0` knot inside it; any other surface
+//! `SmSurface::ApproximateSurface`'s fit, checked at samples.
 //!
 //! [`from_arrays`] also runs the capi's `PutEnclosingShellsFirst` ([`put_enclosing_shells_first`],
 //! an addition to SmuConvert): a bounded region of several shells starts its list at the shell
@@ -56,6 +59,7 @@ use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, edge, shell, vertex};
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
+use solidcore_record::brep::approximation_tolerance;
 
 use crate::flat::*;
 use crate::import::Arrays;
@@ -240,36 +244,22 @@ const SURFACE_BALL_PATCH_I: i64 = SURFACE_BALL_PATCH as i64;
 
 /// The `SmBSplineCurve` part of a curve that is one (`IsKindOf(SmBSplineCurve_TYPE)`), with its
 /// NURB (`GetOrCreateGwNurbPointer`: a lazy line or conic makes it on a copy); `None` for the
-/// other kinds.
+/// other kinds. The kernel's [`Curve::bspline_part`], its failure named by the call that made
+/// the NURB.
 pub(super) fn bspline_curve_part<'c>(k: &Kernel, c: &'c Curve) -> Result<Option<Cow<'c, BSplineCurve>>> {
-    Ok(Some(match c.kind() {
-        CurveKind::BSpline(b) => Cow::Borrowed(b),
-        CurveKind::Line(l) => l.base_with_nurb().map_err(sc("SmLine::GetOrCreateGwNurbPointer"))?,
-        CurveKind::Ellipse(e) if e.base().gw_nurb().is_none() => {
-            let mut made = e.clone();
-            made.make_nurb(k).map_err(sc("SmEllipse::MakeNurb"))?;
-            Cow::Owned(made.base().clone_exact())
-        }
-        CurveKind::Ellipse(e) => Cow::Borrowed(e.base()),
-        CurveKind::Hyperbola(h) if h.base().gw_nurb().is_none() => {
-            let mut made = h.clone();
-            made.make_nurb(None).map_err(sc("SmHyperbola::MakeNurb"))?;
-            Cow::Owned(made.base().clone_exact())
-        }
-        CurveKind::Hyperbola(h) => Cow::Borrowed(h.base()),
-        CurveKind::Parabola(p) if p.base().gw_nurb().is_none() => {
-            let mut made = p.clone();
-            made.make_nurb(None).map_err(sc("SmParabola::MakeNurb"))?;
-            Cow::Owned(made.base().clone_exact())
-        }
-        CurveKind::Parabola(p) => Cow::Borrowed(p.base()),
-        _ => return Ok(None),
-    }))
+    let call = match c.kind() {
+        CurveKind::Line(_) => "SmLine::GetOrCreateGwNurbPointer",
+        CurveKind::Ellipse(_) => "SmEllipse::MakeNurb",
+        CurveKind::Hyperbola(_) => "SmHyperbola::MakeNurb",
+        CurveKind::Parabola(_) => "SmParabola::MakeNurb",
+        _ => "SmCurve::GetOrCreateGwNurbPointer",
+    };
+    c.bspline_part(k).map_err(sc(call))
 }
 
 /// The `SmBSplineSurface` part of a surface that is one (`IsKindOf(SmBSplineSurface_TYPE)`), its
 /// NURB made first (`GetOrCreateGwNurbPointer`); `None` for the other kinds.
-fn bspline_surface_part<'s>(k: &Kernel, s: &'s Surface) -> Result<Option<&'s BSplineSurface>> {
+pub(super) fn bspline_surface_part<'s>(k: &Kernel, s: &'s Surface) -> Result<Option<&'s BSplineSurface>> {
     Ok(match s.kind_with_nurb(k).map_err(sc("SmSurface::GetOrCreateGwNurbPointer"))? {
         SurfaceKind::BSpline(b) => Some(b),
         // A procedural round (solidcore#2274) and a Ball corner's
@@ -719,11 +709,16 @@ fn write_edge_curve(k: &Kernel, o: &mut Out, ids: &EdgeIds, e: &EdgeExport, c: O
     nurbs(o, &part)
 }
 
+/// `SmFace::GetTolerance`: the face's own zone tolerance.
+fn face_tolerance(b: &Brep, f: FaceId) -> Result<f64> {
+    solidcore::topology::face::p2::tolerance(b, f).map_err(sc("SmFace::GetTolerance"))
+}
+
 /// `ZoneTolWithFaces`: `own` or, where larger, the B-rep's tolerance or that of a face round it.
 fn zone_tol_with_faces(b: &Brep, own: f64, brep_tol: f64, faces: &[FaceId]) -> Result<f64> {
     let mut tol = own.max(brep_tol);
     for &f in faces {
-        let t = solidcore::topology::face::p2::tolerance(b, f).map_err(sc("SmFace::GetTolerance"))?;
+        let t = face_tolerance(b, f)?;
         if t.is_finite() && t > tol {
             tol = t;
         }
@@ -740,7 +735,7 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
         }
     };
     for f in bl::faces(b, None).map_err(sc("GetFaces"))? {
-        take(solidcore::topology::face::p2::tolerance(b, f).map_err(sc("SmFace::GetTolerance"))?);
+        take(face_tolerance(b, f)?);
     }
     for e in bl::edges(b, None).map_err(sc("GetEdges"))? {
         take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
@@ -749,6 +744,54 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
         take(vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?);
     }
     Ok(max)
+}
+
+/// The B-spline written for a face surface with no B-spline form, within `tol` of it (#21926).
+/// An implicit offset surface gets the kernel's certified net of it, proved within `tol` at
+/// every parameter ([`solidcore_ops::offset::certified_offset_net`], the net a shell or a thicken
+/// puts in an offset face's place). Where no certificate is made (an offset of an offset, a base
+/// with no B-spline form, a pole) and for every other kind, `SmSurface::ApproximateSurface`
+/// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only;
+/// its failure to reach `tol` fails the export, as does no surface, which would leave the arrays
+/// without this face's NURBS: the face's tolerance in the record cannot be raised to cover a
+/// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
+/// face is not where it says.
+///
+/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) is not
+/// written either: it is fitted instead. There the base is only `C0` in its parameter (a
+/// revolution's circle at its quarter knots) though tangent continuous, and the net keeps the
+/// knot `C0`. Its certificate bounds the net's distance from the offset, not its normal, so the
+/// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
+/// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
+/// face as creased, though the face is smooth.
+fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
+    match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
+        Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
+        Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
+        Ok(_) | Err(_) => {}
+    }
+    surface
+        .approximate_surface(k, approx_tol3d(k, tol), 5, true)
+        .map_err(sc("SmSurface::ApproximateSurface"))?
+        .surface
+        .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
+}
+
+/// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
+/// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
+fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> Result<bool> {
+    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
+        return Ok(false);
+    };
+    let (p, q) = nurb.degrees();
+    let c0 = |knots: &[f64], deg: usize| {
+        let (Some(&lo), Some(&hi)) = (knots.get(deg), knots.len().checked_sub(deg + 1).and_then(|i| knots.get(i))) else {
+            return false;
+        };
+        let interior: Vec<f64> = knots.iter().copied().filter(|&x| x > lo && x < hi).collect();
+        deg > 0 && interior.chunk_by(|a, b| a == b).any(|run| run.len() >= deg)
+    };
+    Ok(c0(nurb.u_knots(), p) || c0(nurb.v_knots(), q))
 }
 
 /// The shells in `SmBrepData::FromBrep`'s order: the regions, the infinite one first, each
@@ -808,7 +851,7 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
         surface_key: &|_: FaceId| ObjectKey(0),
     };
-    let bd = BrepData::from_brep(b, &env, &mut Vec::new()).map_err(sc("SmBrepData::FromBrep"))?;
+    let bd = BrepData::from_brep(k, b, &env, &mut Vec::new()).map_err(sc("SmBrepData::FromBrep"))?;
     let shell_ids = shells_in_order(b)?;
     let face_ids = bl::faces(b, None).map_err(sc("GetFaces"))?;
     let edge_ids = bl::edges(b, None).map_err(sc("GetEdges"))?;
@@ -825,7 +868,8 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
     // (EDGE_TOLERANCE, VERTEX_TOLERANCE). Writing the largest one there instead, as SMLib's
     // `FlatFromBrep` does, makes it every entity's on import (MakeTopologyFromData raises each
     // entity to the B-rep's), so every crossing between the kernels spread the largest tolerance
-    // over the body. Curves are still approximated to the largest.
+    // over the body. Curves are still approximated to the largest; a face's surface is
+    // approximated to its own tolerance ([`solidcore_record::brep::approximation_tolerance`]).
     let zone = max_zone_tol(b)?;
     let brep_tol = b.tolerance();
     let xsect = 2.0 * if brep_tol.is_finite() && brep_tol > 0.0 && brep_tol < zone { brep_tol } else { zone };
@@ -1015,18 +1059,14 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
         }
         if nurbs_form || nurbs_kind {
             // Every analytic class is an SmBSplineSurface: its own NURBS, in face order with the
-            // NURBS faces' surfaces. Another surface (an offset) is approximated within the
-            // curves' tolerance, splitting its spans up to 5 times; its status fails the export,
-            // as does no surface, which would leave the arrays without this face's NURBS.
+            // NURBS faces' surfaces. Another surface (an offset) is approximated within half the
+            // tolerance the record states for the face ([`solidcore_record::brep::approximation_tolerance`]), never the body's
+            // largest (#21926); see [`approximate_face_surface`].
             let approximated;
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
                 None => {
-                    approximated = surface
-                        .approximate_surface(k, approx_tol3d(k, approx_tol), 5, true)
-                        .map_err(sc("SmSurface::ApproximateSurface"))?
-                        .surface
-                        .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))?;
+                    approximated = approximate_face_surface(k, surface, approximation_tolerance(face_tolerance(b, f)?, xsect))?;
                     bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
@@ -2028,6 +2068,66 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
     Ok(part.gw_nurb().is_some_and(|got| same_nurbs(want, got, tol)).then_some(found))
 }
 
+/// The cone SMLib's test found in a face's NURBS form ([`analytic_of_nurbs`]), carried on that
+/// form as written (#22596). The test works the cone back out of the form's points and makes it
+/// anew, so its own NURBS is the written one only to rounding; written again and read again, a
+/// cone far from the origin came back with other numbers every time (a frustum at x = 3600: 35 to
+/// 50 of its net's numbers changed on each of six round trips), so the kernel met a cone it had
+/// never seen after every feature, and proved its trims again on every move a boolean far from the
+/// origin makes. Built on the written form (`solidcore_ops::face_surface::analytic_on_written_form`:
+/// the kernel's `AnalyticSupport::build`, which proves that the form lies on the cone and evaluates
+/// as it at its own parameters, and takes the form as its NURB),
+/// the cone keeps the found placement, radius and semi-angle and the written net to the last bit,
+/// and the next round trip writes the same numbers. Where the form does not prove the cone found,
+/// or the cone built on it is not the found one to the last bit ([`same_cone`]), the cone stays as
+/// found: the build reads the generator's heights again off the form's ends, and a ring's cone
+/// whose found heights ran from 0 came back from -1e-32, which a round on its edge then refused
+/// ("the fillet is larger than the faces beside its edges allow", #20931's ring at four ribs).
+fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<Surface> {
+    match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
+        Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok(on_form),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Ok(Some(_) | None) | Err(_) => Ok(found),
+    }
+}
+
+/// Whether two cones are one analytic cone to the last bit: placement, radius, semi-angle and
+/// conventions, sweep angles and the generator's height range ([`cone_on_its_form`]).
+fn same_cone(a: &Surface, b: &Surface) -> bool {
+    match (a.kind(), b.kind()) {
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
+            let (ra, rb) = (a.rev(), b.rev());
+            a.canonical() == b.canonical()
+                && ra.position() == rb.position()
+                && ra.step_uv_domain() == rb.step_uv_domain()
+                && ra.start_angle_deg().to_bits() == rb.start_angle_deg().to_bits()
+                && ra.end_angle_deg().to_bits() == rb.end_angle_deg().to_bits()
+                && ra.swap_uv() == rb.swap_uv()
+        }
+        _ => false,
+    }
+}
+
+/// `TorusOfArrays`: the torus of the arrays' own numbers (torus `j`'s frame and radii) on the face's
+/// NURBS form, where the reader needs it and the kernel proves it
+/// (`Torus::from_label_unless_found_stands`). `found` is what SMLib's test ([`analytic_of_nurbs`])
+/// worked back out of the form, from circles through three points of each meridian. Where the form
+/// proves it, it is the face's torus as this reader has always made it, to the last bit, and this
+/// is `None`. A tube that shows only a short arc fixes those circles to its rounding over the
+/// square of the arc's angle: the torus found was 1e-10 to 1e-9 off the form it was found in (a
+/// 1.2 degree arc of a tube of radius 13.7), which the body's own check then refused, and below
+/// about 0.3 degrees none was found. There the arrays' own numbers, the ones the torus was made
+/// with, are the face's torus where the kernel proves the form on them. `None` too where it does
+/// not, and where the arrays name no frame for the torus (too short, or axes that make none).
+fn torus_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface, found: Option<&Surface>) -> Result<Option<Surface>> {
+    let numbers = || -> Result<(Axis2Placement, f64, f64)> {
+        let p = placement(get3(f.r(FACE_TORUS_ORIGIN), j)?, get3(f.r(FACE_TORUS_AXIS), j)?, get3(f.r(FACE_TORUS_REF_DIRECTION), j)?)?;
+        Ok((p, get(f.r(FACE_TORUS_MAJOR_RADIUS), j)?, get(f.r(FACE_TORUS_MINOR_RADIUS), j)?))
+    };
+    let Ok((p, major, minor)) = numbers() else { return Ok(None) };
+    Torus::from_label_unless_found_stands(k, p, major, minor, nurbs, found).map_err(sc("Torus::from_label_unless_found_stands"))
+}
+
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
@@ -2308,14 +2408,30 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
             i_sphere += usize::from(ty == SURFACE_SPHERE_I);
             i_cyl += usize::from(ty == SURFACE_CYLINDER_I);
             i_cone += usize::from(ty == SURFACE_CONE_I);
+            let j_torus = i_torus;
             i_torus += usize::from(ty == SURFACE_TORUS_I);
             let nurbs = bspline_surface_3d(f, &mut nurbs_cursor)?;
-            match analytic_of_nurbs(k, &nurbs, ty, xsect)? {
+            let found = analytic_of_nurbs(k, &nurbs, ty, xsect)?;
+            // a torus the form does not prove, or that was not found: the arrays' own, where
+            // the kernel proves the form on it
+            let found = if ty == SURFACE_TORUS_I {
+                match torus_of_arrays(k, f, j_torus, &nurbs, found.as_ref())? {
+                    Some(own) => Some(own),
+                    None => found,
+                }
+            } else if ty == SURFACE_CONE_I {
+                found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()?
+            } else {
+                found
+            };
+            match found {
                 Some(analytic) => analytic,
                 // A cone whose ends are closer along its axis than SMLib names a cone (a shoulder
                 // a few ten-thousandths of a millimetre deep) is its NURBS form, exactly: the face
-                // keeps that, on the range and trims it already carries.
-                None if ty == SURFACE_CONE_I => Surface::from(nurbs),
+                // keeps that, on the range and trims it already carries. So is a torus no reading
+                // gives: its tube shows too short an arc for SMLib's test to find it, and the
+                // arrays' own numbers are not proved on the form.
+                None if ty == SURFACE_CONE_I || ty == SURFACE_TORUS_I => Surface::from(nurbs),
                 None => return Err(Error::Solidcore(format!("flat arrays: face {i}: a NURBS form that is not its analytic surface"))),
             }
         } else if ty == SURFACE_SPHERE_I {

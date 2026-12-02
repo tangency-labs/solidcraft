@@ -20,7 +20,7 @@ use solidcore::SolidError;
 /// * `deferred`: set only by the Rust side (via [`Output::deferred`] or
 ///   [`Output::unported`]) when the port reached code that is not ported yet
 ///   ([`SolidError::Unported`]). The case is then *deferred*: neither pass nor
-///   fail, and nothing is compared (docs/porting.md §4a).
+///   fail, and nothing is compared.
 /// * `rejected`: the runner refused fixture construction or an input precondition
 ///   before the operation under test ran. The golden stores the exact reason and
 ///   compares it exactly: a rejection is never an empty success, and an empty
@@ -247,6 +247,71 @@ pub fn blend_status(e: &SolidError) -> Option<i32> {
     }
 }
 
+/// The upstream status number the goldens record for a pointer check: `SM_SUCCESS` (1000)
+/// for `PointerCheck::Passed`, `SM_ERR` (1001) for `PointerCheck::Failed` and the early
+/// boolean return (0) for `PointerCheck::StoppedEarly`, as `ValidatePointers` returned them,
+/// so the recorded rows stay as they are. The golden re-bless (#21874) replaces this
+/// conversion with the typed value.
+#[must_use]
+pub fn pointer_check_status(c: solidcore::topology::brep::validation::PointerCheck) -> i32 {
+    use solidcore::topology::brep::validation::PointerCheck;
+    match c {
+        PointerCheck::Passed => solidcore::error::SM_SUCCESS,
+        PointerCheck::Failed => solidcore::error::SM_ERR,
+        PointerCheck::StoppedEarly => 0,
+    }
+}
+
+/// The upstream status number the goldens record for a point-solve step
+/// (`FindNextStep`): 0 for a step that did not fail, `SM_ERR_NOT_CONVERGING` (1022) for a
+/// failed `TerminationReason::UnableToConverge` and `SM_ERR_OUTSIDE_OF_DOMAIN` (1020) for
+/// a failed `TerminationReason::OutOfBounds`, the only failures the step returns, so the
+/// recorded rows stay as they are. The golden re-bless (#21874) replaces this conversion with
+/// the typed value.
+#[must_use]
+pub fn next_step_status(step: solidcore::surface::surface_point_solve::p3::NextStep) -> i32 {
+    use solidcore::geom::local_solve_nd::TerminationReason;
+    match (step.failed, step.reason) {
+        (false, _) => 0,
+        (true, TerminationReason::OutOfBounds) => solidcore::error::SM_ERR_OUTSIDE_OF_DOMAIN,
+        (true, _) => solidcore::error::SM_ERR_NOT_CONVERGING,
+    }
+}
+
+/// The upstream status number the goldens record for an arc-length parameter
+/// (`FindParameterAtArcLength`): 0 when the iteration converged, `SM_ERR_NOT_CONVERGING`
+/// (1022) when it did not, so the recorded rows stay as they are. The golden re-bless
+/// (#21874) replaces this conversion with the typed value.
+#[must_use]
+pub fn arc_length_status(r: &solidcore::curve::curve::p3::ArcLengthParameter) -> i32 {
+    if r.converged {
+        0
+    } else {
+        solidcore::error::SM_ERR_NOT_CONVERGING
+    }
+}
+
+/// The upstream status number the goldens record for `MakeVertexSplitEdge`: 0 when it split
+/// the edge, `SM_ERR` (1001) when it did not, so the recorded rows stay as they are. The
+/// golden re-bless (#21874) replaces this conversion with the typed value.
+#[must_use]
+pub fn split_edge_status(split: solidcore::topology::brep::p9::SplitEdgeOutput) -> i32 {
+    if split.split {
+        0
+    } else {
+        solidcore::error::SM_ERR
+    }
+}
+
+/// The upstream status number the goldens record for `SetProperties` and `GetNextPoint`:
+/// the outcome's own status (`SM_SUCCESS` 1000, `SM_ERR` 1001, ..., or the number an
+/// `Other` keeps), so the recorded rows stay as they are. The golden re-bless (#21874)
+/// replaces this conversion with the typed value.
+#[must_use]
+pub fn point_outcome_status(o: solidcore::intersect::surface_drop_lib::p2::PointOutcome) -> i32 {
+    o.status()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{blend_status, float_bits};
@@ -254,6 +319,7 @@ mod tests {
     use solidcore::geom::axis2_placement::Axis2Placement;
     use solidcore::geom::extent1d::Extent1d;
     use solidcore::geom::vector3d::Vec3;
+    use solidcore::math::det;
     use solidcore::nurbs::b_spline_curve::p1::{BSplineCurve, NurbCircleParam};
     use solidcore::SolidError;
 
@@ -268,7 +334,7 @@ mod tests {
         let sweep = BSplineCurve::create_arc_from_points(
             Vec3::ZERO,
             Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(t.cos(), t.sin(), 0.0),
+            Vec3::new(det::cos(t), det::sin(t), 0.0),
             NurbCircleParam::Quadratic,
         )
         .unwrap_err();
