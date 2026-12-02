@@ -70,6 +70,23 @@ pub struct CrossingEndPasses {
     second: Vec<(EdgeId, f64)>,
 }
 
+impl CrossingEndPasses {
+    /// The passes of another plan that splits a chamfer selection in two
+    /// (`super::mixed_ends`): `first` and `second`, each edge with its distance.
+    pub(crate) fn new(first: Vec<(EdgeId, f64)>, second: Vec<(EdgeId, f64)>) -> Self {
+        Self { first, second }
+    }
+
+    /// The edges of the first and of the second pass, in the picks' order.
+    #[cfg(test)]
+    pub(crate) fn edges(&self) -> (Vec<EdgeId>, Vec<EdgeId>) {
+        (
+            self.first.iter().map(|&(e, _)| e).collect(),
+            self.second.iter().map(|&(e, _)| e).collect(),
+        )
+    }
+}
+
 // A temporary kernel attribute below the applications' range, the ops overflow mark and
 // the separate Ends' trailing mark.
 const SECOND_ID: u64 = ids::USER_1 - 3;
@@ -79,16 +96,16 @@ struct Second(usize);
 
 impl AttributeHandlers for Second {}
 
-fn reserve<T>(vec: &mut Vec<T>, count: usize) -> Result<()> {
+pub(crate) fn reserve<T>(vec: &mut Vec<T>, count: usize) -> Result<()> {
     vec.try_reserve_exact(count)
         .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))
 }
 
 /// A picked edge as the plan reads it: a straight edge between two planes.
-struct Pick {
-    edge: EdgeId,
-    size: f64,
-    ends: [VertexId; 2],
+pub(crate) struct Pick {
+    pub(crate) edge: EdgeId,
+    pub(crate) size: f64,
+    pub(crate) ends: [VertexId; 2],
     faces: [FaceId; 2],
 }
 
@@ -116,7 +133,9 @@ fn straight(b: &Brep, e: EdgeId) -> Result<bool> {
         ))
 }
 
-fn pick(b: &Brep, edge: EdgeId, size: f64) -> Result<Option<Pick>> {
+/// The pick of `edge` at `size`: `None` unless the size is positive and the edge a straight,
+/// open, manifold edge between two distinct planes.
+pub(crate) fn pick(b: &Brep, edge: EdgeId, size: f64) -> Result<Option<Pick>> {
     if !(size.is_finite() && size > 0.0 && straight(b, edge)?) {
         return Ok(None);
     }

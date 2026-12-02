@@ -628,6 +628,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   meeting this way and picks that share a vertex in one pass: each End of the second pass is
   the single-edge End on the first pass's chamfer (`blend_corner/crossing_ends.rs`, #17026).
   Parallel or converging picks, whose bands overlap along their length, are not split.
+- **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
+  three edges are of one convexity and the odd one of the other (an L block's inner top corner,
+  or a pillar's foot); the odd edge is chamfered with one of the pair, the pair's other edge
+  left sharp. The chamfer planes run on until they meet: the pair's chamfer runs on over the
+  odd chamfer's wedge to the plane of the face across the sharp edge, and the odd chamfer ends
+  on the pair's chamfer plane. That is two ordinary passes, the chamfer of the sharp edge's
+  convexity first: alone it is an End on the plane across the sharp edge, continued past the
+  vertex; the odd chamfer is then the single-edge End on the first chamfer's plane. The other
+  order is another solid (the pair's chamfer would end on the odd chamfer's face). Straight
+  edges between planes at one distance each are planned; the other picks go with the picks
+  they share a vertex with (`blend_corner/mixed_ends.rs`).
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an
