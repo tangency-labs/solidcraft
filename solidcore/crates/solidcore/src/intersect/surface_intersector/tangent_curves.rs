@@ -163,6 +163,14 @@ fn covers_crossing(
     Ok(on)
 }
 
+/// How far apart two contact points may lie and be one contact, and a contact from a
+/// curve and lie on it (the fork's `near_tol`): `100 tol` or `1e-4` of the model size
+/// `size`, the larger. Also the reach of a singular point from the curve that passes it
+/// (`singular_splits`).
+pub(super) fn node_reach(tol: f64, size: f64) -> f64 {
+    smax(100.0 * tol, 1e-4 * size)
+}
+
 /// Whether every direction in `dirs` lies within 30 degrees (the width of a probe's
 /// direction cluster) of one line through the point: one curve passing through it, not
 /// branches meeting there. Two branches crossing at less than 30 degrees fall in it too:
@@ -302,7 +310,7 @@ pub(crate) fn find_tangent_curves(
     let mut node_dirs: Vec<Vec<Vec3>> = Vec::new();
     let probe_r = 2e-3 * size;
     let mut contacts: Vec<Vec3> = Vec::new(); // contact points already classified
-    let near_tol = smax(100.0 * tol, 1e-4 * size);
+    let near_tol = node_reach(tol, size);
     for seed in &seeds {
         k.check_cancelled(OP)?;
         let mut x = [seed[0].x, seed[0].y, seed[1].x, seed[1].y];

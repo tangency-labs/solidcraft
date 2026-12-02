@@ -65,3 +65,20 @@ impl Volume {
         }
     }
 }
+
+/// How many times planar triangles wind round `q`: the exact solid angle each subtends, summed
+/// and divided by a full sphere. About one inside a closed outward shell, nought outside; only
+/// shells' nesting reads it, never a body's shape.
+pub(crate) fn winding_number(triangles: impl IntoIterator<Item = [Vec3; 3]>, q: Vec3) -> f64 {
+    let mut angle = 0.;
+    for [a, b, c] in triangles {
+        let (a, b, c) = (a - q, b - q, c - q);
+        let (la, lb, lc) = (a.length(), b.length(), c.length());
+        angle += 2.
+            * crate::math::det::atan2(
+                a.dot(b.cross(c)),
+                la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb,
+            );
+    }
+    angle / (4. * std::f64::consts::PI)
+}

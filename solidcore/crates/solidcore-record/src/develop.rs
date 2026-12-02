@@ -526,3 +526,26 @@ pub struct BeadOutline {
     /// The unit vector across the note, toward where it stands beside the centreline.
     pub note_side: Vec2,
 }
+
+/// What one perforation hole takes out of a sheet, in the sheet's frame, at unit density.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoleMass {
+    /// Its volume.
+    pub volume: f64,
+    /// The area its walls add to the body's faces, less the area it opens in them.
+    pub area: f64,
+    /// Its centroid.
+    pub centroid: Vec3,
+    /// Its inertia about its centroid, row by row.
+    pub inertia: [[f64; 3]; 3],
+}
+
+/// A panel a perforation hole may lie on: whether it lies on a plane, and where its chart lies in
+/// space and the flat lays the chart (`None` where either is not known).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HolePanel {
+    /// Whether the panel lies on a plane.
+    pub planar: bool,
+    /// Where its chart lies in space, and where the flat lays the chart.
+    pub place: Option<(Rigid3, Rigid2)>,
+}

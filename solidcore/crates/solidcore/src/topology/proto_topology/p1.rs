@@ -185,8 +185,8 @@ pub use copy_brep_map::CopyBrepMap;
 pub use owning_topology::{destroy_topology, OwningRecords, OwningTopology};
 pub use proto::{
     DeclaredContact, EdgeDefId, EdgeDefinition, ProtoEdge, ProtoEdgeId, ProtoFace, ProtoFaceId,
-    ProtoGeometry, ProtoTopology, ProtoTopologyManager, ProtoVertex, ProtoVertexId, VertexDefId,
-    VertexDefinition,
+    ProtoGeometry, ProtoTopology, ProtoTopologyManager, ProtoVertex, ProtoVertexId, SeamStraddle,
+    VertexDefId, VertexDefinition,
 };
 
 #[cfg(test)]
@@ -197,6 +197,7 @@ mod tests {
     use super::assembly::{assembly_instance_is_kind_of, assembly_is_kind_of, ASSEMBLY_TYPE};
     use super::*;
     use crate::curve::curve::p2::Curve;
+    use crate::curve::ellipse::{Ellipse, EllipseOptions};
     use crate::curve::line::Line;
     use crate::error::SolidError;
     use crate::geom::attribute::{Attribute, AttributeStore, Behavior, ObjectKey};
@@ -204,7 +205,7 @@ mod tests {
     use crate::geom::extent1d::Extent1d;
     use crate::geom::tol::zone_tol3d;
     use crate::intersect::point_class::{
-        ClassGeometry, ClassObject, ClassObjectKind, PointClassType,
+        ClassGeometry, ClassObject, ClassObjectKind, PointClassType, PointClassification,
     };
     use crate::kernel::Kernel;
     use crate::math::{min2, Point3, Vec3, EFF_ZERO};
@@ -649,6 +650,82 @@ mod tests {
             .unwrap();
         m.can_combine_edge_definitions_within(k, &geo, ed1, ed2, factor)
             .unwrap()
+    }
+
+    /// The lower half of the circle of radius 1.5 centred at `(0, y, 0)`.
+    fn lower_half_circle(k: &Kernel, y: f64) -> Curve {
+        Curve::from(
+            Ellipse::new_circle(
+                k,
+                Point3::new(0.0, y, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent1d::from_min_max(180.0, 360.0),
+                1.5,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// #24058: a screw seated 0.0004 off its hole. Two curves of one face pair between the
+    /// same two proto vertices, their midpoints farther apart than ten reaches but within
+    /// the end vertices' balls (5e-3), are one edge; the two arcs of nearly aligned
+    /// crossing holes, 0.0085 apart (#18475), stay two.
+    #[test]
+    fn two_curves_closer_than_the_end_vertex_balls_are_one_edge() {
+        let k = Kernel::default();
+        for (apart, same) in [(3.92e-4, true), (8.5e-3, false)] {
+            let geo = Geo(vec![
+                lower_half_circle(&k, 0.0),
+                lower_half_circle(&k, -apart),
+            ]);
+            let b = H(100, ClassObjectKind::Other);
+            let e = Brep::new();
+            let mut m =
+                ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 5e-6, 1e-2, -1.0).unwrap();
+            let v0 = m
+                .new_proto_vertex(Point3::new(-1.5, -apart / 2.0, 0.0), 5e-3)
+                .unwrap();
+            let v1 = m
+                .new_proto_vertex(Point3::new(1.5, -apart / 2.0, 0.0), 5e-3)
+                .unwrap();
+            let ivl = geo.0[0].natural_interval();
+            let pe = m.new_proto_edge(&k, Some(v0), Some(v1), ivl).unwrap();
+            let fa = H(20, ClassObjectKind::Face);
+            let fb = H(21, ClassObjectKind::Face);
+            let ed = m
+                .insert_edge_definition(EdgeDefinition::new(
+                    Some(C0),
+                    ivl,
+                    fa,
+                    fb,
+                    5e-6,
+                    None,
+                    None,
+                    Some(pe),
+                ))
+                .unwrap();
+            let on = |face| {
+                let mut pc = PointClassification::new(5e-6);
+                pc.set_class_object(PointClassType::Face, Some(face));
+                pc
+            };
+            let got = m
+                .is_same_edge_definition(
+                    &k,
+                    &geo,
+                    ed,
+                    Some(v0),
+                    Some(v1),
+                    &on(fa),
+                    &on(fb),
+                    Some(H(1, ClassObjectKind::Curve)),
+                    &geo.0[1].natural_interval(),
+                )
+                .unwrap();
+            assert_eq!(got, (same, same), "midpoints {apart:e} apart");
+        }
     }
 
     /// #15718: at the exact radius (factor 1) two line definitions of one proto edge

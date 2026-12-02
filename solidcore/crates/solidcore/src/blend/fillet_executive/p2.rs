@@ -91,6 +91,7 @@ use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::Point3;
 use crate::intersect::point_class::ClassObject;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
@@ -149,9 +150,10 @@ pub trait EdgeMapAccess<O: ClassObject + SolutionObject + Ord> {
         candidates: &[O],
         multiple: bool,
     ) -> Result<()>;
-    /// (Not upstream; #19502) Split rail `rail` of geometry `geom` where the candidate
-    /// edges split it end to end and none matches it whole, the pieces after the first
-    /// joining the geometry's other rails on that side; nothing otherwise.
+    /// (Not upstream; #19502) Split rail `rail` of geometry `geom` (a main rail or one of
+    /// its other rails) where the candidate edges split it end to end and none matches it
+    /// whole, the pieces after the first joining the geometry's other rails on that side
+    /// right after it; nothing otherwise.
     /// # Errors
     /// Invalid or missing object; those of the lookup and the split.
     fn mapping_split_rail(
@@ -334,11 +336,11 @@ impl FilletLaw {
         for i in 0..=100u32 {
             let t = ivl.evaluate(f64::from(i) / 100.0);
             let t_ang = t * angle_span;
-            let tan = t_ang.tan();
+            let tan = det::tan(t_ang);
             let val = tan * a / b;
-            let t_ang2 = val.atan();
-            let x = a * t_ang2.cos();
-            let y = b * t_ang2.sin();
+            let t_ang2 = det::atan(val);
+            let x = a * det::cos(t_ang2);
+            let y = b * det::sin(t_ang2);
             let rad = outer_radius - (x * x + y * y).sqrt();
             points.push(Point3::new(rad, t_ang, 0.0));
             params.push(t);
@@ -1272,13 +1274,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             for geom in access.mapping_solver_geoms(solver)? {
                 // (not upstream; #19502) a rail the stitch split, where another round's
                 // rail meets it along part of it, is split there too, each piece mapping
-                // to its own edge
-                for rail in access
-                    .mapping_geom_rails(geom)?
-                    .into_iter()
-                    .take(2)
-                    .flatten()
-                {
+                // to its own edge; every rail, the main ones and the pieces of one split
+                // before (at a cliff, or where another blend's rail touches it, #23835)
+                for rail in access.mapping_geom_rails(geom)?.into_iter().flatten() {
                     access.mapping_split_rail(k, geom, rail, &edges)?;
                 }
 

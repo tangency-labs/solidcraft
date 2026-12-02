@@ -26,7 +26,10 @@
 
 use crate::blend::carried_face::plane_normal;
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
-use crate::math::{EFF_ZERO, EFF_ZERO_SQRT};
+use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
+use crate::math::det;
+use crate::math::EFF_ZERO;
+use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
 use crate::topology::{edge, vertex, EdgeId, VertexId};
@@ -134,9 +137,6 @@ pub struct BackingSlab {
     pub levels: [f64; 2],
     /// The move that carries the slab past the face: the normal times the depth.
     pub shift: Vec3,
-    /// How far a face of the slab may stray from running along the normal, or a cap's vertex
-    /// from its level, for [`slab_is_prism`]: a thousand times the plan's tolerance.
-    pub limit: f64,
 }
 
 impl RunOut {
@@ -183,35 +183,45 @@ impl RunOut {
                 },
                 levels: [-depth, 0.0],
                 shift: d * depth,
-                limit: self.tolerance * 1e3,
             })
             .collect()
     }
 }
 
-/// Whether `b`, the part within slab `s`, is a uniform prism along the slab's normal: each of
-/// its faces runs straight along the normal, within `s.limit` (the kernel's bound on how far it
-/// strays across it, [`crate::prism::measure::face_straying`]), or has all its vertices within
-/// `s.limit` of the same one of the slab's two levels and lies in a plane square to the normal
-/// (a cap). `false` for a body with no faces.
+/// Whether `b`, the part within slab `s`, is a uniform prism along the slab's normal, within
+/// `b`'s own tolerance: each of its faces is a wall or a cap.
+///
+/// A wall runs straight along the normal within `b`'s approximation tolerance, half its zone
+/// tolerance (the kernel's bound on how far the face strays across the normal,
+/// [`crate::prism::measure::face_straying`]): it lies within that of a surface swept along the
+/// normal, and so does the wall moved along the normal by the slab's `shift`, which therefore
+/// meets the wall it carries on within the zone tolerance, however far it is moved. A cap lies in
+/// a plane (within the approximation tolerance) whose tilt from square to the normal, over the
+/// face's size, is within the zone tolerance, and has every vertex within the zone tolerance of
+/// the same one of the slab's two levels. `false` for a body with no faces.
 ///
 /// # Errors
-/// Those of the topology walks.
+/// Those of the topology walks and of a face's tight bounding box.
 pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
     let normal = s.x.cross(s.y);
     let caps = s.levels.map(|level| s.origin + normal * level);
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default());
+    let approx = brep_approx_tol_3d(k, b, SmallTopoType::default());
     let faces = b.face_list();
     if faces.is_empty() {
         return Ok(false);
     }
     for &f in faces {
-        if crate::prism::measure::face_straying(k, b, f, normal).is_some_and(|x| x <= s.limit) {
+        if crate::prism::measure::face_straying(k, b, f, normal).is_some_and(|x| x <= approx) {
             continue;
         }
-        // a cap: a plane square to the normal, every vertex at the one level
-        let square = plane_normal(k, b, f, s.limit)?
-            .is_some_and(|n| n.cross(normal).length() <= EFF_ZERO_SQRT);
-        if !square {
+        // a cap: a plane square to the normal over its size, every vertex at the one level
+        let Some(n) = plane_normal(k, b, f, approx)? else {
+            return Ok(false);
+        };
+        let bounds = face_bounding_box(k, b, f, true)?;
+        let tilt = n.cross(normal).length() * (bounds.max() - bounds.min()).length();
+        if tilt.is_nan() || tilt > zone {
             return Ok(false);
         }
         let mut off = [0.0_f64; 2];
@@ -221,7 +231,7 @@ pub fn slab_is_prism(k: &Kernel, b: &Brep, s: &BackingSlab) -> Result<bool> {
                 *o = o.max((at - c).dot(normal).abs());
             }
         }
-        if off.iter().all(|&o| o > s.limit) {
+        if off.iter().all(|&o| o > zone) {
             return Ok(false);
         }
     }
@@ -314,8 +324,8 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         }
         RunOutKind::Round => {
             // half the angle between the faces: the angle between the directions in
-            let half = 0.5 * c.clamp(-1.0, 1.0).acos();
-            let (sin_h, tan_h) = (half.sin(), half.tan());
+            let half = 0.5 * det::acos(c.clamp(-1.0, 1.0));
+            let (sin_h, tan_h) = (det::sin(half), det::tan(half));
             if !(sin_h > 1e-9 && tan_h > 1e-9) {
                 return None;
             }
@@ -323,7 +333,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
             let centre_at = d / sin_h;
             let centre = [centre_at * bisector.dot(i0), centre_at * bisector.dot(y)];
             let (t0, t1) = ([t, 0.0], [t * c, t * s]);
-            let angle = |p: [f64; 2]| (p[1] - centre[1]).atan2(p[0] - centre[0]);
+            let angle = |p: [f64; 2]| det::atan2(p[1] - centre[1], p[0] - centre[0]);
             let start = angle(t0);
             // the arc between the contact points that faces the edge: the shorter one, its
             // angle that between the faces' normals
@@ -485,7 +495,6 @@ mod tests {
             rect: [[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]],
             levels: [-10.0, 0.0],
             shift: x.cross(y) * 10.0,
-            limit: 1e-6,
         }
     }
 
@@ -515,6 +524,37 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
         );
         assert!(!slab_is_prism(&k, &b, &shifted)?);
+        Ok(())
+    }
+
+    /// A box turned about x so that its top edge leans `lean` across z.
+    fn leaning_box(k: &mut Kernel, lean: f64) -> Result<Brep> {
+        use crate::topology::proto_topology::p1::api_transform::{api_rotate, TransformObject};
+        let mut b = create_box(k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0)?;
+        let degrees = det::asin(lean / 10.0).to_degrees();
+        let (o, x) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        api_rotate(k, Some(TransformObject::Brep(&mut b)), o, x, degrees)?;
+        Ok(b)
+    }
+
+    #[test]
+    fn a_leaning_box_is_a_prism_only_within_its_own_tolerance() -> Result<()> {
+        let mut k = Kernel::default();
+        let along_z = slab(
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let upright = leaning_box(&mut k, 0.0)?;
+        let zone = brep_zone_tol_3d(&k, &upright, SmallTopoType::default());
+        assert!(zone > 0.0 && zone < 1e-3, "{zone}");
+        // leaning a thousandth of its tolerance: its walls moved along z still meet within it
+        let slight = leaning_box(&mut k, zone * 1e-3)?;
+        assert!(slab_is_prism(&k, &slight, &along_z)?);
+        // leaning fifty times its tolerance: its walls moved past the face by the slab's
+        // depth would open a gap wider than the tolerance the part keeps
+        let leaning = leaning_box(&mut k, zone * 50.0)?;
+        assert!(!slab_is_prism(&k, &leaning, &along_z)?);
         Ok(())
     }
 }

@@ -55,6 +55,51 @@ use super::{ErrorKind, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NUL
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::nurbs::b_spline_surface::SurfParamType;
 
+/// A bounded ordered linear solve refusal, preserving its numerical stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearSolveFailure {
+    /// The bounded storage allocation failed.
+    Allocation,
+    /// The block reconstruction does not produce finite values.
+    BlocksNonFinite,
+    /// The banded fit does not produce finite values.
+    FitNonFinite,
+    /// The banded fit has no positive Cholesky pivot.
+    FitSingular,
+    /// Buffer or ownership dimensions disagree.
+    InvalidShape,
+    /// The dense patch does not produce finite values.
+    PatchNonFinite,
+    /// The dense patch has no positive finite Cholesky pivot.
+    PatchSingular,
+    /// More coordinates are shared than the bounded Schur solve permits.
+    SharedLimit {
+        /// Shared coordinate count.
+        given: usize,
+    },
+    /// A declared dimension exceeds the solver bound.
+    TooLarge,
+}
+
+impl core::fmt::Display for LinearSolveFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Allocation => f.write_str("the ordered solve storage cannot be allocated"),
+            Self::BlocksNonFinite => f.write_str("the patches' equations have no finite solution"),
+            Self::FitNonFinite => f.write_str("the fit is not finite"),
+            Self::FitSingular => f.write_str("the fit's equations are singular"),
+            Self::InvalidShape => f.write_str("the fit's equations are out of shape"),
+            Self::PatchNonFinite => f.write_str("the patch's equations have no finite solution"),
+            Self::PatchSingular => f.write_str("the patch's equations are singular"),
+            Self::SharedLimit { given } => write!(
+                f,
+                "{given} unknowns shared by the patches about the centre (at most 4000)"
+            ),
+            Self::TooLarge => f.write_str("the ordered solve dimension exceeds its limit"),
+        }
+    }
+}
+
 /// Why a NURBS routine fails.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -103,6 +148,8 @@ pub enum NurbsFailure {
         /// The index of the knot that is smaller than its predecessor.
         index: usize,
     },
+    /// An ordered spline fitting solve failed.
+    LinearSolve(LinearSolveFailure),
     /// The memory for the result cannot be allocated.
     Memory,
     /// The output has no row for even the point itself, so no derivative order can be
@@ -513,7 +560,7 @@ impl BSplineFailure {
     /// [`ErrorKind::InvalidInput`] for a check of the caller's arguments or curve,
     /// [`ErrorKind::Unsupported`] for a curve the method does not take,
     /// [`ErrorKind::NotWithinTolerance`] for a result outside the tolerance asked for; the
-    /// kind of its status otherwise.
+    /// kind its status had otherwise, named per variant.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
@@ -552,7 +599,8 @@ impl BSplineFailure {
             | Self::TooFewBreakpoints { .. }
             | Self::TooManyVectors { .. }
             | Self::TrimDomainOutside
-            | Self::WeightOnNonRational => ErrorKind::InvalidInput,
+            | Self::WeightOnNonRational
+            | Self::ZeroAxis => ErrorKind::InvalidInput,
             Self::ArcLoopDegenerate { .. }
             | Self::ArcSweepDegenerate { .. }
             | Self::GeneratorOnAxis
@@ -564,11 +612,20 @@ impl BSplineFailure {
             | Self::NoFootWithinTolerance { .. }
             | Self::PointOffSurface { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
+            Self::DegreeOutside { .. }
+            | Self::EndsApart { .. }
+            | Self::EndsCoincide
+            | Self::ExpansionChangesCounts
+            | Self::Failed(_)
+            | Self::JoinNotBuilt
+            | Self::NoNurbsForm
+            | Self::ParameterOutside { .. }
+            | Self::RoutineFailed => ErrorKind::Failed,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::NotRational | Self::NotIntersectionCurve | Self::ArcKindUnsupported => {
                 ErrorKind::Unsupported
             }
             Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
-            _ => ErrorKind::of_status(self.comparison_status()),
         }
     }
 }
@@ -797,7 +854,7 @@ impl NurbsFailure {
     /// `None` for a B-spline method's failure, which stores none.
     pub(crate) const fn nlib_number(&self) -> Option<i32> {
         Some(match self {
-            Self::BSpline(_) => return None,
+            Self::BSpline(_) | Self::LinearSolve(_) => return None,
             Self::CallFailed => 13,
             Self::CurveDefinition => 1,
             Self::Degree | Self::DegreeTooHigh { .. } => 3,
@@ -860,6 +917,7 @@ impl core::fmt::Display for NurbsFailure {
             Self::KnotsDecrease { index } => {
                 write!(f, "the knot vector decreases at knot {index}")
             }
+            Self::LinearSolve(reason) => reason.fmt(f),
             Self::Memory => f.write_str("the memory for the result cannot be allocated"),
             Self::NoDerivativeRows => f.write_str("the output has no row for the point itself"),
             Self::NotConverged => f.write_str("the iteration did not converge"),
@@ -992,6 +1050,40 @@ pub use super::upstream_status;
 mod tests {
     use super::*;
     use crate::SolidError;
+
+    /// The B-spline causes that took their class from their status have it whatever status
+    /// they are recorded with (#21871).
+    #[test]
+    fn b_spline_causes_have_their_class_whatever_their_status() {
+        let cases = [
+            (
+                BSplineFailure::DegreeOutside {
+                    given: 9,
+                    min: 1,
+                    max: 3,
+                },
+                ErrorKind::Failed,
+            ),
+            (BSplineFailure::EndsCoincide, ErrorKind::Failed),
+            (BSplineFailure::ExpansionChangesCounts, ErrorKind::Failed),
+            (BSplineFailure::Failed("x"), ErrorKind::Failed),
+            (BSplineFailure::JoinNotBuilt, ErrorKind::Failed),
+            (BSplineFailure::Missing("x"), ErrorKind::Missing),
+            (BSplineFailure::NoNurbsForm, ErrorKind::Failed),
+            (
+                BSplineFailure::ParameterOutside {
+                    parameter: 2.0,
+                    lo: 0.0,
+                    hi: 1.0,
+                },
+                ErrorKind::Failed,
+            ),
+            (BSplineFailure::RoutineFailed, ErrorKind::Failed),
+            (BSplineFailure::ZeroAxis, ErrorKind::InvalidInput),
+        ]
+        .map(|(b, kind)| (NurbsFailure::BSpline(b), kind));
+        crate::error::tests::assert_kind_of_cause(&cases);
+    }
 
     #[test]
     fn a_stage_failure_is_a_defect_and_a_typed_cause_keeps_its_status() {

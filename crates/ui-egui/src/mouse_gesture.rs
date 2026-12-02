@@ -190,7 +190,7 @@ pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
                 "render.camera.fit" => "render.radial_fit",
                 _ => "render.radial_compare",
             };
-            Some(cmd(app, id, app.tr(key)))
+            Some(cmd(app, id, app.tr_by_id(key)))
         }
         _ => match ACTIONS.iter().find(|(i, _, _)| *i == id) {
             Some((i, label, icon)) => Some(act(i, label, icon)),
@@ -699,7 +699,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                     let tool_labels: Vec<_> = tool_labels.iter().map(String::as_str).collect();
                     let columns = [
                         crate::ui_kit::Column::new(solidcraft_ui_text::tr_label("Position"), 0.0),
-                        crate::ui_kit::Column::new(solidcraft_ui_text::tr("prefs.structure.tools"), 1.0)
+                        crate::ui_kit::Column::new(tr!("prefs.structure.tools"), 1.0)
                             .flex()
                             .min_content_width(crate::ui_kit::ContentWidth::dropdown(ui, &tool_labels)),
                         crate::ui_kit::Column::new(solidcraft_ui_text::tr_label("Actions"), 0.0).min_content_width(

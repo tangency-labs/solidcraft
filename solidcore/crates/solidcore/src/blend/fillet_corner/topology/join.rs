@@ -39,6 +39,7 @@ use crate::error::blend::CornerShape;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::topology::brep::p7::LOOP_GAP_ZONES;
 use crate::topology::edgeuse::p1 as eu1;
@@ -483,32 +484,66 @@ fn rolled_sides(
         return Ok(out);
     }
     for ((slot, own), between) in out.iter_mut().zip(side).zip(between.iter_mut()) {
-        let [only] = between.as_slice() else {
+        if between.is_empty() || between.len() > 2 {
             continue;
-        };
-        let edge = eu1::edge(target, *only)?
-            .ok_or_else(|| invalid("edge use between the blends without edge"))?;
-        let bounds = crate::topology::edge::faces(target, edge, None)?;
+        }
+        let mut rolled = [None, None];
+        let mut effective = [None, None];
         for bb in 0..2 {
-            let (Some(&Some(face)), Some(&other), Some(&id)) =
-                (own.get(bb), own.get(1 - bb), ids.get(bb))
-            else {
+            let (Some(&Some(face)), Some(&id)) = (own.get(bb), ids.get(bb)) else {
                 continue;
             };
             let solver = live(solvers, id)?;
-            if solver.rolled_faces.iter().all(Option::is_none) {
-                continue;
-            }
-            let rail = solver.find_index_of_rail_on_face(target, Some(face))?;
-            let Some(onto) = solver.rolled_faces.get(rail).copied().flatten() else {
-                continue;
+            let onto = if solver.rolled_faces.iter().any(Option::is_some) {
+                let rail = solver.find_index_of_rail_on_face(target, Some(face))?;
+                solver.rolled_faces.get(rail).copied().flatten()
+            } else {
+                None
             };
-            if other == Some(onto) && bounds.contains(&face) && bounds.contains(&onto) {
-                *slot = Some(onto);
-                break;
+            if let Some(r) = rolled.get_mut(bb) {
+                *r = onto;
+            }
+            if let Some(e) = effective.get_mut(bb) {
+                *e = Some(onto.unwrap_or(face));
             }
         }
-        if slot.is_some() {
+        let ([Some(e0), Some(e1)], [Some(f0), Some(f1)]) = (effective, *own) else {
+            continue;
+        };
+        let [r0, r1] = rolled;
+        if e0 != e1 || (r0.is_none() && r1.is_none()) {
+            continue;
+        }
+        let onto = e0;
+        let matches = match between.as_slice() {
+            [only] => {
+                let edge = eu1::edge(target, *only)?
+                    .ok_or_else(|| invalid("edge use between the blends without edge"))?;
+                let bounds = crate::topology::edge::faces(target, edge, None)?;
+                (r0.is_some() && bounds.contains(&f0) && bounds.contains(&onto))
+                    || (r1.is_some() && bounds.contains(&f1) && bounds.contains(&onto))
+                    || (r0.is_some()
+                        && r1.is_some()
+                        && bounds.contains(&f0)
+                        && bounds.contains(&f1))
+            }
+            [first, second] if r0.is_some() && r1.is_some() => {
+                let e_first = eu1::edge(target, *first)?
+                    .ok_or_else(|| invalid("edge use between the blends without edge"))?;
+                let e_second = eu1::edge(target, *second)?
+                    .ok_or_else(|| invalid("edge use between the blends without edge"))?;
+                let b0 = crate::topology::edge::faces(target, e_first, None)?;
+                let b1 = crate::topology::edge::faces(target, e_second, None)?;
+                (b0.contains(&f0) && b0.contains(&onto) && b1.contains(&f1) && b1.contains(&onto))
+                    || (b0.contains(&f1)
+                        && b0.contains(&onto)
+                        && b1.contains(&f0)
+                        && b1.contains(&onto))
+            }
+            _ => false,
+        };
+        if matches {
+            *slot = Some(onto);
             between.clear();
         }
     }
@@ -642,11 +677,11 @@ fn seam_point_farthest_from_plane(
     let e1 = (from - centre).unitize().ok()?;
     let w = to - centre;
     let e2 = (w - e1 * w.dot(e1)).unitize().ok()?;
-    let phi = w.dot(e2).atan2(w.dot(e1));
+    let phi = det::atan2(w.dot(e2), w.dot(e1));
     let (a, b) = (plane_normal.dot(e1), plane_normal.dot(e2));
-    let point = |t: f64| centre + (e1 * t.cos() + e2 * t.sin()) * radius;
+    let point = |t: f64| centre + (e1 * det::cos(t) + e2 * det::sin(t)) * radius;
     let distance = |t: f64| plane_normal.dot(point(t) - plane_origin).abs();
-    let peak = b.atan2(a);
+    let peak = det::atan2(b, a);
     let mut best = (0.0, distance(0.0));
     for t in [phi, peak, peak + crate::math::PI, peak - crate::math::PI] {
         if (0.0..=phi).contains(&t) && distance(t) > best.1 {
@@ -1091,12 +1126,12 @@ mod tests {
             Point3::new(0.0, 0.0, 0.0),
         );
         let a = 0.1_f64;
-        let pole = Point3::new(0.0, -a.sin(), a.cos());
+        let pole = Point3::new(0.0, -det::sin(a), det::cos(a));
         let p = seam_point_farthest_from_plane(c, 1.0, Point3::new(1.0, 0.0, 0.0), pole, o, n)
             .expect("the arc is defined");
         assert!(p.distance(pole) < 1e-12, "{p:?}");
         // a seam over the top: from (1, 0, 0) through (0, -1, 0)... to a pole near (-1, 0, 0)
-        let far = Point3::new(-a.cos(), -a.sin(), 0.0);
+        let far = Point3::new(-det::cos(a), -det::sin(a), 0.0);
         let p = seam_point_farthest_from_plane(c, 1.0, Point3::new(1.0, 0.0, 0.0), far, o, n)
             .expect("the arc is defined");
         assert!((n.dot(p - o).abs() - 1.0).abs() < 1e-12, "{p:?}");

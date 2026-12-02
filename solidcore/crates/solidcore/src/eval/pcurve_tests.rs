@@ -1237,6 +1237,57 @@ fn a_full_period_loop_is_centered_on_the_base_period() {
     }
 }
 
+/// A loop round a spline closed in u whose face is a little longer than the patch: its rims lie
+/// 5 µm past each end of the v range (a writer that holds a face on a longer patch than the one
+/// it writes leaves the face's trims there, on the patch continued). No pole is certified at
+/// the uses' starts there at the fit tolerance, and the query for one is refused, the points
+/// being far past the range for that reach (`OffRangeBeyondReach`); the loop is closed all the
+/// same, its uses a period apart where they were given so and in the base period, as on a
+/// patch that does not close, where no pole is asked for. The refusal refused the loop, so a
+/// tube a few µm shorter than its face was left out of its part.
+#[test]
+fn a_loop_round_a_closed_spline_past_the_ends_of_its_other_range_is_closed() {
+    // A square tube of side 4 and height 3, closed in u (period 4), v its height in mm.
+    let surface = Surface::Spline {
+        u_knots: vec![0., 0., 1., 2., 3., 4., 4.],
+        v_knots: vec![0., 0., 3., 3.],
+        points: [[-2., -2.], [2., -2.], [2., 2.], [-2., 2.], [-2., -2.]]
+            .map(|[x, y]| vec![[x, y, 0.], [x, y, 3.]])
+            .to_vec(),
+    };
+    let (lo, hi, fit) = (-5e-3, 3. + 5e-3, 1e-3);
+    // The premise: 5 µm past the range is far past it at a reach of 1 µm.
+    let eval = SurfaceEval::new(&surface).unwrap();
+    for at in [[0., lo], [4., hi]] {
+        assert!(
+            matches!(eval.pole_if_certified(at, fit), Err(EvalError::OffRange(_))),
+            "{at:?}"
+        );
+    }
+    let on = On::new(&surface).unwrap();
+    let line = |a, b| Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: vec![a, b],
+    };
+    // Round the tube and up and down its seam, counter-clockwise in (u, v); given on the base
+    // period, a period on and two back.
+    let given = |offset: f64| {
+        vec![
+            (line([offset, lo], [offset + 4., lo]), true),
+            (line([offset + 4., lo], [offset + 4., hi]), true),
+            (line([offset + 4., hi], [offset, hi]), true),
+            (line([offset, hi], [offset, lo]), true),
+        ]
+    };
+    for offset in [0., 4., -8.] {
+        let mut uses = given(offset);
+        on.close(&mut uses, fit).unwrap();
+        for ((got, _), (base, _)) in uses.iter().zip(given(0.)) {
+            assert_eq!(points(got), points(&base), "given {offset} on");
+        }
+    }
+}
+
 /// Splines closed on themselves in u (their first and last control rows the same) are periodic
 /// there, one knot interval per period: a ring of a torus bounded by two circles and a seam used
 /// twice (SMLib's fillet round a hole's rim), a NURBS cylinder, and a NURBS dome whose seam runs
@@ -1757,6 +1808,15 @@ fn intersection_curves_lie_on_both_surfaces() {
         tolerance: 0.2,
     };
     let eval = CurveEval::new(&curve).unwrap();
+    for t in [0.25, 3.5, 7.75, 11.25] {
+        let (_, tangent) = eval.parameter_derivs(t).unwrap();
+        let h = 1e-5;
+        let difference = (eval.point(t + h).unwrap() - eval.point(t - h).unwrap()) * (0.5 / h);
+        assert!(
+            tangent.dist(difference) < 1e-8,
+            "{t}: {tangent:?} {difference:?}"
+        );
+    }
     for i in 0..=48 {
         let p = eval.point(12. * i as f64 / 48.).unwrap();
         assert!(

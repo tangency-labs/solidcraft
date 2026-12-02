@@ -15,7 +15,7 @@ mod cell_grid;
 mod curves;
 mod develop;
 mod dxf;
-mod exchange;
+pub(crate) mod exchange;
 mod frames;
 mod hatch;
 mod hole_stacks;
@@ -28,10 +28,13 @@ mod points;
 mod profiles;
 mod projection;
 mod query;
+mod regions;
 mod runtime;
 mod sections;
 mod shaft_spline;
 mod tessellate;
+mod threads;
+mod topology;
 mod tube_cope;
 
 use crate::body::Body;
@@ -94,6 +97,7 @@ impl From<KernelError> for BackendError {
             }
             KernelError::Internal(m) => BackendError::Internal(m),
             KernelError::Failed(m) => BackendError::Failed(m),
+            KernelError::Wrapper { call, error, note } => BackendError::Failed(crate::wrapper_words(&call, &error, &note)),
             // The words after "the operation failed: ", so the way back reads the same.
             KernelError::Lip(r) => BackendError::Failed(format!("raising a band: {r}")),
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
@@ -101,6 +105,7 @@ impl From<KernelError> for BackendError {
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             // The words after "invalid input: ", as the emboss's other refusals read.
             KernelError::Emboss(r) => BackendError::Invalid(format!("emboss: {r}")),
+            KernelError::WallFolds { op, largest } => BackendError::Invalid(crate::fold_words(&op, &largest)),
         }
     }
 }

@@ -8,7 +8,11 @@
 //! Deviations: a run of off-face intervals between two stretches on the face is skipped
 //! when it both leaves and returns on or beyond the cross section at the same end of the
 //! filleted edge (#1580; a run past one end and back past the other, round the far side
-//! of a closed rail, is judged, #2175); `518566f` tries [`leaves_past_an_end`] only for
+//! of a closed rail, is judged, #2175, unless it crosses the face's one side edge that joins
+//! both ends both ways and no stretch of it lies in span: the extension past an end across
+//! the short gap to the other end of an edge that runs nearly all round a closed loop lies
+//! in the end face between the ends, SolidCraft #19684);
+//! `518566f` tries [`leaves_past_an_end`] only for
 //! the first and last runs and refuses such a round. Such a run's leave (or return) is
 //! also past an end where it crosses the face's side edge at that end heading out past it
 //! (or in from beyond it), as for a first or last run ([`past_end_through_side_edge`]): a
@@ -1130,8 +1134,9 @@ impl FilletSolver {
                         // `518566f` tried only the first and last runs). A run that leaves
                         // past one end and comes back past the other here is one of an open
                         // rail's, and is judged as the fork judges it
-                        // (tangency-labs/solidcore#2175); a closed rail's is judged by its
-                        // stretches in span above (#17646).
+                        // (tangency-labs/solidcore#2175) where it has a stretch in span
+                        // (below); a closed rail's is judged by its stretches in span above
+                        // (#17646).
                         let back = run_end_past(
                             solver.solver(),
                             k,
@@ -1159,6 +1164,36 @@ impl FilletSolver {
                             || back.is_some_and(|b| pinched_back == Some(b))
                         {
                             continue;
+                        }
+                        // A run that leaves past one end and comes back past the other across
+                        // the face's one side edge that joins both ends (a loop of the filleted
+                        // edge and one other: a notch across a closed outline's seam), with no
+                        // stretch in span (where the edge point nearest the rail is not an end),
+                        // lies in the end face between the ends, which the corners there trim,
+                        // as a closed rail's run wholly past its ends is (#17646): the extension
+                        // past one end crosses the short gap to the other and comes back onto
+                        // its face just beyond it (SolidCraft #19684). A run past an end only by
+                        // its cross section has run on along the face past the other end, where
+                        // the next edge of the loop is, and is judged.
+                        if back.is_some() {
+                            let fil_edge = filleted_edge(solver.solver(), target)?;
+                            let left = side_edge_ends(target, fil_edge, face, leave)?;
+                            let came = side_edge_ends(target, fil_edge, face, &last.end)?;
+                            // the side edges it crosses leaving and coming back stand at the two
+                            // ends between them: the side edge joining both (a loop of the edge
+                            // and one other), or the side edges of the gap between the ends (a
+                            // wall a notch cuts, its edges at either end of the gap: SolidCraft
+                            // #19691, the chamfer of a rim one edge and a notch's arc)
+                            let across_the_gap = !left.is_empty()
+                                && !came.is_empty()
+                                && [0, 1].iter().all(|i| left.contains(i) || came.contains(i));
+                            let run = [Extent1d::from_min_max(d_leave, d_back)];
+                            if across_the_gap
+                                && in_span_stretches(solver.solver(), k, target, &curve, &run)?
+                                    .is_empty()
+                            {
+                                continue;
+                            }
                         }
                         wraps = back.is_some();
                     }
