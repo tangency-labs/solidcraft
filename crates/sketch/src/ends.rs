@@ -64,18 +64,41 @@ fn profile_curve(sk: &Sketch, ci: usize) -> bool {
 /// not on the part of its line or circle that runs on past its ends.
 fn on_drawn_curve(sk: &Sketch, p: usize, ci: usize) -> bool {
     let Some(at) = sk.point(p).filter(|v| v.x.is_finite() && v.y.is_finite()) else { return false };
-    sk.segs(ci).into_iter().any(|seg| seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL)
+    let near = |seg: &Seg2| seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL;
+    // Lines, arcs and circles without building their segments: this runs for every point held
+    // on a curve each time the sketch changes.
+    match sk.curves.get(ci).map(|c| &c.kind) {
+        Some(&CurveKind::Line { a, b }) => sk.point(a).zip(sk.point(b)).is_some_and(|(a, b)| near(&Seg2::Line { a, b })),
+        // A circle is drawn all the way round.
+        Some(&CurveKind::Circle { c, r }) => sk.point(c).is_some_and(|c| (c.dist(at) - r.abs()).abs() <= END_TOL),
+        Some(&CurveKind::Arc { c, a, b }) => match (sk.point(c), sk.point(a), sk.point(b)) {
+            (Some(c), Some(pa), Some(pb)) => {
+                let start = (pa - c).angle();
+                let mut sweep = (pb - c).angle() - start;
+                while sweep <= 1e-12 {
+                    sweep += std::f64::consts::TAU;
+                }
+                near(&Seg2::Arc { center: c, radius: c.dist(pa), start, sweep })
+            }
+            _ => false,
+        },
+        _ => sk.segs(ci).iter().any(near),
+    }
 }
 
-/// Whether one of the curve ends `place_ends` (the ends at a held point's place) is one corner with
-/// an end of curve `ci` in profile finding's `corners` ([`crate::profiles::joined_end_corners`]):
-/// ends a little apart that it joins, such as a line's and an arc's ends that each lie on the
-/// other curve where they meet tangentially (#14256). The point is held there though it lies just
-/// past `ci`'s end.
-fn joined_past_end(sk: &Sketch, ci: usize, place_ends: &[usize], corners: &[usize]) -> bool {
+/// Whether one of the curve ends `place_ends` (the ends at a held point's place, as (place, end)
+/// pairs) is one corner with an end of curve `ci` in profile finding's `corners`
+/// ([`crate::profiles::joined_end_corners`]): ends a little apart that it joins, such as a line's
+/// and an arc's ends that each lie on the other curve where they meet tangentially (#14256). The
+/// point is held there though it lies just past `ci`'s end.
+fn joined_past_end(sk: &Sketch, ci: usize, place_ends: &[(usize, usize)], corners: &[usize]) -> bool {
     let Some((qa, qb)) = sk.curves.get(ci).and_then(|c| c.kind.ends()) else { return false };
     let corner = |p: usize| corners.get(p).copied();
-    place_ends.iter().filter(|&&e| e != qa && e != qb).any(|&e| corner(e).is_some() && (corner(e) == corner(qa) || corner(e) == corner(qb)))
+    place_ends
+        .iter()
+        .map(|&(_, e)| e)
+        .filter(|&e| e != qa && e != qb)
+        .any(|e| corner(e).is_some() && (corner(e) == corner(qa) || corner(e) == corner(qb)))
 }
 
 /// A box around a segment (conservative for curved ones).
@@ -105,8 +128,6 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
     // on a profile curve.
     let mut ends_at = vec![0usize; n];
     let mut held = vec![false; n];
-    // Per place: the profile curve ends there.
-    let mut place_ends: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut ends: Vec<(usize, usize)> = Vec::new();
     for (ci, c) in sk.curves.iter().enumerate() {
         if !profile_curve(sk, ci) {
@@ -118,9 +139,6 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
             if let Some(k) = ends_at.get_mut(g) {
                 *k += 1;
             }
-            if let Some(e) = place_ends.get_mut(g).filter(|e| !e.contains(&p)) {
-                e.push(p);
-            }
         }
         // Lines shorter than profile finding keeps are left out of profiles too.
         let degenerate = matches!(c.kind, CurveKind::Line { .. }) && sk.point(a).zip(sk.point(b)).is_some_and(|(pa, pb)| pa.dist(pb) <= END_TOL);
@@ -131,8 +149,10 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
             }
         }
     }
-    // Profile finding's corners, read only when an end is held past a curve's end.
-    let mut corners: Option<Vec<usize>> = None;
+    // Each profile curve end with its place, sorted by place, and profile finding's corners: made
+    // only when an end is held past a curve's end. Repeats (a point shared by two curves) don't
+    // change the result.
+    let mut past: Option<(Vec<(usize, usize)>, Vec<usize>)> = None;
     for c in &sk.constraints {
         // Held only where the point is on the curve as drawn. The solver keeps a point on a
         // line's or an arc's whole line or circle, so an end can sit just past the other curve's
@@ -147,12 +167,27 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
             continue;
         }
         let g = find(&mut group, p);
-        let at_place = place_ends.get(g).map_or(&[][..], Vec::as_slice);
-        let joined = |corners: &mut Option<Vec<usize>>| {
-            let corners = corners.get_or_insert_with(|| crate::profiles::joined_end_corners(sk));
-            joined_past_end(sk, target, at_place, corners)
-        };
-        if (on_drawn_curve(sk, p, target) || (!at_place.is_empty() && joined(&mut corners)))
+        if held.get(g).copied().unwrap_or(true) || on_drawn_curve(sk, p, target) {
+            if let Some(h) = held.get_mut(g) {
+                *h = true;
+            }
+            continue;
+        }
+        if past.is_none() {
+            let mut place_ends = Vec::new();
+            for (ci, c) in sk.curves.iter().enumerate() {
+                if let Some((a, b)) = c.kind.ends().filter(|_| profile_curve(sk, ci)) {
+                    for e in [a, b] {
+                        place_ends.push((find(&mut group, e), e));
+                    }
+                }
+            }
+            place_ends.sort_unstable();
+            past = Some((place_ends, crate::profiles::joined_end_corners(sk)));
+        }
+        let Some((place_ends, corners)) = &past else { continue };
+        let at_place = &place_ends[place_ends.partition_point(|e| e.0 < g)..place_ends.partition_point(|e| e.0 <= g)];
+        if joined_past_end(sk, target, at_place, corners)
             && let Some(h) = held.get_mut(g)
         {
             *h = true;

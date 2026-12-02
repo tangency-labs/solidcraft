@@ -208,6 +208,55 @@ fn ends_held_just_past_each_other_with_a_third_end_as_near_are_open() {
     assert!(report.open.contains(&p[1]) && report.open.contains(&p[2]), "{report:?}");
 }
 
+/// `n` squares in a row, each with its bottom side two lines whose ends are held on each other
+/// just past their ends (the case that reads profile finding's corners), and `n` lines meeting
+/// at one shared point; returns the best time of three `loose_ends` reports.
+fn time_loose_ends(n: usize) -> std::time::Duration {
+    let mut sk = Sketch::new();
+    let h = 0.0000175;
+    for i in 0..n {
+        let x = 20.0 * i as f64;
+        let p: Vec<usize> = [v(x, 0.0), v(x + 5.0 - h, 0.0), v(x + 5.0 + h, 0.0), v(x + 10.0, 0.0), v(x + 10.0, 10.0), v(x, 10.0)]
+            .iter()
+            .map(|q| sk.add_point(*q, None).unwrap())
+            .collect();
+        let first = sk.add_line_pts(p[0], p[1], None).unwrap();
+        let second = sk.add_line_pts(p[2], p[3], None).unwrap();
+        for (a, b) in [(3, 4), (4, 5), (5, 0)] {
+            sk.add_line_pts(p[a], p[b], None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::PointOnCurve { p: p[1], c: second }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p: p[2], c: first }, None).unwrap();
+    }
+    let hub = sk.add_point(v(0.0, -100.0), None).unwrap();
+    for i in 0..n {
+        let a = i as f64 / n as f64 * std::f64::consts::TAU;
+        let rim = sk.add_point(v(50.0 * a.cos(), -100.0 + 50.0 * a.sin()), None).unwrap();
+        sk.add_line_pts(hub, rim, None).unwrap();
+    }
+    (0..3)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let report = loose_ends(&sk);
+            let took = t.elapsed();
+            assert_eq!(report.open.len(), n, "only the spokes' rim ends are open");
+            took
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// Loose ends cost about the same per curve at any size, also where ends are held past each other
+/// and where many curves meet at one point: eight times the curves take well under 32 times as
+/// long.
+#[test]
+fn loose_ends_take_linear_time() {
+    let small = time_loose_ends(250).max(std::time::Duration::from_millis(1));
+    let large = time_loose_ends(2000);
+    eprintln!("loose ends: 250 in {small:?}, 2000 in {large:?}");
+    assert!(large < small * 32, "250 in {small:?}, 2000 in {large:?}");
+}
+
 /// A point held on a curve where that curve is drawn stays tied, at its middle and at an end.
 #[test]
 fn an_end_held_on_the_drawn_curve_stays_tied() {
