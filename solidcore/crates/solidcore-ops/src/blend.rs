@@ -290,7 +290,9 @@ pub struct Hole {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Blended {
     /// Per edge asked, whether a larger round that overflowed its faces and went first removed
-    /// it whole (nothing of it was left to round).
+    /// it whole (nothing of it was left to round). An asked edge that the blend joined into
+    /// another before rounding (a short seam piece, or a pick through a vertex where only splits
+    /// meet) reports `false`: the edge it joined carries the flag.
     pub dropped: Vec<bool>,
     /// With [`Corners::Open`], each set-back corner's hole, in the setbacks' order (none
     /// otherwise).
@@ -3004,7 +3006,19 @@ fn blend_on_body(
     } else {
         None
     };
+    // the body is a clean copy, whose edges are not the asked ones (the crossings below)
     let merged = through.is_some();
+    // the split cleanup joined picks into others: the overflowing rounds do not go first then,
+    // as before #23831. Where the splits came out and every pick stayed (a corner three or more
+    // picks share stays a vertex), they may.
+    let split_joined = through
+        .as_ref()
+        .is_some_and(|(_, left, _)| left.len() < picked.len());
+    // each pick's place among the asked edges, through the cleanups below, for `dropped`
+    let places: Vec<usize> = match &through {
+        Some((_, _, kept)) => kept.clone(),
+        None => (0..picked.len()).collect(),
+    };
     // the asked edges, at their places in `edges`, for the crossings noted below
     let asked = picked.clone();
     let (picked, sizes): (Vec<EdgeId>, Vec<f64>) = match through {
@@ -3021,7 +3035,8 @@ fn blend_on_body(
     // a piece of the chain that a closed face's seam (a B-spline's, a cone's or a torus's) cuts
     // off no longer than the blend reaches: the seam moved off the chain first, on a copy, the
     // pieces joined (#19691, #23648, #19689)
-    let (picked, sizes, asked) = match off_short_seam_pieces(k, b, &picked, &asked, &sizes)? {
+    let (picked, sizes, asked, places) = match off_short_seam_pieces(k, b, &picked, &asked, &sizes)?
+    {
         Some(off) => {
             *b = off.body;
             let sizes = off
@@ -3029,14 +3044,19 @@ fn blend_on_body(
                 .iter()
                 .filter_map(|&(i, _)| sizes.get(i).copied())
                 .collect();
+            let places = off
+                .kept
+                .iter()
+                .filter_map(|&(i, _)| places.get(i).copied())
+                .collect();
             let picks = off.kept.iter().map(|&(_, e)| e).collect();
-            (picks, sizes, off.asked)
+            (picks, sizes, off.asked, places)
         }
-        None => (picked, sizes, asked),
+        None => (picked, sizes, asked, places),
     };
     let each = sizes.as_slice();
     let may_go_first = OVERFLOW_GOES_FIRST
-        && !merged
+        && !split_joined
         && back.is_empty()
         && corners == Corners::Filled
         && picked.len() > 1;
@@ -3093,6 +3113,7 @@ fn blend_on_body(
             let note = crate::session::note();
             let rolled_input = brep_copy(k, input)?;
             let mut rolled_dropped = dropped.clone();
+            let mut rolled_picks = vec![false; picked.len()];
             let rolled = roll_over(
                 k,
                 b,
@@ -3102,7 +3123,7 @@ fn blend_on_body(
                 section,
                 turn,
                 &stopped.roll_overs,
-                &mut rolled_dropped,
+                &mut rolled_picks,
                 contract,
             )
             .and_then(|r| match r {
@@ -3116,6 +3137,7 @@ fn blend_on_body(
             match rolled {
                 Ok(Ok(rolled)) => {
                     *b = rolled;
+                    spread_dropped(&rolled_picks, &places, &mut rolled_dropped);
                     return Ok(Ok(Blended {
                         dropped: rolled_dropped,
                         holes: Vec::new(),
@@ -3195,6 +3217,7 @@ fn blend_on_body(
         };
         let mitred = std::mem::take(&mut stopped.mitred);
         let overflowing = stopped.overflow.take().unwrap_or_default();
+        let mut first_picks = vec![false; picked.len()];
         return match overflow_first(
             k,
             b,
@@ -3205,11 +3228,12 @@ fn blend_on_body(
             turn,
             &overflowing,
             &mitred,
-            &mut dropped,
+            &mut first_picks,
             contract,
         )? {
             Ok(made) => {
                 *b = made;
+                spread_dropped(&first_picks, &places, &mut dropped);
                 Ok(done(k, b, expect, contract)?.map(|()| Blended {
                     dropped,
                     holes: Vec::new(),
@@ -3511,20 +3535,25 @@ fn splits_out_at(
             seen.entry(v).or_default().push(i);
         }
     }
-    let at: PickVertices = seen
+    let (at, held): (PickVertices, PickVertices) = seen
         .into_iter()
         .filter_map(|(v, mut at)| {
             at.sort_unstable();
             (at.len() >= 2).then_some((v, at))
         })
-        .filter(|(_, picks)| only.is_none_or(|only| only.contains(picks)))
-        .collect();
+        .partition(|(_, picks)| only.is_none_or(|only| only.contains(picks)));
+    // the edges at a shared vertex whose splits stay (one with another edge of the body
+    // there): a split that runs from it to a vertex whose splits come out stays too
+    let mut stays: HashSet<EdgeId> = HashSet::new();
+    for &v in held.keys() {
+        stays.extend(vertex::edges(&c, v, None)?);
+    }
     let mut free: HashSet<EdgeId> = HashSet::new();
     for &v in at.keys() {
         free.extend(
             vertex::edges(&c, v, None)?
                 .into_iter()
-                .filter(|e| !picks.contains(e)),
+                .filter(|e| !picks.contains(e) && !stays.contains(e)),
         );
     }
     let keep_edges: Vec<EdgeId> = c
@@ -3550,6 +3579,17 @@ fn splits_out_at(
     )?;
     c.refresh_cached_topology();
     Ok(Some((c, picks, at)))
+}
+
+/// `picks`, one flag per pick left after the cleanups, onto `dropped`, one per asked edge, at
+/// each pick's place among the asked edges (`places`). An asked edge joined into another keeps
+/// its `false`: the edge it joined carries the flag.
+fn spread_dropped(picks: &[bool], places: &[usize], dropped: &mut [bool]) {
+    for (&d, &place) in picks.iter().zip(places) {
+        if let Some(flag) = dropped.get_mut(place) {
+            *flag |= d;
+        }
+    }
 }
 
 /// The result contract on the body in place ([`finish_under`]).
