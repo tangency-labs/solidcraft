@@ -1,0 +1,180 @@
+//! Picking a line in a drawing view, shared by the Drawing tools that pick one (Dimension, Balloon,
+//! Center Mark): what is under the pointer ([`pick`]), shaded before the click and looked up once
+//! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
+//! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
+use serde_json::{Value, json};
+use solidcraft_engine::{
+    doc::drawing::dimension::EdgePick,
+    drawing_scene,
+    geom::{Seg2Geom, Vec2Geom},
+};
+use solidcraft_kernel::api::record::{Seg2, Vec2, Vec3};
+use solidcraft_kernel::hlr::Source;
+use solidcraft_theme::Tokens;
+
+use crate::{SolveApp, drawing_sheet_page::OnScreen};
+
+/// How far the pointer moves on paper, in screen points, before what is under it is looked up again
+/// (and the Dimension tool's preview laid out again).
+pub(super) const RELAYOUT_PX: f64 = 1.0;
+
+/// What a click would pick where the pointer is, looked up once for each place the pointer rests:
+/// it is shaded before the click, as a sketch shades the curve under the pointer.
+pub(super) struct Hover {
+    sheet: u64,
+    revision: u64,
+    at: Vec2,
+    hit: Option<(u64, Picked)>,
+}
+
+/// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
+/// paper.
+#[derive(Clone, Debug)]
+pub(crate) struct Picked {
+    pub(super) body: String,
+    pub(super) of: Of,
+    pub(super) path: Vec<u64>,
+    pub(super) shape: Shape,
+    /// Its stroke on paper, as the view drew it when it was picked: the draft ends with the
+    /// revision, so it never outlives a moved view.
+    pub(super) stroke: Vec<Seg2>,
+}
+
+/// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
+/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Of {
+    Edge(usize),
+    Outline(usize),
+}
+
+/// What a picked edge is on paper, read from the stroke the view draws for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Shape {
+    /// A line from one end to the other.
+    Straight([Vec2; 2]),
+    /// A circle or an arc about its centre.
+    Round(Vec2),
+    /// Neither: a spline, or an ellipse a tilted circle makes.
+    Other,
+}
+
+/// What a stroke drawn on paper is: one line (its pieces on one line, as hidden-line removal
+/// splits it), a circle or an arc, or something else.
+fn shape_of(path: &[Seg2]) -> Shape {
+    let mut ends: Vec<Vec2> = Vec::new();
+    let mut centre = None;
+    for seg in path {
+        match *seg {
+            Seg2::Line { a, b } => ends.extend([a, b]),
+            Seg2::Arc { center, .. } => centre = Some(center),
+            _ => return Shape::Other,
+        }
+    }
+    if let Some(centre) = centre {
+        return if ends.is_empty() { Shape::Round(centre) } else { Shape::Other };
+    }
+    let (Some(first), Some(last)) = (ends.first().copied(), ends.last().copied()) else { return Shape::Other };
+    let Some(dir) = (last - first).normalized() else { return Shape::Other };
+    let len = first.dist(last);
+    if ends.iter().any(|p| (*p - first).cross(dir).abs() > 1e-6 * len.max(1.0)) {
+        return Shape::Other;
+    }
+    let along = |p: &Vec2| (*p - first).dot(dir);
+    let lo = ends.iter().copied().min_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(first);
+    let hi = ends.iter().copied().max_by(|p, q| along(p).total_cmp(&along(q))).unwrap_or(last);
+    Shape::Straight([lo, hi])
+}
+
+impl Picked {
+    fn index(&self) -> usize {
+        match self.of {
+            Of::Edge(index) | Of::Outline(index) => index,
+        }
+    }
+
+    /// The edge, or the outline's face: both are named by the body, the index and the path.
+    pub(crate) fn edge(&self) -> Value {
+        json!({"body": self.body, "index": self.index(), "path": self.path})
+    }
+
+    pub(super) fn centre(&self) -> Value {
+        json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
+    }
+
+    pub(crate) fn is_outline(&self) -> bool {
+        matches!(self.of, Of::Outline(_))
+    }
+
+    /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
+    /// outline lines share their face, so their strokes tell them apart).
+    pub(super) fn same(&self, other: &Picked) -> bool {
+        self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
+    }
+
+    /// One end of a straight edge as a corner: named by the edges of this body that meet there
+    /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
+    /// start point if no unique edge set names an end.
+    pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
+            let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
+            return Some(json!({"edges": edges, "path": self.path}));
+        }
+        let [start, _]: [Vec3; 2] = app.session.doc.edge_line(&app.session.model, &pick, &self.path).ok()?;
+        Some(json!({"point": [start.x, start.y, start.z], "path": self.path}))
+    }
+}
+
+/// The line under `point`, picked: on a drawn view, an edge of a body or the outline of its curved face.
+pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option<(u64, Picked)>, String> {
+    let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
+    let of = match hit.source {
+        Source::Edge { edge, .. } => Of::Edge(edge),
+        Source::Silhouette { face } => Of::Outline(face),
+    };
+    Ok(Some((hit.view, Picked { body: hit.body.body, of, path: hit.body.path, shape: shape_of(&hit.path), stroke: hit.path })))
+}
+
+/// Paints a picked edge's stroke, so the picks show.
+pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
+    let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
+    if let Shape::Straight([a, b]) = shape {
+        painter.line_segment([at.screen(a), at.screen(b)], stroke);
+        return;
+    }
+    for seg in path {
+        let line: Vec<egui::Pos2> = (0..=24).map(|i| at.screen(seg.point_at(f64::from(i) / 24.0))).collect();
+        painter.add(egui::Shape::line(line, stroke));
+    }
+}
+
+/// The edge a click at `point` would pick, kept while the pointer rests there. None when the tool
+/// picks nothing more (`more` false), where a click places what it picked instead.
+pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
+    if !more {
+        app.drawing_workspace.edge_hover = None;
+        return None;
+    }
+    let revision = app.session.revision;
+    let kept = app
+        .drawing_workspace
+        .edge_hover
+        .take()
+        .filter(|h| h.sheet == sheet && h.revision == revision && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX);
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, at: point, hit: pick(app, sheet, point, band).ok().flatten() });
+    let hit = hover.hit.clone();
+    app.drawing_workspace.edge_hover = Some(hover);
+    hit
+}
+
+/// Paper points per millimetre on screen.
+pub(super) fn at_scale(at: OnScreen) -> f64 {
+    at.screen(Vec2::new(1.0, 0.0)).x as f64 - at.screen(Vec2::ZERO).x as f64
+}
+
+/// What is shaded under the pointer, for tests: its shape on paper.
+#[cfg(test)]
+pub(crate) fn hovered_shape(app: &SolveApp) -> Option<Shape> {
+    app.drawing_workspace.edge_hover.as_ref().and_then(|h| h.hit.as_ref().map(|(_, picked)| picked.shape))
+}

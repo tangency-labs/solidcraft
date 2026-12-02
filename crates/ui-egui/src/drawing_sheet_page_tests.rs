@@ -1150,7 +1150,10 @@ fn added_dimension(h: &mut Harness, before: &[u64]) -> Value {
 /// empty paper. It is the edge a click then picks, and it goes when the tool is put down.
 #[test]
 fn dimension_tool_shades_the_edge_under_the_pointer_before_the_click() {
-    use crate::drawing_workspace::dimension::{Shape, hovered_shape, picked_shapes};
+    use crate::drawing_workspace::{
+        dimension::picked_shapes,
+        edge_pick::{Shape, hovered_shape},
+    };
     let (mut h, _) = holed_plate_dimensioning();
     let hover = |h: &mut Harness, x: f32, y: f32| {
         let paper = crate::scenario::rect_of("sheet:paper").unwrap();
@@ -1182,7 +1185,7 @@ fn dimension_tool_dimensions_between_two_parallel_edges() {
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 125.0, 175.0);
     click_paper(&mut h, 125.0, 185.0);
-    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
     assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len(), "two picks place nothing yet");
     click_paper(&mut h, 100.0, 180.0);
@@ -1213,7 +1216,7 @@ fn dimension_tool_dimensions_a_holes_diameter() {
     let (mut h, _) = holed_plate_dimensioning();
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 143.0, 180.0);
-    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
     assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_)]), "{:?}", picked_shapes(&h.app));
     click_paper(&mut h, 150.0, 192.0);
     let read = added_dimension(&mut h, &before);
@@ -1277,7 +1280,10 @@ fn rod_dimensioning() -> Harness {
 /// under the pointer is shaded, a click picks it, and the next click places the rod's Ø12 there.
 #[test]
 fn dimension_tool_dimensions_a_cylinders_diameter_from_one_outline() {
-    use crate::drawing_workspace::dimension::{Shape, hovered_shape, picked_shapes};
+    use crate::drawing_workspace::{
+        dimension::picked_shapes,
+        edge_pick::{Shape, hovered_shape},
+    };
     let mut h = rod_dimensioning();
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
@@ -1297,7 +1303,7 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_one_outline() {
 /// distance between two lines.
 #[test]
 fn dimension_tool_dimensions_a_cylinders_diameter_from_its_two_outlines() {
-    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
     let mut h = rod_dimensioning();
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 140.0, 183.0);
@@ -1315,7 +1321,7 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_its_two_outlines() {
 /// outline, then its left end.
 #[test]
 fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
-    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
     let mut h = rod_dimensioning();
     let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     click_paper(&mut h, 140.0, 183.0);
@@ -1636,7 +1642,7 @@ fn a_placed_dimension_drags_while_the_dimension_tool_is_in_hand() {
     h.step(&json!({"move": on_screen(from.x, from.y)})).unwrap();
     h.frames(2);
     assert_eq!(page(&mut h)["hover"]["object"], solidcraft_engine::doc::ids::encode(id), "the dimension is what lights up");
-    assert_eq!(crate::drawing_workspace::dimension::hovered_shape(&h.app), None, "no edge is shaded under its text");
+    assert_eq!(crate::drawing_workspace::edge_pick::hovered_shape(&h.app), None, "no edge is shaded under its text");
     let undo = h.app.session.undo.len();
     h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(from.x + 15.0, from.y + 12.0)], "steps": 6})).unwrap();
     h.frames(2);

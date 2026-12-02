@@ -15,6 +15,7 @@ pub(crate) mod balloon;
 pub(crate) mod browser;
 pub(crate) mod detail;
 pub(crate) mod dimension;
+pub(crate) mod edge_pick;
 pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod note;
@@ -40,7 +41,7 @@ pub struct State {
     detail: Option<detail::Draft>,
     export: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
-    dimension_hover: Option<dimension::Hover>,
+    edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
     balloon: Option<balloon::Draft>,
     balloon_edit: Option<balloon::Edit>,
@@ -109,7 +110,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.view_edit = None;
         app.drawing_workspace.detail = None;
         app.drawing_workspace.dimension = None;
-        app.drawing_workspace.dimension_hover = None;
+        app.drawing_workspace.edge_hover = None;
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
@@ -425,7 +426,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.detail = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
-    app.drawing_workspace.dimension_hover = None;
+    app.drawing_workspace.edge_hover = None;
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;

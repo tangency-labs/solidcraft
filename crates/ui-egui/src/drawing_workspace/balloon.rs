@@ -1,7 +1,7 @@
 //! The Drawing workspace's Balloon tool, and a placed balloon's panel (#19029).
 //!
-//! The tool picks an edge of a part in a view with the Dimension tool's own pick, and shades the edge
-//! under the pointer before the click ([`dimension::pick`], [`dimension::hovered`]). The next click on
+//! The tool picks an edge of a part in a view with the drawing tools' shared pick, and shades the edge
+//! under the pointer before the click ([`edge_pick::pick`], [`edge_pick::hovered`]). The next click on
 //! the sheet places the balloon there with `drawing.balloon.add`: its leader ends on that edge, and it
 //! numbers the part the edge is placed through. What a balloon may point at, its number and how it is
 //! drawn are the engine's. The tool stays in hand for the next balloon; Esc drops the pick, then
@@ -16,7 +16,7 @@ use solidcraft_engine::doc::{
     ids,
 };
 
-use super::{close_panel, dimension};
+use super::{close_panel, edge_pick};
 use crate::{
     SolveApp,
     drawing_sheet_page::OnScreen,
@@ -29,7 +29,7 @@ pub(super) struct Draft {
     sheet: u64,
     revision: u64,
     view: u64,
-    picked: dimension::Picked,
+    picked: edge_pick::Picked,
 }
 
 /// A placed balloon's panel fields: the parts list chosen (0: the one it works out itself, else the
@@ -78,7 +78,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 place(app, ready, point);
                 None
             }
-            None => match dimension::pick(app, sheet, point, band) {
+            None => match edge_pick::pick(app, sheet, point, band) {
                 Ok(hit) => hit.filter(|(_, edge)| !edge.is_outline()).map(|(view, picked)| Draft { sheet, revision, view, picked }),
                 Err(error) => {
                     app.set_status(error, true);
@@ -87,12 +87,12 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             },
         };
     }
-    let hovered = dimension::hovered(app, at, sheet, point, band, draft.is_none()).filter(|(_, edge)| !edge.is_outline());
+    let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.is_none()).filter(|(_, edge)| !edge.is_outline());
     if let Some((_, edge)) = hovered {
-        dimension::paint_pick(painter, at, edge.shape, &edge.stroke);
+        edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
     }
     if let Some(d) = &draft {
-        dimension::paint_pick(painter, at, d.picked.shape, &d.picked.stroke);
+        edge_pick::paint_pick(painter, at, d.picked.shape, &d.picked.stroke);
         painter.ctx().request_repaint();
     }
     app.drawing_workspace.balloon = draft;
