@@ -656,7 +656,7 @@ pub(crate) fn view_scene_for(
     let mut scene = solidcraft_engine::view::scene_with_thread_markings(
         session,
         cam,
-        &session.section,
+        &session.section_cuts(),
         solidcraft_engine::view::world_curve_parts,
         &palette,
         guides,

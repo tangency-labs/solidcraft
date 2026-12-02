@@ -109,6 +109,7 @@ pub mod pcurve;
 pub mod pick;
 pub mod point_identity;
 pub mod prism;
+pub mod probe;
 pub mod profile;
 pub mod provenance;
 pub mod query;
