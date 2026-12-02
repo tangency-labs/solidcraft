@@ -81,6 +81,7 @@ use crate::surface::procedural_blend::{BlendRef, NetScope};
 pub(crate) mod cylinder_section;
 pub mod path;
 pub mod record;
+pub mod screw_offset;
 
 pub use path::PathMotion;
 
