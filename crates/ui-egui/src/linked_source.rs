@@ -222,6 +222,37 @@ pub(crate) fn record(stamps: &mut Vec<(u64, Stamp)>, component: u64, stamp: Stam
     }
 }
 
+/// Mark any open design's cached link stamp matching `saved_path` as stale so parent assemblies
+/// know the linked file updated on disk (#25499).
+pub(crate) fn notify_saved_path(app: &mut SolveApp, saved_path: &str) {
+    if !app.session.doc.links.is_empty() {
+        let matches: Vec<u64> = read_files(&mut app.session)
+            .into_iter()
+            .filter(|(_, file)| crate::documents::same_path(&file.to_string_lossy(), saved_path))
+            .map(|(c, _)| c)
+            .collect();
+        if !matches.is_empty() {
+            for c in matches {
+                record(&mut app.docs.link_stamps, c, None);
+            }
+            update_changed(app);
+        }
+    }
+    for slot in app.docs.background_mut() {
+        if slot.session.doc.links.is_empty() {
+            continue;
+        }
+        let matches: Vec<u64> = read_files(&mut slot.session)
+            .into_iter()
+            .filter(|(_, file)| crate::documents::same_path(&file.to_string_lossy(), saved_path))
+            .map(|(c, _)| c)
+            .collect();
+        for c in matches {
+            record(&mut slot.link_stamps, c, None);
+        }
+    }
+}
+
 /// The shown design's linked components whose files are no longer what the design last read
 /// (`component.links` `changed`), as when one changed while the design was closed (#9739).
 fn changed_since_read(session: &mut solidcraft_engine::Session) -> Vec<u64> {

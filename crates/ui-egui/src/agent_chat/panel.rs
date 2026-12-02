@@ -124,6 +124,12 @@ pub enum PanelAction {
     QuoteSelection {
         text: String,
     },
+    /// Open a dedicated assistant for the active tab alongside the shared Main assistant (#25499).
+    OpenDedicatedChat,
+    /// Toggle between Main (`false`) and this tab's Dedicated (`true`) assistant view (#25499).
+    SwitchDedicatedView(bool),
+    /// Close and disconnect the active tab's dedicated assistant, restoring Main (#25499).
+    CloseDedicatedChat,
 }
 
 /// Run one thing the panel recorded.
@@ -198,6 +204,9 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
         PanelAction::NavigateEntity(entity) => super::entity_links::navigate(app, ctx, &entity),
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
+        PanelAction::OpenDedicatedChat => super::open_dedicated_chat(app, Some(ctx)),
+        PanelAction::SwitchDedicatedView(show_dedicated) => super::switch_chat_view(app, show_dedicated),
+        PanelAction::CloseDedicatedChat => super::close_dedicated_chat(app),
     }
 }
 
@@ -283,6 +292,16 @@ pub struct PanelView {
     pub busy_other_tab: Option<(usize, String)>,
     /// Linkable entities in the active design and background tabs.
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
+    /// Whether `agent_shared_session` is enabled (#25499).
+    pub shared_session: bool,
+    /// Whether the active tab owns a dedicated assistant (#25499).
+    pub active_dedicated: bool,
+    /// Whether the panel currently shows the active tab's dedicated assistant (`false`: Main) (#25499).
+    pub viewing_dedicated: bool,
+    /// Whether Main is currently busy on another tab regardless of active view (#25499).
+    pub main_busy_elsewhere: Option<(usize, String)>,
+    /// Number of open tabs currently owning a dedicated assistant (#25499).
+    pub dedicated_count: usize,
 }
 
 impl PanelView {
@@ -320,6 +339,11 @@ impl PanelView {
             mixed_picker: app.services.pick_files_or_folders.is_some(),
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
+            shared_session: app.preferences.agent_shared_session,
+            active_dedicated: app.docs.active_dedicated_chat,
+            viewing_dedicated: app.docs.viewing_dedicated,
+            main_busy_elsewhere: super::main_busy_other_tab(app),
+            dedicated_count: super::dedicated_count(app),
         }
     }
 }
@@ -1413,6 +1437,23 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     let composer = Container::new(ui.ctx(), Surface::Viewport).edge("sc_agent_chat_composer", Edge::Bottom);
     let composer = composer.resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
         let footer = ui_kit::assistant_composer_footer(ui, |ui| {
+            if view.shared_session && view.dedicated_count >= 3 {
+                let count = view.dedicated_count.to_string();
+                let banner = ui_kit::assistant_banner(ui, ui_kit::AssistantTone::Warning, |ui| {
+                    ui.label(
+                        RichText::new(tr!("ui.agent_chat_many_dedicated_warning", count = &count))
+                            .color(Tokens::get().text)
+                            .size(Tokens::get().font_small),
+                    );
+                });
+                solidcraft_ui_registry::publish_rect("agent_chat:many_dedicated_banner", banner.response.rect);
+            }
+            if view.shared_session && view.active_dedicated && !view.viewing_dedicated {
+                let banner = ui_kit::assistant_banner(ui, ui_kit::AssistantTone::Warning, |ui| {
+                    ui.label(RichText::new(tr!("ui.agent_chat_dedicated_locked_banner")).color(Tokens::get().text).size(Tokens::get().font_small));
+                });
+                solidcraft_ui_registry::publish_rect("agent_chat:dedicated_locked_banner", banner.response.rect);
+            }
             if let Some((tab_index, tab_name)) = busy_other {
                 let banner = ui_kit::assistant_banner(ui, ui_kit::AssistantTone::Working, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -1425,6 +1466,15 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         solidcraft_ui_registry::publish_handle("agent_chat:switch_to_tab", jump.rect.center());
                         if jump.clicked() {
                             chat.actions.push(PanelAction::SwitchTab(*tab_index));
+                        }
+                        if view.shared_session && !view.active_dedicated {
+                            let open_ded = ui_kit::button(ui, tr!("ui.agent_chat_open_dedicated"), ui_kit::Button::Small)
+                                .backing_on_hover_text(tr!("ui.agent_chat_open_dedicated_tip"));
+                            solidcraft_ui_registry::publish_rect("agent_chat:banner_open_dedicated", open_ded.rect);
+                            solidcraft_ui_registry::publish_handle("agent_chat:banner_open_dedicated", open_ded.rect.center());
+                            if open_ded.clicked() {
+                                chat.actions.push(PanelAction::OpenDedicatedChat);
+                            }
                         }
                     });
                 });
@@ -1868,10 +1918,58 @@ fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn dedicated_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
+    if !view.shared_session {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if view.active_dedicated {
+            let main_label = if view.main_busy_elsewhere.is_some() { tr!("ui.agent_chat_view_main_busy") } else { tr!("ui.agent_chat_view_main") };
+            let main_btn =
+                ui_kit::button(ui, main_label, if !view.viewing_dedicated { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small })
+                    .backing_on_hover_text(tr!("ui.agent_chat_view_main_tip"));
+            solidcraft_ui_registry::publish_rect("agent_chat:view_main", main_btn.rect);
+            solidcraft_ui_registry::publish_handle("agent_chat:view_main", main_btn.rect.center());
+            if main_btn.clicked() && view.viewing_dedicated {
+                chat.actions.push(PanelAction::SwitchDedicatedView(false));
+            }
+
+            let ded_btn = ui_kit::button(
+                ui,
+                tr!("ui.agent_chat_view_dedicated"),
+                if view.viewing_dedicated { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small },
+            )
+            .backing_on_hover_text(tr!("ui.agent_chat_view_dedicated_tip"));
+            solidcraft_ui_registry::publish_rect("agent_chat:view_dedicated", ded_btn.rect);
+            solidcraft_ui_registry::publish_handle("agent_chat:view_dedicated", ded_btn.rect.center());
+            if ded_btn.clicked() && !view.viewing_dedicated {
+                chat.actions.push(PanelAction::SwitchDedicatedView(true));
+            }
+
+            let close_btn = ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("ui.agent_chat_close_dedicated_tip"));
+            solidcraft_ui_registry::publish_rect("agent_chat:close_dedicated", close_btn.rect);
+            solidcraft_ui_registry::publish_handle("agent_chat:close_dedicated", close_btn.rect.center());
+            if close_btn.clicked() {
+                chat.actions.push(PanelAction::CloseDedicatedChat);
+            }
+        } else {
+            let open_btn = ui_kit::button(ui, tr!("ui.agent_chat_open_dedicated"), ui_kit::Button::Small)
+                .backing_on_hover_text(tr!("ui.agent_chat_open_dedicated_tip"));
+            solidcraft_ui_registry::publish_rect("agent_chat:open_dedicated", open_btn.rect);
+            solidcraft_ui_registry::publish_handle("agent_chat:open_dedicated", open_btn.rect.center());
+            if open_btn.clicked() {
+                chat.actions.push(PanelAction::OpenDedicatedChat);
+            }
+        }
+    });
+}
+
 /// The header's second row: the agent this conversation uses (a compact switcher), the agent's
 /// own mode when it has modes, and the state of its login.
 #[cfg(not(target_arch = "wasm32"))]
 fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
+    dedicated_controls(chat, view, ui);
     let t = Tokens::get();
     let all = &view.agents;
     let current = view.current.clone();
@@ -4275,6 +4373,11 @@ mod tests {
             mixed_picker: false,
             busy_other_tab: None,
             entity_index: Default::default(),
+            shared_session: false,
+            active_dedicated: false,
+            viewing_dedicated: false,
+            main_busy_elsewhere: None,
+            dedicated_count: 0,
         }
     }
 

@@ -1036,7 +1036,10 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let new_tab =
         id == "doc.open" && matches!(options.get("new_tab"), Some(serde_json::Value::Bool(_))) && options.remove("new_tab") == Some(json!(true));
     let opens_own_tab = kind == Kind::Open && (new_tab || new_tab_at.is_some());
-    let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab).then(|| app.docs.active_tab());
+    let tab = (req.chat_turn.is_some()
+        && !opens_own_tab
+        && (!app.preferences.agent_shared_session || crate::agent_chat::turn_is_dedicated(app, req.chat_turn.as_ref())))
+    .then(|| app.docs.active_tab());
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
         path: path.into(),
@@ -2366,7 +2369,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             None if request.new_tab => crate::documents::adopt_in_new_tab(app, made.session),
                             None if app.preferences.agent_shared_session
                                 && request.chat_turn.is_some()
-                                && !crate::agent_chat::is_turn_on_active_tab(app) =>
+                                && !crate::agent_chat::turn_is_dedicated(app, request.chat_turn.as_ref())
+                                && !crate::agent_chat::main_chat(app).target_tab().is_none_or(|tab| tab == app.docs.current_tab()) =>
                             {
                                 crate::documents::adopt_in_new_tab(app, made.session)
                             }

@@ -335,6 +335,9 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
     let Some(part) = link["file"].as_str().map(str::to_string) else {
         return Err(app.tr_label("ui.relink_not_linked").to_string());
     };
+    if crate::agent_chat::is_main_following_document(app) && crate::agent_chat::path_is_dedicated_locked(app, &part) {
+        return Err(crate::agent_chat::dedicated_write_lock_refusal(Some(&file_name(&part))));
+    }
     if !ask {
         // A network location not allowed yet, a missing file or one open in another SolidCraft
         // would ask or stop the open: as a command, that is its answer.

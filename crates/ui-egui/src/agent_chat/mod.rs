@@ -582,6 +582,9 @@ struct ManualEdits {
 pub struct AgentChat {
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
     pub open: bool,
+    /// Whether this conversation is a tab-confined dedicated assistant spawned alongside the
+    /// shared Main assistant (#25499).
+    pub(crate) dedicated: bool,
     /// Only while dispatching this conversation's own admitted tool request. Window state:
     /// creating/opening a design may carry the conversation, but a person's tab switch may not.
     pub(crate) following_document: bool,
@@ -874,6 +877,31 @@ impl AgentChat {
         tab != 0 && self.target_tab() == Some(tab)
     }
 
+    /// Exchange panel-shell state that belongs to the window rather than to Main vs Dedicated
+    /// when switching between them in the same tab (#25499).
+    pub(crate) fn swap_panel_shell(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.open, &mut other.open);
+        std::mem::swap(&mut self.panel_rect, &mut other.panel_rect);
+        std::mem::swap(&mut self.drop_rect, &mut other.drop_rect);
+        std::mem::swap(&mut self.settings, &mut other.settings);
+        std::mem::swap(&mut self.control_starter, &mut other.control_starter);
+        std::mem::swap(&mut self.models_cache, &mut other.models_cache);
+        std::mem::swap(&mut self.window_placed, &mut other.window_placed);
+        std::mem::swap(&mut self.connect_at_start, &mut other.connect_at_start);
+        std::mem::swap(&mut self.login_results, &mut other.login_results);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.quote_anchor.clear();
+            other.quote_anchor.clear();
+            std::mem::swap(&mut self.detection, &mut other.detection);
+            std::mem::swap(&mut self.detecting, &mut other.detecting);
+        }
+        self.keyboard_owned = false;
+        self.all_selected = false;
+        self.model_changes_shown = None;
+        other.model_changes_shown = None;
+    }
+
     /// Exchange document state, keeping window services and preferences UI in the window.
     pub(crate) fn swap_document(&mut self, other: &mut Self) {
         std::mem::swap(self, other);
@@ -888,6 +916,8 @@ impl AgentChat {
         std::mem::swap(&mut self.login_results, &mut other.login_results);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.quote_anchor.clear();
+            other.quote_anchor.clear();
             std::mem::swap(&mut self.detection, &mut other.detection);
             std::mem::swap(&mut self.detecting, &mut other.detecting);
         }
@@ -1831,17 +1861,36 @@ fn connect_at_start(app: &mut SolveApp, ctx: &egui::Context) {
 /// Stop the agent (and everything it started); the conversation stays.
 pub fn disconnect(app: &mut SolveApp) {
     crate::edit_in_place::forget_after_turn(app);
+    if app.agent_chat.dedicated {
+        if let Some(turn) = app.agent_chat.active_turn() {
+            app.chat_jobs.cancel_turn(&turn);
+        }
+        app.agent_chat.disconnect_document(&mut app.session, false);
+        return;
+    }
     if app.preferences.agent_shared_session {
-        if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+        let active_tab = app.docs.current_tab();
+        let main_turn = app.agent_chat.active_turn();
+        if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab)
             && let Some(slot) = app.docs.slot_for_tab_mut(tab)
         {
             app.agent_chat.disconnect_document(&mut slot.session, false);
         } else {
             app.agent_chat.disconnect_document(&mut app.session, false);
         }
-        app.chat_jobs.cancel_all();
+        if app.docs.active_dedicated_chat {
+            if let Some(turn) = main_turn.as_ref() {
+                app.chat_jobs.cancel_turn(turn);
+            }
+        } else {
+            app.chat_jobs.cancel_all();
+        }
         for slot in app.docs.background_mut() {
-            slot.jobs.chat_jobs.cancel_all();
+            if !slot.dedicated_chat {
+                slot.jobs.chat_jobs.cancel_all();
+            } else if let Some(turn) = main_turn.as_ref() {
+                slot.jobs.chat_jobs.cancel_turn(turn);
+            }
         }
     } else {
         app.agent_chat.disconnect_document(&mut app.session, false);
@@ -1926,49 +1975,86 @@ pub(crate) fn with_tool_request<T>(
     active: Option<&Arc<std::sync::atomic::AtomicBool>>,
     run: impl FnOnce(&mut SolveApp) -> T,
 ) -> T {
-    let own = active.is_some_and(|active| {
-        active.load(std::sync::atomic::Ordering::Relaxed) && app.agent_chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active))
-    });
+    enum Owner {
+        Foreground,
+        Shared,
+        ActiveDedicated,
+    }
+    fn find_owner(app: &SolveApp, active: Option<&Arc<std::sync::atomic::AtomicBool>>) -> Option<(Owner, bool)> {
+        let active = active?;
+        let matches = |chat: &AgentChat| chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active));
+        let own = active.load(std::sync::atomic::Ordering::Relaxed);
+        if matches(&app.agent_chat) {
+            Some((Owner::Foreground, own))
+        } else if app.docs.shared_agent_chat.as_deref().is_some_and(matches) {
+            Some((Owner::Shared, own))
+        } else if app.docs.active_tab_dedicated_chat.as_deref().is_some_and(matches) {
+            Some((Owner::ActiveDedicated, own))
+        } else {
+            None
+        }
+    }
+    fn chat_for_owner(app: &mut SolveApp, owner: Owner) -> &mut AgentChat {
+        match owner {
+            Owner::Foreground => &mut app.agent_chat,
+            Owner::Shared => app.docs.shared_agent_chat.as_deref_mut().unwrap_or(&mut app.agent_chat),
+            Owner::ActiveDedicated => app.docs.active_tab_dedicated_chat.as_deref_mut().unwrap_or(&mut app.agent_chat),
+        }
+    }
+    let found = find_owner(app, active);
+    let own = found.as_ref().is_some_and(|(_, own)| *own);
     // A batch may replace the design and then roll back to its checkpoint. Keep the turn's
     // original undo boundary when that happens, including edits made before the batch.
-    let before = app
-        .agent_chat
-        .turn
-        .as_ref()
-        .filter(|_| own)
-        .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
-    let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
-    let result = run(app);
-    app.agent_chat.following_document = previous;
-    if let Some((doc, document, start, start_undo)) = before
-        && let Some(turn) = app.agent_chat.turn.as_mut()
-        && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
-    {
-        if Arc::ptr_eq(&doc, &app.session.doc) {
-            turn.start = start;
-            turn.start_undo = start_undo;
-        } else if document == app.session.document_id {
-            record_feature_changes(turn, &document, &doc, &app.session.doc);
-        } else if !turn.start.same(&start)
-            && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
-        {
-            // A batch can start a new design and make edits in it. The new design's
-            // initial features came from the file, so compare only the steps since it opened.
-            record_feature_changes(turn, &app.session.document_id, &new_start, &app.session.doc);
+    let (before, previous) = match found {
+        Some((owner, _)) => {
+            let doc = app.session.doc.clone();
+            let document_id = app.session.document_id.clone();
+            let chat = chat_for_owner(app, owner);
+            let before = chat.turn.as_ref().filter(|_| own).map(|t| (doc, document_id, t.start.clone(), t.start_undo.clone()));
+            let previous = std::mem::replace(&mut chat.following_document, own);
+            (before, previous)
         }
+        None => {
+            let previous = std::mem::replace(&mut app.agent_chat.following_document, false);
+            (None, previous)
+        }
+    };
+    let result = run(app);
+    let after_owner = find_owner(app, active).map(|(o, _)| o);
+    if let Some(owner) = after_owner {
+        let doc_now = app.session.doc.clone();
+        let doc_id_now = app.session.document_id.clone();
+        let chat = chat_for_owner(app, owner);
+        chat.following_document = previous;
+        if let Some((doc, document, start, start_undo)) = before
+            && let Some(turn) = chat.turn.as_mut()
+            && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
+        {
+            if Arc::ptr_eq(&doc, &doc_now) {
+                turn.start = start;
+                turn.start_undo = start_undo;
+            } else if document == doc_id_now {
+                record_feature_changes(turn, &document, &doc, &doc_now);
+            } else if !turn.start.same(&start)
+                && let Some(new_start) = turn.start.get::<solidcraft_engine::doc::Document>()
+            {
+                // A batch can start a new design and make edits in it. The new design's
+                // initial features came from the file, so compare only the steps since it opened.
+                record_feature_changes(turn, &doc_id_now, &new_start, &doc_now);
+            }
+        }
+    } else {
+        app.agent_chat.following_document = previous;
     }
     result
 }
 
-/// The agent's replacement succeeded. Keep its backend, transcript, queue, limits and validity
-/// flag; subsequent edits undo in this design and picked geometry belongs to the old one.
-pub(crate) fn continue_in_document(app: &mut SolveApp) {
-    app.agent_chat.model_changes_shown = None;
-    if let Some(turn) = app.agent_chat.turn.as_mut() {
-        turn.start = Revision::of(&app.session.doc);
-        turn.start_undo = UndoMark::revision(&app.session.undo);
+pub(crate) fn continue_in_document_on(chat: &mut AgentChat, session: &solidcraft_engine::Session) {
+    chat.model_changes_shown = None;
+    if let Some(turn) = chat.turn.as_mut() {
+        turn.start = Revision::of(&session.doc);
+        turn.start_undo = UndoMark::revision(&session.undo);
     }
-    let chat = &mut app.agent_chat;
     // The pills stand for the old design's geometry: take them and their marks out of the box.
     for span in pills::spans(&chat.input).into_iter().rev() {
         if chat.pills.iter().any(|p| p.id == span.id) {
@@ -1981,6 +2067,12 @@ pub(crate) fn continue_in_document(app: &mut SolveApp) {
     chat.lit_cache = None;
     chat.gone = Gone::default();
     chat.chips_version += 1;
+}
+
+/// The agent's replacement succeeded. Keep its backend, transcript, queue, limits and validity
+/// flag; subsequent edits undo in this design and picked geometry belongs to the old one.
+pub(crate) fn continue_in_document(app: &mut SolveApp) {
+    continue_in_document_on(&mut app.agent_chat, &app.session);
 }
 
 /// Group any undo steps made during the active turn into one step on `session` before switching
@@ -1998,19 +2090,37 @@ pub(crate) fn merge_active_turn_on_session(chat: &mut AgentChat, session: &mut s
 /// Group any undo steps made during the active turn into one step on the outgoing session before
 /// switching tabs (#16282).
 pub(crate) fn merge_active_turn_for_switch(app: &mut SolveApp) {
-    merge_active_turn_on_session(&mut app.agent_chat, &mut app.session);
+    let SolveApp { agent_chat, session, docs, .. } = app;
+    let main =
+        if docs.active_dedicated_chat && docs.viewing_dedicated { docs.shared_agent_chat.as_deref_mut().unwrap_or(agent_chat) } else { agent_chat };
+    merge_active_turn_on_session(main, session);
 }
 
 /// In shared-session mode, merge the active turn's undo on whichever tab currently owns
 /// `target_tab` (the outgoing active tab, the incoming `slot`, or another background slot).
 pub(crate) fn merge_active_turn_for_switch_with_incoming(app: &mut SolveApp, incoming: &mut solidcraft_engine::Session, incoming_tab: u64) {
-    let target = app.agent_chat.target_tab();
+    let current_tab = app.docs.current_tab();
+    let target = main_chat(app).target_tab();
     match target {
-        Some(tab) if tab != app.docs.current_tab() => {
+        Some(tab) if tab != current_tab => {
             if tab == incoming_tab {
-                merge_active_turn_on_session(&mut app.agent_chat, incoming);
-            } else if let Some(slot) = app.docs.slot_for_tab_mut(tab) {
-                merge_active_turn_on_session(&mut app.agent_chat, &mut slot.session);
+                let SolveApp { agent_chat, docs, .. } = app;
+                let main = if docs.active_dedicated_chat && docs.viewing_dedicated {
+                    docs.shared_agent_chat.as_deref_mut().unwrap_or(agent_chat)
+                } else {
+                    agent_chat
+                };
+                merge_active_turn_on_session(main, incoming);
+            } else {
+                let SolveApp { agent_chat, docs, .. } = app;
+                if docs.active_dedicated_chat && docs.viewing_dedicated {
+                    let (mut bg, parked) = docs.background_and_shared_mut();
+                    if let (Some(slot), Some(main)) = (bg.find(|s| s.tab == tab), parked) {
+                        merge_active_turn_on_session(main, &mut slot.session);
+                    }
+                } else if let Some(slot) = docs.slot_for_tab_mut(tab) {
+                    merge_active_turn_on_session(agent_chat, &mut slot.session);
+                }
             }
         }
         _ => merge_active_turn_for_switch(app),
@@ -2020,7 +2130,8 @@ pub(crate) fn merge_active_turn_for_switch_with_incoming(app: &mut SolveApp, inc
 /// Bind an active turn's `target_tab` to the currently shown tab.
 pub(crate) fn rebind_turn_tab(app: &mut SolveApp) {
     let tab = app.docs.active_tab();
-    if let Some(turn) = app.agent_chat.turn.as_mut() {
+    let main = main_chat_mut(app);
+    if let Some(turn) = main.turn.as_mut() {
         turn.target_tab = Some(tab);
     }
 }
@@ -2028,44 +2139,263 @@ pub(crate) fn rebind_turn_tab(app: &mut SolveApp) {
 /// Bind the active turn to the newly shown tab and reset its undo/context boundaries to that tab.
 pub(crate) fn rebind_and_continue_in_document(app: &mut SolveApp) {
     rebind_turn_tab(app);
-    continue_in_document(app);
+    continue_main_in_document(app);
+}
+
+/// Reset Main's undo/context boundaries to the active tab when idle or rebinding.
+pub(crate) fn continue_main_in_document(app: &mut SolveApp) {
+    let SolveApp { agent_chat, session, docs, .. } = app;
+    let main =
+        if docs.active_dedicated_chat && docs.viewing_dedicated { docs.shared_agent_chat.as_deref_mut().unwrap_or(agent_chat) } else { agent_chat };
+    if !main.has_active_turn() || main.following_document {
+        continue_in_document_on(main, session);
+    }
+}
+
+/// Pause any pending startup prompt on Main before switching tabs when Main has no active turn.
+pub(crate) fn leave_main_document_if_idle(app: &mut SolveApp) {
+    if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
+        if let Some(main) = app.docs.shared_agent_chat.as_mut()
+            && !main.has_active_turn()
+        {
+            leave_document_on(main);
+        }
+    } else if !app.agent_chat.has_active_turn() {
+        leave_document(app);
+    }
+}
+
+/// Leave a closing tab if Main is currently busy on it (whether Main is in the panel or parked).
+pub(crate) fn leave_main_if_busy_on_tab(app: &mut SolveApp, closing_tab: u64) {
+    let busy_in_shared = app.docs.active_dedicated_chat
+        && app.docs.viewing_dedicated
+        && app.docs.shared_agent_chat.as_ref().is_some_and(|main| !main.following_document && main.is_busy_on_tab(closing_tab));
+    if busy_in_shared {
+        let active_tab = app.docs.current_tab();
+        let SolveApp { docs, session, .. } = app;
+        if let Some(mut main) = docs.shared_agent_chat.take() {
+            cancel_on(&mut main);
+            if closing_tab != active_tab
+                && let Some(slot) = docs.slot_for_tab_mut(closing_tab)
+            {
+                end_turn_on(&mut main, &mut slot.session);
+            } else {
+                end_turn_on(&mut main, session);
+            }
+            leave_document_on(&mut main);
+            docs.shared_agent_chat = Some(main);
+        }
+    } else if !app.agent_chat.following_document && app.agent_chat.is_busy_on_tab(closing_tab) {
+        leave_document(app);
+    }
 }
 
 /// Move a busy shared turn from a background `target_tab` onto the already-shown active tab.
 pub(crate) fn switch_shared_turn_to_active_tab(app: &mut SolveApp) {
-    let Some(turn_active) = app.agent_chat.active_turn() else { return };
-    if let Some(old_tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
-        && let Some(slot) = app.docs.slot_for_tab_mut(old_tab)
-    {
-        merge_active_turn_on_session(&mut app.agent_chat, &mut slot.session);
-        let mut kept = std::collections::VecDeque::new();
-        let mut moved = Vec::new();
-        while let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
-            if req.chat_turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn_active)) {
-                moved.push(req);
+    let current_tab = app.docs.current_tab();
+    let Some(turn_active) = main_chat(app).active_turn() else { return };
+    if let Some(old_tab) = main_chat(app).target_tab().filter(|tab| *tab != current_tab) {
+        let SolveApp { agent_chat, docs, chat_jobs, .. } = app;
+        let moved = if docs.active_dedicated_chat && docs.viewing_dedicated {
+            let (mut bg, parked) = docs.background_and_shared_mut();
+            if let (Some(slot), Some(main)) = (bg.find(|s| s.tab == old_tab), parked) {
+                merge_active_turn_on_session(main, &mut slot.session);
+                take_turn_held(&mut slot.jobs.chat_jobs.held, &turn_active)
             } else {
-                kept.push_back(req);
+                Vec::new()
             }
-        }
-        slot.jobs.chat_jobs.held = kept;
+        } else if let Some(slot) = docs.slot_for_tab_mut(old_tab) {
+            merge_active_turn_on_session(agent_chat, &mut slot.session);
+            take_turn_held(&mut slot.jobs.chat_jobs.held, &turn_active)
+        } else {
+            Vec::new()
+        };
         for req in moved.into_iter().rev() {
-            app.chat_jobs.held.push_front(req);
+            chat_jobs.held.push_front(req);
         }
     }
     rebind_and_continue_in_document(app);
 }
 
-/// When `agent_shared_session` is enabled and a turn is busy on another tab, return that working
-/// tab's `(index, localized_name)`. While `Some`, the composer locks on other tabs.
-pub(crate) fn busy_other_tab(app: &SolveApp) -> Option<(usize, String)> {
+fn take_turn_held(held: &mut std::collections::VecDeque<ControlRequest>, turn_active: &Arc<std::sync::atomic::AtomicBool>) -> Vec<ControlRequest> {
+    let mut kept = std::collections::VecDeque::new();
+    let mut moved = Vec::new();
+    while let Some(req) = held.pop_front() {
+        if req.chat_turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, turn_active)) {
+            moved.push(req);
+        } else {
+            kept.push_back(req);
+        }
+    }
+    *held = kept;
+    moved
+}
+
+/// Reference to the shared Main assistant (whether currently shown or parked behind a dedicated
+/// tab assistant).
+pub(crate) fn main_chat(app: &SolveApp) -> &AgentChat {
+    if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
+        app.docs.shared_agent_chat.as_deref().unwrap_or(&app.agent_chat)
+    } else {
+        &app.agent_chat
+    }
+}
+
+/// Mutable reference to the shared Main assistant.
+pub(crate) fn main_chat_mut(app: &mut SolveApp) -> &mut AgentChat {
+    if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
+        app.docs.shared_agent_chat.as_deref_mut().unwrap_or(&mut app.agent_chat)
+    } else {
+        &mut app.agent_chat
+    }
+}
+
+/// Total number of open tabs currently owning a dedicated assistant (#25499).
+pub(crate) fn dedicated_count(app: &SolveApp) -> usize {
+    usize::from(app.docs.active_dedicated_chat) + app.docs.background_slots().filter(|slot| slot.dedicated_chat).count()
+}
+
+/// Saved file paths of all currently open tabs that own a dedicated assistant (#25499).
+pub(crate) fn dedicated_locked_paths(app: &SolveApp) -> Vec<String> {
+    let mut paths = Vec::new();
+    if app.docs.active_dedicated_chat
+        && let Some(path) = app.session.path.as_ref()
+    {
+        paths.push(path.clone());
+    }
+    for slot in app.docs.background_slots() {
+        if slot.dedicated_chat
+            && let Some(path) = slot.session.path.as_ref()
+        {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// Whether `path` matches an open tab that owns a dedicated assistant (#25499).
+pub(crate) fn path_is_dedicated_locked(app: &SolveApp, path: &str) -> bool {
+    dedicated_locked_paths(app).iter().any(|locked| crate::documents::same_path(locked, path))
+}
+
+/// Whether `turn` belongs to a dedicated assistant (active or background) (#25499).
+pub(crate) fn turn_is_dedicated(app: &SolveApp, turn: Option<&Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    let Some(turn) = turn else { return false };
+    let matches = |chat: &AgentChat| chat.dedicated && chat.turn.as_ref().is_some_and(|t| Arc::ptr_eq(&t.active, turn));
+    matches(&app.agent_chat)
+        || app.docs.active_tab_dedicated_chat.as_deref().is_some_and(matches)
+        || app.docs.background_slots().any(|slot| slot.dedicated_chat && matches(&slot.agent_chat))
+}
+
+/// Whether the Main shared assistant is currently executing a synchronous tool request on the
+/// foreground app (`following_document`).
+pub(crate) fn is_main_following_document(app: &SolveApp) -> bool {
+    app.preferences.agent_shared_session && main_chat(app).following_document
+}
+
+/// Spawn a dedicated assistant for the active tab alongside the shared Main assistant (#25499).
+pub(crate) fn open_dedicated_chat(app: &mut SolveApp, ctx: Option<&egui::Context>) {
+    if !app.preferences.agent_shared_session || app.docs.active_dedicated_chat || !shown(app) {
+        return;
+    }
+    if let Some(mut parked) = app.docs.take_parked_agent_chat() {
+        parked.disconnect_document(&mut app.session, false);
+    }
+    let agent_id = app.agent_chat.agent_id.clone();
+    let mut dedicated = AgentChat::default();
+    dedicated.dedicated = true;
+    dedicated.open = true;
+    dedicated.agent_id = agent_id;
+    std::mem::swap(&mut app.agent_chat, &mut dedicated);
+    app.agent_chat.swap_panel_shell(&mut dedicated);
+    app.agent_chat.open = true;
+    app.agent_chat.dedicated = true;
+    app.docs.shared_agent_chat = Some(Box::new(dedicated));
+    app.docs.active_tab_dedicated_chat = None;
+    app.docs.active_dedicated_chat = true;
+    app.docs.viewing_dedicated = true;
+    continue_in_document(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ctx) = ctx
+        && agents::current(app).is_some()
+    {
+        connect(app, ctx);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = ctx;
+}
+
+/// Toggle the panel view on an active tab that owns a dedicated assistant (`true`: Dedicated,
+/// `false`: Main) (#25499).
+pub(crate) fn switch_chat_view(app: &mut SolveApp, show_dedicated: bool) {
+    if !app.preferences.agent_shared_session || !app.docs.active_dedicated_chat || app.docs.viewing_dedicated == show_dedicated {
+        return;
+    }
+    if show_dedicated {
+        let Some(mut dedicated) = app.docs.active_tab_dedicated_chat.take() else { return };
+        std::mem::swap(&mut app.agent_chat, &mut dedicated);
+        app.agent_chat.swap_panel_shell(&mut dedicated);
+        app.docs.shared_agent_chat = Some(dedicated);
+        app.docs.viewing_dedicated = true;
+    } else {
+        let Some(mut main_chat) = app.docs.shared_agent_chat.take() else { return };
+        std::mem::swap(&mut app.agent_chat, &mut main_chat);
+        app.agent_chat.swap_panel_shell(&mut main_chat);
+        app.docs.active_tab_dedicated_chat = Some(main_chat);
+        app.docs.viewing_dedicated = false;
+    }
+}
+
+/// Disconnect and close the active tab's dedicated assistant, restoring Main to `app.agent_chat` (#25499).
+pub(crate) fn close_dedicated_chat(app: &mut SolveApp) {
+    if !app.docs.active_dedicated_chat {
+        return;
+    }
+    if app.docs.viewing_dedicated {
+        if let Some(turn) = app.agent_chat.active_turn() {
+            app.chat_jobs.cancel_turn(&turn);
+        }
+        app.agent_chat.disconnect_document(&mut app.session, false);
+        if let Some(mut main_chat) = app.docs.shared_agent_chat.take() {
+            std::mem::swap(&mut app.agent_chat, &mut main_chat);
+            app.agent_chat.swap_panel_shell(&mut main_chat);
+        } else {
+            let mut blank = AgentChat::default();
+            blank.swap_panel_shell(&mut app.agent_chat);
+            app.agent_chat = blank;
+        }
+    } else if let Some(mut dedicated) = app.docs.active_tab_dedicated_chat.take() {
+        if let Some(turn) = dedicated.active_turn() {
+            app.chat_jobs.cancel_turn(&turn);
+        }
+        dedicated.disconnect_document(&mut app.session, false);
+    }
+    app.agent_chat.dedicated = false;
+    app.docs.active_dedicated_chat = false;
+    app.docs.viewing_dedicated = false;
+}
+
+/// Whether Main is currently busy on another tab (`Some((index, localized_name))`), regardless of
+/// whether the panel currently displays Main or a tab's Dedicated assistant.
+pub(crate) fn main_busy_other_tab(app: &SolveApp) -> Option<(usize, String)> {
     if !app.preferences.agent_shared_session {
         return None;
     }
-    let target = app.agent_chat.target_tab()?;
+    let target = main_chat(app).target_tab()?;
     if target == app.docs.current_tab() {
         return None;
     }
     crate::documents::tab_index_and_name(app, target)
+}
+
+/// When `agent_shared_session` is enabled and a turn is busy on another tab, return that working
+/// tab's `(index, localized_name)`. While `Some`, the composer locks on other tabs (unless the
+/// panel is currently viewing the active tab's own Dedicated assistant).
+pub(crate) fn busy_other_tab(app: &SolveApp) -> Option<(usize, String)> {
+    if app.docs.active_dedicated_chat && app.docs.viewing_dedicated {
+        return None;
+    }
+    main_busy_other_tab(app)
 }
 
 /// Whether the active turn (if any) targets the currently shown tab.
@@ -2079,7 +2409,7 @@ pub(crate) fn is_busy_in_background(app: &SolveApp) -> bool {
     if !app.preferences.agent_shared_session {
         return false;
     }
-    let Some(target) = app.agent_chat.target_tab() else { return false };
+    let Some(target) = main_chat(app).target_tab() else { return false };
     if target == app.docs.current_tab() {
         return false;
     }
@@ -2115,7 +2445,10 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         cancel(app);
     }
     end_turn(app);
-    let chat = &mut app.agent_chat;
+    leave_document_on(&mut app.agent_chat);
+}
+
+fn leave_document_on(chat: &mut AgentChat) {
     chat.steering = false;
     chat.last = None;
     chat.unfinished = None;
@@ -2849,16 +3182,34 @@ pub fn continue_task(app: &mut SolveApp) {
 /// history is untouched.
 pub fn new_chat(app: &mut SolveApp) {
     let running = app.agent_chat.state() == State::Busy;
+    let dedicated = app.agent_chat.dedicated;
+    let current_turn = app.agent_chat.active_turn();
     if running {
         cancel(app);
     }
     decline_all(app, "the chat was cleared");
     end_turn(app);
-    app.chat_jobs.cancel_all();
-    if app.preferences.agent_shared_session {
-        for slot in app.docs.background_mut() {
-            slot.jobs.chat_jobs.cancel_all();
+    if dedicated {
+        if let Some(turn) = current_turn {
+            app.chat_jobs.cancel_turn(&turn);
         }
+    } else if app.preferences.agent_shared_session {
+        if app.docs.active_dedicated_chat {
+            if let Some(turn) = current_turn.as_ref() {
+                app.chat_jobs.cancel_turn(turn);
+            }
+        } else {
+            app.chat_jobs.cancel_all();
+        }
+        for slot in app.docs.background_mut() {
+            if !slot.dedicated_chat {
+                slot.jobs.chat_jobs.cancel_all();
+            } else if let Some(turn) = current_turn.as_ref() {
+                slot.jobs.chat_jobs.cancel_turn(turn);
+            }
+        }
+    } else {
+        app.chat_jobs.cancel_all();
     }
     let chat = &mut app.agent_chat;
     chat.confirm_new = false;
@@ -3423,7 +3774,8 @@ fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
 }
 
 fn approve_with(app: &mut SolveApp, id: u64, allow: bool, why: &str) {
-    if app.preferences.agent_shared_session
+    if !app.agent_chat.dedicated
+        && app.preferences.agent_shared_session
         && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
     {
         let fg = app.agent_chat.held.iter().find(|h| h.id == id).is_some_and(|h| requires_foreground_in_shared_session(&h.req));
@@ -3477,7 +3829,8 @@ fn requests_edit(text: &str) -> bool {
 
 /// The message is answered: its changes become one undo step, and what still waits is declined.
 fn end_turn(app: &mut SolveApp) {
-    if app.preferences.agent_shared_session
+    if !app.agent_chat.dedicated
+        && app.preferences.agent_shared_session
         && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
         && let Some(slot) = app.docs.slot_for_tab_mut(tab)
     {
@@ -3779,20 +4132,359 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
     };
 }
 
+pub(crate) fn dedicated_confinement_refusal(command: &str) -> String {
+    format!("{} `{command}` is not allowed in a dedicated tab assistant because it is confined to its own tab", solidcraft_control::NOT_RUN)
+}
+
+pub(crate) fn dedicated_write_lock_refusal(tab_name: Option<&str>) -> String {
+    match tab_name {
+        Some(name) if !name.is_empty() => format!(
+            "{} tab \"{name}\" is write-locked by its dedicated assistant; close the dedicated assistant on that tab before modifying it from Main",
+            solidcraft_control::NOT_RUN
+        ),
+        _ => format!(
+            "{} this tab is write-locked by its dedicated assistant; close the dedicated assistant on that tab before modifying it from Main",
+            solidcraft_control::NOT_RUN
+        ),
+    }
+}
+
+#[derive(Clone)]
+struct OpenTabRef {
+    tab: u64,
+    document_id: String,
+    path: Option<String>,
+    name: String,
+    has_dedicated: bool,
+}
+
+struct LockContext {
+    own_tab: u64,
+    own_document_id: String,
+    own_path: Option<String>,
+    own_name: String,
+    shared_session: bool,
+    open_tabs: Vec<OpenTabRef>,
+}
+
+impl LockContext {
+    fn from_app(app: &SolveApp, own_tab: u64, own_session: &solidcraft_engine::Session) -> Self {
+        let active_tab = app.docs.current_tab();
+        let mut open_tabs = Vec::with_capacity(app.docs.count());
+        open_tabs.push(OpenTabRef {
+            tab: active_tab,
+            document_id: app.session.document_id.clone(),
+            path: app.session.path.clone(),
+            name: crate::documents::tab_name(app, &app.session),
+            has_dedicated: app.docs.active_dedicated_chat,
+        });
+        for slot in app.docs.background_slots() {
+            open_tabs.push(OpenTabRef {
+                tab: slot.tab,
+                document_id: slot.session.document_id.clone(),
+                path: slot.session.path.clone(),
+                name: crate::documents::tab_name(app, &slot.session),
+                has_dedicated: slot.dedicated_chat,
+            });
+        }
+        Self {
+            own_tab,
+            own_document_id: own_session.document_id.clone(),
+            own_path: own_session.path.clone(),
+            own_name: crate::documents::tab_name(app, own_session),
+            shared_session: app.preferences.agent_shared_session,
+            open_tabs,
+        }
+    }
+
+    fn matches_tab(tab: &OpenTabRef, key: &str) -> bool {
+        tab.document_id == key
+            || (tab.tab != 0 && tab.tab.to_string() == key)
+            || tab.path.as_deref().is_some_and(|p| p == key || crate::documents::same_path(p, key))
+            || tab.name == key
+    }
+
+    fn matches_own(&self, key: &str) -> bool {
+        self.own_document_id == key
+            || (self.own_tab != 0 && self.own_tab.to_string() == key)
+            || self.own_path.as_deref().is_some_and(|p| p == key || crate::documents::same_path(p, key))
+            || self.own_name == key
+    }
+}
+
+fn collect_doc_keys(v: &Value, out: &mut Vec<String>) {
+    let Some(obj) = v.as_object() else { return };
+    for k in ["document", "document_id"] {
+        if let Some(val) = obj.get(k) {
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(s.to_string());
+            } else if let Some(n) = val.as_u64() {
+                out.push(n.to_string());
+            }
+        }
+    }
+}
+
+fn request_doc_keys(req: &ControlRequest) -> Vec<String> {
+    let mut keys = Vec::new();
+    collect_doc_keys(&req.params, &mut keys);
+    if let Some(p) = req.params.get("params") {
+        collect_doc_keys(p, &mut keys);
+    }
+    if req.method == "engine.batch"
+        && let Some(steps) = req.params.get("commands").and_then(Value::as_array)
+    {
+        for step in steps.iter().take(10_000) {
+            collect_doc_keys(step, &mut keys);
+            if let Some(p) = step.get("params") {
+                collect_doc_keys(p, &mut keys);
+            }
+        }
+    }
+    keys
+}
+
+fn command_pairs<'a>(method: &str, params: &'a Value) -> Vec<(&'a str, &'a Value)> {
+    match method {
+        "engine.execute" | "command" => {
+            let Some(cmd) = params.get("command").or_else(|| params.get("id")).and_then(Value::as_str) else {
+                return Vec::new();
+            };
+            vec![(cmd, params.get("params").unwrap_or(&Value::Null))]
+        }
+        "engine.batch" => params
+            .get("commands")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(10_000)
+            .filter_map(|step| {
+                let cmd = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
+                Some((cmd, step.get("params").unwrap_or(&Value::Null)))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_confined_dedicated_command(raw_cmd: &str) -> bool {
+    let lower = raw_cmd.trim().to_ascii_lowercase();
+    let resolved = gate::resolve(raw_cmd).unwrap_or(lower.as_str());
+    matches!(
+        resolved,
+        "document.activate"
+            | "document.close"
+            | "view.next_tab"
+            | "view.previous_tab"
+            | "file.save_all"
+            | "doc.open"
+            | "doc.recover"
+            | "file.new"
+            | "component.edit_in_place"
+            | "component.finish_edit"
+    )
+}
+
+fn check_dedicated_confinement(ctx: &LockContext, req: &ControlRequest) -> Option<String> {
+    for (cmd, _) in command_pairs(&req.method, &req.params) {
+        if is_confined_dedicated_command(cmd) {
+            let shown = gate::resolve(cmd).unwrap_or_else(|| cmd.trim());
+            return Some(dedicated_confinement_refusal(shown));
+        }
+    }
+    for key in request_doc_keys(req) {
+        if !ctx.matches_own(&key) {
+            return Some(dedicated_confinement_refusal(&req.method));
+        }
+    }
+    None
+}
+
+fn locked_tab_for_path<'a>(ctx: &'a LockContext, path: &str) -> Option<&'a OpenTabRef> {
+    ctx.open_tabs.iter().find(|t| t.has_dedicated && t.path.as_deref().is_some_and(|p| crate::documents::same_path(p, path)))
+}
+
+fn path_is_within_root(candidate: &str, root: &str) -> bool {
+    let c = std::path::Path::new(candidate);
+    let r = std::path::Path::new(root);
+    if c.starts_with(r) {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(cc), Ok(rr)) = (std::fs::canonicalize(c), std::fs::canonicalize(r)) {
+        return cc.starts_with(rr);
+    }
+    false
+}
+
+fn collect_path_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+        Value::Array(arr) => {
+            for item in arr.iter().take(256) {
+                if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_main_write_lock(ctx: &LockContext, chat: &AgentChat, session: &mut solidcraft_engine::Session, req: &ControlRequest) -> Option<String> {
+    if !ctx.shared_session || chat.dedicated {
+        return None;
+    }
+    let read_only = crate::control_job::is_read_only_call(&req.method, &req.params);
+    let cmds = command_pairs(&req.method, &req.params);
+    let is_doc_activate =
+        matches!(req.method.as_str(), "engine.execute" | "command") && cmds.len() == 1 && gate::resolve(cmds[0].0) == Some("document.activate");
+
+    let target_tab = chat.target_tab().unwrap_or(ctx.own_tab);
+    if !read_only
+        && !is_doc_activate
+        && let Some(locked) = ctx.open_tabs.iter().find(|t| t.tab == target_tab && t.has_dedicated)
+    {
+        return Some(dedicated_write_lock_refusal(Some(&locked.name)));
+    }
+    if !read_only && !is_doc_activate {
+        for key in request_doc_keys(req) {
+            if let Some(locked) = ctx.open_tabs.iter().find(|t| t.has_dedicated && LockContext::matches_tab(t, &key)) {
+                return Some(dedicated_write_lock_refusal(Some(&locked.name)));
+            }
+        }
+    }
+    let has_locked_paths = ctx.open_tabs.iter().any(|t| t.has_dedicated && t.path.is_some());
+    if !has_locked_paths {
+        return None;
+    }
+    fn resolve_session_links<'a>(session: &mut solidcraft_engine::Session, cache: &'a mut Option<Vec<(u64, String)>>) -> &'a [(u64, String)] {
+        if cache.is_none() {
+            let list = if session.doc.links.is_empty() {
+                Vec::new()
+            } else {
+                session
+                    .execute("component.links", &json!({}))
+                    .ok()
+                    .and_then(|v| {
+                        v["links"]
+                            .as_array()
+                            .map(|arr| arr.iter().filter_map(|l| Some((l["component"].as_u64()?, l["file"].as_str()?.to_string()))).collect())
+                    })
+                    .unwrap_or_default()
+            };
+            *cache = Some(list);
+        }
+        cache.as_deref().unwrap_or(&[])
+    }
+    let mut cached_links: Option<Vec<(u64, String)>> = None;
+    for (raw_cmd, cmd_params) in cmds {
+        let lower = raw_cmd.trim().to_ascii_lowercase();
+        let resolved = gate::resolve(raw_cmd).unwrap_or(lower.as_str());
+        if resolved == "component.edit_in_place" {
+            let comp = cmd_params.get("component").and_then(Value::as_u64);
+            for (c, file) in resolve_session_links(session, &mut cached_links) {
+                if comp.is_none_or(|wanted| wanted == *c)
+                    && let Some(locked) = locked_tab_for_path(ctx, file)
+                {
+                    return Some(dedicated_write_lock_refusal(Some(&locked.name)));
+                }
+            }
+        } else if resolved == "component.update_links" {
+            let mut wanted: Option<Vec<u64>> = None;
+            if let Some(c) = cmd_params.get("component").and_then(Value::as_u64) {
+                wanted = Some(vec![c]);
+            } else if let Some(arr) = cmd_params.get("components").and_then(Value::as_array) {
+                wanted = Some(arr.iter().filter_map(Value::as_u64).collect());
+            }
+            for (c, file) in resolve_session_links(session, &mut cached_links) {
+                if wanted.as_ref().is_none_or(|w| w.contains(c))
+                    && let Some(locked) = locked_tab_for_path(ctx, file)
+                {
+                    return Some(dedicated_write_lock_refusal(Some(&locked.name)));
+                }
+            }
+        } else if resolved == "assembly.propagate" && !matches!(cmd_params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true))) {
+            if let Some(p) = cmd_params.get("path").and_then(Value::as_str)
+                && let Some(locked) = locked_tab_for_path(ctx, p)
+            {
+                return Some(dedicated_write_lock_refusal(Some(&locked.name)));
+            }
+            if let Some(root) = cmd_params.get("root").and_then(Value::as_str)
+                && let Some(locked) =
+                    ctx.open_tabs.iter().find(|t| t.has_dedicated && t.path.as_deref().is_some_and(|p| path_is_within_root(p, root)))
+            {
+                return Some(dedicated_write_lock_refusal(Some(&locked.name)));
+            }
+        } else if !crate::control_job::is_read_only_command(resolved) && resolved != "component.insert_design" {
+            if let Some(obj) = cmd_params.as_object() {
+                let mut paths = Vec::new();
+                for k in ["path", "paths", "file", "files", "target_path", "output_path"] {
+                    if let Some(v) = obj.get(k) {
+                        collect_path_strings(v, &mut paths);
+                    }
+                }
+                for p in paths {
+                    if let Some(locked) = locked_tab_for_path(ctx, &p) {
+                        return Some(dedicated_write_lock_refusal(Some(&locked.name)));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Execution-time guard for foreground `chat_jobs`: refuses Main requests targeting a tab that
+/// now owns a dedicated assistant (or is write-locked by one).
+pub(crate) fn refuse_dedicated_locked_request(app: &mut SolveApp, req: &ControlRequest) -> Option<String> {
+    if !app.preferences.agent_shared_session {
+        return None;
+    }
+    let active_tab = app.docs.current_tab();
+    let ctx = LockContext::from_app(app, active_tab, &app.session);
+    let req_turn = req.chat_turn.as_ref()?;
+    let main_matches = main_chat(app).turn.as_ref().is_some_and(|t| Arc::ptr_eq(&t.active, req_turn));
+    if main_matches {
+        let SolveApp { docs, agent_chat, session, .. } = app;
+        let main =
+            if docs.active_dedicated_chat && docs.viewing_dedicated { docs.shared_agent_chat.as_deref().unwrap_or(agent_chat) } else { agent_chat };
+        return check_main_write_lock(&ctx, main, session, req);
+    }
+    if turn_is_dedicated(app, Some(req_turn)) {
+        return check_dedicated_confinement(&ctx, req);
+    }
+    None
+}
+
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
-    if app.preferences.agent_shared_session
-        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab())
+    let active_tab = app.docs.current_tab();
+    if !app.agent_chat.dedicated
+        && app.preferences.agent_shared_session
+        && let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != active_tab)
     {
+        let lock_ctx = app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session));
         let SolveApp { agent_chat, docs, preferences, policy, control_held, .. } = app;
-        if let Some(slot) = docs.slot_for_tab_mut(tab) {
-            pump_tools_for(agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held), false);
+        if let (Some(slot), Some(lock_ctx)) = (docs.slot_for_tab_mut(tab), lock_ctx) {
+            pump_tools_for(
+                agent_chat,
+                &mut slot.session,
+                preferences,
+                policy,
+                &mut slot.jobs.chat_jobs.held,
+                Some(control_held),
+                false,
+                Some(&lock_ctx),
+            );
         }
         return;
     }
-    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, true);
+    let lock_ctx = LockContext::from_app(app, active_tab, &app.session);
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, true, Some(&lock_ctx));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_tools_for(
     chat: &mut AgentChat,
     session: &mut solidcraft_engine::Session,
@@ -3801,6 +4493,7 @@ fn pump_tools_for(
     out_held: &mut std::collections::VecDeque<ControlRequest>,
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     foreground: bool,
+    lock_ctx: Option<&LockContext>,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
@@ -3818,6 +4511,17 @@ fn pump_tools_for(
         let review = req.method == "engine.execute"
             && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
         if !review {
+            if let Some(ctx) = lock_ctx {
+                if chat.dedicated {
+                    if let Some(reason) = check_dedicated_confinement(ctx, &req) {
+                        refuse(req, reason);
+                        continue;
+                    }
+                } else if let Some(reason) = check_main_write_lock(ctx, chat, session, &req) {
+                    refuse(req, reason);
+                    continue;
+                }
+            }
             if let Err(error) = crate::plugins::normalize_request(session, &req.method, &mut req.params) {
                 refuse(req, error);
                 continue;
@@ -4016,6 +4720,8 @@ fn poll_background_events(
     entries: &[agents::Entry],
     viewport_dark: bool,
     show_grid: bool,
+    target_tab: Option<u64>,
+    auto_continue: bool,
 ) {
     let events = chat.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
     for e in events {
@@ -4031,7 +4737,13 @@ fn poll_background_events(
         match chat.on_event(e) {
             Some(Outcome::TurnEnd) => {
                 end_turn_on(chat, session);
-                after_turn_background(chat, session, cam, preferences, entries, viewport_dark, show_grid);
+                if auto_continue {
+                    after_turn_background(chat, session, cam, preferences, entries, viewport_dark, show_grid, target_tab);
+                } else if chat.state() == State::Ready && !chat.pending.is_empty() {
+                    let _ = chat.ended.take();
+                    chat.steering = false;
+                    chat.stopped = true;
+                }
             }
             Some(Outcome::Permission(Question { key, .. })) if chat.turn.is_none() => {
                 if let Some(b) = chat.backend.as_mut() {
@@ -4081,12 +4793,13 @@ fn poll_background_events(
             {
                 let view_png =
                     image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-                start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
+                start_turn_with_on(chat, session, target_tab, text, image, at, files, None, view_png);
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn after_turn_background(
     chat: &mut AgentChat,
     session: &solidcraft_engine::Session,
@@ -4095,6 +4808,7 @@ fn after_turn_background(
     entries: &[agents::Entry],
     viewport_dark: bool,
     show_grid: bool,
+    target_tab: Option<u64>,
 ) {
     let reason = chat.ended.take().unwrap_or_default();
     let steering = std::mem::take(&mut chat.steering);
@@ -4156,28 +4870,132 @@ fn after_turn_background(
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
     let text = context::with_context(&prompt, &context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-    start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
+    start_turn_with_on(chat, session, target_tab, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
 
-fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
-    if app.docs.background().next().is_none() {
+fn drain_shared_caches(from: &mut AgentChat, into: &mut AgentChat) {
+    for (id, signed_in) in from.login_results.drain() {
+        into.login_results.insert(id.clone(), signed_in);
+        into.settings.tests.remove(&id);
+    }
+    for (endpoint, models) in from.models_cache.drain() {
+        into.models_cache.insert(endpoint, models);
+    }
+}
+
+fn poll_shared_agent_chat(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.docs.shared_agent_chat.is_none() {
         return;
     }
     let viewport_dark = app.viewport_dark();
     let show_grid = app.ui.show_grid;
     let entries = agents::entries(app);
+    let active_tab = app.docs.current_tab();
+    let target_tab = app.docs.shared_agent_chat.as_ref().and_then(|c| c.target_tab());
+    let bg_target = target_tab.filter(|t| *t != active_tab);
+    let lock_ctx = match bg_target {
+        Some(tab) => app.docs.slot_for_tab(tab).map(|s| LockContext::from_app(app, tab, &s.session)),
+        None => Some(LockContext::from_app(app, active_tab, &app.session)),
+    };
+    let SolveApp { docs, preferences, policy, agent_chat, session, cam, chat_jobs, control_held, .. } = app;
+    let (background_slots, Some(main_chat)) = docs.background_and_shared_mut() else {
+        return;
+    };
+    take_loaded_on(main_chat, ctx);
+    if let Some(tab) = bg_target {
+        if let Some(slot) = background_slots.into_iter().find(|s| s.tab == tab) {
+            poll_background_events(
+                main_chat,
+                &mut slot.session,
+                &slot.cam,
+                preferences,
+                policy,
+                &entries,
+                viewport_dark,
+                show_grid,
+                Some(tab),
+                false,
+            );
+            pump_tools_for(
+                main_chat,
+                &mut slot.session,
+                preferences,
+                policy,
+                &mut slot.jobs.chat_jobs.held,
+                Some(control_held),
+                false,
+                lock_ctx.as_ref(),
+            );
+        }
+    } else {
+        poll_background_events(main_chat, session, cam, preferences, policy, &entries, viewport_dark, show_grid, target_tab, true);
+        pump_tools_for(main_chat, session, preferences, policy, &mut chat_jobs.held, None, false, lock_ctx.as_ref());
+    }
+    drain_shared_caches(main_chat, agent_chat);
+    if matches!(main_chat.state(), State::Busy | State::Starting) || !main_chat.held.is_empty() || !main_chat.loading.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
+fn poll_active_tab_dedicated_chat(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.docs.active_tab_dedicated_chat.is_none() {
+        return;
+    }
+    let viewport_dark = app.viewport_dark();
+    let show_grid = app.ui.show_grid;
+    let entries = agents::entries(app);
+    let active_tab = app.docs.current_tab();
+    let lock_ctx = LockContext::from_app(app, active_tab, &app.session);
+    let SolveApp { docs, preferences, policy, agent_chat, session, cam, chat_jobs, .. } = app;
+    let Some(dedicated) = docs.active_tab_dedicated_chat.as_deref_mut() else {
+        return;
+    };
+    take_loaded_on(dedicated, ctx);
+    poll_background_events(dedicated, session, cam, preferences, policy, &entries, viewport_dark, show_grid, Some(active_tab), true);
+    pump_tools_for(dedicated, session, preferences, policy, &mut chat_jobs.held, None, false, Some(&lock_ctx));
+    drain_shared_caches(dedicated, agent_chat);
+    if matches!(dedicated.state(), State::Busy | State::Starting) || !dedicated.held.is_empty() || !dedicated.loading.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
+fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
+    let shared = app.preferences.agent_shared_session;
+    let any = app.docs.background_slots().any(|slot| !shared || slot.dedicated_chat);
+    if !any {
+        return;
+    }
+    let viewport_dark = app.viewport_dark();
+    let show_grid = app.ui.show_grid;
+    let entries = agents::entries(app);
+    let lock_contexts: Vec<(u64, LockContext)> = app
+        .docs
+        .background_slots()
+        .filter(|slot| !shared || slot.dedicated_chat)
+        .map(|slot| (slot.tab, LockContext::from_app(app, slot.tab, &slot.session)))
+        .collect();
     let SolveApp { docs, preferences, policy, agent_chat, .. } = app;
     for slot in docs.background_mut() {
+        if shared && !slot.dedicated_chat {
+            continue;
+        }
+        let lock_ctx = lock_contexts.iter().find(|(tab, _)| *tab == slot.tab).map(|(_, ctx)| ctx);
+        let target_tab = slot.dedicated_chat.then_some(slot.tab);
         take_loaded_on(&mut slot.agent_chat, ctx);
-        poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid);
-        for (id, signed_in) in slot.agent_chat.login_results.drain() {
-            agent_chat.login_results.insert(id.clone(), signed_in);
-            agent_chat.settings.tests.remove(&id);
-        }
-        for (endpoint, models) in slot.agent_chat.models_cache.drain() {
-            agent_chat.models_cache.insert(endpoint, models);
-        }
-        pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false);
+        poll_background_events(
+            &mut slot.agent_chat,
+            &mut slot.session,
+            &slot.cam,
+            preferences,
+            policy,
+            &entries,
+            viewport_dark,
+            show_grid,
+            target_tab,
+            true,
+        );
+        drain_shared_caches(&mut slot.agent_chat, agent_chat);
+        pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false, lock_ctx);
         if slot.jobs.chat_jobs.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
@@ -4289,12 +5107,18 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         connect_at_start(app, ctx);
     }
     pump_tools(app);
-    if !app.preferences.agent_shared_session {
-        poll_background_chats(app, ctx);
-    }
+    poll_shared_agent_chat(app, ctx);
+    poll_active_tab_dedicated_chat(app, ctx);
+    poll_background_chats(app, ctx);
     if !app.agent_chat.held.is_empty()
         || app.agent_chat.state() == State::Busy
-        || (app.preferences.agent_shared_session && app.docs.background_mut().any(|s| s.jobs.chat_jobs.is_busy()))
+        || app.docs.shared_agent_chat.as_ref().is_some_and(|c| !c.held.is_empty() || matches!(c.state(), State::Busy | State::Starting))
+        || app.docs.active_tab_dedicated_chat.as_ref().is_some_and(|c| !c.held.is_empty() || matches!(c.state(), State::Busy | State::Starting))
+        || (app.preferences.agent_shared_session
+            && app.docs.background_slots().any(|s| {
+                s.jobs.chat_jobs.is_busy()
+                    || (s.dedicated_chat && (!s.agent_chat.held.is_empty() || matches!(s.agent_chat.state(), State::Busy | State::Starting)))
+            }))
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
