@@ -8,7 +8,7 @@
 
 use solidcore_ops::sweep::{LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
 
-use solidcore_record::Vec3;
+use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::{KernelError, Result};
 
@@ -277,4 +277,76 @@ pub(crate) fn leave_refused(e: &solidcore_ops::Error, reversed: bool) -> Option<
         (*reason).to_string()
     };
     Some(KernelError::Invalid(format!("loft: {reason}")))
+}
+
+/// solidcore-ops' error in a loft section query, as the kernel's.
+fn query_error(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: a section or a point that is not finite, or a fraction not in 0 to 1")),
+        e => KernelError::Failed(format!("{what}: {e}")),
+    }
+}
+
+/// The point of a loft section (`segs` on `plane`, as given) nearest `point`: its piece, the
+/// fraction of that piece's own parameter, and how far it is (solidcore's
+/// `solidcore_ops::sweep::loft_section_point`). `None` for a section with no pieces.
+pub fn loft_section_point(plane: &Plane, segs: &[Seg2], point: Vec3) -> Result<Option<(LoftPoint, f64)>> {
+    let section = solidcore_ops::sweep::LoftSection { plane: *plane, segs: segs.to_vec() };
+    let found = solidcore_ops::sweep::loft_section_point(&section, point.into()).map_err(|e| query_error("loft section point", e))?;
+    Ok(found.map(|(p, d)| (LoftPoint { piece: p.piece, fraction: p.fraction }, d)))
+}
+
+/// The point at `fraction` (0 to 1) of a curve given as `pieces` of equal share (solidcore's
+/// `solidcore_ops::sweep::profile_curve_point`).
+pub fn profile_curve_point(pieces: &[Seg2], fraction: f64) -> Result<Vec2> {
+    solidcore_ops::sweep::profile_curve_point(pieces, fraction).map_err(|e| query_error("curve point", e))
+}
+
+/// The fraction (0 to 1) of a curve given as `pieces` of equal share nearest `point`, and how far
+/// it is, searching piece `hint` alone where it is given (solidcore's
+/// `solidcore_ops::sweep::profile_curve_fraction`). `None` for no pieces.
+pub fn profile_curve_fraction(pieces: &[Seg2], point: Vec2, hint: Option<usize>) -> Result<Option<(f64, f64)>> {
+    solidcore_ops::sweep::profile_curve_fraction(pieces, point, hint).map_err(|e| query_error("curve fraction", e))
+}
+
+/// The points the skin of the loft through `sections` (plane and segments, in the order given;
+/// `joins[s]` its segments' joins, `rails` its guide rails, `shape` its connectors) pairs with
+/// `point` on section `section`: one on every section, in the order given (solidcore's
+/// `solidcore_ops::sweep::loft_paired_points`, asked in the order the loft is matched in). `None`
+/// where the skin's pairing cannot be read there.
+pub fn loft_paired_points(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    shape: &LoftShape,
+    section: usize,
+    point: LoftPoint,
+) -> Result<Option<Vec<LoftPoint>>> {
+    let closed = sections.iter().all(|(_, chain)| crate::surfaces::loft_section_closed(chain));
+    let loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
+    let reversed = closed && crate::build::loft_reversed(&loops)?;
+    let guides = if closed { crate::build::rail_guides(&loops, rails) } else { Vec::new() };
+    let (connectors, guides) = Pins { connectors: &shape.connectors, guides: &guides }.ops(reversed);
+    let mut given: Vec<solidcore_ops::sweep::LoftSection> =
+        sections.iter().map(|(plane, chain)| solidcore_ops::sweep::LoftSection { plane: *plane, segs: chain.clone() }).collect();
+    let mut flags: Vec<Vec<bool>> = sections
+        .iter()
+        .enumerate()
+        .map(|(k, (_, chain))| (0..chain.len()).map(|i| (closed || i > 0) && joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect())
+        .collect();
+    let mut k = section;
+    if reversed {
+        given.reverse();
+        flags.reverse();
+        k = sections.len().saturating_sub(1).saturating_sub(section);
+    }
+    let asked = LoftSectionPoint { piece: point.piece, fraction: point.fraction };
+    let paired = solidcore_ops::sweep::loft_paired_points(&given, &flags, &connectors, &guides, k, asked, crate::build::MAX_SEGS)
+        .map_err(|e| query_error("loft pairing", e))?;
+    Ok(paired.map(|mut points| {
+        if reversed {
+            points.reverse();
+        }
+        points.into_iter().map(|p| LoftPoint { piece: p.piece, fraction: p.fraction }).collect()
+    }))
 }

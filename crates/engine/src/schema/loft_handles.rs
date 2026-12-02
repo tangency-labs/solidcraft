@@ -19,7 +19,8 @@ pub struct LoftHandlesParams {
     #[serde(default)]
     #[schemars(schema_with = "loft_params_schema")]
     pub params: Option<Value>,
-    /// A point of one section: the reply then proposes a new connector through it.
+    /// A point of one section: the reply then proposes a new connector through it, where the
+    /// loft's skin pairs that point.
     #[serde(default)]
     #[schemars(schema_with = "loft_at_schema")]
     pub at: Option<Value>,
@@ -27,7 +28,7 @@ pub struct LoftHandlesParams {
 
 fn loft_at_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "A point of one section, for a new connector through it: the section's place from 0, a curve id of its sketch and the fraction of that curve's own parameter.",
+        "description": "A point of one section, for a new connector through it (its points where the loft's skin pairs that point): the section's place from 0, a curve id of its sketch and the fraction of that curve's own parameter.",
         "type": ["object", "null"],
         "properties": {
             "section": {"type": "integer", "minimum": 0, "maximum": 49},
@@ -124,7 +125,8 @@ pub struct LoftHandles {
     pub connectors: Vec<LoftHandleConnector>,
     /// The first section's arrows, then the last's.
     pub ends: Vec<LoftHandleEnd>,
-    /// A new connector through the point `at` asked for, keeping order with those shown.
+    /// A new connector through the point `at` asked for: its point on every section where the
+    /// loft's skin pairs that point.
     pub proposed: Option<LoftHandleConnector>,
     /// Why connectors are missing, if any are.
     pub problems: Vec<String>,

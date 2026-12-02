@@ -32,34 +32,17 @@ fn curve_pieces(ss: &SolvedSketch, ci: usize) -> Vec<Seg2> {
     ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci))
 }
 
-/// Geometry in the app (#16528 review): evaluates a curve; to move into solidcore-ops (`profile_curve_point`).
-///
-/// The point of a curve (its `pieces`) at the fraction `at` of its parameter.
+/// The point of a curve (its `pieces`) at the fraction `at` of its parameter (solidcore's
+/// [`kernel::profile_curve_point`]).
 fn on_curve(pieces: &[Seg2], at: f64) -> Option<Vec2> {
-    let n = pieces.len();
-    if n == 0 || !at.is_finite() {
-        return None;
-    }
-    let x = at.clamp(0.0, 1.0) * n as f64;
-    let k = (x.floor() as usize).min(n - 1);
-    pieces.get(k).map(|s| s.point_at((x - k as f64).clamp(0.0, 1.0)))
+    kernel::profile_curve_point(pieces, at).ok()
 }
 
-/// Geometry in the app (#16528 review): projects onto a curve; to move into solidcore-ops
-/// (`profile_curve_fraction`).
-///
-/// The fraction of a curve's parameter (its `pieces`) nearest the point `p`, and how far from `p`
-/// the curve is there.
-fn curve_fraction(pieces: &[Seg2], p: Vec2) -> Option<(f64, f64)> {
-    let n = pieces.len() as f64;
-    pieces
-        .iter()
-        .enumerate()
-        .map(|(k, s)| {
-            let t = s.closest_param(p).clamp(0.0, 1.0);
-            ((k as f64 + t) / n, s.point_at(t).dist(p))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+/// The fraction of a curve's parameter (its `pieces`) nearest the point `p` (on piece `hint` alone
+/// where given), and how far from `p` the curve is there (solidcore's
+/// [`kernel::profile_curve_fraction`]).
+fn curve_fraction(pieces: &[Seg2], p: Vec2, hint: Option<usize>) -> Option<(f64, f64)> {
+    kernel::profile_curve_fraction(pieces, p, hint).ok().flatten()
 }
 
 /// How far from a section's segments (mm) a connector's point may be and still be on them: a
@@ -114,11 +97,9 @@ fn resolved_connector(c: usize, connector: &LoftConnector, sections: &[ShapeSect
     connector.points.iter().zip(sections).enumerate().map(|(s, (point, sec))| resolved(c, s, point, sec)).collect()
 }
 
-/// Geometry in the app (#16528 review): projects onto the section's segments; to move into solidcore-ops
-/// (`loft_section_point`).
-///
 /// Connector `c`'s point `point` on section `s`, `sec`, as the kernel takes it: the segment the
-/// curve's point lies on, and the fraction of that segment's own parameter there.
+/// curve's point lies on, and the fraction of that segment's own parameter there (solidcore's
+/// [`kernel::loft_section_point`]).
 fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) -> Result<kernel::LoftPoint> {
     let id = &point.curve;
     if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
@@ -127,20 +108,11 @@ fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) 
     let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
     let ci = sec.ss.sketch.curve_index(id).ok_or_else(lost)?;
     let p = on_curve(&curve_pieces(sec.ss, ci), point.at).ok_or_else(lost)?;
-    let (piece, fraction, distance) = sec
-        .segs
-        .iter()
-        .enumerate()
-        .map(|(i, seg)| {
-            let t = seg.closest_param(p).clamp(0.0, 1.0);
-            (i, t, seg.point_at(t).dist(p))
-        })
-        .min_by(|a, b| a.2.total_cmp(&b.2))
-        .ok_or_else(lost)?;
+    let (found, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, sec.ss.plane.to_world(p))?.ok_or_else(lost)?;
     if !(distance <= on_section_tolerance(sec.segs)) {
         return Err(lost());
     }
-    Ok(kernel::LoftPoint { piece, fraction })
+    Ok(found)
 }
 
 /// A point of a loft section, for the app: where it is (in the frame the loft is built in), the
@@ -234,8 +206,8 @@ pub struct LoftHandles {
     /// The first section's arrows, then the last's.
     pub ends: Vec<LoftHandleEnd>,
     /// A new connector through the point asked for ([`LoftHandleAt`]), with its point on every
-    /// section, keeping order with the connectors shown; `None` when none was asked for or it
-    /// cannot be placed (`problems` says why).
+    /// section where the loft's skin pairs that point; `None` when none was asked for or it cannot
+    /// be placed (`problems` says why).
     pub proposed: Option<LoftHandleConnector>,
     /// Why connectors are missing: each stored connector that does not resolve on its sections,
     /// and the loft's refusal of the connectors when it does not match them (the stored ones
@@ -299,24 +271,20 @@ impl<'a, 'b> Lookup<'a, 'b> {
             .zip(&seg_curves)
             .map(|(seg, id)| {
                 let pieces = pieces.get(id.as_ref()?)?;
-                let (f, _) = curve_fraction(pieces, seg.point_at(0.5))?;
+                let (f, _) = curve_fraction(pieces, seg.point_at(0.5), None)?;
                 Some(((f * pieces.len() as f64).floor() as usize).min(pieces.len().saturating_sub(1)))
             })
             .collect();
-        let closed = sec.segs.first().zip(sec.segs.last()).is_some_and(|(a, b)| a.start().dist(b.end()) <= 1e-6);
+        let closed = kernel::loft_section_closed(sec.segs);
         Lookup { sec, closed, seg_curves, seg_pieces, pieces }
     }
 
-    /// Geometry in the app (#16528 review): projects onto a curve's piece; to move into solidcore-ops
-    /// (`profile_curve_fraction`).
-    ///
-    /// The fraction of curve `id`'s parameter at `p`, a point of segment `seg` (whose piece of the
-    /// curve is known).
+    /// The fraction of curve `id`'s parameter at `p`, a point of segment `seg`, searched on the
+    /// segment's own piece of the curve.
     fn fraction_on(&self, id: &str, seg: usize, p: Vec2) -> Option<f64> {
         let pieces = self.pieces.get(id)?;
-        let k = self.seg_pieces.get(seg).copied().flatten()?;
-        let t = pieces.get(k)?.closest_param(p).clamp(0.0, 1.0);
-        Some((k as f64 + t) / pieces.len() as f64)
+        let hint = self.seg_pieces.get(seg).copied().flatten();
+        curve_fraction(pieces, p, hint).map(|(f, _)| f)
     }
 
     /// The point `p` of segment `piece`, for the app.
@@ -405,24 +373,11 @@ impl<'a, 'b> Lookup<'a, 'b> {
         LoftHandleSection { outline }
     }
 
-    /// Geometry in the app (#16528 review): projects onto the section's segments; to move into solidcore-ops
-    /// (`loft_section_point`).
-    ///
-    /// The point `at` (on the section, in space) placed on the segment nearest it.
+    /// The point `at` (on the section, in space) placed on the segment nearest it (solidcore's
+    /// [`kernel::loft_section_point`]).
     fn place(&self, at: Vec3) -> Option<LoftHandlePoint> {
-        let p = self.sec.ss.plane.to_local(at);
-        let (piece, t, _) = self
-            .sec
-            .segs
-            .iter()
-            .enumerate()
-            .map(|(i, seg)| {
-                let t = seg.closest_param(p).clamp(0.0, 1.0);
-                (i, t, seg.point_at(t).dist(p))
-            })
-            .min_by(|a, b| a.2.total_cmp(&b.2))?;
-        let seg = self.sec.segs.get(piece)?;
-        Some(LoftHandlePoint { at: <[f64; 3]>::from(at), ..self.point(piece, seg.point_at(t)) })
+        let (found, _) = kernel::loft_section_point(&self.sec.ss.plane, self.sec.segs, at).ok().flatten()?;
+        Some(LoftHandlePoint { at: <[f64; 3]>::from(at), ..self.at(found.piece, found.fraction) })
     }
 
     /// The arrows at this section: the kernel's `frame` there (if it gave one), its end `leave` as
@@ -469,72 +424,24 @@ impl LeaveRefused {
 /// The sentence a loft along rails is refused an end angle or strength with.
 const RAILS_TAKE_NO_LEAVE: &str = "a loft that follows guide rails takes no end angle or strength: remove the rails to set them";
 
-/// Parameter shares from the shown pairs (#16528 review): the skin's own pairing through the
-/// matched sections is to come from solidcore-ops (`loft_paired_points`); until then this carries
-/// the share of the point between its neighbouring shown connectors, along each section's
-/// segments as given (segment index plus fraction), to the same share between the same
-/// connectors on every other section. Closed sections with three or more connectors shown only.
-///
-/// A new connector through `at` (on `sections`, its point resolved there), keeping order with the
-/// connectors `shown`: its point on every section as the kernel takes it, or why it cannot be
-/// placed.
-fn proposed(shown: &[kernel::LoftShown], sections: &[ShapeSection], lookups: &[Lookup], at: &LoftHandleAt) -> std::result::Result<Vec<kernel::LoftPoint>, String> {
+/// A new connector through `at`: its point on every section, as the loft's skin pairs that point
+/// (solidcore's [`kernel::loft_paired_points`], through the sections matched with `shape`'s
+/// connectors and the `rails`), or why it cannot be placed.
+fn proposed(
+    sections: &[ShapeSection],
+    secs: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    shape: &kernel::LoftShape,
+    at: &LoftHandleAt,
+) -> std::result::Result<Vec<kernel::LoftPoint>, String> {
     let k = at.section;
     let sec = sections.get(k).ok_or_else(|| format!("the loft has no section {}", k + 1))?;
     let point = LoftConnectorPoint { curve: at.curve.clone(), at: at.fraction };
-    let q = resolved(0, k, &point, sec).map_err(|e| e.to_string())?;
-    if !lookups.iter().all(|l| l.closed) {
-        return Err("not supported yet: a new connector on open sections".into());
-    }
-    // Each section's place of a point along its segments: segment index plus fraction.
-    let place = |p: &kernel::LoftPoint| p.piece as f64 + p.fraction;
-    let length = |j: usize| sections.get(j).map_or(0.0, |s| s.segs.len() as f64);
-    let forward = |a: f64, b: f64, n: f64| (b - a).rem_euclid(n);
-    // The connectors shown, distinct on section k, in their order round it.
-    let mut order: Vec<&kernel::LoftShown> = shown.iter().filter(|c| c.points.len() == sections.len()).collect();
-    order.sort_by(|a, b| a.points.get(k).map(place).unwrap_or(0.0).total_cmp(&b.points.get(k).map(place).unwrap_or(0.0)));
-    order.dedup_by(|a, b| (a.points.get(k).map(place).unwrap_or(0.0) - b.points.get(k).map(place).unwrap_or(0.0)).abs() <= 1e-12);
-    if order.len() < 3 {
-        return Err("not supported yet: a new connector where fewer than three connectors are shown".into());
-    }
-    let at_k = |c: &kernel::LoftShown| c.points.get(k).map(place).unwrap_or(0.0);
-    let nk = length(k);
-    let qk = place(&q);
-    // The strip the point is in: from connector i to the next round section k.
-    let i = (0..order.len())
-        .find(|&i| {
-            let (a, b) = (order.get(i).copied().map(at_k), order.get((i + 1) % order.len()).copied().map(at_k));
-            matches!((a, b), (Some(a), Some(b)) if forward(a, qk, nk) < forward(a, b, nk) || forward(a, b, nk) == 0.0)
-        })
-        .unwrap_or(0);
-    let (Some(a), Some(b)) = (order.get(i).copied(), order.get((i + 1) % order.len()).copied()) else { return Err("the connectors shown".into()) };
-    let span = forward(at_k(a), at_k(b), nk);
-    let share = if span > 0.0 { forward(at_k(a), qk, nk) / span } else { 0.0 };
-    (0..sections.len())
-        .map(|j| {
-            if j == k {
-                return Ok(q);
-            }
-            let nj = length(j);
-            let at_j = |c: &kernel::LoftShown| c.points.get(j).map(place).unwrap_or(0.0);
-            // Which way round section j the connectors come, in section k's order.
-            let round = |next: &dyn Fn(f64, f64) -> f64| -> f64 {
-                (0..order.len()).filter_map(|m| Some(next(at_j(order.get(m).copied()?), at_j(order.get((m + 1) % order.len()).copied()?)))).sum()
-            };
-            let ahead = round(&|x, y| forward(x, y, nj));
-            let back = round(&|x, y| forward(y, x, nj));
-            let target = if (ahead - nj).abs() <= 1e-9 * nj.max(1.0) {
-                at_j(a) + share * forward(at_j(a), at_j(b), nj)
-            } else if (back - nj).abs() <= 1e-9 * nj.max(1.0) {
-                at_j(a) - share * forward(at_j(b), at_j(a), nj)
-            } else {
-                return Err(format!("the connectors come round section {} in another order", j + 1));
-            };
-            let target = target.rem_euclid(nj);
-            let piece = (target.floor() as usize).min(sections.get(j).map_or(0, |s| s.segs.len().saturating_sub(1)));
-            Ok(kernel::LoftPoint { piece, fraction: (target - piece as f64).clamp(0.0, 1.0) })
-        })
-        .collect()
+    let q = resolved(0, k, &point, sec).map_err(|_| format!("curve `{}` at {} is not on section {}", at.curve, at.fraction, k + 1))?;
+    kernel::loft_paired_points(secs, joins, rails, shape, k, q)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("the loft's pairing cannot be read at that point of section {}", k + 1))
 }
 
 /// The kernel's frames at the ends of a loft (first section given, then last), from its shape
@@ -579,7 +486,7 @@ fn handles_of(
         .into_iter()
         .flatten()
         .collect();
-    let proposed = at.and_then(|at| match proposed(&shown, sections, &lookups, at) {
+    let proposed = at.and_then(|at| match proposed(sections, &secs, joins, rails, &shape, at) {
         Ok(points) => Some(LoftHandleConnector { stored: None, points: points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect() }),
         Err(why) => {
             problems.push(format!("a new connector: {why}"));

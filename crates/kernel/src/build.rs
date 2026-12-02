@@ -14,7 +14,7 @@ use crate::numbered::{self, NumberedLoop, NumberedRegion};
 use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
-const MAX_SEGS: usize = 20_000;
+pub(crate) const MAX_SEGS: usize = 20_000;
 
 fn finite(x: f64, what: &str) -> Result<f64> {
     if x.is_finite() && x.abs() < 1e7 { Ok(x) } else { Err(KernelError::Invalid(format!("{what} = {x}"))) }

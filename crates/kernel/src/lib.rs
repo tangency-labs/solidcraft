@@ -427,7 +427,7 @@ pub use lip::raise_band;
 pub use lip::rim_band;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
-pub use loft_shape::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown};
+pub use loft_shape::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point};
 pub use matchsurf::match_surface;
 pub use matchsurf::seam_continuity;
 pub use measure::BodyMeasure;

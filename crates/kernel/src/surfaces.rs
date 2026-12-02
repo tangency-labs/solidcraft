@@ -1978,7 +1978,7 @@ pub(crate) fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], r
 /// own. Sections with fewer runs have their longest cut in half until the counts match
 /// (solidcore's `loft_runs`, [`loft_runs`]). Each section's curves are its runs, each standing for
 /// the segments it covers. With `connectors` (#16528), each connector's point is a joint between
-/// runs on every section ([`open_given_connected`]).
+/// runs on every section, as solidcore matches them ([`open_given_matched`]).
 fn open_sections(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, connectors: &[Vec<LoftPoint>]) -> Result<Vec<crate::loft_rails::Section>> {
     let (given, runs) = open_runs(sections, joins, connectors)?;
     Ok(given
@@ -2004,7 +2004,9 @@ fn open_runs(
     joins: Option<&[Vec<bool>]>,
     connectors: &[Vec<LoftPoint>],
 ) -> Result<(Vec<OpenGiven>, Vec<Vec<solidcore_ops::sweep::LoftRun>>)> {
-    let (given, bounds) = if connectors.is_empty() { (open_given(sections, joins), Vec::new()) } else { open_given_connected(sections, joins, connectors)? };
+    // Without connectors, the sections as open lofts have always been paired (existing designs
+    // keep their walls); with them, as solidcore matches them.
+    let given = if connectors.is_empty() { open_given(sections, joins) } else { open_given_matched(sections, joins, connectors)? };
     let pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> = given
         .iter()
         .map(|(plane, segs, joined)| {
@@ -2013,37 +2015,7 @@ fn open_runs(
         })
         .collect::<Result<_>>()?;
     let runs = loft_runs(&pieces, joins.is_some())?;
-    if !connectors.is_empty() {
-        strips_pair(&runs, &bounds, &given)?;
-    }
     Ok((given, runs))
-}
-
-/// Whether the connectors of open sections still pair once solidcore has made the runs: each
-/// section's strip boundaries (`bounds[s]`, piece indices of `given[s]`) must start the same run on
-/// every section. solidcore's runs also break where a section turns a corner inside a curve
-/// drawn as one; a boundary that then no longer pairs is refused rather than left unpaired.
-fn strips_pair(runs: &[Vec<solidcore_ops::sweep::LoftRun>], bounds: &[Vec<usize>], given: &[OpenGiven]) -> Result<()> {
-    let start_of = |runs: &[solidcore_ops::sweep::LoftRun], pieces: usize, b: usize| -> Option<usize> {
-        if b >= pieces {
-            return Some(runs.len());
-        }
-        (0..runs.len()).find(|&k| {
-            runs.get(k).and_then(|r| r.pieces.first()) == Some(&b) && (k == 0 || runs.get(k - 1).and_then(|r| r.pieces.last()) != Some(&b))
-        })
-    };
-    let mut first: Option<Vec<Option<usize>>> = None;
-    for ((section_runs, section_bounds), (_, segs, _)) in runs.iter().zip(bounds).zip(given) {
-        let at: Vec<Option<usize>> = section_bounds.iter().map(|b| start_of(section_runs, segs.len(), *b)).collect();
-        let pairs = at.iter().all(Option::is_some) && first.as_ref().is_none_or(|f| *f == at);
-        if !pairs {
-            return Err(invalid(
-                "a loft connector does not pair: a section turns a corner inside a curve drawn as one, between the connectors; move the connector to the corner, or draw the curve as two",
-            ));
-        }
-        first.get_or_insert(at);
-    }
-    Ok(())
 }
 
 /// The ends of an open section's pieces in space: where it starts and where it ends.
@@ -2091,304 +2063,61 @@ fn open_given(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -> V
     given
 }
 
-/// A connector's point this near a piece's end (mm) is that end, as the matching of closed
-/// sections takes it.
-const CONNECTOR_AT_VERTEX: f64 = 1e-5;
+/// Open sections as solidcore matches them with `connectors` (#16528,
+/// `solidcore_ops::sweep::match_open_loft_sections`): each turned to run the way the one before it
+/// does, cut at the connectors, and given as many runs in every strip between them (the
+/// connectors and the sections' ends bound the strips; runs break where `joins` says and at
+/// corners). Refusals are sentences naming the connectors and sections.
+fn open_matched(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, connectors: &[Vec<LoftPoint>]) -> Result<solidcore_ops::sweep::LoftMatch> {
+    let given: Vec<solidcore_ops::sweep::LoftSection> =
+        sections.iter().map(|(plane, chain)| solidcore_ops::sweep::LoftSection { plane: *plane, segs: chain.clone() }).collect();
+    // Which pieces go on the drawn curve of the piece before them; an open chain's first piece
+    // follows none.
+    let flags: Vec<Vec<bool>> = sections
+        .iter()
+        .enumerate()
+        .map(|(k, (_, chain))| (0..chain.len()).map(|i| i > 0 && joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect())
+        .collect();
+    let (points, _) = Pins { connectors, guides: &[] }.ops(false);
+    let matched = solidcore_ops::sweep::match_open_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS).map_err(|e| match e {
+        solidcore_ops::Error::Argument => invalid("these loft sections cannot be matched (no pieces, a point that is not finite, or plane axes that are not a frame)"),
+        e => failed(format!("loft sections could not be paired: {e}")),
+    })?;
+    match matched {
+        solidcore_ops::sweep::LoftMatched::Matched(m) => Ok(m),
+        solidcore_ops::sweep::LoftMatched::Refused(r) => Err(loft_shape::refusal(&r, sections.len(), false)),
+        solidcore_ops::sweep::LoftMatched::TooLarge => Err(loft_shape::refuse_resplit()),
+    }
+}
 
-/// [`open_runs`]' pieces with `connectors` (#16528): each section cut at its connectors' points (a
-/// point within [`CONNECTOR_AT_VERTEX`] of a piece's end is that end) and turned to run the way
-/// the one before it does, as without connectors. The connectors must then come along every
-/// section in one order (two that meet on one section meet on all), and they and the sections'
-/// ends bound strips that pair across the sections: in each strip every section is given as many
-/// runs, the longest of a section with fewer cut in half (at the joint between its pieces nearest
-/// half its length, or a single piece in two halves) until it has them, so each connector's point
-/// is a joint between runs on every section and pairs.
-#[allow(clippy::type_complexity)]
-fn open_given_connected(
-    sections: &[(Plane, Vec<Seg2>)],
-    joins: Option<&[Vec<bool>]>,
-    connectors: &[Vec<LoftPoint>],
-) -> Result<(Vec<OpenGiven>, Vec<Vec<usize>>)> {
-    let count = sections.len();
-    // Each section's pieces cut at its connectors' points, which join the one before, and where
-    // each connector is: the index of the piece it starts at (the count of pieces at the end).
-    let mut cut: Vec<(Plane, Vec<(Seg2, usize)>, Vec<bool>, Vec<usize>)> = Vec::with_capacity(count);
-    let mut prev: Option<(Vec3, Vec3)> = None;
+/// [`open_runs`]' pieces with `connectors`: the sections as solidcore matches them
+/// ([`open_matched`]), each matched piece with the number of the segment it is part of
+/// (section after section as given) and whether it goes on the drawn curve of the piece before
+/// it, as solidcore says for that section. The sections may have different numbers of pieces;
+/// their runs, strip by strip, are as many.
+fn open_given_matched(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, connectors: &[Vec<LoftPoint>]) -> Result<Vec<OpenGiven>> {
+    let matched = open_matched(sections, joins, connectors)?;
     let mut offset = 0;
-    for (k, (plane, chain)) in sections.iter().enumerate() {
-        let flags = joins.and_then(|j| j.get(k)).map(Vec::as_slice);
-        let (mut segs, mut joined, mut at) = cut_at_connectors(chain, flags, connectors, k, count, offset)?;
+    let mut out = Vec::with_capacity(sections.len());
+    for ((plane, chain), m) in sections.iter().zip(matched.sections) {
+        let segs: Vec<(Seg2, usize)> = m.segs.iter().zip(&m.from).map(|(seg, from)| (*seg, offset + from.first().copied().unwrap_or(0))).collect();
+        let joined: Vec<bool> = (0..segs.len()).map(|i| i > 0 && m.joins.get(i).copied().unwrap_or(false)).collect();
         offset += chain.len();
-        if runs_against(prev, open_ends(plane, &segs)) {
-            let n = segs.len();
-            segs = segs.iter().rev().map(|(s, k)| (s.reversed(), *k)).collect();
-            joined = reversed_joins(&joined);
-            at = at.iter().map(|v| n.saturating_sub(*v)).collect();
-        }
-        prev = open_ends(plane, &segs);
-        cut.push((*plane, segs, joined, at));
+        out.push((*plane, segs, joined));
     }
-    let places: Vec<Vec<usize>> = cut.iter().map(|(_, _, _, at)| at.clone()).collect();
-    let order = open_connector_order(&places, count)?;
-    // Each section's strips, as runs: between the section's start, each place a connector is
-    // (connectors that meet counted once) and its end.
-    let mut strips: Vec<Vec<Vec<Vec<(Seg2, usize)>>>> = Vec::with_capacity(count);
-    for (_, segs, joined, at) in &cut {
-        let mut bounds = vec![0usize];
-        let mut last: Option<usize> = None;
-        for c in &order {
-            let v = at.get(*c).copied().unwrap_or(0);
-            if last != Some(v) {
-                bounds.push(v);
-            }
-            last = Some(v);
-        }
-        bounds.push(segs.len());
-        let mut these = Vec::with_capacity(bounds.len());
-        for w in bounds.windows(2) {
-            let (lo, hi) = (w[0], w[1].max(w[0]));
-            let pieces = segs.get(lo..hi).unwrap_or(&[]);
-            let flags = joined.get(lo..hi).unwrap_or(&[]);
-            these.push(strip_runs(pieces, flags));
-        }
-        strips.push(these);
-    }
-    let columns = strips.first().map_or(0, Vec::len);
-    for j in 0..columns {
-        let empty: Vec<bool> = strips.iter().map(|s| s.get(j).is_none_or(Vec::is_empty)).collect();
-        if let Some(s) = empty.iter().position(|e| *e)
-            && empty.iter().any(|e| !*e)
-        {
-            return Err(invalid(format!(
-                "loft connectors leave no curve between them on section {} where the other sections have some: move a connector",
-                s + 1
-            )));
-        }
-        let most = strips.iter().map(|s| s.get(j).map_or(0, Vec::len)).max().unwrap_or(0);
-        for section in &mut strips {
-            if let Some(runs) = section.get_mut(j) {
-                halve_runs(runs, most);
-            }
-        }
-    }
-    // Each section's pieces strip after strip, and where each strip after the first starts.
-    Ok(cut
-        .into_iter()
-        .zip(strips)
-        .map(|((plane, _, _, _), strips)| {
-            let mut segs = Vec::new();
-            let mut joined = Vec::new();
-            let mut bounds = Vec::new();
-            for (j, strip) in strips.into_iter().enumerate() {
-                if j > 0 {
-                    bounds.push(segs.len());
-                }
-                for run in strip {
-                    for (i, piece) in run.into_iter().enumerate() {
-                        segs.push(piece);
-                        joined.push(i > 0);
-                    }
-                }
-            }
-            ((plane, segs, joined), bounds)
-        })
-        .unzip())
+    Ok(out)
 }
 
-/// Geometry in the app (#16528 review): evaluates and splits segments; to move into solidcore-ops with the open
-/// sections' matching (`match_open_loft_sections`).
-///
-/// Section `k` (of `count`) of an open loft, `chain`, cut at the points `connectors` have on it,
-/// its pieces numbered from `offset`; which pieces join the one before (`flags` as given, a cut
-/// joining nothing); and where each connector is, as the index of the piece it starts at.
-#[allow(clippy::type_complexity)]
-fn cut_at_connectors(
-    chain: &[Seg2],
-    flags: Option<&[bool]>,
-    connectors: &[Vec<LoftPoint>],
-    k: usize,
-    count: usize,
-    offset: usize,
-) -> Result<(Vec<(Seg2, usize)>, Vec<bool>, Vec<usize>)> {
-    /// Where a connector is on the chain.
-    #[derive(Clone, Copy)]
-    enum Place {
-        Start(usize),
-        End(usize),
-        Inside,
-    }
-    let mut inside: Vec<Vec<(f64, usize)>> = vec![Vec::new(); chain.len()];
-    let mut places = Vec::with_capacity(connectors.len());
-    for (c, points) in connectors.iter().enumerate() {
-        let off = || loft_shape::refusal(&solidcore_ops::sweep::LoftPointRefusal::ConnectorOffSection { connector: c, section: k }, count, false);
-        let point = points.get(k).filter(|_| points.len() == count).ok_or_else(off)?;
-        let seg = chain.get(point.piece).filter(|_| point.fraction.is_finite() && (0.0..=1.0).contains(&point.fraction)).ok_or_else(off)?;
-        let q = seg.point_at(point.fraction);
-        places.push(if q.dist(seg.start()) <= CONNECTOR_AT_VERTEX {
-            Place::Start(point.piece)
-        } else if q.dist(seg.end()) <= CONNECTOR_AT_VERTEX {
-            Place::End(point.piece)
-        } else {
-            if let Some(list) = inside.get_mut(point.piece) {
-                list.push((point.fraction, c));
-            }
-            Place::Inside
-        });
-    }
-    let mut segs = Vec::with_capacity(chain.len() + connectors.len());
-    let mut joined = Vec::with_capacity(chain.len() + connectors.len());
-    let mut starts = Vec::with_capacity(chain.len());
-    let mut ends = Vec::with_capacity(chain.len());
-    let mut at = vec![0usize; connectors.len()];
-    for (i, seg) in chain.iter().enumerate() {
-        starts.push(segs.len());
-        let flag = i > 0 && flags.and_then(|f| f.get(i)).copied().unwrap_or(false);
-        let mut cuts = inside.get(i).cloned().unwrap_or_default();
-        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut from = 0.0;
-        for (f, c) in cuts {
-            // A point that meets the cut before it is that cut's joint.
-            if seg.point_at(f).dist(seg.point_at(from)) > CONNECTOR_AT_VERTEX {
-                segs.push((seg.part(from, f), offset + i));
-                joined.push(flag && from == 0.0);
-                from = f;
-            }
-            if let Some(slot) = at.get_mut(c) {
-                *slot = segs.len();
-            }
-        }
-        segs.push((if from > 0.0 { seg.part(from, 1.0) } else { *seg }, offset + i));
-        joined.push(flag && from == 0.0);
-        ends.push(segs.len());
-    }
-    for (slot, place) in at.iter_mut().zip(places) {
-        match place {
-            Place::Start(i) => *slot = starts.get(i).copied().unwrap_or(0),
-            Place::End(i) => *slot = ends.get(i).copied().unwrap_or(0),
-            Place::Inside => {}
-        }
-    }
-    Ok((segs, joined, at))
-}
-
-/// The connectors in the order they come along the first open section (two that meet there in
-/// the order given), refused unless they come in that order along every section and two that meet
-/// on one section meet on all. `places[s][c]`: where connector `c` is on section `s`.
-fn open_connector_order(places: &[Vec<usize>], count: usize) -> Result<Vec<usize>> {
-    use solidcore_ops::sweep::LoftPointRefusal as R;
-    let Some(first) = places.first() else { return Ok(Vec::new()) };
-    let mut order: Vec<usize> = (0..first.len()).collect();
-    order.sort_by_key(|c| (first.get(*c).copied().unwrap_or(0), *c));
-    for (s, here) in places.iter().enumerate().skip(1) {
-        for w in order.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let (Some(a0), Some(b0), Some(a1), Some(b1)) = (first.get(a), first.get(b), here.get(a), here.get(b)) else { continue };
-            if (a0 == b0) != (a1 == b1) {
-                let section = if a1 == b1 { s } else { 0 };
-                return Err(loft_shape::refusal(&R::ConnectorsCoincide { first: a, second: b, section }, count, false));
-            }
-            if a1 > b1 {
-                return Err(loft_shape::refusal(&R::ConnectorsCross { first: a, second: b, section: s }, count, false));
-            }
-        }
-    }
-    Ok(order)
-}
-
-/// A strip's pieces as runs: each piece goes on the run before it where `joined` says so.
-fn strip_runs(pieces: &[(Seg2, usize)], joined: &[bool]) -> Vec<Vec<(Seg2, usize)>> {
-    let mut runs: Vec<Vec<(Seg2, usize)>> = Vec::new();
-    for (i, piece) in pieces.iter().enumerate() {
-        let goes_on = i > 0 && joined.get(i).copied().unwrap_or(false);
-        match runs.last_mut() {
-            Some(run) if goes_on => run.push(*piece),
-            _ => runs.push(vec![*piece]),
-        }
-    }
-    runs
-}
-
-/// Geometry in the app (#16528 review): measures lengths and halves segments; to move into solidcore-ops with the
-/// open sections' matching (`match_open_loft_sections`).
-///
-/// `runs` with the longest cut in half until there are `most`: a run of several pieces at the
-/// joint between them nearest half its length, a run of one piece into its two halves.
-fn halve_runs(runs: &mut Vec<Vec<(Seg2, usize)>>, most: usize) {
-    let length = |run: &[(Seg2, usize)]| run.iter().map(|(s, _)| s.length()).sum::<f64>();
-    while runs.len() < most {
-        let Some(i) = runs.iter().enumerate().max_by(|a, b| length(a.1).total_cmp(&length(b.1))).map(|(i, _)| i) else { break };
-        let Some(run) = runs.get(i).cloned() else { break };
-        let halves = if run.len() >= 2 {
-            let half = length(&run) / 2.0;
-            let mut before = 0.0;
-            let mut best = (1usize, f64::INFINITY);
-            for (m, (s, _)) in run.iter().enumerate().take(run.len() - 1) {
-                before += s.length();
-                if (before - half).abs() < best.1 {
-                    best = (m + 1, (before - half).abs());
-                }
-            }
-            let (a, b) = run.split_at(best.0.min(run.len() - 1));
-            [a.to_vec(), b.to_vec()]
-        } else {
-            let Some(&(s, n)) = run.first() else { break };
-            let (a, c) = s.split_half();
-            [vec![(a, n)], vec![(c, n)]]
-        };
-        runs.splice(i..=i, halves);
-    }
-}
-
-/// Geometry in the app (#16528 review): reads run ends and projects them onto segments; to move into solidcore-ops
-/// with the open sections' matching (`match_open_loft_sections`, its `shown`).
-///
-/// The connectors an open loft shows ([`crate::loft_shown`]): every connector given, and each
-/// joint between runs that no connector given is at, its point on every section as given (the
-/// end of the run before it, read back onto the segment it lies on).
+/// The connectors an open loft shows ([`crate::loft_shown`]), as solidcore's matching shows them
+/// (built or not with connectors, the loft's pairing is the same): every connector given, and
+/// each joint between runs the loft pairs by itself. The sections' starts and ends pair as
+/// always and are left out.
 fn open_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], connectors: &[Vec<LoftPoint>]) -> Result<Vec<LoftShown>> {
     let joins = Some(joins).filter(|j| !j.is_empty());
-    let (given, runs) = open_runs(sections, joins, connectors)?;
-    let mut shown: Vec<LoftShown> = connectors.iter().enumerate().map(|(c, points)| LoftShown { connector: Some(c), points: points.clone() }).collect();
-    let offsets: Vec<usize> = sections
-        .iter()
-        .scan(0usize, |before, (_, c)| {
-            let here = *before;
-            *before += c.len();
-            Some(here)
-        })
-        .collect();
-    let on = |chain: &[Seg2], p: &LoftPoint| chain.get(p.piece).map(|s| s.point_at(p.fraction));
-    let columns = runs.first().map_or(0, Vec::len);
-    for k in 0..columns.saturating_sub(1) {
-        let points = sections
-            .iter()
-            .zip(&given)
-            .zip(&runs)
-            .zip(&offsets)
-            .map(|((((plane, chain), (_, segs, _)), runs), offset)| {
-                let run = runs.get(k)?;
-                let end = run.curve.points.last()?;
-                if !(end[3].abs() > 1e-300) {
-                    return None;
-                }
-                let at = Vec3::new(end[0] / end[3], end[1] / end[3], end[2] / end[3]);
-                let (_, number) = segs.get(*run.pieces.last()?)?;
-                let piece = number.checked_sub(*offset)?;
-                let fraction = chain.get(piece)?.closest_param(plane.to_local(at)).clamp(0.0, 1.0);
-                Some(LoftPoint { piece, fraction })
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(points) = points else { continue };
-        let first = sections.first().map(|(_, c)| c.as_slice()).unwrap_or(&[]);
-        let given_there = connectors.iter().any(|c| match (c.first().and_then(|p| on(first, p)), points.first().and_then(|p| on(first, p))) {
-            (Some(a), Some(b)) => a.dist(b) <= 10.0 * CONNECTOR_AT_VERTEX,
-            _ => false,
-        });
-        if !given_there {
-            shown.push(LoftShown { connector: None, points });
-        }
-    }
-    Ok(shown)
+    let matched = open_matched(sections, joins, connectors)?;
+    let ends = matched.shown.iter().map(|c| c.vertex).max().unwrap_or(0);
+    let shown = matched.shown.into_iter().filter(|c| c.connector.is_some() || (c.vertex != 0 && c.vertex != ends)).collect();
+    Ok(loft_shape::shown(shown, false))
 }
 
 /// Which pieces join the one before them, `joined` (of an open section's pieces), once the

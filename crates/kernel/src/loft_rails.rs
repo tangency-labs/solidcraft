@@ -634,13 +634,11 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
     }
 }
 
-/// Geometry in the app (#16528 review): the anchors are this module's existing rail search; reading each anchor
-/// back onto its segment is a projection, to move into solidcore-ops (`loft_section_point`).
-///
 /// Where each of `rails` meets each of `sections` (planar sections as given, each its plane and
 /// segments, in loft order): the section's piece and the fraction of that piece's own parameter
 /// there. Found as a railed loft finds the points its rails guide ([`rail`]: where the rail
-/// crosses the section's plane, and the section's point nearest that), on the segments as given,
+/// crosses the section's plane, and the section's point nearest that), read onto the segments as
+/// given by solidcore ([`crate::loft_section_point`]),
 /// so a loft's matching can take them before it cuts anything (#16528). A rail that does not meet
 /// a section is [`rail`]'s error.
 pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Result<Vec<Vec<crate::LoftPoint>>> {
@@ -666,12 +664,9 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
                 .iter()
                 .zip(sections)
                 .map(|(a, (plane, segs))| {
-                    // The anchor's curve is the segment of the same index; its parameter on the
-                    // record curve is not the segment's own, so the point is read back onto it.
-                    let piece = (a.g.floor().max(0.0) as usize).min(segs.len().saturating_sub(1));
-                    let seg = segs.get(piece).ok_or_else(|| fail("sections"))?;
-                    let fraction = seg.closest_param(plane.to_local(a.on)).clamp(0.0, 1.0);
-                    Ok(crate::LoftPoint { piece, fraction })
+                    // The anchor's parameter on its record curve is not the segment's own: the
+                    // point is read onto the section's segments.
+                    crate::loft_section_point(plane, segs, a.on)?.map(|(point, _)| point).ok_or_else(|| fail("sections"))
                 })
                 .collect::<Result<Vec<_>>>()
         })
