@@ -8296,8 +8296,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
             }
             // Connectors and end leaves set with the canvas handles (#16528).
-            let ends = crate::loft_handles::ends_allowed(&p, None);
-            crate::loft_handles::shape_params(&d.extra, count, ends, &mut p);
+            crate::loft_handles::shape_params(&d.extra, count, &mut p);
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {

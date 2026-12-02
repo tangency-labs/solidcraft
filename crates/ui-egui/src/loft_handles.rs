@@ -19,7 +19,7 @@ use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleEnd, LoftHandlePoint, LoftHandles};
+use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleAt, LoftHandlePoint, LoftHandles};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
@@ -67,6 +67,10 @@ pub(crate) struct LoftShape {
     near: Option<(Pos2, usize, f64)>,
     /// The outline place a right-click opened the menu for.
     menu_at: Option<(usize, f64)>,
+    /// Why the last Add Connector stored nothing (the engine's reason), until the next one.
+    notice: Option<String>,
+    /// The handles shown answer the current parameters (the last query did not fail).
+    fresh: bool,
     /// Which arrows showed in the last frame (`[end][0 angle, 1 strength]`): their rows show with
     /// them.
     ends_shown: [[bool; 2]; 2],
@@ -105,9 +109,6 @@ struct Shown {
     outlines: Vec<Outline>,
     /// Each connector's place along each section's outline (`[connector][section]`).
     places: Vec<Vec<f64>>,
-    /// The closed sketch curves (circles, ellipses, periodic splines) of each section's sketch:
-    /// only their fraction comes round from 1 to 0.
-    closed: Vec<Vec<String>>,
 }
 
 /// A section's outline as points with the length along it at each.
@@ -179,139 +180,37 @@ impl Outline {
         }
         best.1
     }
-
-    /// How far apart places `a` and `b` are along the outline (the shorter way round a closed one).
-    fn gap(&self, a: f64, b: f64) -> f64 {
-        let total = self.total();
-        if self.closed && total > 0.0 {
-            let d = (a - b).rem_euclid(total);
-            d.min(total - d)
-        } else {
-            (a - b).abs()
-        }
-    }
 }
 
 impl Shown {
-    fn new(handles: LoftHandles, closed: Vec<Vec<String>>) -> Shown {
+    fn new(handles: LoftHandles) -> Shown {
         let outlines: Vec<Outline> = handles.sections.iter().map(|s| Outline::new(&s.outline)).collect();
         let places: Vec<Vec<f64>> = handles
             .connectors
             .iter()
             .map(|c| c.points.iter().zip(&outlines).map(|(p, o)| o.place_of(Vec3::from(p.at))).collect::<Vec<f64>>())
             .collect();
-        Shown { handles, outlines, places, closed }
+        Shown { handles, outlines, places }
     }
 
     /// The sketch curve and the fraction of its parameter at place `s` of section `k`, as a
-    /// connector point stores it. A step of the polyline lies on the curve of the point it starts
-    /// at (an outline point names the curve that follows it); where the step ends at a joint, the
-    /// point's `before` names the same point as the end of that curve.
+    /// connector point stores it: between the labels of the step it lies on. A step lies on the
+    /// curve of the point it starts at (an outline point names the curve that follows it); its
+    /// end on that curve is the next point's `before` where that point starts another curve or
+    /// the curve's seam, else the next point's own label.
     fn on_curve(&self, k: usize, s: f64) -> Option<(String, f64)> {
         let (i, t) = self.outlines.get(k)?.segment(s)?;
         let points = &self.handles.sections.get(k)?.outline;
         let (a, b) = (points.get(i)?, points.get(i + 1)?);
         let curve = a.curve.as_ref()?;
-        let fraction = match &b.before {
-            Some(end) if &end.curve == curve => a.fraction + (end.fraction - a.fraction) * t,
-            _ if b.curve.as_ref() == Some(curve) => {
-                // Across the seam of a closed curve the fraction comes round from 1 to 0; an open
-                // curve's runs straight from one label to the other (a whole line: 0 to 1).
-                let (mut fa, mut fb) = (a.fraction, b.fraction);
-                if self.closed.get(k).is_some_and(|c| c.contains(curve)) {
-                    if fb - fa > 0.5 {
-                        fa += 1.0;
-                    } else if fa - fb > 0.5 {
-                        fb += 1.0;
-                    }
-                }
-                let f = fa + (fb - fa) * t;
-                if f > 1.0 { f - 1.0 } else { f }
-            }
-            // The end of the step is on no label of this curve: only its start is known.
+        let end = match &b.before {
+            Some(end) if &end.curve == curve => end.fraction,
+            _ if b.curve.as_ref() == Some(curve) => b.fraction,
+            // The step's end has no label on its curve: only its start is known.
             _ => a.fraction,
         };
+        let fraction = a.fraction + (end - a.fraction) * t;
         fraction.is_finite().then(|| (curve.clone(), fraction.clamp(0.0, 1.0)))
-    }
-
-    /// Where on each section a connector added at place `s` of section `k` goes: between the
-    /// connectors either side of it there, at the same share of the way on every section. None
-    /// when it would sit on a dot or no place can be found.
-    fn added(&self, k: usize, s: f64) -> Option<Vec<Value>> {
-        let ok = self.outlines.get(k)?;
-        let on_k: Vec<(usize, f64)> = self.places.iter().enumerate().filter_map(|(c, p)| Some((c, *p.get(k)?))).collect();
-        if on_k.is_empty() || on_k.iter().any(|(_, u)| ok.gap(*u, s) < ok.total() * 0.005) {
-            return None;
-        }
-        self.outlines
-            .iter()
-            .enumerate()
-            .map(|(i, oi)| {
-                let place = if i == k { s } else { self.carried(k, s, &on_k, i, oi)? };
-                let (curve, at) = self.on_curve(i, place)?;
-                Some(json!({"curve": curve, "at": at}))
-            })
-            .collect()
-    }
-
-    /// Place `s` of section `k` carried to section `i`, between the connectors either side.
-    fn carried(&self, k: usize, s: f64, on_k: &[(usize, f64)], i: usize, oi: &Outline) -> Option<f64> {
-        let ok = self.outlines.get(k)?;
-        let (tk, ti) = (ok.total(), oi.total());
-        let place = |c: usize| self.places.get(c).and_then(|p| p.get(i)).copied();
-        if ok.closed && oi.closed && tk > 0.0 && ti > 0.0 {
-            let back = |u: f64| (s - u).rem_euclid(tk);
-            let ahead = |u: f64| (u - s).rem_euclid(tk);
-            let prev = on_k.iter().min_by(|a, b| back(a.1).total_cmp(&back(b.1)))?;
-            let next = on_k.iter().min_by(|a, b| ahead(a.1).total_cmp(&ahead(b.1)))?;
-            let one = prev.0 == next.0;
-            let span_k = if one { tk } else { back(prev.1) + ahead(next.1) };
-            if span_k <= 0.0 {
-                return None;
-            }
-            let share = back(prev.1) / span_k;
-            let (pi, ni) = (place(prev.0)?, place(next.0)?);
-            let fwd = (ni - pi).rem_euclid(ti);
-            // The way round section `i` from `prev` to `next` that passes no other connector;
-            // with no other connector to tell, the way the outlines turn.
-            let same_turn = ok.turn.dot(oi.turn) >= 0.0;
-            let forward = if one {
-                same_turn
-            } else {
-                let others: Vec<f64> =
-                    self.places.iter().enumerate().filter(|(c, _)| *c != prev.0 && *c != next.0).filter_map(|(_, p)| p.get(i).copied()).collect();
-                let ahead_of_prev = |u: f64| (u - pi).rem_euclid(ti);
-                let in_fwd = others.iter().any(|u| ahead_of_prev(*u) > 0.0 && ahead_of_prev(*u) < fwd);
-                let in_back = others.iter().any(|u| ahead_of_prev(*u) > fwd);
-                if in_fwd != in_back { !in_fwd } else { same_turn }
-            };
-            let span_i = match (one, forward) {
-                (true, _) => ti,
-                (false, true) => fwd,
-                (false, false) => (pi - ni).rem_euclid(ti),
-            };
-            let at = if forward { pi + share * span_i } else { pi - share * span_i };
-            Some(at.rem_euclid(ti))
-        } else {
-            // Open outlines: between the connectors either side, or the outline's ends, which
-            // pair as the outlines run.
-            let same_way = match (ok.at.first(), ok.at.last(), oi.at.first(), oi.at.last()) {
-                (Some(a), Some(b), Some(c), Some(d)) => (*b - *a).dot(*d - *c) >= 0.0,
-                _ => true,
-            };
-            let lower = on_k.iter().filter(|x| x.1 < s).max_by(|a, b| a.1.total_cmp(&b.1));
-            let upper = on_k.iter().filter(|x| x.1 > s).min_by(|a, b| a.1.total_cmp(&b.1));
-            let (ak, ai) = match lower {
-                Some((c, u)) => (*u, place(*c)?),
-                None => (0.0, if same_way { 0.0 } else { ti }),
-            };
-            let (bk, bi) = match upper {
-                Some((c, u)) => (*u, place(*c)?),
-                None => (tk, if same_way { ti } else { 0.0 }),
-            };
-            let share = if bk > ak { (s - ak) / (bk - ak) } else { 0.5 };
-            Some(ai + share * (bi - ai))
-        }
     }
 }
 
@@ -392,35 +291,18 @@ pub(crate) fn owns_pointer(d: &Dialog, p: Pos2) -> bool {
     d.loft_shape.drag.is_some() || d.loft_shape.grips.iter().any(|r| r.contains(p))
 }
 
-/// Which ends of a loft with parameters `p` take a `leave`: none with rails, a centerline or a
-/// point section; on a surface loft only an end whose `continuity` (from `p`, or `continuity`
-/// when given) is G0.
-pub(crate) fn ends_allowed(p: &Value, continuity: Option<&Value>) -> [bool; 2] {
-    let rails = p.get("rails").and_then(Value::as_array).is_some_and(|r| !r.is_empty());
-    let centerline = p.get("centerline").is_some_and(|c| !c.is_null());
-    let point = p.get("sections").and_then(Value::as_array).is_some_and(|s| s.iter().any(|sec| sec.get("point").is_some()));
-    if rails || centerline || point {
-        return [false; 2];
-    }
-    let continuity = continuity.or_else(|| p.get("continuity"));
-    let g0 = |end: usize| {
-        continuity.and_then(Value::as_array).and_then(|c| c.get(end)).and_then(Value::as_str).is_none_or(|w| w.trim().eq_ignore_ascii_case("g0"))
-    };
-    [g0(0), g0(1)]
-}
-
 /// Put the dialog's stored connectors and end leaves into the command's parameters `p` for a
 /// loft of `sections` sections: connectors that do not have one point a section are not sent
-/// (an empty list, so an edit does not keep the feature's either), nor a leave at an end that
-/// takes none. Nothing is put in when the dialog has neither.
-pub(crate) fn shape_params(extra: &Map<String, Value>, sections: usize, ends: [bool; 2], p: &mut Value) {
+/// (an empty list, so an edit does not keep the feature's either). Nothing is put in when the
+/// dialog has neither. (A value the engine refuses at an end is cleared by the canvas, which
+/// reads the refusal from the handles.)
+pub(crate) fn shape_params(extra: &Map<String, Value>, sections: usize, p: &mut Value) {
     let Value::Object(m) = p else { return };
     if extra.contains_key(CONNECTORS) {
         m.insert(CONNECTORS.into(), Value::Array(connector_list(extra, sections)));
     }
     if let Some(Value::Array(list)) = extra.get(LEAVE) {
-        let one = |end: usize| if ends.get(end).copied().unwrap_or(false) { list.get(end).cloned().unwrap_or(Value::Null) } else { Value::Null };
-        m.insert(LEAVE.into(), json!([one(0), one(1)]));
+        m.insert(LEAVE.into(), json!([list.first().cloned().unwrap_or(Value::Null), list.get(1).cloned().unwrap_or(Value::Null)]));
     }
 }
 
@@ -453,10 +335,10 @@ pub(crate) fn open_menu(app: &mut SolveApp, at: Pos2) -> bool {
     true
 }
 
-/// The outline's menu: Add Connector where it was right-clicked, available while a connector
-/// can go there.
+/// The outline's menu: Add Connector where it was right-clicked, available while the place is on
+/// a sketch curve and the loft takes more connectors (whether one fits there, the engine says).
 pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
-    let can = app.dialog.as_ref().is_some_and(|d| added_at_menu(d).is_some());
+    let can = app.dialog.as_ref().is_some_and(|d| menu_point(d).is_some());
     vec![crate::context_menu::act("ui.loftAddConnector", tr!("ui.loft_add_connector"), "").on(can)]
 }
 
@@ -465,28 +347,54 @@ pub(crate) fn menu_valid(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| applies(d) && d.loft_shape.menu_at.is_some())
 }
 
-/// The connector Add Connector would store: its points, one a section.
-fn added_at_menu(d: &Dialog) -> Option<Vec<Value>> {
+/// The point Add Connector asks the engine about: the right-clicked place as a point of its
+/// section's sketch curve.
+fn menu_point(d: &Dialog) -> Option<LoftHandleAt> {
     let (k, place) = d.loft_shape.menu_at?;
     let shown = d.loft_shape.shown.as_ref()?;
     if connector_list(&d.extra, shown.outlines.len()).len() >= MAX_CONNECTORS {
         return None;
     }
-    shown.added(k, place)
+    let (curve, fraction) = shown.on_curve(k, place)?;
+    Some(LoftHandleAt { section: k, curve, fraction })
 }
 
-/// Add Connector from the outline's menu: a stored connector where the outline was right-clicked,
-/// between the connectors either side of it on every section. Undo takes it back.
+/// Add Connector from the outline's menu: the engine proposes a connector through the
+/// right-clicked point, with its point on every section in order with the others, and the dialog
+/// stores it (Undo takes it back). Where none fits, the engine's reason shows in the dialog.
 pub(crate) fn add_from_menu(app: &mut SolveApp) {
-    let Some(d) = app.dialog.as_mut().filter(|d| applies(d)) else { return };
-    let points = added_at_menu(d);
+    let Some(d) = app.dialog.as_ref().filter(|d| applies(d)) else { return };
+    let (Some(at), Some(asked)) = (menu_point(d), d.loft_shape.asked.clone()) else { return };
+    let reply = app.session.loft_handles_at(&asked.command, &asked.params, Some(&at));
+    let Some(d) = app.dialog.as_mut() else { return };
     d.loft_shape.menu_at = None;
-    let (Some(points), Some(count)) = (points, d.loft_shape.shown.as_ref().map(|s| s.outlines.len())) else { return };
-    let before = d.extra.clone();
-    let mut list = connector_list(&d.extra, count);
-    list.push(Value::Array(points));
-    d.extra.insert(CONNECTORS.into(), Value::Array(list));
-    crate::dialog_drag_undo::record(d, before);
+    let count = d.loft_shape.shown.as_ref().map_or(0, |s| s.outlines.len());
+    let proposed = match reply {
+        Ok(handles) => match handles.proposed {
+            Some(c) => Ok(c),
+            None => Err(handles.problems.last().cloned().unwrap_or_else(|| tr!("ui.loft_connector_not_placed").to_string())),
+        },
+        Err(e) => Err(e.to_string()),
+    };
+    let points: Result<Vec<Value>, String> = proposed.and_then(|c| {
+        c.points
+            .iter()
+            .map(|p| p.curve.as_ref().map(|id| json!({"curve": id, "at": p.fraction.clamp(0.0, 1.0)})))
+            .collect::<Option<Vec<Value>>>()
+            .filter(|points| points.len() == count)
+            .ok_or_else(|| tr!("ui.loft_connector_not_placed").to_string())
+    });
+    match points {
+        Ok(points) => {
+            d.loft_shape.notice = None;
+            let before = d.extra.clone();
+            let mut list = connector_list(&d.extra, count);
+            list.push(Value::Array(points));
+            d.extra.insert(CONNECTORS.into(), Value::Array(list));
+            crate::dialog_drag_undo::record(d, before);
+        }
+        Err(why) => d.loft_shape.notice = Some(why),
+    }
 }
 
 /// The first and the last section's Angle and Strength rows, while their arrows show: typed
@@ -566,6 +474,9 @@ fn notes(ui: &mut egui::Ui, d: &Dialog) {
     for problem in d.loft_shape.shown.iter().flat_map(|s| &s.handles.problems) {
         crate::ui_kit::status_line(ui, problem, crate::ui_kit::StatusTone::Warning);
     }
+    if let Some(why) = &d.loft_shape.notice {
+        crate::ui_kit::status_line(ui, why, crate::ui_kit::StatusTone::Warning);
+    }
 }
 
 /// A value as its row shows it: an angle in degrees with its unit, a strength as a number, with
@@ -574,12 +485,6 @@ fn shown_value(field: usize, v: f64) -> String {
     let number = format!("{v:.2}");
     let number = number.trim_end_matches('0').trim_end_matches('.');
     if field == 0 { format!("{number} deg") } else { number.to_string() }
-}
-
-/// Whether an end takes an angle: the kernel gave its section's plane and outward side (a
-/// section that is not planar has neither).
-fn angle_allowed(end: &LoftHandleEnd) -> bool {
-    end.normal.is_some() && end.outward.is_some()
 }
 
 /// The stored connectors, when each has a point on every one of `sections` sections; else none.
@@ -624,18 +529,6 @@ fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
     })
 }
 
-/// The closed curves of each of a loft's `count` sections, from the sketch its parameters name.
-fn closed_curves(app: &SolveApp, params: &Value, count: usize) -> Vec<Vec<String>> {
-    let world = crate::open_meshing::session_world(&app.session);
-    let sections = params.get("sections").and_then(Value::as_array);
-    (0..count)
-        .map(|k| {
-            let sketch = sections.and_then(|s| s.get(k)).and_then(|s| s.get("sketch")).and_then(Value::as_u64).and_then(|id| world.sketch(id));
-            sketch.map_or_else(Vec::new, |ss| ss.sketch.curves.iter().filter(|c| c.kind.ends().is_none()).map(|c| c.id.clone()).collect())
-        })
-        .collect()
-}
-
 /// The handles for `asked`: asked of the engine (on the window thread, a scratch copy of the
 /// design) only when the parameters or the design changed and no handle is being dragged (a drag
 /// moves its handle itself until it ends). A refusal keeps the last handles while the sections
@@ -643,12 +536,15 @@ fn closed_curves(app: &SolveApp, params: &Value, count: usize) -> Vec<Vec<String
 fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> {
     let state = &mut d.loft_shape;
     if state.drag.is_none() && state.asked.as_ref() != Some(asked) {
+        // What the last Add Connector could not do belongs to the dialog as it was.
+        state.notice = None;
         match app.session.loft_handles(&asked.command, &asked.params) {
             Ok(handles) => {
-                let closed = closed_curves(app, &asked.params, handles.sections.len());
-                state.shown = Some(Arc::new(Shown::new(handles, closed)));
+                state.shown = Some(Arc::new(Shown::new(handles)));
+                state.fresh = true;
             }
             Err(_) => {
+                state.fresh = false;
                 let count = asked.params.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
                 if state.shown.as_ref().is_some_and(|s| s.handles.sections.len() != count) {
                     state.shown = None;
@@ -718,7 +614,6 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
     }
     d.loft_shape.sections = sections_now;
-    let ends_ok = ends_allowed(&asked.params, None);
     let Some(shown) = refresh(app, d, &asked) else {
         d.loft_shape.drag = None;
         return;
@@ -727,15 +622,26 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     }
-    // An end's angle needs its section's plane and outward side from the kernel: a section that
-    // is not planar has neither, and takes no angle.
+    // Each end's angle and strength as the engine takes them: an arrow and its row show where it
+    // refuses neither. A value it refuses (rails picked after a drag, a section changed to one
+    // with holes) is cleared, as it no longer does anything; Undo of that pick brings it back.
     d.loft_shape.ends_shown = [0, 1].map(|e| {
-        let end = shown.handles.ends.get(e).filter(|_| ends_ok.get(e).copied().unwrap_or(false));
-        [end.is_some_and(angle_allowed), end.is_some()]
+        let end = shown.handles.ends.get(e);
+        [end.is_some_and(|x| x.angle_refused.is_none()), end.is_some_and(|x| x.strength_refused.is_none())]
     });
+    if d.loft_shape.fresh {
+        for e in 0..2 {
+            let [takes_angle, takes_strength] = d.loft_shape.ends_shown.get(e).copied().unwrap_or_default();
+            let (angle, strength) = leave_of(&d.extra, e);
+            let (a, s) = (if takes_angle { angle } else { 0.0 }, if takes_strength { strength } else { 1.0 });
+            if (a, s) != (angle, strength) && d.loft_shape.drag.is_none() {
+                set_leave(&mut d.extra, e, a, s);
+            }
+        }
+    }
     let mut held = false;
     connectors(ui, painter, proj, d, &shown, &mut held);
-    arrows(ui, painter, proj, d, &shown, ends_ok, &mut held);
+    arrows(ui, painter, proj, d, &shown, &mut held);
     if !held {
         d.loft_shape.drag = None;
     }
@@ -897,13 +803,14 @@ fn write_dot(d: &mut Dialog, shown: &Shown, c: usize, k: usize, stored: &mut Opt
 }
 
 /// The arrows at the first and the last section: strength and angle, and their drags.
-fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, shown: &Shown, ends_ok: [bool; 2], held: &mut bool) {
+fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, shown: &Shown, held: &mut bool) {
     let t = Tokens::get();
     let [strength_ink, strength_hot] = [t.manipulator, t.accent];
     let [angle_ink, angle_hot] = crate::canvas::second_inks();
     let ends = &shown.handles.ends;
     for (e, end) in ends.iter().enumerate().take(2) {
-        if !ends_ok.get(e).copied().unwrap_or(false) {
+        let [angle_ok, strength_ok] = d.loft_shape.ends_shown.get(e).copied().unwrap_or_default();
+        if !angle_ok && !strength_ok {
             continue;
         }
         let foot = Vec3::from(end.foot.at);
@@ -936,9 +843,8 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
             (Some(s), None) => Some(if centre.is_some_and(|c| (foot - c).dot(s) < 0.0) { -s } else { s }),
             (None, None) => None,
         };
-        // Without the kernel's plane the end takes no angle: its arrow is not drawn and the
-        // strength arrow stands along the leaving direction.
-        let angle_ok = angle_allowed(end);
+        // An end that takes no angle has no angle arrow: the strength arrow stands along the
+        // leaving direction.
         let Some(o) = side.or_else(|| (!angle_ok).then(|| l.any_perp().normalized()).flatten()) else { continue };
         let (angle, strength) = leave_of(&d.extra, e);
         let angle = if angle_ok { angle } else { 0.0 };
@@ -948,45 +854,51 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let base = px * ARROW_PX;
         let shown_len = (base * strength).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
-        crate::scenario::publish_handle(&format!("loft.strength.{e}"), st);
+        if strength_ok {
+            crate::scenario::publish_handle(&format!("loft.strength.{e}"), st);
+        }
         if angle_ok {
             crate::scenario::publish_handle(&format!("loft.angle.{e}"), at);
         }
-        // Strength: dragged along its own line.
-        let srect = egui::Rect::from_center_size(st, vec2(GRIP + 4.0, GRIP + 4.0));
-        d.loft_shape.grips.push(srect);
-        let sr = ui.interact(srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
-        let s_dragging = sr.dragged_by(egui::PointerButton::Primary);
-        let sr = if s_dragging { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
-        if Menu::context_items(&sr, &[reset_item(strength != 1.0)]).is_some() {
-            let before = d.extra.clone();
-            set_leave(&mut d.extra, e, angle, 1.0);
-            crate::dialog_drag_undo::record(d, before);
-        }
-        if sr.drag_started_by(egui::PointerButton::Primary)
-            && let Some(p) = sr.interact_pointer_pos()
-        {
-            let grab = crate::canvas::along(proj, p, foot, dir).map_or(0.0, |v| v - base * strength);
-            d.loft_shape.drag = Some(Drag::Strength { end: e, grab: if grab.is_finite() { grab } else { 0.0 } });
-        }
         let mut strength_now = strength;
-        if s_dragging
-            && let Some(Drag::Strength { end: de, grab }) = d.loft_shape.drag.clone()
-            && de == e
-        {
-            *held = true;
-            crate::tool_modifiers::set_manipulator_dragging(true);
-            if let Some(p) = sr.interact_pointer_pos()
-                && let Some(v) = crate::canvas::along(proj, p, foot, dir)
-                && base > 0.0
+        let mut s_hot = false;
+        if strength_ok {
+            // Strength: dragged along its own line.
+            let srect = egui::Rect::from_center_size(st, vec2(GRIP + 4.0, GRIP + 4.0));
+            d.loft_shape.grips.push(srect);
+            let sr = ui.interact(srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
+            let s_dragging = sr.dragged_by(egui::PointerButton::Primary);
+            s_hot = sr.hovered() || s_dragging;
+            let sr = if s_dragging { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
+            if Menu::context_items(&sr, &[reset_item(strength != 1.0)]).is_some() {
+                let before = d.extra.clone();
+                set_leave(&mut d.extra, e, angle, 1.0);
+                crate::dialog_drag_undo::record(d, before);
+            }
+            if sr.drag_started_by(egui::PointerButton::Primary)
+                && let Some(p) = sr.interact_pointer_pos()
             {
-                let raw = (v - grab) / base;
-                let step = if crate::tool_modifiers::manipulator_free() { 0.01 } else { 0.1 };
-                let s = ((raw / step).round() * step).clamp(STRENGTH.0, STRENGTH.1);
-                let s = (s * 100.0).round() / 100.0;
-                if s.is_finite() && s != strength {
-                    set_leave(&mut d.extra, e, angle, s);
-                    strength_now = s;
+                let grab = crate::canvas::along(proj, p, foot, dir).map_or(0.0, |v| v - base * strength);
+                d.loft_shape.drag = Some(Drag::Strength { end: e, grab: if grab.is_finite() { grab } else { 0.0 } });
+            }
+            if s_dragging
+                && let Some(Drag::Strength { end: de, grab }) = d.loft_shape.drag.clone()
+                && de == e
+            {
+                *held = true;
+                crate::tool_modifiers::set_manipulator_dragging(true);
+                if let Some(p) = sr.interact_pointer_pos()
+                    && let Some(v) = crate::canvas::along(proj, p, foot, dir)
+                    && base > 0.0
+                {
+                    let raw = (v - grab) / base;
+                    let step = if crate::tool_modifiers::manipulator_free() { 0.01 } else { 0.1 };
+                    let s = ((raw / step).round() * step).clamp(STRENGTH.0, STRENGTH.1);
+                    let s = (s * 100.0).round() / 100.0;
+                    if s.is_finite() && s != strength {
+                        set_leave(&mut d.extra, e, angle, s);
+                        strength_now = s;
+                    }
                 }
             }
         }
@@ -1049,12 +961,13 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let across = o * turn.cos() - l * turn.sin();
         let shown_len = (base * strength_now).max(px * ARROW_MIN_PX);
         let (Some(st), Some(at)) = (proj.to_screen(foot + dir * shown_len), proj.to_screen(foot + across * (base * ANGLE_ARROW))) else { continue };
-        let s_hot = sr.hovered() || s_dragging;
         let ink = |hot: bool, rest: Color32, lit: Color32| if hot { lit } else { rest };
         if angle_ok {
             crate::canvas::arrow_wide(painter, fs, at, ink(a_hot, angle_ink, angle_hot), if a_hot { 2.5 } else { 2.0 });
         }
-        crate::canvas::arrow_wide(painter, fs, st, ink(s_hot, strength_ink, strength_hot), if s_hot { 2.5 } else { 2.0 });
+        if strength_ok {
+            crate::canvas::arrow_wide(painter, fs, st, ink(s_hot, strength_ink, strength_hot), if s_hot { 2.5 } else { 2.0 });
+        }
         painter.circle(fs, 3.5, t.overlay, Stroke::new(1.5, strength_ink));
         if s_hot || a_hot {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);

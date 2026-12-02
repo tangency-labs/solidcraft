@@ -875,8 +875,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             // Connectors and end leaves set with the canvas handles (#16528).
-            let ends = crate::loft_handles::ends_allowed(&p, extra.get("continuity"));
-            crate::loft_handles::shape_params(extra, count, ends, &mut p);
+            crate::loft_handles::shape_params(extra, count, &mut p);
             ("surface.loft", p)
         }
         Surf::Blend { continuity, bulge, stitch } => {
