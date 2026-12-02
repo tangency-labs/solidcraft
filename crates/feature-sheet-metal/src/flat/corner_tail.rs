@@ -1,9 +1,9 @@
 //! Contour edits past the end of a shared flange corner.
 
-use super::plane::Planar;
+use solidcraft_math::prelude::*;
 use super::refusal::CornerTailRefusal;
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use cad_values::Vec2;
+use cad_values::{Loop2, Region2, Seg2};
 
 /// One original outer segment consumed by a contour edit. `whole` is false when
 /// the complete input is not certified retained. These are construction indices, not matches.

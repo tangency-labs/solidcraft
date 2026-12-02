@@ -2,7 +2,7 @@
 
 use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
 use solidcore_record::{Loop2, Region2};
-use solidcraft_kernel_api::{CellGrid, CellGridLimits, OpKind};
+use crate::api::{CellGrid, CellGridLimits};
 
 use solidcraft_kernel::Result;
 use solidcraft_kernel::backend::Solidcore;
@@ -17,18 +17,18 @@ pub fn default_cell_grid() -> CellGridSpec {
 }
 
 /// The cells of the grid `spec` over `field` (nested closed loops: a field, a keep-out inside it,
-/// and so on). A refusal is [`crate::KernelError::Invalid`] with the kernel's words.
+/// and so on). A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the kernel's words.
 pub fn plan_cell_grid(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan> {
     Solidcore.plan_cell_grid(field, spec)
 }
 
 /// The cells of a grid of the sketched cell `cell` over `field`, nested as for [`plan_cell_grid`].
-/// A refusal is [`crate::KernelError::Invalid`] with the kernel's words.
+/// A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the kernel's words.
 pub fn plan_sketch_cell_grid(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan> {
     Solidcore.plan_sketch_cell_grid(field, cell, spec)
 }
 
-/// The opening of `cell` as regions. A refusal is [`crate::KernelError::Invalid`] with the
+/// The opening of `cell` as regions. A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the
 /// kernel's words.
 pub fn cell_regions(cell: &GridCell) -> Result<Vec<Region2>> {
     Solidcore.cell_regions(cell)
@@ -58,7 +58,7 @@ mod tests {
         // a refusal carries solidcore's words whole
         let bad = CellGridSpec { size: f64::NAN, ..spec };
         let words = ops::plan_cell_grid(&field, &bad).unwrap_err().to_string();
-        assert_eq!(plan_cell_grid(&field, &bad).unwrap_err(), crate::KernelError::Invalid(words));
+        assert_eq!(plan_cell_grid(&field, &bad).unwrap_err(), solidcraft_kernel::KernelError::Invalid(words));
     }
 
     #[test]
@@ -75,6 +75,6 @@ mod tests {
         // a refusal carries solidcore's words whole
         let bad = SketchCell { pitch_x: f64::NAN, ..cell };
         let words = ops::plan_sketch_cell_grid(&field, &bad, &spec).unwrap_err().to_string();
-        assert_eq!(plan_sketch_cell_grid(&field, &bad, &spec).unwrap_err(), crate::KernelError::Invalid(words));
+        assert_eq!(plan_sketch_cell_grid(&field, &bad, &spec).unwrap_err(), solidcraft_kernel::KernelError::Invalid(words));
     }
 }

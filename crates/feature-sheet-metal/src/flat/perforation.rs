@@ -32,11 +32,11 @@ use std::f64::consts::PI;
 use super::fold::Bent;
 use super::holes::Circle;
 use super::layout::loop_box;
-use super::plane::{Box2, Planar};
-use super::seg::SegMeasure;
+use solidcraft_math::prelude::*;
+use solidcraft_math::Box2;
 use super::{Rigid2, Rigid3, Zone};
-use solidcore::math::{Vec2, Vec3, det};
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use cad_values::{Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2};
 
 /// A 3 × 3 tensor, row by row.
 type Tensor3 = [[f64; 3]; 3];
@@ -243,7 +243,7 @@ pub fn cut_holes(
     // own and the neighbouring cells of that size's grid. A size's cells are as wide as its widest
     // hole and the contact distance, so two holes that touch lie at most a cell apart.
     let cut: Vec<(Vec2, f64, u64)> = holes.iter().zip(&out).filter(|(_, on)| on.is_some()).map(|(&((c, r), field, _), _)| (c, r, field)).collect();
-    let size = |r: f64| det::log2(r).floor() as i32;
+    let size = |r: f64| r.log2().floor() as i32;
     let key = |p: Vec2, cell: f64| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
     let mut grids: BTreeMap<i32, SizeGrid> = BTreeMap::new();
     for h in &cut {
@@ -520,10 +520,10 @@ impl Sum {
         middle: Vec3,
     ) -> Option<()> {
         // Across: w = cw + r sin θ, so the chord at w is 2 r cos θ and dw = r cos θ dθ.
-        let angle = |w: f64| det::asin(((w - cw) / r).clamp(-1.0, 1.0));
+        let angle = |w: f64| (((w - cw) / r).clamp(-1.0, 1.0)).asin();
         let (th0, th1) = (angle(w0), angle(w1));
         for (theta, weight) in panels(th0, th1) {
-            let (sin, cos) = det::sin_cos(theta);
+            let (sin, cos) = theta.sin_cos();
             let (w, half) = (cw + r * sin, r * cos);
             let dw = weight * r * cos;
             for (xa, wa) in GAUSS_3 {
@@ -552,15 +552,15 @@ impl Sum {
         // Its walls: round the hole's edge, where it lies across from w0 to w1, through the
         // thickness. A wall's way round the edge is stretched across by the volume's stretch, and
         // its way through the thickness is not.
-        let (s0, s1) = (det::asin(((w0 - cw) / r).clamp(-1.0, 1.0)), det::asin(((w1 - cw) / r).clamp(-1.0, 1.0)));
+        let (s0, s1) = ((((w0 - cw) / r).clamp(-1.0, 1.0)).asin(), (((w1 - cw) / r).clamp(-1.0, 1.0)).asin());
         for (b0, b1) in [(s0, s1), (PI - s1, PI - s0)] {
             for (beta, weight) in panels(b0, b1) {
-                let (sin, cos) = det::sin_cos(beta);
+                let (sin, cos) = beta.sin_cos();
                 let p = at(ca + r * cos, cw + r * sin);
                 for (xd, wd) in GAUSS_8 {
                     let depth = t / 2.0 * (1.0 + xd);
                     let (_, stretch) = map(p, depth)?;
-                    self.walls += weight * r * (sin * sin + det::powi(stretch * cos, 2)).sqrt() * wd * t / 2.0;
+                    self.walls += weight * r * (sin * sin + (stretch * cos).powi(2)).sqrt() * wd * t / 2.0;
                 }
             }
         }
@@ -634,7 +634,7 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, PI};
 
     use super::*;
-    use solidcore::prism::profile::Seg2;
+    use cad_values::Seg2;
 
     /// A zone's box answers sooner only for a hole that keeps clear of the zone's region: on a
     /// stadium, whose arcs reach past their ends, no disk the box clears overlaps the region, and a

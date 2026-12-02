@@ -6,12 +6,10 @@
 //! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
+use cad_values::{Vec2, Vec3};
+use cad_values::{Region2, Seg2};
 
-use solidcore::math::det;
-use solidcore::math::{Vec2, Vec3};
-use solidcore::prism::profile::{Region2, Seg2};
-
-use solidcore::eval::vec::VecExt;
+use solidcraft_math::prelude::*;
 
 /// A sheet metal part's surfaces: the panels and the joints between them. The material lies on
 /// the side of the sheet that a chart's `u × v` points to, `thickness` deep.
@@ -324,7 +322,7 @@ impl Lap {
         match *self {
             Lap::Cut(a, b) => (a.max(0.0), b.max(0.0)),
             Lap::Overlap { covering_a, amount, gap } => {
-                let (sin, cos) = det::sin_cos(turn);
+                let (sin, cos) = turn.sin_cos();
                 let face = if turn > 0.0 { thickness } else { 0.0 };
                 let slope = (turn.signum() * thickness * cos).min(0.0);
                 let amount = amount.unwrap_or(thickness);
@@ -335,7 +333,7 @@ impl Lap {
                     let offset = beyond.min(gap * across);
                     let inward = (beyond - offset) / cos;
                     let depth = if turn > 0.0 { thickness - inward } else { inward };
-                    let reach = gap * (1.0 - det::powi(offset / gap, 2)).max(0.0).sqrt();
+                    let reach = gap * (1.0 - (offset / gap).powi(2)).max(0.0).sqrt();
                     -covering * cos + depth * sin + reach
                 } else {
                     (face - slope + gap) / across
@@ -346,7 +344,7 @@ impl Lap {
                 // In the `a` panel's frame at the edge: y toward its material, z on toward the
                 // `b` panel. Into `a` is -z; into `b`, turned by `turn` toward the material, and
                 // `b`'s material normal turns with it.
-                let (sin, cos) = det::sin_cos(turn);
+                let (sin, cos) = turn.sin_cos();
                 let (into_a, into_b, up_b) = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, sin, cos), Vec3::new(0.0, cos, -sin));
                 // The plane halfway between them holds the edge; its normal toward `a`.
                 let half = into_a + into_b;
@@ -381,7 +379,7 @@ impl Bend {
             Datum::Tangent => 0.0,
             Datum::Sharp => {
                 let surface_radius = if self.toward_material { self.radius + thickness } else { self.radius };
-                surface_radius * det::tan(self.angle / 2.0)
+                surface_radius * (self.angle / 2.0).tan()
             }
         }
     }
