@@ -642,18 +642,20 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
         }
         dots.push(row);
     }
-    // The lines first, then the dots over them, in one look: a connector the loft finds by itself
-    // ghosted, a stored one solid.
-    let fade = |stored: bool, c: Color32| if stored { c } else { c.gamma_multiply(GHOST) };
+    // The lines first, then the dots over them, in one look: a stored connector in the
+    // manipulator colour, one the loft finds by itself in the dim ink of inactive marks
+    // (as a quiet joint symbol), ghosted.
+    let ink_of = |stored: bool| if stored { t.manipulator } else { t.text_dim.gamma_multiply(GHOST) };
+    let ring_of = |opaque: bool| if opaque { t.overlay } else { t.overlay.gamma_multiply(GHOST) };
     for (conn, row) in shown.handles.connectors.iter().zip(&dots) {
         let pts: Vec<Pos2> = row.iter().flatten().map(|(p, _)| *p).collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(1.5, fade(conn.stored.is_some(), t.manipulator))));
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, ink_of(conn.stored.is_some()))));
     }
     for (conn, row) in shown.handles.connectors.iter().zip(&dots) {
         let stored = conn.stored.is_some();
         for (pos, hot) in row.iter().flatten() {
-            let (ink, r) = if *hot { (t.accent, 6.5) } else { (fade(stored, t.manipulator), 5.0) };
-            painter.circle(*pos, r, ink, Stroke::new(1.5, fade(stored || *hot, t.overlay)));
+            let (ink, r) = if *hot { (t.accent, 6.5) } else { (ink_of(stored), 5.0) };
+            painter.circle(*pos, r, ink, Stroke::new(1.5, ring_of(stored || *hot)));
         }
     }
 }
