@@ -311,11 +311,22 @@ up to rounding, is decided the same way (#22784). The branch contributes no cavi
 attachment loop are removed, and the walls meeting across it are not refused as meeting. The attachment is an artificial cut, not an exposed face: it
 supplies no additional offset halfspace. Thus a short, wide boss can still contain cavity.
 
+A branch that is not convex qualifies the same way when it is made of columns along one direction
+n: every face of it, and the support, either faces along ±n or runs along n (its normal square to
+n), within the angular tolerance, and it stands on the support's outward side (every vertex on or
+above the support's plane), so it is a protrusion and not a recess, whose faces bound void. A
+stepped pad (two pads side by side, one taller) is such a branch. The line along n through any of
+its points leaves it through a face facing +n and one facing −n, each at the point's distance from
+that face's plane, and the mitred inset lies inside the ball erosion, so a point of the inset lies
+in both those faces' material halfspaces. Every pair of a face facing +n and one facing −n must pass
+the same Farkas test, on the convex hull of the branch's stored vertices; only those pairs are
+taken, since other opposite pairs (a step against a front face) do not bound every column.
+
 This is an empty-cell certificate within the mitred construction, using exact expansion
 inequalities on the cell's vertices, without a distance tolerance or an alternate
-construction. The source body remains intact for the shell difference. Curved or nonconvex
-branches, multiple attachments, cavity-shell branches, and infeasibility without an opposite
-plane pair still require the general arrangement and cavity rule. This event does not complete
+construction. The source body remains intact for the shell difference. Curved branches, nonconvex
+branches that are not columns along one direction, multiple attachments, cavity-shell
+branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
