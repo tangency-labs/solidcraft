@@ -1911,15 +1911,15 @@ fn box_and_sketch_line(point: Option<[f64; 2]>) -> crate::scenario::Harness {
     h
 }
 
-/// Move's points don't take a sketch point: one beside a line's woken middle no longer hides
-/// the middle, which a click there picks.
+/// Free Move's Pivot doesn't take a sketch point (Point to Point's From and To do, #14473): one
+/// beside a line's woken middle no longer hides the middle, which a click there picks.
 #[test]
 fn a_point_the_input_doesnt_take_leaves_the_woken_middle() {
     let mut h = box_and_sketch_line(Some([70.3, 0.0]));
     h.app.start("solid.move");
     let d = h.app.dialog.as_mut().unwrap();
-    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
-    d.inputs = inputs(POINT_TO_POINT);
+    d.kind = kind(FREE, &h.app.session.doc);
+    d.inputs = inputs(FREE);
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     d.active = 1;
     h.step(&json!({ "move": { "world": [65, 0, 0] } })).unwrap();
