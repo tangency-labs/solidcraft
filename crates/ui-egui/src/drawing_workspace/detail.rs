@@ -32,7 +32,7 @@ pub(crate) struct Draft {
 }
 
 fn tr(id: &'static str) -> &'static str {
-    solidcraft_ui_text::tr(id)
+    solidcraft_ui_text::tr_by_id(id)
 }
 
 /// The view whose region holds `point`, the topmost of those that do.
@@ -92,7 +92,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             if clicked {
                 match view_at(objects, point) {
                     Some(view) => draft.centre = Some((view, point)),
-                    None => app.set_status(tr("ui.drawing_detail.pick_view"), true),
+                    None => app.set_status(tr!("ui.drawing_detail.pick_view"), true),
                 }
             }
         }
@@ -127,8 +127,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let mut draft = app.drawing_workspace.detail.unwrap_or_default();
     let cancel = super::inset(ui, |ui| {
         let mut shape = usize::from(draft.rectangle);
-        let options = [tr("ui.drawing_detail.circle"), tr("ui.drawing_detail.rectangle")];
-        ui_kit::choice_row(ui, tr("ui.drawing_detail.shape"), "drawing:detail:shape", &mut shape, &options);
+        let options = [tr!("ui.drawing_detail.circle"), tr!("ui.drawing_detail.rectangle")];
+        ui_kit::choice_row(ui, tr!("ui.drawing_detail.shape"), "drawing:detail:shape", &mut shape, &options);
         // The shape changes the region still being drawn, never one already fixed.
         if draft.half.is_none() {
             draft.rectangle = shape == 1;
@@ -140,7 +140,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         };
         ui_kit::text(ui, tr(step), ui_kit::Text::Note(step));
         ui.separator();
-        ui_kit::button(ui, tr("ui.cancel"), ui_kit::Button::Normal).clicked()
+        ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked()
     });
     app.drawing_workspace.detail = Some(draft);
     if cancel {
@@ -200,6 +200,37 @@ mod tests {
         follow_sheet(&mut h.app, sheet + 1);
         follow_sheet(&mut h.app, sheet);
         assert_eq!(h.app.drawing_workspace.detail.map(|d| (d.centre, d.half)), Some((None, None)));
+    }
+
+    /// Esc after the centre is picked puts the tool away with its clicks: Detail View started again
+    /// asks for a centre, and no region grows from the old one (#22094).
+    #[test]
+    fn esc_forgets_the_centre_so_the_next_start_asks_again() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":100,"width":50,"height":20})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [150, 150]})).unwrap();
+        h.frames(6);
+        h.app.ui.tab = "DRAWING LAYOUT".into();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"button:drawing.view.detail.planned"}})).unwrap();
+        h.frames(2);
+        let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+        let sheet = d.sheets[0].id;
+        let objects = solidcraft_engine::drawing_scene::build(&h.app.session, &d, sheet).unwrap().objects;
+        let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+        on_sheet(&mut h.app, &painter, OnScreen::for_test(), &objects, sheet, Vec2::new(150.0, 150.0), true);
+        assert!(h.app.drawing_workspace.detail.and_then(|d| d.centre).is_some(), "the click inside the view picks a centre");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, None, "Esc puts the tool away");
+        h.step(&json!({"click":{"handle":"button:drawing.view.detail.planned"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Detail));
+        assert_eq!(h.app.drawing_workspace.detail.and_then(|d| d.centre), None, "started again, the tool asks for a centre");
     }
 
     /// The parameters: a circle by its centre and radius, a rectangle by its corners, both on the

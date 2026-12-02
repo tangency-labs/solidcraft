@@ -99,6 +99,7 @@
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW};
@@ -261,7 +262,7 @@ impl Piece {
             a.distance(b)
         } else {
             self.screw().map_or(0.0, |(_, _, radial, angle, rise)| {
-                angle * radial.length().hypot(rise)
+                angle * det::hypot(radial.length(), rise)
             })
         }
     }
@@ -282,7 +283,7 @@ impl Piece {
         let t = unit(axis.cross(r) + axis * rise, "a piece's tangent")?;
         let screw = rotation(axis, phi);
         let a = radial.length();
-        let psi = -rise * phi / a.hypot(rise);
+        let psi = -rise * phi / det::hypot(a, rise);
         let m = if rise == 0.0 {
             screw
         } else {
@@ -298,7 +299,7 @@ impl Piece {
             None => 0.0,
             Some((_, _, radial, angle, rise)) => {
                 let a = radial.length();
-                angle * a / a.hypot(rise)
+                angle * a / det::hypot(a, rise)
             }
         }
     }
@@ -350,7 +351,7 @@ impl Measured {
 /// none where they meet G1, the procedural sweep's rule (`|t1 - t0| <= 1e-8`,
 /// docs/procedural-sweep.md section 3.1, [`G1_TANGENTS`]).
 fn corner(t0: Vec3, t1: Vec3) -> Result<Corner> {
-    let angle = t0.cross(t1).length().atan2(t0.dot(t1));
+    let angle = det::atan2(t0.cross(t1).length(), t0.dot(t1));
     if (t1 - t0).length() <= G1_TANGENTS {
         return Ok(Corner {
             turn: IDENTITY,
@@ -370,7 +371,7 @@ fn corner(t0: Vec3, t1: Vec3) -> Result<Corner> {
     Ok(Corner {
         turn: rotation(axis, angle),
         half: rotation(axis, 0.5 * angle),
-        mitre: Some((stretch, 1.0 / (0.5 * angle).cos())),
+        mitre: Some((stretch, 1.0 / det::cos(0.5 * angle))),
     })
 }
 
@@ -453,6 +454,123 @@ impl Path {
         let (p0, _, _, _) = first.ends()?;
         let (_, _, p1, _) = last.ends()?;
         Ok(p0.distance(p1) <= 1e-9 * (1.0 + p0.length()))
+    }
+
+    /// The path's arc length.
+    ///
+    /// # Errors
+    ///
+    /// As [`stations`] for the path.
+    pub fn length(&self) -> Result<f64> {
+        Ok(self.measure()?.total)
+    }
+
+    /// The path's start and its unit tangent there.
+    ///
+    /// # Errors
+    ///
+    /// As [`stations`] for the path.
+    pub fn start(&self) -> Result<(Point3, Vec3)> {
+        self.measure()?;
+        let first = self
+            .pieces
+            .first()
+            .ok_or_else(|| invalid("a path without pieces"))?;
+        let (p0, t0, _, _) = first.ends()?;
+        Ok((p0, t0))
+    }
+
+    /// The fractions of the path's arc length at which it meets the plane through `origin`
+    /// square to `normal`, in order along the path. In closed form on every piece: a line
+    /// meets the plane where its signed distance from it, linear along the line, is 0; an arc
+    /// where `A cos phi + B sin phi + C` is 0, at `phi = atan2(B, A) +- acos(-C / hypot(A, B))`
+    /// with `A`, `B` the normal's components along the arc's radius at its start and a
+    /// quarter turn on, and `C` the signed distance of the arc's centre. A piece's end within
+    /// `1e-9 (1 + |P|)` of the plane (the point rule of docs/procedural-sweep.md section 3.1,
+    /// by which the path's pieces meet) is on it, and counted once where two pieces meet there.
+    /// An arc that only touches the plane meets it once.
+    ///
+    /// # Errors
+    ///
+    /// As [`stations`] for the path; [`SolidError::InvalidInput`] for a normal of no length
+    /// and a piece that lies in the plane; [`SolidError::Unsupported`] for a helix piece.
+    pub fn plane_crossings(&self, origin: Point3, normal: Vec3) -> Result<Vec<f64>> {
+        let m = self.measure()?;
+        let n = unit(normal, "a plane's normal of no length")?;
+        let on = |p: Point3| (p - origin).dot(n).abs() <= 1e-9 * (1.0 + p.length());
+        let mut out: Vec<f64> = Vec::new();
+        // whether the piece before ended on the plane: the next one's start is that point
+        let mut joint_on = false;
+        for (piece, start, len, _) in &m.pieces {
+            let (p0, _, p1, _) = piece.ends()?;
+            let (on0, on1) = (on(p0), on(p1));
+            let mut local: Vec<f64> = Vec::new();
+            match *piece {
+                Piece::Line { a, b } => {
+                    if on0 && on1 {
+                        return Err(invalid("a path piece lying in the plane"));
+                    }
+                    let (d0, d1) = ((a - origin).dot(n), (b - origin).dot(n));
+                    if !on0 && !on1 && (d0 < 0.0) != (d1 < 0.0) {
+                        local.push(d0 / (d0 - d1));
+                    }
+                }
+                Piece::Arc { .. } => {
+                    let Some((foot, axis, radial, angle, _)) = piece.screw() else {
+                        return Err(invalid("a piece's axis"));
+                    };
+                    let (a, b) = (n.dot(radial), n.dot(axis.cross(radial)));
+                    let c = (foot - origin).dot(n);
+                    let reach = det::hypot(a, b);
+                    let radius = radial.length();
+                    // the arc's plane is the plane's: every point of it is `c` from the plane
+                    if reach <= 1e-9 * radius {
+                        if on0 {
+                            return Err(invalid("a path piece lying in the plane"));
+                        }
+                    } else if c.abs() <= reach {
+                        let middle = det::atan2(b, a);
+                        let half = det::acos((-c / reach).clamp(-1.0, 1.0));
+                        let tol = 1e-9 * (1.0 + p0.length().max(p1.length()));
+                        // the circle only touches the plane (by the point rule): its two
+                        // roots are one, on the plane's side of the centre
+                        let bases = if reach - c.abs() <= tol {
+                            let side = if c <= 0.0 { 0.0 } else { std::f64::consts::PI };
+                            vec![middle + side]
+                        } else {
+                            vec![middle - half, middle + half]
+                        };
+                        // an end on the plane is taken at the end, below: a root within the
+                        // point rule's angle of an end is that end
+                        let near = tol / radius;
+                        for base in bases {
+                            let mut phi = base.rem_euclid(std::f64::consts::TAU);
+                            while phi < angle {
+                                let at_start = on0 && phi <= near;
+                                let at_end = on1 && angle - phi <= near;
+                                if phi > 0.0 && !at_start && !at_end {
+                                    local.push(phi / angle);
+                                }
+                                phi += std::f64::consts::TAU;
+                            }
+                        }
+                    }
+                }
+                Piece::Helix { .. } => {
+                    return Err(unsupported("where a helix piece meets a plane"));
+                }
+            }
+            local.sort_by(f64::total_cmp);
+            if on0 && !joint_on {
+                out.push(start / m.total);
+            }
+            out.extend(local.iter().map(|f| (start + f * len) / m.total));
+            if on1 {
+                out.push((start + len) / m.total);
+            }
+            joint_on = on1;
+        }
+        Ok(out)
     }
 }
 
@@ -630,7 +748,7 @@ pub fn fractions(path: &Path, laws: &Laws<'_>) -> Result<Vec<f64>> {
         if i > 0 {
             if let Some((_, s)) = c.mitre {
                 // the corner's angle back from its mitre factor 1 / cos(theta / 2)
-                turn += 2.0 * (1.0 / s).acos();
+                turn += 2.0 * det::acos(1.0 / s);
             }
         }
     }
@@ -722,7 +840,7 @@ fn corner_piece(m: &Measured, j: usize) -> Result<usize> {
 }
 
 /// The inverse of a rotation: its transpose.
-fn transpose_rotation(r: &Map) -> Map {
+pub(crate) fn transpose_rotation(r: &Map) -> Map {
     let [a, b, c] = *r;
     [
         Vec3::new(a.x, b.x, c.x),
@@ -925,7 +1043,7 @@ pub fn stations(
             Orientation::Perpendicular => transport,
             Orientation::Parallel => {
                 // the angle between the tangent and the plane is asin(t . axis)
-                if t.dot(axis) <= laws.min_crossing.sin() {
+                if t.dot(axis) <= det::sin(laws.min_crossing) {
                     return Err(invalid(
                         "a parallel profile the path does not cross by the least angle asked",
                     ));
@@ -947,7 +1065,7 @@ pub fn stations(
                 compose(&fi, &transpose_rotation(&f0))
             }
         };
-        let (sin, cos) = (laws.twist * u).sin_cos();
+        let (sin, cos) = det::sin_cos(laws.twist * u);
         let scale = 1.0 + (laws.end_scale - 1.0) * u;
         let shape = |v: Vec3| {
             let along = axis * v.dot(axis);

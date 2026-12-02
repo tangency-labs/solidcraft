@@ -10,16 +10,20 @@
 //! | [`turn_at`]   | (none)   |
 //! | [`convex_at`] | (none)   |
 //! | [`joint_turn`] | (none)  |
+//! | [`turn_to_parallel`] | (none) |
 //!
 //! Deviations: no upstream counterpart.
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::error::{Result, SolidError};
+use crate::geom::geom_utility::p1::line_point_distance;
+use crate::geom::interval_vector::{cross as cross_ivl, dot as dot_ivl, norm as norm_ivl};
 use crate::geom::vector2d::Vec2;
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::det;
+use crate::math::{Vec3, PI};
 use crate::nurbs::math::UNIT;
-use crate::query::tangent_edge::{cross_ivl, dot_ivl, face_use_normal, norm_ivl};
+use crate::query::tangent_edge::face_use_normal;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, Brep, EdgeId, VertexId};
@@ -131,9 +135,10 @@ pub fn turn_at(k: &Kernel, b: &Brep, e: EdgeId, f: EdgeId, v: VertexId) -> Resul
         return Ok(None);
     };
     let arrives = arrives * -1.0;
-    Ok(Some(
-        arrives.cross(leaves).length().atan2(arrives.dot(leaves)),
-    ))
+    Ok(Some(det::atan2(
+        arrives.cross(leaves).length(),
+        arrives.dot(leaves),
+    )))
 }
 
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180 degrees inside
@@ -210,7 +215,7 @@ pub fn convex_at(
     // a dot product of at most 0 or |na x nc| > tan(smooth) (na . nc) is proved (the tangent
     // within 2 ulps, and the product one rounding: 8 u more)
     let (c, d) = (norm_ivl(cross_ivl(na, nc)), dot_ivl(na, nc));
-    let parted = d.hi <= 0.0 || c.lo > smooth.tan() * (1.0 + 8.0 * UNIT) * d.hi;
+    let parted = d.hi <= 0.0 || c.lo > det::tan(smooth) * (1.0 + 8.0 * UNIT) * d.hi;
     if !parted {
         return Ok(None);
     }
@@ -245,4 +250,233 @@ pub fn joint_turn(before: [f64; 2], after: [f64; 2]) -> Result<f64> {
         return Err(invalid("direction is not finite"));
     }
     Vec2::from(before).angle_between(Vec2::from(after))
+}
+
+/// The turn about an axis that makes a plane normal's tangent parallel to a line, with the two
+/// measures a caller compares with tolerances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SquareTurnMeasure {
+    /// [`Vec3::square_turn`] of the axis, normal and line, in radians. `0.0` when the line or
+    /// the normal is along the axis (the turn means nothing then; the other two measures say so).
+    pub turn: f64,
+    /// `|n·a|` for the unit normal `n` and unit axis `a`: 0 when the normal is square to the axis.
+    pub normal_along_axis: f64,
+    /// The angle between the line and the axis, in [0, PI/2] (the line has no sense).
+    pub line_off_axis: f64,
+}
+
+/// Measure the turn about `axis` that makes a direction square to `axis` (given by its normal
+/// `normal`) parallel to `line`.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a zero or non-finite vector.
+pub fn turn_to_parallel(axis: Vec3, normal: Vec3, line: Vec3) -> Result<SquareTurnMeasure> {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite(axis) && finite(normal) && finite(line)) {
+        return Err(invalid("non-finite vector"));
+    }
+    let axis = axis.unitize()?;
+    let normal = normal.unitize()?;
+    let line = line.unitize()?;
+    let normal_along_axis = normal.dot(axis).abs();
+    let angle = axis.angle_between(line)?;
+    let line_off_axis = if angle > PI / 2.0 { PI - angle } else { angle };
+    let turn = if line_off_axis < 1e-9 || normal_along_axis > 1.0 - 1e-9 {
+        0.0
+    } else {
+        axis.square_turn(normal, line)?
+    };
+    Ok(SquareTurnMeasure {
+        turn,
+        normal_along_axis,
+        line_off_axis,
+    })
+}
+
+/// Whether two 3D directions agree within cosine threshold `min_cos` (`a·b >= min_cos`, or
+/// `|a·b| >= min_cos` when `unsigned` is true).
+#[must_use]
+pub fn directions_aligned(a: Vec3, b: Vec3, min_cos: f64, unsigned: bool) -> bool {
+    let d = a.dot(b);
+    let score = if unsigned { d.abs() } else { d };
+    score >= min_cos
+}
+
+/// How far a frame's origin and Z axis moved between two column-major 4×4 transforms:
+/// `(origin_shift_mm, z_angle_deg)`.
+#[must_use]
+pub fn frame_z_deviation(before: &[[f64; 4]; 4], after: &[[f64; 4]; 4]) -> (f64, f64) {
+    let [_, _, [bz0, bz1, bz2, _], [bt0, bt1, bt2, _]] = *before;
+    let [_, _, [az0, az1, az2, _], [at0, at1, at2, _]] = *after;
+    let shift = Vec3::new(at0 - bt0, at1 - bt1, at2 - bt2).length();
+    let bz = Vec3::new(bz0, bz1, bz2);
+    let az = Vec3::new(az0, az1, az2);
+    let angle_deg = det::atan2(bz.cross(az).length(), bz.dot(az)).to_degrees();
+    (shift, angle_deg)
+}
+
+/// The angle in degrees, from 0 to 180, between two directions (their lengths do not matter):
+/// the arctangent of the cross product's length over the dot product, exact for tiny angles.
+#[must_use]
+pub fn angle_between_deg(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b)).to_degrees()
+}
+
+/// How far point `p` lies from the line through `origin` along `dir`.
+#[must_use]
+pub fn distance_to_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
+    line_point_distance(origin, dir, p).0
+}
+
+/// The radius of a cone of half angle `half_angle` (radians) at `from_apex` along its axis from
+/// the apex.
+#[must_use]
+pub fn cone_radius(from_apex: f64, half_angle: f64) -> f64 {
+    from_apex * det::tan(half_angle)
+}
+
+/// How far two rigid column-major 4×4 transforms differ: `(translation_mm, rotation_deg)`.
+#[must_use]
+pub fn rigid_pose_delta(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> (f64, f64) {
+    let [[ax0, ax1, ax2, _], [ay0, ay1, ay2, _], [az0, az1, az2, _], [at0, at1, at2, _]] = *a;
+    let [[bx0, bx1, bx2, _], [by0, by1, by2, _], [bz0, bz1, bz2, _], [bt0, bt1, bt2, _]] = *b;
+    let t = Vec3::new(at0 - bt0, at1 - bt1, at2 - bt2).length();
+    let ax = Vec3::new(ax0, ax1, ax2);
+    let ay = Vec3::new(ay0, ay1, ay2);
+    let az = Vec3::new(az0, az1, az2);
+    let bx = Vec3::new(bx0, bx1, bx2);
+    let by = Vec3::new(by0, by1, by2);
+    let bz = Vec3::new(bz0, bz1, bz2);
+    let c00 = ax.dot(bx);
+    let c11 = ay.dot(by);
+    let c22 = az.dot(bz);
+    let c12 = ay.dot(bz);
+    let c21 = az.dot(by);
+    let c20 = az.dot(bx);
+    let c02 = ax.dot(bz);
+    let c01 = ax.dot(by);
+    let c10 = ay.dot(bx);
+    let sin2 = Vec3::new(c12 - c21, c20 - c02, c01 - c10).length();
+    let angle_deg = det::atan2(sin2, c00 + c11 + c22 - 1.0).to_degrees();
+    (t, angle_deg)
+}
+
+/// How far two stretches of one line overlap: `a_span` along the axis through `a_origin` along
+/// `a_dir`, and `b_span` along the axis through `b_origin` along `b_dir` (each pair of numbers
+/// measured from its own origin along its own direction, in either order). 0 when a direction is
+/// zero, the axes are not one line (the sine of the angle between the directions above
+/// `turn_tol`, or either origin farther than `dist_tol` from the other's line), or the stretches
+/// do not meet.
+#[must_use]
+pub fn coaxial_overlap(
+    (a_origin, a_dir, a_span): (Vec3, Vec3, (f64, f64)),
+    (b_origin, b_dir, b_span): (Vec3, Vec3, (f64, f64)),
+    dist_tol: f64,
+    turn_tol: f64,
+) -> f64 {
+    let (Ok(a_dir), Ok(b_dir)) = (a_dir.unitize(), b_dir.unitize()) else {
+        return 0.0;
+    };
+    if a_dir.cross(b_dir).length() > turn_tol {
+        return 0.0;
+    }
+    let far = |origin: Vec3, dir: Vec3, p: Vec3| line_point_distance(origin, dir, p).0 > dist_tol;
+    if far(a_origin, a_dir, b_origin) || far(b_origin, b_dir, a_origin) {
+        return 0.0;
+    }
+    // `b`'s ends on `a`'s axis.
+    let on_a = |t: f64| line_point_distance(a_origin, a_dir, b_origin + t * b_dir).1;
+    let (b0, b1) = (on_a(b_span.0), on_a(b_span.1));
+    let lo = a_span.0.min(a_span.1).max(b0.min(b1));
+    let hi = a_span.0.max(a_span.1).min(b0.max(b1));
+    let overlap = hi - lo;
+    if overlap.is_finite() && overlap > 0.0 {
+        overlap
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod coaxial_tests {
+    use super::*;
+
+    const X: (f64, f64) = (1e-6, 1e-9);
+
+    #[test]
+    fn stretches_of_one_line_overlap_whatever_the_direction_sign() {
+        let a = (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            (-10.0, 0.0),
+        );
+        // Reversed axis from z = 5: its 2..12 is z in -7..3.
+        let b = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            (2.0, 12.0),
+        );
+        assert!((coaxial_overlap(a, b, X.0, X.1) - 7.0).abs() < 1e-9);
+        assert!((coaxial_overlap(b, a, X.0, X.1) - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn apart_off_axis_or_tilted_is_nothing() {
+        let a = (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            (-10.0, 0.0),
+        );
+        let apart = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            (2.0, 4.0),
+        );
+        let off = (
+            Vec3::new(1.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            (2.0, 12.0),
+        );
+        let tilted = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.01, 0.0, -1.0),
+            (2.0, 12.0),
+        );
+        let none = (
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            (2.0, 12.0),
+        );
+        for b in [apart, off, tilted, none] {
+            assert_eq!(coaxial_overlap(a, b, X.0, X.1), 0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hole_measure_tests {
+    use super::*;
+
+    #[test]
+    fn angles_between_directions_are_exact_for_tiny_leans() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        assert!(angle_between_deg(z, Vec3::new(0.0, 0.0, 3.0)).abs() < 1e-12);
+        assert!((angle_between_deg(z, Vec3::new(1.0, 0.0, 0.0)) - 90.0).abs() < 1e-12);
+        assert!((angle_between_deg(z, Vec3::new(0.0, 0.0, -2.0)) - 180.0).abs() < 1e-12);
+        let tiny = 1e-6;
+        let got = angle_between_deg(z, Vec3::new(tiny, 0.0, 1.0));
+        assert!((got - tiny * 180.0 / PI).abs() < 1e-12, "{got}");
+    }
+
+    #[test]
+    fn a_point_lies_its_distance_square_to_a_line_and_a_cone_widens_by_its_tangent() {
+        let d = distance_to_line(
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(4.0, 5.0, 9.0),
+        );
+        assert!((d - 5.0).abs() < 1e-12);
+        assert!((cone_radius(5.0, PI / 4.0) - 5.0).abs() < 1e-12);
+    }
 }

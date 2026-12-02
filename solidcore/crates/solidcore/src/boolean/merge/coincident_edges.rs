@@ -54,10 +54,14 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
     })
 }
 
-/// Relates each unrelated edge of `face` (primary) to the one unrelated edge of `other_face`
-/// that joins the vertices related to its ends, when [`certified_line_gap`] proves the two
-/// curves within the larger of the two edge tolerances of each other (module docs). An edge
-/// with more than one such partner is left alone. Returns how many pairs were related.
+/// Relates each edge of `face` (primary) to the one edge of `other_face` that joins the
+/// vertices related to its ends, when [`certified_line_gap`] proves the two curves within the
+/// larger of the two edge tolerances of each other (module docs). An edge related already to an
+/// edge of the other face is left alone, and so is an edge with more than one such partner. An
+/// edge related to an edge outside the other face that joins the same two vertices counts as
+/// unrelated: that operand has two edges at one place, and the relation moves to the edge the
+/// coincident pair shares, under the same gap test; the edge outside is left unrelated. Returns
+/// how many pairs were related.
 ///
 /// # Errors
 ///
@@ -80,10 +84,7 @@ pub fn relate_coincident_edges(
     other_edges.dedup();
     // An other edge related here is skipped by every later primary edge, so of two primary
     // edges with the same unique partner, the first in this order is related.
-    for pe in edges {
-        if relations.edges.other(pe).is_some() {
-            continue;
-        }
+    for &pe in &edges {
         let Some((a, z)) = ends(primary, pe)? else {
             continue;
         };
@@ -91,41 +92,81 @@ pub fn relate_coincident_edges(
         else {
             continue;
         };
+        // An edge's relation stands, unless it is to an edge outside the other face that
+        // joins the same two vertices: a second edge at this place (moved below).
+        if let Some(mate) = relations.edges.other(pe) {
+            if other_edges.binary_search(&mate).is_ok() || !joins(ends(other, mate)?, (oa, oz)) {
+                continue;
+            }
+        }
         let mut found = None;
         let mut count = 0;
         for &oe in &other_edges {
-            if relations.edges.primary(oe).is_some() || found == Some(oe) {
+            if found == Some(oe) || !joins(ends(other, oe)?, (oa, oz)) {
                 continue;
             }
-            let Some(o_ends) = ends(other, oe)? else {
-                continue;
-            };
-            if o_ends == (oa, oz) || o_ends == (oz, oa) {
-                count += 1;
-                found = Some(oe);
+            // A related edge is a partner only as a second edge at this place, and only when
+            // its curve is certified on `pe`'s: one that bows away is no partner and leaves an
+            // unrelated partner unique, as it did before.
+            if let Some(mate) = relations.edges.primary(oe) {
+                if edges.binary_search(&mate).is_ok()
+                    || !joins(ends(primary, mate)?, (a, z))
+                    || !within(primary, pe, other, oe, (oa, oz))?
+                {
+                    continue;
+                }
             }
+            count += 1;
+            found = Some(oe);
         }
         let (1, Some(oe)) = (count, found) else {
             continue;
         };
-        let reversed = ends(other, oe)? == Some((oz, oa));
-        let (Some(pc), Some(oc)) = (edge::curve(primary, pe)?, edge::curve(other, oe)?) else {
+        if !within(primary, pe, other, oe, (oa, oz))? {
             continue;
-        };
-        let (p_rec, o_rec) = (primary.edge(pe)?, other.edge(oe)?);
-        let tol = p_rec.tolerance.max(o_rec.tolerance);
-        let Some(gap) = certified_line_gap(pc, &p_rec.interval, oc, &o_rec.interval, reversed)
-        else {
-            continue;
-        };
-        // a NaN tolerance relates nothing
-        if tol.is_nan() || gap > tol {
-            continue;
+        }
+        // A relation to a second edge at this place (a trough tangent to the bottom plane has
+        // the edge between the trough's two faces and the edge between the bottom's two faces
+        // on the line where they touch, #24090) moves to the edge the coincident pair shares;
+        // the second edge keeps none. The gap above is read against tolerances that relation
+        // may have raised to the second edge's: both edges join the same two vertices, so that
+        // is the tolerance the place already has.
+        relations.edges.forget(pe);
+        if let Some(mate) = relations.edges.primary(oe) {
+            relations.edges.forget(mate);
         }
         relations.relate_edges(primary, pe, other, oe)?;
         related += 1;
     }
     Ok(related)
+}
+
+/// Whether [`certified_line_gap`] proves the curves of `pe` and `oe`, whose ends meet the
+/// vertices `(oa, oz)` related to `pe`'s, within the larger of the two edge tolerances of each
+/// other. A pair without curves, without a bound or with a NaN tolerance is not.
+fn within(
+    primary: &Brep,
+    pe: EdgeId,
+    other: &Brep,
+    oe: EdgeId,
+    (oa, oz): (VertexId, VertexId),
+) -> Result<bool> {
+    let reversed = ends(other, oe)? == Some((oz, oa));
+    let (Some(pc), Some(oc)) = (edge::curve(primary, pe)?, edge::curve(other, oe)?) else {
+        return Ok(false);
+    };
+    let (p_rec, o_rec) = (primary.edge(pe)?, other.edge(oe)?);
+    let tol = p_rec.tolerance.max(o_rec.tolerance);
+    let Some(gap) = certified_line_gap(pc, &p_rec.interval, oc, &o_rec.interval, reversed) else {
+        return Ok(false);
+    };
+    // a NaN tolerance relates nothing
+    Ok(!tol.is_nan() && gap <= tol)
+}
+
+/// Whether an edge's end vertices `e` are `(a, z)` in either order.
+fn joins(e: Option<(VertexId, VertexId)>, (a, z): (VertexId, VertexId)) -> bool {
+    e == Some((a, z)) || e == Some((z, a))
 }
 
 /// A bound `d` on the Hausdorff distance between `a` over `ia` and `b` over `ib`, every
@@ -200,6 +241,7 @@ pub fn certified_line_gap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::primitive::api_curves as curves;
 
     fn line(a: Point3, b: Point3) -> Curve {
@@ -222,12 +264,12 @@ mod tests {
         let (r, deg) = (5.0_f64, 0.02_f64);
         let a = arc((5.0, 10.0), r, 0.0, deg);
         let end = Point3::new(
-            5.0 + r * deg.to_radians().cos(),
-            10.0 + r * deg.to_radians().sin(),
+            5.0 + r * det::cos(deg.to_radians()),
+            10.0 + r * det::sin(deg.to_radians()),
             0.0,
         );
         let l = line(Point3::new(10.0, 10.0, 0.0), end);
-        let sagitta = r * (1.0 - (deg.to_radians() / 2.0).cos());
+        let sagitta = r * (1.0 - det::cos(deg.to_radians() / 2.0));
         let d = certified_line_gap(&l, &whole(&l), &a, &whole(&a), false).unwrap();
         assert!(d >= sagitta, "{d} below the sagitta {sagitta}");
         assert!(d < 1e-5, "{d}");
@@ -254,7 +296,7 @@ mod tests {
     fn a_bowed_arc_and_its_chord_are_farther_than_the_sagitta() {
         let a = arc((0.0, 0.0), 1.0, 0.0, 90.0);
         let l = line(Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
-        let sagitta = 1.0 - (45.0_f64).to_radians().cos();
+        let sagitta = 1.0 - det::cos((45.0_f64).to_radians());
         let d = certified_line_gap(&l, &whole(&l), &a, &whole(&a), false).unwrap();
         assert!(d >= sagitta, "{d} below the sagitta {sagitta}");
         // reversed pairing of the ends is farther still

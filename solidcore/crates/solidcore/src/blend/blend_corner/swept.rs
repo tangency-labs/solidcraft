@@ -26,12 +26,15 @@
 //!
 //! Deviations: a refusal is returned ([`TurnRefusal`]) for the executive to note
 //! (`NoteError` at the vertex) instead of noted here, and so is the fork's
-//! `NoteFitRadius(0, edge)` at the concave side edge (5e8c9c1, [`TurnRefusal::fit_edge`]).
-//! `%g` in the refusal's text is `fmt_g`. The torus and its loop
+//! `NoteFitRadius(0, edge)` at the concave side edge (5e8c9c1, [`TurnRefusal::fit_edge`]);
+//! not the fork's, the refusal there carries its side edge and radius as data
+//! ([`TurnRefusal::refusal`]). `%g` in the refusal's text is `fmt_g`. The torus and its loop
 //! are kept in [`SweptTurn`] from the edge geometry until the patch takes them. With the
 //! session's swept turns (`FilletSession::set_swept_turns`, the fork's `SetSweptTurns`;
-//! WR-697). No recursion.
+//! WR-697). Not the fork's: `O` is the feet's from S, on the side edge, not from the edge
+//! line's own point, which can lie far along it ([`swept_corner_edge_geom`]). No recursion.
 
+use crate::blend::blend_refusal::BlendRefusal;
 use crate::blend::fillet_corner::p1::face_by_two_edgeuses;
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner};
 use crate::blend::fillet_corner::topology::{
@@ -48,6 +51,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{rad_to_deg, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -110,7 +114,7 @@ impl SweptTurn {
 /// `sm_TurnNotBuilt`: a turn the blend corner does not build, with the error and the
 /// reason the executive notes at the corner's vertex (`NoteError(vertex, SM_FIL_FAILURE,
 /// error, why)`); no corner is made.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnRefusal {
     /// `eError`: [`FilletErrorType::NoRoom`] or [`FilletErrorType::CornerUnsupported`].
     pub error: FilletErrorType,
@@ -120,6 +124,10 @@ pub struct TurnRefusal {
     /// the refusal), for the executive to note: the first round's edge at a sharp side edge
     /// the ball cannot pass.
     pub fit_edge: Option<EdgeId>,
+    /// Not the fork's: the refusal as data where it names a size, at a sharp side edge the
+    /// ball cannot pass ([`BlendRefusal::SweptTurnPastSharpEdge`]); `None` for a turn not
+    /// built yet.
+    pub refusal: Option<BlendRefusal>,
 }
 
 /// The executive's solvers as the Swept turn reads them.
@@ -221,7 +229,7 @@ fn tangent_at_vertex(k: &Kernel, b: &Brep, e: EdgeId, vertex: VertexId) -> Resul
 /// `sm_MeridianAngleDeg`: the angle (degrees) of `w` in the frame (`x`, `z`) of a meridian
 /// plane, `atan2(w.z, w.x)`.
 fn meridian_angle_deg(w: Vec3, x: Vec3, z: Vec3) -> f64 {
-    rad_to_deg(w.dot(z).atan2(w.dot(x)))
+    rad_to_deg(det::atan2(w.dot(z), w.dot(x)))
 }
 
 /// The radius of `solver`'s offset surface `rail` (`GetSurface(rail)->GetOffsetDistance()`,
@@ -252,12 +260,13 @@ fn not_two_blended(op: &'static str, given: usize) -> crate::error::SolidError {
 /// `SmBlendCorner::Classify`'s Swept part (the fork's e647dac and 1fcbdb7; reached with
 /// `GetSweptTurns()` on a Turn): whether the blend corner builds a Swept turn at `vertex`,
 /// two blended edge uses `solver_eus` among `all_eus`. `None` where it does; else the
-/// refusal: a sharp side edge the ball cannot pass ([`FilletErrorType::NoRoom`], naming the
-/// radius the edge must be rounded at first), and, not built yet
-/// ([`FilletErrorType::CornerUnsupported`]), a corner of four edges, rounds that share no
-/// face, rounds of different convexity, unequal, variable or non-circular rounds, a tangent
-/// side edge, and a side edge that is not a straight line square (within the fillet's
-/// tolerance over the radius) to both rounded edges with a planar common face.
+/// refusal: a sharp side edge the ball of equal constant rounds cannot pass
+/// ([`FilletErrorType::NoRoom`], naming the radius the edge must be rounded at first), and,
+/// not built yet ([`FilletErrorType::CornerUnsupported`]), a closed round meeting itself, a
+/// corner of four edges, rounds that share no face, rounds of different convexity, unequal,
+/// variable or non-circular rounds (at any side edge), a tangent side edge, and a side edge
+/// that is not a straight line square (within the fillet's tolerance over the radius) to both
+/// rounded edges with a planar common face.
 ///
 /// The ball can circle the side edge only where its own side of the faces there is the wide
 /// one. A concave round's ball lies in the air and a convex round's in the material; a concave
@@ -291,10 +300,16 @@ pub fn classify_swept(
             error,
             comment: why.to_owned(),
             fit_edge: None,
+            refusal: None,
         }))
     };
-    let &[eu1_, eu2_, ..] = solver_eus else {
-        return Err(not_two_blended(OP_CLASSIFY, solver_eus.len()));
+    // a closed round meeting itself at an angle (the closed Turn, #2349) has one blended edge
+    // use: no second round to turn round a side edge to, so it is not swept (Auto mitres it)
+    let (Some(&eu1_), Some(&eu2_)) = (solver_eus.first(), solver_eus.get(1)) else {
+        return refuse(
+            FilletErrorType::CornerUnsupported,
+            "Fillet Error: a swept turn is built between two rounds (not yet where one closed round meets itself)",
+        );
     };
     // a Swept turn is built at one side edge between the blends' other faces
     if all_eus.len() != 3 {
@@ -338,25 +353,13 @@ pub fn classify_swept(
             "Fillet Error: a swept turn is built between rounds of one convexity (not yet between a round that adds material and one that takes it off)",
         );
     }
-    let side_concave = is_concave_edge(k, b, side_edge)?;
-    if side_concave == concave[0] {
-        let radius = offset_radius(fs[0], 0, OP_CLASSIFY)?;
-        // no radius builds a swept turn past the side edge: its size is not the cause (the
-        // fork's pExec->NoteFitRadius(0.0, pEU1->GetEdge()))
-        let kind = if side_concave { "concave" } else { "convex" };
-        return Ok(Some(TurnRefusal {
-            error: FilletErrorType::NoRoom,
-            comment: format!(
-                "Fillet Error: a swept turn cannot pass the sharp {kind} corner edge between the rounds; round that edge at a radius of at least {} first",
-                fmt_g(radius)
-            ),
-            fit_edge: eu1::edge(b, eu1_)?,
-        }));
-    }
-
-    // what the exact torus needs
+    // what the exact torus needs, before a side edge's refusal names a size: unequal,
+    // variable or non-circular rounds are not swept at any side edge
     let tol = min(fs[0].approx_tol_3d, fs[1].approx_tol_3d);
     let mut radius = -1.0;
+    // the largest of the rounds' radii, equal within the tolerance: a side edge rounded at it
+    // lets each round's ball pass, whichever round comes first
+    let mut largest = 0.0_f64;
     for (f, eu) in fs.iter().zip([eu1_, eu2_]) {
         let fsg = f
             .fsg
@@ -375,7 +378,30 @@ pub fn classify_swept(
             );
         }
         radius = r0;
+        largest = largest.max(r0).max(r1);
     }
+    let side_concave = is_concave_edge(k, b, side_edge)?;
+    if side_concave == concave[0] {
+        // no radius builds a swept turn past the side edge: its size is not the cause (the
+        // fork's pExec->NoteFitRadius(0.0, pEU1->GetEdge())); the rounds' largest radius, so
+        // the size named does not hang on which round comes first. The side edge's other
+        // tests (below: tangent, straight, square, on a plane) are not made first
+        let kind = if side_concave { "concave" } else { "convex" };
+        return Ok(Some(TurnRefusal {
+            error: FilletErrorType::NoRoom,
+            comment: format!(
+                "Fillet Error: a swept turn cannot pass the sharp {kind} corner edge between the rounds; round that edge at a radius of at least {} first",
+                fmt_g(largest)
+            ),
+            fit_edge: eu1::edge(b, eu1_)?,
+            refusal: Some(BlendRefusal::SweptTurnPastSharpEdge {
+                vertex,
+                side_edge,
+                least_radius: largest,
+            }),
+        }));
+    }
+
     if check_tangential_edgeuse_at_vertex(k, b, side, vertex, tangency_tol_deg)? {
         return refuse(
             FilletErrorType::CornerUnsupported,
@@ -523,6 +549,19 @@ pub fn swept_corner_edge_geom(
         .is_line(k, 10, tol)?
         .ok_or_else(|| unbuildable(OP_BUILD, CornerStep::SweptSideEdgeNotLine))?;
     let axis = axis.unitize()?;
+    // The feet are taken from S, the side edge's vertex at the corner, where it is on the
+    // edge's line: the line's own point can lie far along it (a notch's upright edge reports
+    // one 6e5 below the part), and `p + a ((c - p) . a)` then rounds at that distance (the
+    // foot 4.7e-11 off the balls' height). x and x2 were then not square to the edge, the
+    // torus's axis (x × x2) tilted by 2.3e-10, and the polar converter, measuring its end
+    // angle on the torus's smallest sweep circle (radius 0.047 at r 0.2), read it 2.3e-9
+    // degrees past the sweep: the check's polar interval test refused the result.
+    let off_line = (s_pnt - line_pt) - axis * (s_pnt - line_pt).dot(axis);
+    let line_pt = if off_line.length() <= tol {
+        s_pnt
+    } else {
+        line_pt
+    };
     let [c0, c1] = centre;
     let foot0 = line_pt + axis * (c0 - line_pt).dot(axis);
     let foot1 = line_pt + axis * (c1 - line_pt).dot(axis);
@@ -557,7 +596,7 @@ pub fn swept_corner_edge_geom(
     }
     let z = z.unitize()?;
     let y = z.cross(x);
-    let turn_deg = rad_to_deg(sin.atan2(x.dot(x2)));
+    let turn_deg = rad_to_deg(det::atan2(sin, x.dot(x2)));
 
     // the end section's arc: from S to A in the meridian (X, Z) through the first ball
     let a_pnt = pseudo.vertex_point(a)?;

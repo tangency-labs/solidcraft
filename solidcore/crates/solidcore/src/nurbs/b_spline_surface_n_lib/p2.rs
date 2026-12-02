@@ -99,6 +99,7 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::acos;
 use crate::geom::vector3d::Point3;
 use crate::geom::vector3d::Vec3;
+use crate::math::det;
 use crate::math::{
     max2, min2, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE,
 };
@@ -1366,9 +1367,11 @@ impl BSplineSurface {
                 maps.as_deref_mut(),
             ) {
                 Ok(s) => s,
-                Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => {
-                    return Err(e)
-                }
+                Err(
+                    e @ (SolidError::Unported { .. }
+                    | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }),
+                ) => return Err(e),
                 Err(_) => {
                     // If not successful try without knots.
                     sk.kns = None;
@@ -1378,9 +1381,11 @@ impl BSplineSurface {
                         maps.as_deref_mut(),
                     ) {
                         Ok(s) => s,
-                        Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => {
-                            return Err(e)
-                        }
+                        Err(
+                            e @ (SolidError::Unported { .. }
+                            | SolidError::Cancelled { .. }
+                            | SolidError::OutOfFuel { .. }),
+                        ) => return Err(e),
                         Err(e) => {
                             // It failed with derivative fields try it without them
                             if has_dir_array {
@@ -2902,7 +2907,7 @@ fn coons_corner_stations(stations: &[f64], fixed: [bool; 2]) -> Vec<f64> {
             continue;
         };
         // 2^-(e / 4) is exact, and so the product's only rounding is the one of `q`
-        let f = q * 0.5_f64.powi(i32::try_from(e / 4).unwrap_or(0));
+        let f = q * det::powi(0.5_f64, i32::try_from(e / 4).unwrap_or(0));
         if at_start {
             corners.push(s0 + (s1 - s0) * f);
         }
@@ -3543,7 +3548,18 @@ fn face_sided_patch(
     if twisted.is_rational() || bar.is_rational() {
         return Ok(None);
     }
-    let bar_lower = coons_side_lower_bounds(k, bar, sides)?;
+    // "Certify geometry" off (`Kernel::uncertified`): the seam check's readings at its stations
+    // stand for the proved lower bounds, and a candidate the readings take is not proved too
+    let uncertified = k.uncertified();
+    let bar_lower = if uncertified {
+        let read = coons_side_seams(k, bar, sides, f64::INFINITY)?;
+        read.map(|r| match r {
+            SideSeam::Read(a) => a,
+            SideSeam::Free => None,
+        })
+    } else {
+        coons_side_lower_bounds(k, bar, sides)?
+    };
     let surfaced = std::array::from_fn(|i| matches!(surfaces.get(i), Some(Some(_))));
     let Some(limit) = seam_limit(target, &bar_lower, surfaced) else {
         return Ok(None);
@@ -3552,6 +3568,9 @@ fn face_sided_patch(
         let cand_seams = coons_side_seams(k, cand, sides, limit)?;
         if !read_within(&cand_seams, limit) {
             return Ok(false);
+        }
+        if uncertified {
+            return Ok(true);
         }
         certified_within(k, cand, &cand_seams, limit, sides, CERTIFY_PIECES)
     };
@@ -4276,11 +4295,11 @@ mod tests {
             Plane::create_canonical(&Axis2Placement::new(
                 Point3::ZERO,
                 Vec3::X,
-                Vec3::new(0.0, a.cos(), a.sin()),
+                Vec3::new(0.0, det::cos(a), det::sin(a)),
             ))
             .unwrap(),
         );
-        let n_bot = Vec3::new(0.0, -a.sin(), a.cos());
+        let n_bot = Vec3::new(0.0, -det::sin(a), det::cos(a));
         let uv = |x: f64| {
             BSplineCurve::create_line_segment(2, Point3::new(x, 0.0, 0.0), Point3::new(x, 1.0, 0.0))
                 .unwrap()

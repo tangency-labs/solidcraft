@@ -3,7 +3,7 @@
 
 use solidcore::cell_grid as k;
 use solidcore_record::cell_grid::{
-    CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell,
+    CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell,
 };
 
 use crate::{loop2, record_loop2, record_vec2, vec2};
@@ -17,6 +17,7 @@ pub fn shape(s: CellShape) -> k::CellShape {
         CellShape::Triangle => k::CellShape::Triangle,
         CellShape::Circle => k::CellShape::Circle,
         CellShape::Polygon => k::CellShape::Polygon,
+        CellShape::Voronoi => k::CellShape::Voronoi,
     }
 }
 
@@ -29,6 +30,7 @@ pub fn record_shape(s: k::CellShape) -> CellShape {
         k::CellShape::Triangle => CellShape::Triangle,
         k::CellShape::Circle => CellShape::Circle,
         k::CellShape::Polygon => CellShape::Polygon,
+        k::CellShape::Voronoi => CellShape::Voronoi,
     }
 }
 
@@ -119,6 +121,9 @@ pub fn spec(s: &CellGridSpec) -> k::CellGridSpec {
         clip: clip(s.clip),
         keepout_clip: s.keepout_clip.map(clip),
         snap_inset: s.snap_inset,
+        seed: s.seed,
+        irregularity: s.irregularity,
+        corner_radius: s.corner_radius,
         margin: s.margin,
     }
 }
@@ -137,6 +142,9 @@ pub fn record_spec(s: &k::CellGridSpec) -> CellGridSpec {
         clip: record_clip(s.clip),
         keepout_clip: s.keepout_clip.map(record_clip),
         snap_inset: s.snap_inset,
+        seed: s.seed,
+        irregularity: s.irregularity,
+        corner_radius: s.corner_radius,
         margin: s.margin,
     }
 }
@@ -171,4 +179,18 @@ pub fn record_plan(p: &k::CellGridPlan) -> CellGridPlan {
 #[must_use]
 pub fn field(loops: &[solidcore_record::Loop2]) -> Vec<solidcore::prism::profile::Loop2> {
     loops.iter().map(loop2).collect()
+}
+
+/// A record sketched cell as the kernel's.
+#[must_use]
+pub fn sketch_cell(c: &SketchCell) -> k::SketchCell {
+    k::SketchCell {
+        profile: loop2(&c.profile),
+        origin: c.origin.map(vec2),
+        pitch_x: c.pitch_x,
+        pitch_y: c.pitch_y,
+        stagger: c.stagger,
+        cell_angle: c.cell_angle,
+        flip: c.flip,
+    }
 }

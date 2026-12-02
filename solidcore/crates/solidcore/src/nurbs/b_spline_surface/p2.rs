@@ -25,8 +25,9 @@
 //! | [`BSplineSurface::adjust_step_uv_domain`]         | `AdjustSTEPUVDomain`             |
 //! | `transpose` (private)                             | `SmTArray<T>::Transpose`         |
 //!
-//! Opt-in ([`UpstreamFixes::analytic_copy_keeps_parameterization`](crate::kernel::UpstreamFixes::analytic_copy_keeps_parameterization), WR-450):
-//! `CopyAndAddAnalytics` keeps an exact copy where its analytic surface differs from the source at the same parameters.
+//! WR-450: `CopyAndAddAnalytics` keeps an exact copy where its analytic surface differs from
+//! the source at the same parameters (7 x 7 grid), so a face that keeps its UV domain and
+//! trims on the copy keeps trims that lie on its edges.
 //!
 //! WR-103: `CreateSphereFromArcs` refuses an arc whose centre is farther than the 3D tolerance from
 //! the first arc's, instead of reproducing upstream's aliased (dead) centre check.
@@ -421,50 +422,80 @@ impl BSplineSurface {
     /// [`crate::surface::cone::Cone::is_nurb_surface_cone`], ...);
     /// [`SolidError::Unported`] from the still-unwired recognised sphere conversion.
     pub fn copy_and_add_analytics(&self, k: &Kernel) -> Result<Surface> {
-        // (a surface that is not SmBSplineSurface_TYPE is copied as is: never here)
-        // SmPlane
-        if let Some(plane) = Plane::is_nurb_surface_plane(k, self, 1.0)? {
-            return Ok(self.analytic_or_exact_copy(k, Surface::from(plane)));
-        }
-        // SmCone, SmSphere, SmSurfOfRevolution, SmSurfOfExtrusion
-        if let Some(analytic) = recognise_analytic(k, self)? {
-            return Ok(self.analytic_or_exact_copy(k, analytic));
-        }
-        // arrive here - make sure it's a copy
-        Ok(Surface::from(self.copy()))
+        self.copy_and_add_analytics_within(k, f64::INFINITY)
     }
 
-    /// The recognised analytic `analytic`, or an exact copy when
-    /// `Kernel::fixes.analytic_copy_keeps_parameterization` is on and `analytic` does not
-    /// give this surface's points at the same parameters (the fork's
-    /// `sm_SameParameterization`, WR-450, #387): a face split with
-    /// `MakeEdgeInFaceWithVU` keeps its UV domain and trims on the copy.
-    fn analytic_or_exact_copy(&self, k: &Kernel, analytic: Surface) -> Surface {
-        if !k.fixes.analytic_copy_keeps_parameterization {
-            return analytic;
+    /// [`Self::copy_and_add_analytics`], the analytic taken only where it also gives this
+    /// surface's points within `tol`, a hard bound (not upstream, #22584): a face copied
+    /// with its edges keeps the edges' tolerance, and a plane that strays from the surface
+    /// by more than that leaves the face's vertices off it. `f64::INFINITY` asks for
+    /// nothing more than [`Self::copy_and_add_analytics`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::copy_and_add_analytics`].
+    pub fn copy_and_add_analytics_within(&self, k: &Kernel, tol: f64) -> Result<Surface> {
+        // (a surface that is not SmBSplineSurface_TYPE is copied as is: never here)
+        let Some(analytic) = self.recognised_analytic(k)? else {
+            // arrive here - make sure it's a copy
+            return Ok(Surface::from(self.copy()));
+        };
+        if self.same_parameterization(k, &analytic, tol) {
+            Ok(analytic)
+        } else {
+            Ok(Surface::from(self.copy()))
         }
+    }
+
+    /// The analytic surface [`Self::copy_and_add_analytics`] recognises in this surface, a
+    /// plane, else a cone, sphere, surface of revolution or extrusion (`None`: none), before
+    /// it chooses between that analytic and an exact copy. (Before the WR-450 retirement,
+    /// #18923, the copy was this analytic whenever there was one; tests rebuild that.)
+    ///
+    /// # Errors
+    ///
+    /// Those of the recognisers, as [`Self::copy_and_add_analytics`].
+    pub fn recognised_analytic(&self, k: &Kernel) -> Result<Option<Surface>> {
+        // SmPlane, then SmCone, SmSphere, SmSurfOfRevolution, SmSurfOfExtrusion
+        if let Some(plane) = Plane::is_nurb_surface_plane(k, self, 1.0)? {
+            Ok(Some(Surface::from(plane)))
+        } else {
+            recognise_analytic(k, self)
+        }
+    }
+
+    /// Whether the recognised analytic `analytic` gives this surface's points at the same
+    /// parameters (the fork's `sm_SameParameterization`, WR-450, #387): where it does not,
+    /// [`Self::copy_and_add_analytics`] keeps an exact copy, so a face split with
+    /// `MakeEdgeInFaceWithVU` keeps its UV domain and trims on the copy. A point that
+    /// fails to evaluate, or a NaN distance, is a mismatch. The points must agree within
+    /// the zone tolerance (at least `1e-9` of the points' box), and always within `within`:
+    /// the scale floor never raises a bound the caller asked for.
+    fn same_parameterization(&self, k: &Kernel, analytic: &Surface, within: f64) -> bool {
         let domain = self.natural_uv_domain();
         let steps = 6.0;
         let mut pairs = Vec::with_capacity(49);
         let mut bbox = crate::geom::extent3d::Extent3d::default();
+        // (the points come from a copy: an analytic makes its NURB on first evaluation,
+        // and the analytic returned is the one recognised, untouched by the check)
+        let probe = analytic.clone();
         for i in 0..=6u8 {
             for j in 0..=6u8 {
                 let uv = domain.evaluate(f64::from(i) / steps, f64::from(j) / steps);
-                let (Ok(a), Ok(b)) = (self.evaluate_point(uv), analytic.evaluate_point(k, uv))
-                else {
-                    return Surface::from(self.copy());
+                let (Ok(a), Ok(b)) = (self.evaluate_point(uv), probe.evaluate_point(k, uv)) else {
+                    return false;
                 };
                 bbox.add_point(a);
                 pairs.push((a, b));
             }
         }
-        let tol = k.tolerances.zone_tol_3d.max(1.0e-9 * bbox.size().length());
+        let tol = k
+            .tolerances
+            .zone_tol_3d
+            .max(1.0e-9 * bbox.size().length())
+            .min(within);
         // (`!(d <= tol)`: a NaN distance is a mismatch)
-        if pairs.iter().all(|&(a, b)| a.distance(b) <= tol) {
-            analytic
-        } else {
-            Surface::from(self.copy())
-        }
+        pairs.iter().all(|&(a, b)| a.distance(b) <= tol)
     }
 
     /// The 3D iso-parametric curve at `iso_parameter` (`CreateIsoParametricCurve`):
@@ -1839,6 +1870,7 @@ mod tests {
     use super::*;
     use crate::error::nurbs::NurbsFailure;
     use crate::error::SM_ERR_INVALID_INPUT;
+    use crate::math::det;
     use crate::nurbs::srf_basic::Surface;
 
     /// A rational quadratic arc from `p0` to `p2` with tangent corner `c` and corner
@@ -1969,12 +2001,12 @@ mod tests {
         let r = 5.0_f64;
         let step = 120.0_f64.to_radians();
         let half = step / 2.0;
-        let w = half.cos();
-        let point = |a: f64| [r * a.cos(), r * a.sin(), 0.0];
+        let w = det::cos(half);
+        let point = |a: f64| [r * det::cos(a), r * det::sin(a), 0.0];
         let corner = |a: f64| {
             let mid = a + half;
-            let d = r / half.cos();
-            [d * mid.cos(), d * mid.sin(), 0.0]
+            let d = r / det::cos(half);
+            [d * det::cos(mid), d * det::sin(mid), 0.0]
         };
         vec![
             arc3(point(0.0), corner(0.0), w, point(step)),
@@ -2115,9 +2147,9 @@ mod tests {
         let u = |i: usize| {
             let phi = std::f64::consts::FRAC_PI_2 * i as f64;
             [
-                theta.sin() * phi.cos(),
-                theta.sin() * phi.sin(),
-                theta.cos(),
+                det::sin(theta) * det::cos(phi),
+                det::sin(theta) * det::sin(phi),
+                det::cos(theta),
             ]
         };
         (0..4)
@@ -2129,7 +2161,7 @@ mod tests {
                 arc3(
                     [0, 1, 2].map(|j| o[j] + r * a[j]),
                     c,
-                    (cos.acos() / 2.0).cos(),
+                    det::cos(det::acos(cos) / 2.0),
                     [0, 1, 2].map(|j| o[j] + r * b[j]),
                 )
             })
@@ -2581,6 +2613,69 @@ mod tests {
         );
     }
 
+    /// #22584: a drafted wall that a plane nearly fits, a bilinear patch whose far edge is
+    /// 7e-6 longer than its near one. The plane recognised through it misses the far
+    /// corner by that much: within the zone tolerance (1e-5), so the plain copy is that
+    /// plane, but not within half of an edge's 1e-5, so a copy asked for 5e-6 keeps the
+    /// B-spline, its corner where it was.
+    #[test]
+    fn a_plane_off_a_corner_by_more_than_asked_keeps_the_b_spline() {
+        let k = &Kernel::default();
+        let p = |x: f64, z: f64| CPoint::new(x, 0.0, z, NOW);
+        let net = vec![
+            vec![p(0.0, 0.0), p(0.0, 80.0)],
+            vec![p(2.0, 0.0), p(2.0 + 7e-6, 80.0)],
+        ];
+        let nurb = Surface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = BSplineSurface::from_nurb(nurb, false);
+        let is_plane = |c: &crate::surface::surface::Surface| {
+            matches!(c.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+        };
+        assert!(is_plane(&s.copy_and_add_analytics(k).unwrap()));
+        let kept = s.copy_and_add_analytics_within(k, 5e-6).unwrap();
+        assert!(!is_plane(&kept));
+        let far = s.natural_uv_domain().evaluate(1.0, 1.0);
+        let corner = s.evaluate_point(far).unwrap();
+        assert!(kept.evaluate_point(k, far).unwrap().distance(corner) < 1e-12);
+    }
+
+    /// The bound asked for holds on a large face too: the check's scale floor (`1e-9` of the
+    /// points' box) never raises it. The same wall 8000 wide, its far edge 7e-6 longer: the
+    /// floor is 8e-6, under the zone tolerance, so the plain copy is the plane; a copy asked
+    /// for 5e-6 keeps the B-spline, though 7e-6 is under the floor.
+    #[test]
+    fn the_scale_floor_never_raises_the_bound_asked_for() {
+        let k = &Kernel::default();
+        let p = |x: f64, z: f64| CPoint::new(x, 0.0, z, NOW);
+        let net = vec![
+            vec![p(0.0, 0.0), p(0.0, 80.0)],
+            vec![p(8000.0, 0.0), p(8000.0 + 7e-6, 80.0)],
+        ];
+        let nurb = Surface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = BSplineSurface::from_nurb(nurb, false);
+        let is_plane = |c: &crate::surface::surface::Surface| {
+            matches!(c.kind(), crate::surface::surface::SurfaceKind::Plane(_))
+        };
+        assert!(is_plane(&s.copy_and_add_analytics(k).unwrap()));
+        assert!(!is_plane(
+            &s.copy_and_add_analytics_within(k, 5e-6).unwrap()
+        ));
+    }
+
     #[test]
     fn copy_and_add_analytics_preserves_extrusion_geometry() {
         let k = &Kernel::default();
@@ -2655,15 +2750,14 @@ mod tests {
         BSplineSurface::from_nurb(nurb, false)
     }
 
-    /// WR-450 (#387): the analytic copy of the rational half cylinder has SMLib's own
-    /// parameterization, so a face's UV trims no longer fit it. With
-    /// `analytic_copy_keeps_parameterization` the copy keeps the exact surface.
+    /// WR-450 (#387): the recognised analytic of the rational half cylinder has SMLib's
+    /// own parameterization, so a face's UV trims would no longer fit it: the copy keeps
+    /// the exact surface.
     #[test]
     fn rational_half_cylinder_copy_keeps_parameterization() {
-        let mut k = Kernel::default();
+        let k = Kernel::default();
         let s = rational_half_cylinder();
         let domain = s.natural_uv_domain();
-        let off = s.copy_and_add_analytics(&k).unwrap();
         let worst = |k: &Kernel, c: &crate::surface::surface::Surface| {
             let mut worst = 0.0_f64;
             for i in 0..=6 {
@@ -2675,14 +2769,13 @@ mod tests {
             }
             worst
         };
-        assert!(
-            !matches!(off.kind(), crate::surface::surface::SurfaceKind::BSpline(_)),
-            "recognised as analytic"
-        );
-        let off_gap = worst(&k, &off);
-        assert!(off_gap > 1e-3, "default copy is off by {off_gap}");
+        // upstream's copy: the recognised analytic, off the surface at the same parameters
+        let analytic = recognise_analytic(&k, &s)
+            .unwrap()
+            .expect("recognised as analytic");
+        let off_gap = worst(&k, &analytic);
+        assert!(off_gap > 1e-3, "the analytic is off by {off_gap}");
 
-        k.fixes.analytic_copy_keeps_parameterization = true;
         let on = s.copy_and_add_analytics(&k).unwrap();
         assert!(matches!(
             on.kind(),

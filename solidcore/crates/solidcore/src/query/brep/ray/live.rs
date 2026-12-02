@@ -866,6 +866,7 @@ impl<'a> BrepFaceServices<'a> {
             Err(
                 e @ (SolidError::Unported { .. }
                 | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
                 | SolidError::InvalidInput { .. }
                 | SolidError::PortInvariant { .. }
                 | SolidError::PreparationRequired { .. }),
@@ -1155,6 +1156,13 @@ impl SurfaceSolveContext<CurveFaceObject> for CurveFaceServices<'_, '_> {
     }
     fn face_queries(&self) -> Option<&dyn FaceQueries<CurveFaceObject>> {
         Some(self)
+    }
+
+    fn line_operand_interval(&self, curve: CurveFaceObject) -> Option<Extent1d> {
+        match curve {
+            CurveFaceObject::Curve(interval) if interval.is_bounded() => Some(interval),
+            _ => None,
+        }
     }
 }
 

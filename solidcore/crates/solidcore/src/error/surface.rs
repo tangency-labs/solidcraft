@@ -441,6 +441,12 @@ pub enum SurfaceFailure {
     /// The offset surface given has a base that is an offset surface whose own base is an
     /// offset surface: offsets nest one deep at most. [`ErrorKind::InvalidInput`].
     OffsetNestedTooDeep,
+    /// The planar maximum's UV rectangle has non-finite or reversed bounds.
+    /// [`ErrorKind::InvalidInput`].
+    PlanarMaximumDomainInvalid,
+    /// A corner distance in a planar maximum is not finite.
+    /// [`ErrorKind::InvalidInput`].
+    PlanarMaximumDistanceNotFinite,
     /// The solve operation asked for is not one the routine takes (a plane's fast drop
     /// takes minimize, normalize and intersect). [`ErrorKind::InvalidInput`].
     OperationNotTaken,
@@ -729,11 +735,12 @@ pub enum AnalyticCheck {
     /// A meridian at an end of its sweep has no control point off the axis on the side of
     /// the fitted sweep, so the sweep has no start or end direction.
     MeridianOnAxis,
-    /// Moved onto the mean-radius cylinder, its net is not on that cylinder (its end
-    /// circles are turned against each other or off the axis).
+    /// Moved onto the cylinder its rebuild records (or as it is, for radii within
+    /// `EFF_ZERO`), its net is not on that cylinder (its end circles are turned against
+    /// each other or off the axis).
     NetOffCylinder,
-    /// Moved onto the mean-radius cylinder, its net would have a radius not above zero at
-    /// a control point.
+    /// Moved onto the cylinder its rebuild records, its net would have a radius not above
+    /// zero at a control point.
     NetRadiusNotPositive,
     /// Neither direction of its iso curves is a family of coaxial circles in parallel
     /// planes with a planar generator.
@@ -763,9 +770,9 @@ impl core::fmt::Display for AnalyticCheck {
             Self::MeridianOnAxis => {
                 "a meridian at an end of its sweep has no control point off the axis on its side"
             }
-            Self::NetOffCylinder => "its moved net is not on the mean-radius cylinder",
+            Self::NetOffCylinder => "its net is not on the cylinder it rebuilds as",
             Self::NetRadiusNotPositive => {
-                "its net has no positive radius at a control point on the mean-radius cylinder"
+                "its net has no positive radius at a control point on the cylinder it rebuilds as"
             }
             Self::NoCircularDirection => "neither direction's iso curves are coaxial circles",
             Self::RadiiDiffer => "its top and bottom radii differ",
@@ -831,6 +838,8 @@ impl SurfaceFailure {
             | Self::InvalidValue(_)
             | Self::LineDirectionZero
             | Self::NormalsCancel
+            | Self::PlanarMaximumDomainInvalid
+            | Self::PlanarMaximumDistanceNotFinite
             | Self::RecordDoesNotRebuild => SM_ERR_INVALID_INPUT,
             Self::OffSurface(_) | Self::PointOffSurface => SM_ERR_NOT_WITHIN_TOLERANCE,
             Self::OutsideDomain(_) | Self::PointOutsideSweep => SM_ERR_OUTSIDE_OF_DOMAIN,
@@ -886,6 +895,8 @@ impl SurfaceFailure {
             | Self::NodeNotSurfaceNode
             | Self::OffsetNestedTooDeep
             | Self::OperationNotTaken
+            | Self::PlanarMaximumDomainInvalid
+            | Self::PlanarMaximumDistanceNotFinite
             | Self::ParameterOutsideInterval { .. }
             | Self::RadiusNotPositive
             | Self::RecordDoesNotRebuild
@@ -1200,6 +1211,8 @@ impl core::fmt::Display for SurfaceFailure {
             }
             Self::NurbNotMade => f.write_str("the surface's NURB form could not be made"),
             Self::OffsetNestedTooDeep => f.write_str("the base of the offset surface's base is an offset surface"),
+            Self::PlanarMaximumDomainInvalid => f.write_str("invalid planar UV domain"),
+            Self::PlanarMaximumDistanceNotFinite => f.write_str("nonfinite planar distance"),
             Self::OperationNotTaken => {
                 f.write_str("the solve operation is not one the routine takes")
             }
@@ -1259,10 +1272,8 @@ impl core::fmt::Display for SurfaceFailure {
             Self::RevolutionAxisDegenerate => f.write_str("the axis of the surface of revolution has no direction"),
             Self::RotationSenseUndefined => f.write_str("the end rows give no sense to turn about the axis"),
             Self::ScaleNotUniform => f.write_str("an analytic surface takes only a uniform scale"),
-            // The phrase the site reported before it was named, kept word for word: the
-            // wr57 replay tape (`goldens` `wr57_replay`, `heal.heal_data_p3`) hashes this
-            // error's message as the answer at its substituted calls. The bounds stay in
-            // the fields.
+            // The phrase the site reported before it was named, kept word for word. The
+            // bounds stay in the fields.
             Self::SingularBoundaryNotPole { .. } => f.write_str(
                 "a point of the singular boundary is nearer the test point than the point found: the boundary is not a pole",
             ),
@@ -2391,13 +2402,6 @@ mod tests {
                 Builder::Variant("SurfaceFailure", "OutsideDomain"),
                 Builder::Variant("SurfaceFailure", "OffSurface"),
                 Builder::Method("surface_failed", Some(1)),
-                // the WR-57 replay seam's own constructor of a taped answer (feature
-                // `wr57-replay`), which only the goldens call: not a kernel site
-                Builder::Shared(
-                    "solidcore/src/surface/surface/replay",
-                    "surface_failed",
-                    Some(1),
-                ),
                 Builder::Method("surface_missing", Some(1)),
             ],
             wrappers: Wrappers::Phrase,

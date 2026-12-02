@@ -577,7 +577,7 @@ fn point_class_pair(pc: &PointClassification<H>) -> [i64; 2] {
 }
 
 fn rust(i: &Inputs) -> Result<Output, HarnessError> {
-    let k = Kernel::default();
+    let k = crate::runner_kernel();
     // the B-rep: the Rust kernel's own build of the source (no C++ state)
     let (mut b, _) = match own_brep(&i.brep, i.validate_only, i.init_gaps)? {
         Ok(x) => x,
@@ -953,6 +953,7 @@ mod tight_box_certificate {
     use solidcore::query::face::p3 as qf3;
     use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
     use solidcore::topology::{Brep, FaceId};
+    use solidcore::math::det;
 
     /// A piece of the boundary: a pcurve walked forward (`dir` 1) or backward.
     struct Piece {
@@ -1099,7 +1100,7 @@ mod tight_box_certificate {
         let p = [u.mid(), v.mid()];
         let angle = |a: [f64; 2], z: [f64; 2]| {
             let (ax, ay, zx, zy) = (a[0] - p[0], a[1] - p[1], z[0] - p[0], z[1] - p[1]);
-            (ax * zy - ay * zx).atan2(ax * zx + ay * zy)
+            det::atan2(ax * zy - ay * zx, ax * zx + ay * zy)
         };
         let mut total = 0.0;
         for lp in &face.loops {
@@ -1392,7 +1393,7 @@ mod tight_box_certificate {
                     report.push(format!("{unit_id} {name}: no copy"));
                     continue;
                 };
-                let k = Kernel::default();
+                let k = crate::runner_kernel();
                 let faces = solidcore::topology::brep::p1::faces(body, None).expect("faces");
                 for f in faces {
                     let mut b = body.clone_standing_for_self().expect("copy");
@@ -1444,7 +1445,7 @@ mod tight_box_certificate {
                                         ));
                                     }
                                 }
-                                let mut kk = Kernel::default();
+                                let mut kk = crate::runner_kernel();
                                 let mut bb = body.clone_standing_for_self().expect("copy");
                                 let check = solidcore::topology::brep::validation::check_brep(
                                     &mut kk,

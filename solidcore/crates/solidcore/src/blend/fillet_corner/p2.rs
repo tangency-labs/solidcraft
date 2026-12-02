@@ -1117,6 +1117,7 @@ impl FilletCorner {
                         skip_two_pnts_intersection: false,
                         ref_point: None,
                         closed_by_start_direction: false,
+                        heading_side_only: false,
                     },
                 )?;
 
@@ -1973,6 +1974,7 @@ fn soft<T>(r: Result<T>) -> Result<Option<T>> {
                 e,
                 SolidError::Unported { .. }
                     | SolidError::Cancelled { .. }
+                    | SolidError::OutOfFuel { .. }
                     | SolidError::InvalidInput { .. }
                     | SolidError::PortInvariant { .. }
             ) || e.is_not_certified() =>
@@ -2156,6 +2158,7 @@ fn new_rail_x_edgeuse_vertex_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// A G^n section certificate that spent its work budget inside a corner's surface
     /// (`make_{variable,constant}_radius_fillet_with`, the analytic corner) is passed on,
@@ -2225,7 +2228,7 @@ mod tests {
             let a = std::f64::consts::TAU * (i as f64) / (n as f64);
             let v = pseudo
                 .brep_mut()
-                .add_vertex(Point3::new(a.cos(), a.sin(), 0.0))
+                .add_vertex(Point3::new(det::cos(a), det::sin(a), 0.0))
                 .unwrap();
             let mut fv = FilletVertex::new(&k, None);
             fv.set_fillet_vertex_type(FilletVertexType::RailXRail);

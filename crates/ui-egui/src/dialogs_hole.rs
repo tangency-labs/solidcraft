@@ -22,12 +22,22 @@ pub(crate) enum Dim {
     ThreadDepth,
     Diameter,
     TipAngle,
+    /// The far-side seat's sizes (#17908), at the bottom: its depth or angle, then its diameter
+    /// across the face the hole comes out of.
+    FarDepth,
+    FarAngle,
+    FarDiameter,
 }
 
 impl Dim {
-    /// The field's name, as the rows had it (scenarios find `dialog:<name>`).
+    /// The field's name, as the rows had it (scenarios find `dialog:<name>`). `kind` is the
+    /// Hole Type for the near-side sizes, and the Far Side choice for the far ones.
     pub(crate) fn label(self, kind: usize) -> &'static str {
         match self {
+            Dim::FarDiameter if kind == 2 => "ui.hole_far_cs_diameter",
+            Dim::FarDiameter => "ui.hole_far_cb_diameter",
+            Dim::FarDepth => "ui.hole_far_cb_depth",
+            Dim::FarAngle => "ui.hole_far_cs_angle",
             Dim::TopDiameter if kind == 2 => "Countersink Ø",
             Dim::TopDiameter => "Counterbore Ø",
             Dim::CbDepth => "Counterbore depth",
@@ -92,9 +102,7 @@ pub(crate) fn head_counterbore_texts(opts: &HoleOpts) -> Option<(String, String)
 /// standard has no head for the bolt size. None when it does, or without a head of that kind.
 pub(crate) fn head_problem_for(opts: &HoleOpts, kind: usize) -> Option<String> {
     let standard = head_for(opts, kind)?;
-    head_texts(opts, kind)
-        .is_none()
-        .then(|| solidcraft_ui_text::format("hole.no_head", &[("standard", standard), ("size", opts.clearance_size.trim())]))
+    head_texts(opts, kind).is_none().then(|| tr!("hole.no_head", standard = standard, size = opts.clearance_size.trim()))
 }
 
 /// [`head_problem_for`] a counterbore.
@@ -167,10 +175,9 @@ pub(crate) fn clearance_rows(ui: &mut egui::Ui, opts: &mut HoleOpts) -> bool {
     crate::dialogs::form_row(ui, "ui.clearance_diameter", |ui| match clearance_table_diameter(opts) {
         Some(d) => {
             let default = format!("{d} mm");
-            let fit = CLEARANCE_FITS.get(opts.clearance_fit).map_or("", |f| solidcraft_ui_text::tr(f.0));
+            let fit = CLEARANCE_FITS.get(opts.clearance_fit).map_or("", |f| solidcraft_ui_text::tr_by_id(f.0));
             let mm = format!("{d}");
-            let tip =
-                solidcraft_ui_text::format("hole.clearance_tip", &[("size", opts.clearance_size.as_str()), ("fit", fit), ("diameter", mm.as_str())]);
+            let tip = tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit, diameter = mm.as_str());
             let mut text = opts.clearance_diameter.clone().unwrap_or_else(|| default.clone());
             let (submitted, changed) = crate::ui_kit::text_field_tip(ui, &mut text, &default, &tip);
             if changed {
@@ -179,10 +186,18 @@ pub(crate) fn clearance_rows(ui: &mut egui::Ui, opts: &mut HoleOpts) -> bool {
             enter = submitted;
         }
         None => {
-            ui.label(solidcraft_ui_text::tr("thread.select_size"));
+            ui.label(tr!("thread.select_size"));
         }
     });
     enter
+}
+
+/// Whether the Hole window offers a far-side seat (#17908): for a hole that comes out of the part
+/// (Through All, To Object), and for one that already has a seat, such as a hole whose depth ends
+/// on its far face, so an edit keeps that seat. The engine refuses a seat on a hole that doesn't
+/// come out.
+pub(crate) fn far_side_offered(opts: &HoleOpts, to_object: bool) -> bool {
+    opts.all || to_object || opts.far != 0
 }
 
 /// The sizes a hole of type `kind` takes, top to bottom: a depth unless it goes through all or
@@ -206,24 +221,38 @@ pub(crate) fn dims(kind: usize, opts: &HoleOpts, to_object: bool) -> Vec<Dim> {
     if opts.angled && !opts.all {
         v.push(Dim::TipAngle);
     }
+    // The far-side seat, where a hole that comes out of the part comes out (#17908).
+    if far_side_offered(opts, to_object) {
+        match opts.far {
+            1 => v.extend([Dim::FarDepth, Dim::FarDiameter]),
+            2 => v.extend([Dim::FarAngle, Dim::FarDiameter]),
+            _ => {}
+        }
+    }
     v
 }
 
-/// Tapped bores use the engine's catalogued cut-tap drill, including Unified and parallel pipe sizes.
-/// A custom draft with an error must not illustrate its stale, last valid designation.
-pub(crate) fn bore_diameter(diameter: &str, opts: &HoleOpts, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> Option<f64> {
+/// Tapped bores use the thread service's drill for the size, of any series: the size a text
+/// parameter or expression comes to now. A custom size's draft or a Custom series' row with an
+/// error must not illustrate its stale, last valid designation.
+pub(crate) fn bore_diameter(
+    doc: &solidcraft_engine::doc::Document,
+    diameter: &str,
+    opts: &HoleOpts,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) -> Option<f64> {
     if opts.clearance {
         match opts.clearance_diameter.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             Some(d) => eval(d, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0),
             None => clearance_table_diameter(opts),
         }
     } else if opts.tapped {
-        if opts.custom_thread.as_ref().is_some_and(|draft| draft.error.is_some()) {
+        if crate::dialogs_thread::hole_thread_error(opts).is_some() {
             return None;
         }
         match opts.drill.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             Some(drill) => eval(drill, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0),
-            None => solidcraft_engine::doc::parse_tapped_thread(&opts.thread).map(|size| size.tap_drill),
+            None => crate::dialogs_thread::default_drill(&crate::dialogs_thread::evaluated_designation(doc, &opts.thread)),
         }
     } else {
         eval(diameter, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0)
@@ -247,6 +276,11 @@ struct Section {
     /// Half the countersink's and the tip's angles (radians).
     cs_half: f32,
     tip_half: f32,
+    /// The far-side seat (#17908): 0 none, 1 counterbore, 2 countersink; the bore's diameter over
+    /// the seat's, and half the far countersink's angle (radians).
+    far: usize,
+    far_ratio: f32,
+    far_half: f32,
 }
 
 /// A choice in one of the dialog's dropdowns, which [`preview`] applies to a copy of the form.
@@ -263,7 +297,14 @@ pub(crate) enum Choice {
 
 /// A small section of the hole the form would make with `choice` picked, without its sizes:
 /// what a dropdown option shows while hovered, so its name need not be known to pick it.
-pub(crate) fn preview(ui: &mut egui::Ui, form: &Kind, to_object: bool, choice: Choice, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) {
+pub(crate) fn preview(
+    doc: &solidcraft_engine::doc::Document,
+    ui: &mut egui::Ui,
+    form: &Kind,
+    to_object: bool,
+    choice: Choice,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) {
     let mut k = form.clone();
     let mut to_object = to_object;
     let Kind::Hole { kind, opts, .. } = &mut k else { return };
@@ -279,7 +320,7 @@ pub(crate) fn preview(ui: &mut egui::Ui, form: &Kind, to_object: bool, choice: C
         }
         Choice::Angled(on) => opts.angled = on,
     }
-    let Some(s) = section(&k, to_object, eval) else { return };
+    let Some(s) = section(doc, &k, to_object, eval) else { return };
     let t = Tokens::get();
     let (r, _) = ui.allocate_exact_size(vec2(t.form_label_width, t.control_height * 3.5), egui::Sense::hover());
     // `paint` keeps the right of its picture for dimensions; with none, the material fills `r`.
@@ -289,21 +330,31 @@ pub(crate) fn preview(ui: &mut egui::Ui, form: &Kind, to_object: bool, choice: C
 }
 
 /// What the form's hole looks like, for its picture.
-fn section(k: &Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> Option<Section> {
+fn section(doc: &solidcraft_engine::doc::Document, k: &Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> Option<Section> {
     let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = k else { return None };
     let kind = *kind;
     let len = |e: &str| eval(e, ValueKind::Length).filter(|v| v.is_finite() && *v > 0.0);
     let angle = |e: &str, lo: f64, hi: f64, or: f64| eval(e, ValueKind::Angle).filter(|v| v.is_finite()).map_or(or, |v| (v / 2.0).clamp(lo, hi));
     let top = if kind == 2 { cs_diameter.as_str() } else { cb_diameter.as_str() };
-    let bore = bore_diameter(diameter, opts, eval);
+    let bore = bore_diameter(doc, diameter, opts, eval);
     let ratio = match (bore, len(top)) {
         (Some(d), Some(t)) if kind != 0 => (d / t).clamp(0.3, 0.8) as f32,
         _ if kind != 0 => 0.55,
         _ => 1.0,
     };
+    // A far seat is only sent for a hole that comes out of the part; drawn, the hole then runs
+    // through the block to it.
+    let far = if far_side_offered(opts, to_object) { opts.far } else { 0 };
+    let far_ratio = match (bore, len(opts.far_diameter.as_str())) {
+        (Some(d), Some(f)) => (d / f).clamp(0.3, 0.8) as f32,
+        _ => 0.55,
+    };
     let section = Section {
+        far,
+        far_ratio,
+        far_half: angle(opts.far_angle.as_str(), 0.35, 1.3, std::f64::consts::FRAC_PI_4) as f32,
         kind,
-        through: opts.all,
+        through: opts.all || far != 0,
         to_object,
         angled: opts.angled,
         tapped: opts.tapped,
@@ -335,8 +386,14 @@ fn section(k: &Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f
 
 /// The section and its sizes (`ui_kit::figure_rows`): the picture in the label column, the
 /// fields beside it. Returns whether Enter was accepted in a field.
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Kind, to_object: bool, eval: &dyn Fn(&str, ValueKind) -> Option<f64>) -> bool {
-    let Some(section) = section(k, to_object, eval) else { return false };
+pub(crate) fn rows(
+    doc: &solidcraft_engine::doc::Document,
+    ui: &mut egui::Ui,
+    k: &mut Kind,
+    to_object: bool,
+    eval: &dyn Fn(&str, ValueKind) -> Option<f64>,
+) -> bool {
+    let Some(section) = section(doc, k, to_object, eval) else { return false };
     let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = k else { return false };
     let kind = *kind;
     let dims = dims(kind, opts, to_object);
@@ -364,6 +421,16 @@ pub(crate) fn rows(ui: &mut egui::Ui, k: &mut Kind, to_object: bool, eval: &dyn 
     }
     if dims.contains(&Dim::TipAngle) {
         fields.push((Dim::TipAngle.label(kind), &mut opts.tip_angle));
+    }
+    let far = opts.far;
+    if dims.contains(&Dim::FarDepth) {
+        fields.push((Dim::FarDepth.label(far), &mut opts.far_depth));
+    }
+    if dims.contains(&Dim::FarAngle) {
+        fields.push((Dim::FarAngle.label(far), &mut opts.far_angle));
+    }
+    if dims.contains(&Dim::FarDiameter) {
+        fields.push((Dim::FarDiameter.label(far), &mut opts.far_diameter));
     }
     crate::ui_kit::figure_rows(ui, "hole section", &mut fields, |painter, pic, slots| {
         let slots: Vec<(Dim, Rect, bool)> = dims.iter().zip(slots).map(|(d, s): (&Dim, &FigureSlot)| (*d, s.rect, s.hot)).collect();
@@ -444,9 +511,17 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     let cx = pic.left() + pic.width() * 0.40;
     let wide = pic.width() * 0.20;
     let (left, right) = (pic.left() + pic.width() * 0.04, pic.left() + pic.width() * 0.68);
-    let bottom = pic.bottom() - 3.0;
+    // A far seat's diameter is dimensioned under the block, as the near seat's is over it.
+    let bottom = y_of(Dim::FarDiameter).map_or(pic.bottom() - 3.0, |y| y - 14.0).min(pic.bottom() - 3.0);
     let top_r = wide;
     let bore_r = if s.kind == 0 { wide * 0.55 } else { wide * s.ratio };
+    // The far seat (#17908): its rim on the bottom face, and where it meets the bore.
+    let far_r = (bore_r / s.far_ratio.max(0.3)).min(wide * 1.1);
+    let far_step = match s.far {
+        1 => y_of(Dim::FarDepth).map_or(bottom - 16.0, |y| y - 9.0).min(bottom - 12.0),
+        2 => bottom - ((far_r - bore_r) / s.far_half.tan().max(0.2)).clamp(6.0, 28.0),
+        _ => bottom,
+    };
     // Down: the top face, the counterbore's floor or the countersink's end, the bore's bottom.
     let top = y_of(Dim::TopDiameter).map_or(pic.top() + 14.0, |y| y + 14.0);
     let step = match s.kind {
@@ -482,8 +557,15 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     if s.through
         && let Some(last) = half.last_mut()
     {
-        last.1 = bottom + 1.0;
+        last.1 = if s.far == 0 { bottom + 1.0 } else { far_step };
     }
+    match s.far {
+        1 => half.extend([(far_r, far_step), (far_r, bottom + 1.0)]),
+        2 => half.push((far_r, bottom + 1.0)),
+        _ => {}
+    }
+    // Where the bore ends at the bottom: the block's face, or the far seat's floor or cone.
+    let bore_end = if s.through { far_step } else { shoulder };
     let clear = t.dialog_body;
     for w in half.windows(2) {
         let &[(a, ya), (b, yb)] = w else { continue };
@@ -497,7 +579,7 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     }
     // A tapped hole's thread: thin lines at the thread's major diameter, in the material.
     let thread_start = step + 2.0;
-    let thread_end = thread_start + ((if s.through { bottom } else { shoulder - 3.0 }) - thread_start).max(0.0) * s.thread_fraction;
+    let thread_end = thread_start + ((if s.through { bore_end } else { shoulder - 3.0 }) - thread_start).max(0.0) * s.thread_fraction;
     if s.tapped {
         let r = bore_r * 1.22;
         for x in [cx - r, cx + r] {
@@ -523,8 +605,9 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     p.add(Shape::line(wall(-1.0), edge));
     p.add(Shape::line(wall(1.0), edge));
     if s.through {
-        p.line_segment([pos2(left, bottom), pos2(cx - bore_r, bottom)], edge);
-        p.line_segment([pos2(cx + bore_r, bottom), pos2(right, bottom)], edge);
+        let exit = half.last().map_or(bore_r, |x| x.0);
+        p.line_segment([pos2(left, bottom), pos2(cx - exit, bottom)], edge);
+        p.line_segment([pos2(cx + exit, bottom), pos2(right, bottom)], edge);
     } else {
         p.line_segment([pos2(left, bottom), pos2(right, bottom)], edge);
         if s.angled {
@@ -587,7 +670,7 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
     }
     if let Some(y) = y_of(Dim::Diameter) {
         let lo = if s.kind == 0 { top + 3.0 } else { step + 3.0 };
-        let hi = if s.through { bottom - 3.0 } else { shoulder - 3.0 };
+        let hi = bore_end - 3.0;
         let y = if hi > lo { y.clamp(lo, hi) } else { (lo + hi) / 2.0 };
         let (a, b) = (pos2(cx - bore_r, y), pos2(cx + bore_r, y));
         dimension(p, a, b, ink(Dim::Diameter));
@@ -599,6 +682,31 @@ fn paint(p: &egui::Painter, pic: Rect, s: &Section, slots: &[(Dim, Rect, bool)])
         let up = -std::f32::consts::FRAC_PI_2;
         angle_arc(p, apex, r, up - s.tip_half, up + s.tip_half, ink(Dim::TipAngle));
         leader(Dim::TipAngle, apex + vec2((up + s.tip_half).cos(), (up + s.tip_half).sin()) * r);
+    }
+    // The far seat's sizes (#17908), mirroring the near seat's: its depth right of the material,
+    // its angle between the cone's sides, its diameter under the block.
+    if let Some(y) = y_of(Dim::FarDepth) {
+        p.line_segment([pos2(cx + far_r, far_step), pos2(x + 3.0, far_step)], thin(Dim::FarDepth));
+        p.line_segment([pos2(right, bottom), pos2(x + 3.0, bottom)], thin(Dim::FarDepth));
+        dimension(p, pos2(x, far_step), pos2(x, bottom), ink(Dim::FarDepth));
+        leader(Dim::FarDepth, pos2(x, y.clamp(far_step + 2.0, bottom - 2.0)));
+    }
+    if let Some(y) = y_of(Dim::FarAngle) {
+        // About the point where the far countersink's sides meet, opening down.
+        let k = s.far_half.tan().max(0.2);
+        let meet = pos2(cx, bottom - far_r / k);
+        let r = (bottom - meet.y) * 0.7;
+        let down = std::f32::consts::FRAC_PI_2;
+        let mid = angle_arc(p, meet, r, down - s.far_half, down + s.far_half, ink(Dim::FarAngle));
+        let end = meet + vec2((down - s.far_half).cos(), (down - s.far_half).sin()) * r;
+        leader(Dim::FarAngle, if (end.y - y).abs() < (mid.y - y).abs() { end } else { mid });
+    }
+    if let Some(y) = y_of(Dim::FarDiameter) {
+        let (a, b) = (pos2(cx - far_r, y), pos2(cx + far_r, y));
+        p.line_segment([pos2(a.x, bottom + 2.0), pos2(a.x, y + 3.0)], thin(Dim::FarDiameter));
+        p.line_segment([pos2(b.x, bottom + 2.0), pos2(b.x, y + 3.0)], thin(Dim::FarDiameter));
+        dimension(p, a, b, ink(Dim::FarDiameter));
+        leader(Dim::FarDiameter, b);
     }
 }
 
@@ -624,6 +732,9 @@ mod tests {
                         ratio: 0.5,
                         cs_half: std::f32::consts::FRAC_PI_4,
                         tip_half: 1.03,
+                        far: 0,
+                        far_ratio: 0.55,
+                        far_half: std::f32::consts::FRAC_PI_4,
                     };
                     let slots = [
                         (Dim::TopDiameter, 25.0),
@@ -662,17 +773,22 @@ mod tests {
     fn tapped_section_uses_the_current_nominal_size_and_pitch() {
         let mut opts = HoleOpts { tapped: true, thread: "M8".into(), ..HoleOpts::default() };
         let stale_diameter = |_: &str, _: ValueKind| Some(4.0);
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(6.8));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(6.8));
         opts.thread = "M8x1.2".into();
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(6.8));
-        for (designation, drill) in [("G 1/4", 11.75), ("Rp 1/4", 11.4), ("1/4-20 UNC", 5.1054)] {
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(6.8));
+        // ISO 2306:1972 drills G 1/4 at 11.8 mm (table 5) and Rp 1/4 at 11.5 mm (table 6).
+        for (designation, drill) in [("G 1/4", 11.8), ("Rp 1/4", 11.5), ("1/4-20 UNC", 5.1054)] {
             opts.thread = designation.into();
-            assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(drill), "{designation}");
+            assert_eq!(
+                bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter),
+                Some(drill),
+                "{designation}"
+            );
         }
         opts.thread = "invalid".into();
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), None);
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), None);
         opts.tapped = false;
-        assert_eq!(bore_diameter("4 mm", &opts, &stale_diameter), Some(4.0));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "4 mm", &opts, &stale_diameter), Some(4.0));
     }
 
     /// A clearance counterbore's head fills the counterbore with the command's own numbers, and
@@ -687,10 +803,10 @@ mod tests {
         assert_eq!(head_counterbore_texts(&opts), Some(("8 mm".to_string(), "4.5 mm".to_string())));
         assert_eq!(head_problem(&opts), None);
         opts.head = 2;
-        opts.clearance_size = "M2".into();
+        opts.clearance_size = "M14".into();
         assert_eq!(head_counterbore_texts(&opts), None);
         let problem = head_problem(&opts).unwrap_or_default();
-        assert!(problem.contains("ISO 7380-1") && problem.contains("M2"), "{problem}");
+        assert!(problem.contains("ISO 7380-1") && problem.contains("M14"), "{problem}");
     }
 
     /// #17728: a countersunk head fills a countersink (Ø and 90°), and each Hole Type sees only
@@ -702,33 +818,52 @@ mod tests {
         let mut opts = HoleOpts { clearance: true, clearance_size: "M6".into(), head: countersunk, ..HoleOpts::default() };
         assert_eq!(head_texts(&opts, 2), Some(("14.44 mm".to_string(), "90 deg".to_string())));
         assert_eq!((head_counterbore_texts(&opts), head_problem(&opts)), (None, None), "not a counterbore's head");
-        opts.clearance_size = "M2".into();
+        opts.clearance_size = "M1.6".into();
         assert_eq!(head_texts(&opts, 2), None);
         let problem = head_problem_for(&opts, 2).unwrap_or_default();
-        assert!(problem.contains("ISO 10642") && problem.contains("M2"), "{problem}");
+        assert!(problem.contains("ISO 10642") && problem.contains("M1.6"), "{problem}");
         opts.head = 1;
         assert_eq!((head_texts(&opts, 2), head_problem_for(&opts, 2)), (None, None), "a socket head gives a countersink nothing");
+    }
+
+    #[test]
+    fn new_clearance_counterbore_follows_the_bolt_size() {
+        crate::i18n::install();
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let mut form = crate::dialogs::Dialog::for_command(&app, "solid.hole").unwrap().kind;
+        let ctx = crate::fonts::test_context();
+        let mut counterbore_for = |size: &str| {
+            let Kind::Hole { kind, opts, cb_diameter, cb_depth, .. } = &mut form else { panic!("expected Hole") };
+            *kind = 1;
+            opts.clearance = true;
+            opts.clearance_size = size.into();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| head_row(ui, opts, *kind, cb_diameter, cb_depth));
+            output.textures_delta.clear();
+            (cb_diameter.clone(), cb_depth.clone())
+        };
+        assert_eq!(counterbore_for("M3"), ("6.5 mm".to_string(), "3.5 mm".to_string()));
+        assert_eq!(counterbore_for("M5"), ("9.5 mm".to_string(), "5.5 mm".to_string()));
     }
 
     #[test]
     fn clearance_section_uses_the_table_or_the_typed_diameter() {
         let mut opts = HoleOpts { clearance: true, clearance_size: "M4".into(), ..HoleOpts::default() };
         let stale_diameter = |_: &str, _: ValueKind| Some(9.0);
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(4.5), "M4 normal fit");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(4.5), "M4 normal fit");
         opts.clearance_fit = 0;
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(4.3), "M4 close fit");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(4.3), "M4 close fit");
         opts.clearance_fit = 2;
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(4.8), "M4 loose fit");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(4.8), "M4 loose fit");
         opts.clearance_size = "M64".into();
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(74.0));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(74.0));
         opts.clearance_size = "M7".into();
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), None, "no M7 in ISO 273");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), None, "no M7 in ISO 273");
         opts.clearance_size = "M4".into();
         opts.clearance_diameter = Some("4.6 mm".into());
         let typed = |e: &str, _: ValueKind| if e == "4.6 mm" { Some(4.6) } else { None };
-        assert_eq!(bore_diameter("9 mm", &opts, &typed), Some(4.6), "a typed diameter wins");
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &typed), Some(4.6), "a typed diameter wins");
         opts.clearance = false;
-        assert_eq!(bore_diameter("9 mm", &opts, &stale_diameter), Some(9.0));
+        assert_eq!(bore_diameter(&solidcraft_engine::doc::Document::new("preview"), "9 mm", &opts, &stale_diameter), Some(9.0));
     }
 
     #[test]
@@ -758,7 +893,7 @@ mod tests {
             let mut size = egui::Vec2::ZERO;
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 let before = ui.min_rect();
-                preview(ui, &form, false, choice, &|_, _| Some(10.0));
+                preview(&solidcraft_engine::doc::Document::new("preview"), ui, &form, false, choice, &|_, _| Some(10.0));
                 size = ui.min_rect().size() - before.size();
             });
             // egui hands back a texture delta this test never uploads; epaint panics when one is
@@ -798,7 +933,9 @@ mod tests {
                     egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width + 20.0, 700.0))), ..Default::default() },
                     |ui| {
                         ui.set_width(width);
-                        crate::ui_kit::scope(ui, |ui| rows(ui, &mut kind, false, &|_, _| Some(10.0)));
+                        crate::ui_kit::scope(ui, |ui| {
+                            rows(&solidcraft_engine::doc::Document::new("preview"), ui, &mut kind, false, &|_, _| Some(10.0))
+                        });
                     },
                 );
                 output.textures_delta.clear();

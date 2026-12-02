@@ -223,23 +223,45 @@ const LOOP_AREA_MEMO_WORDS: usize = 1 << 20;
 /// made from it meet the same loops again; each is certified once. Only a certificate that
 /// finished is kept (a cancelled one is not). [`Kernel::memoize_curve_caches`] turns it
 /// off, with the curve cache memo.
+///
+/// Since a sign is a function of the loop's bits alone, kernels may share one memo
+/// ([`crate::kernel::SharedMemos`], [`LoopAreaMemo::shared`]): a loop one kernel certified
+/// is then answered on every kernel holding it, with the same certificate.
 #[derive(Debug, Default)]
-pub struct LoopAreaMemo {
+pub struct LoopAreaMemo(std::sync::Arc<std::sync::Mutex<LoopAreaSigns>>);
+
+/// The signs a [`LoopAreaMemo`] keeps, by loop.
+#[derive(Debug, Default)]
+struct LoopAreaSigns {
     signs: std::collections::HashMap<Vec<u64>, LoopAreaSign>,
     words: usize,
 }
 
 impl LoopAreaMemo {
+    /// The signs, locked; a panic elsewhere while they were held left only whole entries
+    /// (each insert is one), so they are read on.
+    fn lock(&self) -> std::sync::MutexGuard<'_, LoopAreaSigns> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The loops the memo keeps.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.signs.len()
+        self.lock().signs.len()
     }
 
     /// Whether it keeps none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.signs.is_empty()
+        self.lock().signs.is_empty()
+    }
+
+    /// A memo holding the same signs as this one: what either certifies, both answer.
+    #[must_use]
+    pub fn shared(&self) -> LoopAreaMemo {
+        LoopAreaMemo(std::sync::Arc::clone(&self.0))
     }
 }
 
@@ -273,11 +295,12 @@ pub fn loop_area_sign(k: &Kernel, curves: &[(&NurbsCurve, bool)]) -> Result<Loop
         return certify(k, curves);
     }
     let key = memo_key(curves);
-    if let Some(&hit) = k.loop_area_memo.borrow().signs.get(&key) {
+    if let Some(&hit) = k.loop_area_memo.borrow().lock().signs.get(&key) {
         return Ok(hit);
     }
     let sign = certify(k, curves)?;
-    let mut memo = k.loop_area_memo.borrow_mut();
+    let shared = k.loop_area_memo.borrow();
+    let mut memo = shared.lock();
     if memo.words + key.len() > LOOP_AREA_MEMO_WORDS {
         memo.signs.clear();
         memo.words = 0;
@@ -740,5 +763,43 @@ mod tests {
             loop_area_sign(&on, &loops[2]).unwrap(),
             LoopAreaSign::Undecided(_)
         ));
+    }
+
+    /// A kernel sharing another's memos (`Kernel::share_memos`) answers a loop the other
+    /// certified with the other's certificate, to the bit, and adds no entry; a kernel of its
+    /// own keeps nothing of it.
+    #[test]
+    fn a_loop_area_another_kernel_certified_is_the_certificate() {
+        let (r, t) = (1e4, 1e-3);
+        let outer = quarter_arc(0.0, 0.0, r + t);
+        let inner = quarter_arc(0.0, 0.0, r);
+        let bottom = segment([r, 0.0], [r + t, 0.0]);
+        let left = segment([0.0, r + t], [0.0, r]);
+        let lp = vec![
+            (&bottom, true),
+            (&outer, true),
+            (&left, true),
+            (&inner, false),
+        ];
+        let off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let first = Kernel::default();
+        let mut second = Kernel::default();
+        second.share_memos(&first.shared_memos());
+        let fresh = format!("{:?}", loop_area_sign(&off, &lp).unwrap());
+        assert_eq!(format!("{:?}", loop_area_sign(&first, &lp).unwrap()), fresh);
+        assert_eq!(
+            second.loop_area_memo.borrow().len(),
+            1,
+            "the first kernel's entry"
+        );
+        assert_eq!(
+            format!("{:?}", loop_area_sign(&second, &lp).unwrap()),
+            fresh
+        );
+        assert_eq!(first.loop_area_memo.borrow().len(), 1, "a hit adds nothing");
+        assert!(Kernel::default().loop_area_memo.borrow().is_empty());
     }
 }

@@ -37,6 +37,7 @@ use crate::eval::normal_section::normal_section;
 use crate::eval::{Partials, MAX_PARTIAL_ORDER};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side as Span;
@@ -61,6 +62,10 @@ pub struct ContinuityAt {
     pub gap: f64,
     /// G1: the angle between the faces' unit normals in their uses' senses, radians.
     pub normal_angle: f64,
+    /// Signed normal-section curvatures across the edge, in 1/mm, for faces
+    /// a and b respectively. Each is in the sense of its own face use.
+    /// Unlike the jumps, the second curvature is not flipped for opposed normals.
+    pub curvatures: [f64; 2],
     /// G2 to G4: the jumps across the edge of the normal sections' curvature (1/mm), of its
     /// arc-length derivative (1/mm²) and of that derivative's (1/mm³).
     pub jumps: [f64; 3],
@@ -440,13 +445,14 @@ pub fn continuity_on_surfaces(
         *j = (x - flip * y).abs();
     }
     // clamp: constant bounds, the lower below the upper (cannot panic)
-    let normal_angle = a.normal.dot(bb.normal).clamp(-1.0, 1.0).acos();
+    let normal_angle = det::acos(a.normal.dot(bb.normal).clamp(-1.0, 1.0));
     Ok(Some(ContinuityAt {
         point,
         feet: [a.foot, bb.foot],
         uv: [a.uv, bb.uv],
         gap: a.foot.distance(bb.foot),
         normal_angle,
+        curvatures: [ja[0], jb[0]],
         jumps,
     }))
 }

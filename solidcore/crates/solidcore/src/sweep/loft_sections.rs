@@ -13,6 +13,8 @@
 //! | [`MatchedSection`]         | (none; SolidCraft's `NumberedLoop` after matching) |
 //! | `correspond` (private)     | (none; SolidCraft's `loft_pairing::correspond`) |
 //! | `circle_breaks` (private)  | (none; SolidCraft's `numbered::circle_breaks`) |
+//! | [`match_loft_section_runs`] | (none) |
+//! | [`runs`]                   | (none) |
 //!
 //! **Winding.** Each section winds the way the section before it does about the normal they
 //! share (its plane's normal, turned over where it faces back from the one before, as
@@ -41,17 +43,29 @@
 //! with the most segments when every section is a circle) and started where its vertices line up
 //! best with that section's.
 //!
+//! **Runs of one curve.** A loft's result depends on the curves as they were drawn, not on how a
+//! curve is stored: the segments of one drawn curve (a spline's spans) are one curve for the
+//! loft. [`match_loft_section_runs`] takes which segments come from one drawn curve, keeps the
+//! vertices inside such a run out of the pairing (they pair with nothing; where they land on
+//! another section only keeps the segments one for one, spread evenly), starts the pairing at the
+//! first section with a feature, starts a section that is one smooth run at its point nearest the
+//! start of the section it is paired with, and gives the runs to [`runs`], which joins each into
+//! one curve at the speed its pieces meet with.
+//!
 //! Deviations: the divide and conquer over the starts recurses at most [`MAX_DEPTH`] (64) deep,
 //! well above the log2 of any grid within [`MAX_CELLS`] (about 22).
 
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::nonminimal_bool)]
 
+use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{sweep::SweepFailure, Result, SolidError};
-use crate::math::{Point2, Vec2, Vec3};
+use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
 use crate::prism::profile::{casteljau, Seg2, H2};
+
+pub mod runs;
 
 /// The weight of the tangent terms against the distance between the points.
 const TURN: f64 = 1.0;
@@ -85,6 +99,12 @@ const MIN_SWEEP: f64 = 1e-9;
 /// The least step between two cuts of one segment, and between a cut and the segment's ends,
 /// when lone vertices land on the same point of it.
 const CUT_GAP: f64 = 1e-9;
+/// A first derivative is one across a joint where its two sides differ by no more than this
+/// fraction of the longer one ([`runs`]). It is the measure the drop's knot-line rule
+/// reads a surface as `C1` by ([`EFF_ZERO_SQRT`], the `JUMP` of
+/// `intersect::surface_drop_lib::knot_lines`): below it a curve's trim turns no corner on the
+/// line.
+const ONE_DERIVATIVE: f64 = EFF_ZERO_SQRT;
 
 /// How far a point of a section may move in space for its plane's axes being off (not quite
 /// perpendicular or not quite of unit length): the kernel's zone tolerance, as [`MIN_EDGE`]. A
@@ -122,6 +142,14 @@ pub struct LoftSection {
     pub segs: Vec<Seg2>,
 }
 
+/// Whether the last segment closes an already ordered chain at its first segment,
+/// in sketch coordinates. This does not check the interior joins.
+#[must_use]
+pub fn section_ends_meet(first: &Seg2, last: &Seg2, tol: f64) -> bool {
+    let gap = last.end() - first.start();
+    det::hypot(gap.x, gap.y) <= tol
+}
+
 /// A section as the walls are built through it: its segments, and for each the segments of the
 /// section as given ([`LoftSection::segs`] indices) it runs over.
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +158,10 @@ pub struct MatchedSection {
     pub segs: Vec<Seg2>,
     /// For each segment, the given segments it runs over (increasing).
     pub from: Vec<Vec<usize>>,
+    /// For each segment, whether it goes on the run of one curve of the segment before it
+    /// ([`match_loft_section_runs`]): the same in every section, never at 0. All `false` from
+    /// [`match_loft_sections`].
+    pub joins: Vec<bool>,
 }
 
 fn invariant(reason: &'static str) -> SolidError {
@@ -184,11 +216,11 @@ fn unit(a: Vec2) -> Option<Vec2> {
 }
 
 fn from_angle(t: f64) -> Vec2 {
-    Vec2::new(t.cos(), t.sin())
+    Vec2::new(det::cos(t), det::sin(t))
 }
 
 fn angle(a: Vec2) -> f64 {
-    a.y.atan2(a.x)
+    det::atan2(a.y, a.x)
 }
 
 fn perp(a: Vec2) -> Vec2 {
@@ -473,14 +505,14 @@ fn split_at(s: &Seg2, t: f64) -> Option<(Seg2, Seg2)> {
 }
 
 /// A loop's signed area (counter-clockwise positive).
-fn signed_area(segs: &[Seg2]) -> f64 {
+pub(super) fn signed_area(segs: &[Seg2]) -> f64 {
     segs.iter()
         .map(|s| s.area_term().map_or(f64::NAN, |(a, _)| a))
         .sum()
 }
 
 /// A loop's centroid by area; with no area, the mean of its vertices.
-fn centroid(segs: &[Seg2]) -> Point2 {
+pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
     let area = signed_area(segs);
     let (mut sx, mut sy) = (0.0, 0.0);
     for s in segs {
@@ -539,18 +571,30 @@ fn is_circle(segs: &[Seg2]) -> bool {
         })
 }
 
-/// A loop as the matching carries it: its segments and the given segments each runs over.
+/// A loop as the matching carries it: its segments, the given segments each runs over, and
+/// whether the vertex each starts at is a feature the other sections' vertices pair with
+/// (`hard`; see "Runs of one curve" in the module notes). A missing entry is hard.
 #[derive(Clone, Debug)]
 struct Traced {
     segs: Vec<Seg2>,
     from: Vec<Vec<usize>>,
+    hard: Vec<bool>,
 }
 
 impl Traced {
+    /// Whether vertex `i` is hard (a missing entry is).
+    fn is_hard(&self, i: usize) -> bool {
+        self.hard.get(i).copied().unwrap_or(true)
+    }
+
     fn reversed(&self) -> Traced {
+        let n = self.segs.len();
         Traced {
             segs: self.segs.iter().rev().map(Seg2::reversed).collect(),
             from: self.from.iter().rev().cloned().collect(),
+            // Segment j of the reversed loop starts where segment n - 1 - j ended: at the start of
+            // segment n - j.
+            hard: (0..n).map(|j| self.is_hard(wrap(n - j, n))).collect(),
         }
     }
 
@@ -572,18 +616,23 @@ impl Traced {
         if k < self.segs.len() && self.from.len() == self.segs.len() {
             self.segs = rotated(&self.segs, k);
             self.from = rotated(&self.from, k);
+            let hard: Vec<bool> = (0..self.segs.len()).map(|i| self.is_hard(i)).collect();
+            self.hard = rotated(&hard, k);
         }
     }
 
     /// Each segment `i` split at the parameters `cuts[i]` (increasing, inside (0, 1)), every
-    /// piece over what its segment ran over.
-    fn cut(&self, cuts: &[Vec<f64>]) -> Option<Traced> {
+    /// piece over what its segment ran over; the vertex of cut `j` of segment `i` hard as
+    /// `hard[i][j]` says (a missing entry is hard).
+    fn cut(&self, cuts: &[Vec<f64>], hard: &[Vec<bool>]) -> Option<Traced> {
         let mut out = Traced {
             segs: Vec::new(),
             from: Vec::new(),
+            hard: Vec::new(),
         };
         for (i, s) in self.segs.iter().enumerate() {
             let from = self.from.get(i)?;
+            out.hard.push(self.is_hard(i));
             let (mut rest, mut done) = (*s, 0.0);
             // A conic's remaining piece as homogeneous control points: `conic` scales a piece's
             // end weights to one, which changes its parameter other than linearly, so the next
@@ -592,7 +641,12 @@ impl Traced {
                 Seg2::Conic { .. } => Some(span(s)?),
                 _ => None,
             };
-            for &t in cuts.get(i).map_or(&[][..], Vec::as_slice) {
+            for (j, &t) in cuts
+                .get(i)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .enumerate()
+            {
                 if !(t > done && t < 1.0) {
                     return None;
                 }
@@ -609,6 +663,8 @@ impl Traced {
                 };
                 out.segs.push(piece);
                 out.from.push(from.clone());
+                out.hard
+                    .push(hard.get(i).and_then(|h| h.get(j)).copied().unwrap_or(true));
                 rest = after;
                 done = t;
             }
@@ -636,17 +692,30 @@ impl Traced {
         let mut out = Traced {
             segs: Vec::new(),
             from: Vec::new(),
+            hard: Vec::new(),
         };
+        // A dropped segment's vertex is the next kept one's: hard where either is.
+        let mut pending = false;
         for step in 0..n {
             let i = wrap(first + step, n);
             let from = self.from.get(i)?;
             if keep.get(i).copied().unwrap_or(false) {
                 out.segs.push(*self.segs.get(i)?);
                 out.from.push(from.clone());
-            } else if let Some(last) = out.from.last_mut() {
-                last.extend(from.iter().copied());
-                last.sort_unstable();
-                last.dedup();
+                out.hard.push(self.is_hard(i) || pending);
+                pending = false;
+            } else {
+                pending |= self.is_hard(i);
+                if let Some(last) = out.from.last_mut() {
+                    last.extend(from.iter().copied());
+                    last.sort_unstable();
+                    last.dedup();
+                }
+            }
+        }
+        if pending {
+            if let Some(h) = out.hard.first_mut() {
+                *h = true;
             }
         }
         // The segments of no length before the first kept one came round last, onto the piece
@@ -712,6 +781,9 @@ impl Frame {
 struct Correspondence {
     a_cuts: Vec<Vec<f64>>,
     b_cuts: Vec<Vec<f64>>,
+    /// Whether each cut's vertex is hard: as the vertex of the other loop that lands there.
+    a_hard: Vec<Vec<bool>>,
+    b_hard: Vec<Vec<bool>>,
     b_start: usize,
 }
 
@@ -719,6 +791,8 @@ struct Correspondence {
 /// shared frame.
 struct Side<'a> {
     segs: &'a [Seg2],
+    /// Whether each vertex is hard: only hard vertices pair.
+    hard: &'a [bool],
     frame: Frame,
     at: Vec<Vec2>,
     /// The unit tangent arriving at each vertex, and leaving it.
@@ -730,7 +804,7 @@ struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    fn new(segs: &'a [Seg2], frame: Frame) -> Result<Side<'a>> {
+    fn new(segs: &'a [Seg2], hard: &'a [bool], frame: Frame) -> Result<Side<'a>> {
         let n = segs.len();
         let at: Vec<Vec2> = segs.iter().map(|s| frame.point(s.start())).collect();
         let after: Vec<Vec2> = segs.iter().map(|s| frame.dir(tangent(s, 0.0))).collect();
@@ -764,6 +838,7 @@ impl<'a> Side<'a> {
             .collect();
         Ok(Side {
             segs,
+            hard,
             frame,
             at,
             before,
@@ -910,6 +985,11 @@ impl Grid<'_> {
     fn pair(&self, i: usize, j: usize) -> f64 {
         let g = |v: &Vec<Vec2>, k: usize| v.get(k).copied().unwrap_or(Vec2::ZERO);
         let (a, b) = (&self.a, &self.b);
+        // A vertex inside a run of one curve is no feature: it pairs with nothing.
+        let hard = |s: &Side, k: usize| s.hard.get(k).copied().unwrap_or(true);
+        if !(hard(a, i) && hard(b, j)) {
+            return f64::INFINITY;
+        }
         dist(g(&a.at, i), g(&b.at, j))
             + TURN
                 * 0.5
@@ -1178,7 +1258,11 @@ fn corner_pairs(g: &Grid) -> Vec<(usize, usize)> {
             .collect()
     };
     let (pa, pb) = (chords(&g.a, &ca), chords(&g.b, &cb));
-    let (Ok(a), Ok(b)) = (Side::new(&pa, g.a.frame), Side::new(&pb, g.b.frame)) else {
+    // Corners turn sharply: none is inside a run of one curve.
+    let (Ok(a), Ok(b)) = (
+        Side::new(&pa, &[], g.a.frame),
+        Side::new(&pb, &[], g.b.frame),
+    ) else {
         return Vec::new();
     };
     let small = Grid { a, b };
@@ -1382,10 +1466,14 @@ enum Place {
 /// counter-clockwise in the shared frame. Between two pairs, the lone vertices of each loop land
 /// on the other at the same share of the length between the pairs; with no pair at all, each
 /// lands on the nearest point of the segment its walk puts it on.
-fn correspond(a: &[Seg2], fa: Frame, b: &[Seg2], fb: Frame) -> Result<Correspondence> {
+fn correspond(a: &Traced, fa: Frame, b: &Traced, fb: Frame) -> Result<Correspondence> {
+    let (ha, hb): (Vec<bool>, Vec<bool>) = (
+        (0..a.segs.len()).map(|i| a.is_hard(i)).collect(),
+        (0..b.segs.len()).map(|i| b.is_hard(i)).collect(),
+    );
     let g = Grid {
-        a: Side::new(a, fa)?,
-        b: Side::new(b, fb)?,
+        a: Side::new(&a.segs, &ha, fa)?,
+        b: Side::new(&b.segs, &hb, fb)?,
     };
     let (m, n) = (g.a.count(), g.b.count());
     let w = if (m + 1).saturating_mul(n + 1) > MAX_CELLS {
@@ -1450,22 +1538,40 @@ fn correspond(a: &[Seg2], fa: Frame, b: &[Seg2], fb: Frame) -> Result<Correspond
             }
         });
     }
-    let mut a_cuts = vec![Vec::new(); m];
-    let mut b_cuts = vec![Vec::new(); n];
+    // Each cut with whether its vertex is hard: as the vertex that lands there.
+    let mut a_marked: Vec<Vec<(f64, bool)>> = vec![Vec::new(); m];
+    let mut b_marked: Vec<Vec<(f64, bool)>> = vec![Vec::new(); n];
     for (pa, pb) in &events {
-        if let Place::On(e, t) = *pa {
-            a_cuts.get_mut(e).ok_or_else(unpaired)?.push(t);
+        if let (Place::On(e, t), Place::Vertex(j)) = (*pa, *pb) {
+            a_marked
+                .get_mut(e)
+                .ok_or_else(unpaired)?
+                .push((t, hb.get(j).copied().unwrap_or(true)));
         }
-        if let Place::On(e, t) = *pb {
-            b_cuts.get_mut(e).ok_or_else(unpaired)?.push(t);
+        if let (Place::Vertex(i), Place::On(e, t)) = (*pa, *pb) {
+            b_marked
+                .get_mut(e)
+                .ok_or_else(unpaired)?
+                .push((t, ha.get(i).copied().unwrap_or(true)));
         }
     }
-    for c in a_cuts.iter_mut().chain(b_cuts.iter_mut()) {
-        c.sort_by(f64::total_cmp);
-        if !valid_cuts(c) {
-            return Err(unpaired());
+    let split = |marked: Vec<Vec<(f64, bool)>>| -> Result<CutsAndHard> {
+        let mut cuts = Vec::new();
+        let mut hard = Vec::new();
+        for mut c in marked {
+            c.sort_by(|x, y| x.0.total_cmp(&y.0));
+            spread_soft(&mut c);
+            let ts: Vec<f64> = c.iter().map(|x| x.0).collect();
+            if !valid_cuts(&ts) {
+                return Err(unpaired());
+            }
+            cuts.push(ts);
+            hard.push(c.iter().map(|x| x.1).collect());
         }
-    }
+        Ok((cuts, hard))
+    };
+    let (a_cuts, a_hard) = split(a_marked)?;
+    let (b_cuts, b_hard) = split(b_marked)?;
     // Where the event at `a`'s vertex 0 is on `b`, once `b` is cut.
     let before = |e: usize| e + b_cuts.iter().take(e).map(Vec::len).sum::<usize>();
     let b_start = match events.first().map(|(_, pb)| *pb).ok_or_else(unpaired)? {
@@ -1484,9 +1590,41 @@ fn correspond(a: &[Seg2], fa: Frame, b: &[Seg2], fb: Frame) -> Result<Correspond
     Ok(Correspondence {
         a_cuts,
         b_cuts,
+        a_hard,
+        b_hard,
         b_start,
     })
 }
+
+/// The cuts of one segment (increasing, each with whether its vertex is hard) with each run of
+/// soft ones moved to even parameters between the hard cuts (or the segment's ends) either side
+/// of it, in their order. A soft vertex lands only to keep the loops' segments one for one: it
+/// pairs with nothing and the run it is in is lofted as one curve, so where it cuts is free, and
+/// evenly apart it makes no piece of next to no length (whose speed the run's join could not
+/// read to rounding).
+fn spread_soft(cuts: &mut [(f64, bool)]) {
+    let mut i = 0;
+    while i < cuts.len() {
+        if cuts.get(i).is_none_or(|c| c.1) {
+            i += 1;
+            continue;
+        }
+        let j = i + cuts.iter().skip(i).take_while(|c| !c.1).count();
+        let lo = i
+            .checked_sub(1)
+            .and_then(|k| cuts.get(k))
+            .map_or(0.0, |c| c.0);
+        let hi = cuts.get(j).map_or(1.0, |c| c.0);
+        let k = (j - i) as f64;
+        for (q, c) in cuts.iter_mut().take(j).skip(i).enumerate() {
+            c.0 = lo + (hi - lo) * (q as f64 + 1.0) / (k + 1.0);
+        }
+        i = j;
+    }
+}
+
+/// Each segment's cuts, and whether each cut's vertex is hard.
+type CutsAndHard = (Vec<Vec<f64>>, Vec<Vec<bool>>);
 
 /// Whether `ts` are strictly increasing, inside (0, 1).
 fn valid_cuts(ts: &[f64]) -> bool {
@@ -1851,7 +1989,11 @@ fn circle_resampled(
                 .collect()
         })
         .collect();
-    Some(Traced { segs, from })
+    Some(Traced {
+        segs,
+        from,
+        hard: Vec::new(),
+    })
 }
 
 // --- Matching ------------------------------------------------------------------------------
@@ -1967,6 +2109,30 @@ pub fn match_loft_sections(
     sections: &[LoftSection],
     max_segments: usize,
 ) -> Result<Vec<MatchedSection>> {
+    match_loft_section_runs(sections, &[], max_segments)
+}
+
+/// [`match_loft_sections`] for sections whose pieces of one drawn curve are one curve for the
+/// loft (see "Runs of one curve" in the module notes): `joins[s][i]` says that segment `i` of
+/// section `s` comes from the drawn curve of the segment before it (segment 0 from that of the
+/// last). A vertex where a segment joins the one before it without a corner is no feature: it
+/// pairs with no vertex of another section, and only cuts it, as a lone vertex does. Every other
+/// vertex, and every cut a feature makes, pairs as before. A section that is one smooth run has
+/// no feature at all: the first such section keeps its own start, and each later one starts at
+/// its point nearest the start of the section before it, both seen from their centroids in the
+/// frame the pairing compares sections in (the first of equal nearest points along it from its
+/// own start); that start is a feature. The sections come back started at a feature, and the
+/// matched `joins` say which segments go on the run of the one before: where no section has a
+/// feature. With no `joins`, the sections match exactly as [`match_loft_sections`] matches them.
+///
+/// # Errors
+/// As [`match_loft_sections`].
+pub fn match_loft_section_runs(
+    sections: &[LoftSection],
+    joins: &[Vec<bool>],
+    max_segments: usize,
+) -> Result<Vec<MatchedSection>> {
+    let joined = !joins.is_empty();
     let first = sections.first().ok_or(SolidError::InvalidInput {
         operation: OP,
         reason: "a loft needs sections",
@@ -2027,7 +2193,7 @@ pub fn match_loft_sections(
     let (mut normal, mut axis) = (first_normal, first.x);
     let mut wound: Vec<Wound> = Vec::new();
     let mut before: Option<Vec3> = None;
-    for s in sections {
+    for (si, s) in sections.iter().enumerate() {
         let pn = cross3(s.x, s.y);
         let middle = to_world(s.origin, s.x, s.y, centroid(&s.segs));
         let back =
@@ -2037,9 +2203,34 @@ pub fn match_loft_sections(
         axis = carried(axis, normal, n);
         normal = n;
         let side = cross3(n, axis);
+        // A vertex is soft where its segment comes from the curve of the one before and carries
+        // it on without a corner.
+        let hard = if joined {
+            let n = s.segs.len();
+            (0..n)
+                .map(|i| {
+                    let same = joins
+                        .get(si)
+                        .and_then(|j| j.get(i))
+                        .copied()
+                        .unwrap_or(false);
+                    let smooth = match (s.segs.get(wrap(i + n - 1, n)), s.segs.get(i)) {
+                        (Some(a), Some(b)) => {
+                            let (u, v) = (tangent(a, 1.0), tangent(b, 0.0));
+                            runs::smooth(Vec3::new(u.x, u.y, 0.0), Vec3::new(v.x, v.y, 0.0))
+                        }
+                        _ => false,
+                    };
+                    !(same && smooth)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let given = Traced {
             segs: s.segs.clone(),
             from: (0..s.segs.len()).map(|i| vec![i]).collect(),
+            hard,
         };
         let l = given.oriented(back);
         let frame = Frame::new(
@@ -2057,18 +2248,68 @@ pub fn match_loft_sections(
         });
     }
     // The sections that are not circles, paired one after the other; each pairing cuts every
-    // section paired before it the same way, so their segments stay matched one to one.
+    // section paired before it the same way, so their segments stay matched one to one. With
+    // runs, the pairing starts at the first section with a feature and goes on from it both ways,
+    // so a smooth section before it starts where the start rule puts it, not at its own start.
+    let others: Vec<usize> = (0..wound.len())
+        .filter(|&k| wound.get(k).is_some_and(|w| !is_circle(&w.l.segs)))
+        .collect();
+    let featured = |k: usize| {
+        wound
+            .get(k)
+            .is_some_and(|w| (0..w.l.segs.len()).any(|i| w.l.is_hard(i)))
+    };
+    let origin = if joined {
+        others.iter().position(|&k| featured(k)).unwrap_or(0)
+    } else {
+        0
+    };
+    let order: Vec<usize> = others
+        .iter()
+        .skip(origin)
+        .copied()
+        .chain(others.iter().take(origin).rev().copied())
+        .collect();
     let mut done: Vec<Option<Traced>> = vec![None; wound.len()];
     let mut paired: Vec<usize> = Vec::new();
-    for (k, w) in wound.iter().enumerate() {
-        if is_circle(&w.l.segs) {
-            continue;
-        }
-        let l = w.l.without_points().ok_or(SolidError::InvalidInput {
+    for (step, &k) in order.iter().enumerate() {
+        let Some(w) = wound.get(k) else {
+            return Err(unpaired());
+        };
+        // The section it is paired with: the one before it, or after it before the origin.
+        let neighbour = if step == 0 {
+            None
+        } else {
+            let at = others.iter().position(|&q| q == k).ok_or_else(unpaired)?;
+            let q = if step < others.len().saturating_sub(origin) {
+                at.checked_sub(1)
+            } else {
+                Some(at + 1)
+            };
+            q.and_then(|q| others.get(q).copied())
+        };
+        let mut l = w.l.without_points().ok_or(SolidError::InvalidInput {
             operation: OP,
             reason: "a loft section has no length or a point that is not finite",
         })?;
-        let Some(&last) = paired.last() else {
+        if joined {
+            // Started at a feature: its first, or for one smooth run the start rule's point.
+            if let Some(k) = (0..l.segs.len()).find(|&i| l.is_hard(i)) {
+                l.rotate_left(k);
+            } else {
+                let before = neighbour.and_then(|q| {
+                    let start = done.get(q)?.as_ref()?.segs.first()?.start();
+                    Some(wound.get(q)?.frame.point(start))
+                });
+                if let Some(at) = before {
+                    l = started_nearest(&l, w.frame.plane_point(at)).ok_or_else(unpaired)?;
+                }
+                if let Some(h) = l.hard.first_mut() {
+                    *h = true;
+                }
+            }
+        }
+        let Some(last) = neighbour else {
             if l.segs.len() > max_segments {
                 return Err(too_many(l.segs.len()));
             }
@@ -2080,7 +2321,7 @@ pub fn match_loft_sections(
         else {
             return Err(unpaired());
         };
-        let c = correspond(&prev.segs, fa, &l.segs, w.frame)?;
+        let c = correspond(prev, fa, &l, w.frame)?;
         let prev_segs = prev.segs.clone();
         for &q in &paired {
             if let Some(r) = done.get_mut(q).and_then(Option::as_mut) {
@@ -2091,10 +2332,10 @@ pub fn match_loft_sections(
                 } else {
                     carried_cuts(&c.a_cuts, &prev_segs, &r.segs)
                 };
-                *r = r.cut(&cuts).ok_or_else(unpaired)?;
+                *r = r.cut(&cuts, &c.a_hard).ok_or_else(unpaired)?;
             }
         }
-        let mut next = l.cut(&c.b_cuts).ok_or_else(unpaired)?;
+        let mut next = l.cut(&c.b_cuts, &c.b_hard).ok_or_else(unpaired)?;
         next.rotate_left(c.b_start);
         if next.segs.len() > max_segments {
             return Err(too_many(next.segs.len()));
@@ -2123,8 +2364,9 @@ pub fn match_loft_sections(
             })
             .collect()
     };
-    // What the first section follows when it is a circle: the first section that is not, or with
-    // circles only, the one with the most segments, wound as the first.
+    // What the first section follows when it is a circle: the section the pairing started at
+    // (the first that is not a circle, or with runs the first with a feature), or with circles
+    // only, the one with the most segments, wound as the first.
     let lead: Option<((Vec3, Vec3, Vec3), Traced)> = match paired.first() {
         Some(&f) => wound
             .get(f)
@@ -2175,15 +2417,113 @@ pub fn match_loft_sections(
         if let Some(k) = (0..m).min_by(|a, b| fit(*b).total_cmp(&fit(*a))) {
             r.rotate_left(k);
         }
+        // A circle has no features of its own: its vertices are those it follows.
+        if joined && fl.segs.len() == m {
+            r.hard = (0..m).map(|i| fl.is_hard(i)).collect();
+        }
         out.push(((w.origin, w.x, w.y), r));
+    }
+    // A joint goes on a run where no section has a feature there; every section starts at one.
+    let count = out.first().map_or(0, |(_, t)| t.segs.len());
+    let boundary: Vec<bool> = (0..count)
+        .map(|i| !joined || out.iter().any(|(_, t)| t.is_hard(i)))
+        .collect();
+    let start = boundary.iter().position(|b| *b).unwrap_or(0);
+    let mut joins: Vec<bool> = rotated(&boundary, start).iter().map(|b| !b).collect();
+    // Every section starts a run at its first segment, even with no feature anywhere.
+    if let Some(j) = joins.first_mut() {
+        *j = false;
     }
     Ok(out
         .into_iter()
-        .map(|(_, t)| MatchedSection {
-            segs: t.segs,
-            from: t.from,
+        .map(|(_, mut t)| {
+            t.rotate_left(start);
+            MatchedSection {
+                segs: t.segs,
+                from: t.from,
+                joins: joins.clone(),
+            }
         })
         .collect())
+}
+
+/// The parameter of the point of `s` nearest the plane point `p`, and how far it is: a line's
+/// and an arc's in closed form, a curve's by golden-section search from the nearest of 64 points
+/// at even parameters.
+fn nearest_closely(s: &Seg2, p: Vec2) -> (f64, f64) {
+    const SAMPLES: usize = 64;
+    let d = |t: f64| dist(s.point_at(t), p);
+    let t = match s {
+        Seg2::Line { .. } | Seg2::Arc { .. } => nearest(s, &[], p),
+        _ => {
+            let k = (0..=SAMPLES)
+                .min_by(|a, b| {
+                    d(*a as f64 / SAMPLES as f64).total_cmp(&d(*b as f64 / SAMPLES as f64))
+                })
+                .unwrap_or(0);
+            let step = 1.0 / SAMPLES as f64;
+            let (mut lo, mut hi) = (
+                (k as f64 * step - step).max(0.0),
+                (k as f64 * step + step).min(1.0),
+            );
+            let g = 0.5 * (5f64.sqrt() - 1.0);
+            for _ in 0..80 {
+                let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+                if d(x) < d(y) {
+                    hi = y;
+                } else {
+                    lo = x;
+                }
+            }
+            0.5 * (lo + hi)
+        }
+    };
+    (t, d(t))
+}
+
+/// The closed loop `l` (one smooth run) started at its point nearest the plane point `q`: the
+/// first of equal nearest points (within rounding of its size) along it from its own start, cut
+/// there unless it is a vertex (or within [`MIN_EDGE`] of one along the loop).
+fn started_nearest(l: &Traced, q: Vec2) -> Option<Traced> {
+    let n = l.segs.len();
+    let size = extent(&l.segs).max(1.0);
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (e, s) in l.segs.iter().enumerate() {
+        let (t, d) = nearest_closely(s, q);
+        if best.is_none_or(|(_, _, b)| d < b - 1e-9 * size) {
+            best = Some((e, t, d));
+        }
+    }
+    let (e, t, _) = best?;
+    // A point within the zone tolerance of a vertex is that vertex.
+    let seg = l.segs.get(e)?;
+    let (along, whole) = (length_to(seg, t), length(seg));
+    let t = if along < MIN_EDGE {
+        0.0
+    } else if whole - along < MIN_EDGE {
+        1.0
+    } else {
+        t
+    };
+    let mut out = if t <= CUT_GAP {
+        let mut c = l.clone();
+        c.rotate_left(e);
+        c
+    } else if t >= 1.0 - CUT_GAP {
+        let mut c = l.clone();
+        c.rotate_left(wrap(e + 1, n));
+        c
+    } else {
+        let mut cuts = vec![Vec::new(); n];
+        *cuts.get_mut(e)? = vec![t];
+        let mut c = l.cut(&cuts, &[])?;
+        c.rotate_left(e + 1);
+        c
+    };
+    if let Some(h) = out.hard.first_mut() {
+        *h = true;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -2204,6 +2544,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ordered_section_ends_respect_the_sketch_join_tolerance() {
+        let first = line((0.0, 0.0), (1.0, 0.0));
+        let last = |dy| line((1.0, 0.0), (6e-7, dy));
+        assert!(section_ends_meet(&first, &last(7e-7), 1e-6));
+        assert!(!section_ends_meet(&first, &last(9e-7), 1e-6));
+        assert!(!section_ends_meet(&first, &last(f64::NAN), 1e-6));
+    }
+
     /// The closed polygon through `pts`.
     fn poly(pts: &[(f64, f64)]) -> Vec<Seg2> {
         (0..pts.len())
@@ -2213,8 +2562,8 @@ mod tests {
 
     /// A counter-clockwise arc about `c` from `a` to `b`.
     fn arc(c: (f64, f64), a: (f64, f64), b: (f64, f64)) -> Seg2 {
-        let start = (a.1 - c.1).atan2(a.0 - c.0);
-        let sweep = ((b.1 - c.1).atan2(b.0 - c.0) - start).rem_euclid(2.0 * PI);
+        let start = det::atan2(a.1 - c.1, a.0 - c.0);
+        let sweep = (det::atan2(b.1 - c.1, b.0 - c.0) - start).rem_euclid(2.0 * PI);
         Seg2::Arc {
             center: p(c.0, c.1),
             radius: len(p(a.0 - c.0, a.1 - c.1)),
@@ -2280,7 +2629,7 @@ mod tests {
     /// The pairing's view of `l`, in the plane's own axes.
     fn side(l: &[Seg2]) -> Side<'_> {
         let frame = Frame::new(p(1.0, 0.0), p(0.0, 1.0), l);
-        Side::new(l, frame).unwrap()
+        Side::new(l, &[], frame).unwrap()
     }
 
     /// The search between neighbouring starts' walks finds a walk as cheap as trying every start
@@ -2568,7 +2917,7 @@ mod tests {
             (40.0, 20.0),
             (0.0, 20.0),
         ];
-        let (c, s) = ((PI / 6.0).cos(), (PI / 6.0).sin());
+        let (c, s) = (det::cos(PI / 6.0), det::sin(PI / 6.0));
         let tilted = LoftSection {
             origin: Vec3::new(0.0, 0.0, 30.0),
             x: Vec3::new(1.0, 0.0, 0.0),
@@ -2636,7 +2985,8 @@ mod tests {
                 let d = starts(ro)[k] - c;
                 assert!(
                     (len(d) - r).abs() < 1e-9
-                        && dot(d, diagonal) / (len(d) * len(diagonal)) > 10f64.to_radians().cos(),
+                        && dot(d, diagonal) / (len(d) * len(diagonal))
+                            > det::cos(10f64.to_radians()),
                     "corner ({x}, {y}) runs to {:?}",
                     starts(ro)[k]
                 );
@@ -2851,8 +3201,8 @@ mod tests {
         let b = cut_rectangle(1.5, 1.0, [150, 100, 150, 100]);
         let frame = |segs: &[Seg2]| Frame::new(p(1.0, 0.0), p(0.0, 1.0), segs);
         let g = Grid {
-            a: Side::new(&a, frame(&a)).unwrap(),
-            b: Side::new(&b, frame(&b)).unwrap(),
+            a: Side::new(&a, &[], frame(&a)).unwrap(),
+            b: Side::new(&b, &[], frame(&b)).unwrap(),
         };
         let banded = banded_walk(&g, true, 40_000).unwrap();
         let (m, n) = (g.a.count(), g.b.count());
@@ -2906,12 +3256,12 @@ mod tests {
                 (-half + d, -r)
             } else if d < side + arc {
                 let a = -PI / 2.0 + (d - side) / r;
-                (half + r * a.cos(), r * a.sin())
+                (half + r * det::cos(a), r * det::sin(a))
             } else if d < 2.0 * side + arc {
                 (half - (d - side - arc), r)
             } else {
                 let a = PI / 2.0 + (d - 2.0 * side - arc) / r;
-                (-half + r * a.cos(), r * a.sin())
+                (-half + r * det::cos(a), r * det::sin(a))
             }
         };
         let pts: Vec<(f64, f64)> = (0..n)
@@ -3077,7 +3427,7 @@ mod tests {
     #[test]
     fn plane_axes_that_are_not_perpendicular_are_refused() {
         let mut skew = at(10.0, gon(4, 10.0));
-        skew.y = Vec3::new(0.01f64.sin(), 0.01f64.cos(), 0.0);
+        skew.y = Vec3::new(det::sin(0.01f64), det::cos(0.01f64), 0.0);
         assert!(refused(&match_loft_sections(
             &[at(0.0, gon(4, 10.0)), skew],
             100
@@ -3369,8 +3719,9 @@ mod tests {
                 w: 7.0,
             }],
             from: vec![vec![0]],
+            hard: Vec::new(),
         };
-        let c = t.cut(&[vec![0.5, 0.75]]).unwrap();
+        let c = t.cut(&[vec![0.5, 0.75]], &[]).unwrap();
         assert_eq!(c.segs.len(), 3);
         assert!(dist(c.segs[1].start(), p(1.0, 1.75)) < 1e-12);
         assert!(
@@ -3436,8 +3787,8 @@ mod tests {
         ]);
         let frame = |segs: &[Seg2]| Frame::new(p(1.0, 0.0), p(0.0, 1.0), segs);
         let g = Grid {
-            a: Side::new(&a, frame(&a)).unwrap(),
-            b: Side::new(&b, frame(&b)).unwrap(),
+            a: Side::new(&a, &[], frame(&a)).unwrap(),
+            b: Side::new(&b, &[], frame(&b)).unwrap(),
         };
         let v = Place::Vertex;
         let events = [
@@ -3515,7 +3866,7 @@ mod tests {
         };
         let turned = |z: f64, r: f64, s: f64| {
             let mut a = at(z, gon(4, r));
-            a.y = Vec3::new(s.asin().sin(), s.asin().cos(), 0.0);
+            a.y = Vec3::new(det::sin(det::asin(s)), det::cos(det::asin(s)), 0.0);
             a
         };
         for (r, line) in [(1000.0, 1e-8), (0.01, 1e-3)] {

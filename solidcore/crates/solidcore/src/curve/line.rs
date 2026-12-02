@@ -119,6 +119,7 @@ use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::assert_array::labels::{self, SURF_OF_EXTRUSION_TYPE, SURF_OF_REVOLUTION_TYPE};
 use crate::geom::assert_array::{AssertArray, ObjectKey, ReportSpec};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::expansion;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -487,7 +488,39 @@ impl Line {
     /// fixed up.
     #[must_use]
     pub fn copy(&self) -> Self {
-        self.clone()
+        self.copy_impl(false).0
+    }
+
+    /// The same copy, with evidence from its actual B-spline fix-up.
+    pub(crate) fn copy_with_source(
+        &self,
+    ) -> (Self, crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome) {
+        self.copy_impl(true)
+    }
+
+    fn copy_impl(
+        &self,
+        collect_source: bool,
+    ) -> (Self, crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome) {
+        let (base, outcome) = if collect_source {
+            self.base.copy_with_source()
+        } else {
+            (
+                self.base.copy(),
+                crate::nurbs::b_spline_curve_n_lib::CopySourceOutcome::Uncertified,
+            )
+        };
+        (
+            Self {
+                base,
+                point: self.point,
+                vector: self.vector,
+                anal_domain: self.anal_domain,
+                scale: self.scale,
+                inside_out: self.inside_out,
+            },
+            outcome,
+        )
     }
 
     /// Not upstream: the same line by definition, exactly (IEEE `==`; a NaN refuses):
@@ -823,6 +856,75 @@ impl Line {
         self.point + step_param * self.scale * self.vector
     }
 
+    /// The exact analytic point at a NURB parameter, when the conversion to STEP
+    /// is known exactly and every coordinate is representable. A bounded line's
+    /// natural endpoints map directly to the analytic endpoints, avoiding a
+    /// rounded interpolation.
+    pub(crate) fn exact_point_at_parameter(&self, t: f64) -> Option<Point3> {
+        let [x, y, z] = self.point_expansions_at_parameter(t)?.map(|terms| {
+            let coordinate = expansion::to_f64(&terms);
+            (coordinate.is_finite() && expansion::is_zero(&expansion::sub(&terms, &[coordinate])))
+                .then_some(coordinate)
+        });
+        Some(Point3::new(x?, y?, z?))
+    }
+
+    /// Exact coordinates of a line point when the parameter conversion is exact.
+    pub(crate) fn point_expansions_at_parameter(&self, t: f64) -> Option<[Vec<f64>; 3]> {
+        let step = self.exact_step_parameter_at(t)?;
+        let parameter = expansion::product(step, self.scale)?;
+        let [x, y, z] = [
+            (self.point.x, self.vector.x),
+            (self.point.y, self.vector.y),
+            (self.point.z, self.vector.z),
+        ]
+        .map(|(origin, direction)| {
+            Some(expansion::add(
+                &expansion::scale(&parameter, direction)?,
+                &[origin],
+            ))
+        });
+        Some([x?, y?, z?])
+    }
+
+    /// The STEP parameter when conversion from the line's NURB domain is exact.
+    pub(crate) fn exact_step_parameter_at(&self, t: f64) -> Option<f64> {
+        if !t.is_finite() {
+            return None;
+        }
+        let step = if self.is_bounded() {
+            let nurb = self.natural_interval();
+            let length = nurb.length();
+            if !length.is_finite()
+                || length < 0.0
+                || !self.anal_domain.length().is_finite()
+                || self.anal_domain.has_negative_length()
+            {
+                return None;
+            }
+            let [first, last] = if self.inside_out {
+                [nurb.max(), nurb.min()]
+            } else {
+                [nurb.min(), nurb.max()]
+            };
+            if is_zero(length) {
+                t
+            } else if t == first {
+                self.anal_domain.min()
+            } else if t == last {
+                self.anal_domain.max()
+            } else {
+                return None;
+            }
+        } else if self.inside_out {
+            -t
+        } else {
+            t
+        };
+
+        Some(step)
+    }
+
     /// Not upstream: the STEP parameter of NURB parameter `t` as
     /// [`Self::convert_t_from_nurbs_to_step`] rounds it, with a bound on its distance from
     /// the exact one. `None` for numbers not finite.
@@ -840,7 +942,7 @@ impl Line {
     /// `η = 2^-1075` (sums and differences are exact there). The quotient's `η` is then
     /// multiplied by `A`, the product's is not, so `(1 + |A|) · 2^-1074` covers both with
     /// room for the bound's own rounding. The other branches copy or negate `t`, exactly.
-    fn step_param_enclosure(&self, t: f64) -> Option<(f64, f64)> {
+    pub(crate) fn step_param_enclosure(&self, t: f64) -> Option<(f64, f64)> {
         let s = self.convert_t_from_nurbs_to_step(t);
         let err = if self.is_bounded() && !is_zero(self.natural_interval().length()) {
             let subnormal = (1.0 + self.anal_domain.length().abs()) * f64::from_bits(1);
@@ -875,10 +977,28 @@ impl Line {
     pub(crate) fn point_error(&self, t: f64) -> Option<f64> {
         let size = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
         let (s, ds) = self.step_param_enclosure(t)?;
-        let e = (gamma(3) * (size(self.point) + (s * self.scale).abs() * size(self.vector))
-            + ds * self.scale.abs() * size(self.vector))
-            * (1.0 + gamma(3));
-        e.is_finite().then_some(e)
+        let error = self.point_evaluation_error(s, ds, size(self.point), size(self.vector));
+        error.is_finite().then_some(error)
+    }
+
+    /// The separate Cartesian rounding bounds of the line evaluation at this endpoint.
+    pub(crate) fn point_coordinate_errors(&self, t: f64) -> Option<[f64; 3]> {
+        let (s, ds) = self.step_param_enclosure(t)?;
+        let errors = [
+            (self.point.x, self.vector.x),
+            (self.point.y, self.vector.y),
+            (self.point.z, self.vector.z),
+        ]
+        .map(|(point, vector)| self.point_evaluation_error(s, ds, point.abs(), vector.abs()));
+        errors
+            .iter()
+            .all(|error| error.is_finite())
+            .then_some(errors)
+    }
+
+    fn point_evaluation_error(&self, s: f64, ds: f64, point: f64, vector: f64) -> f64 {
+        (gamma(3) * (point + (s * self.scale).abs() * vector) + ds * self.scale.abs() * vector)
+            * (1.0 + gamma(3))
     }
 
     /// Not upstream: an upper bound on the speed of [`Self::evaluate_point`] in its NURB
@@ -2142,32 +2262,68 @@ impl Line {
         trim_interval: &Extent1d,
         mode: TrimMode,
     ) -> Result<()> {
+        self.trim_owned_impl(owner, trim_interval, mode, false)
+            .map(|_| ())
+    }
+
+    /// The same trim, returning only successful source-frame transport.
+    pub(crate) fn trim_owned_observed(
+        &mut self,
+        owner: Option<ObjectRef>,
+        trim_interval: &Extent1d,
+        mode: TrimMode,
+    ) -> Result<crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome> {
+        self.trim_owned_impl(owner, trim_interval, mode, true)
+    }
+
+    fn trim_owned_impl(
+        &mut self,
+        owner: Option<ObjectRef>,
+        trim_interval: &Extent1d,
+        mode: TrimMode,
+        collect_source: bool,
+    ) -> Result<crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome> {
+        let mut outcome = crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome::Uncertified;
         // no work - current natural interval is a subSet of targetInterval
         let nat_ivl = self.natural_interval();
         if nat_ivl.is_contained_by(trim_interval, EFF_ZERO) {
-            return Ok(());
+            if mode != TrimMode::IntervalOnly && collect_source {
+                outcome = crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome::Retained(nat_ivl);
+            }
+            return Ok(outcome);
         }
 
         // When asked - just return the Nurb interval
         if mode == TrimMode::IntervalOnly {
-            return Ok(());
+            return Ok(outcome);
         }
 
         // trim the analytic interval
         let step_min = self.convert_t_from_nurbs_to_step(trim_interval.min());
         let step_max = self.convert_t_from_nurbs_to_step(trim_interval.max());
-        let _ = if self.inside_out {
+        let domain_status = if self.inside_out {
             self.anal_domain.set_min_max(step_max, step_min)
         } else {
             self.anal_domain.set_min_max(step_min, step_max)
         };
 
         // to avoid tolerances - just rebuild the nurbCurve
-        ignore_status(self.make_nurb_owned(owner))?;
+        let rebuild_status = self.make_nurb_owned(owner);
+        let rebuilt = rebuild_status.is_ok();
+        ignore_status(rebuild_status)?;
 
         // Set Nurb Parameterization
-        let _ = self.base.edit_parameterization(trim_interval);
-        Ok(())
+        let parameter_status = self.base.edit_parameterization(trim_interval);
+        if collect_source
+            && domain_status.is_ok()
+            && rebuilt
+            && parameter_status.is_ok()
+            && self.natural_interval() == *trim_interval
+        {
+            outcome =
+                crate::nurbs::b_spline_curve_n_lib::TrimSourceOutcome::Retained(*trim_interval);
+        }
+        Ok(outcome)
     }
 
     // ---- validity and input -----------------------------------------------------------
@@ -2207,17 +2363,37 @@ impl Line {
         key: ObjectKey,
         trim_surface: Option<&Surface>,
     ) -> Result<bool> {
+        if !level_given {
+            self.ensure_nurb_for_assert()?;
+        }
+        self.assert_valid_on_prepared(k, list, level_given, key, trim_surface)
+    }
+
+    /// Materializes the cached NURB representation if missing (the only mutation
+    /// [`Self::assert_valid_on`] performs).
+    pub(crate) fn ensure_nurb_for_assert(&mut self) -> Result<()> {
+        if self.base.nurb.is_none() {
+            ignore_status(self.make_nurb())?;
+        }
+        Ok(())
+    }
+
+    /// Read-only body of [`Self::assert_valid_on`], once [`Self::ensure_nurb_for_assert`]
+    /// has run (when `!level_given`).
+    pub(crate) fn assert_valid_on_prepared(
+        &self,
+        k: &Kernel,
+        list: Option<&mut AssertArray>,
+        level_given: bool,
+        key: ObjectKey,
+        trim_surface: Option<&Surface>,
+    ) -> Result<bool> {
         let mut list = list;
         let mut rtn = true;
 
         // call the base class AssertValid
         if !level_given {
-            // SmBSplineCurve::AssertValid makes a missing NURB (virtual MakeNurb,
-            // status ignored)
-            if self.base.nurb.is_none() {
-                ignore_status(self.make_nurb())?;
-            }
-            let this = &*self;
+            let this = self;
             let is_degenerate = |tol: f64| Ok(this.is_degenerate(tol, None));
             rtn &= this.base.assert_valid_with(
                 k,
@@ -2353,7 +2529,11 @@ impl Line {
                     line.convert_to_2d()?;
                 }
             }
-            Err(e @ (SolidError::Unported { .. } | SolidError::Cancelled { .. })) => return Err(e),
+            Err(
+                e @ (SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }),
+            ) => return Err(e),
             Err(_) => {}
         }
         Ok(line)
@@ -2462,6 +2642,7 @@ impl crate::geom::content::Content for Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
 
     /// `segments_apart` says "apart" only where `intersect_with_line` finds nothing, on
     /// segments of every relative placement: crossing, touching, overlapping, within
@@ -2751,6 +2932,40 @@ mod tests {
         assert_eq!(s.step_interval(), Extent1d::from_min_max(0.0, 1.0));
     }
 
+    #[test]
+    fn an_exact_line_point_requires_an_exact_parameter_and_coordinates() {
+        let analytic_domain = Extent1d::from_min_max(0.0, 1.0);
+        let natural_domain = Extent1d::from_min_max(1.0, 7.0);
+        let start = Vec3::new(10.0, 5.0, 4.0);
+        let end = Vec3::new(15.0, 5.0, 4.0);
+        for inside_out in [false, true] {
+            let mut line = Line::bounded(
+                start,
+                Vec3::X,
+                &analytic_domain,
+                &BoundedLineOptions {
+                    scale: 5.0,
+                    inside_out,
+                    ..BoundedLineOptions::default()
+                },
+            );
+            line.edit_parameterization(&natural_domain).unwrap();
+            let (first, last) = if inside_out {
+                (end, start)
+            } else {
+                (start, end)
+            };
+            assert_eq!(line.exact_point_at_parameter(1.0), Some(first));
+            assert_eq!(line.exact_point_at_parameter(7.0), Some(last));
+            assert_eq!(line.exact_point_at_parameter(4.0), None);
+        }
+
+        let line = Line::infinite(Vec3::X, Vec3::X, 3, true);
+        assert_eq!(line.exact_point_at_parameter(1.0), Some(Vec3::ZERO));
+        // The exact coordinate 1 - 2^-54 lies between adjacent doubles.
+        assert_eq!(line.exact_point_at_parameter(f64::EPSILON / 4.0), None);
+    }
+
     /// A parameter whose conversion to the STEP domain rounds away (review on
     /// #16146): on `[-1, 1]` both ways, `t = 2^-54` gives `t + 1 = 1` and the STEP
     /// parameter `0`, while the exact one is `2^-54`; at scale `1e12` the exact end is
@@ -2768,7 +2983,7 @@ mod tests {
             },
         );
         assert_eq!(l.natural_interval(), domain);
-        let t = 2f64.powi(-54);
+        let t = det::powi(2f64, -54);
         assert_eq!(l.convert_t_from_nurbs_to_step(t), 0.0);
         let [lo, hi] = l
             .segment_over(&Extent1d::from_min_max(0.0, t))

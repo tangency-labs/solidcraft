@@ -36,6 +36,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-values"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cadmpeg-core"
 version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -277,6 +285,9 @@ dependencies = [
 [[package]]
 name = "nurbs-grid-mesh"
 version = "0.1.0"
+dependencies = [
+ "solidcore",
+]
 
 [[package]]
 name = "ordered-float"
@@ -440,6 +451,7 @@ version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "spade",
  "thiserror",
 ]
 
@@ -482,6 +494,7 @@ dependencies = [
 name = "solidcore-record"
 version = "0.1.0"
 dependencies = [
+ "cad-values",
  "flate2",
  "serde",
  "serde_json",
@@ -537,6 +550,9 @@ dependencies = [
 [[package]]
 name = "ssi"
 version = "0.1.0"
+dependencies = [
+ "solidcore",
+]
 
 [[package]]
 name = "step-export"

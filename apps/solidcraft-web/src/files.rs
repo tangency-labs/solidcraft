@@ -9,7 +9,9 @@
 //! changes are kept there instead, one copy per design (`keep.rs`, #10220).
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender};
 
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use solidcraft_engine::io::vfs;
@@ -35,6 +37,9 @@ const RECOVERY: &str = "recovery.sc";
 /// newest is recovered when there is no current one.
 const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
 const RECOVERY_META: &str = "recovery.json";
+
+/// A kept copy includes both the document and its unfinished Form revision.
+pub type KeptRevision = (u64, Option<solidcraft_engine::recovery::FormRevision>);
 
 /// What to do with a file brought in from the computer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +73,9 @@ pub struct Files {
     pub disk_known: RefCell<std::collections::HashSet<String>>,
     /// Recent designs whose file is gone: to drop from the recent list.
     pub gone: RefCell<Vec<String>>,
+    /// Recent designs on the computer that are another, newer entry's file: (that entry, this
+    /// one), to drop this one from the recent list (#23033).
+    pub same_file: RefCell<Vec<(String, String)>>,
     /// Disk designs whose last write failed: they are not saved.
     pub unsaved: RefCell<Vec<String>>,
     /// Messages for the status line (errors and confirmations).
@@ -78,18 +86,33 @@ pub struct Files {
     pub panel: Cell<bool>,
     /// An autosave left by an earlier session: its design's name and file.
     pub recovery: RefCell<Option<(String, Option<String>)>>,
+    /// This page began an autosave, which may still be writing when the page leaves.
+    pub autosave_owned: Cell<bool>,
+    /// The current explicit opt-out of offering recovery after a non-cached departure.
+    pub suppress_recovery_after_leave: Cell<bool>,
     /// The app's context, to wake it when a browser call finishes.
     pub ctx: RefCell<Option<egui::Context>>,
     /// This page's id: the copies it keeps are named after it (`keep::entry_id`).
     pub keep_page: RefCell<String>,
     /// Kept copies stored by this page, and the design revision each holds once its write ended.
-    pub kept: RefCell<std::collections::HashMap<String, Option<u64>>>,
+    pub kept: RefCell<std::collections::HashMap<String, Option<KeptRevision>>>,
     /// Kept copies being written or removed now (one browser call at a time per copy).
     pub keeping: RefCell<std::collections::HashSet<String>>,
     /// When (ms) the last write of a copy failed, to wait before trying again (`keep::may_write`).
     pub kept_failed: RefCell<std::collections::HashMap<String, f64>>,
     /// Copies earlier pages left, newer than their design's last save: offered at start.
     pub keep_offered: RefCell<Vec<keep::Entry>>,
+    /// Only one browser write at a time. Each prepared save retains its own acknowledgment.
+    writes: RefCell<VecDeque<Write>>,
+    writing: Cell<bool>,
+}
+
+type SaveOutcome = Result<(), String>;
+
+struct Write {
+    path: String,
+    bytes: Vec<u8>,
+    done: Option<(vfs::Snapshot, Sender<SaveOutcome>)>,
 }
 
 impl Files {
@@ -216,11 +239,29 @@ async fn write_file(name: &str, bytes: &[u8]) -> Result<(), String> {
     }
     let dir = root().await?;
     let h = file_handle(&dir, name, true).await?;
+    write_handle(&h, bytes).await
+}
+
+/// Write a browser file and abort its writable stream if writing or closing fails.
+/// Both private storage and files picked from the computer use this path.
+pub(crate) async fn write_handle(h: &FileSystemFileHandle, bytes: &[u8]) -> Result<(), String> {
     let w: FileSystemWritableFileStream =
         JsFuture::from(h.create_writable()).await.map_err(err)?.dyn_into().map_err(|_| "no writable stream".to_string())?;
-    JsFuture::from(w.write_with_u8_array(bytes).map_err(err)?).await.map_err(err)?;
-    JsFuture::from(w.close()).await.map_err(err)?;
-    Ok(())
+    let result = async {
+        // A `&[u8]` reaches JavaScript as a view into wasm memory, and WebKit writes a view's
+        // whole buffer, whatever its offset and length. Hand it a copy that is exactly these bytes.
+        let own = Uint8Array::from(bytes);
+        JsFuture::from(w.write_with_js_u8_array(&own).map_err(err)?).await.map_err(err)?;
+        JsFuture::from(w.close()).await.map_err(err)?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        // Release the browser's temporary file if possible. Keep the original
+        // write/close error even when abort itself fails.
+        let _ = JsFuture::from(w.abort()).await;
+    }
+    result
 }
 
 async fn remove_file(name: &str) -> Result<(), String> {
@@ -229,7 +270,11 @@ async fn remove_file(name: &str) -> Result<(), String> {
         return st.remove_item(&crate::channel::key(&format!("{LOCAL_PREFIX}{name}"))).map_err(err);
     }
     let dir = root().await?;
-    JsFuture::from(dir.remove_entry(name)).await.map_err(err)?;
+    if let Err(error) = JsFuture::from(dir.remove_entry(name)).await
+        && Reflect::get(&error, &"name".into()).ok().and_then(|name| name.as_string()).as_deref() != Some("NotFoundError")
+    {
+        return Err(err(error));
+    }
     Ok(())
 }
 
@@ -285,7 +330,8 @@ async fn read_all() -> Result<Vec<(String, Vec<u8>, f64)>, String> {
 
 /// Ask the browser to keep the storage (not evict it under pressure), then load every stored
 /// file into the engine's files.
-pub fn start(files: &Rc<Files>) {
+pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
+    files.suppress_recovery_after_leave.set(suppress_recovery_after_leave);
     if let Some(sm) = storage_manager().filter(|sm| has(sm, "persist"))
         && let Ok(p) = sm.persist()
     {
@@ -294,6 +340,11 @@ pub fn start(files: &Rc<Files>) {
         });
     }
     let page = keep::page_id(js_sys::Date::now(), js_sys::Math::random());
+    let previous = remember_page(&page);
+    let reload_owner = reloaded().then_some(previous).flatten();
+    if let Some(owner) = reload_owner.as_deref() {
+        clear_left_owner(owner);
+    }
     hold_page_lock(&page);
     *files.keep_page.borrow_mut() = page;
     let files = files.clone();
@@ -309,6 +360,18 @@ pub fn start(files: &Rc<Files>) {
                 }
                 let mut entries = Vec::new();
                 let kept = kept_copies(&all);
+                let meta = all
+                    .iter()
+                    .find(|(name, _, _)| name == RECOVERY_META)
+                    .and_then(|(_, bytes, _)| serde_json::from_slice::<serde_json::Value>(bytes).ok());
+                let payload = all.iter().find(|(name, _, _)| name == RECOVERY).map(|(_, bytes, _)| bytes.as_slice());
+                let given_up = match (meta.as_ref(), payload) {
+                    (Some(meta), Some(bytes)) => {
+                        let left = crate::recovery_owner(meta).filter(|owner| was_left(owner));
+                        crate::autosave_given_up(meta, bytes, left, reload_owner.as_deref(), files.suppress_recovery_after_leave.get())
+                    }
+                    _ => false,
+                };
                 let has_recovery = all.iter().any(|(n, _, _)| n == RECOVERY);
                 let legacy = (!has_recovery).then(|| LEGACY_RECOVERY.into_iter().find(|l| all.iter().any(|(n, _, _)| n == l))).flatten();
                 for (name, bytes, modified) in all {
@@ -334,6 +397,15 @@ pub fn start(files: &Rc<Files>) {
                 // An autosave without its design file is nothing to recover.
                 if !vfs::exists(&format!("{OPFS}{RECOVERY}")) {
                     *files.recovery.borrow_mut() = None;
+                } else if files.recovery.borrow().is_none() {
+                    // The tab may have closed after publishing the archive and
+                    // before writing its display metadata.
+                    *files.recovery.borrow_mut() = Some(("Untitled".into(), None));
+                }
+                // Do not offer work its own page intentionally left. Keep the files: another
+                // tab can write shared recovery after our snapshot, so deleting here is unsafe.
+                if given_up {
+                    *files.recovery.borrow_mut() = None;
                 }
                 sort_kept(&files, kept, &live_pages().await);
             }
@@ -348,24 +420,7 @@ pub fn start(files: &Rc<Files>) {
 pub fn flush(files: &Rc<Files>) {
     for (path, bytes) in vfs::take_writes() {
         match disk::route(&path) {
-            disk::WriteTo::Opfs => {
-                let name = path.strip_prefix(OPFS).unwrap_or(&path).to_string();
-                {
-                    let mut e = files.entries.borrow_mut();
-                    e.retain(|x| x.name != name);
-                    if name != RECOVERY && name != RECOVERY_META && keep::parse_name(&name).is_none() {
-                        e.push(Entry { name: name.clone(), size: bytes.len() as u64, modified: js_sys::Date::now() });
-                        e.sort_by_key(|a| a.name.to_lowercase());
-                    }
-                }
-                let files = files.clone();
-                spawn_local(async move {
-                    if let Err(e) = write_file(&name, &bytes).await {
-                        files.say(format!("{name}: {e}"), true);
-                    }
-                });
-            }
-            disk::WriteTo::Disk => disk::enqueue(files, &path, bytes),
+            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None }),
             disk::WriteTo::Download => {
                 let name = path.strip_prefix(DOWNLOADS).unwrap_or(&path);
                 if let Err(e) = download(name, &bytes) {
@@ -375,6 +430,77 @@ pub fn flush(files: &Rc<Files>) {
             disk::WriteTo::Memory => {}
         }
     }
+}
+
+/// A prepared Save has no effect on the engine's files or the file list until the browser
+/// closes its writable stream (or local storage accepts the value).
+pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiver<SaveOutcome> {
+    let (done, reply) = std::sync::mpsc::channel();
+    if let Err(error) = disk::design_save_route(&path) {
+        let shown = solidcraft_ui_egui::display_user_path(&path);
+        let _ = done.send(Err(format_write_error(shown, error)));
+        return reply;
+    }
+    flush(files);
+    let snapshot = vfs::snapshot(&path);
+    enqueue(files, Write { path, bytes, done: Some((snapshot, done)) });
+    reply
+}
+
+fn enqueue(files: &Rc<Files>, write: Write) {
+    files.writes.borrow_mut().push_back(write);
+    if files.writing.replace(true) {
+        return;
+    }
+    let files = files.clone();
+    spawn_local(async move {
+        loop {
+            let write = files.writes.borrow_mut().pop_front();
+            let Some(Write { path, bytes, done }) = write else { break };
+            let result = match disk::route(&path) {
+                disk::WriteTo::Opfs => store_opfs(&files, path.strip_prefix(OPFS).unwrap_or(&path), &bytes).await,
+                disk::WriteTo::Disk => disk::write(&path, &bytes).await,
+                disk::WriteTo::Download => download(path.strip_prefix(DOWNLOADS).unwrap_or(&path), &bytes),
+                // Explicit virtual paths (for example an API fixture under /upload) use the
+                // in-memory filesystem only. The regular Save picker never returns one.
+                disk::WriteTo::Memory => Ok(()),
+            };
+            if let Some((snapshot, done)) = done {
+                if result.is_ok() {
+                    vfs::insert_if_unchanged(&path, snapshot, bytes);
+                    // This acknowledged write supersedes any earlier write the old command
+                    // queue asked the shell to mark unsaved.
+                    files.unsaved.borrow_mut().retain(|failed| failed != &path);
+                }
+                let shown = solidcraft_ui_egui::display_user_path(&path);
+                let _ = done.send(result.map_err(|e| format_write_error(shown, &e)));
+            } else if let Err(e) = result {
+                if disk::route(&path) == disk::WriteTo::Disk {
+                    files.failed_disk(&path, &e);
+                } else {
+                    let shown = solidcraft_ui_egui::display_user_path(&path);
+                    files.say(format_write_error(shown, &e), true);
+                }
+            }
+            files.wake();
+        }
+        files.writing.set(false);
+    });
+}
+
+fn format_write_error(shown: &str, error: &str) -> String {
+    if error.strip_prefix(shown).is_some_and(|rest| rest.starts_with(": ")) { error.to_string() } else { format!("{shown}: {error}") }
+}
+
+async fn store_opfs(files: &Files, name: &str, bytes: &[u8]) -> SaveOutcome {
+    write_file(name, bytes).await?;
+    if name != RECOVERY && name != RECOVERY_META && keep::parse_name(name).is_none() {
+        let mut entries = files.entries.borrow_mut();
+        entries.retain(|entry| entry.name != name);
+        entries.push(Entry { name: name.to_string(), size: bytes.len() as u64, modified: js_sys::Date::now() });
+        entries.sort_by_key(|entry| entry.name.to_lowercase());
+    }
+    Ok(())
 }
 
 /// Hand `bytes` to the user as a download named `name`.
@@ -442,7 +568,7 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<(), String> {
     if to.is_empty() || to.contains('/') || to.contains('\\') || to.len() > 200 {
         return Err("give a file name without slashes".into());
     }
-    if files.entries.borrow().iter().any(|e| e.name == to) {
+    if vfs::exists(&format!("{OPFS}{to}")) || files.entries.borrow().iter().any(|e| e.name == to) {
         return Err(format!("there is already a file named {to}"));
     }
     let bytes = vfs::read(&format!("{OPFS}{from}"), solidcraft_engine::io::MAX_DESIGN_BYTES).map_err(|e| e.to_string())?;
@@ -452,37 +578,124 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Keep (or drop) the autosave of the open design.
-pub fn autosave(files: &Rc<Files>, doc: Option<(&solidcraft_engine::doc::Document, Option<&str>)>) {
+/// Keep (or drop) the autosave of the open design. A previous asynchronous
+/// replacement must finish before the shell requests a later write or deletion.
+pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>, finished: std::sync::mpsc::Sender<bool>) {
     let files = files.clone();
-    match doc {
-        Some((d, path)) => {
-            let bytes = match solidcraft_engine::io::write_design_container(d) {
+    match session {
+        Some(session) => {
+            let bytes = match solidcraft_engine::recovery::capture_bytes(session) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     files.say(format!("autosave: {e}"), true);
+                    let _ = finished.send(false);
                     return;
                 }
             };
-            let meta = serde_json::json!({"name": d.name, "path": path, "saved_at": js_sys::Date::now()}).to_string();
+            let stamp = js_sys::Date::now();
+            files.autosave_owned.set(true);
+            let meta = serde_json::json!({
+                "name": session.doc.name, "path": session.path, "saved_at": stamp,
+                "recovery_owner": files.keep_page.borrow().as_str(),
+                "recovery_sha256": crate::recovery_digest(&bytes),
+            })
+            .to_string();
             spawn_local(async move {
                 let r = async {
                     write_file(RECOVERY, &bytes).await?;
                     write_file(RECOVERY_META, meta.as_bytes()).await
                 };
-                if let Err(e) = r.await {
+                let result = r.await;
+                let _ = finished.send(result.is_ok());
+                if let Err(e) = result {
                     files.say(format!("autosave: {e}"), true);
                 }
+                files.wake();
             });
         }
-        None => spawn_local(async move {
-            let _ = remove_file(RECOVERY).await;
-            for legacy in LEGACY_RECOVERY {
-                let _ = remove_file(legacy).await;
-            }
-            let _ = remove_file(RECOVERY_META).await;
-        }),
+        None => {
+            spawn_local(async move {
+                let mut deleted = true;
+                for name in [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY) {
+                    if let Err(error) = remove_file(name).await {
+                        deleted = false;
+                        files.say(format!("autosave: {error}"), true);
+                    }
+                }
+                if deleted {
+                    files.autosave_owned.set(false);
+                    let _ = vfs::remove(&format!("{OPFS}{RECOVERY}"));
+                }
+                let _ = finished.send(deleted);
+                files.wake();
+            });
+        }
     }
+}
+
+/// Fixed journal slots keep Leave intents bounded and separate between release channels.
+/// Each value is an exact page owner; a collision can only cause an extra recovery prompt.
+fn left_key(slot: usize) -> String {
+    crate::channel::key(&format!("solidcraft.recovery.left.{slot}"))
+}
+
+/// The page is going away without the browser's back/forward cache. Only an explicit recovery
+/// opt-out permits a marker, because the browser may skip its native Leave prompt.
+/// Mark this page, not its last attempted timestamp: an older write may remain after a failed
+/// attempt, and an in-flight write may finish after this synchronous notification.
+pub fn leaving(files: &Files) {
+    // This page may have returned from BFCache after another same-tab page changed the
+    // session value. A real departure/reload must identify this page again, not that one.
+    let _ = remember_page(&files.keep_page.borrow());
+    if !files.suppress_recovery_after_leave.get() || !files.autosave_owned.get() {
+        return;
+    }
+    let Ok(storage) = local() else { return };
+    let markers = (0..crate::RECOVERY_LEAVE_SLOTS)
+        .map(|slot| storage.get_item(&left_key(slot)).ok().flatten().and_then(|text| crate::LeaveMarker::parse(&text)))
+        .collect::<Vec<_>>();
+    let owner = files.keep_page.borrow();
+    let Some((slot, marker)) = crate::next_leave_marker(&markers, &owner) else { return };
+    let text = serde_json::json!({"owner": marker.owner, "order": marker.order}).to_string();
+    let key = left_key(slot);
+    if storage.set_item(&key, &text).is_ok() && storage.get_item(&key).ok().flatten().as_deref() != Some(text.as_str()) {
+        log::info!("recovery Leave intent changed concurrently");
+    }
+}
+
+fn was_left(owner: &str) -> bool {
+    let Ok(storage) = local() else { return false };
+    (0..crate::RECOVERY_LEAVE_SLOTS).any(|slot| {
+        storage.get_item(&left_key(slot)).ok().flatten().and_then(|text| crate::LeaveMarker::parse(&text)).is_some_and(|m| m.owner == owner)
+    })
+}
+
+/// A reload changes only the marker belonging to the prior page in this same tab/channel.
+fn clear_left_owner(owner: &str) {
+    let Ok(storage) = local() else { return };
+    for slot in 0..crate::RECOVERY_LEAVE_SLOTS {
+        let key = left_key(slot);
+        if storage.get_item(&key).ok().flatten().and_then(|text| crate::LeaveMarker::parse(&text)).is_some_and(|m| m.owner == owner) {
+            let _ = storage.remove_item(&key);
+        }
+    }
+}
+
+/// Session storage survives a reload, but is separate between tabs. Update the identity before
+/// async startup so a tab reloading an unrelated abandoned recovery cannot exempt its owner.
+fn remember_page(page: &str) -> Option<String> {
+    let storage = web_sys::window()?.session_storage().ok().flatten()?;
+    let key = crate::channel::key("solidcraft.recovery.page");
+    let previous = storage.get_item(&key).ok().flatten().filter(|owner| crate::valid_recovery_owner(owner));
+    storage.set_item(&key, page).ok()?;
+    previous
+}
+
+/// This page was loaded by reloading the last one (the browser's navigation timing says so).
+fn reloaded() -> bool {
+    let Some(performance) = web_sys::window().and_then(|w| w.performance()) else { return false };
+    let entry = performance.get_entries_by_type("navigation").get(0);
+    Reflect::get(&entry, &"type".into()).ok().and_then(|t| t.as_string()).is_some_and(|t| t == "reload")
 }
 
 /// A stored path for `name` that no stored file has: `name`, else `name (2)`, `name (3)`…
@@ -498,29 +711,95 @@ pub fn free_name(name: &str) -> String {
     format!("{OPFS}{stem} ({}){ext}", js_sys::Date::now() as u64)
 }
 
-/// The autosaved design's path (in the engine's files) for opening it.
-pub fn recovery_path() -> String {
-    format!("{OPFS}{RECOVERY}")
+pub enum RecoveredCopy {
+    /// A plain design enters the normal staged Open path with progress and Cancel.
+    Design(String),
+    /// Keep the editor and its base document together when restoring a draft.
+    Form(Box<FormOpening>),
 }
 
-/// A recovery file lives in OPFS, but its relative links belong to the original design's
-/// folder (which can be on disk). Resolve them before Open sees the temporary file location.
-pub fn prepare_recovery(original_path: Option<&str>) -> Result<String, String> {
-    prepare_copy(recovery_path(), original_path)
+/// A draft and its base stay isolated until the timeline and editor both restore.
+pub struct FormOpening {
+    opening: Option<solidcraft_engine::OpenSteps>,
+    session: Option<solidcraft_engine::Session>,
+    document: solidcraft_engine::doc::Document,
+    draft: Vec<u8>,
+    original_path: Option<String>,
+    staged_path: String,
+}
+impl FormOpening {
+    pub fn progress(&self) -> (usize, usize) {
+        self.opening.as_ref().map_or((0, 0), solidcraft_engine::OpenSteps::progress)
+    }
+
+    /// Evaluate at most one base feature per page frame, then attach the draft.
+    pub fn step(&mut self) -> Result<Option<Box<solidcraft_engine::Session>>, String> {
+        let opening = self.opening.as_mut().ok_or("Form recovery opening is missing")?;
+        if !opening.done() {
+            opening.step();
+            return Ok(None);
+        }
+        let opening = self.opening.take().ok_or("Form recovery opening is missing")?;
+        let mut session = self.session.take().ok_or("Form recovery session is missing")?;
+        opening.finish(&mut session).map_err(|error| error.to_string())?;
+        solidcraft_engine::recovery::attach_draft(&mut session, &self.document, &self.draft).map_err(|error| error.to_string())?;
+        session.path.clone_from(&self.original_path);
+        Ok(Some(Box::new(session)))
+    }
+}
+impl Drop for FormOpening {
+    fn drop(&mut self) {
+        let _ = vfs::remove(&self.staged_path);
+    }
 }
 
-/// The same for a kept copy (#10220).
-pub fn prepare_kept(id: &str, original_path: Option<&str>) -> Result<String, String> {
-    prepare_copy(format!("{OPFS}{}", keep::design_file(id)), original_path)
+pub fn recovered_kept(id: &str, original_path: Option<&str>) -> Result<RecoveredCopy, String> {
+    recovered_copy(kept_path(id), original_path)
 }
 
-fn prepare_copy(path: String, original_path: Option<&str>) -> Result<String, String> {
-    let bytes = vfs::read(&path, solidcraft_engine::io::MAX_DESIGN_BYTES).map_err(|e| e.to_string())?;
-    let mut doc = solidcraft_engine::io::read_design(&bytes).map_err(|e| e.to_string())?;
+pub fn recovered_session(original_path: Option<&str>) -> Result<RecoveredCopy, String> {
+    recovered_copy(format!("{OPFS}{RECOVERY}"), original_path)
+}
+
+fn recovered_copy(path: String, original_path: Option<&str>) -> Result<RecoveredCopy, String> {
+    use solidcraft_engine::io;
+    let bytes = vfs::read(&path, io::MAX_DESIGN_BYTES).map_err(|e| e.to_string())?;
+    if io::has_form_recovery_draft(&bytes).map_err(|e| e.to_string())? {
+        let (mut document, draft) = io::read_recovery_container(&bytes).map_err(|error| error.to_string())?;
+        solidcraft_engine::resolve_design_links(&mut document, original_path);
+        let draft = draft.ok_or("Form recovery draft is missing")?;
+        let staged_path = format!("{path}.base.sc");
+        vfs::insert(&staged_path, io::write_design_container(&document).map_err(|error| error.to_string())?);
+        // Recovery restores the base exactly; ordinary Open may omit legacy
+        // print-face metadata according to a preference after opening.
+        let mut session = solidcraft_engine::Session::default();
+        session.keep_print_faces = true;
+        let opening = match solidcraft_engine::OpenSteps::start(&serde_json::json!({"path":staged_path}), session.validation()) {
+            Ok(Some(opening)) => opening,
+            result => {
+                let _ = vfs::remove(&staged_path);
+                return Err(match result {
+                    Err(error) => error.to_string(),
+                    _ => "Form recovery base could not enter staged opening".into(),
+                });
+            }
+        };
+        return Ok(RecoveredCopy::Form(Box::new(FormOpening {
+            opening: Some(opening),
+            session: Some(session),
+            document,
+            draft,
+            original_path: original_path.map(str::to_owned),
+            staged_path,
+        })));
+    }
+
+    // Relative links belong to the original design's folder, including remembered disk designs.
+    let mut doc = io::read_design(&bytes).map_err(|e| e.to_string())?;
     solidcraft_engine::resolve_design_links(&mut doc, original_path);
-    let bytes = solidcraft_engine::io::write_design_container(&doc).map_err(|e| e.to_string())?;
+    let bytes = io::write_design_container(&doc).map_err(|e| e.to_string())?;
     vfs::insert(&path, bytes);
-    Ok(path)
+    Ok(RecoveredCopy::Design(path))
 }
 
 /// Pick files on the computer: the File System Access picker where there is one, else an
@@ -786,7 +1065,7 @@ pub fn kept_path(id: &str) -> String {
 
 /// Write the copy of a design with unsaved changes (`bytes`, described by `entry`) that holds
 /// its revision `revision`. Its metadata goes last, so a copy is never offered half written.
-pub fn write_kept(files: &Rc<Files>, entry: &keep::Entry, bytes: Vec<u8>, revision: u64) {
+pub fn write_kept(files: &Rc<Files>, entry: &keep::Entry, bytes: Vec<u8>, revision: KeptRevision) {
     let id = entry.id.clone();
     if !files.keeping.borrow_mut().insert(id.clone()) {
         return;

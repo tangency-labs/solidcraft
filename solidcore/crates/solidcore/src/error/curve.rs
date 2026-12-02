@@ -19,6 +19,7 @@
 //! | [`CurveFailure::InfiniteTangent`], [`CurveFailure::ZeroTangent`], [`CurveFailure::PointOnCurveWhenMaximising`] | `SM_ERR` |
 //! | [`CurveFailure::LengthBelowFloor`]   | `SM_ERR`                 |
 //! | [`CurveFailure::LengthPastPieceCap`] | `SM_ERR`                 |
+//! | [`CurveFailure::LengthNotEnclosed`]  | `SM_ERR`                 |
 //! | [`CurveFailure::Missing`]            | `SM_ERR_NULL_POINTER`    |
 //! | [`CurveFailure::PieceOutsideSpan`]   | `SM_ERR`                 |
 //! | [`CurveFailure::PointSolveOptionMissing`] | `SM_ERR_NULL_POINTER` |
@@ -101,6 +102,8 @@ pub enum CurveFailure {
         /// The break.
         at: f64,
     },
+    /// A point on a composite offset input curve exceeds the model coordinate ceiling. [`ErrorKind::InvalidInput`].
+    OffsetCurveOutsideModel,
     /// The span given to the span measure has `points` control points, fewer than the
     /// two its base line needs. [`ErrorKind::InvalidInput`].
     ControlPolygonTooShort {
@@ -219,6 +222,12 @@ pub enum CurveFailure {
         /// The pieces the halving used.
         pieces: usize,
     },
+    /// No length bracket exists here: the evaluation of the curve has no rounding bound, so
+    /// none is certified (`why` says which). [`ErrorKind::NotWithinTolerance`].
+    LengthNotEnclosed {
+        /// Why no bracket is given.
+        why: &'static str,
+    },
     /// A length bracket was asked `asked` wide, and the curve was halved into its most
     /// pieces, `pieces`, with its bracket still `reached` wide: it could narrow further but
     /// is not halved past the cap.
@@ -252,9 +261,6 @@ pub enum CurveFailure {
     /// Something a curve routine needs is missing, as the phrase says (for example "the
     /// curve's cache").
     Missing(&'static str),
-    /// Two curves found within tolerance of each other, but the local minimisation from
-    /// the intervals' midpoints found no nearest point pair. [`ErrorKind::NotFound`].
-    NearestNotFound,
     /// A composite curve is evaluated through its segments; it has no evaluation of its own
     /// at a parameter of the whole. [`ErrorKind::Unsupported`].
     NoEvaluationOfItsOwn,
@@ -733,10 +739,10 @@ impl CurveFailure {
             | Self::KnotPastBreaks { .. }
             | Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
+            | Self::LengthNotEnclosed { .. }
             | Self::LineDistanceNotAboveTolerance { .. }
             | Self::LocalSolveFailed
             | Self::MidTangentOffChord { .. }
-            | Self::NearestNotFound
             | Self::NoEvaluationOfItsOwn
             | Self::NoEvaluationSlots
             | Self::NoOffsetCurve
@@ -783,7 +789,9 @@ impl CurveFailure {
             | Self::PolarConversionNotSetUp
             | Self::SolutionWithoutCurve { .. }
             | Self::TargetDistanceMissing => SM_ERR_NULL_POINTER,
-            Self::ZeroDirection(_) | Self::AuxiliaryAlongProjection => SM_ERR_INVALID_INPUT,
+            Self::ZeroDirection(_)
+            | Self::AuxiliaryAlongProjection
+            | Self::OffsetCurveOutsideModel => SM_ERR_INVALID_INPUT,
         }
     }
 
@@ -819,6 +827,7 @@ impl CurveFailure {
             | Self::CacheTypeNotCurve
             | Self::ContinuityUndefined { .. }
             | Self::ControlPolygonTooShort { .. }
+            | Self::OffsetCurveOutsideModel
             | Self::CurveNodeWithoutChild
             | Self::CurveNodeWithoutData
             | Self::IntervalOutsideBase
@@ -868,6 +877,7 @@ impl CurveFailure {
             | Self::JoinOtherNotStraight { .. }
             | Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
+            | Self::LengthNotEnclosed { .. }
             | Self::StartsApart { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
             Self::Failed(_)
@@ -879,7 +889,7 @@ impl CurveFailure {
             | Self::ZeroTangent { .. } => ErrorKind::of_status(self.comparison_status()),
             Self::PieceOutsideSpan { .. } => ErrorKind::PortInvariant,
             Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
-            Self::TargetDidNotDrop | Self::NearestNotFound => ErrorKind::NotFound,
+            Self::TargetDidNotDrop => ErrorKind::NotFound,
         }
     }
 
@@ -924,7 +934,6 @@ impl CurveFailure {
             | Self::LocalSolveFailed
             | Self::MidTangentOffChord { .. }
             | Self::Missing(_)
-            | Self::NearestNotFound
             | Self::NoEvaluationOfItsOwn
             | Self::NoEvaluationSlots
             | Self::NoOffsetCurve
@@ -969,7 +978,9 @@ impl CurveFailure {
             | Self::ZeroTangent { .. } => true,
             Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
-            | Self::PieceOutsideSpan { .. } => false,
+            | Self::LengthNotEnclosed { .. }
+            | Self::PieceOutsideSpan { .. }
+            | Self::OffsetCurveOutsideModel => false,
         }
     }
 }
@@ -977,6 +988,7 @@ impl CurveFailure {
 impl core::fmt::Display for CurveFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
+            Self::OffsetCurveOutsideModel => f.write_str("offset input curve coordinate above 1e150"),
             Self::LengthBelowFloor {
                 asked,
                 floor,
@@ -985,6 +997,7 @@ impl core::fmt::Display for CurveFailure {
                 f,
                 "a length bracket {asked:e} wide was asked, below the {floor:e} its rounding over {pieces} pieces allows"
             ),
+            Self::LengthNotEnclosed { why } => write!(f, "no certified length: {why}"),
             Self::LengthPastPieceCap {
                 asked,
                 reached,
@@ -1231,9 +1244,6 @@ impl core::fmt::Display for CurveFailure {
             Self::TargetDidNotDrop => {
                 f.write_str("the target point did not drop onto the curve's surface")
             }
-            Self::NearestNotFound => f.write_str(
-                "the curves are within tolerance but the solve found no nearest point pair",
-            ),
             Self::CornerOnViewAxis => {
                 f.write_str("a pseudo box corner projects onto the view origin")
             }
@@ -1762,7 +1772,6 @@ mod tests {
                 ErrorKind::Unsupported,
             ),
             (CurveFailure::TargetDidNotDrop, SM_ERR, ErrorKind::NotFound),
-            (CurveFailure::NearestNotFound, SM_ERR, ErrorKind::NotFound),
             (CurveFailure::CornerOnViewAxis, SM_ERR, ErrorKind::Failed),
         ];
         for (cause, status, kind) in cases {

@@ -13,17 +13,8 @@ use solidcore::prism::member as km;
 use solidcore_convert as convert;
 use solidcore_record::{Plane, Vec2, Vec3};
 
-pub use solidcore::prism::member::{End, Extent, Refusal, Side, MAX_REACH};
-
-/// Where an end is cut: a point on its plane and the plane's unit normal, out of the member.
-/// The plane's in-plane axes are the application's to choose.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Cut {
-    /// A point on the plane.
-    pub origin: Vec3,
-    /// The unit normal, out of the member.
-    pub normal: Vec3,
-}
+pub use solidcore::prism::member::{Refusal, MAX_REACH};
+pub use solidcore_record::frame::{Axis, Cut, End, Extent, MemberData, Side};
 
 /// A frame member laid out: its section's plane at the line's start (the profile's own origin
 /// at the plane's origin, its normal along the line), its line and its section's box.
@@ -35,7 +26,8 @@ impl Member {
     /// section's box `lo`..`hi` in the plane's coordinates.
     ///
     /// # Errors
-    /// [`Refusal::Degenerate`] when the line has no length or the box is empty.
+    /// [`Refusal::Degenerate`] when the line has no length, the box is empty, a number is not
+    /// finite or the plane's axes are not unit and square (`solidcore::prism::member::Member::along`).
     pub fn along(
         section: &Plane,
         start: Vec3,
@@ -53,6 +45,30 @@ impl Member {
         .map(Self)
     }
 
+    /// Its frame, direction, length and section box, field for field.
+    #[must_use]
+    pub fn data(&self) -> MemberData {
+        convert::frame::record_member(&self.0)
+    }
+
+    /// The member whose data is `data`, checked as the kernel checks its own members
+    /// (`solidcore::prism::member::Member::from_parts`): every member's own [`Member::data`]
+    /// makes that member again, field for field.
+    ///
+    /// # Errors
+    /// [`Refusal::Degenerate`] for data [`Member::along`] never gives: a number not finite, a
+    /// plane or direction not unit and square, a length not above zero or an empty box.
+    pub fn from_data(data: &MemberData) -> Result<Self, Refusal> {
+        km::Member::from_parts(
+            convert::plane(&data.frame),
+            convert::vec3(data.dir),
+            data.length,
+            convert::vec2(data.lo),
+            convert::vec2(data.hi),
+        )
+        .map(Self)
+    }
+
     /// The line's unit direction.
     #[must_use]
     pub fn dir(&self) -> Vec3 {
@@ -64,20 +80,6 @@ impl Member {
     pub fn length(&self) -> f64 {
         self.0.length
     }
-}
-
-/// A member's middle line: its point at the line's start, where the start and the end cross it
-/// (along the line from that point) and the length between them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Axis {
-    /// The middle line's point at the line's start.
-    pub centre: Vec3,
-    /// Where the start crosses it.
-    pub t0: f64,
-    /// Where the end crosses it.
-    pub t1: f64,
-    /// The length between them.
-    pub length: f64,
 }
 
 /// What a member is trimmed to.
@@ -95,6 +97,16 @@ pub enum Target<'a> {
     },
     /// A plane.
     Plane(&'a Plane),
+    /// A point: the end cut square to the member through it.
+    Point(Vec3),
+    /// A line through `at` along `along`: the end cut in the plane through it nearest square to
+    /// the member (refused as [`Refusal::RunsAlong`] when it runs along the member).
+    Line {
+        /// A point on the line.
+        at: Vec3,
+        /// Its direction (any length).
+        along: Vec3,
+    },
 }
 
 /// Why a trim of one member can't be made.
@@ -131,13 +143,7 @@ fn frames(ends: &[Option<Plane>; 2]) -> [Option<Frame>; 2] {
 /// # Errors
 /// [`Refusal::RunsAlong`] when an end's plane runs along the member.
 pub fn axis(m: &Member, ends: &[Option<Plane>; 2]) -> Result<Axis, Refusal> {
-    let a = km::axis(&m.0, &frames(ends))?;
-    Ok(Axis {
-        centre: convert::record_vec3(a.centre),
-        t0: a.t0,
-        t1: a.t1,
-        length: a.length,
-    })
+    km::axis(&m.0, &frames(ends)).map(|a| convert::frame::record_axis(&a))
 }
 
 /// The range `m`'s section is extruded over for its `ends`, and which ends are then cut at a
@@ -146,7 +152,7 @@ pub fn axis(m: &Member, ends: &[Option<Plane>; 2]) -> Result<Axis, Refusal> {
 /// # Errors
 /// The kernel's refusal: an end facing the wrong way, too far, or ends that cross.
 pub fn extent(m: &Member, ends: &[Option<Plane>; 2]) -> Result<Extent, Refusal> {
-    km::extent(&m.0, &frames(ends))
+    km::extent(&m.0, &frames(ends)).map(|e| convert::frame::record_extent(&e))
 }
 
 /// Where the ends (start, end) of `m`, now as `ends`, are cut after trimming it to `targets`: each
@@ -179,9 +185,40 @@ pub fn trim(
                 side,
             } => {
                 let target_axis = km::axis(&member.0, &frames(target_ends)).map_err(refused)?;
-                km::butt(&m.0, &axis, end, &member.0, &target_axis, *side, gap).map_err(refused)?
+                km::butt(
+                    &m.0,
+                    &axis,
+                    convert::frame::end(end),
+                    &member.0,
+                    &target_axis,
+                    side.map(convert::frame::side),
+                    gap,
+                )
+                .map_err(refused)?
             }
-            Target::Plane(plane) => km::to_plane(&m.0, &axis, end, &convert::plane(plane), gap),
+            Target::Plane(plane) => km::to_plane(
+                &m.0,
+                &axis,
+                convert::frame::end(end),
+                &convert::plane(plane),
+                gap,
+            ),
+            Target::Point(at) => km::to_point(
+                &m.0,
+                &axis,
+                convert::frame::end(end),
+                convert::vec3(*at),
+                gap,
+            ),
+            Target::Line { at, along } => km::to_line(
+                &m.0,
+                &axis,
+                convert::frame::end(end),
+                convert::vec3(*at),
+                convert::vec3(*along),
+                gap,
+            )
+            .map_err(refused)?,
         };
         let Some((which, cut)) = cut else { continue };
         if let Some(first) = by.get(which).copied().flatten() {
@@ -193,14 +230,64 @@ pub fn trim(
         }
         if let (Some(slot), Some(e)) = (by.get_mut(which), out.get_mut(which)) {
             *slot = Some(k);
-            *e = Some(Cut {
-                origin: convert::record_vec3(cut.origin),
-                normal: convert::record_vec3(cut.normal),
-            });
+            *e = Some(convert::frame::record_cut(&cut));
         }
     }
     if by.iter().all(Option::is_none) {
         return Err(TrimRefusal::MeetsNone);
     }
     Ok(out)
+}
+
+/// Where a member is run on to be coped to a body ([`run_on`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunOn {
+    /// The end (0 the start, 1 the end) run on.
+    pub which: usize,
+    /// Its square cut past the body's box, its normal out of the member.
+    pub cut: Cut,
+    /// A point of the member's material to keep: the piece holding it is the member coped.
+    pub keep: Vec3,
+    /// A point of the run-on material past the box: a cope that left it in the kept piece did
+    /// not cut across the member.
+    pub past: Vec3,
+}
+
+/// How far to move copies of a coping target to stand `gap` off its flat faces (unit outward
+/// `normals`) and the corners between them ([`km::gap_moves`]).
+#[must_use]
+pub fn gap_moves(normals: &[[f64; 3]], gap: f64) -> Vec<[f64; 3]> {
+    km::gap_moves(normals, gap)
+}
+
+/// The end of `m` (now cut at `ends`) run on past a body whose box runs `lo` to `hi`, to be
+/// coped to it: the end nearer the box's middle, or the one `end` asks for, a section's reach
+/// past the box's far corners, never shortened. `inside` is a point of the section's material,
+/// in its own coordinates.
+///
+/// # Errors
+/// The kernel's refusal of `m`'s ends.
+pub fn run_on(
+    m: &Member,
+    ends: &[Option<Plane>; 2],
+    end: End,
+    lo: Vec3,
+    hi: Vec3,
+    inside: Vec2,
+) -> Result<RunOn, Refusal> {
+    let axis = km::axis(&m.0, &frames(ends))?;
+    let r = km::run_on(
+        &m.0,
+        &axis,
+        convert::frame::end(end),
+        convert::vec3(lo),
+        convert::vec3(hi),
+        convert::vec2(inside),
+    );
+    Ok(RunOn {
+        which: r.which,
+        cut: convert::frame::record_cut(&r.cut),
+        keep: convert::record_vec3(r.keep),
+        past: convert::record_vec3(r.past),
+    })
 }

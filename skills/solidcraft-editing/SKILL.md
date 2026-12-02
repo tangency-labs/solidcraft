@@ -28,6 +28,7 @@ Inspect one feature of each kind, not every copy.
   - **Several changes:** one `batch`.
 - **A user parameter:** `set_parameter` or `parameters.change`. Every expression that uses it follows.
 - **Structure:** `timeline.edit {"feature":..., "set":{...}}`, with the field shapes `timeline.inspect` shows.
+  After `timeline.edit`, `timeline.suppress`, or `sketch.finish`, check the reply for `failing`. Each entry names a feature that previously built and gives its rebuild error.
 - **A new feature** goes at the end of the timeline. To place it earlier:
   1. `timeline.roll_to {"position":N}`. A position is safer than a name, since a sketch and a feature can share one.
   2. Add the feature.

@@ -5,10 +5,11 @@ pub use solidcore_ops::axial_section::AxialPiece;
 use solidcore_ops::axial_section::Revolved;
 use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve, Surface};
+use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
-use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_geom::brep::eval::SurfaceEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::HeldSurface;
 
 use crate::offset::{Surf, surf_of};
 use crate::{Body, KernelError, Result};
@@ -50,7 +51,271 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
     if b.is_mesh() {
         return None;
     }
+    if let Some(held) = b.held_face_surface(face) {
+        return of_held(held);
+    }
     surface_of(b.record(), face).or_else(|| torus_of_face(b, face))
+}
+
+/// The analytic surface a held body's kernel gave ([`Body::held_face_surface`]); `None` for a
+/// spline or other surface, or a direction with no length.
+fn of_held(s: HeldSurface) -> Option<FaceSurface> {
+    let unit = |v: [f64; 3]| UnitVec3::from_unit(Vec3::from(v));
+    Some(match s {
+        HeldSurface::Plane { point, normal } => FaceSurface::Plane { normal: unit(normal)?, point: Vec3::from(point) },
+        HeldSurface::Cylinder { origin, axis, radius } => FaceSurface::Cylinder { origin: Vec3::from(origin), axis: unit(axis)?, radius },
+        HeldSurface::Cone { apex, axis, half_angle } => FaceSurface::Cone { apex: Vec3::from(apex), axis: unit(axis)?, half_angle },
+        HeldSurface::Sphere { center, radius } => FaceSurface::Sphere { center: Vec3::from(center), radius },
+        HeldSurface::Torus { center, axis, major, minor } => FaceSurface::Torus { center: Vec3::from(center), axis: unit(axis)?, major, minor },
+        HeldSurface::Spline | HeldSurface::Other => return None,
+    })
+}
+
+/// `s` as a held body's kernel gives it ([`HeldSurface`]), for the loopback kernel.
+#[cfg(any(test, feature = "backend-loopback"))]
+pub(crate) fn to_held(s: FaceSurface) -> HeldSurface {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    match s {
+        FaceSurface::Plane { normal, point } => HeldSurface::Plane { point: arr(point), normal: arr(normal.vec()) },
+        FaceSurface::Cylinder { origin, axis, radius } => HeldSurface::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
+        FaceSurface::Cone { apex, axis, half_angle } => HeldSurface::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
+        FaceSurface::Sphere { center, radius } => HeldSurface::Sphere { center: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } => HeldSurface::Torus { center: arr(center), axis: arr(axis.vec()), major, minor },
+    }
+}
+
+/// What the record labels face `face` of `b` when no analytic surface was found on it, as a
+/// held body's kernel gives it: [`HeldSurface::Spline`] or [`HeldSurface::Other`].
+#[cfg(any(test, feature = "backend-loopback"))]
+pub(crate) fn held_label(b: &Body, face: usize) -> HeldSurface {
+    match b.record().faces.get(face).map(|f| label_kind(&f.surface)) {
+        Some(FaceSurfaceKind::Spline) => HeldSurface::Spline,
+        _ => HeldSurface::Other,
+    }
+}
+
+/// What kind of surface a face lies on, with the defining data of an analytic one
+/// ([`face_surface_kind`]). Unlike [`crate::SurfaceKind`] (a refused face's kind in a refusal
+/// report), a torus held as a spline is a torus here and a spline is told from other kinds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaceSurfaceKind {
+    /// A plane, cylinder, cone, sphere or torus ([`face_surface`]).
+    Analytic(FaceSurface),
+    /// A B-spline or NURBS surface in which [`face_surface`] finds no analytic surface. A flat
+    /// face held as a B-spline is one too: the record's label is read, not the face's shape.
+    Spline,
+    /// Any other face: a blend or sweep held by its definition that is not a torus, a profile
+    /// revolved and placed (even one whose profile is a line or an arc: such a face is not read
+    /// as a cone, cylinder, sphere or torus), a plane, cylinder, cone, sphere or torus face whose
+    /// outward side or numbers the kernel could not read, a face of a mesh body, or an index
+    /// past the body's faces.
+    Other,
+}
+
+impl FaceSurfaceKind {
+    /// The kind of face `face` of `b`, given what [`face_surface`] found for it (so a caller that
+    /// already asked it does not ask again): [`FaceSurfaceKind::Analytic`] for a surface whose
+    /// numbers are all finite and in range (a radius more than 0, a cone's half-angle more than
+    /// 0 and less than a right angle), [`FaceSurfaceKind::Other`] for one that is not; when it
+    /// found none, [`FaceSurfaceKind::Spline`] for a face the record holds as a B-spline or NURBS
+    /// surface, else [`FaceSurfaceKind::Other`].
+    #[must_use]
+    pub fn of_found(b: &Body, face: usize, found: Option<FaceSurface>) -> FaceSurfaceKind {
+        match found {
+            Some(surface) if well_formed(&surface) => FaceSurfaceKind::Analytic(surface),
+            Some(_) => FaceSurfaceKind::Other,
+            None if b.is_mesh() => FaceSurfaceKind::Other,
+            None => match b.held_face_surface(face) {
+                Some(HeldSurface::Spline) => FaceSurfaceKind::Spline,
+                Some(_) => FaceSurfaceKind::Other,
+                None => b.record().faces.get(face).map_or(FaceSurfaceKind::Other, |f| label_kind(&f.surface)),
+            },
+        }
+    }
+}
+
+/// The kind of a face the record labels `surface` when [`face_surface`] found no analytic
+/// surface on it. Every label is listed, so a new one must be placed here.
+fn label_kind(surface: &Surface) -> FaceSurfaceKind {
+    match surface {
+        Surface::Spline { .. } | Surface::RationalSpline { .. } => FaceSurfaceKind::Spline,
+        // an analytic label whose outward side or frame the kernel could not read
+        Surface::Plane { .. }
+        | Surface::PlaneThrough { .. }
+        | Surface::Cylinder { .. }
+        | Surface::Cone { .. }
+        | Surface::Sphere { .. }
+        | Surface::BallPatch { .. }
+        | Surface::Torus { .. } => FaceSurfaceKind::Other,
+        Surface::PlacedRevolution { .. } | Surface::Blend { .. } | Surface::Sweep { .. } => FaceSurfaceKind::Other,
+    }
+}
+
+/// What kind of surface a face is held as, by its kernel's own label ([`face_label`]): a face
+/// labelled a plane, a B-spline or NURBS surface, or anything else. Unlike [`face_surface_kind`]
+/// no surface is recognised in another (a flat spline is a spline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceLabel {
+    /// A plane whose outward side the kernel reads.
+    Plane,
+    /// A B-spline or NURBS surface.
+    Spline,
+    /// Any other surface, a face of a mesh body, or an index past the body's faces.
+    Other,
+}
+
+/// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
+/// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
+/// answers; a body solidcore holds reads its record's label (a plane given by a frame or by
+/// three points).
+pub fn face_label(b: &Body, face: usize) -> FaceLabel {
+    if b.is_mesh() {
+        return FaceLabel::Other;
+    }
+    if let Some(held) = b.held_face_surface(face) {
+        return match held {
+            HeldSurface::Plane { .. } => FaceLabel::Plane,
+            HeldSurface::Spline => FaceLabel::Spline,
+            _ => FaceLabel::Other,
+        };
+    }
+    match b.record().faces.get(face).map(|f| &f.surface) {
+        Some(Surface::Plane { .. } | Surface::PlaneThrough { .. }) => FaceLabel::Plane,
+        Some(Surface::Spline { .. } | Surface::RationalSpline { .. }) => FaceLabel::Spline,
+        _ => FaceLabel::Other,
+    }
+}
+
+/// Whether every number of `s` is finite and in its range: a radius more than 0, a cone's
+/// half-angle more than 0 and less than a right angle. A record is not checked for these, and a
+/// number that is not finite would be written as `null` where a reply promises a number.
+fn well_formed(s: &FaceSurface) -> bool {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let positive = |r: f64| r.is_finite() && r > 0.0;
+    match *s {
+        FaceSurface::Plane { normal, point } => finite(normal.vec()) && finite(point),
+        FaceSurface::Cylinder { origin, axis, radius } => finite(origin) && finite(axis.vec()) && positive(radius),
+        FaceSurface::Cone { apex, axis, half_angle } => {
+            finite(apex) && finite(axis.vec()) && positive(half_angle) && half_angle < std::f64::consts::FRAC_PI_2
+        }
+        FaceSurface::Sphere { center, radius } => finite(center) && positive(radius),
+        FaceSurface::Torus { center, axis, major, minor } => finite(center) && finite(axis.vec()) && positive(major) && positive(minor),
+    }
+}
+
+/// What kind of surface face `face` (in face order) of `b` lies on ([`FaceSurfaceKind`]).
+#[must_use]
+pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
+    // A held body's kernel is asked once, not again for the label of a face with no analytic
+    // surface.
+    if let Some(held) = (!b.is_mesh()).then(|| b.held_face_surface(face)).flatten() {
+        return match (of_held(held), held) {
+            (Some(surface), _) if well_formed(&surface) => FaceSurfaceKind::Analytic(surface),
+            (None, HeldSurface::Spline) => FaceSurfaceKind::Spline,
+            _ => FaceSurfaceKind::Other,
+        };
+    }
+    FaceSurfaceKind::of_found(b, face, face_surface(b, face))
+}
+
+/// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
+/// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
+/// refuses (a number that is not finite, an empty box) is not one surface with any.
+pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcraft_geom::Aabb3) -> bool {
+    use solidcore_ops::face_surface::{Analytic, same_surface};
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let ops = |s: &FaceSurface| match *s {
+        FaceSurface::Plane { normal, point } => Analytic::Plane { point: arr(point), normal: arr(normal.vec()) },
+        FaceSurface::Cylinder { origin, axis, radius } => Analytic::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
+        FaceSurface::Cone { apex, axis, half_angle } => Analytic::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
+        FaceSurface::Sphere { center, radius } => Analytic::Sphere { centre: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } => Analytic::Torus { centre: arr(center), axis: arr(axis.vec()), major, minor },
+    };
+    same_surface(ops(a), ops(b), tol, arr(region.min), arr(region.max)).unwrap_or(false)
+}
+
+/// Whether two non-analytic face records lie on one surface within `tol`: identical definitions,
+/// or tensor-product B-spline / NURBS nets with matching knots (and weights, for rational nets)
+/// whose control points agree within `tol` everywhere. By the non-negative partition-of-unity
+/// property of B-spline basis functions, control-point agreement within `tol` bounds the surface
+/// distance over the entire parameter domain by `tol`, absorbing the last-bit rounding when a
+/// boolean shifts operands far from the origin to the origin and back without conflating distinct
+/// surfaces. For `Surface::Blend` and `Surface::Sweep` faces, falls back to comparing their certified
+/// `nurbs` nets.
+pub fn same_face_record_surface(a: &Face, b: &Face, tol: f64) -> bool {
+    same_face_surface((&a.surface, a.nurbs.as_ref()), (&b.surface, b.nurbs.as_ref()), tol)
+}
+
+/// [`same_face_record_surface`] on two faces' exact surfaces ([`crate::Body::face_exact`]), of
+/// bodies any kernel holds.
+pub fn same_exact_surface(a: &solidcraft_kernel_api::FaceExact, b: &solidcraft_kernel_api::FaceExact, tol: f64) -> bool {
+    same_face_surface((&a.surface, a.form.as_ref()), (&b.surface, b.form.as_ref()), tol)
+}
+
+/// A face's surface and its NURBS form, compared as [`same_face_record_surface`] says.
+fn same_face_surface(a: (&Surface, Option<&Surface>), b: (&Surface, Option<&Surface>), tol: f64) -> bool {
+    same_record_surface(a.0, b.0, tol)
+        || (matches!((a.0, b.0), (Surface::Blend { .. }, Surface::Blend { .. }) | (Surface::Sweep { .. }, Surface::Sweep { .. }))
+            && matches!((a.1, b.1), (Some(na), Some(nb)) if same_record_surface(na, nb, tol)))
+}
+
+/// Whether two record surfaces `a` and `b` are bit-for-bit identical or represent the same
+/// B-spline / NURBS surface within `tol`.
+pub fn same_record_surface(a: &Surface, b: &Surface, tol: f64) -> bool {
+    if !(tol.is_finite() && tol >= 0.0) {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Surface::Spline { u_knots: ua, v_knots: va, points: pa }, Surface::Spline { u_knots: ub, v_knots: vb, points: pb }) => {
+            knots_close(ua, ub)
+                && knots_close(va, vb)
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(ra, rb)| ra.len() == rb.len() && ra.iter().zip(rb).all(|(p, q)| point_within(*p, *q, tol)))
+        }
+        (
+            Surface::RationalSpline { u_knots: ua, v_knots: va, homogeneous: ha },
+            Surface::RationalSpline { u_knots: ub, v_knots: vb, homogeneous: hb },
+        ) => {
+            knots_close(ua, ub)
+                && knots_close(va, vb)
+                && ha.len() == hb.len()
+                && ha.iter().zip(hb).all(|(ra, rb)| ra.len() == rb.len() && ra.iter().zip(rb).all(|(p, q)| rational_point_within(*p, *q, tol)))
+        }
+        _ => false,
+    }
+}
+
+fn knots_close(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-12 * (1.0 + x.abs().max(y.abs())))
+}
+
+fn point_within(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+    if !(a[0].is_finite() && a[1].is_finite() && a[2].is_finite() && b[0].is_finite() && b[1].is_finite() && b[2].is_finite()) {
+        return false;
+    }
+    let (dx, dy, dz) = ((a[0] - b[0]).abs(), (a[1] - b[1]).abs(), (a[2] - b[2]).abs());
+    if !(dx <= tol && dy <= tol && dz <= tol) {
+        return false;
+    }
+    if tol == 0.0 {
+        return true;
+    }
+    let (sx, sy, sz) = (dx / tol, dy / tol, dz / tol);
+    sx * sx + sy * sy + sz * sz <= 1.0
+}
+
+fn rational_point_within(a: [f64; 4], b: [f64; 4], tol: f64) -> bool {
+    let (wa, wb) = (a[3], b[3]);
+    if !(wa.is_finite() && wb.is_finite() && wa > 0.0 && wb > 0.0) {
+        return false;
+    }
+    if !((wa - wb).abs() <= 1e-12 * wa.max(wb)) {
+        return false;
+    }
+    point_within([a[0] / wa, a[1] / wa, a[2] / wa], [b[0] / wb, b[1] / wb, b[2] / wb], tol)
 }
 
 /// What torus face `face` lies on, if its surface is a torus held as a spline (such as a
@@ -148,6 +413,15 @@ pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {
     })
 }
 
+/// Whether the record surface `surface` is one of revolution about the line through `origin`
+/// along `axis`: a cylinder, cone, sphere or torus whose frame's z, or a placed revolution
+/// whose axis mapped by its matrix (the axis its seam is a profile about), is that line within
+/// `tol` over `reach`
+/// ([`solidcore_ops::axial_section::turns_about`]).
+pub fn turns_about(surface: &Surface, origin: Vec3, axis: Vec3, tol: f64, reach: f64) -> bool {
+    solidcore_ops::axial_section::turns_about(surface, [origin.x, origin.y, origin.z], [axis.x, axis.y, axis.z], tol, reach)
+}
+
 /// The section of face `face` of `b` by `plane` when the face's surface is one of revolution
 /// as the record holds it (an analytic cylinder, cone, sphere or torus, not a spline that only
 /// follows one) and the plane holds its axis wherever the axis passes the body's exact box
@@ -164,24 +438,32 @@ pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {
 /// The kernel's failure to box the body, to cross an edge with the plane or to place a point on
 /// the face.
 pub fn axial_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialPiece>>> {
-    let arr = |v: Vec3| [v.x, v.y, v.z];
+    // a plane face is left to the caller's own section (the sketch's), as before planes were read
+    if b.is_mesh() || matches!(surface_of(b.record(), face), Some(FaceSurface::Plane { .. })) {
+        return Ok(None);
+    }
+    revolved_face_section(b, face, plane)
+}
+
+/// [`axial_face_section`], and a plane face too: the line where `plane` meets it, when its normal
+/// lies in `plane` (it leans across `plane` by no more than the model tolerance over the body's
+/// box), cut and kept as the other faces' meridians are. For a face that is square to an axis
+/// `plane` holds (a pipe's land, a square end), its section through that axis.
+///
+/// # Errors
+///
+/// As [`axial_face_section`].
+pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialPiece>>> {
     if b.is_mesh() {
         return Ok(None);
     }
     let record = b.record();
-    let on = match surface_of(record, face) {
-        Some(FaceSurface::Cylinder { origin, axis, radius }) => Revolved::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
-        Some(FaceSurface::Cone { apex, axis, half_angle }) => Revolved::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
-        Some(FaceSurface::Sphere { center, radius }) => Revolved::Sphere { centre: arr(center), radius },
-        Some(FaceSurface::Torus { center, axis, major, minor }) => Revolved::Torus { centre: arr(center), axis: arr(axis.vec()), major, minor },
-        Some(FaceSurface::Plane { .. }) | None => return Ok(None),
+    let Some(on) = revolved(surface_of(record, face)) else {
+        return Ok(None);
     };
     let tol = record.tolerance;
     let (origin, normal) = (arr(plane.origin), arr(plane.normal()));
-    let bounds = b.exact_bounds()?;
-    let (lo, hi) = (bounds.min, bounds.max);
-    let corners: Vec<[f64; 3]> =
-        [lo.x, hi.x].into_iter().flat_map(|x| [lo.y, hi.y].into_iter().flat_map(move |y| [lo.z, hi.z].into_iter().map(move |z| [x, y, z]))).collect();
+    let corners = box_corners(b)?;
     if !solidcore_ops::axial_section::holds_axis(&on, origin, normal, &corners, tol) {
         return Ok(None);
     }
@@ -197,6 +479,56 @@ pub fn axial_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane
     }
     let on_face = |[x, y, z]: [f64; 3]| b.point_lies_on_face(face, Vec3::new(x, y, z), tol).map(|found| found.is_some());
     solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
+}
+
+pub use solidcore_ops::axial_section::CommonAxis;
+
+/// The axis faces `faces` (each a body and a record face index of it; several bodies may take
+/// part) are all revolved about, within the zone tolerance over each body's exact box
+/// ([`solidcore_ops::axial_section::common_axis`]): a cylinder's, cone's or torus's axis that
+/// every face's axis lies within the tolerance of, every sphere's centre and every plane's normal
+/// along it. [`CommonAxis::Unproved`] names a face that is no plane or analytic surface of
+/// revolution (a spline that only follows one).
+///
+/// # Errors
+///
+/// [`KernelError::Invalid`] for an index past a body's faces; [`KernelError::Failed`] for a mesh
+/// body, the zone tolerance and the kernel's failure to box a body.
+pub fn common_axis(faces: &[(&Body, usize)]) -> Result<CommonAxis> {
+    let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("common axis: zone tolerance: {e}")))?;
+    let mut surfaces = Vec::with_capacity(faces.len());
+    for &(b, face) in faces {
+        if b.is_mesh() {
+            return Err(KernelError::Failed("common axis: a mesh body".into()));
+        }
+        if face >= b.record().faces.len() {
+            return Err(KernelError::Invalid(format!("common axis: the body has no face {face}")));
+        }
+        surfaces.push((revolved(surface_of(b.record(), face)), box_corners(b)?));
+    }
+    Ok(solidcore_ops::axial_section::common_axis(&surfaces, tol))
+}
+
+/// A face's analytic surface as ops' surface of revolution (a plane included).
+fn revolved(surface: Option<FaceSurface>) -> Option<Revolved> {
+    Some(match surface? {
+        FaceSurface::Cylinder { origin, axis, radius } => Revolved::Cylinder { origin: arr(origin), axis: arr(axis.vec()), radius },
+        FaceSurface::Cone { apex, axis, half_angle } => Revolved::Cone { apex: arr(apex), axis: arr(axis.vec()), half_angle },
+        FaceSurface::Sphere { center, radius } => Revolved::Sphere { centre: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } => Revolved::Torus { centre: arr(center), axis: arr(axis.vec()), major, minor },
+        FaceSurface::Plane { normal, point } => Revolved::Plane { point: arr(point), normal: arr(normal.vec()) },
+    })
+}
+
+/// The eight corners of `b`'s exact box.
+fn box_corners(b: &Body) -> Result<Vec<[f64; 3]>> {
+    let bounds = b.exact_bounds()?;
+    let (lo, hi) = (bounds.min, bounds.max);
+    Ok([lo.x, hi.x].into_iter().flat_map(|x| [lo.y, hi.y].into_iter().flat_map(move |y| [lo.z, hi.z].into_iter().map(move |z| [x, y, z]))).collect())
+}
+
+fn arr(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
 }
 
 /// The circle (or arc of one) an edge's curve lies on, from its exact curve.
@@ -218,6 +550,25 @@ pub fn face_edge_indices(b: &Body, face: usize) -> Vec<usize> {
     crate::offset::face_edges(b.record(), face).into_iter().map(|e| e as usize).collect()
 }
 
+/// The faces that share an edge with face `face` of `b`, each once, in face order (none for a face
+/// out of range, and never `face` itself): read off the record's edge uses, so the cost is the
+/// face's own, not the body's.
+pub fn face_neighbours(b: &Body, face: usize) -> Vec<usize> {
+    if b.is_mesh() {
+        return Vec::new();
+    }
+    let record = b.record();
+    let mut out: Vec<usize> = face_edge_indices(b, face)
+        .into_iter()
+        .filter_map(|e| record.edges.get(e))
+        .flat_map(crate::history::faces_of)
+        .filter(|f| *f != face)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The circle edge `edge` (in the order of [`Body::edges`] and the tessellated mesh's edges)
 /// lies on, if its curve is a circle or an arc of one: exactly from a circle record, and for any
 /// other curve when its points all lie on one circle (a circle held as a rational spline). `None`
@@ -226,19 +577,11 @@ pub fn edge_circle(b: &Body, edge: usize) -> Option<EdgeCircle> {
     if b.is_mesh() {
         return None;
     }
-    let record = b.record();
-    let e = record.edges.get(edge)?;
-    let c = CurveEval::new(e.parameters()).ok()?;
-    let [t0, t1] = e.interval;
+    let c = b.edge_curve(edge)?;
+    let [t0, t1] = c.interval();
     let (start, end) = (c.point(t0)?, c.point(t1)?);
-    if let Curve::Circle { frame, radius } = &e.curve {
-        // The edge runs counter-clockwise about the frame's z from its start to its end, over the
-        // angles of its interval on the circle itself (a NURBS form is parameterised otherwise).
-        let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).unit()?;
-        let closed = e.vertices[0] == e.vertices[1];
-        let [a0, a1] = solidcore_ops::label::edge_curve_interval(e)?;
-        let angle = if closed { std::f64::consts::TAU } else { (a1 - a0).min(std::f64::consts::TAU) };
-        return Some(EdgeCircle { center: Vec3::from(frame.origin), axis, radius: *radius, start, end, angle });
+    if let crate::EdgeCurveKind::Circle { center, axis, radius, span } = c.kind() {
+        return Some(EdgeCircle { center, axis, radius, start, end, angle: span });
     }
     let tol = (b.size() * 1e-7).max(1e-9) * 100.0;
     let samples: Vec<Vec3> = (0..=24).map(|i| c.point(t0 + (t1 - t0) * f64::from(i) / 24.0)).collect::<Option<_>>()?;
@@ -321,6 +664,119 @@ impl FaceSurface {
     }
 }
 
+/// The levels along `plane`'s normal where the line through each of `points` (in the plane) along
+/// it meets `surface` carried on without end (a torus: the span of its bounding sphere, which
+/// holds every meeting): where an extrusion over those points must run to reach it
+/// ([`solidcore_ops::extended_levels::extended_levels`]). Empty for a plane that spans none.
+#[must_use]
+pub fn extended_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3]) -> Vec<f64> {
+    carried_levels(surface, plane, points, false)
+}
+
+/// Where the line through each of `points` along `plane`'s normal truly meets `surface` carried on
+/// without end: as [`extended_levels`], and for a torus the meetings with its tube (up to four a
+/// line) in place of its bounding span. Empty for a plane that spans none.
+#[must_use]
+pub fn meeting_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3]) -> Vec<f64> {
+    carried_levels(surface, plane, points, true)
+}
+
+/// [`meeting_levels`] for the single line through `on` along `dir`: the levels along `dir`, from
+/// `on`, where it truly meets `surface` carried on without end. `None` for a `dir` that is no
+/// direction (zero, or not finite).
+#[must_use]
+pub fn meeting_levels_on_axis(surface: &FaceSurface, on: Vec3, dir: Vec3) -> Option<Vec<f64>> {
+    let plane = solidcore_record::Plane::from_normal(on, dir)?;
+    Some(meeting_levels(surface, &plane, &[on]))
+}
+
+pub use solidcore_ops::axial_section::AxisSpread;
+
+/// Points sampled on each bounding edge by [`faces_about_axis`], ends included.
+const SPREAD_EDGE_POINTS: usize = 96;
+/// The lattice of surface parameters [`faces_about_axis`] samples, a side.
+const SPREAD_GRID: usize = 12;
+
+/// How faces `faces` of `b` lie about the line through `on` along `dir`: solidcore's
+/// [`solidcore_ops::axial_section::spread_about_axis`] (their least and greatest distance from it,
+/// the widest turn about it they leave empty, and the most their normal leans along it) over
+/// points of their exact bounding edges and of their exact surfaces at a lattice of parameters,
+/// with the surfaces' normals there, those on the trimmed faces. Sampled, so a face that reaches
+/// nearer or farther between samples is not seen.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body, a face that is not there, an edge or surface that
+/// does not evaluate, and an axis that is not finite or of no length.
+pub fn faces_about_axis(b: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread> {
+    let fail = |why: &str| KernelError::Failed(format!("faces about an axis: {why}"));
+    if b.is_mesh() {
+        return Err(fail("a mesh body"));
+    }
+    let tol = b.record().tolerance;
+    let (mut points, mut normals) = (Vec::new(), Vec::new());
+    for &face in faces {
+        if face >= b.record().faces.len() {
+            return Err(fail("no such face"));
+        }
+        for edge in face_edge_indices(b, face) {
+            let curve = b.edge_curve(edge).ok_or_else(|| fail("an edge with no curve"))?;
+            let [t0, t1] = curve.interval();
+            for i in 0..=SPREAD_EDGE_POINTS {
+                let t = t0 + (t1 - t0) * i as f64 / SPREAD_EDGE_POINTS as f64;
+                points.push(arr(curve.point(t).ok_or_else(|| fail("an edge that does not evaluate"))?));
+            }
+        }
+        let surface = ExactSurface::of(b.record(), face).map_err(|e| fail(&e.to_string()))?;
+        let [[u0, u1], [v0, v1]] = surface.domain();
+        if ![u0, u1, v0, v1].iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        let at = |lo: f64, hi: f64, i: usize| lo + (hi - lo) * i as f64 / SPREAD_GRID as f64;
+        for i in 0..=SPREAD_GRID {
+            for j in 0..=SPREAD_GRID {
+                let uv = [at(u0, u1, i), at(v0, v1, j)];
+                let [x, y, z] = surface.point(uv).map_err(|e| fail(&e.to_string()))?;
+                if let Some(p) = b.point_lies_on_face(face, Vec3::new(x, y, z), tol)? {
+                    points.push(arr(p));
+                    if let Ok(n) = surface.normal(uv) {
+                        normals.push(n);
+                    }
+                }
+            }
+        }
+    }
+    solidcore_ops::axial_section::spread_about_axis(arr(on), arr(dir), &points, &normals).ok_or_else(|| fail("an axis or point that is not usable"))
+}
+
+/// `count` points `radius` from the line through `on` along `dir`, at `level` along it from
+/// `on`, evenly round it (solidcore's [`solidcore_ops::axial_section::points_round_axis`]): where
+/// to probe the material round a hole. `None` for a number that is not finite or a `dir` of no
+/// length.
+#[must_use]
+pub fn points_round_axis(on: Vec3, dir: Vec3, level: f64, radius: f64, count: usize) -> Option<Vec<Vec3>> {
+    let points = solidcore_ops::axial_section::points_round_axis(arr(on), arr(dir), level, radius, count)?;
+    Some(points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())
+}
+
+fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points: &[Vec3], exact: bool) -> Vec<f64> {
+    use solidcore_ops::extended_levels::{Carried, extended_levels};
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let unit = |u: UnitVec3| arr(u.vec());
+    let carried = match *surface {
+        FaceSurface::Plane { normal, point } => Carried::Plane { point: arr(point), normal: unit(normal) },
+        FaceSurface::Cylinder { origin, axis, radius } => Carried::Cylinder { origin: arr(origin), axis: unit(axis), radius },
+        FaceSurface::Cone { apex, axis, half_angle } => Carried::Cone { apex: arr(apex), axis: unit(axis), half_angle },
+        FaceSurface::Sphere { center, radius } => Carried::Sphere { center: arr(center), radius },
+        FaceSurface::Torus { center, axis, major, minor } if exact => Carried::TorusAbout { center: arr(center), axis: unit(axis), major, minor },
+        FaceSurface::Torus { center, major, minor, .. } => Carried::Torus { center: arr(center), major, minor },
+    };
+    let points: Vec<[f64; 3]> = points.iter().map(|p| arr(*p)).collect();
+    extended_levels(&carried, arr(plane.origin), arr(plane.x), arr(plane.y), &points).unwrap_or_default()
+}
+
+pub use solidcore_ops::bore_copies;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +805,26 @@ mod tests {
         assert!(plane.nearest(Vec3::new(f64::NAN, 0.0, 0.0)).is_none());
     }
 
+    /// A cylinder's side lies at its radius from its axis and right round it; its end cap reaches
+    /// in to the axis.
+    #[test]
+    fn a_cylinders_faces_about_its_axis() {
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        let kinds: Vec<_> = (0..cyl.face_count()).map(|i| face_surface(&cyl, i)).collect();
+        let side = kinds.iter().position(|k| matches!(k, Some(FaceSurface::Cylinder { .. }))).unwrap();
+        let cap = kinds.iter().position(|k| matches!(k, Some(FaceSurface::Plane { .. }))).unwrap();
+        let s = faces_about_axis(&cyl, &[side], Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 2.0)).unwrap();
+        assert!((s.near - 5.0).abs() < 1e-9 && (s.far - 5.0).abs() < 1e-9 && s.gap < 0.2, "{s:?}");
+        let s = faces_about_axis(&cyl, &[cap], Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        assert!(s.near < 1.0 && (s.far - 5.0).abs() < 1e-9, "{s:?}");
+        // The side's normal is square to the axis: it does not lean along it.
+        assert!(faces_about_axis(&cyl, &[side], Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap().lean < 1e-9);
+        // About a line 10 off the axis, the side is seen from one side only (to within the
+        // samples' spacing: its nearest and farthest points fall between them).
+        let s = faces_about_axis(&cyl, &[side], Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        assert!((s.near - 5.0).abs() < 0.02 && (s.far - 15.0).abs() < 0.02 && s.gap > 4.0, "{s:?}");
+    }
+
     /// #11876: A constant-radius fillet (held as a rational spline from SMLib) is recognized as a
     /// torus by face_surface so Quick Measure and Measure report its radius and diameter.
     #[test]
@@ -364,5 +840,226 @@ mod tests {
         assert_eq!(tori.len(), 1, "found: {tori:?}");
         assert!((tori[0].0 - 3.0).abs() < 1e-3, "major radius: {:?}", tori[0].0);
         assert!((tori[0].1 - 2.0).abs() < 1e-3, "minor radius: {:?}", tori[0].1);
+    }
+
+    /// #24340: a cylinder's faces are one cylinder of its radius and two planes; a face past the
+    /// body's is `Other`, not a refusal.
+    #[test]
+    fn face_surface_kind_names_a_cylinders_faces() {
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        let kinds: Vec<FaceSurfaceKind> = (0..cyl.face_count()).map(|i| face_surface_kind(&cyl, i)).collect();
+        let planes = kinds.iter().filter(|k| matches!(k, FaceSurfaceKind::Analytic(FaceSurface::Plane { .. }))).count();
+        let radii: Vec<f64> = kinds
+            .iter()
+            .filter_map(|k| match k {
+                FaceSurfaceKind::Analytic(FaceSurface::Cylinder { radius, .. }) => Some(*radius),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((planes, radii, kinds.len()), (2, vec![5.0], 3), "{kinds:?}");
+        assert_eq!(face_surface_kind(&cyl, cyl.face_count()), FaceSurfaceKind::Other);
+    }
+
+    /// #24340: with no analytic surface found, a face the record holds as a B-spline or NURBS
+    /// surface is `Spline`; a placed revolution (here a line parallel to the axis, which is a
+    /// cylinder's shape) and an analytic label the kernel could not read are `Other`.
+    #[test]
+    fn a_face_with_no_analytic_surface_is_spline_only_when_held_as_one() {
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let spline = Surface::Spline {
+            u_knots: knots.clone(),
+            v_knots: knots.clone(),
+            points: vec![vec![[0.0; 3], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        };
+        let rational = Surface::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            homogeneous: vec![vec![[0.0, 0.0, 0.0, 1.0], [0.0, 2.0, 0.0, 2.0]], vec![[1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]]],
+        };
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let revolution = Surface::PlacedRevolution {
+            profile: Box::new(Curve::Line { start: [5.0, 0.0, 0.0], end: [5.0, 0.0, 10.0] }),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: identity,
+            forward: true,
+        };
+        let plane = Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let ball = Surface::BallPatch { center: [0.0; 3], radius: 2.0 };
+        let kinds: Vec<FaceSurfaceKind> = [&spline, &rational, &revolution, &plane, &ball].into_iter().map(label_kind).collect();
+        use FaceSurfaceKind::{Other, Spline};
+        assert_eq!(kinds, [Spline, Spline, Other, Other, Other]);
+    }
+
+    /// #24340: an analytic surface with a number that is not finite or out of range is `Other`,
+    /// so a reply never writes `null` for one of its numbers: a cone of half-angle 0 (its apex
+    /// at infinity) or of a right angle, a sphere of radius 0, a torus of minor radius -1, a
+    /// cylinder whose origin is not finite. The same surfaces with good numbers are analytic.
+    #[test]
+    fn an_analytic_surface_with_a_bad_number_is_other() {
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        let kind = |s: FaceSurface| FaceSurfaceKind::of_found(&cyl, 0, Some(s));
+        let cone = |apex: Vec3, half_angle: f64| FaceSurface::Cone { apex, axis: UnitVec3::Z, half_angle };
+        let good = [
+            cone(Vec3::new(0.0, 0.0, 15.0), 0.5),
+            FaceSurface::Sphere { center: Vec3::ZERO, radius: 2.0 },
+            FaceSurface::Torus { center: Vec3::ZERO, axis: UnitVec3::Z, major: 10.0, minor: 2.0 },
+            FaceSurface::Cylinder { origin: Vec3::ZERO, axis: UnitVec3::Z, radius: 4.0 },
+        ];
+        for s in good {
+            assert_eq!(kind(s), FaceSurfaceKind::Analytic(s));
+        }
+        let bad = [
+            cone(Vec3::new(0.0, 0.0, f64::INFINITY), 0.0),
+            cone(Vec3::ZERO, 0.0),
+            cone(Vec3::ZERO, std::f64::consts::FRAC_PI_2),
+            FaceSurface::Sphere { center: Vec3::ZERO, radius: 0.0 },
+            FaceSurface::Torus { center: Vec3::ZERO, axis: UnitVec3::Z, major: 10.0, minor: -1.0 },
+            FaceSurface::Cylinder { origin: Vec3::new(f64::NAN, 0.0, 0.0), axis: UnitVec3::Z, radius: 4.0 },
+        ];
+        for s in bad {
+            assert_eq!(kind(s), FaceSurfaceKind::Other, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn same_record_surface_accepts_spline_rounding_and_rejects_shifted_spline() {
+        let base = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[-1200.0, 0.0, 0.0], [-1200.0, -2.0, 0.0]], vec![[-1204.0, -4.0, 3.0], [-1202.0, -4.0, 3.0]]],
+        };
+        let rounded = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![
+                vec![[-1200.0, 1.776e-15, 0.0], [-1200.0, -2.0 + 1.776e-15, 0.0]],
+                vec![[-1204.0, -4.0, 3.0 - 1.776e-15], [-1202.0, -4.0, 3.0]],
+            ],
+        };
+        let shifted = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[-1200.0, 1e-3, 0.0], [-1200.0, -2.0, 0.0]], vec![[-1204.0, -4.0, 3.0], [-1202.0, -4.0, 3.0]]],
+        };
+        let diff_knots = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 2.0, 2.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[-1200.0, 0.0, 0.0], [-1200.0, -2.0, 0.0]], vec![[-1204.0, -4.0, 3.0], [-1202.0, -4.0, 3.0]]],
+        };
+        assert!(same_record_surface(&base, &rounded, 1e-6));
+        assert!(same_record_surface(&rounded, &base, 1e-6));
+        assert!(!same_record_surface(&base, &rounded, 0.0));
+        assert!(!same_record_surface(&base, &shifted, 1e-6));
+        assert!(!same_record_surface(&base, &diff_knots, 1e-6));
+        assert!(!same_record_surface(&base, &base, -1.0));
+        assert!(!same_record_surface(&base, &base, f64::NAN));
+
+        let face = |surface: Surface| Face { surface, nurbs: None, domain: [[0.0, 1.0], [0.0, 1.0]], loops: Vec::new() };
+        assert!(same_face_record_surface(&face(base.clone()), &face(rounded), 1e-6));
+        assert!(!same_face_record_surface(&face(base), &face(shifted), 1e-6));
+
+        let rat_a = Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![vec![[0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 2.0]], vec![[0.0, 1.0, 0.0, 1.0], [2.0, 2.0, 0.0, 2.0]]],
+        };
+        let rat_rounded = Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![vec![[0.0, 1e-15, 0.0, 1.0], [2.0 + 2e-15, 0.0, 0.0, 2.0]], vec![[0.0, 1.0, 0.0, 1.0], [2.0, 2.0, 0.0, 2.0]]],
+        };
+        let rat_diff_weight = Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: vec![vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]], vec![[0.0, 1.0, 0.0, 1.0], [2.0, 2.0, 0.0, 2.0]]],
+        };
+        assert!(same_record_surface(&rat_a, &rat_rounded, 1e-6));
+        assert!(!same_record_surface(&rat_a, &rat_diff_weight, 1e-6));
+    }
+
+    /// A tube turned a whole turn about the line through `(0, axis_y)` along x, from its section
+    /// (x along the axis, y radial) in the XY plane.
+    fn tube(corners: &[(f64, f64)], axis_y: f64) -> Body {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let pts: Vec<Vec2> = corners.iter().map(|&(x, y)| Vec2::new(x, y + axis_y)).collect();
+        let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+        let mut made = crate::revolve(&Plane::XY, &[region], Vec2::new(0.0, axis_y), Vec2::new(1.0, 0.0), std::f64::consts::TAU).unwrap();
+        assert_eq!(made.len(), 1);
+        made.remove(0)
+    }
+
+    /// Two tubes end to end (bore 40, wall 8): a 60° V, a land 2 and a gap 2, the right tube's
+    /// axis `lift` above the left one's.
+    fn v_tubes(lift: f64) -> (Body, Body) {
+        let o = 6.0 * 30.0_f64.to_radians().tan();
+        let left = tube(&[(-30.0, 40.0), (-1.0, 40.0), (-1.0, 42.0), (-1.0 - o, 48.0), (-30.0, 48.0)], 0.0);
+        let right = tube(&[(1.0, 40.0), (30.0, 40.0), (30.0, 48.0), (1.0 + o, 48.0), (1.0, 42.0)], lift);
+        (left, right)
+    }
+
+    fn every_face<'a>(bodies: &[&'a Body]) -> Vec<(&'a Body, usize)> {
+        bodies.iter().flat_map(|b| (0..b.record().faces.len()).map(move |f| (*b, f))).collect()
+    }
+
+    /// Two tubes' cylinders, bevel cones, lands and end planes share the tube's axis; a right
+    /// tube 0.01 off it is named; planes alone give none (T49, #18500).
+    #[test]
+    fn faces_of_two_tubes_share_their_axis() {
+        let (left, right) = v_tubes(0.0);
+        let faces = every_face(&[&left, &right]);
+        match common_axis(&faces).unwrap() {
+            CommonAxis::About { origin, axis, .. } => {
+                assert!(origin[1].abs() < 1e-9 && origin[2].abs() < 1e-9, "{origin:?}");
+                assert!((axis[0].abs() - 1.0).abs() < 1e-12, "{axis:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let (left, right) = v_tubes(0.01);
+        let left_faces = left.record().faces.len();
+        match common_axis(&every_face(&[&left, &right])).unwrap() {
+            CommonAxis::NotAbout { face } => assert!(face >= left_faces, "a right tube's face: {face}"),
+            other => panic!("{other:?}"),
+        }
+        let planes: Vec<(&Body, usize)> =
+            every_face(&[&left]).into_iter().filter(|&(b, f)| matches!(face_surface(b, f), Some(FaceSurface::Plane { .. }))).collect();
+        assert_eq!(planes.len(), 2, "the land and the far end");
+        assert_eq!(common_axis(&planes).unwrap(), CommonAxis::Undetermined);
+        assert!(common_axis(&[(&left, 99)]).is_err());
+    }
+
+    /// A tube's land (a plane square to its axis) cut by a plane through the axis: its two lines,
+    /// from the bore to the bevel; `axial_face_section` still leaves planes to its caller.
+    #[test]
+    fn a_plane_face_square_to_the_axis_gives_its_lines() {
+        let (left, _) = v_tubes(0.0);
+        let land = (0..left.record().faces.len())
+            .find(|&f| matches!(face_surface(&left, f), Some(FaceSurface::Plane { point, .. }) if (point.x + 1.0).abs() < 1e-9))
+            .unwrap();
+        let plane = solidcore_record::Plane::XY;
+        assert!(axial_face_section(&left, land, &plane).unwrap().is_none());
+        let mut ys: Vec<[f64; 2]> = match revolved_face_section(&left, land, &plane).unwrap() {
+            Some(pieces) => pieces
+                .into_iter()
+                .map(|p| match p {
+                    AxialPiece::Line { start, end } => {
+                        assert!((start[0] + 1.0).abs() < 1e-9 && (end[0] + 1.0).abs() < 1e-9, "{start:?} {end:?}");
+                        let (a, b) = (start[1].min(end[1]), start[1].max(end[1]));
+                        [a, b]
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect(),
+            None => panic!("no section"),
+        };
+        ys.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let want = [[-42.0, -40.0], [40.0, 42.0]];
+        assert_eq!(ys.len(), 2, "{ys:?}");
+        for (got, want) in ys.iter().zip(want) {
+            assert!((got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9, "{got:?} {want:?}");
+        }
+        // a plane through the land's own plane gives none
+        let along = solidcore_record::Plane { origin: Vec3::new(-1.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        assert!(revolved_face_section(&left, land, &along).unwrap().is_none());
     }
 }
