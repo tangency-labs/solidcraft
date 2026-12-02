@@ -9288,6 +9288,227 @@ fn a_full_round_whose_rails_meet_along_part_of_one_of_them() {
     }
 }
 
+/// The twelve edges of the box from the origin to `size`, by their midpoints.
+fn box_edges(b: &Body, size: [f64; 3]) -> Vec<usize> {
+    let [x, y, z] = size;
+    let mut points = Vec::new();
+    for (v, w) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        points.push([x / 2.0, v * y, w * z]);
+        points.push([v * x, y / 2.0, w * z]);
+        points.push([v * x, w * y, z / 2.0]);
+    }
+    points.into_iter().map(|p| edge_at(b, p)).collect()
+}
+
+/// #23551: a plate, all twelve edges rounded at half its thickness, is the rectangle at its
+/// mid-plane (less the radius all round) swelled by the radius: each side face a half
+/// cylinder, the edges across the thickness keeping no round of their own, each corner an
+/// eighth of a ball. By Steiner's formula for a rectangle of area A and perimeter P swelled by r
+/// the volume is 2 r A + P pi r^2 / 2 + 4 pi r^3 / 3 and the area 2 A + P pi r + 4 pi r^2: for
+/// 40 x 30 x 6 at r 3, 4896 + 558 pi and 1632 + 384 pi. It holds with the thickness along each
+/// axis and in any order of the edges. Just under the full round, r 2.99 builds as before.
+#[test]
+fn a_plate_s_twelve_edges_at_half_its_thickness_are_a_full_round() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    // (size, radius, the thickness's axis)
+    let plates: [([f64; 3], f64, usize); 4] = [
+        ([40.0, 30.0, 6.0], 3.0, 2),
+        ([50.0, 20.0, 4.0], 2.0, 2),
+        ([6.0, 40.0, 30.0], 3.0, 0),
+        ([40.0, 6.0, 30.0], 3.0, 1),
+    ];
+    for (size, r, thin) in plates {
+        for reversed in [false, true] {
+            let case = format!("{size:?} r {r}, reversed {reversed}");
+            let b = make_box([0.0; 3], size).unwrap();
+            let mut edges = box_edges(&b, size);
+            if reversed {
+                edges.reverse();
+            }
+            let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            assert_eq!(b.counts().unwrap(), [18, 32, 16], "{case}");
+            assert_eq!(made.made.len(), 16, "{case}: {made:?}");
+            assert!(made.dropped.iter().all(|d| !d), "{case}: {made:?}");
+            let [a, c] = match thin {
+                0 => [size[1], size[2]],
+                1 => [size[0], size[2]],
+                _ => [size[0], size[1]],
+            };
+            let (area, perimeter) = ((a - 2.0 * r) * (c - 2.0 * r), 2.0 * (a + c - 4.0 * r));
+            let want = 2.0 * r * area + perimeter * PI * r * r / 2.0 + 4.0 * PI * r * r * r / 3.0;
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{case}: volume {} vs {want}",
+                volume(&b)
+            );
+            let want = 2.0 * area + perimeter * PI * r + 4.0 * PI * r * r;
+            let got = b.area(1e-8).unwrap();
+            assert!(rel(got, want) < 1e-9, "{case}: area {got} vs {want}");
+        }
+    }
+    let size = [40.0, 30.0, 6.0];
+    let b = make_box([0.0; 3], size).unwrap();
+    let edges = box_edges(&b, size);
+    blend(&b, Blend::Round, &edges, &[2.99], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// #23551's two turns are for a plate's full round only: whatever else the kernel refuses as
+/// taking a face whole stays refused as before (above the full round, faces that become a
+/// point, a chamfer, unequal radii, open corners, a setback, a concave corner, corners that
+/// are not square, swept turns).
+#[test]
+fn what_is_not_a_plate_s_full_round_stays_refused() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let plate = [40.0, 30.0, 6.0];
+    let all = |size: [f64; 3]| {
+        let b = make_box([0.0; 3], size).unwrap();
+        let edges = box_edges(&b, size);
+        (b, edges)
+    };
+    let mut got: Vec<(&str, Result<solidcore_ops::Blended, Error>)> = Vec::new();
+    let (b, e) = all(plate);
+    got.push((
+        "plate r 3.01",
+        blend(&b, Blend::Round, &e, &[3.01], &[], Corners::Filled),
+    ));
+    let (b, e) = all([6.0, 6.0, 6.0]);
+    got.push((
+        "cube 6 r 3",
+        blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
+    ));
+    let (b, e) = all([6.0, 6.0, 40.0]);
+    got.push((
+        "bar 6 x 6 x 40 r 3",
+        blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
+    ));
+    let (b, e) = all(plate);
+    got.push((
+        "plate chamfer 3",
+        blend(&b, Blend::Chamfer, &e, &[3.0], &[], Corners::Filled),
+    ));
+    let (b, e) = all(plate);
+    // box_edges lists the uprights third in each group of three
+    let sizes: Vec<f64> = (0..12)
+        .map(|i| if i % 3 == 2 { 2.0 } else { 3.0 })
+        .collect();
+    got.push((
+        "plate uprights r 2",
+        blend(&b, Blend::Round, &e, &sizes, &[], Corners::Filled),
+    ));
+    let (b, e) = all(plate);
+    got.push((
+        "plate open corners",
+        blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Open),
+    ));
+    let (b, e) = all(plate);
+    let back = [SetBack {
+        vertex: 0,
+        distance: 4.0,
+    }];
+    got.push((
+        "plate setback",
+        blend(&b, Blend::Round, &e, &[3.0], &back, Corners::Filled),
+    ));
+    let b = make_box([0.0; 3], plate).unwrap();
+    let notch = make_box([20.0, 15.0, -1.0], [21.0, 16.0, 8.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(b, notch, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+    got.push((
+        "L plate r 3",
+        blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
+    ));
+    // not square: a parallelogram plate's corner balls are one point too
+    let corners = [(0.0, 0.0), (40.0, 0.0), (50.0, 30.0), (10.0, 30.0)];
+    let profile: Vec<_> = (0..4)
+        .map(|i| segment(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let b = swept(&profile, 6.0);
+    let e: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+    got.push((
+        "parallelogram plate r 3",
+        blend(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled),
+    ));
+    let (b, e) = all(plate);
+    let options = BlendOptions {
+        turn: Turn::Swept,
+        ..BlendOptions::default()
+    };
+    got.push((
+        "plate swept turns",
+        blend_with(&b, Blend::Round, &e, &[3.0], &[], Corners::Filled, options),
+    ));
+    // as main refuses each (main 23ccfa4da21); the parallelogram reaches the squareness check
+    // and the swept turns the request's own
+    let want: [(&str, FitKind, Option<solidcore_ops::RoomReason>); 10] = [
+        (
+            "plate r 3.01",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        (
+            "cube 6 r 3",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        (
+            "bar 6 x 6 x 40 r 3",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        (
+            "plate chamfer 3",
+            FitKind::Distance,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        ("plate uprights r 2", FitKind::Radius, None),
+        (
+            "plate open corners",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        (
+            "plate setback",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        (
+            "L plate r 3",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        (
+            "parallelogram plate r 3",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+        (
+            "plate swept turns",
+            FitKind::Radius,
+            Some(solidcore_ops::RoomReason::FaceConsumed),
+        ),
+    ];
+    assert_eq!(got.len(), want.len());
+    for ((case, r), (named, fit, reason)) in got.iter().zip(want) {
+        assert_eq!(*case, named);
+        match r {
+            Err(Error::TooLarge {
+                size, kind, why, ..
+            }) if reason.is_some() => {
+                assert!((size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                assert_eq!((kind, why), (&fit, &reason), "{case}: {r:?}");
+            }
+            Err(Error::NoRoom) if reason.is_none() => {}
+            _ => panic!("{case}: {r:?}"),
+        }
+    }
+}
+
 /// The half capsule's outline from pole to pole (the line x = 5 and its two quarter arcs) is
 /// one chain that ends at the spheres' poles, where it runs on into the arcs left sharp. A
 /// chamfer or a round of it failed ("Fillet Surface Computation Failure", status 1001): the
