@@ -22,10 +22,14 @@
 //! (the goldens' generated `blend.fillet_geom_p2` case `gen0177`, at `ang_tol` 1.2, was fitted
 //! only by chance in its last pass); each refinement pass orients every station's tangent
 //! along the tangent of the station before it. Not the fork's: a station off
-//! the surface's domain in a direction the surface is not closed in is the curve leaving the
-//! surface, and the trace reports leaving its domain (`SM_ERR`), where the fork marches on
-//! along the B-spline's extrapolation (the goldens' generated `blend.fillet_geom_p2` case
-//! `gen0014` reached u = -6e5 on a surface of domain [0, 1]). Bounds: the march
+//! the surface's domain in a direction the surface is not closed in is rejected; the step is
+//! halved first (as for a turn past `ang_tol`), because on a surface whose parameter speed
+//! varies steeply (a chamfer's ruled surface between rational rails with unequal weights, #2797)
+//! a linear UV step from a slow side can overshoot the entire domain before landing on the
+//! crossing. When the halved step vanishes while still off the domain, the trace reports leaving
+//! its domain (`SM_ERR`), where the fork marches on along the B-spline's extrapolation (the
+//! goldens' generated `blend.fillet_geom_p2` case `gen0014` reached u = -6e5 on a surface of
+//! domain [0, 1]). Bounds: the march
 //! and the refinement together hold at most [`MAX_STATIONS`] stations; a curve whose spans
 //! still miss the exact curve when refining would pass it can't be fitted (`SM_ERR`), as when
 //! its 20 passes run out. Each pass splits every span that misses, so without the bound a
@@ -236,7 +240,13 @@ impl Tracer<'_> {
     /// from the chord, and the point in the middle lies farther from either station than the
     /// chord is long. The first step is half the chord. `None` where a station has no speed,
     /// a side is not a number, or 256 steps find no point in the middle half.
-    fn between(&self, a: &Station, b: &Station, ang_tol: f64) -> Result<Option<Point2>> {
+    fn between_in_domain(
+        &self,
+        a: &Station,
+        b: &Station,
+        ang_tol: f64,
+        on_domain: &impl Fn(Point2) -> bool,
+    ) -> Result<Option<Point2>> {
         let chord = b.x - a.x;
         let mid = a.x + chord * 0.5;
         let length = chord.length();
@@ -250,11 +260,17 @@ impl Tracer<'_> {
             if !(speed > 0.0) {
                 return Ok(None);
             }
-            let mut uv = Point2::new(
+            let predicted = Point2::new(
                 last.uv.x + h * last.rate.x / speed,
                 last.uv.y + h * last.rate.y / speed,
             );
-            if !self.onto_plane(&mut uv)? {
+            let mut uv = predicted;
+            let ok = match self.onto_plane(&mut uv) {
+                Ok(ok) => ok,
+                Err(_) if !on_domain(predicted) || !on_domain(uv) => false,
+                Err(err) => return Err(err),
+            };
+            if !ok || !on_domain(uv) {
                 h *= 0.5;
                 continue;
             }
@@ -495,26 +511,23 @@ pub fn surface_plane_curve(
                 why: "re-evaluating an accepted station found no speed along the uv rate the tracer built there to have unit 3D speed on the same surface",
             }));
         }
-        let mut next = Point2::new(
+        let predicted = Point2::new(
             last.uv.x + h * last.rate.x / speed,
             last.uv.y + h * last.rate.y / speed,
         );
-        let ok = tr.onto_plane(&mut next)?;
+        let mut next = predicted;
+        let ok = match tr.onto_plane(&mut next) {
+            Ok(ok) => ok,
+            Err(_) if !on_domain(predicted) || !on_domain(next) => false,
+            Err(err) => return Err(err),
+        };
+        let in_domain = ok && on_domain(next);
         let mut turned = None;
-        if ok {
+        if in_domain {
             let (tn, rn) = tr.tangent(next, last.t)?;
             turned = Some((tn, rn, tn.angle_between(last.t)?));
         }
         match turned {
-            Some(_) if !on_domain(next) => {
-                return Err(SolidError::blend(
-                    OP,
-                    BlendFailure::PlaneCurveLeavesDomain {
-                        u: next.x,
-                        v: next.y,
-                    },
-                ));
-            }
             Some((tn, rn, turn)) if turn <= ang_tol => {
                 let x = surf.evaluate_point(k, next)?;
                 last = Station {
@@ -531,6 +544,15 @@ pub fn surface_plane_curve(
             _ => {
                 h *= 0.5;
                 if h < 1.0e-9 * tr.scale {
+                    if ok && !in_domain {
+                        return Err(SolidError::blend(
+                            OP,
+                            BlendFailure::PlaneCurveLeavesDomain {
+                                u: next.x,
+                                v: next.y,
+                            },
+                        ));
+                    }
                     return Err(SolidError::blend(
                         OP,
                         BlendFailure::PlaneCurveStepVanished {
@@ -626,16 +648,29 @@ pub fn surface_plane_curve(
                 let at = sa + 0.25 * f64::from(q) * (sb - sa);
                 let m = c3d.evaluate_point(k, at)?;
                 let w = uv_surface.evaluate_point(k, at)?;
-                let mut on_uv = Point2::new(w.x, w.y);
-                let ok = tr.onto_plane(&mut on_uv)?;
+                let w_uv = Point2::new(w.x, w.y);
+                if !on_domain(w_uv) {
+                    span_ok = false;
+                    break;
+                }
+                let mut on_uv = w_uv;
+                let ok = match tr.onto_plane(&mut on_uv) {
+                    Ok(ok) => ok,
+                    Err(_) if !on_domain(on_uv) => false,
+                    Err(err) => return Err(err),
+                };
+                if !ok || !on_domain(on_uv) {
+                    span_ok = false;
+                    break;
+                }
                 let exact = surf.evaluate_point(k, on_uv)?;
-                let on_surface = surf.evaluate_point(k, Point2::new(w.x, w.y))?;
-                if !ok || m.distance(exact) > 0.1 * tol || on_surface.distance(exact) > 0.1 * tol {
+                let on_surface = surf.evaluate_point(k, w_uv)?;
+                if m.distance(exact) > 0.1 * tol || on_surface.distance(exact) > 0.1 * tol {
                     span_ok = false;
                 }
             }
             if !span_ok {
-                match tr.between(a, b, ang_tol)? {
+                match tr.between_in_domain(a, b, ang_tol, &on_domain)? {
                     Some(mid_uv) => off.push((j, mid_uv)),
                     None => missed = true,
                 }
@@ -738,6 +773,13 @@ pub fn ends_on_both(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+impl Tracer<'_> {
+    fn between(&self, a: &Station, b: &Station, ang_tol: f64) -> Result<Option<Point2>> {
+        self.between_in_domain(a, b, ang_tol, &|_| true)
+    }
 }
 
 #[cfg(test)]
@@ -1175,5 +1217,116 @@ mod tests {
             assert!((p.x + 1.0e-5 * p.y).abs() <= 0.1 * tol, "{i}: {p:?}");
             assert!((p.z - 0.1 * p.x * p.x).abs() <= 0.1 * tol, "{i}: {p:?}");
         }
+    }
+
+    /// SolidCraft #2797: a rational ruled surface whose rail weights differ 25-fold (`w = 25` at
+    /// `v = 0` vs `w = 1` at `v = 1`) has `dv/ds ≈ 25` at `v = 0`, so the march's first linear
+    /// UV step (`h = 0.0625 * chord`) predicts `v ≈ 1.57 > 1.0`. Halving `h` keeps the trace
+    /// inside `[0, 1]` and produces the exact crossing from `v = 0` to `v = 1`, both with
+    /// clamped and out-of-bounds surface evaluation.
+    #[test]
+    fn a_steep_rational_parametrization_halves_its_step_instead_of_leaving_domain() {
+        let k = Kernel::new(&KernelOptions::default());
+        // Degree 2 in u, degree 1 in v over [0, 1] x [0, 1]:
+        //   v = 0 (w0 = 25): (u, 0, u^2 - 0.25)  -> crosses z = 0 at u = 0.5, P = (0.5, 0, 0)
+        //   v = 1 (w1 = 1):  (u, 1, u^2 - 0.36)  -> crosses z = 0 at u = 0.6, P = (0.6, 1, 0)
+        let (w0, w1) = (25.0, 1.0);
+        let z0 = [
+            blossom(2, 2, 0, 0.0, 1.0),
+            blossom(2, 2, 1, 0.0, 1.0),
+            blossom(2, 2, 2, 0.0, 1.0),
+        ];
+        let net: Vec<Vec<CPoint>> = (0..=2)
+            .map(|i| {
+                let u = blossom(2, 1, i, 0.0, 1.0);
+                let zu = z0[i as usize];
+                vec![
+                    CPoint::new(w0 * u, 0.0, w0 * (zu - 0.25), w0),
+                    CPoint::new(w1 * u, w1, w1 * (zu - 0.36), w1),
+                ]
+            })
+            .collect();
+        let uk = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let vk = [0.0, 0.0, 1.0, 1.0];
+        let floor = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        let start = Point3::new(0.5, 0.0, 0.0);
+        let end = Point3::new(0.6, 1.0, 0.0);
+        let tol = 1.0e-5;
+
+        for out_of_bounds in [false, true] {
+            let mut surf = Surface::from(
+                BSplineSurface::from_data(2, 1, 2, 1, 5, 3, &net, &uk, &vk).unwrap(),
+            );
+            crate::surface::surface::p3::set_out_of_bounds_enabled(&mut surf, out_of_bounds);
+            let c = surface_plane_curve(&k, &surf, &floor, start, end, None, tol, 0.1).unwrap();
+            let ivl = c.curve_3d.natural_interval();
+            assert!(
+                c.curve_3d.evaluate_point(&k, ivl.min()).unwrap().distance(start) <= 1.0e-10,
+                "out_of_bounds={out_of_bounds}"
+            );
+            assert!(
+                c.curve_3d.evaluate_point(&k, ivl.max()).unwrap().distance(end) <= 1.0e-10,
+                "out_of_bounds={out_of_bounds}"
+            );
+            for i in 0..=40 {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 40.0;
+                let p = c.curve_3d.evaluate_point(&k, t).unwrap();
+                let uv = c.uv_surface.evaluate_point(&k, t).unwrap();
+                assert!(p.z.abs() <= 0.1 * tol, "out_of_bounds={out_of_bounds} {i}: {p:?}");
+                assert!(
+                    (-1.0e-9..=1.0 + 1.0e-9).contains(&uv.x)
+                        && (-1.0e-9..=1.0 + 1.0e-9).contains(&uv.y),
+                    "out_of_bounds={out_of_bounds} {i}: uv={uv:?}"
+                );
+                let on = surf.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                assert!(
+                    on.distance(p) <= 0.1 * tol,
+                    "out_of_bounds={out_of_bounds} {i}: on={on:?} p={p:?}"
+                );
+            }
+        }
+    }
+
+    /// Halving `h` on an out-of-domain predictor step must still report
+    /// `BlendFailure::PlaneCurveLeavesDomain` (not `PlaneCurveStepVanished`) when the crossing
+    /// genuinely exits an open boundary before reaching the end.
+    #[test]
+    fn a_crossing_that_leaves_an_open_boundary_still_reports_leaving_domain() {
+        let k = Kernel::new(&KernelOptions::default());
+        // (u, v, v - 0.5) over [0, 1] x [0, 1], cut by z = 0 along v = 0.5.
+        // Starting at (0.5, 0.5, 0) with heading (-1, 0, 0) marches straight through u = 0,
+        // away from end = (0.9, 0.5, 0).
+        let surf = graph(1, 1, [0.0, 1.0, 0.0, 1.0], &[(1.0, 0, 1), (-0.5, 0, 0)]);
+        let floor = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        let err = surface_plane_curve(
+            &k,
+            &surf,
+            &floor,
+            Point3::new(0.5, 0.5, 0.0),
+            Point3::new(0.9, 0.5, 0.0),
+            Some(Vec3::new(-1.0, 0.0, 0.0)),
+            1.0e-5,
+            0.1,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.blend_failure(),
+                Some(BlendFailure::PlaneCurveLeavesDomain { u, .. }) if *u < 0.0
+            ),
+            "{err:?}"
+        );
     }
 }
