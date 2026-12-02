@@ -1177,11 +1177,6 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
             b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
-            b.report = cmds
-                .iter()
-                .zip(&p.replies)
-                .find(|((c, p), _)| c == "solid.living_hinge" || p.get("command").and_then(Value::as_str) == Some("solid.living_hinge"))
-                .map(|(_, r)| r.clone());
             b.centrelines = crate::dialogs_frame::centrelines(&p);
             b.placed = combine_freedom(cmds, &p);
             if let Some((command, params)) = cmds.first() {
@@ -1194,13 +1189,28 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
                 }
             }
             b.report = cmds.iter().zip(&p.replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone());
+            // A Living Hinge reports in Edit Feature too: the redefine's reply has no counts, so
+            // they come from what the edited feature counted.
+            if b.report.is_none()
+                && let Some((_, r)) = cmds
+                    .iter()
+                    .zip(&p.replies)
+                    .find(|((c, q), _)| c == "timeline.redefine" && q.get("command").and_then(Value::as_str) == Some("solid.living_hinge"))
+                && let Some(h) = r.get("feature").and_then(Value::as_u64).and_then(|id| p.after.living_hinge_report(id))
+            {
+                b.report = Some(serde_json::json!({
+                    "slots": h.slots, "rows": h.rows, "whole": h.whole, "shortened": h.shortened, "run_out": h.run_out,
+                    "left_out": h.left_out, "cut_length_mm": h.cut_length, "outline_length_mm": h.outline_length,
+                    "open_area_mm2": h.open_area, "band_width_mm": h.band_width,
+                }));
+            }
             Ok(b)
         }
     }
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot"];
+const REPORTS: &[&str] = &["solid.tab_slot", "solid.living_hinge"];
 
 /// The tool body of a feature that adds or removes one, built on its own (as a new body): what
 /// its live preview shows, without the boolean. When even the tool fails, the feature's own
@@ -2779,6 +2789,28 @@ mod tests {
         let built = compute(&s, &[cmd], colors()).unwrap();
         assert!(built.error.is_none(), "{:?}", built.error);
         assert_eq!(built.replaced, vec!["Plate".to_string()]);
+    }
+
+    /// The Living Hinge dialog's report lines read the preview's reply, new and in Edit Feature;
+    /// a later rule for Tab and Slot's report had replaced it, so the dialog showed none.
+    #[test]
+    fn a_living_hinge_preview_keeps_its_report() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "offset": 3, "name": "HingeArea"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [40, 0], "p1": [80, 80]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let params = json!({"sketch": "HingeArea", "slot_length": 20, "bridge": 3, "row_spacing": 1.5, "angle": "90 deg"});
+        let built = compute(&s, &[("solid.living_hinge".to_string(), params.clone())], colors()).unwrap();
+        assert_eq!(built.report.as_ref().and_then(|r| r["slots"].as_u64()), Some(95), "{:?}", built.report);
+
+        let id = s.execute("solid.living_hinge", &params).unwrap()["feature"].as_u64().unwrap();
+        let mut edit = params;
+        edit["row_spacing"] = json!(2);
+        let cmd = ("timeline.redefine".to_string(), json!({"feature": id, "command": "solid.living_hinge", "params": edit}));
+        let built = compute(&s, &[cmd], colors()).unwrap();
+        let slots = built.report.as_ref().and_then(|r| r["slots"].as_u64());
+        assert!(slots.is_some_and(|n| n > 0 && n < 95), "{:?}", built.report);
     }
 
     /// A combine's result is drawn selected (its target stays picked until OK), never tinted,
