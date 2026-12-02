@@ -239,3 +239,49 @@ fn orbit_turns_only_the_view_the_hold_started_on() {
     }
     assert_eq!(h.app.cam.back(), before, "a hold started over the toolbar");
 }
+
+#[test]
+fn cursor_orbit_pivots_under_the_pen_hold_start() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    h.app.home.open = false;
+    h.app.run("solid.box", serde_json::json!({"length": 40, "width": 40, "height": 20})).unwrap();
+    h.call("ui.view", serde_json::json!({"view": "top"}));
+    h.call("ui.camera", serde_json::json!({"target": [20, 20, 0], "distance": 200}));
+    h.settle();
+    h.app.preferences.orbit_around = crate::prefs::OrbitAround::Cursor;
+    let [x, y] = h.at(&serde_json::json!({"world": [30, 25, 20]})).unwrap();
+    let from = pos2(x as f32, y as f32);
+    h.frame_with_input(vec![Event::PointerMoved(from)], stream(vec![pen(Phase::Down, from, 2)]));
+    let rect = h.app.viewport.rect.unwrap();
+    let proj = crate::viewport::projection(&h.app, rect);
+    let pivot = crate::prefs::pivot_under(&h.app, &proj, from);
+    assert_ne!(pivot, crate::prefs::pivot_under(&h.app, &proj, rect.center()));
+    let before = h.app.cam;
+    let to = from + egui::vec2(30.0, 10.0);
+    h.frame_with_input(vec![Event::PointerMoved(to)], stream(vec![pen(Phase::Move, to, 2)]));
+    let actual = h.app.cam;
+    h.app.cam = before;
+    crate::navigation::orbit(&mut h.app, rect, 30.0, 10.0, Some(from));
+    assert_eq!(actual, h.app.cam, "the pen uses the point under its press");
+}
+
+#[test]
+fn orbit_keeps_motion_and_origin_when_released_in_the_same_frame() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
+    let to = AT + egui::vec2(30.0, 10.0);
+    run(&mut h, vec![pen(Phase::Move, to, 2), pen(Phase::Up, to, 0)], vec![]);
+    assert_eq!(h.app.pen_buttons.orbit_from(), Some(AT));
+    assert_eq!(h.app.pen_buttons.take_orbit(), egui::vec2(30.0, 10.0));
+    assert_eq!(h.app.pen_buttons.orbit_from(), None);
+    assert_eq!(h.app.pen_buttons.orbit, Vec2::ZERO);
+}
+
+#[test]
+fn two_buttons_on_orbit_count_each_movement_once() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    h.app.preferences.pen_buttons.insert(PenButton::Side, PenJob::Orbit);
+    run(&mut h, vec![pen(Phase::Down, AT, 2 | 4)], vec![]);
+    run(&mut h, vec![pen(Phase::Move, AT + egui::vec2(30.0, 10.0), 2 | 4)], vec![]);
+    assert_eq!(h.app.pen_buttons.orbit, egui::vec2(30.0, 10.0));
+}

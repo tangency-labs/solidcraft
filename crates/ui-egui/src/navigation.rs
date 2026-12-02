@@ -1294,14 +1294,15 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // A pen button set to Orbit turns the view while it's held and the pen moves (`pen_buttons`):
     // only the view the hold started on, as a mouse orbit does, and once a frame. It keeps turning
     // when the pen leaves the view, as a mouse orbit's drag does.
-    let pen_owns = app.pen_buttons.orbit_from().is_some_and(|p| {
+    let pen_from = app.pen_buttons.orbit_from();
+    let pen_owns = pen_from.is_some_and(|p| {
         ui.is_enabled() && input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
     });
     if pen_owns && caps.orbit && !touch.active {
-        let pen = std::mem::take(&mut app.pen_buttons.orbit);
+        let pen = app.pen_buttons.take_orbit();
         if pen != egui::Vec2::ZERO {
             app.cancel_view_animation();
-            orbit(app, rect, f64::from(pen.x), f64::from(pen.y), None);
+            orbit(app, rect, f64::from(pen.x), f64::from(pen.y), pen_from);
         }
     }
     if touch.active {

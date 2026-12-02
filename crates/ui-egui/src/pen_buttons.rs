@@ -100,12 +100,20 @@ pub struct State {
     modifiers: egui::Modifiers,
     /// How far the pen moved with an Orbit button held in this frame: the view turns by it, once.
     pub(crate) orbit: Vec2,
+    /// The start point for accumulated motion, kept even when its button was released.
+    orbit_origin: Option<Pos2>,
 }
 
 impl State {
-    /// Where the Orbit button held now went down: only the view under that point turns.
+    /// Where the pending motion or current Orbit hold began: only that view turns.
     pub(crate) fn orbit_from(&self) -> Option<Pos2> {
-        self.held.iter().flatten().find(|h| h.job == PenJob::Orbit).map(|h| h.from)
+        self.orbit_origin.or_else(|| self.held.iter().flatten().find(|h| h.job == PenJob::Orbit).map(|h| h.from))
+    }
+
+    /// Consume this frame's motion and its start point together.
+    pub(crate) fn take_orbit(&mut self) -> Vec2 {
+        self.orbit_origin = None;
+        std::mem::take(&mut self.orbit)
     }
 
     /// Let go of the hold in `slot`, releasing its part of the synthetic right button at `at`.
@@ -132,7 +140,7 @@ impl State {
 /// platform made of a button with a job. Nothing at all without a job.
 pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
     let state = &mut app.pen_buttons;
-    state.orbit = Vec2::ZERO;
+    state.take_orbit();
     if let Some(m) = raw.events.iter().rev().find_map(|e| if let Event::ModifiersChanged(m) = e { Some(*m) } else { None }) {
         state.modifiers = m;
     }
@@ -165,6 +173,7 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
     let mut run = Vec::new();
     for e in &events {
         let pos = e.sample.pos;
+        let mut orbit = None;
         for (slot, button, job) in &jobs {
             let held = state.held.get(*slot).is_some_and(Option::is_some);
             match (held, button.held(e)) {
@@ -189,7 +198,7 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
                     if let Some(h) = state.held.get_mut(*slot).and_then(Option::as_mut) {
                         h.moved |= beyond_slop(h.from, pos);
                         if h.job == PenJob::Orbit && h.moved {
-                            state.orbit += pos - h.at;
+                            orbit.get_or_insert((h.from, pos - h.at));
                         }
                         h.at = pos;
                     }
@@ -197,6 +206,10 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
                 (true, false) => state.end(*slot, Some(pos), &mut out),
                 (false, false) => {}
             }
+        }
+        if let Some((from, delta)) = orbit {
+            state.orbit_origin.get_or_insert(from);
+            state.orbit += delta;
         }
     }
     // Every contact was lost (the window lost focus, the page was hidden): no release will come.
