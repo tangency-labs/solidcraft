@@ -190,6 +190,11 @@ fn state_for_link<'a>(
         if let Some(source) = result.to_mut().sketches.iter_mut().find(|sketch| sketch.feature == pin.sketch) {
             let source = std::sync::Arc::make_mut(source);
             source.plane = crate::eval::placed_plane(&correction, &source.plane)?;
+            for wire in source.sketch.wires.iter_mut().filter(|wire| wire.space == solidcraft_sketch::WireSpace::Component) {
+                for p in &mut wire.pts {
+                    *p = crate::apply_point(&correction, *p);
+                }
+            }
         }
     }
     Ok(result)

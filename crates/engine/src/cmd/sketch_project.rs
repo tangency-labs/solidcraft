@@ -1245,7 +1245,6 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break_link";
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     let links = sketch_store::update(s, id, |s, doc, sk| {
-        refresh(s, doc, id, sk);
         let mut links: Vec<String> = Vec::new();
         if let Some(l) = str_(p, "link") {
             if sk.link(l).is_none() {
@@ -1269,6 +1268,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
         if links.is_empty() {
             return Err(bad(cmd, "give `link` or `entities`"));
         }
+        refresh(s, doc, id, sk);
         for l in &links {
             sk.break_link(l)?;
         }

@@ -1556,7 +1556,17 @@ fn include_3d_picks_and_includes_other_sketch_points_in_3d() {
     let state = crate::open_meshing::session_world(&h.app.session);
     let sk = &state.sketch(dst).unwrap().sketch;
     assert_eq!(sk.wires.len(), 1, "expected 1 included 3D point wire: {:?}", sk.wires);
+    let wire_id = sk.wires[0].id.clone();
     assert_eq!(sk.wires[0].pts.len(), 1);
     assert!(sk.wires[0].pts[0].dist(world) < 1e-6, "included point should stay at {world:?}, got {:?}", sk.wires[0].pts[0]);
     assert_eq!(sk.points.len(), 1, "active sketch should not flatten the point onto its plane: {:?}", sk.points);
+
+    // The included 1-point wire is also pickable with default preferences (`select_3d_curve_points` off).
+    assert!(!h.app.preferences.select_3d_curve_points);
+    let hits_after = crate::viewport::pick(&h.app, &proj, screen);
+    let want_3d = format!("{wire_id}:0");
+    assert!(
+        hits_after.iter().any(|hit| matches!(hit, crate::viewport::Hit::SketchPoint3d { sketch, id, .. } if *sketch == dst && *id == want_3d)),
+        "included 3D point wire must be pickable under default preferences: {hits_after:?}"
+    );
 }

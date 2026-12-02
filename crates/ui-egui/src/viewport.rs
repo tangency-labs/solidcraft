@@ -5273,9 +5273,12 @@ fn measuring_mesh_edges(app: &SolveApp) -> bool {
 
 /// Unsupported dialogs must not let wire nodes displace usable planar point hits.
 /// The same policy participates in the pick cache when the active dialog changes.
+fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. }))
+}
+
 fn picking_3d_curve_points(app: &SolveApp) -> bool {
-    app.preferences.select_3d_curve_points
-        && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. }))
+    app.preferences.select_3d_curve_points && dialog_accepts_3d_curve_points(app)
 }
 
 fn edge_pickable(app: &SolveApp, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {
@@ -5314,6 +5317,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.preferences.select_hidden_edges.hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.ui.visual_style.hash(&mut h);
+    dialog_accepts_3d_curve_points(app).hash(&mut h);
     picking_3d_curve_points(app).hash(&mut h);
     app.viewport.woken_centre.hash(&mut h);
     crate::sketch3d::drawing(app).hash(&mut h);
@@ -5680,14 +5684,17 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let sid = ss.feature;
         let shown = snapping.then(|| crate::dialogs::SnapPoints::of(&ss.sketch));
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
-        if picking_3d_curve_points(app) && !ss.sketch.view.hide_points {
+        if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
+            let pick_fit = picking_3d_curve_points(app);
             for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
-                for (index, at) in wire.fit.iter().enumerate() {
-                    if let Some(sp) = proj.to_screen(*at) {
-                        let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
-                        let rank = (dd, false);
-                        if dd < 8.0 && best.wants(rank) {
-                            best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
+                if pick_fit {
+                    for (index, at) in wire.fit.iter().enumerate() {
+                        if let Some(sp) = proj.to_screen(*at) {
+                            let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
+                            let rank = (dd, false);
+                            if dd < 8.0 && best.wants(rank) {
+                                best.offer(rank, Hit::SketchPoint3d { sketch: sid, id: format!("{}:{index}", wire.id), at: *at });
+                            }
                         }
                     }
                 }
