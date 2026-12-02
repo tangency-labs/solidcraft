@@ -1295,7 +1295,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // only the view the hold started on, as a mouse orbit does, and once a frame. It keeps turning
     // when the pen leaves the view, as a mouse orbit's drag does.
     let pen_owns = app.pen_buttons.orbit_from().is_some_and(|p| {
-        ui.is_enabled() && input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_some_and(crate::ui_kit::container::is_canvas)
+        ui.is_enabled() && input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id())
     });
     if pen_owns && caps.orbit && !touch.active {
         let pen = std::mem::take(&mut app.pen_buttons.orbit);
