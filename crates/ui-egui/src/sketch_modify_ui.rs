@@ -827,7 +827,7 @@ pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> b
     lu > 1e-12 && lv > 1e-12 && ((u.x * v.y - u.y * v.x) / (lu * lv)).abs() < 1e-9
 }
 
-pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
+pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: bool, allow_spatial: bool, extra: &mut Map<String, Value>) -> bool {
     let mut enter = false;
     match k {
         Mod::Scale { factor } => enter |= number(ui, "Factor", factor),
@@ -850,11 +850,15 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Mod, doc: &Document, two_parallel_lines: 
         }
         Mod::Mirror => {}
         Mod::Move { x, y, z, angle, copy, three_d } => {
-            enter |= ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["X Distance", "Y Distance"]));
-            if *three_d {
-                enter |= number(ui, "Z Distance", z);
+            let (spatial, entered) = if allow_spatial { crate::sketch_move_ui::rows(ui, extra, doc) } else { (false, false) };
+            enter |= entered;
+            if !spatial {
+                enter |= ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["X Distance", "Y Distance"]));
+                if *three_d {
+                    enter |= number(ui, "Z Distance", z);
+                }
+                enter |= number(ui, "Angle", angle);
             }
-            enter |= number(ui, "Angle", angle);
             ui_kit::options(ui, "move_options", &mut [("Create Copy", copy)]);
         }
         Mod::Transform { x, y, factor, angle, frame } => {
@@ -1092,6 +1096,9 @@ pub(crate) fn point_to_point(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec2
 /// box and the preview show the step OK will make.
 pub fn refresh_move(app: &mut SolveApp) {
     let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Move { .. }))) else { return };
+    if app.applying.is_some() || crate::sketch_move_ui::enabled(&d.extra) {
+        return;
+    }
     let Some(step) = point_to_point(app, &d.inputs) else { return };
     // Whole nanometres: a step of 40 reads "40 mm", not "40.00000000000001 mm".
     let mm = |v: f64| format!("{} mm", (v * 1e6).round() / 1e6 + 0.0);
@@ -1425,27 +1432,31 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.mirror", json!({"entities": entities, "line": line}))
         }
         Mod::Move { x, y, z, angle, copy, three_d } => {
-            let entities = entity_ids(app, inputs, 0);
-            if entities.is_empty() {
-                return Err("Select the sketch curves or points to move first".into());
+            if crate::sketch_move_ui::enabled(extra) {
+                ("sketch.move", crate::sketch_move_ui::parameters(app, inputs, extra, *copy)?)
+            } else {
+                let entities = entity_ids(app, inputs, 0);
+                if entities.is_empty() {
+                    return Err("Select the sketch curves or points to move first".into());
+                }
+                let (dx, dy) = match point_to_point(app, inputs) {
+                    Some(d) => (d.x, d.y),
+                    None => (value(app, x, ValueKind::Length, "X Distance")?, value(app, y, ValueKind::Length, "Y Distance")?),
+                };
+                let deg = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
+                let dz = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
+                if dx.abs() < 1e-9 && dy.abs() < 1e-9 && dz.abs() < 1e-9 && deg.abs() < 1e-9 {
+                    return Err("Type a distance or an angle to move by".into());
+                }
+                let mut p = json!({"entities": entities, "translate": [dx, dy], "angle": deg, "copy": copy});
+                if dz.abs() >= 1e-9 {
+                    p["z"] = json!(dz);
+                }
+                if let Some(center) = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)) {
+                    p["center"] = json!(center);
+                }
+                ("sketch.move", p)
             }
-            let (dx, dy) = match point_to_point(app, inputs) {
-                Some(d) => (d.x, d.y),
-                None => (value(app, x, ValueKind::Length, "X Distance")?, value(app, y, ValueKind::Length, "Y Distance")?),
-            };
-            let deg = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
-            let dz = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
-            if dx.abs() < 1e-9 && dy.abs() < 1e-9 && dz.abs() < 1e-9 && deg.abs() < 1e-9 {
-                return Err("Type a distance or an angle to move by".into());
-            }
-            let mut p = json!({"entities": entities, "translate": [dx, dy], "angle": deg, "copy": copy});
-            if dz.abs() >= 1e-9 {
-                p["z"] = json!(dz);
-            }
-            if let Some(center) = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)) {
-                p["center"] = json!(center);
-            }
-            ("sketch.move", p)
         }
         Mod::PatternRect {
             count,
@@ -1637,7 +1648,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     };
     if let Value::Object(m) = &mut params {
         for (key, value) in extra {
-            m.entry(key.clone()).or_insert_with(|| value.clone());
+            if !key.starts_with("spatial_") {
+                m.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
     }
     Ok(vec![(cmd.to_string(), params)])

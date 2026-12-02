@@ -404,6 +404,7 @@ mod sketch_link_tree;
 pub mod sketch_modify_ui;
 #[cfg(test)]
 mod sketch_modify_ui_tests;
+mod sketch_move_ui;
 #[cfg(test)]
 mod sketch_moving_click_tests;
 mod sketch_notice;

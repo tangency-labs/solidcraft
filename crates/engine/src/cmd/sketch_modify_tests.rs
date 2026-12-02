@@ -2,6 +2,7 @@ use serde_json::Value;
 use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::{Vec3, curves::Curve};
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource};
 
 use crate::Session;
@@ -1919,6 +1920,276 @@ fn transform_turns_and_scales_a_dimensioned_rectangle() {
         run(&mut s, "edit.redo", json!({}));
         assert!(close(profiles(&s)[0], 5000.0));
     }
+}
+
+/// Leaving the plane keeps exact line IDs, releases planar dimensions, and round-trips through undo and storage.
+#[test]
+fn spatial_move_copy_lifts_a_dimensioned_rectangle_and_undo_restores_its_constraints() {
+    let mut s = new_sketch();
+    let rectangle = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]}));
+    let curves = ids(&rectangle["curves"]);
+    run(&mut s, "sketch.dimension", json!({"entities":[curves[0]],"type":"length","value":"20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities":[curves[1]],"type":"length","value":"10 mm"}));
+    let untouched = ids(&run(&mut s, "sketch.line", json!({"points":[[40,30],[50,30]]}))["curves"])[0].clone();
+    let before = sketch(&s);
+    let json_before = s.doc.to_json();
+    let original: Vec<_> = curves.iter().map(|id| before.polyline(before.curve_index(id).unwrap())).collect();
+    let result = run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":curves,"spatial":{"rotation":[90,0,0],"translate":[3,4,5],"center":[0,0,0]}
+        }),
+    );
+    assert_eq!(result["promoted"], json!(curves));
+    assert!(result["removed_constraints"].as_u64().unwrap() > 0);
+    let after = sketch(&s);
+    assert!(after.view.three_d);
+    for (id, original) in curves.iter().zip(original) {
+        assert!(after.curve_index(id).is_none());
+        let wire = &after.wires[after.wire_index(id).unwrap()];
+        assert_eq!(wire.space, solidcraft_sketch::WireSpace::Component);
+        assert_eq!(wire.fit.len(), 2);
+        assert!(wire.exact.is_empty(), "a straight wire is exact through its authored endpoints");
+        assert_eq!(wire.pts, wire.fit);
+        for (actual, p) in wire.fit.iter().zip(original) {
+            assert!(actual.dist(Vec3::new(p.x + 3.0, 4.0, p.y + 5.0)) < 1e-7);
+        }
+    }
+    assert_eq!(after.polyline(after.curve_index(&untouched).unwrap()), before.polyline(before.curve_index(&untouched).unwrap()));
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(reopened.sketch(s.active_sketch.unwrap()).unwrap().wires, after.wires);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), json_before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), saved);
+}
+
+/// A spatial command whose motion stays planar preserves the rectangle's dimensions and filled profile.
+#[test]
+fn spatial_move_copy_inside_the_plane_keeps_planar_dimensions_and_profiles() {
+    let mut s = new_sketch();
+    let rectangle = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]}));
+    let curves = ids(&rectangle["curves"]);
+    let width = run(&mut s, "sketch.dimension", json!({"entities":[curves[0]],"type":"length","value":"20 mm"}));
+    let result = run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":curves,"spatial":{"rotation":[0,0,90],"translate":[10,20,0],"center":[10,10,0]}
+        }),
+    );
+    assert_eq!(result["promoted"], json!([]));
+    assert_eq!(result["removed_constraints"], 0);
+    assert!(sketch(&s).wires.is_empty());
+    assert!(close(profiles(&s)[0], 200.0));
+    assert!(close(s.doc.eval(width["param"].as_str().unwrap(), solidcraft_doc::expr::Kind::Length).unwrap(), 20.0));
+    let first = sketch(&s).polyline(sketch(&s).curve_index(&curves[0]).unwrap());
+    assert!(first[0].dist(Vec2::new(20.0, 30.0)) < 1e-7);
+}
+
+/// A second transform rotates an existing spatial curve about its chosen endpoint without creating a new ID.
+#[test]
+fn spatial_move_copy_reuses_promoted_curve_ids_and_turns_about_the_selected_pivot() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[20,0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[line],"spatial":{"translate":[0,0,5]}}));
+    let before = sketch(&s).wires[0].fit.clone();
+    let result = run(&mut s, "sketch.move", json!({"entities":[line],"spatial":{"rotation":[0,90,0],"center":[10,0,5]}}));
+    assert_eq!(result["promoted"], json!([]));
+    let after = sketch(&s);
+    assert_eq!(after.wires.len(), 1);
+    assert_eq!(after.wires[0].id, line);
+    assert!(after.wires[0].fit[0].dist(before[0]) < 1e-7);
+    assert!(after.wires[0].fit[1].dist(Vec3::new(10.0, 0.0, -5.0)) < 1e-7);
+}
+
+#[test]
+fn spatial_promotion_keeps_a_line_exact_when_either_move_form_edits_its_endpoint() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[20,0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[line],"spatial":{"translate":[0,0,5]}}));
+    // The existing Move path reads the same two authored endpoints as spatial Move.
+    run(&mut s, "sketch.move", json!({"entities":[format!("{line}@1")],"translate":[3,0],"z":2}));
+    let after_legacy = sketch(&s);
+    let w = &after_legacy.wires[after_legacy.wire_index(&line).unwrap()];
+    assert!(w.exact.is_empty());
+    assert_eq!(w.pts, w.fit);
+    assert!(w.fit[1].dist(Vec3::new(23.0, 0.0, 7.0)) < 1e-7);
+    run(&mut s, "sketch.move", json!({"entities":[format!("{line}@1")],"spatial":{"translate":[0,2,1]}}));
+    let after_spatial = sketch(&s);
+    let w = &after_spatial.wires[after_spatial.wire_index(&line).unwrap()];
+    assert!(w.exact.is_empty());
+    assert_eq!(w.pts, w.fit);
+    assert!(w.fit[0].dist(Vec3::new(10.0, 0.0, 5.0)) < 1e-7);
+    assert!(w.fit[1].dist(Vec3::new(23.0, 2.0, 8.0)) < 1e-7);
+}
+
+/// Circle promotion retains its analytic record; unsupported geometry and malformed parameters change nothing.
+#[test]
+fn spatial_move_copy_keeps_exact_circles_and_rejects_unsupported_geometry_atomically() {
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[10,10],"radius":4}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[circle],"spatial":{"rotation":[90,0,0]}}));
+    let wire = &sketch(&s).wires[0];
+    assert!(wire.fit.is_empty());
+    assert_eq!(wire.exact.len(), 1);
+    for exact in &wire.exact {
+        let Curve::Circle { radius, frame } = &exact.curve else { panic!("an exact circle remains circular") };
+        assert!(close(*radius, 4.0));
+        assert!(Vec3::from(frame.origin).dist(Vec3::new(10.0, 0.0, 10.0)) < 1e-7);
+    }
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[1,2],[3,4]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.construction", json!({"curves":[line]}));
+    let before = s.doc.to_json();
+    for params in [
+        json!({"entities":[line],"spatial":{"translate":[0,0,1]}}),
+        json!({"entities":[circle],"translate":[1,2],"spatial":{"translate":[0,0,1]}}),
+        json!({"entities":[circle],"spatial":false}),
+        json!({"entities":[circle],"spatial":{"rotation":[0,"bad",0]}}),
+        json!({"entities":[circle],"spatial":{"translate":[0,0,1e100]}}),
+    ] {
+        assert!(s.execute("sketch.move", &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn spatial_move_copy_keeps_original_dimensions_profiles_and_exact_geometry() {
+    let mut s = new_sketch();
+    let rectangle = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]}))["curves"]);
+    run(&mut s, "sketch.dimension", json!({"entities":[rectangle[0]],"type":"length","value":"20 mm"}));
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[50,10],"radius":4}))["curves"])[0].clone();
+    let mut selection = rectangle.clone();
+    selection.push(circle.clone());
+    selection.push(rectangle[0].clone());
+    let before = sketch(&s);
+    let areas = profiles(&s);
+    let saved_before = s.doc.to_json();
+    let copied = run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":selection,"copy":true,"spatial":{"rotation":[90,0,0],"translate":[3,4,5]}
+        }),
+    );
+    let copies = ids(&copied["curves"]);
+    assert_eq!(copies.len(), 5, "a repeated selection creates one copy");
+    assert_eq!(copied["promoted"], json!(copies));
+    assert_eq!(copied["removed_constraints"], 0);
+    assert_eq!(copied["released"], json!([]));
+    let after = sketch(&s);
+    assert_eq!(after.curves, before.curves);
+    assert_eq!(after.points, before.points);
+    assert_eq!(after.constraints, before.constraints);
+    assert_eq!(profiles(&s), areas, "the original filled profiles stay available");
+    assert_eq!(after.wires.len(), copies.len());
+    let unique: std::collections::BTreeSet<_> = copies.iter().collect();
+    assert_eq!(unique.len(), copies.len());
+    for id in &copies {
+        assert!(before.curve_index(id).is_none() && before.wire_index(id).is_none());
+    }
+    let circular_copy = after.wires.iter().find(|wire| matches!(wire.exact.first().map(|piece| &piece.curve), Some(Curve::Circle { .. }))).unwrap();
+    let Curve::Circle { frame, radius } = &circular_copy.exact[0].curve else { panic!("the exact copy remains a circle") };
+    assert!(close(*radius, 4.0));
+    assert!(Vec3::from(frame.origin).dist(Vec3::new(53.0, 4.0, 15.0)) < 1e-7);
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(reopened.sketch(s.active_sketch.unwrap()).unwrap().wires, after.wires);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), saved_before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), saved);
+}
+
+/// Copying an existing spatial curve keeps the source and its exact record, with distinct IDs.
+#[test]
+fn spatial_move_copy_duplicates_promoted_wires_and_fixed_planar_sources() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[20,0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities":[format!("{line}.end")]}));
+    let before = s.doc.to_json();
+    assert!(s.execute("sketch.move", &json!({"entities":[line],"spatial":{"translate":[0,0,5]}})).is_err());
+    assert_eq!(s.doc.to_json(), before, "a fixed source cannot be moved out of its plane");
+    let first = ids(&run(&mut s, "sketch.move", json!({"entities":[line],"copy":true,"spatial":{"translate":[0,0,5]}}))["curves"])[0].clone();
+    let source = sketch(&s).wires[0].clone();
+    let copied = run(&mut s, "sketch.move", json!({"entities":[first,first],"copy":true,"spatial":{"rotation":[0,90,0],"center":[10,0,5]}}));
+    let second = ids(&copied["curves"])[0].clone();
+    assert_ne!(first, second);
+    assert_eq!(copied["promoted"], json!([]));
+    let after = sketch(&s);
+    assert_eq!(after.wires.len(), 2);
+    assert_eq!(after.wires[after.wire_index(&first).unwrap()], source);
+    assert!(after.curve_index(&line).is_some(), "the fixed planar original is retained");
+    let copy = &after.wires[after.wire_index(&second).unwrap()];
+    assert!(copy.fit[0].dist(Vec3::new(10.0, 0.0, 5.0)) < 1e-7);
+    assert!(copy.fit[1].dist(Vec3::new(10.0, 0.0, -5.0)) < 1e-7);
+    assert_eq!(copy.exact.len(), source.exact.len());
+}
+
+#[test]
+fn spatial_move_keeps_a_whole_arc_exact_without_changing_its_interval() {
+    let mut s = new_sketch();
+    let arc = ids(&run(&mut s, "sketch.arc.three_point", json!({"start":[4,0],"through":[0,4],"end":[-4,0]}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[arc],"spatial":{"translate":[0,0,5]}}));
+    let initial = sketch(&s).wires[0].exact[0].clone();
+    let made = run(&mut s, "sketch.move", json!({"entities":[arc],"copy":true,"spatial":{"center":[0,0,5],"rotation":[90,0,0]}}));
+    let copy = ids(&made["curves"])[0].clone();
+    let sk = sketch(&s);
+    let original = &sk.wires[sk.wire_index(&arc).unwrap()].exact[0];
+    let exact = &sk.wires[sk.wire_index(&copy).unwrap()].exact[0];
+    assert_eq!(*original, initial);
+    assert_eq!(exact.interval, initial.interval);
+    let Curve::Circle { frame, radius } = &exact.curve else { panic!("a circular arc stays analytic") };
+    assert!(close(*radius, 4.0));
+    assert!(Vec3::from(frame.origin).dist(Vec3::new(0.0, 0.0, 5.0)) < 1e-7);
+    assert!(Vec3::from(frame.y_axis).z.abs() > 0.9999999);
+}
+
+#[test]
+fn in_plane_spatial_move_keeps_planar_geometry_planar_with_an_exact_wire_selected() {
+    let mut s = new_sketch();
+    let planar = ids(&run(&mut s, "sketch.line", json!({"points":[[10,10],[20,10]]}))["curves"])[0].clone();
+    let spatial = ids(&run(&mut s, "sketch.circle.center", json!({"center":[40,10],"radius":5}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[spatial],"spatial":{"translate":[0,0,5]}}));
+    let before = s.doc.to_json();
+    let reply = run(&mut s, "sketch.move", json!({"entities":[planar,spatial],"spatial":{"translate":[5,0,0]}}));
+    assert_eq!(reply["promoted"], json!([]));
+    assert_eq!(reply["curves"], json!([planar, spatial]));
+    let sk = sketch(&s);
+    let points = sk.polyline(sk.curve_index(&planar).unwrap());
+    assert!(points[0].dist(Vec2::new(15.0, 10.0)) < 1e-7);
+    let Curve::Circle { frame, .. } = &sk.wires[sk.wire_index(&spatial).unwrap()].exact[0].curve else {
+        panic!("the moved wire is still a circle");
+    };
+    let expected = Vec3::new(45.0, 10.0, 5.0);
+    assert!(Vec3::from(frame.origin).dist(expected) < 1e-7);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// In-plane spatial copies retain the established planar Move/Copy path, not spatial wires.
+#[test]
+fn spatial_move_copy_inside_the_plane_keeps_copies_planar() {
+    let mut s = new_sketch();
+    let rectangle = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]}))["curves"]);
+    let before = sketch(&s);
+    let moved =
+        run(&mut s, "sketch.move", json!({"entities":rectangle,"copy":true,"spatial":{"rotation":[0,0,90],"translate":[50,0,0],"center":[10,10,0]}}));
+    assert_eq!(moved["promoted"], json!([]));
+    assert_eq!(moved["removed_constraints"], 0);
+    let after = sketch(&s);
+    assert!(after.wires.is_empty());
+    assert_eq!(after.curves.len(), before.curves.len() * 2);
+    for curve in &before.curves {
+        assert_eq!(after.curves[after.curve_index(&curve.id).unwrap()], *curve);
+    }
+    assert!(profiles(&s).iter().all(|area| close(*area, 200.0)));
+    let copies = ids(&moved["curves"]);
+    assert_eq!(copies.len(), 4);
+    let first = after.polyline(after.curve_index(&copies[0]).unwrap());
+    assert!(first[0].dist(Vec2::new(60.0, 10.0)) < 1e-7);
 }
 
 #[test]

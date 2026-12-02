@@ -465,7 +465,17 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
             .as_ref()
             .and_then(|d| crate::dialogs::transform_face::triad(app, d))
             .is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
-        || app.dialog.as_ref().and_then(|d| sketch_move_triad(app, d, anchor(app, d)?.0)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app
+            .dialog
+            .as_ref()
+            .and_then(|d| {
+                if crate::sketch_move_ui::enabled(&d.extra) {
+                    crate::sketch_move_ui::triad(app, d)
+                } else {
+                    sketch_move_triad(app, d, anchor(app, d)?.0)
+                }
+            })
+            .is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app
             .dialog
             .as_ref()
@@ -496,11 +506,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     let _tool_window = ToolWindow::enter(app);
     crate::extrude_face_snap::set(None);
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
+    let sketch_move_id = egui::Id::unique(crate::sketch_move_ui::TRIAD_ID);
     if app.applying.is_some() {
+        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
-    let Some(mut d) = app.dialog.take() else { return };
+    let Some(mut d) = app.dialog.take() else {
+        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        return;
+    };
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
         crate::dialogs_assembly::overlay(app, painter, proj, &mut d);
@@ -600,43 +615,90 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         crate::place_gizmo::show(app, ui, painter, proj);
         return;
     }
+    let spatial = crate::sketch_move_ui::enabled(&d.extra);
     if let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) = d.kind
-        && !app.preferences.sketch_move_classic
-        && let Some((pivot, _)) = anchor(app, &d)
+        && (spatial || !app.preferences.sketch_move_classic)
     {
-        let mut dragging = false;
-        // Picking comes first: a click picks sketch geometry even under a handle of the triad.
-        let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
-        let unpicked = match &app.viewport.hover {
-            Some(crate::viewport::Hit::SketchCurve { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchCurve { id: p, .. } if p == id)),
-            Some(crate::viewport::Hit::SketchPoint { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchPoint { id: p } if p == id)),
-            _ => false,
-        };
-        crate::gizmo::give_way(unpicked);
-        let triad_id = egui::Id::unique("sc_sketch_move_triad");
-        if let Some(t) = sketch_move_triad(app, &d, pivot) {
-            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
-                sketch_move_drag(app, &mut d, &t, g);
-                dragging = true;
-            } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                crate::dialogs_move::show_handle_value(&mut d, handle);
+        let pivot = (!spatial).then(|| anchor(app, &d).map(|(p, _)| p)).flatten();
+        if spatial || pivot.is_some() {
+            let mode = serde_json::json!([spatial, crate::sketch_move_ui::anchor_mode(&d.extra)]);
+            if d.extra.get("spatial_triad_mode") != Some(&mode) {
+                crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+                d.extra.remove("spatial_drag_start");
+                d.extra.remove("drag0");
+                d.extra.insert("spatial_triad_mode".into(), mode);
             }
+            let anchor_mode = spatial && crate::sketch_move_ui::anchor_mode(&d.extra);
+            let triad = |d: &Dialog| {
+                if spatial { crate::sketch_move_ui::triad(app, d) } else { sketch_move_triad(app, d, pivot?) }
+            };
+            let mut dragging = false;
+            // An entity pick comes first, except when the anchor is being placed.
+            let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+            let unpicked = match &app.viewport.hover {
+                Some(crate::viewport::Hit::SketchCurve { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchCurve { id: p, .. } if p == id)),
+                Some(crate::viewport::Hit::SketchPoint { id, .. }) => !picked.iter().any(|s| matches!(s, Sel::SketchPoint { id: p } if p == id)),
+                _ => false,
+            };
+            crate::gizmo::give_way(!anchor_mode && unpicked);
+            if let Some(t) = triad(&d) {
+                let drag = if spatial {
+                    let step = crate::sketch_move_ui::grid_step(app);
+                    crate::gizmo::show_with_snap(ui, painter, proj, sketch_move_id, &t, (step > 0.0).then_some(step))
+                } else {
+                    crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height()))
+                };
+                if let Some(g) = drag {
+                    if !anchor_mode {
+                        crate::dialogs_move::show_handle_value(&mut d, g.handle);
+                    }
+                    if spatial {
+                        let pos = ui.input(|input| {
+                            g.done
+                                .then(|| {
+                                    input.events.iter().find_map(|e| match e {
+                                        egui::Event::PointerButton { pos, pressed: false, .. } => Some(*pos),
+                                        _ => None,
+                                    })
+                                })
+                                .flatten()
+                                .or_else(|| input.pointer.interact_pos())
+                        });
+                        crate::sketch_move_ui::drag(app, &mut d, proj, pos, g);
+                    } else {
+                        sketch_move_drag(app, &mut d, &t, g);
+                    }
+                    dragging = true;
+                } else if !anchor_mode && let Some(handle) = crate::gizmo::take_click(ui, sketch_move_id) {
+                    crate::dialogs_move::show_handle_value(&mut d, handle);
+                }
+            }
+            crate::gizmo::give_way(false);
+            let triad = triad(&d);
+            let at = triad.as_ref().map(|t| t.center).or(pivot);
+            let mut place = box_place(app, proj);
+            place.handles = triad.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t));
+            if !anchor_mode && let Some(bs) = at.and_then(|at| proj.to_screen(at)) {
+                move_box_tab(ui, &mut d);
+                let focus = std::mem::take(&mut d.focus);
+                let box_at = bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0);
+                if spatial {
+                    let field = crate::dialogs_move::value_field(&d);
+                    let (label, mut value) = crate::sketch_move_ui::canvas_field(&d.extra, field);
+                    let before = value.clone();
+                    value_box_with(ui, label, &mut value, box_at, focus || dragging, true, place);
+                    if value != before {
+                        crate::sketch_move_ui::write_canvas_field(&mut d.extra, field, value);
+                    }
+                } else if let Some((label, _, value)) = d.primary() {
+                    value_box_with(ui, label, value, box_at, focus || dragging, true, place);
+                }
+            }
+            app.dialog = Some(d);
+            return;
         }
-        crate::gizmo::give_way(false);
-        let triad = sketch_move_triad(app, &d, pivot);
-        let at = triad.as_ref().map_or(pivot, |t| t.center);
-        let mut place = box_place(app, proj);
-        place.handles = triad.as_ref().and_then(|t| crate::gizmo::handles_region(proj, t));
-        move_box_tab(ui, &mut d);
-        let focus = std::mem::take(&mut d.focus);
-        if let Some(bs) = proj.to_screen(at)
-            && let Some((label, _, value)) = d.primary()
-        {
-            value_box_with(ui, label, value, bs + vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0), focus || dragging, true, place);
-        }
-        app.dialog = Some(d);
-        return;
     }
+    crate::gizmo::cancel(ui.ctx(), sketch_move_id);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
@@ -768,7 +830,6 @@ fn sketch_move_len(app: &SolveApp, text: &str) -> f64 {
 
 /// A triad drag on Move/Copy Sketch Entities, added to the values it had when the drag began.
 fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: crate::gizmo::Drag) {
-    crate::dialogs_move::show_handle_value(d, g.handle);
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, .. }) = &d.kind else { return };
     if g.started || !d.extra.contains_key("drag0") {
         let len = |v: &String| sketch_move_len(app, v);

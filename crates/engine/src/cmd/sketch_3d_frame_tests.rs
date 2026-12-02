@@ -69,6 +69,85 @@ fn wire_frame_second_occurrence_world_inputs_move_and_reopen() {
 }
 
 #[test]
+fn spatial_move_copy_uses_world_axes_in_a_rotated_occurrence_and_preserves_legacy_world_wires() {
+    let (mut s, _, _, second) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[17,32,55]]}))["curves"][0].as_str().unwrap().to_owned();
+    run(&mut s, "occurrence.move", json!({"occurrence":second,"translate":[5,0,0],"capture":false}));
+    run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":[line],"spatial":{"rotation":[90,0,0],"center":[22,32,45],"translate":[2,3,4]}
+        }),
+    );
+    let local = &s.doc.sketch(sketch).unwrap().wires[0];
+    assert_eq!(local.space, WireSpace::Component);
+    near(local.fit[0], Vec3::new(5.0, 1.0, 9.0));
+    near(local.fit[1], Vec3::new(-5.0, 1.0, 9.0));
+    let state = s.world_state().unwrap();
+    let world = &state.sketch(sketch).unwrap().sketch.wires[0];
+    near(world.fit[0], Vec3::new(24.0, 35.0, 49.0));
+    near(world.fit[1], Vec3::new(24.0, 25.0, 49.0));
+    let legacy = s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(1.0, 2.0, 3.0)]).unwrap();
+    run(&mut s, "sketch.move", json!({"entities":[legacy],"spatial":{"rotation":[0,0,90],"translate":[1,2,3]}}));
+    let wire = s.doc.sketch(sketch).unwrap().wires.iter().find(|wire| wire.id == legacy).unwrap();
+    assert_eq!(wire.space, WireSpace::World);
+    near(wire.fit[0], Vec3::new(-1.0, 3.0, 6.0));
+    let originals = s.doc.sketch(sketch).unwrap().wires.clone();
+    let copied = run(&mut s, "sketch.move", json!({"entities":[line,legacy],"copy":true,"spatial":{"translate":[1,0,0]}}));
+    let copies = copied["curves"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    let sk = s.doc.sketch(sketch).unwrap();
+    for original in &originals {
+        assert_eq!(&sk.wires[sk.wire_index(&original.id).unwrap()], original);
+    }
+    let local_copy = &sk.wires[sk.wire_index(copies[0].as_str().unwrap()).unwrap()];
+    assert_eq!(local_copy.space, WireSpace::Component);
+    near(local_copy.fit[0], Vec3::new(5.0, 0.0, 9.0));
+    let world_copy = &sk.wires[sk.wire_index(copies[1].as_str().unwrap()).unwrap()];
+    assert_eq!(world_copy.space, WireSpace::World);
+    near(world_copy.fit[0], Vec3::new(0.0, 3.0, 6.0));
+    let state = s.world_state().unwrap();
+    near(state.sketch(sketch).unwrap().sketch.wires.iter().find(|wire| wire.id == local_copy.id).unwrap().fit[0], Vec3::new(25.0, 35.0, 49.0));
+}
+
+#[test]
+fn spatial_drawn_point_moves_joined_ends_once_in_world_rotation_order() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let created = run(&mut s, "sketch.line3d", json!({"points":[[0,0,5],[2,3,4],[5,5,6]]}));
+    let (a, b) = (created["curves"][0].as_str().unwrap(), created["curves"][1].as_str().unwrap());
+    let p = json!({"entities":[format!("{a}@1")],"spatial":{"center":[1,1,1],"rotation":[90,90,90],"translate":[10,20,30]}});
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let reply = run(&mut s, "sketch.move", p.clone());
+    assert_eq!(reply["curves"], json!([a]));
+    assert_eq!(reply["promoted"], json!([]));
+    assert_eq!(s.undo.len(), undo + 1);
+    let sk = s.doc.sketch(sketch).unwrap();
+    let fit = |id: &str| &sk.wires[sk.wire_index(id).unwrap()].fit;
+    near(fit(a)[0], Vec3::new(0.0, 0.0, 5.0));
+    // Relative [1,2,3] becomes [1,-3,2], then [2,-3,-1], then [3,2,-1].
+    near(fit(a)[1], Vec3::new(14.0, 23.0, 30.0));
+    near(fit(b)[0], Vec3::new(14.0, 23.0, 30.0));
+    near(fit(b)[1], Vec3::new(5.0, 5.0, 6.0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+
+    let mut copy = p.clone();
+    copy["copy"] = json!(true);
+    let e = s.execute("sketch.move", &copy).unwrap_err().to_string();
+    assert!(e.contains("copying drawn 3D points"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{b}.start")}));
+    let fixed = s.doc.to_json();
+    let e = s.execute("sketch.move", &p).unwrap_err().to_string();
+    assert!(e.contains("fixed"), "{e}");
+    assert_eq!(s.doc.to_json(), fixed);
+}
+
+#[test]
 fn wire_frame_pending_moves_other_owner_and_legacy_world_do_not_join() {
     let (mut s, _, _, second) = second_frame();
     let sketch = s.active_sketch.unwrap();
@@ -932,6 +1011,12 @@ fn a_motion_trace_curve_takes_no_constraints_and_counts_no_freedoms() {
     s.set_doc(doc);
     let e = s.execute("sketch.constraint.fix", &json!({"entity": format!("{t}.start")})).unwrap_err().to_string();
     assert!(e.contains("motion trace"), "{e}");
+    let before = s.doc.to_json();
+    for pick in [t.clone(), format!("{t}@0")] {
+        let e = s.execute("sketch.move", &json!({"entities": [pick], "spatial": {"translate": [0,0,2]}})).unwrap_err().to_string();
+        assert!(e.contains("motion trace"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
     // Its fit points are no freedoms to take away: a line drawn beside it adds its own 6 only.
     let r = run(&mut s, "sketch.line3d", json!({"points":[[0,20,0],[10,20,5]]}));
     assert_eq!(r["sketch"]["dof"], 6, "{r}");

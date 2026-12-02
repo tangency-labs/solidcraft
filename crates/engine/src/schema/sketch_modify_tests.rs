@@ -61,7 +61,10 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<OffsetBreakParams>(), &["curve", "sketch"]);
     assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
-    assert_keys(input_schema_for::<MoveParams>(), &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "translate", "z"]);
+    assert_keys(
+        input_schema_for::<MoveParams>(),
+        &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "spatial", "translate", "z"],
+    );
     assert_keys(input_schema_for::<ScaleParams>(), &["base", "entities", "factor", "sketch"]);
     assert_keys(input_schema_for::<TransformParams>(), &["angle", "center", "entities", "factor", "sketch", "translate"]);
     assert_keys(input_schema_for::<CircularPatternParams>(), &["alignment", "angle", "center", "count", "entities", "pattern", "reversed", "sketch"]);
@@ -721,6 +724,78 @@ fn mirror_move_scale_and_pattern_replies_match_the_output_schema() {
     let edited =
         run(&mut s, "sketch.pattern.rectangular", json!({"pattern": made["pattern"], "spacing": 9, "alignment": "center", "reversed2": true}));
     matches(pattern, "sketch.pattern.rectangular", &edited);
+}
+
+/// Spatial Move/Copy accepts ordinary curves. The shared centre-rectangle fixture also
+/// creates two construction diagonals, so use a rectangle with just its four sides here.
+fn editing_spatial(level: ParamCheck) -> (Session, Vec<String>) {
+    let mut s = Session { param_check: level, ..Session::default() };
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let rectangle = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-10],"p1":[10,10]}));
+    let sides = rectangle["curves"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(sides.len(), 4, "the fixture selects exactly four ordinary rectangle sides");
+    (s, sides)
+}
+
+/// Spatial Move/Copy has the same strict command route and typed reply as the planar form.
+#[test]
+fn spatial_move_copy_inputs_and_replies_match_their_schemas() {
+    for copy in [false, true] {
+        let (mut s, sides) = editing_spatial(ParamCheck::Strict);
+        let p = json!({"entities":sides,"copy":copy,"spatial":{
+            "translate":[1,2,3],"rotation":[90,0,0],"center":[0,0,0]
+        }});
+        let schema = input_schema_for::<MoveParams>();
+        assert!(conforms(schema.as_value(), schema.as_value(), &p));
+        let result = run(&mut s, "sketch.move", p);
+        assert!(result.get("param_warnings").is_none(), "{result}");
+        assert_eq!(result["promoted"].as_array().map(Vec::len), Some(4));
+        assert_eq!(result["removed_constraints"].as_u64().is_some_and(|n| n == 0), copy);
+        matches(output_schema_for::<MoveResult>(), "spatial Move/Copy", &result);
+    }
+    let (mut s, sides) = editing_spatial(ParamCheck::Strict);
+    let result = run(&mut s, "sketch.move", json!({"entities":sides,"copy":true,"spatial":{"translate":[30,0,0]}}));
+    assert_eq!(result["promoted"], json!([]));
+    matches(output_schema_for::<MoveResult>(), "planar spatial copy", &result);
+}
+
+/// Malformed spatial coordinates and mixed planar/spatial forms never commit a partial edit.
+#[test]
+fn spatial_move_copy_refuses_hostile_parameters_atomically() {
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let (mut s, sides) = editing_spatial(level);
+        let before = s.doc.to_json();
+        let history = (s.undo.len(), s.redo.len());
+        for mut p in [
+            json!({"spatial":null}),
+            json!({"spatial":false}),
+            json!({"spatial":{"translate":[0,0]}}),
+            json!({"spatial":{"rotation":[0,"bad",0]}}),
+            json!({"spatial":{"center":null}}),
+            json!({"spatial":{"translate":[0,0,1e100]}}),
+            json!({"translate":[0,0],"spatial":{}}),
+            json!({"angle":0,"spatial":{}}),
+            json!({"center":[0,0],"spatial":{}}),
+            json!({"z":0,"spatial":{}}),
+            json!({"z":5,"spatial":{}}),
+        ] {
+            p["entities"] = json!(sides);
+            let schema = input_schema_for::<MoveParams>();
+            assert!(!conforms(schema.as_value(), schema.as_value(), &p), "{p}");
+            assert!(s.execute("sketch.move", &p).is_err(), "{level:?}: {p}");
+            assert_eq!(s.doc.to_json(), before);
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+        }
+    }
+    let (mut s, sides) = editing_spatial(ParamCheck::Strict);
+    let before = s.doc.to_json();
+    assert!(s.execute("sketch.move", &json!({"entities":sides,"spatial":{"translat":[0,0,1]}})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    assert!(
+        s.execute("sketch.transform", &json!({"entities":sides,"spatial":{"translate":[0,0,1]}})).is_err(),
+        "Transform does not acquire the spatial Move/Copy API"
+    );
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// `sketch.transform` answers with the object its output schema describes: the curves it moved,

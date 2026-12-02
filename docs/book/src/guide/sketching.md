@@ -503,6 +503,35 @@ keeps the alignment: the new point gets a Horizontal or Vertical constraint with
 point it lined up with, in the shape's undo step, unless the sketch already sets it. With the
 preference off, drawing lines up only with the previous point, one axis at a time.
 
+### Move and copy about world axes
+
+Open **Move/Copy Sketch Entities** (M) and select the curves or points to move. Enable
+the **3D manipulator** to use world X, Y and Z. Drag an arrow to move along its axis or
+a ring to rotate about it. The dialog accepts distances and angles for each axis.
+Enable **Create Copy** to move a copy and retain the source geometry.
+
+Enable **Move anchor** to change where the arrows and rings sit without moving the
+selected geometry or changing its preview. Place the anchor on a line with a click,
+drag it along an axis, or enter its coordinates. With sketch **Snap** on, it can snap
+to line ends, midpoints and grid spacing along a line. Turn **Move anchor** off to move
+or rotate the geometry about the new anchor.
+
+Moving supported planar geometry out of its sketch plane turns it into 3D curves.
+Complete circles and arc segments keep their exact geometry. Planar constraints and
+filled profiles no longer apply to geometry that leaves the plane. A spatial copy
+keeps those constraints and profiles on the original. **Cancel** discards the preview.
+
+Scripts call `sketch.move` with `spatial.translate` and `spatial.center` in world
+millimetres and `spatial.rotation` in degrees about X, then Y, then Z. Use the
+`spatial` form on its own, without the sketch-relative `translate`, `z`, `angle`
+or `center` fields.
+
+```json
+{"command":"sketch.move","params":{"entities":["l1"],"copy":true,"spatial":{"translate":[0,0,10],"rotation":[0,45,0],"center":[0,0,0]}}}
+```
+
+### Drawing in 3D
+
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
 
 A 3D sketch has two kinds of spline. **3D Spline** passes through every point you click.
