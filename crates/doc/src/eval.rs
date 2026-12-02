@@ -2618,6 +2618,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
+        // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
+        // joints matched across the sections (#17014), rebuild once.
+        "loft-joined-sections".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -3688,6 +3693,26 @@ fn validation_digest(validation: kernel::Validation) -> u64 {
     }
 }
 
+/// The rigor feature `f` of `doc` is built at: the design's "Certify geometry"
+/// ([`Document::certify_geometry`]) as the application's policy reads it
+/// ([`kernel::rigor::for_design`]). The one place a feature's own setting would join it.
+fn feature_rigor(doc: &Document, _f: &Feature) -> kernel::rigor::Rigor {
+    kernel::rigor::for_design(doc.certify_geometry)
+}
+
+/// What the rigor of "Certify geometry" ([`kernel::rigor`]) adds to the context digest: nothing
+/// when certified (how every evaluation before the setting certified, so its results and saved
+/// caches stand), so a result built with the proofs is never taken for one built without them,
+/// nor the reverse.
+pub(crate) fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
+    if rigor == kernel::rigor::Rigor::Certified {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("certify geometry", "off").hash(&mut h);
+    h.finish()
+}
+
 /// What the tolerance heal preference ([`kernel::heals_tolerance_defects`]) adds to the context
 /// digest: nothing with it on (the default), so a result is taken from the cache only as healed
 /// as it was evaluated (an import's parts, and Repair's heal first).
@@ -4137,8 +4162,23 @@ fn whole_extrude_sketch_key(f: &Feature, st: &ModelState) -> Option<(u64, u64)> 
 }
 
 fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
-    let crate::ThreadInfo { feature, body, designation, major_diameter, radius, pitch, internal, axis_point, axis, start, end, form, hand, starts } =
-        t;
+    let crate::ThreadInfo {
+        feature,
+        body,
+        designation,
+        major_diameter,
+        radius,
+        pitch,
+        internal,
+        axis_point,
+        axis,
+        start,
+        end,
+        series,
+        class,
+        hand,
+        starts,
+    } = t;
     feature.hash(h);
     body.hash(h);
     designation.hash(h);
@@ -4151,7 +4191,8 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     (axis.x.to_bits(), axis.y.to_bits(), axis.z.to_bits()).hash(h);
     start.to_bits().hash(h);
     end.to_bits().hash(h);
-    form.hash(h);
+    series.hash(h);
+    class.hash(h);
     hand.hash(h);
     starts.hash(h);
 }
@@ -5053,14 +5094,28 @@ fn local_geometric_naming(f: &Feature) -> bool {
 }
 
 /// Inflated exact bounding box of output body `after` for geometric-naming overlap checks. For a
-/// Thread feature, `before_body` already bounds the grooved output (even when a wide bore is
-/// narrowed inside the part's wall) without measuring tight NURBS bounds of every helical flank.
+/// Thread feature, `before_body` bounds the grooved output, grown by as much as a modelled thread
+/// may build its shaft up to the thread's size (a bore set to its size stays inside the part's
+/// wall; one kept as drawn, `face_as_drawn`, cuts into its face as it is), without measuring tight
+/// NURBS bounds of every helical flank.
 fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
     if matches!(f.kind, FeatureKind::Thread { .. })
         && let Some(prev) = before_body
         && let Some(bb) = more::exact_box(&prev.body)
     {
-        let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0;
+        // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
+        // the series whose major diameter is nearest it (the thread service's rule), so a modelled
+        // one grows by at most the named thread's depth, or by half the step to the next size: under
+        // a tenth of the shaft's diameter, which the body's box is at least as long as.
+        let resized = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, .. });
+        let depth = match &f.kind {
+            FeatureKind::Thread { designation: Some(d), .. } => {
+                crate::read_thread(d).ok().and_then(|t| t.span(false).ok()).map_or(0.0, |(root, major)| (major - root).max(0.0))
+            }
+            _ => 0.0,
+        };
+        let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
+        let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
         return Some(bb.inflated(tol));
     }
     let bb = more::exact_box(&after.body)?;
@@ -7406,8 +7461,16 @@ impl Model {
         self.validation = validation;
     }
 
-    /// Re-evaluate the document, reusing results up to the first changed feature.
+    /// Re-evaluate the document, reusing results up to the first changed feature. The kernel
+    /// work runs at the rigor of the design's "Certify geometry" ([`Document::certify_geometry`],
+    /// as the application's policy reads it: [`kernel::rigor::for_design`]).
     pub fn evaluate(&mut self, doc: &Document) {
+        let rigor = kernel::rigor::for_design(doc.certify_geometry);
+        kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+    }
+
+    /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
+    fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor) {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
             return;
@@ -7448,8 +7511,8 @@ impl Model {
         // read once: the context, the fingerprints and the model's record agree
         let heal = kernel::heals_tolerance_defects();
         self.heal_off = !heal;
-        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal);
-        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal);
+        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
+        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
@@ -7604,8 +7667,8 @@ impl Model {
                 };
                 let (ctx, shared_ctx) = if has_driven {
                     (
-                        context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal),
-                        shared_context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal),
+                        context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
+                        shared_context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
                     )
                 } else {
                     (base_ctx, base_shared_ctx)
@@ -7969,53 +8032,77 @@ impl Model {
                             None => Ok(()),
                         }
                     }
-                    None => kernel::guard(&f.name, || {
-                        let _val_guard = EvalValidationGuard::new(validation);
-                        let (r, deferred) = kernel::validating(validation, || {
-                            IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
-                            let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
-                            let r = eval_feature(
-                                eval_doc,
-                                vals,
-                                f,
-                                &mut next,
-                                &mut warning,
-                                &mut import_report,
-                                &mut repair,
-                                heal,
-                                meshes,
-                                prepared_imports.get(f.id),
-                                self.import_layouts
-                                    .get(&f.id)
-                                    .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
-                                    .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                &ReplayHistory { doc, results: &out, empty: &self.empty },
-                                Some(&before_states),
-                            );
-                            IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
-                            r
-                        });
-                        r.map_err(|e| match e {
-                            // A panic the kernel caught stays one.
-                            crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
-                            e => {
-                                kernel_error_code = feature_failure_code(&e);
-                                if let crate::DocError::LostProjections { links, .. } = &e {
-                                    lost_projections = Some(Arc::new(links.clone()));
+                    None => {
+                        // With "Certify geometry" off, a feature that fails is run once more
+                        // certified, from the state it started from: what the sampled bounds let
+                        // through, the proofs may refine (kernel::rigor).
+                        let first = feature_rigor(doc, f);
+                        let retry = (first == kernel::rigor::Rigor::Fast).then(|| (next.clone(), warning.clone()));
+                        let mut at = first;
+                        loop {
+                            let r = kernel::with_rigor(at, || {
+                                kernel::guard(&f.name, || {
+                                    let _val_guard = EvalValidationGuard::new(validation);
+                                    let (r, deferred) = kernel::validating(validation, || {
+                                        IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
+                                        let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
+                                        let r = eval_feature(
+                                            eval_doc,
+                                            vals,
+                                            f,
+                                            &mut next,
+                                            &mut warning,
+                                            &mut import_report,
+                                            &mut repair,
+                                            heal,
+                                            meshes,
+                                            prepared_imports.get(f.id),
+                                            self.import_layouts
+                                                .get(&f.id)
+                                                .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
+                                                .zip(self.results.get(i).filter(|r| r.id == f.id)),
+                                            &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                            Some(&before_states),
+                                        );
+                                        IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                                        r
+                                    });
+                                    r.map_err(|e| match e {
+                                        // A panic the kernel caught stays one.
+                                        crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
+                                        e => {
+                                            kernel_error_code = feature_failure_code(&e);
+                                            if let crate::DocError::LostProjections { links, .. } = &e {
+                                                lost_projections = Some(Arc::new(links.clone()));
+                                            }
+                                            kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                        }
+                                    })?;
+                                    // The checks the feature's steps left to its end: the bodies it keeps.
+                                    if !deferred {
+                                        Ok(())
+                                    } else if let Some(detached) = checks.detach(&state, &next) {
+                                        apart = Some((detached, replaced(&state, &next)));
+                                        Ok(())
+                                    } else {
+                                        check_kept(&state, &next)
+                                    }
+                                })
+                            });
+                            let again =
+                                r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
+                            match retry.as_ref().filter(|_| again) {
+                                Some((start, notes)) => {
+                                    next = start.clone();
+                                    warning = notes.clone();
+                                    (import_report, repair, lost_projections, kernel_error_code, apart) = (None, None, None, None, None);
+                                    kernel::failure::clear();
+                                    at = kernel::rigor::Rigor::Certified;
                                 }
-                                kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                None => break r,
                             }
-                        })?;
-                        // The checks the feature's steps left to its end: the bodies it keeps.
-                        if !deferred {
-                            Ok(())
-                        } else if let Some(detached) = checks.detach(&state, &next) {
-                            apart = Some((detached, replaced(&state, &next)));
-                            Ok(())
-                        } else {
-                            check_kept(&state, &next)
                         }
-                    }),
+                    }
                 };
                 if r.is_ok()
                     && let Some(after) = apart.take()
@@ -9661,7 +9748,8 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
             | FeatureKind::Rest { .. }
             | FeatureKind::BodyTransfer { .. }
             | FeatureKind::SplitFace { .. }
-            | FeatureKind::Thread { modeled: false, .. }
+            // (a cosmetic thread only marks faces, unless it chamfers its ends)
+            | FeatureKind::Thread { modeled: false, tip: crate::thread_forms::ThreadTip::None, .. }
             | FeatureKind::CapturePosition { .. }
     ) {
         return;
@@ -13360,14 +13448,20 @@ struct HoleTool {
     point_role: Option<String>,
 }
 
-/// The saved drill size, or the current tap drill of a thread driven by a text expression.
+/// The saved drill size, or, for a hole whose drill was left to its thread, the thread service's
+/// drill for the size its thread comes to now (a text parameter or expression, evaluated). An
+/// older design's hole keeps the drill it was saved with while its thread comes to the size that
+/// drill was saved for (`saved_drill_for`, `format/pending/thread-series.rs`); another size takes
+/// the service's drill, as a hole made now does.
 fn hole_diameter(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, saved: &crate::Expr) -> Result<crate::Expr> {
-    if let FeatureKind::Hole { thread: Some(source), auto_thread_diameter: true, .. } = &f.kind {
+    if let FeatureKind::Hole { thread: Some(source), auto_thread_diameter: true, saved_drill_for, .. } = &f.kind {
         let text = doc.eval_thread_designation(source, vals);
-        let size = crate::parse_tapped_thread(&text).ok_or_else(|| {
-            DocError::Invalid(format!("unknown tapped thread `{text}` (ISO metric or a catalogued UNC/UNF, G, Rp, Rc or NPT size)"))
-        })?;
-        return Ok(crate::Expr::new(format!("{} mm", size.tap_drill)));
+        let thread = crate::read_thread(&text).map_err(DocError::Invalid)?;
+        if saved_drill_for.as_deref() == Some(thread.designation.as_str()) {
+            return Ok(saved.clone());
+        }
+        let drill = thread.tap_drill().map_err(DocError::Invalid)?;
+        return Ok(crate::Expr::new(format!("{drill} mm")));
     }
     Ok(saved.clone())
 }
@@ -16078,17 +16172,23 @@ fn feature_tools_with_constructor(
         FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
+            // Which segments come from the drawn curve of the segment before them, outline then
+            // holes, section after section (#17014).
+            let mut joins: Vec<bool> = Vec::new();
             for sec in sections {
                 let ss = st
                     .sketch(sec.sketch.0)
                     .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                for lp in std::iter::once(&r.outer).chain(&r.holes) {
+                    joins.extend(surface::section_joins(ss, &lp.segs));
+                }
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
             }
             // Its caps are the first and last sections, its sides named by the curves they run
-            // between.
+            // between. The pieces of one drawn curve are one curve for the loft (#17014).
             let body = if let Some(line) = centerline {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
@@ -16103,7 +16203,7 @@ fn feature_tools_with_constructor(
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
                 kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?)?
             } else if rails.is_empty() {
-                kernel::loft_regions(&secs)?
+                kernel::loft_regions_joined(&secs, &joins)?
             } else {
                 // Rails shape the sections' outlines; sections with holes wait for rails that
                 // carry the holes too.
@@ -16113,7 +16213,7 @@ fn feature_tools_with_constructor(
                 let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                 // The rails run from the end at the first section.
                 let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                kernel::loft_with_rails(&outlines, &rail_polylines(doc, st, rails, f.component, start)?, kernel_rail_fit(*rail_fit))?
+                kernel::loft_with_rails_joined(&outlines, &joins, &rail_polylines(doc, st, rails, f.component, start)?, kernel_rail_fit(*rail_fit))?
             };
             let roles = crate::lineage::SectionRoles {
                 sections: sketches.into_iter().zip(secs.iter().map(|(_, r)| std::iter::once(&r.outer).chain(&r.holes).collect())).collect(),
@@ -17351,7 +17451,8 @@ fn dedup_threads(st: &mut ModelState) {
         a.body == b.body
             && a.designation == b.designation
             && a.internal == b.internal
-            && a.form == b.form
+            && a.series == b.series
+            && a.class == b.class
             && a.hand == b.hand
             && a.starts == b.starts
             && near(a.major_diameter, b.major_diameter)
@@ -20843,20 +20944,18 @@ fn hole_threads(
     copy: bool,
     collect: Option<&mut TapBatch>,
 ) -> Result<usize> {
-    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, modeled, ease_out, .. } = &src.kind else { return Ok(0) };
+    let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, .. } = &src.kind else { return Ok(0) };
+    // The size the thread comes to now: a text parameter or expression evaluated, a designation
+    // as written.
     let evaluated = doc.eval_thread_designation(d, vals);
     let d = evaluated.as_str();
     let thread_depth = thread_depth.as_ref().map(|d| val(vals, d, Kind::Length)).transpose()?;
     // Find the bore beyond any entry recess, including shallow and through holes.
     let diameter = hole_diameter(doc, vals, src, diameter)?;
     let r = val(vals, &diameter, Kind::Length)? / 2.0;
-    // A pipe thread's wall must be found: no fallback place on a guessed wall.
-    let pipe = crate::parse_tapped_thread(d).is_some_and(|t| {
-        matches!(
-            t.family,
-            crate::TappedThreadFamily::G | crate::TappedThreadFamily::Rp | crate::TappedThreadFamily::Rc | crate::TappedThreadFamily::Npt
-        )
-    });
+    // A pipe thread's wall (the thread service's pipe and sealing threads) must be found: no
+    // fallback place on a guessed wall.
+    let pipe = crate::read_thread(d).is_ok_and(|t| t.group == crate::thread_forms::ThreadGroup::Pipe);
     let ease = thread::runout(vals, ease_out)?;
     // Everything that can fail is found before anything is cut or listed, so a copy that
     // cannot take the thread is left unthreaded rather than failing the whole feature.
@@ -20874,7 +20973,17 @@ fn hole_threads(
         // of the wall it reaches (#13505).
         let first = walls.first().map_or(0.0, |w| w.0);
         let stop = thread_depth.map(|d| first + d);
-        let ask = thread::ThreadAsk { designation: Some(d), tapped: true, hand: *hand, ..Default::default() };
+        // The modelled thread of a hole of a design saved before modelled threads set their face to
+        // the thread's size is cut from the drill, as it was made.
+        let face_as_drawn = matches!(src.kind, FeatureKind::Hole { face_as_drawn: true, .. });
+        let ask = thread::ThreadAsk {
+            designation: Some(d),
+            class: thread_class.as_deref(),
+            tapped: true,
+            hand: *hand,
+            face_as_drawn,
+            ..Default::default()
+        };
         if *modeled {
             // Cut from the entry, as deep as `thread_depth` or along the whole wall:
             // at a blind hole's bottom the groove stops clear of it, or fades out
@@ -21030,9 +21139,7 @@ enum Tapped {
 #[path = "eval_thread.rs"]
 mod thread;
 use thread::thread_on;
-pub use thread::{
-    THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo, metric_thread_sizes, parse_metric_thread, suggested_thread, suggested_thread_in,
-};
+pub use thread::{THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo, suggested_thread, suggested_thread_in};
 
 /// Height above `plane` (along its normal) of the object at `p` as seen from `centre`: the face
 /// there if it is planar and parallel (its plane), else where a ray from `centre` along the
@@ -22815,15 +22922,17 @@ fn eval_feature_kind(
             if thread_depth.is_some() && thread.is_none() {
                 return Err(DocError::Invalid("thread depth requires a tapped hole".into()));
             }
-            // A class the command would refuse (a hand-edited file) fails the hole, saying why.
-            // An unknown thread fails where the thread is cut, with its own reason.
+            // A class the thread service doesn't give the thread in a hole (a hand-edited file, a
+            // class an older catalogue offered) fails the hole, saying why, for the size the thread
+            // comes to now (a text parameter or expression evaluated). An unknown thread fails where
+            // the thread is cut, with its own reason.
             let evaluated_thread = thread.as_deref().map(|t| doc.eval_thread_designation(t, vals));
             match (thread_class, &evaluated_thread) {
                 (None, _) => {}
                 (Some(_), None) => return Err(DocError::Invalid("a thread class needs a tapped hole".into())),
                 (Some(class), Some(t)) => {
-                    if let Some(tapped) = crate::parse_tapped_thread(t) {
-                        tapped.check_class(class).map_err(DocError::Invalid)?;
+                    if let Ok(tapped) = crate::read_thread(t) {
+                        tapped.check_tapped_class(class).map_err(DocError::Invalid)?;
                     }
                 }
             }
@@ -25234,6 +25343,18 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
     }
 }
 
+/// The name of the face that face point `slot` of `kind` picks at `p` in `st`: for a face a
+/// Thread threads, the cylinder a pick on its rim lies on as well
+/// ([`crate::naming::cylinder_face_names_at`], #24989); for any other, the face holding `p`.
+fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> String {
+    let names = if kind.thread_face_slot(slot) {
+        crate::naming::cylinder_face_names_at(st, std::slice::from_ref(&p))
+    } else {
+        crate::naming::face_names_at(st, std::slice::from_ref(&p))
+    };
+    names.into_iter().next().unwrap_or_default()
+}
+
 /// The names of the faces a feature's face points lie on (empty where none), found in
 /// [`face_point_state`]. A To / From point is named after the nearest face over every body, the
 /// one `object_height` resolves it to, not the first body with a face within tolerance: a part
@@ -25246,6 +25367,7 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
 /// A Shaft Spline names each pick on the body whose round face of the pick's own kind lies there
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
+/// A Thread names a pick on a rim after the cylinder it lies on ([`slot_face_name`]).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
     if let FeatureKind::TransformFace { body, face, .. } = kind {
         let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -25306,7 +25428,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             } else {
                 st
             };
-            names.push(crate::naming::face_names_at(input, std::slice::from_ref(point)).pop().unwrap_or_default());
+            names.push(slot_face_name(kind, slot, input, *point));
         }
         return Ok(names);
     }
@@ -25321,12 +25443,13 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         return Ok(on_named
             .into_iter()
             .zip(&pts)
-            .map(|(name, p)| {
+            .enumerate()
+            .map(|(slot, (name, p))| {
                 if !name.is_empty() {
                     return name;
                 }
-                let name = crate::naming::face_names_at(&own, std::slice::from_ref(p)).pop().unwrap_or_default();
-                if name.is_empty() { crate::naming::face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default() } else { name }
+                let name = slot_face_name(kind, slot, &own, *p);
+                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
             })
             .collect());
     }

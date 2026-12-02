@@ -1845,6 +1845,9 @@ impl OffsetExecutive {
                 self.offset_face_prefix(kernel, original, id, true, notifications)?;
             }
         }
+        // Not upstream (solidcraft#13704): the tangent edges of open faces whose wall's
+        // offset, run straight on, crosses the open face are mated, not bridged
+        self.record_open_face_crossings(kernel, original)?;
 
         let extinct = self.remove_extinct_branches(kernel, original, notifications)?;
         if let Some((meeting, wall)) = &meeting {
@@ -1930,12 +1933,23 @@ impl OffsetExecutive {
             // after non-shell-tangent mapped edges run so adjacent wall mitres settle
             // the shared offset vertices first (`marked.insert(edgeuse)` in the main
             // loop stays unchanged for every edge use).
+            // Not upstream (solidcraft#13704): where the kept face's offset, run straight
+            // on, crosses the open face (`record_open_face_crossings`), there is no step:
+            // the edge is mated with the others.
             let shell_faces_list = self.shell_faces().to_vec();
             let tan_tol = self.tangency_tol_degrees();
             let is_inset = self.inset();
+            let crossing: BTreeSet<EdgeuseId> = mapped
+                .iter()
+                .copied()
+                .filter(|&u| self.crosses_at_edgeuse(u))
+                .collect();
             let is_shell_tangent =
                 |k: &Kernel, orig: &mut Brep, eu: EdgeuseId, rad: EdgeuseId| -> Result<bool> {
                     if !is_inset || shell_faces_list.is_empty() {
+                        return Ok(false);
+                    }
+                    if crossing.contains(&eu) || crossing.contains(&rad) {
                         return Ok(false);
                     }
                     let f1 = eu::face(orig, eu)?;
@@ -2108,7 +2122,22 @@ impl OffsetExecutive {
             };
             for vertex in capped {
                 kernel.check_cancelled(OP_EXTENDED)?;
-                if crate::topology::vertex::edges(original, vertex, None)?.len() != 1 {
+                let edges = crate::topology::vertex::edges(original, vertex, None)?;
+                let [only] = edges.as_slice() else {
+                    continue;
+                };
+                // Not upstream (solidcraft#13704): a point where an open face closes on
+                // itself (an open dome's pole) is not offset: the face stays where it is
+                // and ends on no circle about the point. Its copy's edges are not the
+                // boundary of a cap (a wall mated to the dome near its pole leaves a small
+                // circle there, which is the wall's end).
+                let uses = crate::topology::edge::edgeuses(original, *only, None, None)?;
+                let mut open = !uses.is_empty();
+                for edgeuse in uses {
+                    open &= eu::face(original, edgeuse)?
+                        .is_some_and(|f| self.shell_faces().contains(&f));
+                }
+                if open {
                     continue;
                 }
                 let cap = self.build_offset_of_vertex(kernel, original, Some(vertex))?;
