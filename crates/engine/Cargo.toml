@@ -46,6 +46,9 @@ name = "sketch_target_bench"
 required-features = ["solver-profiling"]
 
 [dependencies]
+solidcraft-mesh-fit = { workspace = true }
+solidcraft-features-plastic = { workspace = true }
+solidcraft-features-drawing = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
@@ -61,6 +64,7 @@ solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-features-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }

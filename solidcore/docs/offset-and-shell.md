@@ -528,7 +528,14 @@ contact line of such a round (a boss on a block's rounded top edge, the sides dr
 that contact line in pieces; it comes off first, its footprint capped with the top's plane, and
 goes back on where it was once the round has followed the sides (#24990): the body as drafted
 first, rounded after and the boss joined on. A moved face's feature (Offset Face, #22810) comes
-off the same way, its underside moved with the face.
+off the same way, its underside moved with the face. So does a feature standing wholly on the
+face that stays that the round, put back beside the drafted face, will reach (#25310: the sides
+lean in under a boss near the rim): reached where a point of its foot has the ball of the round's
+radius, touching the face there from inside, within that radius of the drafted surface, checked
+along the foot's curves with a certified bound on a plane, cylinder or cone (the distance to one
+changes no faster than the point moves). Beside a drafted surface of another kind, or another
+kind of blend, every such feature comes off. A feature that fails to come off or go back on
+leaves the draft as it was without it (the body rolled back), never a new refusal.
 
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one

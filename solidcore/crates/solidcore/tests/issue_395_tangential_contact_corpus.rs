@@ -1,7 +1,7 @@
 //! Issue #395 (WR-75): the tangential-contact corpus against its closed forms.
 //!
 //! The same surface pairs as `fixtures/surface.surface_p2/ssi_tangential_contact.json`
-//! (`harness/fixturegen/ssi_tangential_contact.py`), rebuilt here: exact rational
+//! (`fixtures/surface.surface_p2/ssi_tangential_contact.py`), rebuilt here: exact rational
 //! cylinders, spheres and tori and exact polynomial Bezier graphs, each touching the
 //! other surface along a known line, circle or point. Each pair runs through
 //! `GlobalSurfaceIntersect` at the ssi corpus tolerance (1e-6), with the SolidCraft

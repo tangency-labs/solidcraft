@@ -4,15 +4,15 @@
 //! minimum-area enclosing rectangle of its outer contour.
 //!
 //! Every span along a candidate axis is read off the regions' exact curves via the kernel's
-//! `Region2::extent_along` (`solidcraft_kernel::develop::region_extent_along` to [`REACH`],
+//! `Region2::extent_along` (`crate::route::region_extent_along` to [`REACH`],
 //! covering lines, circular arcs, conics and Béziers). For curved outlines, the global
 //! minimum-area orientation across `[0, π/2]` is enclosed by certified interval branch-and-bound
 //! using exact trigonometric convexity of width functions and Higham rounding bounds (`gamma`).
 
 use std::f64::consts::FRAC_PI_2;
 
+use crate::route::region_extent_along;
 use solidcraft_kernel::api::record::{Region2, Seg2, Vec2};
-use solidcraft_kernel::develop::region_extent_along;
 
 /// How closely (mm) a region's reach along a candidate axis is measured (`region_extent_along`).
 const REACH: f64 = 1e-10;
