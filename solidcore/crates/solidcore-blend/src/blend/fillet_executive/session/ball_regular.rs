@@ -37,6 +37,8 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use std::borrow::Cow;
+
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
@@ -44,6 +46,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
@@ -1002,6 +1005,478 @@ fn regular_at(
     Ok((regular, station))
 }
 
+/// Exact rigid symmetry of a constant-ball blend's sections along its edge (not upstream):
+/// when the edge and both base surfaces are invariant under a 1-parameter rigid group
+/// (translation along a line, or rotation about a circle's axis), every station along the
+/// edge has congruent differential geometry and a rigidly transformed ball section.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SectionSymmetry {
+    /// Straight edge between two planes parallel to the edge.
+    Translational,
+    /// Circular edge between two surfaces (planes and/or cones/cylinders) invariant under
+    /// rotation about `(center, axis)`.
+    Rotational { center: Point3, axis: Vec3 },
+}
+
+impl SectionSymmetry {
+    /// Maps a section `[centre, rail1, rail2]` solved at edge point `p_ref` onto the station
+    /// at edge point `p_at` by the exact rigid isometry of this symmetry.
+    pub(super) fn transform_section(
+        self,
+        p_ref: Point3,
+        p_at: Point3,
+        pts: [Point3; 3],
+    ) -> Option<[Point3; 3]> {
+        match self {
+            Self::Translational => {
+                let shift = p_at - p_ref;
+                Some([pts[0] + shift, pts[1] + shift, pts[2] + shift])
+            }
+            Self::Rotational { center, axis } => {
+                let u0 = (p_ref - center) - axis * (p_ref - center).dot(axis);
+                let u1 = (p_at - center) - axis * (p_at - center).dot(axis);
+                let (len0, e0) = u0.length_and_unit()?;
+                let (len1, e1) = u1.length_and_unit()?;
+                if (len0 - len1).abs() > EFF_ZERO * (1.0 + len0) {
+                    return None;
+                }
+                let cos_a = e0.dot(e1).clamp(-1.0, 1.0);
+                let sin_a = axis.dot(e0.cross(e1));
+                let rot = |pt: Point3| {
+                    let v = pt - center;
+                    center
+                        + v * cos_a
+                        + axis.cross(v) * sin_a
+                        + axis * (axis.dot(v) * (1.0 - cos_a))
+                };
+                Some([rot(pts[0]), rot(pts[1]), rot(pts[2])])
+            }
+        }
+    }
+}
+
+/// Whether `surface` is globally invariant under rotation about the line through `center`
+/// along unit `axis`: a plane orthogonal to `axis`, or a cone/cylinder coaxial with it.
+fn is_rotationally_invariant(surface: &Surface, center: Point3, axis: Vec3) -> bool {
+    match surface.kind() {
+        SurfaceKind::Plane(pl) => pl
+            .evaluate_normal()
+            .unitize()
+            .is_ok_and(|n| n.cross(axis).length() <= EFF_ZERO),
+        SurfaceKind::Cone(co) => {
+            let can = co.canonical();
+            let Ok(co_axis) = can.origin.z_axis().unitize() else {
+                return false;
+            };
+            if co_axis.cross(axis).length() > EFF_ZERO {
+                return false;
+            }
+            let diff = can.origin.origin() - center;
+            diff.cross(axis).length() <= EFF_ZERO * (1.0 + diff.length())
+        }
+        _ => false,
+    }
+}
+
+/// Extracts the active NURB sub-curve of `curve` restricted to `ivl`, borrowing when `ivl`
+/// already matches the curve's full knot domain. Edges on composite sketches often share a
+/// multi-span B-spline whose individual edge spans are straight lines or circular arcs.
+fn bspline_segment_on<'a>(
+    curve: &'a crate::nurbs::b_spline_curve::BSplineCurve,
+    ivl: &Extent1d,
+) -> Option<Cow<'a, crate::nurbs::crv_basic::Curve>> {
+    let cur = curve.nurb_ref().ok()?;
+    let knots = cur.knots();
+    let p = cur.degree();
+    let u_min = *knots.get(p)?;
+    let u_max = *knots.get(knots.len().checked_sub(p + 1)?)?;
+    let ul = ivl.min();
+    let ur = ivl.max();
+    if !(ul.is_finite() && ur.is_finite() && ul < ur) {
+        return None;
+    }
+    if (ul - u_min).abs() <= EFF_ZERO * (1.0 + u_min.abs())
+        && (ur - u_max).abs() <= EFF_ZERO * (1.0 + u_max.abs())
+    {
+        return Some(Cow::Borrowed(cur));
+    }
+    let ul = ul.max(u_min).min(u_max);
+    let ur = ur.max(u_min).min(u_max);
+    if !(ul < ur) {
+        return None;
+    }
+    cur.extract_seg(ul, ur).ok().map(Cow::Owned)
+}
+
+/// Unit direction of a straight NURB curve of any degree (finite positive weights and all
+/// control points collinear on the line through its ends, so by the convex hull property the
+/// entire curve lies on that line); `None` for any curved or degenerate NURB.
+fn straight_nurb_direction(cur: &crate::nurbs::crv_basic::Curve) -> Option<Vec3> {
+    let cpts = cur.cpts();
+    if cpts.len() < 2 {
+        return None;
+    }
+    let euclid = |i: usize| -> Option<Point3> {
+        let (p, w) = cpts.get(i)?.to_euclid_and_w();
+        let w = if w == crate::nurbs::math::NOW { 1.0 } else { w };
+        (w.is_finite() && w > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+            .then_some(p)
+    };
+    let p0 = euclid(0)?;
+    let p_last = euclid(cpts.len() - 1)?;
+    let dir = (p_last - p0).unitize().ok()?;
+    for i in 1..cpts.len() {
+        let p = euclid(i)?;
+        let d = p - p0;
+        let len = d.length();
+        if d.cross(dir).length() > EFF_ZERO * (1.0 + len) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Exact algebraic check that a degree-2 clamped rational Bezier-span NURB `cur` (interior
+/// knots all multiplicity 2, as built by `BSplineCurve::create_circle_segment` and
+/// `Ellipse::make_nurb`) is a circular arc coaxial with `(center, axis)` in a plane orthogonal
+/// to unit `axis`.
+fn nurb_is_coaxial_circle(
+    cur: &crate::nurbs::crv_basic::Curve,
+    center: Point3,
+    axis: Vec3,
+) -> bool {
+    if cur.degree() != 2 {
+        return false;
+    }
+    let knots = cur.knots();
+    let cpts = cur.cpts();
+    // Distinct knots with multiplicities: clamped ends (3), interior Bezier breaks (2).
+    let mut mults: Vec<(f64, usize)> = Vec::new();
+    for &u in knots {
+        if !u.is_finite() {
+            return false;
+        }
+        match mults.last_mut() {
+            Some((v, count)) if *v == u => *count += 1,
+            _ => mults.push((u, 1)),
+        }
+    }
+    let Some(last) = mults.len().checked_sub(1) else {
+        return false;
+    };
+    if last == 0
+        || !mults
+            .iter()
+            .enumerate()
+            .all(|(i, &(_, c))| c == if i == 0 || i == last { 3 } else { 2 })
+        || cpts.len() != 2 * last + 1
+    {
+        return false;
+    }
+    let point = |i: usize| -> Option<(Point3, f64)> {
+        let (p, w) = cpts.get(i)?.to_euclid_and_w();
+        let w = if w == crate::nurbs::math::NOW { 1.0 } else { w };
+        (w.is_finite() && w > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+            .then_some((p, w))
+    };
+    let Some((first_p, _)) = point(0) else {
+        return false;
+    };
+    let plane_h = (first_p - center).dot(axis);
+    let plane_center = center + axis * plane_h;
+    let radius = (first_p - plane_center).length();
+    if !(radius.is_finite() && radius > EFF_ZERO) {
+        return false;
+    }
+    let r2 = radius * radius;
+    let tol = 1.0e-9;
+    for s in 0..last {
+        let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+            (point(2 * s), point(2 * s + 1), point(2 * s + 2))
+        else {
+            return false;
+        };
+        for p in [p0, p1, p2] {
+            if ((p - plane_center).dot(axis)).abs() > tol * (1.0 + radius) {
+                return false;
+            }
+        }
+        let r0 = p0 - plane_center;
+        let r1 = p1 - plane_center;
+        let r2v = p2 - plane_center;
+        if (r0.length() - radius).abs() > tol * (1.0 + radius)
+            || (r2v.length() - radius).abs() > tol * (1.0 + radius)
+        {
+            return false;
+        }
+        // Tangent-intersection condition for a circular Bezier arc: r0·r1 == R^2 and r2·r1 == R^2.
+        if (r0.dot(r1) - r2).abs() > tol * (1.0 + r2) || (r2v.dot(r1) - r2).abs() > tol * (1.0 + r2)
+        {
+            return false;
+        }
+        // Exact conic weight identity: w1^2 / (w0 w2) == cos^2(theta/2) = (1 + (r0·r2)/R^2) / 2.
+        let cos_half_sq = 0.5 * (1.0 + (r0.dot(r2v) / r2).clamp(-1.0, 1.0));
+        let w_ratio = (w1 * w1) / (w0 * w2);
+        if (w_ratio - cos_half_sq).abs() > tol {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detects exact [`SectionSymmetry`] for a constant equal-radius ball solver without tangent
+/// rollover over the edge interval `ivl`. Returns `Ok(None)` for any solver or geometry that
+/// does not prove exact symmetry.
+pub(super) fn section_symmetry(
+    solver: &SolverObject,
+    edge_curve: &Curve,
+    ivl: &Extent1d,
+) -> Result<Option<SectionSymmetry>> {
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    if !rolls || on_edge {
+        return Ok(None);
+    }
+    let base = solver.base();
+    if base.rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let (Some(s0), Some(s1)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(None);
+    };
+    let b0 = s0.surface.base_surface();
+    let b1 = s1.surface.base_surface();
+    let bspline_seg = match edge_curve.kind() {
+        CurveKind::BSpline(c) => bspline_segment_on(c, ivl),
+        _ => None,
+    };
+    let straight_dir = match edge_curve.kind() {
+        CurveKind::Line(l) => l.canonical_unit().vector.unitize().ok(),
+        CurveKind::BSpline(_) => bspline_seg.as_deref().and_then(straight_nurb_direction),
+        _ => None,
+    };
+    if let Some(dir) = straight_dir {
+        let (SurfaceKind::Plane(p0), SurfaceKind::Plane(p1)) = (b0.kind(), b1.kind()) else {
+            return Ok(None);
+        };
+        let (Ok(n0), Ok(n1)) = (
+            p0.evaluate_normal().unitize(),
+            p1.evaluate_normal().unitize(),
+        ) else {
+            return Ok(None);
+        };
+        if n0.dot(dir).abs() <= EFF_ZERO && n1.dot(dir).abs() <= EFF_ZERO {
+            return Ok(Some(SectionSymmetry::Translational));
+        }
+        return Ok(None);
+    }
+    match edge_curve.kind() {
+        CurveKind::Ellipse(el) => {
+            let can = el.canonical();
+            let (rx, ry) = (can.radius_x, can.radius_y);
+            if !(rx.is_finite()
+                && ry.is_finite()
+                && rx > EFF_ZERO
+                && (rx - ry).abs() <= EFF_ZERO * (1.0 + rx))
+            {
+                return Ok(None);
+            }
+            let x = can.position.x_axis();
+            let y = can.position.y_axis();
+            if (x.length() - 1.0).abs() > EFF_ZERO
+                || (y.length() - 1.0).abs() > EFF_ZERO
+                || x.dot(y).abs() > EFF_ZERO
+            {
+                return Ok(None);
+            }
+            let Ok(axis) = can.position.z_axis().unitize() else {
+                return Ok(None);
+            };
+            let center = can.position.origin();
+            if is_rotationally_invariant(b0, center, axis)
+                && is_rotationally_invariant(b1, center, axis)
+            {
+                Ok(Some(SectionSymmetry::Rotational { center, axis }))
+            } else {
+                Ok(None)
+            }
+        }
+        CurveKind::BSpline(_) => {
+            let Some(seg) = bspline_seg.as_deref() else {
+                return Ok(None);
+            };
+            // Circular B-spline edge span between a coaxial cone/cylinder and an orthogonal
+            // plane (or two coaxial cones).
+            let ((SurfaceKind::Cone(cone), _) | (_, SurfaceKind::Cone(cone))) =
+                (b0.kind(), b1.kind())
+            else {
+                return Ok(None);
+            };
+            let can = cone.canonical();
+            let Ok(axis) = can.origin.z_axis().unitize() else {
+                return Ok(None);
+            };
+            let center = can.origin.origin();
+            if is_rotationally_invariant(b0, center, axis)
+                && is_rotationally_invariant(b1, center, axis)
+                && nurb_is_coaxial_circle(seg, center, axis)
+            {
+                Ok(Some(SectionSymmetry::Rotational { center, axis }))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Fast O(1) containment check verifying that rigidly transformed contacts `[rail1, rail2]`
+/// lie inside the same extended UV domains [`ball_section_at`] solves on.
+pub(super) struct SymmetryDomains {
+    checks: [FaceDomainCheck; 2],
+}
+
+enum FaceDomainCheck {
+    Plane {
+        p_mid: Point3,
+        uv_mid: Point2,
+        du: Vec3,
+        dv: Vec3,
+        e: f64,
+        f: f64,
+        g: f64,
+        inv_det: f64,
+        domain: Extent2d,
+    },
+    /// Coaxial cone/cylinder where `rail_mid` lies in the same meridian half-plane as
+    /// `p_mid`: every rotated contact keeps the exact same height and shares the edge's
+    /// meridian angle, so it stays inside the extended domain automatically.
+    CoaxialCone,
+}
+
+impl SymmetryDomains {
+    /// Builds O(1) domain checks from the solver's base surfaces and the midpoint witness
+    /// `(p_mid, uv_mid, [rail1_mid, rail2_mid])`. Works for any planar parameterization
+    /// (including reparameterized or UV-swapped planes) via its exact affine first derivatives.
+    pub(super) fn try_new(
+        k: &Kernel,
+        solver: &mut SolverObject,
+        sym: SectionSymmetry,
+        p_mid: Point3,
+        uvs_mid: [Point2; 2],
+        rails_mid: [Point3; 2],
+    ) -> Result<Option<Self>> {
+        let ops = ops_of(solver);
+        let bases: [Surface; 2] = {
+            let s0 = ops
+                .solver()
+                .surface(0)?
+                .ok_or_else(offset_surface_missing)?;
+            let s1 = ops
+                .solver()
+                .surface(1)?
+                .ok_or_else(offset_surface_missing)?;
+            [
+                s0.surface.base_surface().clone(),
+                s1.surface.base_surface().clone(),
+            ]
+        };
+        let mut domains: [Extent2d; 2] = [
+            bases[0].natural_uv_domain_with_nurb(k)?,
+            bases[1].natural_uv_domain_with_nurb(k)?,
+        ];
+        for (base, domain) in bases.iter().zip(domains.iter_mut()) {
+            ops.setup_offset_extension(k, base, domain)?;
+        }
+        let mut built: [Option<FaceDomainCheck>; 2] = [None, None];
+        for ((((base, domain), &uv_mid), &rail_mid), slot) in bases
+            .iter()
+            .zip(domains)
+            .zip(&uvs_mid)
+            .zip(&rails_mid)
+            .zip(built.iter_mut())
+        {
+            match base.kind() {
+                SurfaceKind::Plane(_) => {
+                    if !domain.contains_point(uv_mid, 0.0) {
+                        return Ok(None);
+                    }
+                    let (eval_p, du, dv) = base.evaluate_1st_derivatives(k, uv_mid, true, true)?;
+                    if eval_p.distance(rail_mid) > 1.0e-9 * (1.0 + rail_mid.length()) {
+                        return Ok(None);
+                    }
+                    let (e, f, g) = (du.dot(du), du.dot(dv), dv.dot(dv));
+                    let det = e * g - f * f;
+                    if !(det.is_finite() && det > EFF_ZERO * e * g) {
+                        return Ok(None);
+                    }
+                    *slot = Some(FaceDomainCheck::Plane {
+                        p_mid: eval_p,
+                        uv_mid,
+                        du,
+                        dv,
+                        e,
+                        f,
+                        g,
+                        inv_det: 1.0 / det,
+                        domain,
+                    });
+                }
+                SurfaceKind::Cone(_) => {
+                    let SectionSymmetry::Rotational { center, axis } = sym else {
+                        return Ok(None);
+                    };
+                    let rp = (p_mid - center) - axis * (p_mid - center).dot(axis);
+                    let rr = (rail_mid - center) - axis * (rail_mid - center).dot(axis);
+                    if !(rp.dot(rr) > EFF_ZERO * rp.length() * rr.length()) {
+                        return Ok(None);
+                    }
+                    *slot = Some(FaceDomainCheck::CoaxialCone);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let [Some(c0), Some(c1)] = built else {
+            return Ok(None);
+        };
+        Ok(Some(Self { checks: [c0, c1] }))
+    }
+
+    /// Whether both transformed rail contacts lie inside the solver's extended domains.
+    pub(super) fn contains(&self, rails: [Point3; 2]) -> bool {
+        self.checks
+            .iter()
+            .zip(rails)
+            .all(|(check, pt)| match *check {
+                FaceDomainCheck::Plane {
+                    p_mid,
+                    uv_mid,
+                    du,
+                    dv,
+                    e,
+                    f,
+                    g,
+                    inv_det,
+                    domain,
+                } => {
+                    let w = pt - p_mid;
+                    let (wu, wv) = (w.dot(du), w.dot(dv));
+                    let uv = Point2::new(
+                        uv_mid.x + (g * wu - f * wv) * inv_det,
+                        uv_mid.y + (e * wv - f * wu) * inv_det,
+                    );
+                    if !(uv.x.is_finite() && uv.y.is_finite()) {
+                        return false;
+                    }
+                    let margin = crate::geom::certified::next_up(
+                        crate::geom::certified::gamma(12) * (1.0 + uv.x.abs().max(uv.y.abs())),
+                    );
+                    margin.is_finite() && domain.contains_point(uv, -margin)
+                }
+                FaceDomainCheck::CoaxialCone => true,
+            })
+    }
+}
+
 /// `SmFilletSolver::BallIsRegular`: whether this solver's rolling ball is regular along
 /// its edge (judged at the middles of 32 equal steps of the edge's parameter, each
 /// margin then minimized about its least section by golden section, unless the section
@@ -1048,6 +1523,56 @@ pub fn ball_is_regular(
     let closed = edge::is_closed(target, edge_id)?;
     // a solver that rolls no ball (unequal offsets) has only its offsets judged (check 1)
     let (rolls, _) = rolls_a_ball(solver);
+    // Exact translational or rotational symmetry: every station along the edge has the same
+    // principal curvatures and progressiveness up to a rigid isometry, so one regular midpoint
+    // station (verified to stay inside both extended UV domains across all stations and ends)
+    // certifies the entire edge without 32 samples + 84 golden-section solves.
+    if let Some(sym) = section_symmetry(solver, &curve, &ivl)? {
+        let t_mid = ivl.evaluate(0.5);
+        let mut mid_near = Near::default();
+        let (regular, station) = regular_at(k, target, solver, &curve, t_mid, 0.0, &mut mid_near)?;
+        if regular && station.check == BallCheck::Regular {
+            if let Some(pnt_mid) = mid_near.0.as_ref() {
+                let p_mid = curve.evaluate_point(k, t_mid)?;
+                let uvs_mid = [
+                    pnt_mid.uv_pos(SrfIndex::First),
+                    pnt_mid.uv_pos(SrfIndex::Second),
+                ];
+                let rails_mid = {
+                    let b = solver.base();
+                    let s0 = b.surface(0)?.ok_or_else(offset_surface_missing)?;
+                    let s1 = b.surface(1)?.ok_or_else(offset_surface_missing)?;
+                    [
+                        s0.surface.base_surface().evaluate_point(k, uvs_mid[0])?,
+                        s1.surface.base_surface().evaluate_point(k, uvs_mid[1])?,
+                    ]
+                };
+                if let Some(domains) =
+                    SymmetryDomains::try_new(k, solver, sym, p_mid, uvs_mid, rails_mid)?
+                {
+                    let mut all_in_domain = true;
+                    let denom = f64::from(u32::try_from(STEPS).unwrap_or(1));
+                    for j in 0..=STEPS {
+                        let t = ivl.evaluate(f64::from(u32::try_from(j).unwrap_or(0)) / denom);
+                        let pt = curve.evaluate_point(k, t)?;
+                        let Some([_, r1, r2]) =
+                            sym.transform_section(p_mid, pt, [p_mid, rails_mid[0], rails_mid[1]])
+                        else {
+                            all_in_domain = false;
+                            break;
+                        };
+                        if !domains.contains([r1, r2]) {
+                            all_in_domain = false;
+                            break;
+                        }
+                    }
+                    if all_in_domain {
+                        return Ok(first);
+                    }
+                }
+            }
+        }
+    }
     let mut sections: Vec<Near> = vec![Near::default(); STEPS];
 
     // a constant ball's largest regular radius at the section t (judged `at` at the ball's
@@ -1771,5 +2296,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn section_symmetry_recognizes_translational_and_rotational_spans() {
+        use crate::blend::fillet_custom_solver::{
+            ConstantRadiusAssistedFs, OffsetSurface as SolverOffset, SurfaceId,
+        };
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        use crate::surface::plane::Plane;
+
+        let mut k = Kernel::default();
+        // Plane z = 0 and plane y = 0 meeting along the x-axis.
+        let p_xy = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+            ))
+            .unwrap(),
+        );
+        let p_xz = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Z,
+            ))
+            .unwrap(),
+        );
+        let make_solver = |k: &Kernel, a: Surface, b: Surface| -> SolverObject {
+            let s0 = Some(SolverOffset::new(k, 1.0, a, SurfaceId::Free(0), SS_UNKNOWN).unwrap());
+            let s1 = Some(SolverOffset::new(k, 1.0, b, SurfaceId::Free(1), SS_UNKNOWN).unwrap());
+            SolverObject::ConstantRadius(Box::new(ConstantRadiusAssistedFs::from_parts(
+                1e-6,
+                30.0_f64.to_radians(),
+                2.0_f64.to_radians(),
+                [1.0, 1.0],
+                [s0, s1],
+                [1.0, 1.0],
+                [None, None],
+            )))
+        };
+
+        // Two-span degree-2 rational B-spline:
+        // span [0, 1]: straight line from (-10, 0, 0) to (0, 0, 0)
+        // span [1, 2]: 90-degree circular arc of radius 5 centered at (0, 5, 0) in z = 0
+        let w_arc = std::f64::consts::FRAC_1_SQRT_2;
+        let cpts = vec![
+            CPoint::new(-10.0, 0.0, 0.0, 1.0),
+            CPoint::new(-5.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+            CPoint::new(5.0 * w_arc, 0.0, 0.0, w_arc),
+            CPoint::new(5.0, 5.0, 0.0, 1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let composite = Curve::from(BSplineCurve::from_data(3, 4, 7, 2, &cpts, &knots).unwrap());
+
+        let plane_solver = make_solver(&k, p_xy.clone(), p_xz);
+        let straight_ivl = Extent1d::from_min_max(0.0, 1.0);
+        let arc_ivl = Extent1d::from_min_max(1.0, 2.0);
+        let full_ivl = Extent1d::from_min_max(0.0, 2.0);
+        assert!(matches!(
+            section_symmetry(&plane_solver, &composite, &straight_ivl).unwrap(),
+            Some(SectionSymmetry::Translational)
+        ));
+        assert!(
+            section_symmetry(&plane_solver, &composite, &full_ivl)
+                .unwrap()
+                .is_none(),
+            "whole multi-span composite curve must not be treated as straight"
+        );
+
+        let (cyl, _) = wall(&mut k, 0.0, 5.0, 5.0, 0.0);
+        let cyl_solver = make_solver(&k, cyl, p_xy);
+        assert!(matches!(
+            section_symmetry(&cyl_solver, &composite, &arc_ivl).unwrap(),
+            Some(SectionSymmetry::Rotational { .. })
+        ));
+        assert!(
+            section_symmetry(&cyl_solver, &composite, &straight_ivl)
+                .unwrap()
+                .is_none(),
+            "straight span against cylinder has no rotational symmetry"
+        );
     }
 }

@@ -28,7 +28,8 @@
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use crate::blend::fillet_executive::session::ball_regular::{
-    ball_law, ball_section_at, rolls_a_ball, set_ball_radius,
+    ball_law, ball_section_at, rolls_a_ball, section_symmetry, set_ball_radius, SectionSymmetry,
+    SymmetryDomains,
 };
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
@@ -375,32 +376,38 @@ fn keeps_material_behind(
         return Ok(true); // rails opposite or together: no region to judge
     }
 
-    // the section as an exact curve (the chord, or the circle's arc from the first rail to the
-    // second the short way), and its middle
-    let (section, middle) = if chord {
-        let line = Line::create_line_segment(3, rail1, rail2, None)?;
-        (Curve::from(line), (rail1 + rail2) * 0.5)
+    // Compute only the section's midpoint first: classifying `middle` answers wherever the
+    // blend stays inside the part, avoiding Line/Ellipse NURB construction on safe stations.
+    let (arc_params, middle) = if chord {
+        (None, (rail1 + rail2) * 0.5)
     } else {
         let rho = aa.sqrt();
         let e1 = a / rho;
         let e2 = (b - a * (ab / aa)).unitize()?;
         let phi = det::atan2(b.dot(e2), b.dot(e1));
-        let circle = Ellipse::new_circle(
-            k,
-            centre,
-            e1,
-            e2,
-            Extent1d::from_min_max(0.0, rad_to_deg(phi)),
-            rho,
-            &EllipseOptions {
-                dim: 3,
-                ..EllipseOptions::default()
-            },
-        )?;
         let middle = centre + e1 * (rho * det::cos(0.5 * phi)) + e2 * (rho * det::sin(0.5 * phi));
-        (Curve::from(circle), middle)
+        (Some((rho, e1, e2, phi)), middle)
     };
     let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
+    // Fast path: classify region by ray fire first, skipping the boundary proximity solve
+    // whenever `middle` lies in a solid region. For any point strictly off the boundary,
+    // `do_boundary_intersections = false` runs the exact same ray fire as `true`; for a
+    // point on the boundary, `keeps_material_behind` returns `true` either way. If the ray
+    // fire fails or lands in a void region, fall back to full boundary+region classification.
+    let fast_solid =
+        match crate::error::ignored(cache.query.point_3d_classify(k, body, middle, zone, false))? {
+            Some(class) if class.point_class() == PointClassType::Region => {
+                if let Some(EntityRef::Region(region)) = class.object() {
+                    body.region(region)?.is_void() == 0
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+    if fast_solid {
+        return Ok(true);
+    }
     let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
     if class.point_class() != PointClassType::Region {
         return Ok(true);
@@ -431,6 +438,26 @@ fn keeps_material_behind(
             return Ok(true);
         }
     }
+    // Build the exact section curve only when both the middle classification and plane
+    // crossings leave the station undecided and face intersections must run.
+    let section = if let Some((rho, e1, e2, phi)) = arc_params {
+        let circle = Ellipse::new_circle(
+            k,
+            centre,
+            e1,
+            e2,
+            Extent1d::from_min_max(0.0, rad_to_deg(phi)),
+            rho,
+            &EllipseOptions {
+                dim: 3,
+                ..EllipseOptions::default()
+            },
+        )?;
+        Curve::from(circle)
+    } else {
+        let line = Line::create_line_segment(3, rail1, rail2, None)?;
+        Curve::from(line)
+    };
     let interval = section.natural_interval();
     let ends = body.tolerance();
     let sec_box = section
@@ -1911,6 +1938,55 @@ pub fn band_cuts_the_part(
     band_cuts_the_part_cached(k, target, solver, &mut None)
 }
 
+/// A constant-ball blend's midpoint section lifted along the edge by exact [`SectionSymmetry`],
+/// avoiding redundant per-station nonlinear `ball_section_at` solves on safe stations.
+struct SymmetricSection {
+    sym: SectionSymmetry,
+    p_mid: Point3,
+    pts_mid: [Point3; 3],
+    domains: SymmetryDomains,
+}
+
+impl SymmetricSection {
+    fn try_new(
+        k: &Kernel,
+        target: &mut Brep,
+        solver: &mut SolverObject,
+        curve: &Curve,
+        ivl: &Extent1d,
+    ) -> Result<Option<Self>> {
+        let Some(sym) = section_symmetry(solver, curve, ivl)? else {
+            return Ok(None);
+        };
+        let t_mid = ivl.evaluate(0.5);
+        let Some((pnt_mid, pts_mid)) = section_points(k, target, solver, curve, t_mid, None)?
+        else {
+            return Ok(None);
+        };
+        let p_mid = curve.evaluate_point(k, t_mid)?;
+        let uvs_mid = [
+            pnt_mid.uv_pos(SrfIndex::First),
+            pnt_mid.uv_pos(SrfIndex::Second),
+        ];
+        let Some(domains) =
+            SymmetryDomains::try_new(k, solver, sym, p_mid, uvs_mid, [pts_mid[1], pts_mid[2]])?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            sym,
+            p_mid,
+            pts_mid,
+            domains,
+        }))
+    }
+
+    fn at(&self, p: Point3) -> Option<[Point3; 3]> {
+        let pts = self.sym.transform_section(self.p_mid, p, self.pts_mid)?;
+        self.domains.contains([pts[1], pts[2]]).then_some(pts)
+    }
+}
+
 pub(crate) fn band_cuts_the_part_cached(
     k: &Kernel,
     target: &mut Brep,
@@ -2055,6 +2131,7 @@ pub(crate) fn band_sections(
         Some(c) => c,
         None => cache_slot.insert(BandCutCache::new(k, target)?),
     };
+    let sym_sec = SymmetricSection::try_new(k, target, solver, &curve, &ivl)?;
 
     // each section: its parameter, plane crossings and section found near, and whether it keeps
     // material behind it (0), takes all of the part between the rails (1), or is not judged (2)
@@ -2081,6 +2158,22 @@ pub(crate) fn band_sections(
         }
         let normal = tangent.unitize()?;
         let mut crossings = PlaneCrossings::new(point, normal);
+        if let Some([centre, rail1, rail2]) = sym_sec.as_ref().and_then(|s| s.at(point)) {
+            if keeps_material_behind(
+                k,
+                target,
+                cache,
+                centre,
+                [rail1, rail2],
+                chord,
+                &mut crossings,
+            )? {
+                all_crossings.push(crossings);
+                nears.push(None);
+                states.push(0);
+                continue;
+            }
+        }
         let judged = keeps(
             k,
             target,
@@ -2350,16 +2443,30 @@ pub(crate) fn band_breaks_through_the_part_cached(
     }
     let mut out: Option<BandCut> = None;
     let mut near: Option<TsectPnt> = None;
+    let sym_sec = SymmetricSection::try_new(k, target, solver, &curve, &ivl)?;
     for t in stations {
         k.check_cancelled(OP)?;
         faces.usable.clear();
-        if let Some((band, events)) = &band {
-            let s = band.along(curve.evaluate_point(k, t)?);
+        let at_pt = if band.is_some() || sym_sec.is_some() {
+            Some(curve.evaluate_point(k, t)?)
+        } else {
+            None
+        };
+        if let (Some((band, events)), Some(pt)) = (&band, at_pt) {
+            let s = band.along(pt);
             for fill in &faces.fills {
                 faces.usable.push(fill.covers(band, events, s, tol));
             }
         }
         faces.usable.resize(faces.fills.len(), false);
+        if let (Some(sym), Some(pt)) = (&sym_sec, at_pt) {
+            if let Some([centre, rail1, rail2]) = sym.at(pt) {
+                if !section_breaks_through(k, target, cache, centre, [rail1, rail2], chord, &faces)?
+                {
+                    continue;
+                }
+            }
+        }
         let judged = keeps(
             k,
             target,
