@@ -694,41 +694,20 @@ impl std::hash::Hasher for IndexHasher {
     }
 }
 
-/// How far (mm) from a place the ends that can change profile finding's corner there may lie: a
-/// join reaches [`TANGENT_JOIN_TOL`], and the unique nearest end rule and the corner exception
-/// look a few joins further.
-const CORNER_REACH: f64 = TANGENT_JOIN_TOL * 8.0;
-
-/// The corners profile finding makes of line and arc ends a little apart near the places `near`,
-/// as [`merge_nearby_endpoints`] decides them for [`island_loops`]: for each point, the root of
-/// its corner, shared by ends profile finding joins. Only ends within [`CORNER_REACH`] of a place
-/// take part, so the cost follows the places, not the sketch. Loose ends read this so that they
-/// agree with profiles. When there are too many ends close together to look at (profile finding
-/// then joins none), each point is its own corner.
-pub(crate) fn joined_end_corners(sk: &Sketch, near: &[Vec2]) -> Vec<usize> {
+/// The corners profile finding makes of line and arc ends a little apart, in the islands that
+/// hold one of the curves `near`: for each point, the root of its corner, shared by ends profile
+/// finding joins. Each island is merged as [`island_loops`] merges it (the same ends and the same
+/// budget, [`MAX_EDGES`]), so an island with too many ends close together to look at joins none
+/// here either, and other islands are not affected. Loose ends read this so that they agree with
+/// profiles; islands with none of the curves `near` are skipped, so the cost follows them.
+pub(crate) fn joined_end_corners(sk: &Sketch, near: &[usize]) -> Vec<usize> {
     let mut groups: Vec<usize> = (0..sk.points.len()).collect();
-    let cell = |p: Vec2| ((p.x / CORNER_REACH).floor() as i64, (p.y / CORNER_REACH).floor() as i64);
-    // The cells around each place: an end is reached when its own cell is one of them, one lookup.
-    let cells: IndexSet<(i64, i64)> = near
-        .iter()
-        .filter(|p| p.is_finite())
-        .flat_map(|&p| {
-            let (cx, cy) = cell(p);
-            (-1..=1).flat_map(move |dx| (-1..=1).map(move |dy| (cx.saturating_add(dx), cy.saturating_add(dy))))
-        })
-        .collect();
-    let reached = |p: usize| sk.point(p).filter(|v| v.is_finite()).is_some_and(|v| cells.contains(&cell(v)));
-    let endpoints: Vec<(usize, usize)> = sk
-        .curves
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| !c.construction && !c.centerline && !c.infinite && matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
-        .filter_map(|(ci, c)| c.kind.ends().map(|(a, b)| [(a, ci), (b, ci)]))
-        .flatten()
-        .filter(|&(p, _)| reached(p))
-        .collect();
-    if !merge_nearby_endpoints(sk, &endpoints, &mut groups, MAX_EDGES) {
-        return (0..sk.points.len()).collect();
+    let near: IndexSet<usize> = near.iter().copied().collect();
+    for island in islands(sk, &searched_curves(sk)) {
+        if island.iter().any(|ci| near.contains(ci)) {
+            // A merge that runs out of its budget joins nothing, as in profile finding.
+            merge_nearby_endpoints(sk, &island_endpoints(sk, &island), &mut groups, MAX_EDGES);
+        }
     }
     (0..groups.len()).map(|p| find(&mut groups, p)).collect()
 }
@@ -1331,18 +1310,22 @@ fn bezier_definition(sk: &Sketch, kind: &CurveKind) -> Option<BezierDefinition> 
     Some((*degree, points))
 }
 
-fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
+/// The curves profile finding searches, in sketch order.
+fn searched_curves(sk: &Sketch) -> Vec<usize> {
     // Repeated SVG outlines contribute one graph boundary. Keep the first curve's identity,
     // and retain all source curves in the sketch so editing a duplicate can separate it again.
     let mut definitions = HashSet::new();
-    let curves: Vec<usize> = sk
-        .curves
+    sk.curves
         .iter()
         .enumerate()
         .filter(|(_, c)| !c.construction && !c.centerline && !c.infinite)
         .filter(|(_, c)| bezier_definition(sk, &c.kind).is_none_or(|key| definitions.insert(key)))
         .map(|(i, _)| i)
-        .collect();
+        .collect()
+}
+
+fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
+    let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
     let found: Vec<Arc<Island>> = groups
         .iter()
@@ -1757,11 +1740,10 @@ mod island_cache {
 /// The closed loops of one island of profile curves (`curves`, in sketch order), before they
 /// are nested into profiles. Everything here only looks at curves of the island: curves of other
 /// islands are too far away to cut, join or overlap any of them (see [`islands`]).
-fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let tol = MERGE_TOL * 10.0;
-    let mut incomplete = false;
-    let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
-    let mut curve_endpoints = Vec::new();
+/// The line and arc ends of an island's `curves` that [`merge_nearby_endpoints`] joins, as
+/// (point, curve) pairs in the curves' order.
+fn island_endpoints(sk: &Sketch, curves: &[usize]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
     for &curve_index in curves {
         if let Some(curve) = sk.curves.get(curve_index)
             && !curve.construction
@@ -1770,9 +1752,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             && matches!(curve.kind, CurveKind::Line { .. } | CurveKind::Arc { .. })
             && let Some((a, b)) = curve.kind.ends()
         {
-            curve_endpoints.extend([(a, curve_index), (b, curve_index)]);
+            out.extend([(a, curve_index), (b, curve_index)]);
         }
     }
+    out
+}
+
+fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
+    let tol = MERGE_TOL * 10.0;
+    let mut incomplete = false;
+    let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
+    let curve_endpoints = island_endpoints(sk, curves);
     incomplete |= !merge_nearby_endpoints(sk, &curve_endpoints, &mut endpoint_groups, max_edges);
     let endpoint_groups: Vec<usize> = (0..endpoint_groups.len()).map(|p| find(&mut endpoint_groups, p)).collect();
     // Lines, arcs and circles (free-form curves take part as sampled pieces).

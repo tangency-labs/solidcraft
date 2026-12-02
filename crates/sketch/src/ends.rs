@@ -60,16 +60,22 @@ fn profile_curve(sk: &Sketch, ci: usize) -> bool {
     sk.curves.get(ci).is_some_and(|c| !(c.construction || c.centerline || c.infinite))
 }
 
-/// Whether point `p` lies on curve `ci` as drawn, within [`END_TOL`]: on one of its segments,
-/// not on the part of its line or circle that runs on past its ends.
+/// Whether point `p` lies on curve `ci` as drawn, within [`END_TOL`]: on one of its exact pieces,
+/// the ones profile finding reads, not on the part of its line or circle that runs on past its
+/// ends.
 fn on_drawn_curve(sk: &Sketch, p: usize, ci: usize) -> bool {
     let Some(at) = sk.point(p).filter(|v| v.x.is_finite() && v.y.is_finite()) else { return false };
-    let near = |seg: &Seg2| seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL;
+    let near = |seg: &Seg2| seg.distance_to(at) <= END_TOL;
     // A line or an arc without building a list of segments: this runs for every point held on
     // a curve each time the sketch changes.
     match sk.line_or_arc_seg(ci) {
         Some(seg) => near(&seg),
-        None => sk.segs(ci).iter().any(near),
+        // A spline's exact pieces, not the sampled chords of its drawing (a point on the curve
+        // can lie further than the tolerance from every chord).
+        None => {
+            let exact = sk.exact_pieces(ci);
+            if exact.is_empty() { sk.segs(ci).iter().any(near) } else { exact.iter().any(near) }
+        }
     }
 }
 
@@ -176,8 +182,8 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
     // the result.
     past.retain(|&(p, _)| !held.get(find(&mut group, p)).copied().unwrap_or(true));
     if !past.is_empty() {
-        let near: Vec<Vec2> = past.iter().filter_map(|&(p, _)| sk.point(p)).collect();
-        let corners = crate::profiles::joined_end_corners(sk, &near);
+        let targets: Vec<usize> = past.iter().map(|&(_, target)| target).collect();
+        let corners = crate::profiles::joined_end_corners(sk, &targets);
         let places: std::collections::HashSet<usize> = past.iter().map(|&(p, _)| find(&mut group, p)).collect();
         let mut place_ends = Vec::new();
         for (ci, c) in sk.curves.iter().enumerate() {
@@ -237,7 +243,7 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
                 let at_end = curve_ends.and_then(|(a, b)| [a, b].into_iter().find(|&q| q != p && sk.point(q).is_some_and(|v| v.dist(at) <= END_TOL)));
                 let found = match at_end {
                     Some(q) => Some(EndTouch::Point(q)),
-                    None if ci != own && seg.point_at(seg.closest_param(at)).dist(at) <= END_TOL => Some(EndTouch::Curve(ci)),
+                    None if ci != own && seg.distance_to(at) <= END_TOL => Some(EndTouch::Curve(ci)),
                     None => None,
                 };
                 if let (Some(found), Some(slot)) = (found, touch.get_mut(k))

@@ -3,7 +3,7 @@
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec2;
 
-use crate::{ConstraintKind, EndTouch, Sketch, find_profiles, loose_ends};
+use crate::{ConstraintKind, CurveKind, EndTouch, Sketch, find_profiles, loose_ends};
 
 fn v(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -346,6 +346,25 @@ fn loose_ends_stay_linear_where_many_lines_repeat_their_ends() {
     // Eight times the lines, well under twice eight times as long; scanning the near point's own
     // ends for each of them took about 32 times as long.
     assert!(large < small * 16, "2000 in {small:?}, 16000 in {large:?}");
+}
+
+/// A line's end held on a spline between two of the samples its drawing joins stays tied: the
+/// check reads the spline's exact pieces, as profile finding does, not the sampled chords, which
+/// pass the point by far more than the tolerance where the spline bends.
+#[test]
+fn an_end_held_on_a_spline_between_its_samples_stays_tied() {
+    let mut sk = Sketch::new();
+    let pts = [v(0.0, 0.0), v(10.0, 20.0), v(20.0, -20.0), v(30.0, 0.0)].map(|q| sk.add_point(q, None).unwrap()).to_vec();
+    let spline = sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+    let piece = sk.exact_pieces(spline)[0];
+    // Halfway between two of the 24 samples a cubic piece is drawn with.
+    let on = piece.point_at(8.5 / 24.0);
+    assert!(sk.segs(spline).iter().all(|chord| chord.distance_to(on) > 1e-3), "the chords pass the point by far");
+    let l = sk.add_line(on + v(0.0, -10.0), on, None, None, None).unwrap();
+    let end = sk.curves[l].kind.ends().unwrap().1;
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: end, c: spline }, None).unwrap();
+    let report = loose_ends(&sk);
+    assert!(!report.open.contains(&end) && report.untied.iter().all(|u| u.point != end), "{report:?}");
 }
 
 /// A point held on a curve where that curve is drawn stays tied, at its middle and at an end.
