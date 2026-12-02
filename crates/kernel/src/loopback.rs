@@ -166,12 +166,73 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::chamfer_sides(Self::own(body)?, edges, d1, side, flip))
     }
 
+    fn fillet_setback(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        setbacks: &[(solidcore_record::Vec3, f64)],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::fillet_setback(Self::own(body)?, edges, radius, setbacks))
+    }
+
+    fn chamfer_carrying_face(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        distance: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_carrying_face(Self::own(body)?, edges, distance))
+    }
+
+    fn chamfer_sides_carrying_face(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        d1: f64,
+        side: solidcraft_kernel_api::ChamferSide,
+        flip: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, flip))
+    }
+
     fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer(Self::own(body)?, edges, distance))
     }
 
     fn shell(&self, body: &dyn HeldBody, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::shell(Self::own(body)?, open, thickness))
+    }
+
+    fn thicken(&self, body: &dyn HeldBody, thickness: f64, symmetric: bool) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::thicken(Self::own(body)?, thickness, symmetric))
+    }
+
+    fn offset_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::offset_faces(Self::own(body)?, at, distance))
+    }
+
+    fn transform_face(
+        &self,
+        body: &dyn HeldBody,
+        at: solidcore_record::Vec3,
+        translate: solidcore_record::Vec3,
+        origin: solidcore_record::Vec3,
+        axis: solidcore_record::Vec3,
+        angle: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::transform_face(Self::own(body)?, at, translate, origin, axis, angle))
+    }
+
+    fn draft(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[solidcore_record::Vec3],
+        neutral: &solidcore_record::Plane,
+        pull: solidcore_record::Vec3,
+        angle: f64,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::draft(Self::own(body)?, faces, neutral, pull, angle))
     }
 
     fn sweep(
@@ -239,6 +300,43 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
                 .map(|bodies| bodies.into_iter().map(Self::hold_made).collect())
                 .map_err(BackendError::from),
         )
+    }
+
+    fn sweep_helix(
+        &self,
+        plane: &solidcore_record::Plane,
+        region: &solidcore_record::Region2,
+        helix: &solidcraft_kernel_api::Helix<'_>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.sweep_helix(plane, region, helix))
+    }
+
+    fn loft_regions(&self, sections: &[(solidcore_record::Plane, solidcore_record::Region2)]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.loft_regions(sections))
+    }
+
+    fn loft_to_point(
+        &self,
+        plane: &solidcore_record::Plane,
+        section: &solidcore_record::Loop2,
+        apex: solidcore_record::Vec3,
+        rails: &[Vec<solidcore_record::Vec3>],
+        fit: solidcraft_kernel_api::RailFit,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.loft_to_point(plane, section, apex, rails, fit))
+    }
+
+    fn loft_to_point_tangent(
+        &self,
+        plane: &solidcore_record::Plane,
+        section: &solidcore_record::Loop2,
+        apex: solidcore_record::Vec3,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Modelling as _;
+        Self::held(crate::backend::Solidcore.loft_to_point_tangent(plane, section, apex))
     }
 
     fn loft(
@@ -404,9 +502,15 @@ impl HeldBody for Loopback {
         Some(Ok(Arc::new(Loopback { body })))
     }
 
-    fn check(&self) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
+    fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
         // solidcore's check of its own form of the body, as a feature's end checks a body it keeps.
         Some(crate::validation::validity(&self.body).map_err(BackendError::from))
+    }
+
+    fn prove(&self, faces: Option<&[u64]>) -> Option<Result<Vec<(u64, solidcraft_kernel_api::Certainty)>, BackendError>> {
+        // solidcore's proof of its own body's faces built fast; ids are its record's indices.
+        let asked: Option<Vec<usize>> = faces.map(|f| f.iter().filter_map(|&id| usize::try_from(id).ok()).collect());
+        Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
@@ -706,6 +810,19 @@ mod tests {
         let want_removing = crate::fillet_removing(&solid, &edge, 2.0, turn).unwrap().0;
         let side = solidcraft_kernel_api::ChamferSide::Distance(1.0);
         let want_sides = crate::chamfer_sides(&solid, &edge, 2.0, side, false).unwrap();
+        // Three rounds meeting at a corner, set back from it.
+        let corner_edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 15.0)];
+        let corner = [(Vec3::new(0.0, 0.0, 0.0), 3.0)];
+        let want_setback = crate::fillet_setback(&solid, &corner_edges, 2.0, &corner).unwrap();
+        let want_carrying = crate::chamfer_carrying_face(&solid, &edge, 2.0).unwrap();
+        let want_sides_carrying = crate::chamfer_sides_carrying_face(&solid, &edge, 2.0, side, false).unwrap();
+        let (setback, carrying, sides_carrying) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+            (
+                crate::fillet_setback(&held, &corner_edges, 2.0, &corner).unwrap(),
+                crate::chamfer_carrying_face(&held, &edge, 2.0).unwrap(),
+                crate::chamfer_sides_carrying_face(&held, &edge, 2.0, side, false).unwrap(),
+            )
+        });
         let (each, removing, sides) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             (
                 crate::fillet_each(&held, &edge, &[1.5], turn).unwrap(),
@@ -722,6 +839,9 @@ mod tests {
             ("fillet_each", &each, &want_each),
             ("fillet_removing", &removing, &want_removing),
             ("chamfer_sides", &sides, &want_sides),
+            ("fillet_setback", &setback, &want_setback),
+            ("chamfer_carrying_face", &carrying, &want_carrying),
+            ("chamfer_sides_carrying_face", &sides_carrying, &want_sides_carrying),
         ] {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
@@ -730,8 +850,36 @@ mod tests {
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
     }
 
-    /// With the loopback registered, a sweep and a loft are made by it and held by it, with the
-    /// faces and the history solidcore gives the same operation.
+    /// With the loopback registered, face operations on a body it holds (offset, move, draft)
+    /// are made by it, held by it, with solidcore's faces and history renumbered.
+    #[test]
+    fn a_registered_kernel_moves_and_drafts_faces_of_the_bodies_it_holds() {
+        use solidcore_record::Plane;
+        let solid = boxed();
+        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
+        let top = [Vec3::new(5.0, 10.0, 30.0)];
+        let side = [Vec3::new(10.0, 10.0, 15.0)];
+        let make = |b: &Body| {
+            (
+                crate::offset_faces(b, &top, 2.0).unwrap(),
+                crate::transform_face(b, top[0], Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap(),
+                crate::draft(b, &side, &Plane::XY, Vec3::new(0.0, 0.0, 1.0), 0.05).unwrap(),
+            )
+        };
+        let (want_offset, want_moved, want_draft) = make(&solid);
+        let (offset, moved, drafted) = crate::held_kernel::with(Arc::new(LoopbackKernel), || make(&held));
+        for (what, got, want) in [("offset_faces", &offset, &want_offset), ("transform_face", &moved, &want_moved), ("draft", &drafted, &want_draft)]
+        {
+            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
+        }
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// With the loopback registered, sweeps (along a path, along a helix) and lofts (of loops, of
+    /// regions, to a point, to a dome) are made by it and held by it, with the faces and the
+    /// history solidcore gives the same operation.
     #[test]
     fn a_registered_kernel_sweeps_and_lofts() {
         use solidcore_record::{Loop2, Plane, Region2, Vec2};
@@ -743,10 +891,29 @@ mod tests {
         let top = Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
         let sections =
             [(plane, square.clone()), (top, Loop2::polygon(&[Vec2::new(1.0, 1.0), Vec2::new(3.0, 1.0), Vec2::new(3.0, 3.0), Vec2::new(1.0, 3.0)]))];
-        let (want_sweep, want_loft) = (crate::sweep(&plane, &region, &path).unwrap(), crate::loft(&sections).unwrap());
-        let (swept, lofted) =
-            crate::held_kernel::with(Arc::new(LoopbackKernel), || (crate::sweep(&plane, &region, &path).unwrap(), crate::loft(&sections).unwrap()));
-        for (what, got, want) in [("sweep", &swept, &want_sweep), ("loft", &lofted, &want_loft)] {
+        let apex = Vec3::new(2.0, 2.0, 8.0);
+        let make = || {
+            [
+                crate::sweep(&plane, &region, &path).unwrap(),
+                crate::loft(&sections).unwrap(),
+                crate::sweep_helix(
+                    &plane,
+                    &Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() },
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    4.0,
+                    1.5,
+                )
+                .unwrap(),
+                crate::loft_regions(&[(plane, region.clone()), (top, region.clone())]).unwrap(),
+                crate::loft_to_point(&plane, &square, apex).unwrap(),
+                crate::loft_to_point_tangent(&plane, &square, apex).unwrap(),
+            ]
+        };
+        let want = make();
+        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), make);
+        let names = ["sweep", "loft", "sweep_helix", "loft_regions", "loft_to_point", "loft_to_point_tangent"];
+        for ((what, got), want) in names.iter().zip(&got).zip(&want) {
             assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
             assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");

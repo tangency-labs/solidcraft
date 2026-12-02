@@ -824,6 +824,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             if space_railed {
                 let mut secs = Vec::with_capacity(sections.len());
+                let mut joins = Vec::with_capacity(sections.len());
                 for sec in sections {
                     let raw = loft_section_sketch(st, sec)?;
                     if section_in_space(st, sec) {
@@ -834,8 +835,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                             .ok_or_else(loft_section_chain_error)?;
                         secs.push(kernel::SpaceLoftSection::Space(path));
+                        joins.push(Vec::new());
                     } else {
                         let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+                        joins.push(section_joins(&ss, &chain));
                         secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
                     }
                 }
@@ -848,10 +851,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .unwrap_or_default();
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                // The pieces of one drawn curve are one curve for the loft (#17014).
                 let body = if *faced {
-                    kernel::loft_sheet_space_with_rails(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_space_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
@@ -865,8 +869,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut secs = Vec::with_capacity(sections.len());
             let mut sketches = Vec::with_capacity(sections.len());
+            let mut joins = Vec::with_capacity(sections.len());
             for sec in sections {
                 let (ss, chain) = planar_loft_section(doc, loft_section_sketch(st, sec)?, f, sec)?;
+                joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
             }
@@ -890,10 +896,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::eval::rail_polylines(doc, st, rails, f.component, start)?
                 };
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                // The pieces of one drawn curve are one curve for the loft (#17014).
                 if *faced {
-                    kernel::loft_sheet_with_rails(&secs, &rails, fit)?
+                    kernel::loft_sheet_with_rails_joined(&secs, &joins, &rails, fit)?
                 } else {
-                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &rails, fit)?
+                    kernel::loft_sheet_with_rails_legacy_sides(&secs, &joins, &rails, fit)?
                 }
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
@@ -1698,6 +1705,25 @@ fn loft_section_sketch<'a>(st: &'a ModelState, sec: &SheetSection) -> Result<&'a
 
 fn loft_section_chain_error() -> DocError {
     DocError::Invalid("each loft section must be one chain: one profile without holes, or curves meeting end to end".into())
+}
+
+/// Which pieces of a section's chain come from the same drawn sketch curve as the piece before
+/// them (piece 0 of a closed chain as the last): the free-form curve (spline, ellipse, conic)
+/// each is a piece of, as Extrude finds it for a whole side. A piece two curves share, or a line
+/// or an arc, joins nothing.
+pub(crate) fn section_joins(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
+    let curves = crate::config::ExactSketchCurves::new(ss);
+    let ids: Vec<Option<String>> = chain.iter().map(|s| curves.find_free_form(s)).collect();
+    let n = ids.len();
+    (0..n)
+        .map(|i| {
+            let before = if i == 0 { n.checked_sub(1) } else { Some(i - 1) };
+            match (before.and_then(|j| ids.get(j)), ids.get(i)) {
+                (Some(Some(a)), Some(Some(b))) => a == b && n > 1,
+                _ => false,
+            }
+        })
+        .collect()
 }
 
 /// A planar section before any sampling, in the consuming loft's component frame.

@@ -2636,6 +2636,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
+        // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
+        // joints matched across the sections (#17014), rebuild once.
+        "loft-joined-sections".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
@@ -3704,6 +3709,26 @@ fn validation_digest(validation: kernel::Validation) -> u64 {
             h.finish()
         }
     }
+}
+
+/// The rigor feature `f` of `doc` is built at: the design's "Certify geometry"
+/// ([`Document::certify_geometry`]) as the application's policy reads it
+/// ([`kernel::rigor::for_design`]). The one place a feature's own setting would join it.
+fn feature_rigor(doc: &Document, _f: &Feature) -> kernel::rigor::Rigor {
+    kernel::rigor::for_design(doc.certify_geometry)
+}
+
+/// What the rigor of "Certify geometry" ([`kernel::rigor`]) adds to the context digest: nothing
+/// when certified (how every evaluation before the setting certified, so its results and saved
+/// caches stand), so a result built with the proofs is never taken for one built without them,
+/// nor the reverse.
+pub(crate) fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
+    if rigor == kernel::rigor::Rigor::Certified {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("certify geometry", "off").hash(&mut h);
+    h.finish()
 }
 
 /// What the tolerance heal preference ([`kernel::heals_tolerance_defects`]) adds to the context
@@ -7454,8 +7479,16 @@ impl Model {
         self.validation = validation;
     }
 
-    /// Re-evaluate the document, reusing results up to the first changed feature.
+    /// Re-evaluate the document, reusing results up to the first changed feature. The kernel
+    /// work runs at the rigor of the design's "Certify geometry" ([`Document::certify_geometry`],
+    /// as the application's policy reads it: [`kernel::rigor::for_design`]).
     pub fn evaluate(&mut self, doc: &Document) {
+        let rigor = kernel::rigor::for_design(doc.certify_geometry);
+        kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+    }
+
+    /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
+    fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor) {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
             return;
@@ -7496,8 +7529,8 @@ impl Model {
         // read once: the context, the fingerprints and the model's record agree
         let heal = kernel::heals_tolerance_defects();
         self.heal_off = !heal;
-        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal);
-        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal);
+        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
+        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor);
         let previous_context = self.context;
         let mut rolled_results = std::mem::take(&mut self.rolled_results);
         // Bodies already held by the session before this evaluation keep their kernel forms
@@ -7652,8 +7685,8 @@ impl Model {
                 };
                 let (ctx, shared_ctx) = if has_driven {
                     (
-                        context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal),
-                        shared_context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal),
+                        context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
+                        shared_context_digest(eval_doc, vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify_digest(rigor),
                     )
                 } else {
                     (base_ctx, base_shared_ctx)
@@ -8017,53 +8050,77 @@ impl Model {
                             None => Ok(()),
                         }
                     }
-                    None => kernel::guard(&f.name, || {
-                        let _val_guard = EvalValidationGuard::new(validation);
-                        let (r, deferred) = kernel::validating(validation, || {
-                            IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
-                            let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
-                            let r = eval_feature(
-                                eval_doc,
-                                vals,
-                                f,
-                                &mut next,
-                                &mut warning,
-                                &mut import_report,
-                                &mut repair,
-                                heal,
-                                meshes,
-                                prepared_imports.get(f.id),
-                                self.import_layouts
-                                    .get(&f.id)
-                                    .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
-                                    .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                &ReplayHistory { doc, results: &out, empty: &self.empty },
-                                Some(&before_states),
-                            );
-                            IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
-                            r
-                        });
-                        r.map_err(|e| match e {
-                            // A panic the kernel caught stays one.
-                            crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
-                            e => {
-                                kernel_error_code = feature_failure_code(&e);
-                                if let crate::DocError::LostProjections { links, .. } = &e {
-                                    lost_projections = Some(Arc::new(links.clone()));
+                    None => {
+                        // With "Certify geometry" off, a feature that fails is run once more
+                        // certified, from the state it started from: what the sampled bounds let
+                        // through, the proofs may refine (kernel::rigor).
+                        let first = feature_rigor(doc, f);
+                        let retry = (first == kernel::rigor::Rigor::Fast).then(|| (next.clone(), warning.clone()));
+                        let mut at = first;
+                        loop {
+                            let r = kernel::with_rigor(at, || {
+                                kernel::guard(&f.name, || {
+                                    let _val_guard = EvalValidationGuard::new(validation);
+                                    let (r, deferred) = kernel::validating(validation, || {
+                                        IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
+                                        let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
+                                        let r = eval_feature(
+                                            eval_doc,
+                                            vals,
+                                            f,
+                                            &mut next,
+                                            &mut warning,
+                                            &mut import_report,
+                                            &mut repair,
+                                            heal,
+                                            meshes,
+                                            prepared_imports.get(f.id),
+                                            self.import_layouts
+                                                .get(&f.id)
+                                                .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
+                                                .zip(self.results.get(i).filter(|r| r.id == f.id)),
+                                            &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                            Some(&before_states),
+                                        );
+                                        IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                                        r
+                                    });
+                                    r.map_err(|e| match e {
+                                        // A panic the kernel caught stays one.
+                                        crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
+                                        e => {
+                                            kernel_error_code = feature_failure_code(&e);
+                                            if let crate::DocError::LostProjections { links, .. } = &e {
+                                                lost_projections = Some(Arc::new(links.clone()));
+                                            }
+                                            kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                        }
+                                    })?;
+                                    // The checks the feature's steps left to its end: the bodies it keeps.
+                                    if !deferred {
+                                        Ok(())
+                                    } else if let Some(detached) = checks.detach(&state, &next) {
+                                        apart = Some((detached, replaced(&state, &next)));
+                                        Ok(())
+                                    } else {
+                                        check_kept(&state, &next)
+                                    }
+                                })
+                            });
+                            let again =
+                                r.is_err() && at == kernel::rigor::Rigor::Fast && !kernel::watch::cancelled() && !crate::progress::cancelled();
+                            match retry.as_ref().filter(|_| again) {
+                                Some((start, notes)) => {
+                                    next = start.clone();
+                                    warning = notes.clone();
+                                    (import_report, repair, lost_projections, kernel_error_code, apart) = (None, None, None, None, None);
+                                    kernel::failure::clear();
+                                    at = kernel::rigor::Rigor::Certified;
                                 }
-                                kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
+                                None => break r,
                             }
-                        })?;
-                        // The checks the feature's steps left to its end: the bodies it keeps.
-                        if !deferred {
-                            Ok(())
-                        } else if let Some(detached) = checks.detach(&state, &next) {
-                            apart = Some((detached, replaced(&state, &next)));
-                            Ok(())
-                        } else {
-                            check_kept(&state, &next)
                         }
-                    }),
+                    }
                 };
                 if r.is_ok()
                     && let Some(after) = apart.take()
@@ -16488,17 +16545,23 @@ fn feature_tools_with_constructor(
         FeatureKind::Loft { sections, rails, rail_fit, centerline, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
+            // Which segments come from the drawn curve of the segment before them, outline then
+            // holes, section after section (#17014).
+            let mut joins: Vec<bool> = Vec::new();
             for sec in sections {
                 let ss = st
                     .sketch(sec.sketch.0)
                     .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                for lp in std::iter::once(&r.outer).chain(&r.holes) {
+                    joins.extend(surface::section_joins(ss, &lp.segs));
+                }
                 secs.push((ss.plane, r.clone()));
                 sketches.push(ss);
             }
             // Its caps are the first and last sections, its sides named by the curves they run
-            // between.
+            // between. The pieces of one drawn curve are one curve for the loft (#17014).
             let body = if let Some(line) = centerline {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
@@ -16513,7 +16576,7 @@ fn feature_tools_with_constructor(
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
                 kernel::loft_along_centerline(&outlines, &centerline_segments(doc, st, line, f.component, start)?)?
             } else if rails.is_empty() {
-                kernel::loft_regions(&secs)?
+                kernel::loft_regions_joined(&secs, &joins)?
             } else {
                 // Rails shape the sections' outlines; sections with holes wait for rails that
                 // carry the holes too.
@@ -16523,7 +16586,7 @@ fn feature_tools_with_constructor(
                 let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                 // The rails run from the end at the first section.
                 let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                kernel::loft_with_rails(&outlines, &rail_polylines(doc, st, rails, f.component, start)?, kernel_rail_fit(*rail_fit))?
+                kernel::loft_with_rails_joined(&outlines, &joins, &rail_polylines(doc, st, rails, f.component, start)?, kernel_rail_fit(*rail_fit))?
             };
             let roles = crate::lineage::SectionRoles {
                 sections: sketches.into_iter().zip(secs.iter().map(|(_, r)| std::iter::once(&r.outer).chain(&r.holes).collect())).collect(),
@@ -25679,6 +25742,18 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
     }
 }
 
+/// The name of the face that face point `slot` of `kind` picks at `p` in `st`: for a face a
+/// Thread threads, the cylinder a pick on its rim lies on as well
+/// ([`crate::naming::cylinder_face_names_at`], #24989); for any other, the face holding `p`.
+fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> String {
+    let names = if kind.thread_face_slot(slot) {
+        crate::naming::cylinder_face_names_at(st, std::slice::from_ref(&p))
+    } else {
+        crate::naming::face_names_at(st, std::slice::from_ref(&p))
+    };
+    names.into_iter().next().unwrap_or_default()
+}
+
 /// The names of the faces a feature's face points lie on (empty where none), found in
 /// [`face_point_state`]. A To / From point is named after the nearest face over every body, the
 /// one `object_height` resolves it to, not the first body with a face within tolerance: a part
@@ -25691,6 +25766,7 @@ fn extrude_normal(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64
 /// A Shaft Spline names each pick on the body whose round face of the pick's own kind lies there
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
+/// A Thread names a pick on a rim after the cylinder it lies on ([`slot_face_name`]).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
     if let FeatureKind::TransformFace { body, face, .. } = kind {
         let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -25751,7 +25827,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             } else {
                 st
             };
-            names.push(crate::naming::face_names_at(input, std::slice::from_ref(point)).pop().unwrap_or_default());
+            names.push(slot_face_name(kind, slot, input, *point));
         }
         return Ok(names);
     }
@@ -25766,12 +25842,13 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         return Ok(on_named
             .into_iter()
             .zip(&pts)
-            .map(|(name, p)| {
+            .enumerate()
+            .map(|(slot, (name, p))| {
                 if !name.is_empty() {
                     return name;
                 }
-                let name = crate::naming::face_names_at(&own, std::slice::from_ref(p)).pop().unwrap_or_default();
-                if name.is_empty() { crate::naming::face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default() } else { name }
+                let name = slot_face_name(kind, slot, &own, *p);
+                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
             })
             .collect());
     }
