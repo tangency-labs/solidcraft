@@ -9,7 +9,7 @@
 
 pub use crate::ops::dogbone::{BodyOptions, Cylinder, Options, Plan, Side, Skip, Skipped, Style, Tool, Why};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
@@ -28,10 +28,8 @@ pub fn plan(body: &Body, edges: &[usize], faces: &[Vec3], reach: f64, options: &
         let face_idx = if faces.is_empty() {
             Vec::new()
         } else {
-            let form = body.ops_body().ok_or_else(|| KernelError::Failed("dogbone: the kernel cannot take this body".into()))?;
-            let (ops, order) = &*form;
             let points: Vec<[f64; 3]> = faces.iter().map(|p| [p.x, p.y, p.z]).collect();
-            let found = crate::ops::dogbone::faces_at(ops, order, &points, reach)
+            let found = crate::ops::dogbone::faces_at(body, &points, reach)
                 .map_err(|e| KernelError::Invalid(format!("dogbone: picking faces: {e}")))?;
             let mut idx = Vec::with_capacity(found.len());
             for (p, f) in faces.iter().zip(found) {

@@ -1,18 +1,16 @@
 //! What a milling cutter can and cannot do to a body ([`analyse`]): the inside corners a round
 //! cutter leaves, the faces no setup reaches and the walls too thin to hold. The kernel does the
 //! work on the record's exact faces and edges ([`crate::machinability`], which says
-//! what each finding means); the record reaches it through `solidcore-convert` once, and
-//! nothing here computes: a number that has to be told from another (a radius from a limit) is
+//! what each finding means); nothing here computes: a number that has to be told from another (a radius from a limit) is
 //! left to the application, which owns its limits.
 //!
 //! A setup is a direction the cutter comes from, along its axis.
 
+use crate::Result;
 use crate::machinability as k;
-use solidcore::Vec3;
-use solidcore::eval::query::Query;
+use cad_values::Vec3;
 use solidcore_record::brep::Brep;
-
-use solidcore_ops::query::kernel_record;
+use solidcraft_kernel::query::Query;
 
 pub use k::MAX_SETUPS;
 
@@ -88,52 +86,30 @@ pub struct Report {
     pub thin_walls: Vec<ThinWall>,
 }
 
-/// A record point or direction as the kernel's.
-fn vec3(p: [f64; 3]) -> Vec3 {
-    Vec3::new(p[0], p[1], p[2])
-}
-
-/// A kernel point or direction as the record's.
-fn record_vec3(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
-}
-
 /// The rounds, sharp corners, undercuts and thin walls of `record` against `setups` (directions
 /// the cutter comes from, each made a unit vector), with walls thinner than `min_wall` (mm)
 /// reported. Each face is read as its label says: where a face's NURBS form turns its normal
-/// against its label's ([`solidcore_ops::label::form_turns`]), the side its shell uses is turned with
-/// it; a face whose form does not evaluate has no known side (the shell's `forward` is about the
+/// against its label's, the side its shell uses is turned with it; a face whose form does not evaluate has no known side (the shell's `forward` is about the
 /// form and may run against the label) and is left out.
 ///
 /// # Errors
 /// The kernel's refusal ([`crate::machinability::analyse`]): no setups or more than
 /// [`MAX_SETUPS`], a setup with no direction, a wall limit outside 0…10⁶ mm, or a body of more
 /// than 20000 faces.
-pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64) -> solidcore_ops::Result<Report> {
-    let mut forms = kernel_record(record);
-    for (face, source) in forms.faces.iter_mut().zip(&record.faces) {
-        face.forward = match (face.forward, solidcore_ops::label::form_turns(source)) {
-            (Some(forward), Some(turns)) => Some(forward != turns),
-            _ => None,
-        };
-    }
-    let directions: Vec<Vec3> = setups.iter().map(|s| vec3(*s)).collect();
-    let found = k::analyse(&Query::new(forms), &directions, min_wall).map_err(solidcore_ops::error::status)?;
+pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64) -> Result<Report> {
+    let directions: Vec<Vec3> = setups.iter().map(|s| Vec3::from(*s)).collect();
+    let found = k::analyse(&Query::new(record), &directions, min_wall)?;
     Ok(Report {
-        setups: found.setups.iter().map(|d| record_vec3(*d)).collect(),
+        setups: found.setups.iter().map(|d| <[f64; 3]>::from(*d)).collect(),
         shadows: found.shadows,
         thin_walls_checked: found.thin_walls_checked,
         rounds: found
             .rounds
             .iter()
-            .map(|r| Round { face: r.face, radius: r.radius, axis: record_vec3(r.axis), setup: r.setup, depth: r.depth, at: record_vec3(r.at) })
+            .map(|r| Round { face: r.face, radius: r.radius, axis: r.axis.into(), setup: r.setup, depth: r.depth, at: r.at.into() })
             .collect(),
-        corners: found
-            .corners
-            .iter()
-            .map(|c| Corner { edge: c.edge, faces: c.faces, setup: c.setup, length: c.length, at: record_vec3(c.at) })
-            .collect(),
-        undercuts: found.undercuts.iter().map(|u| Undercut { face: u.face, at: record_vec3(u.at) }).collect(),
-        thin_walls: found.thin_walls.iter().map(|w| ThinWall { faces: w.faces, thickness: w.thickness, at: record_vec3(w.at) }).collect(),
+        corners: found.corners.iter().map(|c| Corner { edge: c.edge, faces: c.faces, setup: c.setup, length: c.length, at: c.at.into() }).collect(),
+        undercuts: found.undercuts.iter().map(|u| Undercut { face: u.face, at: u.at.into() }).collect(),
+        thin_walls: found.thin_walls.iter().map(|w| ThinWall { faces: w.faces, thickness: w.thickness, at: w.at.into() }).collect(),
     })
 }

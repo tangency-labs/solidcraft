@@ -6496,7 +6496,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
@@ -6511,9 +6510,6 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
  "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -6527,15 +6523,10 @@ version = "0.54.0"
 dependencies = [
  "cad-values",
  "serde",
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
- "spade",
  "thiserror 2.0.21",
 ]
 
@@ -6544,12 +6535,11 @@ name = "solidcraft-feature-plastic"
 version = "0.54.0"
 dependencies = [
  "cad-values",
- "solidcore",
- "solidcore-ops",
  "solidcore-record",
  "solidcraft-feature-sheet-metal",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-math",
  "thiserror 2.0.21",
 ]
 
@@ -6564,7 +6554,6 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
- "solidcraft-feature-frames",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
@@ -6579,12 +6568,9 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore",
- "solidcore-convert",
  "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
@@ -6596,11 +6582,7 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcore",
- "solidcore-ops",
  "solidcraft-geom",
- "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]

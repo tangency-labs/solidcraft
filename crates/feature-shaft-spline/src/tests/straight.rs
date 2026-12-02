@@ -1,8 +1,6 @@
 //! Straight-sided splines and serrations: every piece exact, every piece where its construction
 //! puts it, the hub at the clearance asked for all round, and the turning play the same as the play
 //! found by turning the hub.
-
-use solidcore::math::det;
 use std::f64::consts::{PI, TAU};
 
 use super::common::{HOSTILE, HOSTILE_COUNTS, check_outline, dist, sound};
@@ -11,7 +9,7 @@ use crate::straight::{
     Fit, Serration, StraightHub, StraightSpline, TipCorner, hub_for, serration_hub_for, serration_pair, serration_play, spline_pair, turning_play,
 };
 use crate::{Outline, Pair, Piece, Point, Role};
-use solidcore::error::teeth::Why;
+use crate::teeth_error::Why;
 
 /// How far the chords of the outlines may be from the curves: the gaps below are good to a few
 /// times this.
@@ -136,7 +134,7 @@ fn on_construction(name: &str, outline: &Outline, normal: Point, level: f64, maj
                 let way = [on_circle[0] - on_line[0], on_circle[1] - on_line[1]];
                 let upper = off_line(on_line, level, normal).abs() < 1e-9;
                 let flank_way = if upper { [-normal[1], normal[0]] } else { [-normal[1], -normal[0]] };
-                let cos = (way[0] * flank_way[0] + way[1] * flank_way[1]).abs() / det::hypot(way[0], way[1]);
+                let cos = (way[0] * flank_way[0] + way[1] * flank_way[1]).abs() / way[0].hypot(way[1]);
                 assert!((cos - 0.5f64.sqrt()).abs() < 1e-9, "{name}: chamfer not at 45 degrees");
             }
             other => panic!("{name}: a piece that should not be there: {other:?}"),
@@ -145,7 +143,7 @@ fn on_construction(name: &str, outline: &Outline, normal: Point, level: f64, maj
 }
 
 #[test]
-fn every_piece_of_a_spline_is_exact_and_where_its_construction_puts_it() -> solidcore::Result<()> {
+fn every_piece_of_a_spline_is_exact_and_where_its_construction_puts_it() -> crate::Result<()> {
     for (name, shaft) in splines() {
         let outline = shaft.outline(1e-3)?;
         check_outline(name, &outline);
@@ -172,17 +170,17 @@ fn every_piece_of_a_spline_is_exact_and_where_its_construction_puts_it() -> soli
 }
 
 #[test]
-fn every_piece_of_a_serration_is_exact_and_where_its_construction_puts_it() -> solidcore::Result<()> {
+fn every_piece_of_a_serration_is_exact_and_where_its_construction_puts_it() -> crate::Result<()> {
     for (name, shaft, rounds) in serrations() {
         let outline = shaft.outline(1e-3)?;
         check_outline(name, &outline);
         all_exact(name, &outline);
         let half = shaft.flank_angle.to_radians() / 2.0;
-        let normal = [det::sin(half), det::cos(half)];
+        let normal = [half.sin(), half.cos()];
         // The flank crosses the mean circle a quarter of a pitch from the middle of the tooth.
         let mean = (shaft.major_diameter + shaft.minor_diameter) / 4.0;
         let quarter = PI / (2.0 * f64::from(shaft.teeth));
-        let level = normal[0] * mean * det::cos(quarter) + normal[1] * mean * det::sin(quarter);
+        let level = normal[0] * mean * quarter.cos() + normal[1] * mean * quarter.sin();
         on_construction(name, &outline, normal, level, shaft.major_diameter / 2.0, shaft.minor_diameter / 2.0);
         // Where the flanks would meet: on the x axis, on both flank lines.
         let apex = shaft.sharp_tip_radius()?;
@@ -197,7 +195,7 @@ fn every_piece_of_a_serration_is_exact_and_where_its_construction_puts_it() -> s
 /// The two parts of a pair as bodies, with every chord longer than a fiftieth of a millimetre cut
 /// into shorter ones on the same line: the same outlines, but quicker to measure, since the
 /// measurement sorts chords into cells no smaller than the longest chord.
-fn fine_bodies(pair: &Pair) -> solidcore::Result<(Body, Body)> {
+fn fine_bodies(pair: &Pair) -> crate::Result<(Body, Body)> {
     let fine = |points: Vec<Point>| -> Vec<Point> {
         let mut out = Vec::with_capacity(points.len());
         for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
@@ -214,15 +212,15 @@ fn fine_bodies(pair: &Pair) -> solidcore::Result<(Body, Body)> {
 
 /// The smallest gap of a pair at one position, the hub turned on the shaft by `extra` and its axis
 /// moved by `moved`, measured on the bodies of [`fine_bodies`].
-fn gap_of(bodies: &(Body, Body), pair: &Pair, extra: f64, moved: Point, reach: f64) -> solidcore::Result<Option<f64>> {
+fn gap_of(bodies: &(Body, Body), pair: &Pair, extra: f64, moved: Point, reach: f64) -> crate::Result<Option<f64>> {
     let placed = bodies.1.placed(pair.second_start + extra, moved);
     Ok(gap(&bodies.0, &placed, reach)?.map(|g| g.distance))
 }
 
 /// The turn of the hub on its shaft at which the gap closes, found by trying: turning further until
 /// the parts overlap, then halving between a turn with a gap and a turn with an overlap.
-fn play_by_trying(bodies: &(Body, Body), pair: &Pair, reach: f64) -> solidcore::Result<f64> {
-    let gap = |turn: f64| -> solidcore::Result<f64> { Ok(gap_of(bodies, pair, turn, [0.0, 0.0], reach)?.unwrap_or(f64::INFINITY)) };
+fn play_by_trying(bodies: &(Body, Body), pair: &Pair, reach: f64) -> crate::Result<f64> {
+    let gap = |turn: f64| -> crate::Result<f64> { Ok(gap_of(bodies, pair, turn, [0.0, 0.0], reach)?.unwrap_or(f64::INFINITY)) };
     let (mut free, mut stuck) = (0.0, pair.cycle / 256.0);
     for _ in 0..8 {
         if gap(stuck)? < 0.0 {
@@ -243,7 +241,7 @@ fn play_by_trying(bodies: &(Body, Body), pair: &Pair, reach: f64) -> solidcore::
 }
 
 #[test]
-fn a_spline_sits_in_its_hub_with_the_smallest_clearance_all_round() -> solidcore::Result<()> {
+fn a_spline_sits_in_its_hub_with_the_smallest_clearance_all_round() -> crate::Result<()> {
     let shaft = spline(TipCorner::Chamfer { size: 0.3 }, 0.3);
     for (side, major, minor) in [(0.05, 0.3, 0.2), (0.0, 0.3, 0.2), (0.2, 0.08, 0.3), (0.1, 0.25, 0.03), (0.0, 0.0, 0.0)] {
         let pair = spline_pair(&shaft, &fit(side, major, minor), TOLERANCE)?;
@@ -263,7 +261,7 @@ fn a_spline_sits_in_its_hub_with_the_smallest_clearance_all_round() -> solidcore
 }
 
 #[test]
-fn a_spline_hub_turns_by_its_play_and_no_further() -> solidcore::Result<()> {
+fn a_spline_hub_turns_by_its_play_and_no_further() -> crate::Result<()> {
     for (name, shaft) in [("chamfered", spline(TipCorner::Chamfer { size: 0.3 }, 0.3)), ("rounded", splines()[2].1)] {
         for side in [0.05, 0.15] {
             let fit = fit(side, 0.3, 0.2);
@@ -287,7 +285,7 @@ fn a_spline_hub_turns_by_its_play_and_no_further() -> solidcore::Result<()> {
 }
 
 #[test]
-fn a_serrated_shaft_sits_in_its_hub_with_the_smallest_clearance_and_turns_by_its_play() -> solidcore::Result<()> {
+fn a_serrated_shaft_sits_in_its_hub_with_the_smallest_clearance_and_turns_by_its_play() -> crate::Result<()> {
     for (name, shaft, rounds) in serrations() {
         for (side, major, minor) in [(0.02, 0.05, 0.05), (0.0, 0.05, 0.04), (0.04, 0.03, 0.06), (0.0, 0.0, 0.0)] {
             let fit = serration_fit(side, major, minor, rounds);
@@ -342,7 +340,7 @@ fn what_cannot_be_made_is_refused() {
 }
 
 #[test]
-fn the_refusal_of_hub_rounds_is_where_the_measured_gap_falls_below_the_clearance() -> solidcore::Result<()> {
+fn the_refusal_of_hub_rounds_is_where_the_measured_gap_falls_below_the_clearance() -> crate::Result<()> {
     // The largest hub root round accepted, found by halving between accepted and refused.
     let shaft = spline(TipCorner::Round { radius: 0.4 }, 0.3);
     let base = fit(0.05, 0.3, 0.2);
@@ -361,7 +359,7 @@ fn the_refusal_of_hub_rounds_is_where_the_measured_gap_falls_below_the_clearance
     // At the largest accepted round the gap measured is still the clearance; a hub made with a
     // round a little larger, by hand, comes closer than the clearance at its corners.
     let hub = hub_for(&shaft, &Fit { hub_root_round: good, ..base })?;
-    let measured = |hub: &StraightHub| -> solidcore::Result<f64> {
+    let measured = |hub: &StraightHub| -> crate::Result<f64> {
         let pair = Pair {
             second: crate::Part { outline: hub.outline(TOLERANCE)?, ..spline_pair(&shaft, &base, 1e-3)?.second },
             ..spline_pair(&shaft, &base, TOLERANCE)?

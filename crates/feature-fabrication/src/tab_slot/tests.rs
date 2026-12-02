@@ -2,6 +2,7 @@
 //! (`v2-numbers.py`, or the `python3 -I` sums named beside them).
 
 use super::*;
+use solidcraft_kernel::affine::region_extent_along;
 
 const LASER: f64 = 0.7; // laser_g_min(0.1, 0.5)
 
@@ -128,11 +129,11 @@ fn laser_outlines() {
     // Tab [30, 50] of F, h = 6 + 0, δ = 0: 20 × 6.
     let tab = tab_outline(30.0, 20.0, 6.0, 0.0).unwrap().unwrap();
     assert_eq!(tab.outer.segs.len(), 4);
-    assert!((tab.signed_area().unwrap().value - 120.0).abs() < 1e-9);
+    assert!((tab.area() - 120.0).abs() < 1e-9);
     // Its slot, faces w ∈ [30, 36], c 0.1: 20.2 × 6.2 = 125.24.
     let slot = slot_outline(30.0, 20.0, (30.0, 36.0), 0.1).unwrap();
-    assert!((slot.signed_area().unwrap().value - 125.24).abs() < 1e-9);
-    let (lo, hi) = slot.extent_along(Point2::new(1.0, 0.0), 1e-9).unwrap();
+    assert!((slot.area() - 125.24).abs() < 1e-9);
+    let (lo, hi) = region_extent_along(&slot, Vec2::new(1.0, 0.0), 1e-9).unwrap();
     assert!((lo - 29.9).abs() < 1e-12 && (hi - 50.1).abs() < 1e-12);
     // Protrusion −7 in a 6 plate: no tab.
     assert_eq!(tab_outline(30.0, 20.0, 6.0 - 7.0, 0.0).unwrap(), Err(TabSkip::TooShort { length: -1.0 }));
@@ -145,7 +146,7 @@ fn a_tip_chamfer_cuts_the_two_free_corners_only() {
     // Tab [30, 50], h 6, level 0, chamfer 2: 20 x 6 minus two 2 x 2 triangles = 120 - 4.
     let t = tab_outline_chamfered(30.0, 20.0, 6.0, 0.0, 2.0).unwrap().unwrap();
     assert_eq!(t.outer.segs.len(), 6);
-    assert!((t.signed_area().unwrap().value - 116.0).abs() < 1e-9);
+    assert!((t.area() - 116.0).abs() < 1e-9);
     // Chamfer 0 is the plain rectangle, as tab_outline.
     assert_eq!(tab_outline_chamfered(30.0, 20.0, 6.0, 0.0, 0.0).unwrap(), tab_outline(30.0, 20.0, 6.0, 0.0).unwrap());
     // The slot has no chamfer: its outline is the same rectangle.
@@ -210,7 +211,7 @@ const TOL: f64 = 1e-6;
 const MIN_LAND: f64 = 0.5;
 
 fn circle(cx: f64, cy: f64, r: f64) -> Loop2 {
-    Loop2 { segs: vec![Seg2::Arc { center: Point2::new(cx, cy), radius: r, start: 0.0, sweep: -std::f64::consts::TAU }] }
+    Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(cx, cy), radius: r, start: 0.0, sweep: -std::f64::consts::TAU }] }
 }
 
 fn bottom(holes: Vec<Loop2>) -> Region2 {
@@ -371,18 +372,18 @@ fn a_bad_jitter_is_refused() {
 fn a_thickness_clearance_sizes_the_slot_across_and_the_clearance_along() {
     // Tab [30, 50] between faces w 30 and 36; clearance 0.1 along, 0.3 across: 20.2 x 6.6.
     let slot = slot_outline_split(30.0, 20.0, (30.0, 36.0), 0.1, 0.3).unwrap();
-    let (lo, hi) = slot.extent_along(Point2::new(1.0, 0.0), 1e-9).unwrap();
+    let (lo, hi) = region_extent_along(&slot, Vec2::new(1.0, 0.0), 1e-9).unwrap();
     assert!((hi - lo - (20.0 + 2.0 * 0.1)).abs() < 1e-12, "{lo} {hi}");
-    let (lo, hi) = slot.extent_along(Point2::new(0.0, 1.0), 1e-9).unwrap();
+    let (lo, hi) = region_extent_along(&slot, Vec2::new(0.0, 1.0), 1e-9).unwrap();
     assert!((hi - lo - (6.0 + 2.0 * 0.3)).abs() < 1e-12, "{lo} {hi}");
     // The same both ways is the plain outline.
     assert_eq!(slot_outline_split(30.0, 20.0, (30.0, 36.0), 0.1, 0.1).unwrap(), slot_outline(30.0, 20.0, (30.0, 36.0), 0.1).unwrap());
     // Along a strip turned a quarter: the sizes swap axes.
     let d = Vec2::new(0.0, 1.0);
     let turned = slot_outline_along(30.0, 20.0, (30.0, 36.0), 0.1, 0.3, d).unwrap();
-    let (lo, hi) = turned.extent_along(Point2::new(0.0, 1.0), 1e-9).unwrap();
+    let (lo, hi) = region_extent_along(&turned, Vec2::new(0.0, 1.0), 1e-9).unwrap();
     assert!((hi - lo - 20.2).abs() < 1e-9, "{lo} {hi}");
-    let (lo, hi) = turned.extent_along(Point2::new(1.0, 0.0), 1e-9).unwrap();
+    let (lo, hi) = region_extent_along(&turned, Vec2::new(1.0, 0.0), 1e-9).unwrap();
     assert!((hi - lo - 6.6).abs() < 1e-9, "{lo} {hi}");
     assert!(slot_outline_split(30.0, 20.0, (30.0, 36.0), 0.1, -0.1).is_err());
     assert!(slot_outline_split(30.0, 20.0, (30.0, 36.0), 0.1, f64::NAN).is_err());

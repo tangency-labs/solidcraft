@@ -45,33 +45,27 @@
 //! segment holds, a piece of a higher degree lowered within a stated tolerance.
 //!
 //! What is the kernel's and what is the tooth module's own. The spline is the kernel's NURBS curve
-//! ([`solidcore::nurbs::crv_basic::Curve`]): its points and slopes, its basis functions, the solve of
-//! the least-squares equations ([`RealMatrix::lu_decompose`]), knot insertion, the Bezier pieces
-//! ([`NurbCurve::decompose_bez`]), the lowering of a degree and the split of a piece are the
+//! ([`curves::Spline`]): its points and slopes, its basis functions, the solve of
+//! the least-squares equations ([`solve_banded`]), knot insertion, the Bezier pieces
+//! ([`curves::spline_bezier_pieces`]), the lowering of a degree and the split of a piece are the
 //! kernel's routines, and the distance of a spline from its source is the kernel's certified
-//! bound ([`certified_distance`]), taken against the source laid on the spline's parameters. The
+//! bound ([`curves::spline_distance_bound`]), taken against the source laid on the spline's parameters. The
 //! tooth module chooses: how many control points a curve needs and where its knots go, where its
 //! corners and smooth joins are, which source points pair with which parameters, and whether the
 //! bound is within the tolerance. The least-squares equations are its own because the end
-//! condition is: the kernel's fitters through the ends fix an end derivative, length and all
-//! ([`solidcore::nurbs::crv_fit::p2::weighted_lst_sq_knots`], and
-//! [`solidcore::nurbs::crv_fit::end_directions::interp_end_directions`] takes the data polygon's
-//! length), where a smooth join here fixes only the direction and leaves its length to the fit.
+//! condition is: the kernel's fitters through the ends fix an end derivative, length and all,
+//! where a smooth join here fixes only the direction and leaves its length to the fit.
 
 use crate::bound::{self, exact};
 use crate::bspline::{self, MAX_DEGREE};
 use crate::outline::{Outline, Piece, Point, distance, less_gap, rotated};
 use crate::{MAX_CURVE_POINTS, MAX_LENGTH, in_range};
-use solidcore::SolidError;
-use solidcore::error::teeth::{FIT_DISTANCE, TeethFailure, Why};
-use solidcore::geom::certified::{gamma, next_up};
-use solidcore::math::det;
-use solidcore::nurbs::crv_basic::Curve as NurbCurve;
-use solidcore::nurbs::crv_deviation::certified_distance;
-use solidcore::nurbs::knots::{KnotVector, MAX_DEGREE as KERNEL_MAX_DEGREE, Side as KnotSide};
-use solidcore::nurbs::math::{CPoint, LU_TOL, MatrixType, RealMatrix};
-use solidcore::nurbs::nurbs_crv::crv_derivs_into;
-use solidcore::prism::profile::MAX_BEZIER_CTRL;
+use crate::Refused;
+use crate::teeth_error::{FIT_DISTANCE, TeethFailure, Why};
+use solidcraft_math::interval::{gamma, next_up};
+use solidcraft_kernel::affine::solve_banded;
+use solidcraft_kernel::curves::{self, Spline as KernelSpline};
+use cad_values::MAX_BEZIER_CTRL;
 
 /// The degree [`fitted`] uses: cubic, as CAD kernels most often hold their curves.
 pub const DEFAULT_DEGREE: usize = 3;
@@ -127,8 +121,8 @@ pub struct Fitted {
 
 /// The outline with every point curve replaced by one cubic spline within `tolerance` (millimetres)
 /// of the true curve. See [`fit`].
-pub fn fitted(outline: &Outline, tolerance: f64) -> solidcore::Result<Outline> {
-    fitted_typed(outline, tolerance).map_err(|e| SolidError::teeth("teeth::fit::fitted", e))
+pub fn fitted(outline: &Outline, tolerance: f64) -> crate::Result<Outline> {
+    fitted_typed(outline, tolerance).map_err(|e| Refused::teeth("teeth::fit::fitted", e))
 }
 
 /// [`fitted`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -143,8 +137,8 @@ pub(crate) fn fitted_typed(outline: &Outline, tolerance: f64) -> Result<Outline,
 /// than a fortieth of `tolerance` ([`SOURCE_SHARE`]), a tolerance too fine for the size of the
 /// outline to be held in numbers, a curve that would need more than [`MAX_CONTROL_POINTS`], and a
 /// curve whose distance from its spline cannot be proved within the work allowed.
-pub fn fit(outline: &Outline, tolerance: f64, degree: usize) -> solidcore::Result<Fitted> {
-    fit_typed(outline, tolerance, degree).map_err(|e| SolidError::teeth("teeth::fit::fit", e))
+pub fn fit(outline: &Outline, tolerance: f64, degree: usize) -> crate::Result<Fitted> {
+    fit_typed(outline, tolerance, degree).map_err(|e| Refused::teeth("teeth::fit::fit", e))
 }
 
 /// [`fit`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -258,7 +252,7 @@ pub(super) fn same_direction(a: Option<Point>, b: Option<Point>) -> bool {
 
 /// A direction of length one, if it has a finite length above nothing.
 pub(super) fn unit([x, y]: Point) -> Option<Point> {
-    let length = det::hypot(x, y);
+    let length = x.hypot(y);
     if length > 0.0 && length.is_finite() { Some([x / length, y / length]) } else { None }
 }
 
@@ -269,7 +263,7 @@ pub(super) fn difference(a: Point, b: Point) -> Point {
 
 /// The angle between two directions, 0 to pi.
 pub(super) fn angle_between(a: Point, b: Point) -> f64 {
-    det::atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]).abs()
+    (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).abs()
 }
 
 /// One side of a join: the direction of travel there, whether it is exact, the join's point, and
@@ -316,7 +310,7 @@ pub(super) fn side(piece: &Piece, at_end: bool) -> Option<Side> {
             let angle = if at_end { start + sweep } else { *start };
             let s = sweep.signum();
             let at = if at_end { piece.end()? } else { piece.start()? };
-            if *radius > 0.0 && *sweep != 0.0 { exact([-det::sin(angle) * s, det::cos(angle) * s], at) } else { None }
+            if *radius > 0.0 && *sweep != 0.0 { exact([-angle.sin() * s, angle.cos() * s], at) } else { None }
         }
         Piece::Line { from, to, .. } => exact(unit(difference(*to, *from))?, if at_end { *to } else { *from }),
         Piece::Spline { control, .. } => {
@@ -449,22 +443,20 @@ pub(super) fn cell(values: &[f64], i: usize) -> f64 {
     values.get(i).copied().unwrap_or(0.0)
 }
 
-/// The stretch between knots that holds `u`, as the kernel finds it ([`KnotVector::find_span`]:
+/// The stretch between knots that holds `u`, as the kernel finds it ([`curves::knot_span`]:
 /// the span that starts at or before `u`, from `degree` to `count - 1`); `degree` where the
 /// knots are too few for the degree. `count` is the number of control points the knots are for.
 pub(super) fn span_of(degree: usize, knots: &[f64], count: usize, u: f64) -> usize {
     let last = count.saturating_sub(1).max(degree);
-    KnotVector::from_slice(knots).and_then(|k| k.find_span(degree, u, KnotSide::Left)).map_or(degree, |span| span.min(last))
+    curves::knot_span(degree, knots, u, true).map_or(degree, |span| span.min(last))
 }
 
 /// The stretch between knots that holds `u` and the values there of the `degree + 1` basis
-/// functions that are not nothing on it: the kernel's ([`KnotVector::basis_eval_into`], The NURBS
+/// functions that are not nothing on it: the kernel's ([`curves::basis_functions`], The NURBS
 /// Book's A2.2, on the span [`span_of`] finds). `None` where the kernel refuses (knots too few for
 /// the degree, two knots of a span too close to divide by).
 pub(super) fn basis_at(degree: usize, knots: &[f64], u: f64) -> Option<(usize, [f64; ORDER])> {
-    let vector = KnotVector::from_slice(knots).ok()?;
-    let mut values = [0.0; ORDER + 1];
-    let span = vector.basis_eval_into(degree, u, KnotSide::Left, &mut values).ok()?;
+    let (span, values) = curves::basis_functions(degree, knots, u, true)?;
     let mut out = [0.0; ORDER];
     for (o, v) in out.iter_mut().zip(values) {
         *o = v;
@@ -481,7 +473,7 @@ pub(super) struct Spline {
     /// Its control points.
     pub(super) control: Vec<Point>,
     /// The kernel's curve: the control points in the plane `z = 0`, not weighted.
-    curve: NurbCurve,
+    curve: KernelSpline,
 }
 
 const NOT_FINITE: TeethFailure = TeethFailure::Invalid(Why::FittedNotFinite);
@@ -498,19 +490,15 @@ impl Spline {
     /// ([`crv_derivs_into`]: nothing is allocated for a point); NaN where the kernel refuses.
     fn point_and_slope(&self, u: f64) -> (Point, Point) {
         const NOTHING: Point = [f64::NAN, f64::NAN];
-        let mut d = [solidcore::Vec3::ZERO; 2];
-        match crv_derivs_into(&self.curve, u, KnotSide::Left, &mut d) {
-            Ok(()) => {
-                let [p, s] = d;
-                ([p.x, p.y], [s.x, s.y])
-            }
-            Err(_) => (NOTHING, NOTHING),
+        match curves::spline_derivatives(&self.curve, u, 1, true).as_deref() {
+            Ok(&[p, s]) => (p, s),
+            _ => (NOTHING, NOTHING),
         }
     }
 
-    /// The point at `u`: the kernel's ([`NurbCurve::eval`]); NaN where the kernel refuses.
+    /// The point at `u`: the kernel's ([`curves::spline_point`]); NaN where the kernel refuses.
     pub(super) fn at(&self, u: f64) -> Point {
-        self.curve.eval(u, KnotSide::Left).map_or([f64::NAN, f64::NAN], |p| [p.x, p.y])
+        curves::spline_point(&self.curve, u, true).unwrap_or([f64::NAN, f64::NAN])
     }
 
     /// The distance from `q` to the spline, looking from the parameter `u`: the closest of the
@@ -684,7 +672,7 @@ const HULL: f64 = 2.0;
 /// kept between the chord's and never going back). A run of equal parameters is spread apart over
 /// half the way to the next parameter (`spread`). The source laid on these parameters is the
 /// spline of degree 1 through its points (`polyline`), and the kernel's certified bound of how far
-/// two curves are apart at the same parameter ([`certified_distance`]: their Bezier pieces over
+/// two curves are apart at the same parameter ([`curves::spline_distance_bound`]: their Bezier pieces over
 /// the union of their breaks, raised to one degree, compared control point by control point,
 /// every rounding counted) bounds the distance of every point of either curve from its partner on
 /// the other: the Hausdorff distance between the spline and the polyline. Between the spline and
@@ -798,7 +786,7 @@ pub(super) fn certificate(spline: &Spline, points: &[Point], starts: &[f64], all
     }
     let params = spread(&params).ok_or(not_proved)?;
     let source = polyline(&vertices, &params).ok_or(not_proved)?;
-    let between = certified_distance(&spline.curve, &source).map_err(|_| not_proved)?;
+    let between = curves::spline_distance_bound(&spline.curve, &source).map_err(|_| not_proved)?;
     let bound = up((exact(between) + exact(added)).hi);
     if let Some(worst) = by_span.iter_mut().max_by(|x, y| x.total_cmp(y))
         && !(bound <= *worst)
@@ -844,7 +832,7 @@ fn spread(params: &[f64]) -> Option<Vec<f64>> {
 /// The polyline through `vertices`, each at its parameter of `params` (going forward), as the
 /// kernel's curve of degree 1 in the plane `z = 0`; `None` where the counts differ or there are
 /// none.
-fn polyline(vertices: &[Point], params: &[f64]) -> Option<NurbCurve> {
+fn polyline(vertices: &[Point], params: &[f64]) -> Option<KernelSpline> {
     let (first, last) = (*params.first()?, *params.last()?);
     if vertices.len() != params.len() {
         return None;
@@ -1021,11 +1009,9 @@ const LEAST_PIVOT: f64 = 1e-14;
 
 /// The solution of the normal equations `matrix * x = right` of a least-squares fit (a symmetric
 /// matrix that must be positive definite), given row by row with `size` rows: the kernel's LU
-/// decomposition of their band and its solve ([`RealMatrix::lu_decompose`],
-/// [`RealMatrix::right_for_back`]). The equations are first scaled so that their largest diagonal
-/// number is `LU_TOL / LEAST_PIVOT`, so that the kernel's least pivot (`LU_TOL`) stands for
-/// `LEAST_PIVOT` of the largest; every pivot is then checked to be at least that and positive (the
-/// kernel checks the size of a pivot it divides by, not its sign, and not the last one).
+/// decomposition of their band and its solve ([`solve_banded`]), with the kernel's least pivot
+/// standing for `LEAST_PIVOT` of the largest diagonal number and every pivot checked to be at least
+/// that and positive.
 ///
 /// Refused when the matrix is not `size` by `size` (`SystemNotSquare`), holds numbers that are not
 /// finite, or is not positive definite to within the rounding of its numbers (`FitNotSolvable`):
@@ -1064,9 +1050,6 @@ fn solved_normal(size: usize, matrix: &[f64], right: &[f64]) -> Option<Vec<f64>>
     let Some(last) = size.checked_sub(1) else {
         return Some(Vec::new());
     };
-    if matrix.iter().chain(right).any(|v| !v.is_finite()) {
-        return None;
-    }
     let at = |i: usize, j: usize| matrix.get(i * size + j).copied().unwrap_or(0.0);
     // How far from the diagonal the matrix is not nothing.
     let mut band = 0usize;
@@ -1078,30 +1061,17 @@ fn solved_normal(size: usize, matrix: &[f64], right: &[f64]) -> Option<Vec<f64>>
             }
         }
     }
-    let largest = (0..size).map(|i| at(i, i).abs()).fold(0.0, f64::max);
-    let scale = LU_TOL / LEAST_PIVOT / largest;
-    if !(largest > 0.0 && scale.is_finite()) {
-        return None;
-    }
     // Banded: row `i` holds `A[i][j]` at column `j - i + band`.
-    let mut lu = RealMatrix::new(last, last, MatrixType::Banded, 2 * band + 1).ok()?;
+    let width = 2 * band + 1;
+    let mut rows = vec![0.0; size * width];
     for i in 0..size {
         for j in i.saturating_sub(band)..=(i + band).min(last) {
-            lu.set(i, j + band - i, at(i, j) * scale).ok()?;
+            if let Some(cell) = rows.get_mut(i * width + j + band - i) {
+                *cell = at(i, j);
+            }
         }
     }
-    lu.lu_decompose().ok()?;
-    for i in 0..size {
-        if !(lu.get(i, band).ok()? >= LU_TOL) {
-            return None;
-        }
-    }
-    let scaled: Vec<f64> = right.iter().map(|&r| r * scale).collect();
-    let x = lu.right_for_back(&scaled).ok()?;
-    if x.len() != size || x.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    Some(x)
+    solve_banded(size, band, &rows, right, LEAST_PIVOT)
 }
 
 /// Whether the data fix every unknown control point (Schoenberg-Whitney on the reduced unknowns):
@@ -1510,15 +1480,14 @@ pub(super) fn with_value_at(values: &[f64], at: usize, value: f64) -> Vec<f64> {
 /// of a Bezier segment: the first and last are the ends of the piece. A piece starts at the very
 /// point the piece before it ends at, bit for bit, so a program that joins pieces by their shared
 /// ends finds them joined.
-pub fn bezier_pieces(degree: usize, knots: &[f64], control: &[Point]) -> solidcore::Result<Vec<Vec<Point>>> {
-    bezier_pieces_typed(degree, knots, control).map_err(|e| SolidError::teeth("teeth::fit::bezier_pieces", e))
+pub fn bezier_pieces(degree: usize, knots: &[f64], control: &[Point]) -> crate::Result<Vec<Vec<Point>>> {
+    bezier_pieces_typed(degree, knots, control).map_err(|e| Refused::teeth("teeth::fit::bezier_pieces", e))
 }
 
 /// [`bezier_pieces`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
 ///
 /// The pieces are the kernel's: the spline clamped to its range (`clamped`) and cut at every knot
-/// inside it ([`NurbCurve::decompose_bez`], the routine behind
-/// `solidcore::blend::blend_corner::on_face::bezier_pieces`), then joined (`joined`).
+/// inside it ([`curves::spline_bezier_pieces`]), then joined (`joined`).
 pub(crate) fn bezier_pieces_typed(degree: usize, knots: &[f64], control: &[Point]) -> Result<Vec<Vec<Point>>, TeethFailure> {
     bspline::range_typed(degree, knots, control)?;
     joined(&kernel_pieces(degree, knots, control)?)
@@ -1526,30 +1495,29 @@ pub(crate) fn bezier_pieces_typed(degree: usize, knots: &[f64], control: &[Point
 
 /// The kernel's Bezier pieces of a spline that [`bspline::range_up_to`] accepted, in order: the
 /// spline clamped to its range (`clamped`), then cut at every knot inside it
-/// ([`NurbCurve::decompose_bez`]).
-fn kernel_pieces(degree: usize, knots: &[f64], control: &[Point]) -> Result<Vec<NurbCurve>, TeethFailure> {
-    clamped(degree, knots, control)?.decompose_bez().map_err(|_| NOT_A_SPLINE)
+/// ([`curves::spline_bezier_pieces`]).
+fn kernel_pieces(degree: usize, knots: &[f64], control: &[Point]) -> Result<Vec<KernelSpline>, TeethFailure> {
+    curves::spline_bezier_pieces(&clamped(degree, knots, control)?).map_err(|_| NOT_A_SPLINE)
 }
 
 /// The kernel's curve of a spline that [`bspline::range_up_to`] accepted, over its range only, with
 /// each end of the range held `degree + 1` times by its knots: the kernel's own clamp of a curve
-/// to its bounds ([`solidcore::nurbs::iges::clamp_curve`]), which leaves a curve that is clamped as it
+/// to its bounds ([`curves::spline_clamped`]), which leaves a curve that is clamped as it
 /// is and takes the knots and control points that only shape a curve outside its range away.
-fn clamped(degree: usize, knots: &[f64], control: &[Point]) -> Result<NurbCurve, TeethFailure> {
+fn clamped(degree: usize, knots: &[f64], control: &[Point]) -> Result<KernelSpline, TeethFailure> {
     let (from, to) = (knot(knots, degree), knot(knots, control.len()));
-    let mut curve = bspline::kernel_curve(degree, knots, control)?;
-    solidcore::nurbs::iges::clamp_curve(&mut curve, [from, to]).map_err(|_| NOT_A_SPLINE)?;
-    Ok(curve)
+    let curve = bspline::kernel_curve(degree, knots, control)?;
+    curves::spline_clamped(&curve, [from, to]).map_err(|_| NOT_A_SPLINE)
 }
 
 /// The control points of the kernel's Bezier pieces, in order. Each piece is worked out on its
 /// own, so the point two pieces share can come out a last digit apart (rounding); the later piece
 /// then takes the earlier one's. A spline that really breaks there keeps both. Refused: a
 /// coordinate that is not finite.
-fn joined(pieces: &[NurbCurve]) -> Result<Vec<Vec<Point>>, TeethFailure> {
+fn joined(pieces: &[KernelSpline]) -> Result<Vec<Vec<Point>>, TeethFailure> {
     let mut out: Vec<Vec<Point>> = Vec::new();
     for piece in pieces {
-        let mut segment: Vec<Point> = piece.cpts().iter().map(|p| [p.x, p.y]).collect();
+        let mut segment: Vec<Point> = curves::spline_control(piece);
         if segment.iter().flatten().any(|v| !v.is_finite()) {
             return Err(NOT_A_SPLINE);
         }
@@ -1576,27 +1544,27 @@ pub const MAX_PROFILE_PIECES: usize = 4_096;
 /// The spline as Bezier pieces of a profile, in order: as [`bezier_pieces`], each with at most
 /// [`MAX_BEZIER_CTRL`] control points (a profile's Bezier segment). A spline of a higher degree is
 /// not refused: each of its pieces is lowered to the highest degree a profile holds by the
-/// kernel's degree reduction ([`NurbCurve::reduce_degree_once`], The NURBS Book's A5.11, once per
+/// kernel's degree reduction ([`curves::spline_degree_reduced`], The NURBS Book's A5.11, once per
 /// degree), its ends put back on the piece's own ends, and kept when the kernel's certified bound
-/// of its distance from the piece at every parameter ([`certified_distance`]) is within
+/// of its distance from the piece at every parameter ([`curves::spline_distance_bound`]) is within
 /// `tolerance` (millimetres); a piece whose lowered form is farther than that is split in two at
-/// the middle of its parameters (the kernel's [`NurbCurve::split`]) and each half lowered in turn.
+/// the middle of its parameters (the kernel's [`curves::spline_split`]) and each half lowered in turn.
 /// The pieces follow each other, each starting at the very point the piece before it ends at.
 ///
 /// Refused: a tolerance that is not a positive length; what is not a spline (as
 /// [`crate::bspline::range`] says, with degrees up to the kernel's highest,
-/// [`solidcore::nurbs::knots::MAX_DEGREE`]); a tolerance too fine for the size of the spline to be held
+/// [`curves::spline_max_degree`]); a tolerance too fine for the size of the spline to be held
 /// in numbers, where a degree must be lowered; and a spline whose pieces are not all within
 /// `tolerance` after [`MAX_PROFILE_PIECES`] pieces (`NotProved` naming [`FIT_DISTANCE`], with the
 /// last bound reached).
-pub fn profile_pieces(degree: usize, knots: &[f64], control: &[Point], tolerance: f64) -> solidcore::Result<Vec<Vec<Point>>> {
-    profile_pieces_typed(degree, knots, control, tolerance).map_err(|e| SolidError::teeth("teeth::fit::profile_pieces", e))
+pub fn profile_pieces(degree: usize, knots: &[f64], control: &[Point], tolerance: f64) -> crate::Result<Vec<Vec<Point>>> {
+    profile_pieces_typed(degree, knots, control, tolerance).map_err(|e| Refused::teeth("teeth::fit::profile_pieces", e))
 }
 
 /// [`profile_pieces`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
 pub(crate) fn profile_pieces_typed(degree: usize, knots: &[f64], control: &[Point], tolerance: f64) -> Result<Vec<Vec<Point>>, TeethFailure> {
     let tolerance = in_range("tolerance", tolerance, 0.0, MAX_LENGTH)?;
-    bspline::range_up_to(degree, knots, control, KERNEL_MAX_DEGREE)?;
+    bspline::range_up_to(degree, knots, control, curves::spline_max_degree())?;
     let most = MAX_BEZIER_CTRL.saturating_sub(1);
     let pieces = kernel_pieces(degree, knots, control)?;
     if degree <= most {
@@ -1608,7 +1576,7 @@ pub(crate) fn profile_pieces_typed(degree: usize, knots: &[f64], control: &[Poin
     }
     let mut out: Vec<Vec<Point>> = Vec::new();
     // The pieces still to lower, the next one last.
-    let mut waiting: Vec<NurbCurve> = pieces.into_iter().rev().collect();
+    let mut waiting: Vec<KernelSpline> = pieces.into_iter().rev().collect();
     let mut looked_at = 0usize;
     let mut reached = f64::INFINITY;
     while let Some(piece) = waiting.pop() {
@@ -1621,11 +1589,12 @@ pub(crate) fn profile_pieces_typed(degree: usize, knots: &[f64], control: &[Poin
             Ok(points) => out.push(points),
             Err(bound) => {
                 reached = bound;
-                let (Some(&a), Some(&b)) = (piece.knots().first(), piece.knots().last()) else {
+                let piece_knots = curves::spline_knots(&piece);
+                let (Some(&a), Some(&b)) = (piece_knots.first(), piece_knots.last()) else {
                     return Err(NOT_A_SPLINE);
                 };
                 let middle = a + 0.5 * (b - a);
-                let (before, after) = piece.split(middle).map_err(|_| TeethFailure::NotProved { what: FIT_DISTANCE, asked: tolerance, reached })?;
+                let (before, after) = curves::spline_split(&piece, middle).map_err(|_| TeethFailure::NotProved { what: FIT_DISTANCE, asked: tolerance, reached })?;
                 waiting.push(after);
                 waiting.push(before);
             }
@@ -1635,31 +1604,28 @@ pub(crate) fn profile_pieces_typed(degree: usize, knots: &[f64], control: &[Poin
 }
 
 /// One Bezier piece of the kernel lowered to the degree `most`: the kernel's degree reduction once
-/// per degree ([`NurbCurve::reduce_degree_once`], whatever it moves; the bound decides), its end
+/// per degree ([`curves::spline_degree_reduced`], whatever it moves; the bound decides), its end
 /// control points put on the piece's own ends (its start on `start`, the end of the piece before,
 /// where the two are within rounding of each other), and the kernel's certified bound of its
-/// distance from the piece ([`certified_distance`]): its control points when the bound is within
+/// distance from the piece ([`curves::spline_distance_bound`]): its control points when the bound is within
 /// `tolerance`, else the bound (infinite where the kernel gives none).
-fn lowered(piece: &NurbCurve, most: usize, tolerance: f64, start: Option<Point>) -> Result<Result<Vec<Point>, f64>, TeethFailure> {
+fn lowered(piece: &KernelSpline, most: usize, tolerance: f64, start: Option<Point>) -> Result<Result<Vec<Point>, f64>, TeethFailure> {
     let mut low = piece.clone();
-    while low.degree() > most {
-        match low.reduce_degree_once(f64::MAX) {
-            Ok(reduction) => match reduction.curve {
-                Some(c) => low = c,
-                None => return Ok(Err(f64::INFINITY)),
-            },
-            Err(_) => return Ok(Err(f64::INFINITY)),
+    while curves::spline_degree(&low) > most {
+        match curves::spline_degree_reduced(&low) {
+            Some(c) => low = c,
+            None => return Ok(Err(f64::INFINITY)),
         }
     }
-    let ends = |c: Option<&CPoint>| c.map(|p| [p.x, p.y]);
-    let (Some(first), Some(end)) = (ends(piece.cpts().first()), ends(piece.cpts().last())) else {
+    let piece_control = curves::spline_control(piece);
+    let (Some(&first), Some(&end)) = (piece_control.first(), piece_control.last()) else {
         return Err(NOT_A_SPLINE);
     };
     let first = match start {
         Some(s) if within_rounding(s, first) => s,
         _ => first,
     };
-    let mut points: Vec<Point> = low.cpts().iter().map(|p| [p.x, p.y]).collect();
+    let mut points: Vec<Point> = curves::spline_control(&low);
     if let Some(p) = points.first_mut() {
         *p = first;
     }
@@ -1669,8 +1635,8 @@ fn lowered(piece: &NurbCurve, most: usize, tolerance: f64, start: Option<Point>)
     if points.iter().flatten().any(|v| !v.is_finite()) {
         return Ok(Err(f64::INFINITY));
     }
-    let made = bspline::kernel_curve(low.degree(), low.knots(), &points)?;
-    Ok(match certified_distance(piece, &made) {
+    let made = bspline::kernel_curve(curves::spline_degree(&low), &curves::spline_knots(&low), &points)?;
+    Ok(match curves::spline_distance_bound(piece, &made) {
         Ok(bound) if bound <= tolerance => Ok(points),
         Ok(bound) => Err(bound),
         Err(_) => Err(f64::INFINITY),
@@ -1699,8 +1665,8 @@ pub const ONE_PIECE_LEAST_DEGREE: usize = 3;
 /// (each must start within a thousand-millionth of the run's size of where the one before ends), a
 /// run too long to be held in points, a run no Bezier piece up to [`MAX_DEGREE`] keeps within
 /// `tolerance` of, and a run whose distance from a piece cannot be proved within the work allowed.
-pub fn one_piece(run: &[Piece], tolerance: f64) -> solidcore::Result<(Piece, f64)> {
-    one_piece_typed(run, tolerance).map_err(|e| SolidError::teeth("teeth::fit::one_piece", e))
+pub fn one_piece(run: &[Piece], tolerance: f64) -> crate::Result<(Piece, f64)> {
+    one_piece_typed(run, tolerance).map_err(|e| Refused::teeth("teeth::fit::one_piece", e))
 }
 
 /// [`one_piece`] with its failure as a [`TeethFailure`], for the tooth module's own callers.
@@ -1819,8 +1785,8 @@ pub(crate) fn one_piece_typed(run: &[Piece], tolerance: f64) -> Result<(Piece, f
 }
 
 /// A cubic spline as cubic Bezier segments, each its four control points: start, two handles, end.
-pub fn cubic_beziers(knots: &[f64], control: &[Point]) -> solidcore::Result<Vec<[Point; 4]>> {
-    cubic_beziers_typed(knots, control).map_err(|e| SolidError::teeth("teeth::fit::cubic_beziers", e))
+pub fn cubic_beziers(knots: &[f64], control: &[Point]) -> crate::Result<Vec<[Point; 4]>> {
+    cubic_beziers_typed(knots, control).map_err(|e| Refused::teeth("teeth::fit::cubic_beziers", e))
 }
 
 /// [`cubic_beziers`] with its failure as a [`TeethFailure`], for the tooth module's own callers.

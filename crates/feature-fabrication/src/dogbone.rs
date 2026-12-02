@@ -23,16 +23,21 @@
 //!   the other wall at θ = 90°), so the relief hides along one side; at a sharper corner it also
 //!   bites the other wall.
 //!
-//! Every function checks its input and returns [`SolidError::InvalidInput`] for a number that is
+//! Every function checks its input and returns invalid input for a number that is
 //! not finite or out of range; nothing here panics on input.
 
-use solidcore::eval::Surface;
-use solidcore::eval::vec::VecExt as _;
-use solidcore::geom::tol::ZONE_TOL_3D;
-use solidcore::math::{EFF_ZERO, Point3, Vec3};
-use solidcore::{Result, SolidError};
+use crate::{Refused, Result};
+use solidcore_record::brep::Surface;
+use solidcraft_math::prelude::*;
+use solidcraft_math::{UNIT_ZERO_SQ, Vec3};
 
 const OP: &str = "dogbone";
+
+/// The kernel's numeric zero: a length this small is no length (mm).
+const EFF_ZERO: f64 = 1.0e-12;
+
+/// The kernel's zone tolerance: two points this near are one (mm).
+const ZONE_TOL_3D: f64 = 1.0e-5;
 
 /// Largest radius, gap or extension past an open end accepted (mm): far past any real bit or
 /// part.
@@ -98,7 +103,7 @@ impl Options {
     /// angle in (0, π].
     ///
     /// # Errors
-    /// [`SolidError::InvalidInput`] naming the value out of range.
+    /// invalid input naming the value out of range.
     pub fn checked(self) -> Result<Options> {
         if !(self.radius.is_finite() && self.radius > 0.0 && self.radius <= MAX_SIZE) {
             return Err(invalid("the bit's radius must be more than 0 and at most 10⁶ mm"));
@@ -156,20 +161,35 @@ struct Wedge {
 /// about that axis.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for options out of range, a direction or length that is not
+/// invalid input for options out of range, a direction or length that is not
 /// finite, or walls in line.
 fn wedge_relief(a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, options: &Options) -> Result<std::result::Result<Wedge, Skip>> {
     let o = options.checked()?;
     if !(a.is_finite() && b.is_finite() && axis.is_finite() && la.is_finite() && lb.is_finite()) {
         return Err(invalid("a corner's walls must be finite"));
     }
-    let angle = a.angle_between(b)?;
+    let angle = {
+        let (a_sq, b_sq) = (a.len2(), b.len2());
+        if a_sq <= UNIT_ZERO_SQ || b_sq <= UNIT_ZERO_SQ {
+            return Err(invalid("zero-length vector"));
+        }
+        let dot_prep = a.dot(b);
+        let dot_squared = (dot_prep * dot_prep) / a_sq / b_sq;
+        let dot = if dot_prep < 0.0 { -dot_squared.sqrt() } else { dot_squared.sqrt() };
+        // `acos` loses digits near 0 and π: past `cos² = 0.81` the angle is read from the cross.
+        if dot_squared < 0.81 {
+            dot.acos()
+        } else {
+            let mag = (a.cross(b).len2() / a_sq / b_sq).sqrt();
+            if dot < 0.0 { std::f64::consts::PI - mag.asin() } else { mag.asin() }
+        }
+    };
     if angle > o.max_angle + ANGLE_SLACK {
         return Ok(Err(Skip::TooOpen));
     }
     let r = o.radius;
     // a + b has length 2 cos(θ/2) > 0: the walls of a concave corner are not in line.
-    let bisector = (a + b).unitize().map_err(|_| invalid("a corner's walls in line"))?;
+    let bisector = (a + b).unitized().ok_or_else(|| invalid("a corner's walls in line"))?;
     let centre = match o.style {
         Style::Normal => bisector * r,
         Style::Minimal { gap } => bisector * (r + gap),
@@ -271,15 +291,15 @@ pub fn wall_chord(centre: Vec3, d: Vec3, r: f64) -> Option<(f64, f64)> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Edge {
     /// The start point.
-    pub start: Point3,
+    pub start: Vec3,
     /// The end point.
-    pub end: Point3,
+    pub end: Vec3,
 }
 
 impl Edge {
     /// The point a relief or a skipped edge is reported by: the middle of the edge's ends.
     #[must_use]
-    pub fn middle(&self) -> Point3 {
+    pub fn middle(&self) -> Vec3 {
         (self.start + self.end) * 0.5
     }
 
@@ -287,17 +307,28 @@ impl Edge {
     /// along `axis`, either way.
     ///
     /// # Errors
-    /// [`SolidError::InvalidInput`] for a point or an axis that is not finite, a zero-length edge
+    /// invalid input for a point or an axis that is not finite, a zero-length edge
     /// or a zero axis.
     pub fn lean(&self, axis: Vec3) -> Result<f64> {
         let along = self.end - self.start;
         if !(along.is_finite() && axis.is_finite()) {
             return Err(invalid("an edge's points and the axis must be finite"));
         }
-        let (Ok(d), Ok(a)) = (along.unitize(), axis.unitize()) else {
+        let (Some(d), Some(a)) = (along.unitized(), axis.unitized()) else {
             return Err(invalid("a vector of zero length"));
         };
-        let off = d.angle_between(a)?;
+        let off = {
+            let (d_sq, a_sq) = (d.len2(), a.len2());
+            let dot_prep = d.dot(a);
+            let dot_squared = (dot_prep * dot_prep) / d_sq / a_sq;
+            let dot = if dot_prep < 0.0 { -dot_squared.sqrt() } else { dot_squared.sqrt() };
+            if dot_squared < 0.81 {
+                dot.acos()
+            } else {
+                let mag = (d.cross(a).len2() / d_sq / a_sq).sqrt();
+                if dot < 0.0 { std::f64::consts::PI - mag.asin() } else { mag.asin() }
+            }
+        };
         Ok(off.min(std::f64::consts::PI - off))
     }
 }
@@ -319,7 +350,7 @@ pub fn outward(surface: &Surface, forward: bool) -> Option<Vec3> {
     if !natural.is_finite() {
         return None;
     }
-    let n = natural.unitize().ok()?;
+    let n = natural.unitized()?;
     Some(if forward { n } else { -n })
 }
 
@@ -346,7 +377,7 @@ pub struct Wall<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReliefCylinder {
     /// The centre of its base circle.
-    pub base: Point3,
+    pub base: Vec3,
     /// Its unit axis, from the base.
     pub axis: Vec3,
     /// Its radius: the bit's.
@@ -379,7 +410,7 @@ pub enum EdgeRelief {
 /// would run on past it by more than 10⁶ mm skips the corner too ([`Skip::TooLong`]).
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for options out of range, a point or a normal that is not
+/// invalid input for options out of range, a point or a normal that is not
 /// finite, a zero-length edge, a zero normal or one along the edge.
 pub fn edge_relief(edge: &Edge, walls: &[Wall<'_>; 2], ends: [&[Option<Vec3>]; 2], options: &Options) -> Result<EdgeRelief> {
     let o = options.checked()?;
@@ -410,7 +441,7 @@ pub fn edge_relief(edge: &Edge, walls: &[Wall<'_>; 2], ends: [&[Option<Vec3>]; 2
     // The circle's centre less the edge's points (square to the edge).
     let centre = cylinder.base + cylinder.axis * past_start - edge.start;
     // How far the relief stops short of each blind end (an open end runs on past it).
-    let short_of = |past: f64, there: Point3, here: Point3, faces: &[Option<Vec3>]| {
+    let short_of = |past: f64, there: Vec3, here: Vec3, faces: &[Option<Vec3>]| {
         if past > 0.0 { Ok(0.0) } else { pull_back(there, here, faces, centre, o.radius) }
     };
     let before = short_of(past_start, edge.end, edge.start, at_start)?;
@@ -438,7 +469,7 @@ pub fn edge_relief(edge: &Edge, walls: &[Wall<'_>; 2], ends: [&[Option<Vec3>]; 2
 ///
 /// # Errors
 /// As [`end_slope`].
-fn pull_back(there: Point3, here: Point3, faces: &[Option<Vec3>], centre: Vec3, radius: f64) -> Result<f64> {
+fn pull_back(there: Vec3, here: Vec3, faces: &[Option<Vec3>], centre: Vec3, radius: f64) -> Result<f64> {
     let along = here - there;
     if !centre.is_finite() {
         return Err(invalid("points and normals must be finite"));
@@ -449,7 +480,7 @@ fn pull_back(there: Point3, here: Point3, faces: &[Option<Vec3>], centre: Vec3, 
             continue;
         }
         // `end_slope` checked both vectors: finite and not zero.
-        let (Ok(d), Ok(n)) = (along.unitize(), outward.unitize()) else {
+        let (Some(d), Some(n)) = (along.unitized(), outward.unitized()) else {
             return Err(invalid("a vector of zero length"));
         };
         let rise = d.dot(n);
@@ -485,25 +516,25 @@ enum EdgeCorner {
 /// directions.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a point or normal that is not finite, a zero-length edge, a
+/// invalid input for a point or normal that is not finite, a zero-length edge, a
 /// zero normal or one along the edge.
 fn edge_corner(edge: &Edge, walls: &[Wall<'_>; 2]) -> Result<EdgeCorner> {
     let along = edge.end - edge.start;
     if !(along.is_finite() && walls.iter().all(|w| w.outward.is_finite())) {
         return Err(invalid("an edge's points and its faces' normals must be finite"));
     }
-    let t = along.unitize().map_err(|_| invalid("an edge of zero length"))?;
+    let t = along.unitized().ok_or_else(|| invalid("an edge of zero length"))?;
     let [fa, fb] = walls;
     let (na, nb) = (
-        fa.outward.unitize().map_err(|_| invalid("a face normal of zero length"))?,
-        fb.outward.unitize().map_err(|_| invalid("a face normal of zero length"))?,
+        fa.outward.unitized().ok_or_else(|| invalid("a face normal of zero length"))?,
+        fb.outward.unitized().ok_or_else(|| invalid("a face normal of zero length"))?,
     );
     // Into each face, square to the edge: n × t on the face's left of t, the other way on its right.
     let wall = |n: Vec3, left: bool| {
         let w = n.cross(t);
         if left { w } else { -w }
     };
-    let (Ok(wa), Ok(wb)) = (wall(na, fa.left).unitize(), wall(nb, fb.left).unitize()) else {
+    let (Some(wa), Some(wb)) = (wall(na, fa.left).unitized(), wall(nb, fb.left).unitized()) else {
         return Err(invalid("a face normal along its edge"));
     };
     // Going along face a away from the edge: in front of face b's plane (the void's side) at an
@@ -521,7 +552,7 @@ fn edge_corner(edge: &Edge, walls: &[Wall<'_>; 2]) -> Result<EdgeCorner> {
 /// How long a wall is beside an edge: the longest of its `sides`, 0 with none.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a point that is not finite.
+/// invalid input for a point that is not finite.
 fn wall_length(sides: &[Edge]) -> Result<f64> {
     let mut longest = 0.0;
     for side in sides {
@@ -546,7 +577,7 @@ fn wall_length(sides: &[Edge]) -> Result<f64> {
 ///
 /// # Errors
 /// As [`end_slope`].
-fn extension(there: Point3, here: Point3, faces: &[Option<Vec3>], radius: f64, reach: f64) -> Result<f64> {
+fn extension(there: Vec3, here: Vec3, faces: &[Option<Vec3>], radius: f64, reach: f64) -> Result<f64> {
     let mut steepest: Option<f64> = None;
     for outward in faces {
         let Some(outward) = outward else {
@@ -567,14 +598,14 @@ fn extension(there: Point3, here: Point3, faces: &[Option<Vec3>], radius: f64, r
 /// edge: how far the face falls back along the edge per unit of distance from the edge line.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a point or vector that is not finite, a zero-length edge or
+/// invalid input for a point or vector that is not finite, a zero-length edge or
 /// a zero normal.
-fn end_slope(there: Point3, here: Point3, outward: Vec3) -> Result<Option<f64>> {
+fn end_slope(there: Vec3, here: Vec3, outward: Vec3) -> Result<Option<f64>> {
     let along = here - there;
     if !(along.is_finite() && outward.is_finite()) {
         return Err(invalid("points and normals must be finite"));
     }
-    let (Ok(d), Ok(n)) = (along.unitize(), outward.unitize()) else {
+    let (Some(d), Some(n)) = (along.unitized(), outward.unitized()) else {
         return Err(invalid("a vector of zero length"));
     };
     let rise = d.dot(n);
@@ -589,7 +620,7 @@ fn end_slope(there: Point3, here: Point3, outward: Vec3) -> Result<Option<f64>> 
 /// past its start and `extend[1]` past its end (0 at a blind end); or why none.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for options or an extension out of range, a point that is not
+/// invalid input for options or an extension out of range, a point that is not
 /// finite or a zero-length edge.
 fn relief_cylinder(
     edge: &Edge,
@@ -605,7 +636,7 @@ fn relief_cylinder(
         return Err(invalid("an edge's points and extensions must be finite (extensions at least 0)"));
     }
     let l = along.length();
-    let axis = along.unitize().map_err(|_| invalid("an edge of zero length"))?;
+    let axis = along.unitized().ok_or_else(|| invalid("an edge of zero length"))?;
     let [wa, wb] = walls;
     let [la, lb] = lengths;
     let w = match wedge_relief(wa, wb, axis, la, lb, &o)? {
@@ -616,8 +647,8 @@ fn relief_cylinder(
     Ok(Ok(ReliefCylinder { base: edge.start + w.centre - axis * before, axis, radius: o.radius, height: l + before + after }))
 }
 
-fn invalid(reason: &'static str) -> SolidError {
-    SolidError::InvalidInput { operation: OP, reason }
+fn invalid(reason: &'static str) -> Refused {
+    Refused::invalid(OP, reason)
 }
 
 #[cfg(test)]

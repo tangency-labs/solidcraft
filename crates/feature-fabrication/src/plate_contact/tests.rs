@@ -3,7 +3,7 @@
 //! beside its assertion.
 
 use super::*;
-use solidcore::math::det;
+use solidcraft_math::MAX_BEZIER_CTRL;
 
 fn plane(px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64) -> Plane {
     Plane::through(Vec3::new(px, py, pz), Vec3::new(nx, ny, nz)).expect("plane")
@@ -55,7 +55,7 @@ fn bearings() {
     assert_eq!(bearing(Vec3::Z, Vec3::X).unwrap(), Bearing::Square);
     // A wall tilted 5° from upright: its side face's normal is (cos 5°, 0, sin 5°), 85° from +z.
     let tilt = 5.0_f64.to_radians();
-    let side = Vec3::new(det::cos(tilt), 0.0, det::sin(tilt));
+    let side = Vec3::new(tilt.cos(), 0.0, tilt.sin());
     match bearing(Vec3::Z, side).unwrap() {
         Bearing::Oblique(deg) => assert!((deg - 85.0).abs() < 1e-9, "{deg}"),
         b => panic!("{b:?}"),
@@ -67,11 +67,11 @@ fn bearing_slack_boundary() {
     // Just inside and just outside SQUARE_SLACK of square: 90° ± (slack ∓ 10⁻⁷ rad).
     let inside = SQUARE_SLACK - 1.0e-7;
     let outside = SQUARE_SLACK + 1.0e-7;
-    let v = |a: f64| Vec3::new(det::cos(a), 0.0, det::sin(a));
+    let v = |a: f64| Vec3::new(a.cos(), 0.0, a.sin());
     assert_eq!(bearing(Vec3::Z, v(inside)).unwrap(), Bearing::Square);
     assert!(matches!(bearing(Vec3::Z, v(outside)).unwrap(), Bearing::Oblique(_)));
     // And of parallel.
-    let w = |a: f64| Vec3::new(det::sin(a), 0.0, det::cos(a));
+    let w = |a: f64| Vec3::new(a.sin(), 0.0, a.cos());
     assert_eq!(bearing(Vec3::Z, w(inside)).unwrap(), Bearing::Same);
     assert!(matches!(bearing(Vec3::Z, w(outside)).unwrap(), Bearing::Oblique(_)));
 }
@@ -235,12 +235,9 @@ fn the_strip_reaches_as_far_as_its_region_on_the_frame() {
     // Σ of F as a region on P's plane, frame origin (0, 0, 6), x and y the world axes:
     // the rectangle (20, 30)–(140, 36). Along +y: 30..36; along −x: −140..−20; plate_faces on
     // it gives F's y pair, 6 thick.
-    use solidcore::eval::Frame;
-    use solidcore::math::Point2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
-    let c = [Point2::new(20.0, 30.0), Point2::new(140.0, 30.0), Point2::new(140.0, 36.0), Point2::new(20.0, 36.0)];
+    let c = [Vec2::new(20.0, 30.0), Vec2::new(140.0, 30.0), Vec2::new(140.0, 36.0), Vec2::new(20.0, 36.0)];
     let sigma = Region2 { outer: Loop2 { segs: (0..4).map(|i| Seg2::Line { a: c[i], b: c[(i + 1) % 4] }).collect() }, holes: vec![] };
-    let frame = Frame { origin: [0.0, 0.0, 6.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let frame = frame_at([0.0, 0.0, 6.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let eps = 1e-9;
     assert_eq!(strip_extent(&sigma, &frame, Vec3::Y, eps).unwrap(), (30.0, 36.0));
     assert_eq!(strip_extent(&sigma, &frame, -Vec3::X, eps).unwrap(), (-140.0, -20.0));
@@ -250,23 +247,24 @@ fn the_strip_reaches_as_far_as_its_region_on_the_frame() {
     assert_eq!(got.b.normal, Vec3::Y);
 }
 
-/// Wall of fixture F as a solid: (20, 30, 6)–(140, 36, 66), extruded along +z.
-fn wall_solid(k: &mut solidcore::kernel::Kernel) -> solidcore::topology::Brep {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
-    let pts = [Vec2::new(20.0, 30.0), Vec2::new(140.0, 30.0), Vec2::new(140.0, 36.0), Vec2::new(20.0, 36.0)];
-    let outer = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() };
-    let frame = frame_at([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-    let region = Region2 { outer, holes: vec![] };
-    solidcore::prism::extrude::extrude_region(k, &frame, &region, 6.0, 66.0).expect("wall")
+/// Wall of fixture F as a solid: (20, 30, 6)–(140, 36, 66).
+fn wall_solid() -> Body {
+    box_solid([20.0, 30.0, 6.0], [140.0, 36.0, 66.0])
 }
 
-fn frame_at(origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3]) -> solidcore::eval::Frame {
-    solidcore::eval::Frame { origin, x_axis, y_axis }
+fn frame_at(origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3]) -> SketchPlane {
+    SketchPlane { origin: origin.into(), x: x_axis.into(), y: y_axis.into() }
 }
 
-fn areas(regions: &[solidcore::prism::profile::Region2]) -> Vec<f64> {
-    regions.iter().map(|r| r.outer.signed_area().expect("area").value).collect()
+fn areas(regions: &[Region2]) -> Vec<f64> {
+    regions.iter().map(|r| solidcraft_kernel::affine::loop_signed_area(&r.outer).expect("area").value).collect()
+}
+
+/// The one body of `region` extruded on `plane` from `from` to `to`.
+fn extruded(plane: &SketchPlane, region: &Region2, from: f64, to: f64) -> Body {
+    let mut bodies = solidcraft_kernel::extrude(plane, std::slice::from_ref(region), from, to).expect("extrusion");
+    assert_eq!(bodies.len(), 1);
+    bodies.remove(0)
 }
 
 /// `on` on P (z = 6, n = +z): Wall's bottom face, 120 × 6 = 720, counter-clockwise (positive).
@@ -274,11 +272,10 @@ fn areas(regions: &[solidcore::prism::profile::Region2]) -> Vec<f64> {
 /// swapped), the top face faces −n: 720 again. 0.5 mm off the bottom (tol 1e-3): nothing.
 #[test]
 fn the_footprint_on_p_is_the_faces_lying_in_it_facing_down() {
-    let mut k = solidcore::kernel::Kernel::default();
-    let wall = wall_solid(&mut k);
+        let wall = wall_solid();
     let up = [1.0, 0.0, 0.0];
     let side = [0.0, 1.0, 0.0];
-    let on = |origin, x, y| footprint_on(&k, &wall, &frame_at(origin, x, y), TOL).expect("on");
+    let on = |origin, x, y| footprint_on(&wall, &frame_at(origin, x, y), TOL).expect("on");
     let bottom = on([0.0, 0.0, 6.0], up, side);
     let a = areas(&bottom);
     assert!(a.len() == 1 && (a[0] - 720.0).abs() < 1e-9, "{a:?}");
@@ -287,7 +284,7 @@ fn the_footprint_on_p_is_the_faces_lying_in_it_facing_down() {
     assert!(a.len() == 1 && (a[0] - 720.0).abs() < 1e-9, "{a:?}");
     assert!(on([0.0, 0.0, 6.5], up, side).is_empty());
     assert_eq!(on([0.0, 0.0, 6.0 + 0.5 * TOL], up, side).len(), 1);
-    assert!(footprint_on(&k, &wall, &frame_at([0.0; 3], up, side), 0.0).is_err());
+    assert!(footprint_on(&wall, &frame_at([0.0; 3], up, side), 0.0).is_err());
 }
 
 /// Wall on F (n = +z, strip along +x, t = 6). A 1 mm chamfer at Wall's foot: a 45° face
@@ -315,11 +312,10 @@ fn a_chamfer_or_a_round_at_the_foot_is_an_eased_edge() {
 /// counter-clockwise in that frame. Above Wall (z = 100): nothing. tol 0: refused.
 #[test]
 fn the_footprint_across_p_is_the_section_of_t() {
-    let mut k = solidcore::kernel::Kernel::default();
-    let wall = wall_solid(&mut k);
+        let wall = wall_solid();
     let up = [1.0, 0.0, 0.0];
     let side = [0.0, 1.0, 0.0];
-    let across = |origin, x, y| footprint_across(&k, &wall, &frame_at(origin, x, y), TOL).expect("across");
+    let across = |origin, x, y| footprint_across(&wall, &frame_at(origin, x, y), TOL).expect("across");
     let mid = across([0.0, 0.0, 30.0], up, side);
     let a = areas(&mid);
     assert!(a.len() == 1 && (a[0] - 720.0).abs() < 1e-9, "{a:?}");
@@ -327,18 +323,12 @@ fn the_footprint_across_p_is_the_section_of_t() {
     let a = areas(&across([0.0, 0.0, 30.0], side, up));
     assert!(a.len() == 1 && (a[0] - 720.0).abs() < 1e-9, "{a:?}");
     assert!(across([0.0, 0.0, 100.0], up, side).is_empty());
-    assert!(footprint_across(&k, &wall, &frame_at([0.0, 0.0, 30.0], up, side), 0.0).is_err());
+    assert!(footprint_across(&wall, &frame_at([0.0, 0.0, 30.0], up, side), 0.0).is_err());
 }
 
-/// A box `lo`–`hi` (axis-aligned), extruded along +z.
-fn box_solid(k: &mut solidcore::kernel::Kernel, lo: [f64; 3], hi: [f64; 3]) -> solidcore::topology::Brep {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
-    let pts = [Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], lo[1]), Vec2::new(hi[0], hi[1]), Vec2::new(lo[0], hi[1])];
-    let outer = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() };
-    let frame = frame_at([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-    let region = Region2 { outer, holes: vec![] };
-    solidcore::prism::extrude::extrude_region(k, &frame, &region, lo[2], hi[2]).expect("box")
+/// A box `lo`–`hi` (axis-aligned).
+fn box_solid(lo: [f64; 3], hi: [f64; 3]) -> Body {
+    solidcraft_kernel::box_solid(Vec3::from(lo), Vec3::from(hi)).expect("box")
 }
 
 /// Design v2 16.1 [m22]: S stepped, 160 × 100, top P at z = 12: 12 thick under x ∈ [0, 80], 6
@@ -350,26 +340,23 @@ fn box_solid(k: &mut solidcore::kernel::Kernel, lo: [f64; 3], hi: [f64; 3]) -> s
 /// T from z = 6, flush with the thin part's bottom: accepted (5.3). tol 0: refused.
 #[test]
 fn a_tab_running_through_the_thin_part_passes_through() {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
-    let mut k = solidcore::kernel::Kernel::default();
-    // (u, v) = (z, x); n = z × x = +y.
+        // (u, v) = (z, x); n = z × x = +y.
     let pts = [Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 160.0), Vec2::new(6.0, 160.0), Vec2::new(6.0, 80.0), Vec2::new(0.0, 80.0)];
     let outer = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() };
     let region = Region2 { outer, holes: vec![] };
     let side = frame_at([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let s = solidcore::prism::extrude::extrude_region(&mut k, &side, &region, 0.0, 100.0).expect("s");
+    let s = extruded(&side, &region, 0.0, 100.0);
     let p = frame_at([0.0, 0.0, 12.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-    let deep = box_solid(&mut k, [20.0, 30.0, 3.0], [140.0, 36.0, 66.0]);
-    assert!(passes_through(&k, &s, &deep, &p, TOL).expect("deep"));
-    let shallow = box_solid(&mut k, [20.0, 30.0, 9.0], [140.0, 36.0, 66.0]);
-    assert!(!passes_through(&k, &s, &shallow, &p, TOL).expect("shallow"));
-    let thick = box_solid(&mut k, [10.0, 30.0, 3.0], [70.0, 36.0, 66.0]);
-    assert!(!passes_through(&k, &s, &thick, &p, TOL).expect("thick"));
+    let deep = box_solid([20.0, 30.0, 3.0], [140.0, 36.0, 66.0]);
+    assert!(passes_through(&s, &deep, &p, TOL).expect("deep"));
+    let shallow = box_solid([20.0, 30.0, 9.0], [140.0, 36.0, 66.0]);
+    assert!(!passes_through(&s, &shallow, &p, TOL).expect("shallow"));
+    let thick = box_solid([10.0, 30.0, 3.0], [70.0, 36.0, 66.0]);
+    assert!(!passes_through(&s, &thick, &p, TOL).expect("thick"));
     // Flush with the thin part's bottom (T from z = 6): accepted.
-    let flush = box_solid(&mut k, [20.0, 30.0, 6.0], [140.0, 36.0, 66.0]);
-    assert!(!passes_through(&k, &s, &flush, &p, TOL).expect("flush"));
-    assert!(passes_through(&k, &s, &deep, &p, 0.0).is_err());
+    let flush = box_solid([20.0, 30.0, 6.0], [140.0, 36.0, 66.0]);
+    assert!(!passes_through(&s, &flush, &p, TOL).expect("flush"));
+    assert!(passes_through(&s, &deep, &p, 0.0).is_err());
 }
 
 /// The pair on F: Wall touching P (rise 66 − 6 = 60): a joint, Wall's y pair, 6 thick. No
@@ -403,8 +390,8 @@ fn the_pair_is_a_joint_a_skip_or_not_square() {
     assert_eq!(flat().unwrap(), Err(PairSkip::NotSquare(None)));
     let tilt = 5.0_f64.to_radians();
     let tilted = [
-        Plane::through(Vec3::new(0.0, 30.0, 6.0), Vec3::new(0.0, -det::cos(tilt), det::sin(tilt))).unwrap(),
-        Plane::through(Vec3::new(0.0, 36.0, 6.0), Vec3::new(0.0, det::cos(tilt), -det::sin(tilt))).unwrap(),
+        Plane::through(Vec3::new(0.0, 30.0, 6.0), Vec3::new(0.0, -tilt.cos(), tilt.sin())).unwrap(),
+        Plane::through(Vec3::new(0.0, 36.0, 6.0), Vec3::new(0.0, tilt.cos(), -tilt.sin())).unwrap(),
     ];
     match pair(touch, &tilted, Vec3::Z, 60.0, TOL, |m| Ok(strip(m))).unwrap() {
         Err(PairSkip::NotSquare(Some(deg))) => assert!((deg - 85.0).abs() < 1e-9, "{deg}"),
@@ -434,28 +421,27 @@ fn a_skip_whose_reverse_is_a_joint_is_swapped() {
 /// slab lying flat on P: face to face, `not_square` with no angle. tol 0: refused.
 #[test]
 fn the_pair_read_from_the_bodies() {
-    let mut k = solidcore::kernel::Kernel::default();
-    let bottom = box_solid(&mut k, [0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
-    let wall = wall_solid(&mut k);
-    let got = pair_at(&mut k, &wall, &bottom, p, TOL).expect("wall").expect("joint");
+    let wall = wall_solid();
+    let got = pair_at(&wall, &bottom, p, TOL).expect("wall").expect("joint");
     assert_eq!(got.contact, Contact::Touch { delta: 0.0 });
     assert!((got.faces.thickness - 6.0).abs() < 1e-9, "{got:?}");
     assert_eq!(got.faces.b.normal, Vec3::Y);
-    let sunk = box_solid(&mut k, [20.0, 30.0, 3.0], [140.0, 36.0, 66.0]);
-    let got = pair_at(&mut k, &sunk, &bottom, p, TOL).expect("sunk").expect("joint");
+    let sunk = box_solid([20.0, 30.0, 3.0], [140.0, 36.0, 66.0]);
+    let got = pair_at(&sunk, &bottom, p, TOL).expect("sunk").expect("joint");
     assert_eq!(got.contact, Contact::Overlap);
     assert!((got.faces.thickness - 6.0).abs() < 1e-9, "{got:?}");
-    let lifted = box_solid(&mut k, [20.0, 30.0, 10.0], [140.0, 36.0, 66.0]);
-    match pair_at(&mut k, &lifted, &bottom, p, TOL).expect("lifted") {
+    let lifted = box_solid([20.0, 30.0, 10.0], [140.0, 36.0, 66.0]);
+    match pair_at(&lifted, &bottom, p, TOL).expect("lifted") {
         Err(PairSkip::Contact(Contact::NoContact { distance })) => {
             assert!((distance - 4.0).abs() < 1e-2, "{distance}");
         }
         other => panic!("{other:?}"),
     }
-    let slab = box_solid(&mut k, [0.0, 0.0, 6.0], [100.0, 50.0, 12.0]);
-    assert_eq!(pair_at(&mut k, &slab, &bottom, p, TOL).expect("slab"), Err(PairSkip::NotSquare(None)));
-    assert!(pair_at(&mut k, &wall, &bottom, p, 0.0).is_err());
+    let slab = box_solid([0.0, 0.0, 6.0], [100.0, 50.0, 12.0]);
+    assert_eq!(pair_at(&slab, &bottom, p, TOL).expect("slab"), Err(PairSkip::NotSquare(None)));
+    assert!(pair_at(&wall, &bottom, p, 0.0).is_err());
 }
 
 /// S's face in P for the 7.4 checks: Bottom's top (z = 6) is one 160 × 100 region in P's frame
@@ -464,10 +450,9 @@ fn the_pair_read_from_the_bodies() {
 #[test]
 fn the_slot_face_read_from_the_body() {
     use crate::tab_slot::{SlotSkip, check_slot, slot_outline};
-    let mut k = solidcore::kernel::Kernel::default();
-    let bottom = box_solid(&mut k, [0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
-    let face = slot_face(&mut k, &bottom, p, TOL).expect("face");
+    let face = slot_face(&bottom, p, TOL).expect("face");
     assert_eq!(face.len(), 1, "{face:?}");
     assert!(face[0].holes.is_empty(), "{face:?}");
     let inside = slot_outline(70.0, 10.0, (30.0, 36.0), 0.1).expect("slot");
@@ -475,24 +460,23 @@ fn the_slot_face_read_from_the_body() {
     let past = slot_outline(155.0, 10.0, (30.0, 36.0), 0.1).expect("slot");
     assert_eq!(check_slot(&past, &face[0], 0.5, TOL).expect("check"), Some(SlotSkip::AtEdge));
     let mid = plane(0.0, 0.0, 3.0, 0.0, 0.0, 1.0);
-    assert!(slot_face(&mut k, &bottom, mid, TOL).expect("none").is_empty());
-    assert!(slot_face(&mut k, &bottom, p, 0.0).is_err());
+    assert!(slot_face(&bottom, mid, TOL).expect("none").is_empty());
+    assert!(slot_face(&bottom, p, 0.0).is_err());
 }
 
 #[test]
 fn the_strip_read_from_the_bodies() {
-    let mut k = solidcore::kernel::Kernel::default();
-    let bottom = box_solid(&mut k, [0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
-    let wall = box_solid(&mut k, [10.0, 30.0, 6.0], [150.0, 36.0, 66.0]);
+        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let wall = box_solid([10.0, 30.0, 6.0], [150.0, 36.0, 66.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
-    let sigma = crate::plate_contact::strip(&mut k, &wall, &bottom, p, TOL).expect("strip").expect("a strip");
-    let along = sigma.extent_along(solidcore::math::Vec2::new(1.0, 0.0), TOL).expect("u");
-    let across = sigma.extent_along(solidcore::math::Vec2::new(0.0, 1.0), TOL).expect("w");
+    let sigma = crate::plate_contact::strip(&wall, &bottom, p, TOL).expect("strip").expect("a strip");
+    let along = region_extent_along(&sigma, Vec2::new(1.0, 0.0), TOL).expect("u");
+    let across = region_extent_along(&sigma, Vec2::new(0.0, 1.0), TOL).expect("w");
     assert!((along.0 - 10.0).abs() < 1e-6 && (along.1 - 150.0).abs() < 1e-6, "{along:?}");
     assert!((across.0 - 30.0).abs() < 1e-6 && (across.1 - 36.0).abs() < 1e-6, "{across:?}");
-    let lifted = box_solid(&mut k, [10.0, 30.0, 10.0], [150.0, 36.0, 70.0]);
-    assert!(crate::plate_contact::strip(&mut k, &lifted, &bottom, p, TOL).expect("none").is_none());
-    assert!(crate::plate_contact::strip(&mut k, &wall, &bottom, p, 0.0).is_err());
+    let lifted = box_solid([10.0, 30.0, 10.0], [150.0, 36.0, 70.0]);
+    assert!(crate::plate_contact::strip(&lifted, &bottom, p, TOL).expect("none").is_none());
+    assert!(crate::plate_contact::strip(&wall, &bottom, p, 0.0).is_err());
 }
 
 /// The strip's run from the plate face `a`: the Wall's `a` faces −y, so on Bottom's top (frame x
@@ -500,14 +484,13 @@ fn the_strip_read_from_the_bodies() {
 /// (a facing −x) runs along −w; a face parallel to P is refused.
 #[test]
 fn the_strip_runs_square_to_the_plate_face() {
-    let mut k = solidcore::kernel::Kernel::default();
-    let bottom = box_solid(&mut k, [0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
-    let wall = box_solid(&mut k, [10.0, 30.0, 6.0], [150.0, 36.0, 66.0]);
+        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let wall = box_solid([10.0, 30.0, 6.0], [150.0, 36.0, 66.0]);
     let p = plane(0.0, 0.0, 6.0, 0.0, 0.0, 1.0);
     let a = plane(0.0, 30.0, 0.0, 0.0, -1.0, 0.0);
     let d = strip_direction(p, a).expect("d");
     assert!((d.x - 1.0).abs() < 1e-12 && d.y.abs() < 1e-12, "{d:?}");
-    let sigma = crate::plate_contact::strip(&mut k, &wall, &bottom, p, TOL).expect("strip").expect("a strip");
+    let sigma = crate::plate_contact::strip(&wall, &bottom, p, TOL).expect("strip").expect("a strip");
     let (band, defects) = strip_defects(&sigma, d, TOL).expect("defects");
     assert!((band.0 - 10.0).abs() < 1e-6 && (band.1 - 150.0).abs() < 1e-6, "{band:?}");
     assert!(defects.is_empty(), "{defects:?}");
@@ -519,8 +502,6 @@ fn the_strip_runs_square_to_the_plate_face() {
 
 #[test]
 fn the_defects_of_a_notched_strip() {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
     let lines = |ps: &[(f64, f64)]| Loop2 {
         segs: (0..ps.len())
             .map(|i| {
@@ -553,8 +534,6 @@ fn the_defects_of_a_notched_strip() {
 /// x = 40 .. 60 is not counted as usable length.
 #[test]
 fn a_curved_notch_touching_the_side_at_its_samples_is_a_defect() {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, MAX_BEZIER_CTRL, Region2, Seg2};
     let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
     // y = 16t − 80t² + 128t³ − 64t⁴ in degree-4 Bernstein form: 0, 4, −16/3, 4, 0.
     let ctrl = [(40.0, 0.0), (45.0, 4.0), (50.0, -16.0 / 3.0), (55.0, 4.0), (60.0, 0.0)];
@@ -614,15 +593,14 @@ fn pair_skips_name_their_reason_ids() {
     );
 }
 
-/// Bottom and Wall as records whose edges and faces carry the 10⁻³ tolerance of a STEP import
-/// (set as `boolean_api.rs`'s `with_step_tolerances` does).
-fn with_tolerances(k: &solidcore::kernel::Kernel, mut b: solidcore::topology::Brep) -> solidcore::topology::Brep {
-    use solidcore::topology::brep::{p1, p2};
-    p2::set_tolerance(k, &mut b, TOL, true, true).expect("brep tolerance");
-    for f in p1::faces(&b, None).expect("faces") {
-        solidcore::topology::face::p3::set_tolerance(&mut b, f, TOL, true, true).expect("face tolerance");
-    }
-    b
+/// `b` with the 10⁻³ tolerance of a STEP import on its record's edges, vertices and body (its faces'
+/// own tolerance is not part of the record).
+fn with_tolerances(b: &Body) -> Body {
+    let mut record = b.record().clone();
+    record.tolerance = TOL;
+    record.edges.iter_mut().for_each(|e| e.tolerance = TOL);
+    record.vertices.iter_mut().for_each(|v| v.tolerance = TOL);
+    Body::from_record(record).expect("tolerances")
 }
 
 /// Design v3 16.2 "touch within tol" on the bodies, both carrying 10⁻³ tolerances, cases of v2
@@ -631,13 +609,12 @@ fn with_tolerances(k: &solidcore::kernel::Kernel, mut b: solidcore::topology::Br
 /// Wall's y pair, 6 thick.
 #[test]
 fn touch_within_tol_on_records_with_tolerances() {
-    let mut k = solidcore::kernel::Kernel::default();
-    let b = box_solid(&mut k, [0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
-    let bottom = with_tolerances(&k, b);
-    let mut at = |z: f64| {
-        let w = box_solid(&mut k, [20.0, 30.0, z], [140.0, 36.0, 66.0]);
-        let w = with_tolerances(&k, w);
-        pair_at(&mut k, &w, &bottom, p(), TOL).expect("pair")
+        let b = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let bottom = with_tolerances(&b);
+    let at = |z: f64| {
+        let w = box_solid([20.0, 30.0, z], [140.0, 36.0, 66.0]);
+        let w = with_tolerances(&w);
+        pair_at(&w, &bottom, p(), TOL).expect("pair")
     };
     for (z, want) in [(6.0005, 5.0e-4), (5.9995, -5.0e-4)] {
         let got = at(z).expect("joint");
@@ -664,17 +641,16 @@ fn touch_within_tol_on_records_with_tolerances() {
 /// From (170, 33, 16): 10 over P and 10 past x = 160, √200. A wall lifted off Bottom: none.
 #[test]
 fn the_contact_distance_is_to_the_strip_on_s_face() {
-    let mut k = solidcore::kernel::Kernel::default();
-    let bottom = box_solid(&mut k, [0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
-    let long = box_solid(&mut k, [-20.0, 30.0, 6.0], [180.0, 36.0, 66.0]);
-    let mut d = |x: f64, y: f64, z: f64| contact_distance(&mut k, &long, &bottom, p(), Vec3::new(x, y, z), TOL).expect("distance").expect("contact");
+        let bottom = box_solid([0.0, 0.0, 0.0], [160.0, 100.0, 6.0]);
+    let long = box_solid([-20.0, 30.0, 6.0], [180.0, 36.0, 66.0]);
+    let d = |x: f64, y: f64, z: f64| contact_distance(&long, &bottom, p(), Vec3::new(x, y, z), TOL).expect("distance").expect("contact");
     assert!(d(50.0, 33.0, 6.0).abs() < 1e-9);
     let end = d(-20.0, 33.0, 6.0);
     assert!((end - 20.0).abs() < 1e-6, "{end}");
     let past = d(170.0, 33.0, 16.0);
     assert!((past - 200.0_f64.sqrt()).abs() < 1e-6, "{past}");
-    let lifted = box_solid(&mut k, [20.0, 30.0, 10.0], [140.0, 36.0, 66.0]);
-    let none = contact_distance(&mut k, &lifted, &bottom, p(), Vec3::new(50.0, 33.0, 10.0), TOL);
+    let lifted = box_solid([20.0, 30.0, 10.0], [140.0, 36.0, 66.0]);
+    let none = contact_distance(&lifted, &bottom, p(), Vec3::new(50.0, 33.0, 10.0), TOL);
     assert_eq!(none.expect("lifted"), None);
 }
 
@@ -683,49 +659,44 @@ fn the_contact_distance_is_to_the_strip_on_s_face() {
 /// reads 6, one across the step [60, 100] is `Uneven`, one past S's end [170, 190] `Missing`.
 #[test]
 fn each_slot_reads_the_thickness_under_it() {
-    use solidcore::math::Vec2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
     let rect = |x0: f64, x1: f64, y0: f64, y1: f64| {
         let pts = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
         Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() }
     };
-    let mut k = solidcore::kernel::Kernel::default();
-    let pts = [Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 160.0), Vec2::new(6.0, 160.0), Vec2::new(6.0, 80.0), Vec2::new(0.0, 80.0)];
+        let pts = [Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 160.0), Vec2::new(6.0, 160.0), Vec2::new(6.0, 80.0), Vec2::new(0.0, 80.0)];
     let outer = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect() };
     let region = Region2 { outer, holes: vec![] };
     let side = frame_at([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let s = solidcore::prism::extrude::extrude_region(&mut k, &side, &region, 0.0, 100.0).expect("s");
+    let s = extruded(&side, &region, 0.0, 100.0);
     let p = plane(0.0, 0.0, 12.0, 0.0, 0.0, 1.0);
-    let at = |k: &mut solidcore::kernel::Kernel, x0: f64, x1: f64| slot_thickness_under(k, &s, p, &rect(x0, x1, 30.0, 36.0), TOL).expect("read");
-    match at(&mut k, 20.0, 60.0) {
+    let at = |x0: f64, x1: f64| slot_thickness_under(&s, p, &rect(x0, x1, 30.0, 36.0), TOL).expect("read");
+    match at(20.0, 60.0) {
         FarSide::Thickness(t) => assert!((t - 12.0).abs() < 1e-9, "{t}"),
         other => panic!("{other:?}"),
     }
-    match at(&mut k, 100.0, 140.0) {
+    match at(100.0, 140.0) {
         FarSide::Thickness(t) => assert!((t - 6.0).abs() < 1e-9, "{t}"),
         other => panic!("{other:?}"),
     }
-    assert_eq!(at(&mut k, 60.0, 100.0), FarSide::Uneven);
-    assert_eq!(at(&mut k, 170.0, 190.0), FarSide::Missing);
-    assert!(slot_thickness_under(&mut k, &s, p, &rect(20.0, 60.0, 30.0, 36.0), 0.0).is_err());
+    assert_eq!(at(60.0, 100.0), FarSide::Uneven);
+    assert_eq!(at(170.0, 190.0), FarSide::Missing);
+    assert!(slot_thickness_under(&s, p, &rect(20.0, 60.0, 30.0, 36.0), 0.0).is_err());
 }
 
 /// A spline-trimmed pocket far from the slot (x 100..130, y 60..80) is proven apart by its box
 /// before any placement, which may refuse a cubic; one whose box overlaps the slot is not.
 #[test]
 fn a_distant_cubic_loop_is_apart_by_its_box() {
-    use solidcore::math::Point2;
-    use solidcore::prism::profile::{Loop2, Seg2};
-    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Point2::new(a.0, a.1), b: Point2::new(b.0, b.1) };
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
     let pocket = |x: f64, y: f64| Loop2 {
         segs: vec![
             line((x, y), (x + 30.0, y)),
             line((x + 30.0, y), (x + 30.0, y + 20.0)),
             Seg2::Cubic {
-                p0: Point2::new(x + 30.0, y + 20.0),
-                p1: Point2::new(x + 20.0, y + 25.0),
-                p2: Point2::new(x + 10.0, y + 15.0),
-                p3: Point2::new(x, y + 20.0),
+                p0: Vec2::new(x + 30.0, y + 20.0),
+                p1: Vec2::new(x + 20.0, y + 25.0),
+                p2: Vec2::new(x + 10.0, y + 15.0),
+                p3: Vec2::new(x, y + 20.0),
             },
             line((x, y + 20.0), (x, y)),
         ],
@@ -747,19 +718,17 @@ fn a_distant_cubic_loop_is_apart_by_its_box() {
 /// end inside the strip; only the arc's piece inside the strip is measured.
 #[test]
 fn an_arc_with_one_end_inside_is_measured_only_inside() {
-    use solidcore::math::Point2;
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
     let quarter = core::f64::consts::FRAC_PI_2;
     let disk = Region2 {
         outer: Loop2 {
-            segs: (0..4).map(|i| Seg2::Arc { center: Point2::new(0.0, 0.0), radius: 10.0, start: f64::from(i) * quarter, sweep: quarter }).collect(),
+            segs: (0..4).map(|i| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: f64::from(i) * quarter, sweep: quarter }).collect(),
         },
         holes: vec![],
     };
-    let c = [Point2::new(-20.0, -1.0), Point2::new(20.0, -1.0), Point2::new(20.0, 1.0), Point2::new(-20.0, 1.0)];
+    let c = [Vec2::new(-20.0, -1.0), Vec2::new(20.0, -1.0), Vec2::new(20.0, 1.0), Vec2::new(-20.0, 1.0)];
     let band = Region2 { outer: Loop2 { segs: (0..4).map(|i| Seg2::Line { a: c[i], b: c[(i + 1) % 4] }).collect() }, holes: vec![] };
-    let q = Point2::new(0.0, 10.0);
+    let q = Vec2::new(0.0, 10.0);
     assert!((clipped_distance(&disk, &band, q) - 9.0).abs() < 1e-9);
     assert!((clipped_distance(&band, &disk, q) - 9.0).abs() < 1e-9);
-    assert_eq!(clipped_distance(&disk, &band, Point2::new(3.0, 0.5)), 0.0);
+    assert_eq!(clipped_distance(&disk, &band, Vec2::new(3.0, 0.5)), 0.0);
 }
