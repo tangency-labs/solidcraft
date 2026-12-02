@@ -2187,6 +2187,34 @@ mod tests {
         assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
     }
 
+    /// A reader that saved an affected design with the units migration already stamped must
+    /// still recover its parameter. The existing `_param` name must not be overwritten.
+    #[test]
+    fn resaved_unit_word_parameters_remain_editable() {
+        let mut doc = Document::new("resaved legacy parameters");
+        doc.set_param("old_ml", "12 mm", None, None).unwrap();
+        doc.set_param("ml_param", "7 mm", None, None).unwrap();
+        doc.set_param("twice", "2 * old_ml", None, None).unwrap();
+        // Keep all existing format markers, especially mass-volume-and-area-units, but omit
+        // the repair marker to represent a file saved by an affected reader.
+        let mut file: Value = serde_json::from_str(&doc.to_json().replace("old_ml", "ml")).unwrap();
+        file["format_pending"].as_array_mut().unwrap().retain(|v| v.as_str() != Some("recover-unit-word-parameters"));
+        let mut opened = read(&file.to_string()).unwrap();
+        assert!(opened.param("ml").is_none());
+        assert_eq!(opened.param_values().0["ml_param"].v, 7.0);
+        assert_eq!(opened.param_values().0["ml_param2"].v, 12.0);
+        assert_eq!(opened.param_values().0["twice"].v, 24.0);
+        opened.set_param("ml_param2", "20 mm", None, None).unwrap();
+        assert_eq!(opened.param_values().0["twice"].v, 40.0);
+        opened.rename_param("ml_param2", "ml_len").unwrap();
+        opened.set_param("new_length", "ml_len", None, None).unwrap();
+        let (values, errors) = opened.param_values();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["new_length"].v, 20.0);
+        assert_eq!(values["twice"].v, 40.0);
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
     #[test]
     fn opens_strokes_from_the_standalone_grease_pencil_patch() {
         use solidcore_record::Vec3;
