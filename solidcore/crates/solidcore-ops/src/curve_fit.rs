@@ -270,6 +270,23 @@ pub fn rebuild(curve: &Curve, degree: usize, spans: usize) -> Result<(Curve, f64
     })?
 }
 
+/// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their
+/// common domain: the kernel's certified bound ([`certified_distance`]), every rounding
+/// counted, so no point `a(t)` is farther than it from `b(t)`. For a caller that fits a curve
+/// of its own and must know it lies within a tolerance of what it fits (laid on the fit's
+/// parameters). It is the bound [`rebuild`] and [`rebuild_within`] already report; asking it
+/// adds no proof to them.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid spline; the kernel's status otherwise
+/// (curves on different domains, a rational spline it does not certify yet).
+pub fn curve_distance(a: &Curve, b: &Curve) -> Result<f64> {
+    let (na, nb) = (nurb_of(a)?, nurb_of(b)?);
+    run("curve_fit::curve_distance", |_| {
+        Ok(Ok(certified_distance(&na, &nb)?))
+    })?
+}
+
 /// `curve` refitted as a clamped spline of `degree` on `[0, 1]` within `tolerance` of it at
 /// every parameter (mapped onto `[0, 1]`), through its two ends, the start leaving along
 /// `start` and the end reached along `end` where they are given, and the kernel's certified
