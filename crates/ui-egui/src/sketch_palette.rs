@@ -431,6 +431,14 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 }
 
 /// The active sketch supplies presentation while the host retains placement.
+/// A count of loose ends, quiet next to the constraint status: small, in the warning colour
+/// softened toward the dim text colour, so it reads as a note on the marks in the view rather
+/// than an alert.
+fn end_count(ui: &mut egui::Ui, text: String) -> egui::Response {
+    let t = Tokens::get();
+    ui.label(egui::RichText::new(text).size(t.font_small).color(t.text_dim.lerp_to_gamma(t.warning, 0.65)))
+}
+
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if !editing(app) {
@@ -583,20 +591,31 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("sketch_palette:status_header", status_label.rect.union(meter.rect).intersect(ui.clip_rect()));
         crate::scenario::publish_rect("sketch_palette:meter", meter.rect);
         crate::scenario::publish_count("sketch_palette:constrained_fraction", f64::from(fraction));
+        // The loose end counts get room of their own under the meter, apart from the rows below.
+        let loose = open_ends > 0 || untied_ends > 0;
+        if loose {
+            ui.add_space(t.space_4);
+        }
         if open_ends > 0 {
             let text = tr!("sketch.open_ends", count = &open_ends.to_string());
-            ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
+            let label = end_count(ui, text).backing_on_hover_text(tr!(app, "ui.open_ends_tip"));
+            crate::scenario::publish_rect("sketch_palette:open_ends", label.rect);
         }
         if untied_ends > 0 {
             ui.horizontal(|ui| {
                 let text = tr!("sketch.untied_ends", count = &untied_ends.to_string());
-                ui.label(egui::RichText::new(text).size(t.font_small).color(t.warning)).backing_on_hover_text(tr!(app, "ui.untied_ends_tip"));
+                let label = end_count(ui, text).backing_on_hover_text(tr!(app, "ui.untied_ends_tip"));
+                crate::scenario::publish_rect("sketch_palette:untied_ends", label.rect);
                 let button = crate::ui_kit::button(ui, tr!(app, "ui.tie_ends"), crate::ui_kit::Button::Normal)
                     .backing_on_hover_text(tr!(app, "ui.tie_ends_tip"));
+                crate::scenario::publish_rect("sketch_palette:tie_ends", button.rect);
                 crate::panel_runtime::register_content_focus(ui.ctx(), &button);
                 crate::scenario::publish_handle("sketch_palette:tie_ends", button.rect.center());
                 tie = button.clicked();
             });
+        }
+        if loose {
+            ui.add_space(t.space_8);
         }
 
         if let Some((family, current)) = feature {
@@ -1337,6 +1356,38 @@ mod tests {
         assert!(h.widget("Open 2").is_some(), "open ends have nothing to tie to");
         let r = h.app.run("sketch.loose_ends", json!({})).unwrap();
         assert!(r["untied"].as_array().is_some_and(Vec::is_empty), "{r}");
+    }
+
+    /// The loose end counts and the Tie button fit the panel in every language: each ends within
+    /// the meter's width, and each count stays one line, its own room under the meter.
+    #[test]
+    fn loose_end_counts_fit_the_panel_in_every_language() {
+        let t = solidcraft_theme::Tokens::get();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        // A square of separate lines (four untied ends) and one lone line (two open ends).
+        let c = [[0, 0], [10, 0], [10, 10], [0, 10]];
+        for i in 0..4 {
+            h.app.run("sketch.line", json!({"points": [c[i], c[(i + 1) % 4]], "infer": false, "connect": false})).unwrap();
+        }
+        h.app.run("sketch.line", json!({"points": [[20, 0], [30, 5]], "infer": false, "connect": false})).unwrap();
+        h.settle();
+        for catalog in crate::i18n::LOCALES {
+            h.app.preferences.language = catalog.id.to_string();
+            h.frames(2);
+            let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{}: no {name}", catalog.id));
+            let meter = rect("sketch_palette:meter");
+            let open = rect("sketch_palette:open_ends");
+            let untied = rect("sketch_palette:untied_ends");
+            for (name, r) in [("open_ends", open), ("untied_ends", untied), ("tie_ends", rect("sketch_palette:tie_ends"))] {
+                assert!(r.max.x <= meter.max.x + 0.5, "{}: {name} ends at {} past the panel's {}", catalog.id, r.max.x, meter.max.x);
+                assert!(r.min.x >= meter.min.x - 0.5, "{}: {name} starts at {} before the panel's {}", catalog.id, r.min.x, meter.min.x);
+            }
+            for (name, r) in [("open_ends", open), ("untied_ends", untied)] {
+                assert!(r.height() < t.font_small * 2.0, "{}: {name} wraps: {r:?}", catalog.id);
+            }
+            assert!(open.min.y >= meter.max.y + t.space_4, "{}: the counts have room under the meter", catalog.id);
+        }
     }
 
     #[test]
