@@ -100,6 +100,9 @@ impl Walk for crate::document::TabSlotRelief {}
 impl Walk for crate::document::MeshData {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
+// A loft connector names the sections' own curves and edges, and holds no expression.
+impl Walk for crate::document::LoftConnector {}
+impl Walk for crate::document::LoftEndLeave {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}
 impl Walk for crate::document::CoilSection {}

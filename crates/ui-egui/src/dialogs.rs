@@ -892,6 +892,9 @@ pub struct Dialog {
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
+    /// (#16528). UI state only, never saved or sent with a command.
+    pub(crate) loft_shape: crate::loft_handles::LoftShape,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1238,6 +1241,7 @@ impl Dialog {
             auto: None,
             new_sketch: false,
             drag_undo: Default::default(),
+            loft_shape: Default::default(),
             opened: next_opened(),
         }
     }
@@ -8694,12 +8698,15 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             if profile_sketches.len() + apexes + faces < 2 {
                 return Err("pick profiles in two or more sketches or flat faces of bodies, or a profile and a sketch point".into());
             }
+            let count = sections.len();
             let mut p = json!({"sections": sections, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let rails: Vec<&[Sel]> = (1..d.inputs.len()).map(|i| sels(d, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             if crate::dialogs_sweep::is_centerline(*rail_type) {
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
             }
+            // Connectors and end leaves set with the canvas handles (#16528).
+            crate::loft_handles::shape_params(&d.extra, count, &mut p);
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -11800,7 +11807,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline, connectors, leave } => {
             let mut d = start("solid.loft")?;
             let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
             d.kind = Kind::Loft {
@@ -11828,6 +11835,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if !targets.is_empty() {
                 d.extra.insert("targets".into(), json!(targets));
             }
+            crate::loft_handles::restore(&mut d.extra, connectors, leave);
             d
         }
         FeatureKind::Sweep {
