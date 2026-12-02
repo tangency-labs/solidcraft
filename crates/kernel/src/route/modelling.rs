@@ -813,6 +813,19 @@ pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
     }
 }
 
+/// [`loft_regions`] where the pieces of one drawn curve are one curve for the loft (#17014),
+/// `joins` as [`crate::build::LoftJoins`] says: solidcore's runs of one curve, which another kernel
+/// has no counterpart of.
+pub fn loft_regions_joined(sections: &[(Plane, Region2)], joins: &[bool]) -> Result<Body> {
+    crate::build::loft_regions_joined(sections, joins)
+}
+
+/// [`loft_with_rails`] where the pieces of one drawn curve are one curve for the loft (#17014), as
+/// [`loft_regions_joined`].
+pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+    crate::build::loft_with_rails_joined(sections, joins, rails, fit)
+}
+
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
 pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)

@@ -926,6 +926,16 @@ pub type EasyPrintUpload = Arc<dyn Fn(&str, Vec<u8>) -> std::result::Result<(), 
 /// See [`Session::made_bodies`].
 type MadeBodies = std::collections::HashMap<u64, (std::sync::Weak<ModelState>, Vec<String>)>;
 
+/// Pre-key document and model snapshot retained across consecutive `motion.play` steps on a
+/// model-keyed study so stepping backward restores parameters and configurations cleanly.
+#[derive(Clone)]
+pub(crate) struct StudyModelBaseline {
+    pub(crate) study_id: u64,
+    pub(crate) base_doc: Arc<Document>,
+    pub(crate) base_model: solidcraft_doc::Model,
+    pub(crate) after_doc: Arc<Document>,
+}
+
 pub struct Session {
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
@@ -1115,6 +1125,8 @@ pub struct Session {
     /// `config.update_from_design` compares the design with to name the changes the table has no
     /// column for. The session's only, never saved.
     pub(crate) config_baseline: Option<(String, Arc<Document>)>,
+    /// Pre-key baseline snapshot when `motion.play` steps across model-keyed studies, runtime only.
+    pub(crate) study_model_baseline: Option<StudyModelBaseline>,
     /// The model each of the last two configuration rows left built, by row id
     /// (`config.activate`): going back to one offers its results to the evaluation
     /// ([`solidcraft_doc::Model::prime`]), which takes each whose feature has the same inputs,
@@ -1125,7 +1137,7 @@ pub struct Session {
     /// Stops the work computing off the window thread for this design, shared with its copies.
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
-    is_copy: bool,
+    pub(crate) is_copy: bool,
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
@@ -1720,6 +1732,7 @@ impl Session {
             exploded: Default::default(),
             pending_poses: None,
             config_baseline: None,
+            study_model_baseline: None,
             row_models: Vec::new(),
             drag_preview: None,
             world_cache: Default::default(),
@@ -2828,8 +2841,7 @@ impl Session {
         // after the model rebuild so a parameter change updates the placements (#12116).
         // Only a design with such a Pattern is touched, and only when the placements change: the
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
-        let patterns_components =
-            self.doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Pattern { components, .. } if !components.is_empty()));
+        let patterns_components = self.doc.features.iter().any(|f| self.doc.is_component_pattern(f.id));
         if patterns_components {
             let state = self.model.state();
             let mut doc = (*self.doc).clone();
@@ -4225,6 +4237,7 @@ impl Session {
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
         self.config_baseline = None;
+        self.study_model_baseline = None;
         self.row_models.clear();
         self.sketching_view = self.historical_sketch_owner(c.active_sketch, c.sketching_view);
         self.active_sketch = c.active_sketch.filter(|_| self.sketching_view.is_some());
@@ -4363,6 +4376,7 @@ impl Session {
             // A copy solves and shows its own design, not the poses this one only shows.
             pending_poses: None,
             config_baseline: self.config_baseline.clone(),
+            study_model_baseline: None,
             row_models: self.row_models.clone(),
             drag_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
@@ -5064,6 +5078,7 @@ impl Session {
         self.last_capture_state = computed.last_capture_state;
         self.exploded = computed.exploded;
         self.config_baseline = computed.config_baseline;
+        self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
         // Joints the computation hid (an import's rigid group) stay hidden.
         for j in computed.visibility.hidden_joints {
@@ -5334,6 +5349,8 @@ mod extent_tests;
 #[cfg(test)]
 mod face_name_tests;
 #[cfg(test)]
+mod format_test_util;
+#[cfg(test)]
 mod hole_face_tests;
 #[cfg(test)]
 mod hole_matrix_tests;
@@ -5556,6 +5573,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         text_params,
@@ -5609,6 +5627,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *format_pending == b.format_pending
         && *name == b.name
         && *units == b.units
+        && *certify_geometry == b.certify_geometry
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params

@@ -572,9 +572,15 @@ impl HeldBody for Loopback {
         Some(Ok(Arc::new(Loopback { body })))
     }
 
-    fn check(&self) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
+    fn check(&self, _faces: Option<&[u64]>, _rigor: solidcraft_kernel_api::Rigor) -> Option<Result<solidcraft_kernel_api::Validity, BackendError>> {
         // solidcore's check of its own form of the body, as a feature's end checks a body it keeps.
         Some(crate::validation::validity(&self.body).map_err(BackendError::from))
+    }
+
+    fn prove(&self, faces: Option<&[u64]>) -> Option<Result<Vec<(u64, solidcraft_kernel_api::Certainty)>, BackendError>> {
+        // solidcore's proof of its own body's faces built fast; ids are its record's indices.
+        let asked: Option<Vec<usize>> = faces.map(|f| f.iter().filter_map(|&id| usize::try_from(id).ok()).collect());
+        Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
     }
 
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {

@@ -44,6 +44,10 @@
 //! tangency-labs/smlib fd59111): [`PrimitiveCreation::create_linear_sweep`] tests a profile curve for an arc
 //! to the zero an `SmCylinder`'s own check holds its generating curve to (`arc_zero`),
 //! not to the B-rep's tolerance.
+//! Not upstream (SolidCraft #11394): [`PrimitiveCreation::create_linear_sweep`] takes no
+//! polynomial B-spline for an arc (`profile_arc`). Such a curve lies on no circle, and the
+//! arc test's samples cannot tell a piece that turns little from the circle through three
+//! of its points, so its wall is its own surface of extrusion.
 //! Not upstream (SolidCraft #17462): a cylinder [`PrimitiveCreation::create_linear_sweep`]
 //! makes from an arc within the B-rep's tolerance of square to the sweep has the sweep
 //! direction as its axis and its origin in the profile's plane (`square_to_sweep`), not
@@ -1458,6 +1462,29 @@ fn arc_zero(k: &Kernel, curve: &Curve) -> Result<f64> {
     Ok(EFF_ZERO * 1000.0 * (1.0 + start.max_dimension().max(end.max_dimension())))
 }
 
+/// The circular arc a linear sweep's profile curve is (its frame, radius, and start and end
+/// angles in degrees, as [`Curve::is_arc`] gives them), tested to [`arc_zero`]; `None` for a
+/// curve that is no arc.
+///
+/// Not upstream (SolidCraft #11394): a polynomial B-spline is never one
+/// ([`BSplineCurve::is_polynomial`]: such a curve lies on no circle), so its wall is its own
+/// surface of extrusion. The arc test cannot say so. It fits a circle through three of the
+/// curve's points and holds seven more to it, and a piece that turns little lies closer to
+/// that circle than to its own chord, whatever its shape: once its bulge is of the order of
+/// the arc zero, any curve passes. The issue's cubic, 0.89 long and 4.3e-7 off its chord, is
+/// 4.7e-8 off the circle of radius 216 985 through its points at 0, 0.45 and 0.9, under its
+/// zero of 7.1e-8; drawn the other way round the same cubic fits a circle of radius 252 423.
+fn profile_arc(k: &Kernel, curve: &Curve) -> Result<Option<(Axis2Placement, f64, f64, f64)>> {
+    let polynomial = match curve.kind() {
+        crate::curve::curve::CurveKind::BSpline(spline) => spline.is_polynomial()?,
+        _ => false,
+    };
+    if polynomial {
+        return Ok(None);
+    }
+    curve.is_arc(k, 8, arc_zero(k, curve)?)
+}
+
 impl PrimitiveCreation {
     /// The curve overload of `CreateLinearSweep`. It consumes the curves, chooses
     /// a rectangular plane for an orthogonal line, a cylinder for a full circle
@@ -1465,7 +1492,8 @@ impl PrimitiveCreation {
     /// With `k.fixes.linear_sweep_arc_is_cylinder` (not upstream, WR-565) an arc
     /// short of a full circle swept along its axis is a cylinder too.
     /// The arc test is to the cylinder check's zero (`arc_zero`, not upstream, WR-576),
-    /// not the B-rep's tolerance.
+    /// not the B-rep's tolerance, and a polynomial B-spline is no arc (`profile_arc`, not
+    /// upstream).
     pub fn create_linear_sweep(
         &mut self,
         k: &mut Kernel,
@@ -1531,13 +1559,11 @@ impl PrimitiveCreation {
                     } else {
                         None
                     }
-                } else if let Some((mut frame, radius, start, end)) = curve.is_arc(
-                    k,
-                    8,
+                } else if let Some((mut frame, radius, start, end)) =
                     // Not upstream (WR-576, #1507): an arc only to the zero the
-                    // cylinder's own check holds it to.
-                    arc_zero(k, curve)?,
-                )? {
+                    // cylinder's own check holds it to, and never a polynomial curve.
+                    profile_arc(k, curve)?
+                {
                     let angle = end - start;
                     // A right cylinder only fits if the cap, translated along the
                     // sweep direction, is within tolerance of its far edge.
@@ -2071,6 +2097,78 @@ mod tests {
     use super::*;
     use crate::topology::topology_traverser::Marks;
     use crate::topology::{Face, ShellId};
+
+    /// SolidCraft #11394's cubic, `shift` along x, as drawn or the other way round.
+    fn near_straight_cubic(shift: f64, reversed: bool) -> Curve {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let mut points = [
+            (-69.446366, 2.808157),
+            (-69.743002617, 2.828967043),
+            (-70.039639304, 2.849776091),
+            (-70.336276, 2.870585),
+        ];
+        if reversed {
+            points.reverse();
+        }
+        let pw = points
+            .into_iter()
+            .map(|(x, y)| CPoint::from_point(Vec3::new(x + shift, y, 0.0)))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 3, knots).unwrap(),
+            3,
+            false,
+        ))
+    }
+
+    /// SolidCraft #11394: the arc test takes the issue's cubic for an arc where it lies; the
+    /// sweep's own test does not, there or anywhere. Worked in exact arithmetic from the
+    /// control points: the circle through the cubic's points at 0, 0.45 and 0.9 has radius
+    /// 216985.5604 (drawn the other way round, 252422.8046), under the test's limit of the
+    /// arc's length over `SM_EFF_ZERO_SQRT` (802887); the cubic's seven tested points are at
+    /// most 4.72e-8 off it; and the zero there is `1e-9 (1 + 70.336276)`, 7.13e-8. 44 nearer
+    /// the origin the zero is `1e-9 (1 + 26.336276)`, 2.73e-8, and the same cubic is no arc
+    /// to the arc test either. The fitted radius carries the rounding of the points, a few
+    /// ulps of 70 (6e-14), times `8 r² / chord²` (4.7e11 for the chord 0.892), so it is held
+    /// to 0.05.
+    #[test]
+    fn a_polynomial_profile_curve_is_no_arc() {
+        let k = Kernel::default();
+        for (reversed, radius) in [(false, 216_985.560_4), (true, 252_422.804_6)] {
+            let cubic = near_straight_cubic(0.0, reversed);
+            let zero = arc_zero(&k, &cubic).unwrap();
+            assert!((zero - 7.133_627_6e-8).abs() < 1e-20, "{zero:e}");
+            let (_, fitted, start, end) = cubic.is_arc(&k, 8, zero).unwrap().expect("an arc");
+            assert!((fitted - radius).abs() < 0.05, "{fitted} against {radius}");
+            // the sweep it turns through, chord over radius: 4.1e-6 or 3.5e-6 rad
+            let turn = (end - start).to_radians();
+            assert!((turn - 0.892_097_003 / radius).abs() < 1e-9, "{turn:e} rad");
+            assert!(profile_arc(&k, &cubic).unwrap().is_none());
+
+            let nearer = near_straight_cubic(44.0, reversed);
+            let zero = arc_zero(&k, &nearer).unwrap();
+            assert!((zero - 2.733_627_6e-8).abs() < 1e-20, "{zero:e}");
+            assert!(nearer.is_arc(&k, 8, zero).unwrap().is_none());
+            assert!(profile_arc(&k, &nearer).unwrap().is_none());
+        }
+        // a circle's own rational quadratic is still its arc
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let quarter = Curve::from(
+            BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                5.0,
+                0.0,
+                90.0,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap(),
+        );
+        let (_, radius, start, end) = profile_arc(&k, &quarter).unwrap().expect("an arc");
+        assert!((radius - 5.0).abs() < 1e-12 && (end - start - 90.0).abs() < 1e-9);
+    }
 
     /// #18415 review: a circle's stored frame may be skewed (`set_canonical` keeps
     /// `|X·Y|` up to `SM_EFF_ZERO`), which moves the circle by about `r |X·Y|`. That skew

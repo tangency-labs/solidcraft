@@ -429,6 +429,24 @@ impl<'a> BodyTopology<'a> {
         }
     }
 
+    /// Face `f`'s loops in stored order, a loop of one vertex included. `None` past the faces.
+    pub fn face_loops(self, f: usize) -> Option<Vec<TopoLoop>> {
+        match self {
+            BodyTopology::Record(r) => Some(
+                r.faces
+                    .get(f)?
+                    .loops
+                    .iter()
+                    .map(|l| match l {
+                        brep::Loop::Edges { edges } => TopoLoop::Edges(edges.iter().map(|u| (u.edge, u.forward)).collect()),
+                        brep::Loop::Vertex { vertex } => TopoLoop::Vertex(*vertex),
+                    })
+                    .collect(),
+            ),
+            BodyTopology::Held(t) => t.faces.get(f).cloned(),
+        }
+    }
+
     /// The faces edge `e` bounds: each once, in the order of its uses. Empty past the edges.
     pub fn edge_faces(self, e: usize) -> Vec<usize> {
         let mut faces: Vec<usize> = Vec::with_capacity(2);

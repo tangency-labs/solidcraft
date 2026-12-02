@@ -35,7 +35,7 @@ use crate::schema::file::{
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
-use crate::schema::save::{SaveAsParams, SaveParams, SaveResult, SignedSave};
+use crate::schema::save::{PackageParams, PackageResult, SaveAsParams, SaveParams, SaveResult, SignedSave};
 use crate::schema::save_mesh::{SaveMeshResult, SlicerDelivery};
 use crate::schema::slicers::{SlicerInfo, SlicersParams, SlicersResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -178,6 +178,19 @@ pub static COMMANDS: &[CommandSpec] = &[
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save)",
         )),
+    CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
+        .icon("save")
+        .noundo()
+        .contract(&PACKAGE_CONTRACT)
+        .output(output_schema_for::<PackageResult>)
+        .params(concat!(
+            "path (a new design file, .sc as a rule; not the design's own file or one it links) — saves a copy of the design and everything it links as one plain design file to send: ",
+            "every linked design, and every design those link, comes in as a component with its own history, as component.break_link brings it, the links are cut, and the rebuild cache is left out (opening the file rebuilds it); imported bodies stay. ",
+            "The open design, its file and its linked files are not changed. A link whose history can't come in (its file is missing, unreadable or not allowed) keeps the bodies it last read and is named in not_included; ",
+            "format?: container|json (default: json for .json, otherwise container); compression?: fast|compact (default: compact); ",
+            "keep_history?: bool (default true; false: the bodies only, with no timeline, each exact B-rep or, named in as_mesh?: [body names], a mesh; quality?/chord? as the mesh exports take them) ",
+            "→ path, bytes, brought_in, not_included, notices, breps?, meshes?, left_out?, warnings",
+        )),
     CommandSpec::new("file.verify", "Verify Signature", crate::checked!("file.verify", verify)).any_part()
         .icon("shield")
         .noundo()
@@ -221,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly) → {path, bytes, format}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); face_names?: {body: {persistent_face_name: export_name}}; for an assembly, list the placed bodies for flat export → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -456,6 +469,7 @@ const NEW_DESIGN_CONTRACT: TypedContract<NewDesignParams> = TypedContract::new()
 const EXPORT_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportParams> = crate::schema::TypedContract::new();
 const SAVE_CONTRACT: TypedContract<SaveParams> = TypedContract::new();
 const SAVE_AS_CONTRACT: TypedContract<SaveAsParams> = TypedContract::new();
+const PACKAGE_CONTRACT: TypedContract<PackageParams> = TypedContract::new();
 const VERIFY_CONTRACT: TypedContract<VerifyParams> = TypedContract::new();
 const GPG_KEYS_CONTRACT: TypedContract<GpgKeysParams> = TypedContract::new();
 const EXPORT_STEP_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportStepParams> = crate::schema::TypedContract::new();
@@ -3691,6 +3705,59 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// `file.package` (#23178): the design with every link broken
+/// ([`super::component_link::unlinked`]), written to a new file without the rebuild cache. The
+/// session's own design and file stay as they are.
+fn package(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "file.package";
+    let path = path_arg(p, cmd)?.to_string();
+    let format = str_(p, "format").unwrap_or(default_design_format(&path));
+    let compression = str_(p, "compression").unwrap_or("compact");
+    let keep_history = bool_(p, "keep_history").unwrap_or(true);
+    let as_mesh: std::collections::BTreeSet<String> = string_list(cmd, p, "as_mesh")?.into_iter().collect();
+    if keep_history && !as_mesh.is_empty() {
+        return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
+    }
+    let quality = mesh_quality(p, cmd)?;
+    // The package is a new file: never the design it is made from, nor a file that design links.
+    let target = std::path::Path::new(&path);
+    if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
+        return Err(bad(cmd, format!("{path} is this design's own file: package it to a new file, so the design stays as it is")));
+    }
+    if let Some(link) = s.doc.links.values().find(|l| super::design_link::same_file(&super::design_link::resolve(s.path.as_deref(), &l.path), target))
+    {
+        return Err(bad(cmd, format!("{path} is a file this design links ({}): package it to a new file", link.path)));
+    }
+    let unlinked = super::component_link::unlinked(s)?;
+    // Without history: the bodies only, each exact B-rep or a mesh (#23179).
+    let (mut package, breps, meshes, left_out) = if keep_history {
+        (unlinked.session, Vec::new(), Vec::new(), Vec::new())
+    } else {
+        use super::package_flatten::{BodyKind, FlattenOptions, flattened};
+        let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();
+        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality, joints: None })?;
+        (flat.session, flat.breps, flat.meshes, flat.left_out)
+    };
+    // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
+    // the history. No links are left, so every imported body is in the file.
+    let saved = write(&mut package, cmd, &path, format, compression, false, false, Some(true), false, false, None)?;
+    let mut warnings = unlinked.warnings;
+    warnings.extend(saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+    serde_json::to_value(PackageResult {
+        path,
+        bytes: saved["bytes"].as_u64().and_then(|b| usize::try_from(b).ok()).unwrap_or(0),
+        brought_in: unlinked.brought_in,
+        not_included: unlinked.not_included,
+        notices: unlinked.notices,
+        breps,
+        meshes,
+        left_out,
+        warnings,
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
+}
+
 /// A mesh export's `quality`: standard (as every export was) unless asked for (#4747), or one
 /// chord tolerance in mm for every body when `chord` is given (#20393). Both given are refused.
 fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
@@ -3773,6 +3840,9 @@ fn export_to(
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
     let mut warnings = Vec::new();
+    // An exact file states its faces as proved: the blends built with Certify Geometry off are
+    // proved first, and those the proof cannot hold are written as built, with a warning.
+    let proof_notes = if format == Format::Step { prove_for_export(s, bodies)? } else { Vec::new() };
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
     let bytes = if format == Format::Design {
         if !bodies.is_empty() {
@@ -3799,11 +3869,41 @@ fn export_to(
         )?;
         bytes
     };
-    solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_reply(path, format, &bytes, warnings, proof_notes)
+}
+
+/// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
+/// ([`prove_for_export`]), reported after what the exporter skipped.
+fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
+    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let skipped = skipped_from_warnings(&warnings);
+    warnings.extend(proof_notes);
     let reply =
         ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), skipped, warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Proves the blend faces of the bodies an exact export writes (`bodies`, or every body) that were
+/// built with Certify Geometry off ([`solidcraft_kernel::Body::prove`]): one warning
+/// for each body with faces the proof could not hold, written as they were built. Nothing is
+/// refused: the geometry is what was built either way.
+fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
+    let state = s.model.state();
+    let mut notes = Vec::new();
+    for b in state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name)) {
+        if b.body.unchecked_faces().is_empty() {
+            continue;
+        }
+        let proof = b.body.prove(None).map_err(|e| EngineError::Other(format!("{}: {e}", b.name)))?;
+        let unchecked = proof.count(solidcraft_kernel::rigor::Certainty::Unchecked);
+        if unchecked > 0 {
+            notes.push(format!(
+                "{}: {unchecked} of its blend faces built with Certify Geometry off could not be proved within their bounds; they are written as built",
+                b.name
+            ));
+        }
+    }
+    Ok(notes)
 }
 
 fn skipped_from_warnings(warnings: &[String]) -> Vec<String> {
@@ -4053,7 +4153,20 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let path = path_arg(p, cmd)?;
-    export_to(s, cmd, path, Format::Step, &string_list(cmd, p, "bodies")?, &[], solidcraft_io::MeshQuality::default(), true)
+    let bodies = string_list(cmd, p, "bodies")?;
+    if let Some(value) = p.get("face_names").filter(|value| !value.is_null()) {
+        let names: solidcraft_io::StepFaceNames = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?;
+        if !names.is_empty() {
+            if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+                return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
+            }
+            let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+            let proof_notes = prove_for_export(s, &bodies)?;
+            let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
+            return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes);
+        }
+    }
+    export_to(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4229,12 +4342,13 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
     Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::Glb)}))
 }
 
-/// An image the design shows on the model: its corners in the world (following its sketch when
-/// anchored), its component and its image.
+/// An image the design shows on the model: its corners in its component's frame and in the world
+/// (at the first placement, following its sketch when anchored), its owner component and its image.
 struct ShownDecal {
     name: String,
     component: u64,
-    corners: [solidcore_record::Vec3; 4],
+    local: solidcraft_doc::canvas::CanvasCorners,
+    corners: solidcraft_doc::canvas::CanvasCorners,
     image: Vec<u8>,
 }
 
@@ -4250,8 +4364,8 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
             warnings.push(format!("decal `{}`: its image is damaged: left out", c.name));
             continue;
         }
-        let corners = match doc.canvas_corners(&vals, c, st) {
-            Ok(corners) => corners,
+        let (owner, local) = match doc.canvas_local_corners(&vals, c, st) {
+            Ok(placed) => placed,
             Err(e) => {
                 warnings.push(format!("decal `{}`: {e}: left out", c.name));
                 continue;
@@ -4265,7 +4379,9 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
         if c.opacity < 1.0 {
             warnings.push(format!("decal `{}` is partly transparent in SolidCraft: exported opaque", c.name));
         }
-        decals.push(ShownDecal { name: c.name.clone(), component: c.component, corners, image });
+        let m = doc.component_transform(owner);
+        let corners = if solidcraft_doc::is_identity(&m) { local } else { local.map(|p| solidcraft_doc::apply_point(&m, p)) };
+        decals.push(ShownDecal { name: c.name.clone(), component: owner, local, corners, image });
     }
     decals
 }
@@ -4355,10 +4471,17 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if !kinematic && !s.uncaptured_moves().is_empty() {
         warnings.push("components moved but not captured are exported where the design places them".to_string());
     }
-    let decals = shown_decals(&s.doc, &st, &mut warnings)
-        .into_iter()
-        .map(|d| solidcraft_io::SdfDecal { name: d.name, corners: d.corners, image: d.image })
-        .collect();
+    let placements = s.doc.placements();
+    let mut decals = Vec::new();
+    for d in shown_decals(&s.doc, &st, &mut warnings) {
+        for (comp, _, m) in &placements {
+            if *comp != d.component {
+                continue;
+            }
+            let corners = if solidcraft_doc::is_identity(m) { d.local } else { d.local.map(|p| solidcraft_doc::apply_point(m, p)) };
+            decals.push(solidcraft_io::SdfDecal { name: d.name.clone(), corners, image: d.image.clone() });
+        }
+    }
     let options = solidcraft_io::SdfOptions {
         name: name.clone(),
         is_static,
@@ -5227,6 +5350,26 @@ Shape { geometry Box { size 2 2 2 } }",
         other.follow_file_rename("opfs://Plate.solidcraft", "opfs://Bracket.solidcraft");
         assert_eq!(other.path.as_deref(), Some("opfs://Other.solidcraft"));
         assert_eq!(other.doc.name, "Other");
+    }
+
+    #[test]
+    fn step_exports_shared_face_labels_and_refuses_missing_references_before_writing() {
+        let path = std::env::temp_dir().join(format!("solidcraft-named-faces-{}.step", std::process::id()));
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30, "body_name": "Air"})).unwrap();
+        let faces = s.execute("model.faces", &json!({"body": "Air"})).unwrap();
+        let first = faces["faces"][0]["name"].as_str().unwrap();
+        let second = faces["faces"][1]["name"].as_str().unwrap();
+        s.execute("file.export_step", &json!({"path":path, "face_names":{"Air":{(first):"outer",(second):"outer"}}})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), 2);
+        assert_eq!(text.matches("ADVANCED_FACE('',").count(), 4);
+        for (reference, label, expected) in [("missing", "wall", "missing"), (first, "wall\n", "invalid name")] {
+            let error = s.execute("file.export_step", &json!({"path":path,"face_names":{"Air":{(reference):label}}})).unwrap_err();
+            assert!(error.to_string().contains(expected));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     /// `solids: face` writes one named ASCII STL solid per B-rep face, named by the face's
