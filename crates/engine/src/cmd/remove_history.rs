@@ -43,18 +43,18 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.remove_history", 
         "body: its name → feature, name: the base feature that now holds the body's B-rep; removed: [the features that went: those that built only this body, and the sketches only they used]; kept: [features that built this body and also build or change other bodies, so they stay]; remove?: the Remove feature added before the base when kept features still build the body; faces, edges, vertices, volume_before, volume_after: the body before and after; broken: [{feature, error}] (features that worked and now fail); notes?: [references to the body's faces that could not move to the base feature's]. One undo step; refused, with why, when nothing can be removed",
     )];
 
-enum FrozenPayload {
+pub(super) enum FrozenPayload {
     Records(solidcraft_kernel::SharedRecords),
     Step(std::sync::Arc<str>),
 }
 
 /// The body as it is frozen, and the base feature's payload with each of its faces' place in it.
-struct Frozen {
-    payload: FrozenPayload,
+pub(super) struct Frozen {
+    pub(super) payload: FrozenPayload,
     /// For each face of the body (by index), the face of the imported base it became when
     /// uniquely identified.
-    faces: Vec<Option<usize>>,
-    names: std::sync::Arc<Vec<String>>,
+    pub(super) faces: Vec<Option<usize>>,
+    pub(super) names: std::sync::Arc<Vec<String>>,
     component: u64,
 }
 
@@ -71,7 +71,7 @@ fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
     (imp.bodies.len() == 1 && imp.warnings.is_empty()).then_some(FrozenPayload::Records(records))
 }
 
-fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
+pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let names = solidcraft_doc::naming::face_names(body);
     let component = s.doc.model_body_component(body);
     if let Some(payload) = try_freeze_native(body) {
@@ -110,7 +110,7 @@ struct Trial {
 
 /// A body's shape as the checks compare it: faces, edges, vertices, shells, volume, centroid, and bounds.
 #[derive(Clone, Copy, Debug)]
-struct Shape {
+pub(super) struct Shape {
     faces: usize,
     edges: usize,
     vertices: usize,
@@ -121,7 +121,7 @@ struct Shape {
     bbox_max: [f64; 3],
 }
 
-fn shape(body: &ModelBody) -> Result<Shape> {
+pub(super) fn shape(body: &ModelBody) -> Result<Shape> {
     let m = solidcraft_kernel::measure(&body.body)?;
     Ok(Shape {
         faces: body.body.face_count(),
@@ -156,7 +156,7 @@ fn same_coords(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
 }
 
 /// The same topology and, within the kernel's measuring accuracy, the same volume, centroid, and bounds.
-fn same_shape(a: Shape, b: Shape) -> bool {
+pub(super) fn same_shape(a: Shape, b: Shape) -> bool {
     let vol_tol = 1e-6 * a.volume.abs().max(b.volume.abs()).max(1.0);
     let len_tol = 1e-4 * shape_scale(a).max(shape_scale(b)).max(1.0);
     (a.faces, a.edges, a.vertices, a.shells) == (b.faces, b.edges, b.vertices, b.shells)
@@ -183,7 +183,7 @@ fn rewrite_strings(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) -> bool {
 }
 
 /// `item` with every face or edge name in it moved through `faces`; unchanged when none is.
-fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mut T, rename: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+pub(super) fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mut T, rename: &dyn Fn(&str) -> Option<String>) -> Result<()> {
     let mut value = serde_json::to_value(&*item).map_err(|e| bad(CMD, e.to_string()))?;
     if rewrite_strings(&mut value, rename) {
         *item = serde_json::from_value(value).map_err(|e| bad(CMD, e.to_string()))?;

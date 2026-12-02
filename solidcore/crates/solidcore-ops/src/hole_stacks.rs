@@ -32,7 +32,17 @@ pub fn hole_stacks(records: &[&Brep], o: &Options) -> crate::Result<Stacks> {
     let mut count = 0usize;
     for r in records {
         let mut bores = Vec::new();
-        for b in k::bores(&kernel_record(r)).map_err(crate::error::status)? {
+        // A shell's `forward` is about each face's NURBS form, and a mirrored body's form runs
+        // against its label: turn it to the label's, as `machinability::analyse` does. A face
+        // whose form does not evaluate has no known side and gives no bore.
+        let mut record = kernel_record(r);
+        for (face, source) in record.faces.iter_mut().zip(&r.faces) {
+            face.forward = match (face.forward, crate::label::form_turns(source)) {
+                (Some(forward), Some(turns)) => Some(forward != turns),
+                _ => None,
+            };
+        }
+        for b in k::bores(&record).map_err(crate::error::status)? {
             if !o.slots && b.slot.is_some() {
                 continue;
             }

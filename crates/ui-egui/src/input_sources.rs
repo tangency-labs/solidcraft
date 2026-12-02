@@ -212,6 +212,11 @@ impl PointerFrame {
         let room = if event.phase == Phase::Move { MAX_EVENTS } else { MAX_EVENTS + MAX_STATE_EVENTS };
         if self.events.len() >= room {
             self.dropped = self.dropped.saturating_add(1);
+            // A contact's end that doesn't fit must not leave the contact reported down: every
+            // contact is let go instead, as when the window loses the focus.
+            if matches!(event.phase, Phase::Up | Phase::Cancel) {
+                self.lost = true;
+            }
             return false;
         }
         self.events.push(event);
@@ -284,10 +289,6 @@ impl Pointers {
         let mut taps = PlatformTaps::default();
         let mut pen_lift = None;
         let mut pen_seen = false;
-        if frame.lost {
-            self.contacts.clear();
-            self.pen_contact = None;
-        }
         for e in &frame.events {
             let pos = e.sample.pos;
             if e.phase != Phase::Leave {
@@ -303,24 +304,30 @@ impl Pointers {
                         self.pen_contact = Some(e.id);
                         taps.pen_press = Some(pos);
                     }
-                    let first_press = !self.contacts.iter().any(|c| c.id == e.id && c.source == e.source);
+                    let first_press = !self.contacts.iter().any(|c| same(c, e));
                     if first_press && self.contacts.len() < MAX_CONTACTS {
                         self.contacts.push(Contact { source: e.source, id: e.id, start: pos, last: e.sample, on_canvas: e.on_canvas });
                     }
                 }
                 Phase::Move => {
-                    if let Some(c) = self.contacts.iter_mut().find(|c| c.id == e.id && c.source == e.source) {
+                    if let Some(c) = self.contacts.iter_mut().find(|c| same(c, e)) {
                         c.last = e.sample;
+                    }
+                    // The tip lifted while a barrel button stays held: browsers report a change
+                    // within a chord as a move.
+                    if e.is_pen() && self.pen_contact == Some(e.id) && e.buttons & 1 == 0 {
+                        self.pen_contact = None;
+                        pen_lift = Some(pos);
                     }
                 }
                 Phase::Up => {
-                    if e.source == Source::Pen && e.button == Some(0) && self.pen_contact == Some(e.id) {
+                    if e.is_pen() && self.pen_contact == Some(e.id) && (e.button == Some(0) || e.buttons & 1 == 0) {
                         self.pen_contact = None;
                         pen_lift = Some(pos);
                     }
                     // A mouse or pen lets go of one button of several: the contact stays while any is held.
                     if e.buttons == 0 || e.source == Source::Touch {
-                        self.contacts.retain(|c| !(c.id == e.id && c.source == e.source));
+                        self.contacts.retain(|c| !same(c, e));
                     }
                 }
                 Phase::Cancel => {
@@ -328,14 +335,19 @@ impl Pointers {
                         self.pen_contact = None;
                         pen_lift = None;
                     }
-                    self.contacts.retain(|c| !(c.id == e.id && c.source == e.source));
+                    self.contacts.retain(|c| !same(c, e));
                 }
                 Phase::Enter | Phase::Leave => {}
             }
         }
+        // After the events, so a press heard before the loss can't bring its contact back.
         if frame.lost {
+            self.contacts.clear();
+            self.pen_contact = None;
             pen_lift = None;
+            pen_seen = false;
             taps.pen_press = None;
+            taps.lost = true;
         }
         taps.pen_release = pen_lift.and_then(|at| matched_release(at, events));
         taps.pen_down = self.pen_contact.is_some() || pen_seen;
@@ -343,6 +355,13 @@ impl Pointers {
         self.frame = frame;
         taps
     }
+}
+
+/// Whether a contact and an event are the same pointer: the same id from the same kind of device
+/// (a pen's tip and its eraser button are one pen).
+fn same(c: &Contact, e: &PointerEvent) -> bool {
+    let kind = |s: Source| if matches!(s, Source::Eraser) { Source::Pen } else { s };
+    c.id == e.id && kind(c.source) == kind(e.source)
 }
 
 /// The frame's last primary release when it is near the pen's lift at `at`: that release is the
@@ -436,6 +455,9 @@ mod tests {
             f.push(PointerEvent::new(Source::Touch, 3, Phase::Down, P, 0.0));
         }
         assert_eq!(f.events.len(), MAX_EVENTS + MAX_STATE_EVENTS);
+        assert!(!f.lost);
+        f.push(PointerEvent::new(Source::Touch, 3, Phase::Up, P, 0.0));
+        assert!(f.lost, "an end that doesn't fit lets every contact go, so none stays down");
         for i in 0..100 {
             f.note_touch_source(egui::TouchId(i), Source::Pen);
         }
@@ -483,7 +505,29 @@ mod tests {
         assert!(!p.pen_down());
         p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
         let taps = p.begin_frame(PointerFrame { lost: true, ..Default::default() }, &[release(P)]);
-        assert!(!taps.pen_down && taps.pen_release.is_none());
+        assert!(!taps.pen_down && taps.pen_release.is_none() && taps.lost);
+        // A press heard just before the window lost the focus, in the same frame, is lost too.
+        let mut f = frame(vec![pen(7, Phase::Down, P, 1, true)]);
+        f.lost = true;
+        let taps = p.begin_frame(f, &[]);
+        assert!(!taps.pen_down && !p.pen_down() && p.contacts().is_empty());
+    }
+
+    /// Tip down, barrel button pressed, tip lifted, barrel let go: the browser reports the two
+    /// changes in the chord as moves. The tip's lift still ends the pen's contact.
+    #[test]
+    fn a_tip_lifted_within_a_chord_ends_the_contact() {
+        let mut p = Pointers::default();
+        p.begin_frame(frame(vec![pen(7, Phase::Down, P, 1, true)]), &[]);
+        let chord = PointerEvent { buttons: 3, ..PointerEvent::new(Source::Pen, 7, Phase::Move, P, 0.0) };
+        p.begin_frame(frame(vec![chord]), &[]);
+        assert!(p.pen_down());
+        let lifted = PointerEvent { buttons: 2, ..PointerEvent::new(Source::Pen, 7, Phase::Move, P, 0.0) };
+        let taps = p.begin_frame(frame(vec![lifted]), &[release(P)]);
+        assert!(!taps.pen_down && taps.pen_release == Some(P));
+        let up = PointerEvent { buttons: 0, button: Some(2), ..PointerEvent::new(Source::Pen, 7, Phase::Up, P, 0.0) };
+        p.begin_frame(frame(vec![up]), &[]);
+        assert!(!p.pen_down() && p.contacts().is_empty());
     }
 
     /// A finger down on the canvas is reported once; stylus touches the platform named come

@@ -354,10 +354,10 @@ fn a_face_named_by_its_index_never_qualifies_an_exact_piece() {
     assert!(!names.verified(0) && !names.verified(1));
 }
 
-/// A modelled thread in a hole wider than its minor diameter narrows the bore with a tool whose
-/// faces have no roles. Its end is flush with the part's top face and merges into it: the top
-/// face keeps its exact name (a sketch can attach to it and follows a taller part), and a face
-/// made only of such a tool's faces still has none (#20594).
+/// A modelled thread in a hole wider than its minor diameter narrows the bore to it first, with the
+/// kernel's face move, which carries the part's top face on in to the new bore: the top face keeps its
+/// exact name (a sketch can attach to it and follows a taller part), and a face made only of an
+/// unnamed tool's faces still has none (#20594).
 #[test]
 fn a_top_face_keeps_its_exact_name_after_a_thread_narrows_the_hole() {
     let doc_of = |height: f64| {

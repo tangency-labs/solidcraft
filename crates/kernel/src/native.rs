@@ -119,7 +119,10 @@ fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Result<B
     if kernel == crate::loopback::NAME {
         return crate::loopback::restore(stored);
     }
-    let _ = stored;
+    // A kernel the composition root registered reads back what it stored.
+    if let Some(held) = crate::route::held_kernel::run("restore a stored body", |k| if k.backend().0 == kernel { k.restore(stored) } else { None }) {
+        return Ok(Body::held(held));
+    }
     Err(invalid(format!("a body of the kernel `{kernel}`, which this build does not have")))
 }
 
@@ -146,7 +149,9 @@ fn check_held_metadata(saved: &solidcore_record::brep::envelope::Metadata, faces
 }
 
 /// The schema 4 record of a solid body, in canonical order with its pcurves: the body itself.
-/// Mesh bodies have none.
+/// Mesh bodies have none. A body another kernel holds makes its record (counted where this is
+/// asked from).
+#[track_caller]
 pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
     let _span = solidcraft_profile::span("kernel", "brep_record");
     if body.mesh.is_some() {

@@ -4,7 +4,7 @@
 //! assemblies and solidcore bodies. Written from the public ISO 10303-21 and -42 specifications.
 //! [`topology`] reads solids (vertices to shells) into the kernel-neutral B-rep, schema 4, and
 //! [`units`] the units of a representation context. [`validation`] reads the volume, area and
-//! centre a file states for its parts, for an importer to check against the bodies it built.
+//! centre a file states for its parts and checks them against the bodies an importer built.
 //! Nothing here names an application: a file's header says what its caller gives.
 //!
 //! Origin: SolidCraft's `crates/step` (MIT OR Apache-2.0), moved here with its history (RFC 0003,

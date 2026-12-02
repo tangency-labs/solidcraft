@@ -172,17 +172,16 @@ pub(super) fn outline_centre(body: &solidcraft_kernel::Body, face: usize, centro
         return None;
     }
     let plane = Plane::from_normal(centroid, n)?;
-    let rec = body.record();
-    let f = rec.faces.get(face)?;
-    if f.loops.len() < 2 {
+    // A face's edge loops: one with no hole has one, whatever loops of one vertex it has.
+    let face_loops = body.topology().face_edge_loops(face)?;
+    if face_loops.len() < 2 {
         return None;
     }
     let mut loops: Vec<Ring<Vec2>> = Vec::new();
-    for lp in &f.loops {
-        let solidcore_record::brep::Loop::Edges { edges } = lp else { continue };
+    for edges in &face_loops {
         let mut ring = Vec::new();
-        for u in edges {
-            let edge = rec.edges.get(u.edge as usize)?;
+        for &(e, forward) in edges {
+            let edge = body.edge_exact(e as usize)?;
             let eval = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).ok()?;
             let [t0, t1] = edge.interval;
             let n_samples = match &eval {
@@ -191,7 +190,7 @@ pub(super) fn outline_centre(body: &solidcraft_kernel::Body, face: usize, centro
             };
             for k in 0..n_samples {
                 let frac = k as f64 / n_samples as f64;
-                let t = if u.forward { t0 + (t1 - t0) * frac } else { t1 - (t1 - t0) * frac };
+                let t = if forward { t0 + (t1 - t0) * frac } else { t1 - (t1 - t0) * frac };
                 let p = eval.point(t)?;
                 ring.push(plane.to_local(p));
             }

@@ -66,6 +66,8 @@ pub struct PlatformTaps {
     /// Touches the platform names a stylus's since the last frame. Safari sends touch events for
     /// an Apple Pencil as well as pen pointer events, and eframe hands them on as egui touches.
     pub stylus: Vec<egui::TouchId>,
+    /// Every contact was lost (the window lost the focus): none of them will be heard lifted.
+    pub lost: bool,
 }
 
 /// One finger on the screen.
@@ -95,9 +97,10 @@ pub(crate) struct Fingers {
     pub(crate) double_tap: Option<Pos2>,
     /// Touches that are a pen's, not a finger's: they are left out of the frame.
     pens: Vec<egui::TouchId>,
-    /// Palms: a single touch that landed while the pen tip was down. It neither clicks nor moves
-    /// the view until it lifts ([`filter`]).
-    palms: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2)>,
+    /// Palms: a single touch that landed while the pen tip was down, with where it is and
+    /// whether it landed in the open view. It neither clicks nor moves the view until it lifts
+    /// ([`filter`]).
+    palms: Vec<(egui::TouchDeviceId, egui::TouchId, Pos2, bool)>,
     /// Touches that landed while the pen was down but with another finger: a gesture, not a palm.
     promoted: Vec<egui::TouchId>,
     /// This frame's touches that are palms, for navigation to leave alone.
@@ -133,6 +136,11 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
     app.viewport.fingers.ignore_now.clear();
     app.viewport.fingers.promote_now.clear();
+    if taps.lost {
+        // Their lifts won't come: no palm may stay to be joined by a later touch.
+        app.viewport.fingers.palms.clear();
+        app.viewport.fingers.promoted.clear();
+    }
     if let Some(p) = finger_down
         && in_view(app, ctx, p)
     {
@@ -265,7 +273,7 @@ fn palm(
     in_view: bool,
     now: f64,
 ) -> bool {
-    if let Some(i) = fingers.palms.iter().position(|(d, t, _)| *d == device && *t == id) {
+    if let Some(i) = fingers.palms.iter().position(|(d, t, _, _)| *d == device && *t == id) {
         match phase {
             TouchPhase::Move => {
                 if let Some(palm) = fingers.palms.get_mut(i)
@@ -290,7 +298,7 @@ fn palm(
     }
     if fingers.palms.is_empty() {
         if pos.is_finite() && fingers.palms.len() < MAX_CONTACTS {
-            fingers.palms.push((device, id, pos));
+            fingers.palms.push((device, id, pos, in_view));
         }
         if in_view {
             if !fingers.holding {
@@ -301,10 +309,14 @@ fn palm(
         fingers.ignore_now.push((device, id));
         return true;
     }
-    // A second touch while the palm is down: both are fingers of one gesture.
-    for (d, t, at) in std::mem::take(&mut fingers.palms) {
+    // A second touch while the palm is down: both are fingers of one gesture. A palm that
+    // landed off the view (on a panel) can't take the view by joining one: navigation never
+    // hears of it, as of any touch that starts there.
+    for (d, t, at, landed_in_view) in std::mem::take(&mut fingers.palms) {
         fingers.ignore_now.retain(|(id_d, id_t)| !(*id_d == d && *id_t == t));
-        fingers.promote_now.push((d, t, at));
+        if landed_in_view {
+            fingers.promote_now.push((d, t, at));
+        }
         if fingers.promoted.len() < MAX_CONTACTS {
             fingers.promoted.push(t);
         }
