@@ -3869,10 +3869,12 @@ fn export_to(
         )?;
         bytes
     };
-    write_export_reply(path, format, &bytes, warnings)
+    write_export_reply(path, format, &bytes, warnings, proof_notes)
 }
 
-fn write_export_reply(path: &str, format: Format, bytes: &[u8], warnings: Vec<String>) -> Result<Value> {
+/// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
+/// ([`prove_for_export`]), reported after what the exporter skipped.
+fn write_export_reply(path: &str, format: Format, bytes: &[u8], mut warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
     solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
@@ -4159,8 +4161,9 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
             }
             let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+            let proof_notes = prove_for_export(s, &bodies)?;
             let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
-            return write_export_reply(path, Format::Step, &bytes, warnings);
+            return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes);
         }
     }
     export_to(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true)
