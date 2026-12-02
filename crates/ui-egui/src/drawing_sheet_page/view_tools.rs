@@ -18,6 +18,8 @@ use crate::{SolveApp, drawing_workspace};
 #[derive(Default)]
 pub(super) struct State {
     drag: Option<Drag>,
+    /// A selected detail's region being reshaped on its parent.
+    region: Option<super::detail_region::Drag>,
     /// The box round a dimension's text on paper, as of a revision: looked up once while the
     /// pointer stays over that dimension with the Dimension tool in hand ([`over_text`]).
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
@@ -44,7 +46,7 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
     Some((view_at(objects, pointer, at)?, pointer))
 }
 
-pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject]) -> bool {
+pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen, drawing: &Drawing, objects: &[SheetObject]) -> bool {
     // With the Dimension tool in hand a placed dimension or note still drags, as in a sketch; a
     // view does not.
     let tool = drawing_workspace::placing_dimension(app);
@@ -52,6 +54,8 @@ pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen,
         && !drawing_workspace::placing_view(app)
         && !drawing_workspace::placing_note(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
+            || (!tool && app.drawing_workspace.page.view_tools.region.is_some())
+            || (!tool && super::detail_region::owns(app, response, at, drawing, objects))
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
                 && ((!tool && (origin(app, response, at, objects).is_some() || selected_origin(app, response, at, objects).is_some()))
@@ -137,7 +141,9 @@ fn text_centre(app: &mut SolveApp, id: u64) -> Option<Vec2> {
 
 /// Cancel a view's drag; the selection stays (Escape clears it next).
 pub(super) fn clear(app: &mut SolveApp) -> bool {
-    app.drawing_workspace.page.view_tools.drag.take().is_some()
+    let tools = &mut app.drawing_workspace.page.view_tools;
+    let region = tools.region.take().is_some();
+    tools.drag.take().is_some() || region
 }
 
 /// The objects of drawing `drawing` selected now.
@@ -170,7 +176,7 @@ pub(super) fn box_select(
     canvas: Rect,
     free: bool,
 ) {
-    if !free || app.drawing_workspace.page.view_tools.drag.is_some() {
+    if !free || app.drawing_workspace.page.view_tools.drag.is_some() || app.drawing_workspace.page.view_tools.region.is_some() {
         app.viewport.boxsel = None;
         return;
     }
@@ -232,6 +238,7 @@ impl Canvas<'_> {
     pub(super) fn show(self, app: &mut SolveApp, ui: &mut egui::Ui, placing: bool) {
         if !self.interactive {
             app.drawing_workspace.page.view_tools.drag = None;
+            app.drawing_workspace.page.view_tools.region = None;
             return;
         }
         let mut state = std::mem::take(&mut app.drawing_workspace.page.view_tools);
@@ -243,12 +250,21 @@ impl Canvas<'_> {
         let navigating = matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom));
         if navigating {
             state.drag = None;
+            state.region = None;
             if dragging_dimension() {
                 crate::dim_view::drag_end();
             }
         }
         if placing && !tool {
             state.drag = None;
+            state.region = None;
+        } else if !navigating
+            && !tool
+            && self.response.drag_started_by(PointerButton::Primary)
+            && let Some(region) = super::detail_region::start(app, self.response, self.at, self.drawing, self.objects)
+        {
+            // A drag on the selected detail's region reshapes it, before the parent under it moves.
+            state.region = Some(region);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -297,6 +313,13 @@ impl Canvas<'_> {
             crate::viewport::select(app, hit.map(|hit| pick(self.drawing.id, hit.object)), add, toggle);
         }
 
+        if let Some(region) = state.region {
+            state.region = super::detail_region::drag(app, ui, self.response, self.at, region);
+        }
+        if !tool {
+            let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
+            super::detail_region::paint(app, ui, self.painter, self.at, self.drawing, self.objects, state.region, hover);
+        }
         if dragging_dimension() {
             if let Some(pointer) = self.response.interact_pointer_pos()
                 && (self.response.dragged_by(PointerButton::Primary) || self.response.drag_stopped())

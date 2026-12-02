@@ -19,9 +19,9 @@ const GRAB_PX: f32 = 8.0;
 const MIN_SIDE: f64 = 1.0;
 
 /// A handle: which side it moves in x and y (-1 the low side, 1 the high side, 0 neither).
-type Side = (i8, i8);
+pub(crate) type Side = (i8, i8);
 
-const HANDLES: [Side; 8] = [(-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)];
+pub(crate) const HANDLES: [Side; 8] = [(-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)];
 
 #[derive(Clone, Debug)]
 struct Drag {
@@ -64,7 +64,7 @@ fn target(app: &SolveApp) -> Option<(u64, String, Plane)> {
     solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|(_, n, _)| n == name)
 }
 
-fn handle_at(e: [f64; 4], (sx, sy): Side) -> Vec2 {
+pub(crate) fn handle_at(e: [f64; 4], (sx, sy): Side) -> Vec2 {
     let pick = |s: i8, lo: f64, hi: f64| match s {
         -1 => lo,
         1 => hi,
@@ -114,7 +114,7 @@ pub(crate) fn dragging() -> bool {
 }
 
 /// `e` with `side`'s sides brought to `to`, at least [`MIN_SIDE`]; `symmetric` keeps the middle.
-fn follow(e: [f64; 4], (sx, sy): Side, to: Vec2, symmetric: bool) -> [f64; 4] {
+pub(crate) fn follow(e: [f64; 4], (sx, sy): Side, to: Vec2, symmetric: bool) -> [f64; 4] {
     let mut out = e;
     let mut axis = |s: i8, lo: usize, hi: usize, v: f64| {
         let mid = (e[lo] + e[hi]) * 0.5;

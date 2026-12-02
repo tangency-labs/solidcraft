@@ -594,6 +594,19 @@ pub enum DetailBoundary {
 }
 
 impl DetailBoundary {
+    /// The other shape with the same centre and size: a circle of radius r becomes the square of
+    /// side 2r, and a rectangle the circle of radius half its longer side, so a square switches back
+    /// and forth exactly.
+    pub fn switched(self) -> DetailBoundary {
+        match self {
+            DetailBoundary::Circle { centre: [x, y], radius: r } => DetailBoundary::Rectangle { min: [x - r, y - r], max: [x + r, y + r] },
+            DetailBoundary::Rectangle { min, max } => DetailBoundary::Circle {
+                centre: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
+                radius: (max[0] - min[0]).abs().max((max[1] - min[1]).abs()) * 0.5,
+            },
+        }
+    }
+
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
         let made = match *self {
