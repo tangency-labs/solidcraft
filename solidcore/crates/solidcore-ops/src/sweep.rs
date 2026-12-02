@@ -1777,7 +1777,7 @@ pub enum LoftPointRefusal {
 impl LoftPointRefusal {
     /// The refusal the kernel's error `e` is, if it is one.
     fn of(e: &SolidError) -> Option<Self> {
-        use solidcore::error::sweep::SweepFailure as F;
+        use solidcore::error::sweep::SweepFailure;
         use solidcore::error::Reason;
         let SolidError::Failed(f) = e else {
             return None;
@@ -1786,11 +1786,13 @@ impl LoftPointRefusal {
             return None;
         };
         Some(match *failure {
-            F::LoftConnectorOffSection { connector, section } => {
+            SweepFailure::LoftConnectorOffSection { connector, section } => {
                 Self::ConnectorOffSection { connector, section }
             }
-            F::LoftRailOffSection { rail, section } => Self::RailOffSection { rail, section },
-            F::LoftConnectorsCoincide {
+            SweepFailure::LoftRailOffSection { rail, section } => {
+                Self::RailOffSection { rail, section }
+            }
+            SweepFailure::LoftConnectorsCoincide {
                 first,
                 second,
                 section,
@@ -1799,7 +1801,7 @@ impl LoftPointRefusal {
                 second,
                 section,
             },
-            F::LoftConnectorsCross {
+            SweepFailure::LoftConnectorsCross {
                 first,
                 second,
                 section,
@@ -1808,7 +1810,7 @@ impl LoftPointRefusal {
                 second,
                 section,
             },
-            F::LoftConnectorCrossesRail {
+            SweepFailure::LoftConnectorCrossesRail {
                 connector,
                 rail,
                 section,
@@ -1817,7 +1819,7 @@ impl LoftPointRefusal {
                 rail,
                 section,
             },
-            F::LoftRailsCross {
+            SweepFailure::LoftRailsCross {
                 first,
                 second,
                 section,
@@ -1826,7 +1828,7 @@ impl LoftPointRefusal {
                 second,
                 section,
             },
-            F::LoftConnectorsTooLarge {
+            SweepFailure::LoftConnectorsTooLarge {
                 first,
                 second,
                 most,
@@ -2177,7 +2179,7 @@ fn leave_ends(leaves: [LoftLeave; 2]) -> [SkinEnd; 2] {
 
 /// The kernel's refusal of a loft's leaves as ops' error, in its words: which end, and why.
 fn leave_refused(e: &SolidError) -> Option<Error> {
-    use solidcore::error::sweep::SweepFailure as F;
+    use solidcore::error::sweep::SweepFailure;
     use solidcore::error::Reason;
     let SolidError::Failed(f) = e else {
         return None;
@@ -2186,44 +2188,44 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         return None;
     };
     let reason = match *failure {
-        F::LoftEndStrength { end: 0, .. } => {
+        SweepFailure::LoftEndStrength { end: 0, .. } => {
             "the first section's strength is not a number above 0 and below 3"
         }
-        F::LoftEndStrength { .. } => {
+        SweepFailure::LoftEndStrength { .. } => {
             "the last section's strength is not a number above 0 and below 3"
         }
-        F::LoftEndAngle { end: 0, .. } => {
+        SweepFailure::LoftEndAngle { end: 0, .. } => {
             "the first section's angle is not a number within 85 degrees either way"
         }
-        F::LoftEndAngle { .. } => {
+        SweepFailure::LoftEndAngle { .. } => {
             "the last section's angle is not a number within 85 degrees either way"
         }
-        F::LoftEndAngleOffPlane { end: 0 } => {
+        SweepFailure::LoftEndAngleOffPlane { end: 0 } => {
             "an angle at the first section needs a section that lies in a plane"
         }
-        F::LoftEndAngleOffPlane { .. } => {
+        SweepFailure::LoftEndAngleOffPlane { .. } => {
             "an angle at the last section needs a section that lies in a plane"
         }
-        F::LoftEndTurnedFlat { end: 0 } => {
+        SweepFailure::LoftEndTurnedFlat { end: 0 } => {
             "the first section's angle turns the loft into the section's plane"
         }
-        F::LoftEndTurnedFlat { .. } => {
+        SweepFailure::LoftEndTurnedFlat { .. } => {
             "the last section's angle turns the loft into the section's plane"
         }
-        F::LoftEndFolds {
+        SweepFailure::LoftEndFolds {
             first: true,
             last: true,
         } => {
             "the loft's walls may fold with the angle and strength at both ends: lower the strength or the angle"
         }
-        F::LoftEndFolds { first: true, .. } => {
+        SweepFailure::LoftEndFolds { first: true, .. } => {
             "the loft's walls may fold with the angle and strength at the first section: lower the strength or the angle"
         }
-        F::LoftEndAngleWithHoles { .. } => "an angle at a loft end whose sections have holes",
-        F::LoftEndDegree { .. } => {
+        SweepFailure::LoftEndAngleWithHoles { .. } => "an angle at a loft end whose sections have holes",
+        SweepFailure::LoftEndDegree { .. } => {
             "an angle or strength at a loft end needs the cubic loft across its sections"
         }
-        F::LoftEndFolds { .. } => {
+        SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
         _ => return None,

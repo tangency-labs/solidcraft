@@ -16,7 +16,7 @@
     "ui.loft_start_strength": "Start strength",
     "ui.loft_strength_out_of_range": "The strength must be a number from {min} to {max}.",
     "ui.loft_strength_readout": "Strength {value}",
-    "ui.loft_strength_tip": "Strength: how far the loft keeps the direction it leaves this section in before it turns towards the next. Drag to change it. Right-click to reset."
+    "ui.loft_strength_tip": "Strength: how far the loft keeps the direction it leaves this section in before it turns toward the next. Drag to change it. Right-click to reset."
   },
   "ar": {
     "cmd.solid.loft.handles": "مقابض التشكيل الانتقالي",
