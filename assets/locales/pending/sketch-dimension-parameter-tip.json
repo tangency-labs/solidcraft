@@ -4,5 +4,20 @@
   },
   "de": {
     "ui.sketch_dimension_parameter_tip": "Parameter {name} = {expr}"
+  },
+  "ar": {
+    "ui.sketch_dimension_parameter_tip": "المعامل {name} = {expr}"
+  },
+  "he": {
+    "ui.sketch_dimension_parameter_tip": "פרמטר {name} = {expr}"
+  },
+  "ja": {
+    "ui.sketch_dimension_parameter_tip": "パラメータ {name} = {expr}"
+  },
+  "vi": {
+    "ui.sketch_dimension_parameter_tip": "Tham số {name} = {expr}"
+  },
+  "zh": {
+    "ui.sketch_dimension_parameter_tip": "参数 {name} = {expr}"
   }
 }
