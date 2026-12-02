@@ -2557,15 +2557,17 @@ pub(crate) fn cover_moved_trims(
 }
 
 /// Not upstream (#22467): the most pieces [`cover_moved_edge`]'s pre-move bound bisects a trim
-/// into while its evaluated endpoints stay within its cutoff ([`pre_move_cutoff`]) (as `KEEP_COVERED_PIECES` in
-/// `topology::face::p2`): enough to close smooth arcs in one halving of the 32 first pieces
+/// into while its evaluated endpoints stay within its cutoff (`covered`, or the step
+/// [`pre_move_cutoff`] gives; as `KEEP_COVERED_PIECES` in `topology::face::p2`): enough to close smooth arcs in one halving of the 32 first pieces
 /// (`32 + 64 = 96 <= 128`) while stopping trims running into a collapsed pole from bisecting
 /// to `MAX_PIECES`. Once any endpoint exceeds the cutoff, the bisection lifts the cap to
 /// `MAX_PIECES` and proves the full bound.
 const MOVE_COVER_PIECES: usize = 128;
 
 /// Not upstream (solidcore#3513): the steps of [`pre_move_cutoff`]'s ladder, in
-/// [`TRIM_BOUND_FLOOR`]s of `T` below `T` (the last one about half of `T`).
+/// [`TRIM_BOUND_FLOOR`]s of `T` below `T`. The last is about half of `T`: a move whose rounding
+/// takes more than half of the tolerance (far from the origin) is asked at its own `covered`,
+/// as every move was before.
 const PRE_MOVE_CUTOFF_STEPS: [f64; 10] =
     [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0];
 
@@ -2580,11 +2582,14 @@ const PRE_MOVE_CUTOFF_STEPS: [f64; 10] =
 /// the cutoff bit for bit) answered it for no other move, so each instance of an assembly placed
 /// by its own move proved every trim of its body again. A step depends on `tol` alone: moves
 /// whose `covered` falls between the same two steps ask the same question, and the memo answers
-/// it after the first. A bound within the step is within `covered`; one above it is proved on
-/// toward the floor and compared with `covered` by the caller, as before. A trim the piece cap
-/// stopped with its evaluated ends between the step and `covered`, which was let pass unproved,
-/// is now proved in full once. The step leaves at most twice the margin below `T` that `covered`
-/// leaves. It needs no enclosure: it is only compared with `covered`, exactly.
+/// it after the first. A bound within the step is within `covered`. The caller asks any answer
+/// but a bound within `covered` or a capped bisection again at `covered`. A capped bisection is
+/// taken from the step as the cap is taken at `covered`: every end it evaluated is within the
+/// step, so within `covered`, and the trim is let pass unproved, as one capped at `covered` is.
+/// (Asked at `covered`, such a trim may instead close within the cap above `covered`.) The
+/// step's margin below `T` is at most twice the one `covered` leaves, or one
+/// [`TRIM_BOUND_FLOOR`] of `T` where that is smaller. The step needs no enclosure: it is only
+/// compared with `covered`, exactly.
 fn pre_move_cutoff(tol: f64, covered: f64) -> Option<f64> {
     PRE_MOVE_CUTOFF_STEPS
         .iter()
@@ -2680,22 +2685,33 @@ fn cover_moved_edge(
             // paths so `b0`'s exact value matches upstream.)
             let can_fast_cover = covered > bound_floor;
             let budget = can_fast_cover.then_some(MOVE_COVER_PIECES);
-            // (solidcore#3513: asked at a step of `T` at most `covered`, not at `covered`, so
-            // later copies moved by other moves read it back from the memo of trim bounds)
-            let enough = match pre_move_cutoff(tol, covered) {
-                Some(step) if can_fast_cover && step > bound_floor => step,
-                _ => covered.max(bound_floor),
+            let ask = |enough: f64| {
+                moved.bound_before(
+                    k,
+                    &t.surface,
+                    &edge.curve,
+                    &t.trim,
+                    bound_floor,
+                    [enough, tol],
+                    budget,
+                    can_fast_cover,
+                )
             };
-            let b0 = match moved.bound_before(
-                k,
-                &t.surface,
-                &edge.curve,
-                &t.trim,
-                bound_floor,
-                [enough, tol],
-                budget,
-                can_fast_cover,
-            )? {
+            // (solidcore#3513: asked first at a step of `T` at most `covered`, so later copies
+            // moved by other moves read it back from the memo of trim bounds. Only a bound
+            // within `covered` or a capped bisection is taken from the step; any other answer
+            // is asked again at `covered`, so it is the one asking at `covered` gives.)
+            let step = pre_move_cutoff(tol, covered).filter(|_| can_fast_cover);
+            let mut outcome = ask(step.unwrap_or(covered.max(bound_floor)))?;
+            let settled = |o: TrimBoundOutcome| match o {
+                TrimBoundOutcome::Proved(b0) => b0 <= covered,
+                TrimBoundOutcome::BudgetStopped => true,
+                TrimBoundOutcome::ExceedsOver | TrimBoundOutcome::Unproved => false,
+            };
+            if step.is_some() && !settled(outcome) {
+                outcome = ask(covered.max(bound_floor))?;
+            }
+            let b0 = match outcome {
                 TrimBoundOutcome::Proved(b0) if b0.is_finite() => b0,
                 TrimBoundOutcome::BudgetStopped
                 | TrimBoundOutcome::ExceedsOver
@@ -5081,10 +5097,11 @@ mod tests {
     /// tangency-labs/solidcore#3513: copies of one body placed each by its own rigid move (an
     /// assembly's instances) prove the distance of their trims before the move once. The
     /// trims before the move are the same data bit for bit in every copy; only the move's
-    /// rounding (`room`) and `‖A‖` differ, and for a move that rounds by less than the
-    /// bisection's own resolution ([`TRIM_BOUND_FLOOR`] of `T`) the proof asked before it is
-    /// the same, so the second copy's move reads it back and bisects no piece. Its tolerances
-    /// are those the same move gives with no memo at all.
+    /// rounding (`room`) and `‖A‖` differ. Both moves here round by far less than a
+    /// [`TRIM_BOUND_FLOOR`] of `T`, so the proof before the move is asked at the same cutoff,
+    /// and the second copy's move reads it back and bisects no piece. The answer read back
+    /// from the first move leaves the second copy the tolerances its own move gives on a
+    /// kernel with no memo at all.
     #[test]
     fn rigid_moves_of_copies_prove_the_trims_before_the_move_once() {
         let centre = Point3::new(1.5, -2.25, 3.125);
@@ -5136,7 +5153,8 @@ mod tests {
 
     /// tangency-labs/solidcore#3513: the cutoff the bound before a move is asked at is never
     /// above the distance the move leaves covered, is the same for moves whose rounding leaves
-    /// nearly the same distance, and leaves at most twice its margin below the tolerance.
+    /// nearly the same distance, and leaves at most twice its margin below the tolerance (one
+    /// [`TRIM_BOUND_FLOOR`] of it where that margin is smaller).
     #[test]
     fn the_cutoff_before_a_move_is_a_step_of_the_tolerance_within_covered() {
         let tol = 6.931683163198159e-3;
