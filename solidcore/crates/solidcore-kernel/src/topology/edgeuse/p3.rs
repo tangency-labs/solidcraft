@@ -679,7 +679,7 @@ fn fit_gap_surface_key(mut d: Digest, b: &Brep, f: FaceId) -> Result<Option<Cont
 ///
 /// [`SolidError::NotFound`] for a dangling id; the unported, cancelled and
 /// preparation errors of [`crate::topology::edgeuse::p1::calc_max_edge_face_gap`].
-pub(crate) fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
     use crate::topology::edgeuse::p1 as eu1;
     let mut edge_tol = b.edge(e)?.tolerance;
     // (a tolerance a read raised to cover a kept trim's distance, held still, fits as the

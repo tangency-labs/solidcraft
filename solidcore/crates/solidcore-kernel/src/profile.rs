@@ -64,6 +64,7 @@ macro_rules! profile_scope {
 /// Adds `$n` to the profiler counter `$counter` (a [`Counter`] variant name) of the kernel
 /// `$k`. Expands to nothing without the `profile` feature.
 #[cfg(feature = "profile")]
+#[macro_export]
 macro_rules! profile_count {
     ($k:expr, $counter:ident, $n:expr) => {
         $crate::profile::Profiler::count(&$k.profiler, $crate::profile::Counter::$counter, $n)
@@ -72,12 +73,13 @@ macro_rules! profile_count {
 
 /// Adds to a profiler counter (expands to nothing: the `profile` feature is off).
 #[cfg(not(feature = "profile"))]
+#[macro_export]
 macro_rules! profile_count {
     ($k:expr, $counter:ident, $n:expr) => {};
 }
 
+pub use crate::profile_count;
 pub use crate::profile_scope;
-pub(crate) use profile_count;
 
 #[cfg(feature = "profile")]
 mod enabled {

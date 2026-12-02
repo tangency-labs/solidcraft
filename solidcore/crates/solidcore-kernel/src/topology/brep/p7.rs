@@ -195,7 +195,7 @@ fn owned_surface(transfer: &p6::FaceSurfaceTransfer) -> Result<&Surface> {
 /// How many zone tolerances a gap between a loop's curves may be for
 /// [`make_face_with_curves`] to close it (growing the search to reach the vertex); a wider
 /// gap is refused, "loop gap larger than tolerance".
-pub(crate) const LOOP_GAP_ZONES: f64 = 100.0;
+pub const LOOP_GAP_ZONES: f64 = 100.0;
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -706,7 +706,7 @@ fn mid_edge(ivl: &CurveInterval<IntersectObject>) -> Result<EdgeId> {
 // ---- owning-list edits ----------------------------------------------------------------------
 
 /// `SmEdge::Remove(eu)`: unlinks the edge use from the edge.
-pub(crate) fn edge_remove(b: &mut Brep, e: EdgeId, eu: EdgeuseId) -> Result<()> {
+pub fn edge_remove(b: &mut Brep, e: EdgeId, eu: EdgeuseId) -> Result<()> {
     let list = &mut b.edge_mut(e)?.edgeuses;
     let Some(at) = list.iter().position(|&x| x == eu) else {
         return Err(SolidError::topology(
@@ -1449,7 +1449,7 @@ pub(crate) fn make_face_with_curves_strict(
 
 /// Constructs with the original surface, retaining its location and partial outputs on error.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn make_face_with_curves_transfer(
+pub fn make_face_with_curves_transfer(
     k: &mut Kernel,
     b: &mut Brep,
     region: Option<RegionId>,
@@ -2514,7 +2514,7 @@ pub(crate) fn copy_faces_carrying(
 /// Like [`copy_faces_carrying`], but a failed `MakeFaceuse` reports its source face
 /// and original error. Errors that [`ignored`] propagates pass through unchanged.
 /// The destination may already contain boundary topology from the failed face.
-pub(crate) fn copy_faces_carrying_checked(
+pub fn copy_faces_carrying_checked(
     k: &mut Kernel,
     src: &mut Brep,
     faces: &[FaceId],

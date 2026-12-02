@@ -1620,7 +1620,7 @@ pub trait CurveOnClassifyBrep<O: ClassObject>:
 /// and unrelated topology. Keep this state alive on error, since `CalcVertexFaceGap`
 /// invalidates same-face siblings before attempting the projection.
 #[derive(Default)]
-pub(crate) struct CurveOnClassifyCache {
+pub struct CurveOnClassifyCache {
     snapshot: Option<Brep>,
 }
 
@@ -1636,7 +1636,7 @@ impl CurveOnClassifyCache {
     /// upstream keeps on the face's B-rep: the gap caches ([`Self::apply_gap_updates`]),
     /// the edge uses' UV trim curves and the edge and vertex tolerances
     /// `SetUVTrimCurve` raised to fit them.
-    pub(crate) fn apply_uv_trim_updates(self, b: &mut Brep) -> Result<()> {
+    pub fn apply_uv_trim_updates(self, b: &mut Brep) -> Result<()> {
         if let Some(snapshot) = &self.snapshot {
             for (id, eu) in snapshot.edgeuses().iter() {
                 if b.edgeuse(id)?.uv_trim_curve.is_none() {
@@ -2252,7 +2252,7 @@ pub fn curve_on_classify<O: ClassObject>(
 /// on), shared by the healer's seam directions and retained even when the
 /// classification returns an error.
 #[allow(clippy::fn_params_excessive_bools)] // upstream's SmBoolean arguments
-pub(crate) fn curve_on_classify_cached<O: ClassObject>(
+pub fn curve_on_classify_cached<O: ClassObject>(
     k: &Kernel,
     b: &Brep,
     f: FaceId,

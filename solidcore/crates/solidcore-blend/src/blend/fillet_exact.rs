@@ -110,9 +110,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{Brep, EdgeId, FaceId};
 
-pub mod class;
+pub use solidcore_kernel::blend::fillet_exact::class;
 mod past_end;
-pub mod rational;
+pub use solidcore_kernel::blend::fillet_exact::rational;
 mod spine_geom;
 
 /// Not the fork (solidcore #2652): a face's bending toward the ball at `uv`, read from its

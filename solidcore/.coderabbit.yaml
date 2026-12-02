@@ -45,7 +45,7 @@ reviews:
           results; input-dependent recursion bounded. Licence: only the upstream paths AGENTS.md
           lists; never GPL/LGPL code.
 
-    - path: "crates/solidcore-kernel/src/blend/**"
+    - path: "crates/solidcore-blend/src/**"
       instructions: |
         Fillets, chamfers, corners and setbacks: docs/generic-blend.md. They are one rolling-ball
         construction (spine, rails, section, ends, corners, fold check, overflow); a failing case

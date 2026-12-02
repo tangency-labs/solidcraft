@@ -51,7 +51,7 @@ const MOST: usize = 256;
 ///
 /// Those of the enclosure other than its refusal (`Unsupported`: a distance not proved
 /// within `tol`, or a curve kind it does not take), which is `None` here.
-pub(crate) fn proved_trim_gap(
+pub fn proved_trim_gap(
     k: &Kernel,
     surface: &Surface,
     uv: &Curve,
@@ -87,7 +87,7 @@ pub(crate) fn proved_trim_gap(
 /// # Errors
 ///
 /// Those of reading and writing the control points.
-pub(crate) fn held_in_domain(uv: &mut BSplineCurve, domain: &Extent2d) -> Result<()> {
+pub fn held_in_domain(uv: &mut BSplineCurve, domain: &Extent2d) -> Result<()> {
     let (lo, hi) = (domain.min(), domain.max());
     let (points, _) = uv.control_polygon()?;
     for (index, point) in points.into_iter().enumerate() {
@@ -112,7 +112,7 @@ pub(crate) fn held_in_domain(uv: &mut BSplineCurve, domain: &Extent2d) -> Result
 /// # Errors
 ///
 /// Those of the evaluations, the drop, the fit and the enclosure; cancellation.
-pub(crate) fn lifted_trim(
+pub fn lifted_trim(
     k: &Kernel,
     surface: &Surface,
     curve: &Curve,

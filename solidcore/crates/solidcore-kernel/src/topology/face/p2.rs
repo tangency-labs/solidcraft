@@ -1581,12 +1581,7 @@ fn internal_point<B: QueryBrep>(k: &Kernel, b: B, f: FaceId) -> Result<Point3> {
 /// # Errors
 ///
 /// As [`calculate_an_internal_point`], but for a face with no interior interval.
-pub(crate) fn interior_line_samples(
-    k: &Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    at: f64,
-) -> Result<Vec<Point3>> {
+pub fn interior_line_samples(k: &Kernel, b: &mut Brep, f: FaceId, at: f64) -> Result<Vec<Point3>> {
     interior_line_points(k, b, f, at, false)
 }
 
@@ -3367,7 +3362,7 @@ fn surface_stop(
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; those of the copy.
-pub(crate) fn edgeuse_surface_copy(b: &Brep, eu: EdgeuseId) -> Result<Option<Surface>> {
+pub fn edgeuse_surface_copy(b: &Brep, eu: EdgeuseId) -> Result<Option<Surface>> {
     let Some(f) = eu1::face(b, eu)? else {
         return Ok(None);
     };
@@ -3386,7 +3381,7 @@ pub(crate) fn edgeuse_surface_copy(b: &Brep, eu: EdgeuseId) -> Result<Option<Sur
 /// # Errors
 /// [`SolidError::InvalidInput`] for a curve that is not a B-spline or line; those of the
 /// edit.
-pub(crate) fn edit_uv_end_point(
+pub fn edit_uv_end_point(
     k: &Kernel,
     curve: &mut Curve,
     uv: Point2,

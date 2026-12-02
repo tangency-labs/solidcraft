@@ -1283,7 +1283,7 @@ impl Surface {
 
     /// The slot of this surface object's notification identity, for the context that
     /// issues it.
-    pub(crate) fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
+    pub fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
         &mut self.notify_identity
     }
 
@@ -1434,7 +1434,7 @@ impl Surface {
     }
 
     /// Keeps `corner` as the definition of this surface, a blend corner's face (#2488).
-    pub(crate) fn set_corner_definition(&mut self, corner: CornerDefinition) {
+    pub fn set_corner_definition(&mut self, corner: CornerDefinition) {
         self.definition = Some(Box::new(KeptDefinition::Corner(corner)));
     }
 
@@ -1906,7 +1906,7 @@ impl Surface {
     /// Restores an owner state copied from another surface (for a field-wise copy of an
     /// owning surface: [`Clone`] resets the owner), and passes it down the bases this
     /// surface owns.
-    pub(crate) fn restore_owner_state(&mut self, from: &Self) {
+    pub fn restore_owner_state(&mut self, from: &Self) {
         self.owner = from.owner;
         self.owner_chain_face = from.owner_chain_face;
         self.owner_zone_tol_3d = from.owner_zone_tol_3d;
@@ -5485,7 +5485,7 @@ pub fn base_global_surface_intersect(
 /// [`base_global_surface_intersect`] through the caller's face-aware cache context.
 /// `handles` name the two surfaces in their caches.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
+pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
     k: &Kernel,
     this: &Surface,
     uv_domain: &Extent2d,

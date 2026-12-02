@@ -251,7 +251,7 @@ pub struct Cone {
     pub(crate) base_radius: f64,
     /// `m_dSemiAngleDeg`: the angle from the axis to the surface, in degrees
     /// (negative when the radius shrinks along the axis).
-    pub(crate) semi_angle_deg: f64,
+    pub semi_angle_deg: f64,
     /// `m_bInsideOut`: the NURB's linear direction runs from the top to the bottom.
     pub(crate) inside_out: bool,
     /// The object is an `SmCylinder`.

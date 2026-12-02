@@ -718,7 +718,7 @@ pub struct SurfaceIntersector<'s> {
     /// `m_pEndPoint`.
     pub end_point: Option<TsectId>,
     /// `m_vCurvePoints`.
-    pub(crate) curve_points: Vec<TsectId>,
+    pub curve_points: Vec<TsectId>,
     /// `m_vStartPoints`.
     pub(crate) start_points: Vec<TsectId>,
     /// `m_vThroughPoints`.

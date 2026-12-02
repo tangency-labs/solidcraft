@@ -2004,7 +2004,7 @@ impl Brep {
 
     /// Takes the attribute store out, leaving an empty one (for an operation that
     /// renames the objects while it runs).
-    pub(crate) fn take_attributes(&mut self) -> AttributeStore {
+    pub fn take_attributes(&mut self) -> AttributeStore {
         core::mem::take(&mut self.attributes)
     }
 
@@ -2032,12 +2032,12 @@ impl Brep {
     }
 
     /// The slot of the B-rep's notification serial, for the context that issues it.
-    pub(crate) fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
+    pub fn notify_identity_slot(&mut self) -> &mut IdentitySlot {
         &mut self.notify_identity
     }
 
     /// The slot of the B-rep's notification serial, read-only.
-    pub(crate) const fn notify_identity(&self) -> &IdentitySlot {
+    pub const fn notify_identity(&self) -> &IdentitySlot {
         self.notify_identity.inner()
     }
 
@@ -2118,7 +2118,7 @@ impl Brep {
 
     /// Allocates a vertex retained by another topology object, outside the B-rep's
     /// owning vertex list.
-    pub(crate) fn add_unlinked_vertex_record(&mut self, vertex: Vertex) -> Result<VertexId> {
+    pub fn add_unlinked_vertex_record(&mut self, vertex: Vertex) -> Result<VertexId> {
         self.vertices.insert(vertex)
     }
 

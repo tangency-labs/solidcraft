@@ -1164,7 +1164,7 @@ impl Cone {
     /// # Errors
     ///
     /// As [`Self::is_nurb_surface_cone`].
-    pub(crate) fn is_nurb_surface_cone_on(
+    pub fn is_nurb_surface_cone_on(
         k: &Kernel,
         test_surface: &BSplineSurface,
         tolerance_scale: f64,

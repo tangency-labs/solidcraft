@@ -179,7 +179,7 @@ impl core::fmt::Debug for DeleteEnv<'_> {
 /// [`loopuse::face_notify_edit`] does): the environment of a caller that holds no
 /// notification state (the B-rep keeps no attributes for its records; upstream on
 /// objects without attributes).
-pub(crate) fn with_local_env<T>(f: impl FnOnce(&mut DeleteEnv<'_>) -> Result<T>) -> Result<T> {
+pub fn with_local_env<T>(f: impl FnOnce(&mut DeleteEnv<'_>) -> Result<T>) -> Result<T> {
     let mut records = crate::topology::topology::NotifyRecords::new();
     let mut attributes = AttributeStore::default();
     let mut env = DeleteEnv {
@@ -2043,7 +2043,7 @@ pub fn stitch_faces_with_context<'a>(
 /// (`Stitch::per_entity_candidate_split`): when `faces` restricts the stitch to newly
 /// merged faces, T-junction vertices on either the target or the candidate faces still
 /// split the mating lamina edges after earlier non-candidate entities are visited.
-pub(crate) fn stitch_faces_splitting_candidates_with_context<'a>(
+pub fn stitch_faces_splitting_candidates_with_context<'a>(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,
@@ -2076,7 +2076,7 @@ pub(crate) fn stitch_faces_splitting_candidates_with_context<'a>(
 ///
 /// Those of [`stitch_faces`] and of `callback`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stitch_faces_with_callback<'a, C: StitchCallback>(
+pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,

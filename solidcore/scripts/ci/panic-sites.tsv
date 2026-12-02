@@ -84,61 +84,61 @@ crates/solidcore-step/src/write/topology.rs	surface	with_capacity	1	proven	Vec::
 crates/solidcore-step/src/write/topology.rs	surface	with_capacity	2	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write.rs	RealText::write_str	copy_from_slice	1	proven	copy_from_slice(s.as_bytes())	slot is bytes.get_mut(self.len..end) with end = self.len + s.len(), so the slice lengths match
 crates/solidcore-step/src/write.rs	real	with_capacity	1	proven	String::with_capacity(REAL_MAX)	REAL_MAX is the constant 32
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	with_capacity	1	proven	Vec::with_capacity(n)	n = contacts.len(), an in-memory collection
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	1	proven	(j + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	2	proven	(j + 2) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	3	proven	(i + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	4	proven	(i + 2) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_triangle_patch	int-rem	1	proven	(pole + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ball_triangle_patch	int-rem	2	proven	(pole + 2) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	classify_ball	with_capacity	1	proven	Vec::with_capacity(n)	n = all_eus.len(), an in-memory slice
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	classify_ball	with_capacity	2	proven	Vec::with_capacity(n)	n = all_eus.len(), an in-memory slice
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	far_side	int-rem	1	proven	(pole + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	far_side	int-rem	2	proven	(pole + 2) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/ball.rs	ring_faces	int-rem	1	proven	(ii + n - 1) % n	inside faces.iter_mut().enumerate() with faces = vec![None; n], so n > 0
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	classify_chamfer	int-rem	1	proven	(i + n - 1) % n	n in 3..=MAX_CHAMFERS: the function returns above when not
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	corner_patch	int-rem	1	proven	(i + n - 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	crossing_rows	int-rem	1	open	(i + n - 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	crossings	int-rem	1	proven	(i + n - 1) % n	inside for i in 0..n, so n > 0 (n = mu.len())
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	facet_fails	int-rem	1	proven	(i + n - 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	facet_plane	int-rem	1	proven	(i + 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	mitre_tests	int-rem	1	proven	(i + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	newell	int-rem	1	proven	(i + 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
-crates/solidcore-kernel/src/blend/blend_corner/chamfer.rs	ring_faces	int-rem	1	proven	(i + n - 1) % n	inside for i in 0..n, so n > 0 (n = all_eus.len())
-crates/solidcore-kernel/src/blend/blend_corner/end.rs	fit_of_end_past_side_edges	rotate	1	proven	rotate_left(fil)	fil is position() in all_eus and ring is a clone of all_eus
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	with_capacity	1	proven	Vec::with_capacity(n)	n = contacts.len(), an in-memory collection
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	1	proven	(j + 1) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	2	proven	(j + 2) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	3	proven	(i + 1) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	4	proven	(i + 2) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_triangle_patch	int-rem	1	proven	(pole + 1) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_triangle_patch	int-rem	2	proven	(pole + 2) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	classify_ball	with_capacity	1	proven	Vec::with_capacity(n)	n = all_eus.len(), an in-memory slice
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	classify_ball	with_capacity	2	proven	Vec::with_capacity(n)	n = all_eus.len(), an in-memory slice
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	far_side	int-rem	1	proven	(pole + 1) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	far_side	int-rem	2	proven	(pole + 2) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/ball.rs	ring_faces	int-rem	1	proven	(ii + n - 1) % n	inside faces.iter_mut().enumerate() with faces = vec![None; n], so n > 0
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	classify_chamfer	int-rem	1	proven	(i + n - 1) % n	n in 3..=MAX_CHAMFERS: the function returns above when not
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	corner_patch	int-rem	1	proven	(i + n - 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	crossing_rows	int-rem	1	open	(i + n - 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	crossings	int-rem	1	proven	(i + n - 1) % n	inside for i in 0..n, so n > 0 (n = mu.len())
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	facet_fails	int-rem	1	proven	(i + n - 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	facet_plane	int-rem	1	proven	(i + 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	mitre_tests	int-rem	1	proven	(i + 1) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	newell	int-rem	1	proven	(i + 1) % n	inside xs.iter().enumerate(), so n = xs.len() > 0
+crates/solidcore-blend/src/blend/blend_corner/chamfer.rs	ring_faces	int-rem	1	proven	(i + n - 1) % n	inside for i in 0..n, so n > 0 (n = all_eus.len())
+crates/solidcore-blend/src/blend/blend_corner/end.rs	fit_of_end_past_side_edges	rotate	1	proven	rotate_left(fil)	fil is position() in all_eus and ring is a clone of all_eus
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	boehm	Vec::insert	1	open	insert(k + 1, t)	
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	srf_to_bspline	int-div	1	proven	ii / srf.du	srf.du > 0: the function returns above when it is 0
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	srf_to_bspline	int-div	2	proven	jj / srf.dv	srf.dv > 0: the function returns above when it is 0
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	tensor_u	split_at	1	open	split_at_mut(k)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	build_setback_fill	int-rem	1	open	(m + ee) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	build_setback_fill	with_capacity	1	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_planes	int-rem	1	open	(i + n - 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	1	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	2	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	3	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_quadrics	int-rem	1	open	(i + n - 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_quadrics	int-rem	2	open	(i + n - 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_quadrics	with_capacity	1	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_quadrics	with_capacity	2	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_quadrics	with_capacity	3	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_springs	int-rem	1	proven	(f + n - 1) % n	n = planes.planes.len(), and the loop over the planes runs only when n >= 1
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	corner_springs	int-rem	2	proven	(f + 1) % n	n = planes.planes.len(), and the loop over the planes runs only when n >= 1
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	create_setback_patches	with_capacity	1	open	Vec::with_capacity(sides.len())	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	create_setback_patches	with_capacity	2	open	Vec::with_capacity(sides.len())	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	create_setback_patches	with_capacity	3	open	Vec::with_capacity(sides.len())	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	curved_least	int-rem	1	open	(i + n - 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	curved_least	int-rem	2	open	(i + 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	gather_ends	with_capacity	1	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	gather_ends	with_capacity	2	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	make_setback_topology	int-rem	1	open	(i + n - 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	make_setback_topology	int-rem	2	open	(i + 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	make_setback_topology	with_capacity	1	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	make_setback_topology	with_capacity	2	open	Vec::with_capacity(n)	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	open_setback_springs	int-rem	1	open	(f + n - 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	pieces_hold	int-rem	1	proven	(f + n - 1) % n	n = planes.faces.len(), and the loop over the faces runs only when n >= 1
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	ring_edges	int-rem	1	open	(i + 1) % n	
-crates/solidcore-kernel/src/blend/blend_corner/setback.rs	ring_edges	with_capacity	1	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	build_setback_fill	int-rem	1	open	(m + ee) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	build_setback_fill	with_capacity	1	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	int-rem	1	open	(i + n - 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	1	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	2	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	3	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_quadrics	int-rem	1	open	(i + n - 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_quadrics	int-rem	2	open	(i + n - 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_quadrics	with_capacity	1	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_quadrics	with_capacity	2	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_quadrics	with_capacity	3	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_springs	int-rem	1	proven	(f + n - 1) % n	n = planes.planes.len(), and the loop over the planes runs only when n >= 1
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_springs	int-rem	2	proven	(f + 1) % n	n = planes.planes.len(), and the loop over the planes runs only when n >= 1
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	create_setback_patches	with_capacity	1	open	Vec::with_capacity(sides.len())	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	create_setback_patches	with_capacity	2	open	Vec::with_capacity(sides.len())	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	create_setback_patches	with_capacity	3	open	Vec::with_capacity(sides.len())	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	curved_least	int-rem	1	open	(i + n - 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	curved_least	int-rem	2	open	(i + 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	gather_ends	with_capacity	1	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	gather_ends	with_capacity	2	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	make_setback_topology	int-rem	1	open	(i + n - 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	make_setback_topology	int-rem	2	open	(i + 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	make_setback_topology	with_capacity	1	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	make_setback_topology	with_capacity	2	open	Vec::with_capacity(n)	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	open_setback_springs	int-rem	1	open	(f + n - 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	pieces_hold	int-rem	1	proven	(f + n - 1) % n	n = planes.faces.len(), and the loop over the faces runs only when n >= 1
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	ring_edges	int-rem	1	open	(i + 1) % n	
+crates/solidcore-blend/src/blend/blend_corner/setback.rs	ring_edges	with_capacity	1	open	Vec::with_capacity(n)	
 crates/solidcore-kernel/src/blend/blend_setback.rs	affine_solutions	swap	1	proven	swap(pi * n + j, r * n + j)	the scaling loop read every a[i * n + j] for i < m, j < n through el, which fails past the end, and pi, r < m, j < n
 crates/solidcore-kernel/src/blend/blend_setback.rs	affine_solutions	swap	2	open	swap(pi, r)	
 crates/solidcore-kernel/src/blend/blend_setback.rs	affine_solutions	swap	3	proven	swap(i * n + pj, i * n + r)	the scaling loop read every a[i * n + j] for i < m, j < n through el, which fails past the end, and i < m, pj, r < n
@@ -214,11 +214,11 @@ crates/solidcore-kernel/src/blend/blend_setback/scale.rs	bisect_thousandths	int-
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	model_rounds	with_capacity	1	open	Vec::with_capacity(n)	
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	model_rounds	with_capacity	2	proven	Vec::with_capacity(6)	constant capacity
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	model_rounds	with_capacity	3	proven	Vec::with_capacity(6)	constant capacity
-crates/solidcore-kernel/src/blend/feature_executive.rs	FeatureExecutive::restore_features	Vec::remove	1	open	remove(ii)	
-crates/solidcore-kernel/src/blend/feature_executive.rs	FeatureExecutive::take_off	Vec::remove	1	proven	remove(f.feature)	the index was just read by self.features.get_mut(f.feature), and kept is walked in descending order
-crates/solidcore-kernel/src/blend/feature_executive.rs	collect_feature_loop_edges	Vec::remove	1	open	remove(kk)	
-crates/solidcore-kernel/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	1	open	remove(id)	
-crates/solidcore-kernel/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	2	open	remove(id)	
+crates/solidcore-blend/src/blend/feature_executive.rs	FeatureExecutive::restore_features	Vec::remove	1	open	remove(ii)	
+crates/solidcore-blend/src/blend/feature_executive.rs	FeatureExecutive::take_off	Vec::remove	1	proven	remove(f.feature)	the index was just read by self.features.get_mut(f.feature), and kept is walked in descending order
+crates/solidcore-blend/src/blend/feature_executive.rs	collect_feature_loop_edges	Vec::remove	1	open	remove(kk)	
+crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	1	open	remove(id)	
+crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	2	open	remove(id)	
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	Vec::remove	1	proven	remove(i)	i is from enumerate() over the same Vec, with no intervening mutation
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	closing_face	windows	1	proven	windows(2)	constant non-zero size
@@ -226,131 +226,131 @@ crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	face_of_loop	int-rem	
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	lamina_chains	Vec::insert	1	proven	insert(0, found)	index 0 is never past the end
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	lamina_chains	Vec::insert	2	proven	insert(0, other)	index 0 is never past the end
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	loop_area	int-rem	1	proven	(i + 1) % uvs.len()	inside uvs.iter().enumerate(), so uvs.len() > 0
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	FilletCorner::make_constant_radius_fillet_with	int-rem	1	open	(found_index + total_edges - 1) % total_edges	
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	FilletCorner::make_constant_radius_fillet_with	int-rem	2	open	(found_index + 1) % total_edges	
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	FilletCorner::squeeze_edge	Vec::remove	1	open	remove(found)	
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	FilletCorner::squeeze_edge	Vec::remove	2	open	remove(found)	
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	create_srf_of_revolution	int-rem	1	proven	(major + 2) % 4	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	create_srf_of_revolution	int-rem	2	open	(major + 1) % total	
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	face_curve_half_along	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	face_curve_half_along	windows	2	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_corner/p1.rs	keep_end_definition	with_capacity	1	open	Vec::with_capacity(edges.len())	
-crates/solidcore-kernel/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	Vec::insert	1	open	insert(found_vert_index, new_vert)	
-crates/solidcore-kernel/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	Vec::insert	2	open	insert(found_edge_index, new_edge)	
-crates/solidcore-kernel/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	int-rem	1	open	(ii + 1) % total	
-crates/solidcore-kernel/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	int-rem	2	open	(found_vert_index + total - 1) % total	
-crates/solidcore-kernel/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	int-rem	3	open	(found_vert_index + 1) % total	
-crates/solidcore-kernel/src/blend/fillet_corner/p2.rs	FilletCorner::make_variable_radius_fillet_with	int-rem	1	open	i % total_edges	
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::adjust_topology_nx2_with	Vec::insert	1	proven	insert(index, vert_on_side_face)	index < vertices.len() in one branch; in the other vertices.get(index - 1) succeeded, so index <= len
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::adjust_topology_nx2_with	Vec::remove	1	proven	remove(index)	index < edges.len(): the function returns above when it is not
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_3x2_with	Vec::remove	1	proven	remove(found_index)	found_index is from enumerate() over self.edges (returns above when none matched); edges unchanged since
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_3x2_with	Vec::remove	2	proven	remove(idx)	idx is position() in the same Vec
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	int-rem	1	proven	(ii + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	int-rem	2	proven	(ii + 1) % total_edges	inside else if total_edges == 4
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	int-rem	3	proven	(init_index + ii) % total_edges	inside for ii in 0..total_edges, so total_edges > 0; its only other change adds 1
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	with_capacity	1	proven	Vec::with_capacity(ordered_3d.len())	ordered_3d.len(), an in-memory Vec
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2	Vec::remove	1	proven	remove(0)	edges.len() == total_edges == 4: the function returns above when not
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2	Vec::remove	2	proven	remove(0)	surfaces is not empty: the function returns above when it is
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2_with	Vec::remove	1	proven	remove(0)	edges.len() == total_edges == 4: the function returns above when not
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2_with	Vec::remove	2	proven	remove(0)	surfaces is not empty: the function returns above when it is
-crates/solidcore-kernel/src/blend/fillet_corner/p3.rs	FilletExecutiveData::remove_from_topo_edges	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_convex_nxn_corner_topology	int-rem	1	proven	(count + 1) % total	vertex_at(self, 0) succeeded above, so total = vertices.len() > 0; vertices unchanged since
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_convex_nxn_corner_topology	int-rem	2	proven	(count + 1) % total	vertex_at(self, 0) succeeded above, so total = vertices.len() > 0; vertices unchanged since
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	1	proven	(index + total - 1) % total	index is position() in all, so total = all.len() > 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	2	proven	(index + 1) % total	index is position() in all, so total = all.len() > 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	3	proven	(index + total - 1) % total	inside if .. && total > 3
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	4	proven	(index + 1) % total	inside if .. && total > 3
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	5	proven	(idx + total - 1) % total	inside if .. && total > 3
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	6	proven	(idx + 1) % total	inside if .. && total > 3
-crates/solidcore-kernel/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx2_corner_topology	int-rem	1	proven	(found1 + found2) % 2	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	int-rem	1	proven	(ii + n - 1) % n	inside for ii in 0..n, so n > 0 (n = all.len(), not reassigned)
-crates/solidcore-kernel/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	int-rem	2	proven	(ii + n - 1) % n	inside for ii in 0..n, so n > 0 (n = all.len(), not reassigned)
-crates/solidcore-kernel/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	int-rem	3	proven	(ii + 1) % n	inside for ii in 0..n, so n > 0 (n = all.len(), not reassigned)
-crates/solidcore-kernel/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	with_capacity	1	proven	Vec::with_capacity(n)	n = all.len(), an in-memory collection
-crates/solidcore-kernel/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	with_capacity	2	proven	Vec::with_capacity(n)	n = all.len(), an in-memory collection
-crates/solidcore-kernel/src/blend/fillet_corner/topology/concave_nxn.rs	FilletCorner::make_concave_nxn_corner_topology	Vec::insert	1	open	insert(jj, extra)	
-crates/solidcore-kernel/src/blend/fillet_corner/topology/concave_nxn.rs	FilletCorner::make_concave_nxn_corner_topology	int-rem	1	proven	(jj + 1) % total	total starts at all.len() and all.last() is Some (returns above when not); it only grows
-crates/solidcore-kernel/src/blend/fillet_corner/topology/end_corners.rs	FilletCorner::make_4x3_corner_topology	int-rem	1	proven	i % total_eus	total_eus > 0: the function returns above when it is 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology/end_corners.rs	FilletCorner::make_4x3_corner_topology	int-rem	2	proven	i % total_eus	total_eus > 0: the function returns above when it is 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology/end_corners.rs	FilletCorner::make_4x3_corner_topology	int-rem	3	proven	curr_index % total_solver_eus	total_solver_eus > 0: the function returns above when it is 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	1	proven	(idx1 + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	2	proven	(kk + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	3	proven	(idx2 + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	4	proven	(kk + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
-crates/solidcore-kernel/src/blend/fillet_corner/topology/mixed.rs	FilletCorner::make_mixed_topology	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	3	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	4	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	FilletCorner::make_constant_radius_fillet_with	int-rem	1	open	(found_index + total_edges - 1) % total_edges	
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	FilletCorner::make_constant_radius_fillet_with	int-rem	2	open	(found_index + 1) % total_edges	
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	FilletCorner::squeeze_edge	Vec::remove	1	open	remove(found)	
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	FilletCorner::squeeze_edge	Vec::remove	2	open	remove(found)	
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	create_srf_of_revolution	int-rem	1	proven	(major + 2) % 4	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	create_srf_of_revolution	int-rem	2	open	(major + 1) % total	
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	face_curve_half_along	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	face_curve_half_along	windows	2	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_corner/p1.rs	keep_end_definition	with_capacity	1	open	Vec::with_capacity(edges.len())	
+crates/solidcore-blend/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	Vec::insert	1	open	insert(found_vert_index, new_vert)	
+crates/solidcore-blend/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	Vec::insert	2	open	insert(found_edge_index, new_edge)	
+crates/solidcore-blend/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	int-rem	1	open	(ii + 1) % total	
+crates/solidcore-blend/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	int-rem	2	open	(found_vert_index + total - 1) % total	
+crates/solidcore-blend/src/blend/fillet_corner/p2.rs	FilletCorner::adjust_topology_convex_nxn_with	int-rem	3	open	(found_vert_index + 1) % total	
+crates/solidcore-blend/src/blend/fillet_corner/p2.rs	FilletCorner::make_variable_radius_fillet_with	int-rem	1	open	i % total_edges	
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::adjust_topology_nx2_with	Vec::insert	1	proven	insert(index, vert_on_side_face)	index < vertices.len() in one branch; in the other vertices.get(index - 1) succeeded, so index <= len
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::adjust_topology_nx2_with	Vec::remove	1	proven	remove(index)	index < edges.len(): the function returns above when it is not
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_3x2_with	Vec::remove	1	proven	remove(found_index)	found_index is from enumerate() over self.edges (returns above when none matched); edges unchanged since
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_3x2_with	Vec::remove	2	proven	remove(idx)	idx is position() in the same Vec
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	int-rem	1	proven	(ii + 1) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	int-rem	2	proven	(ii + 1) % total_edges	inside else if total_edges == 4
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	int-rem	3	proven	(init_index + ii) % total_edges	inside for ii in 0..total_edges, so total_edges > 0; its only other change adds 1
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_default_with	with_capacity	1	proven	Vec::with_capacity(ordered_3d.len())	ordered_3d.len(), an in-memory Vec
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2	Vec::remove	1	proven	remove(0)	edges.len() == total_edges == 4: the function returns above when not
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2	Vec::remove	2	proven	remove(0)	surfaces is not empty: the function returns above when it is
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2_with	Vec::remove	1	proven	remove(0)	edges.len() == total_edges == 4: the function returns above when not
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletCorner::create_corner_patch_nx2_with	Vec::remove	2	proven	remove(0)	surfaces is not empty: the function returns above when it is
+crates/solidcore-blend/src/blend/fillet_corner/p3.rs	FilletExecutiveData::remove_from_topo_edges	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_convex_nxn_corner_topology	int-rem	1	proven	(count + 1) % total	vertex_at(self, 0) succeeded above, so total = vertices.len() > 0; vertices unchanged since
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_convex_nxn_corner_topology	int-rem	2	proven	(count + 1) % total	vertex_at(self, 0) succeeded above, so total = vertices.len() > 0; vertices unchanged since
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	1	proven	(index + total - 1) % total	index is position() in all, so total = all.len() > 0
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	2	proven	(index + 1) % total	index is position() in all, so total = all.len() > 0
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	3	proven	(index + total - 1) % total	inside if .. && total > 3
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	4	proven	(index + 1) % total	inside if .. && total > 3
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	5	proven	(idx + total - 1) % total	inside if .. && total > 3
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx1_corner_topology	int-rem	6	proven	(idx + 1) % total	inside if .. && total > 3
+crates/solidcore-blend/src/blend/fillet_corner/topology.rs	FilletCorner::make_nx2_corner_topology	int-rem	1	proven	(found1 + found2) % 2	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	int-rem	1	proven	(ii + n - 1) % n	inside for ii in 0..n, so n > 0 (n = all.len(), not reassigned)
+crates/solidcore-blend/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	int-rem	2	proven	(ii + n - 1) % n	inside for ii in 0..n, so n > 0 (n = all.len(), not reassigned)
+crates/solidcore-blend/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	int-rem	3	proven	(ii + 1) % n	inside for ii in 0..n, so n > 0 (n = all.len(), not reassigned)
+crates/solidcore-blend/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	with_capacity	1	proven	Vec::with_capacity(n)	n = all.len(), an in-memory collection
+crates/solidcore-blend/src/blend/fillet_corner/topology/ball.rs	FilletCorner::make_ball_topology	with_capacity	2	proven	Vec::with_capacity(n)	n = all.len(), an in-memory collection
+crates/solidcore-blend/src/blend/fillet_corner/topology/concave_nxn.rs	FilletCorner::make_concave_nxn_corner_topology	Vec::insert	1	open	insert(jj, extra)	
+crates/solidcore-blend/src/blend/fillet_corner/topology/concave_nxn.rs	FilletCorner::make_concave_nxn_corner_topology	int-rem	1	proven	(jj + 1) % total	total starts at all.len() and all.last() is Some (returns above when not); it only grows
+crates/solidcore-blend/src/blend/fillet_corner/topology/end_corners.rs	FilletCorner::make_4x3_corner_topology	int-rem	1	proven	i % total_eus	total_eus > 0: the function returns above when it is 0
+crates/solidcore-blend/src/blend/fillet_corner/topology/end_corners.rs	FilletCorner::make_4x3_corner_topology	int-rem	2	proven	i % total_eus	total_eus > 0: the function returns above when it is 0
+crates/solidcore-blend/src/blend/fillet_corner/topology/end_corners.rs	FilletCorner::make_4x3_corner_topology	int-rem	3	proven	curr_index % total_solver_eus	total_solver_eus > 0: the function returns above when it is 0
+crates/solidcore-blend/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	1	proven	(idx1 + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
+crates/solidcore-blend/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	2	proven	(kk + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
+crates/solidcore-blend/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	3	proven	(idx2 + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
+crates/solidcore-blend/src/blend/fillet_corner/topology/join.rs	join_sides	int-rem	4	proven	(kk + 1) % total	idx1 and idx2 are from enumerate() over all_eus (returns above when not found), so total = all_eus.len() > 0
+crates/solidcore-blend/src/blend/fillet_corner/topology/mixed.rs	FilletCorner::make_mixed_topology	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
+crates/solidcore-blend/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	3	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_corner/topology/swept_turn.rs	FilletCorner::make_swept_topology	with_capacity	4	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/blend/fillet_exact/rational.rs	calc_rational_spine_fillet_geom	int-div	1	proven	cand / 2	constant non-zero divisor
 crates/solidcore-kernel/src/blend/fillet_exact/rational.rs	calc_rational_spine_fillet_geom	int-rem	1	proven	cand % 2	constant non-zero divisor
 crates/solidcore-kernel/src/blend/fillet_exact/rational.rs	calc_rational_spine_fillet_geom	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_executive/p1.rs	FilletExecutive::remove_from_topo_edges	Vec::remove	1	open	remove(index)	
-crates/solidcore-kernel/src/blend/fillet_executive/p2.rs	FilletExecutive::collect_tangent_edge_sequence_narrow	Vec::insert	1	proven	insert(0, prev)	index 0 is never past the end
-crates/solidcore-kernel/src/blend/fillet_executive/session.rs	SessionEdgeLookup::solver_pair_ops_mut	split_at	1	open	split_at_mut(hi)	
-crates/solidcore-kernel/src/blend/fillet_executive/session.rs	SessionObjects::calc_solver_geometry_noting	split_at	1	open	split_at_mut(index)	
-crates/solidcore-kernel/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	1	open	Vec::with_capacity(STEPS)	
-crates/solidcore-kernel/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	2	open	Vec::with_capacity(STEPS)	
-crates/solidcore-kernel/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	3	open	Vec::with_capacity(STEPS)	
-crates/solidcore-kernel/src/blend/fillet_executive/session/ball_regular.rs	solve4	swap	1	open	swap(kk, pivot)	
-crates/solidcore-kernel/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	with_capacity	1	open	Vec::with_capacity(meets.len() + 2)	
-crates/solidcore-kernel/src/blend/fillet_executive/session/cliff_overflow.rs	SessionObjects::holds_its_law	int-rem	1	proven	c % 2	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_executive/session/cliff_overflow.rs	SessionObjects::holds_its_law	int-rem	2	proven	c % 2	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_executive/session/fit_size.rs	corner_takes_per_radius	int-rem	1	proven	(i + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_executive/session/fit_size.rs	corner_takes_per_radius	int-rem	2	proven	(i + 2) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	1	proven	Vec::with_capacity(rim.len())	rim.len(), an in-memory collection
-crates/solidcore-kernel/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	2	open	Vec::with_capacity(2 * rim_curves.len())	
-crates/solidcore-kernel/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	3	proven	Vec::with_capacity(sheet_faces.len())	sheet_faces.len(), an in-memory collection
-crates/solidcore-kernel/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	4	proven	Vec::with_capacity(blended_edges.len())	blended_edges.len(), an in-memory collection
-crates/solidcore-kernel/src/blend/fillet_executive/session/surface.rs	SessionObjects::allocate_surface_surface_solver	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_executive/session/two_offsets.rs	FilletSession::prepare_chamfers_along	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
-crates/solidcore-kernel/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	int-rem	1	open	(index + 2) % total_edges	
-crates/solidcore-kernel/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	step_by	1	proven	step_by(2)	constant non-zero step
-crates/solidcore-kernel/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	step_by	2	proven	step_by(2)	constant non-zero step
-crates/solidcore-kernel/src/blend/fillet_geom/p2.rs	RailRailSolvers::rail_rail_intersect	split_at	1	open	split_at_mut(hi)	
-crates/solidcore-kernel/src/blend/fillet_geom/p2.rs	g2_rail_rail_curve	step_by	1	proven	step_by(2)	constant non-zero step
-crates/solidcore-kernel/src/blend/fillet_geom/p2.rs	with_solver_pair	split_at	1	open	split_at_mut(hi)	
-crates/solidcore-kernel/src/blend/fillet_geom/p3.rs	FilletBrep::re_calc_fillet_geom_through	Vec::insert	1	open	insert(index_of_insert, t)	
-crates/solidcore-kernel/src/blend/fillet_geom/p3.rs	FilletBrep::re_calc_fillet_geom_through	Vec::insert	2	open	insert(index_of_insert, vu)	
-crates/solidcore-kernel/src/blend/fillet_geom/p3.rs	FilletBrep::topology_split	Vec::remove	1	proven	remove(j)	inside if j < geom.ref_eus.len()
-crates/solidcore-kernel/src/blend/fillet_geom/p3.rs	FilletBrep::topology_split	Vec::remove	2	proven	remove(i)	i is position() in the same Vec
-crates/solidcore-kernel/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	Vec::remove	1	proven	remove(m)	curves_3d.get(m) succeeded just above (an error otherwise)
-crates/solidcore-kernel/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	Vec::remove	2	open	remove(m)	
-crates/solidcore-kernel/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	Vec::remove	3	open	remove(m)	
-crates/solidcore-kernel/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	with_capacity	1	proven	Vec::with_capacity(lists1.curves_3d.len())	lists1.curves_3d.len(), an in-memory Vec
-crates/solidcore-kernel/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	with_capacity	2	proven	Vec::with_capacity(lists1.uv_curves.len())	lists1.uv_curves.len(), an in-memory Vec
-crates/solidcore-kernel/src/blend/fillet_geom/p5.rs	FilletBrep::calc_edge_on_extended_edge_with_surfaces	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_geom/p5.rs	FilletBrep::create_end_curve_resolved	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_geom/p5.rs	edge_insert	Vec::insert	1	proven	insert(0, eu)	index 0 is never past the end
-crates/solidcore-kernel/src/blend/fillet_geom/p6.rs	FilletBrep::trim_original_surfaces_resolved	step_by	1	proven	step_by(2)	constant non-zero step
-crates/solidcore-kernel/src/blend/fillet_geom/p6.rs	FilletBrep::trim_original_surfaces_resolved	step_by	2	proven	step_by(2)	constant non-zero step
-crates/solidcore-kernel/src/blend/fillet_geom/p6.rs	join_two_fillet_verts_by_curves_resolved	Vec::remove	1	proven	remove(ii)	inside while ii < copy_side_eus.len(); every ii += 1 before it continues
-crates/solidcore-kernel/src/blend/fillet_geom/p6.rs	move_tsp	Vec::insert	1	proven	insert(to, tsp_temp)	to < the length before the remove, so to <= the length after it
-crates/solidcore-kernel/src/blend/fillet_geom/p6.rs	move_tsp	Vec::remove	1	proven	remove(from)	from < tsect_pnts.len(): the function returns above when it is not
-crates/solidcore-kernel/src/blend/fillet_geom/p6.rs	move_tsp	swap	1	proven	swap(from, to)	from and to < tsect_pnts.len(): the function returns above when not
-crates/solidcore-kernel/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	windows	2	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	with_capacity	1	open	Vec::with_capacity(st.len())	
-crates/solidcore-kernel/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	with_capacity	2	open	Vec::with_capacity(st.len() + off.len())	
-crates/solidcore-kernel/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	1	open	insert(at, 0.5 * (t0 + t1))	
-crates/solidcore-kernel/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	2	open	insert(at, alpha)	
-crates/solidcore-kernel/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	3	open	insert(at, uv)	
-crates/solidcore-kernel/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	4	open	insert(at, exact)	
-crates/solidcore-kernel/src/blend/fillet_geom/tangent_end_rib.rs	rib_of	int-rem	1	proven	order % 2	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_intersector.rs	FilletIntersector::equalise_spans	Vec::insert	1	proven	insert(j + 1, split_knot)	j + 1 < knots.len() by the loop condition
-crates/solidcore-kernel/src/blend/fillet_intersector.rs	FilletIntersector::equalise_spans	Vec::insert	2	proven	insert(j + 1, mid_pnt)	pnts.get(j + 1) succeeded just above, so j + 1 < pnts.len()
-crates/solidcore-kernel/src/blend/fillet_intersector.rs	FilletIntersector::build_flush_geometry	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_intersector/skin_bound.rs	BallFamily::nearest	f64::clamp	1	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
-crates/solidcore-kernel/src/blend/fillet_intersector/skin_bound.rs	BallFamily::piece_bound	f64::clamp	1	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
-crates/solidcore-kernel/src/blend/fillet_intersector/skin_bound.rs	BallFamily::radius_vanishes_on	f64::clamp	1	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
-crates/solidcore-kernel/src/blend/fillet_intersector/skin_bound.rs	BallFamily::radius_vanishes_on	f64::clamp	2	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
-crates/solidcore-kernel/src/blend/fillet_intersector/skin_bound.rs	BallFamily::through	with_capacity	1	proven	Vec::with_capacity(nodes.len())	n = nodes.len(), an existing slice (at most five balls); f64 is no larger than a Ball
-crates/solidcore-kernel/src/blend/fillet_intersector/skin_bound.rs	linear_through	Ord::clamp	1	proven	clamp(1, n.saturating_sub(1).max(1))	min 1 <= max, which is at least 1
+crates/solidcore-blend/src/blend/fillet_executive/p1.rs	FilletExecutive::remove_from_topo_edges	Vec::remove	1	open	remove(index)	
+crates/solidcore-blend/src/blend/fillet_executive/p2.rs	FilletExecutive::collect_tangent_edge_sequence_narrow	Vec::insert	1	proven	insert(0, prev)	index 0 is never past the end
+crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionEdgeLookup::solver_pair_ops_mut	split_at	1	open	split_at_mut(hi)	
+crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionObjects::calc_solver_geometry_noting	split_at	1	open	split_at_mut(index)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	1	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	2	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	ball_is_regular	with_capacity	3	open	Vec::with_capacity(STEPS)	
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	solve4	swap	1	open	swap(kk, pivot)	
+crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	section_breaks_through	with_capacity	1	open	Vec::with_capacity(meets.len() + 2)	
+crates/solidcore-blend/src/blend/fillet_executive/session/cliff_overflow.rs	SessionObjects::holds_its_law	int-rem	1	proven	c % 2	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_executive/session/cliff_overflow.rs	SessionObjects::holds_its_law	int-rem	2	proven	c % 2	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_executive/session/fit_size.rs	corner_takes_per_radius	int-rem	1	proven	(i + 1) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_executive/session/fit_size.rs	corner_takes_per_radius	int-rem	2	proven	(i + 2) % 3	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	1	proven	Vec::with_capacity(rim.len())	rim.len(), an in-memory collection
+crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	2	open	Vec::with_capacity(2 * rim_curves.len())	
+crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	3	proven	Vec::with_capacity(sheet_faces.len())	sheet_faces.len(), an in-memory collection
+crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	4	proven	Vec::with_capacity(blended_edges.len())	blended_edges.len(), an in-memory collection
+crates/solidcore-blend/src/blend/fillet_executive/session/surface.rs	SessionObjects::allocate_surface_surface_solver	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_executive/session/two_offsets.rs	FilletSession::prepare_chamfers_along	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
+crates/solidcore-blend/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	int-rem	1	open	(index + 2) % total_edges	
+crates/solidcore-blend/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	step_by	1	proven	step_by(2)	constant non-zero step
+crates/solidcore-blend/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	step_by	2	proven	step_by(2)	constant non-zero step
+crates/solidcore-blend/src/blend/fillet_geom/p2.rs	RailRailSolvers::rail_rail_intersect	split_at	1	open	split_at_mut(hi)	
+crates/solidcore-blend/src/blend/fillet_geom/p2.rs	g2_rail_rail_curve	step_by	1	proven	step_by(2)	constant non-zero step
+crates/solidcore-blend/src/blend/fillet_geom/p2.rs	with_solver_pair	split_at	1	open	split_at_mut(hi)	
+crates/solidcore-blend/src/blend/fillet_geom/p3.rs	FilletBrep::re_calc_fillet_geom_through	Vec::insert	1	open	insert(index_of_insert, t)	
+crates/solidcore-blend/src/blend/fillet_geom/p3.rs	FilletBrep::re_calc_fillet_geom_through	Vec::insert	2	open	insert(index_of_insert, vu)	
+crates/solidcore-blend/src/blend/fillet_geom/p3.rs	FilletBrep::topology_split	Vec::remove	1	proven	remove(j)	inside if j < geom.ref_eus.len()
+crates/solidcore-blend/src/blend/fillet_geom/p3.rs	FilletBrep::topology_split	Vec::remove	2	proven	remove(i)	i is position() in the same Vec
+crates/solidcore-blend/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	Vec::remove	1	proven	remove(m)	curves_3d.get(m) succeeded just above (an error otherwise)
+crates/solidcore-blend/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	Vec::remove	2	open	remove(m)	
+crates/solidcore-blend/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	Vec::remove	3	open	remove(m)	
+crates/solidcore-blend/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	with_capacity	1	proven	Vec::with_capacity(lists1.curves_3d.len())	lists1.curves_3d.len(), an in-memory Vec
+crates/solidcore-blend/src/blend/fillet_geom/p4.rs	FilletBrep::make_face_brep_resolved	with_capacity	2	proven	Vec::with_capacity(lists1.uv_curves.len())	lists1.uv_curves.len(), an in-memory Vec
+crates/solidcore-blend/src/blend/fillet_geom/p5.rs	FilletBrep::calc_edge_on_extended_edge_with_surfaces	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_geom/p5.rs	FilletBrep::create_end_curve_resolved	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_geom/p5.rs	edge_insert	Vec::insert	1	proven	insert(0, eu)	index 0 is never past the end
+crates/solidcore-blend/src/blend/fillet_geom/p6.rs	FilletBrep::trim_original_surfaces_resolved	step_by	1	proven	step_by(2)	constant non-zero step
+crates/solidcore-blend/src/blend/fillet_geom/p6.rs	FilletBrep::trim_original_surfaces_resolved	step_by	2	proven	step_by(2)	constant non-zero step
+crates/solidcore-blend/src/blend/fillet_geom/p6.rs	join_two_fillet_verts_by_curves_resolved	Vec::remove	1	proven	remove(ii)	inside while ii < copy_side_eus.len(); every ii += 1 before it continues
+crates/solidcore-blend/src/blend/fillet_geom/p6.rs	move_tsp	Vec::insert	1	proven	insert(to, tsp_temp)	to < the length before the remove, so to <= the length after it
+crates/solidcore-blend/src/blend/fillet_geom/p6.rs	move_tsp	Vec::remove	1	proven	remove(from)	from < tsect_pnts.len(): the function returns above when it is not
+crates/solidcore-blend/src/blend/fillet_geom/p6.rs	move_tsp	swap	1	proven	swap(from, to)	from and to < tsect_pnts.len(): the function returns above when not
+crates/solidcore-blend/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	windows	2	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	with_capacity	1	open	Vec::with_capacity(st.len())	
+crates/solidcore-blend/src/blend/fillet_geom/surface_plane_curve.rs	surface_plane_curve	with_capacity	2	open	Vec::with_capacity(st.len() + off.len())	
+crates/solidcore-blend/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	1	open	insert(at, 0.5 * (t0 + t1))	
+crates/solidcore-blend/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	2	open	insert(at, alpha)	
+crates/solidcore-blend/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	3	open	insert(at, uv)	
+crates/solidcore-blend/src/blend/fillet_geom/tangent_end_rib.rs	tangent_end_rib_with	Vec::insert	4	open	insert(at, exact)	
+crates/solidcore-blend/src/blend/fillet_geom/tangent_end_rib.rs	rib_of	int-rem	1	proven	order % 2	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_intersector.rs	FilletIntersector::equalise_spans	Vec::insert	1	proven	insert(j + 1, split_knot)	j + 1 < knots.len() by the loop condition
+crates/solidcore-blend/src/blend/fillet_intersector.rs	FilletIntersector::equalise_spans	Vec::insert	2	proven	insert(j + 1, mid_pnt)	pnts.get(j + 1) succeeded just above, so j + 1 < pnts.len()
+crates/solidcore-blend/src/blend/fillet_intersector.rs	FilletIntersector::build_flush_geometry	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	BallFamily::nearest	f64::clamp	1	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	BallFamily::piece_bound	f64::clamp	1	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	BallFamily::radius_vanishes_on	f64::clamp	1	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	BallFamily::radius_vanishes_on	f64::clamp	2	proven	clamp(lo, hi)	range is [lo, hi] with lo < hi: BallFamily::through returns None unless above(hi, lo), which a NaN fails
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	BallFamily::through	with_capacity	1	proven	Vec::with_capacity(nodes.len())	n = nodes.len(), an existing slice (at most five balls); f64 is no larger than a Ball
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	linear_through	Ord::clamp	1	proven	clamp(1, n.saturating_sub(1).max(1))	min 1 <= max, which is at least 1
 crates/solidcore-kernel/src/blend/fillet_overflow.rs	extend	Vec::insert	1	proven	insert(0, (q, rev))	index 0 is never past the end
 crates/solidcore-kernel/src/blend/fillet_overflow.rs	twice_area	int-rem	1	proven	(p + 1) % uv.len()	inside uv.iter().enumerate(), so uv.len() > 0
-crates/solidcore-kernel/src/blend/fillet_removal.rs	relink	Vec::remove	1	proven	remove(at)	at is position() in the same Vec
+crates/solidcore-blend/src/blend/fillet_removal.rs	relink	Vec::remove	1	proven	remove(at)	at is position() in the same Vec
 crates/solidcore-kernel/src/blend/fillet_section/certificate.rs	gn_certify_span	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	bern_taylor	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/definition.rs	evaluate_definition	int-rem	1	proven	(memo.next + 1) % STATION_MEMO	divisor is the non-zero constant STATION_MEMO
@@ -374,21 +374,21 @@ crates/solidcore-kernel/src/blend/fillet_section/station.rs	gn_evaluate_vn	chunk
 crates/solidcore-kernel/src/blend/fillet_section/tay.rs	gn_area_sum	int-rem	1	proven	i % 2	constant non-zero divisor
 crates/solidcore-kernel/src/blend/fillet_solver/ball_fit.rs	ball_fits_its_faces	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/blend/fillet_solver/ball_fit.rs	ball_fits_its_faces	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_solver/p1.rs	FilletSolver::set_offsets_data	Vec::remove	1	open	remove(pos)	
-crates/solidcore-kernel/src/blend/fillet_solver/p2.rs	FilletSolver::create_cliff_roll_over_side_fg	Vec::insert	1	proven	insert(0, new_eu1)	index 0 is never past the end
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c1_collect_points	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c1_collect_points	int-div	1	proven	total_g1_knots / 2	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c2_clean_ends	Vec::remove	1	open	remove(1)	
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c2_sort_points	Vec::insert	1	open	insert(index, t)	
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c2_sort_points	Vec::insert	2	open	insert(index, r)	
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c2_trace_to_edge_ends	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c4_cusp_recovery	Vec::insert	1	proven	insert(0, new_pnt)	index 0 is never past the end
-crates/solidcore-kernel/src/blend/fillet_solver/p4.rs	c4_trace	Vec::drain	1	open	drain(..ii)	
-crates/solidcore-kernel/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piece_definitions	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piecewise_surface	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/fillet_standard_solver/p2.rs	LinearCrossSectionFsg::definition_surface	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
-crates/solidcore-kernel/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	1	open	insert(index_of_insert, t)	
-crates/solidcore-kernel/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	2	open	insert(index_of_insert, vu)	
+crates/solidcore-blend/src/blend/fillet_solver/p1.rs	FilletSolver::set_offsets_data	Vec::remove	1	open	remove(pos)	
+crates/solidcore-blend/src/blend/fillet_solver/p2.rs	FilletSolver::create_cliff_roll_over_side_fg	Vec::insert	1	proven	insert(0, new_eu1)	index 0 is never past the end
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c1_collect_points	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c1_collect_points	int-div	1	proven	total_g1_knots / 2	constant non-zero divisor
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_clean_ends	Vec::remove	1	open	remove(1)	
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_sort_points	Vec::insert	1	open	insert(index, t)	
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_sort_points	Vec::insert	2	open	insert(index, r)	
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c2_trace_to_edge_ends	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c4_cusp_recovery	Vec::insert	1	proven	insert(0, new_pnt)	index 0 is never past the end
+crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c4_trace	Vec::drain	1	open	drain(..ii)	
+crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piece_definitions	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	CircularCrossSectionFsg::piecewise_surface	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	LinearCrossSectionFsg::definition_surface	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
+crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	1	open	insert(index_of_insert, t)	
+crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	2	open	insert(index_of_insert, vu)	
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	int-div	1	proven	div_ceil(breaks.len().saturating_sub(1).max(1))	divisor is max(.., 1) >= 1
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::feet_series	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
@@ -405,9 +405,9 @@ crates/solidcore-kernel/src/blend/foot_blend.rs	FootRamp::station_of	f64::clamp	
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootRamp::x	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/blend/foot_blend.rs	strip_face	with_capacity	1	proven	Vec::with_capacity(9)	constant capacity
 crates/solidcore-kernel/src/blend/hcr.rs	-	int-div	1	proven	usize::MAX / 2	constant non-zero divisor
-crates/solidcore-kernel/src/blend/law_corners.rs	LawCornerPieces::classify	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/blend/law_corners.rs	sphere_zone	with_capacity	1	proven	Vec::with_capacity(9)	constant capacity
-crates/solidcore-kernel/src/blend/law_corners.rs	sphere_zone	with_capacity	2	proven	Vec::with_capacity(9)	constant capacity
+crates/solidcore-blend/src/blend/law_corners.rs	LawCornerPieces::classify	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-blend/src/blend/law_corners.rs	sphere_zone	with_capacity	1	proven	Vec::with_capacity(9)	constant capacity
+crates/solidcore-blend/src/blend/law_corners.rs	sphere_zone	with_capacity	2	proven	Vec::with_capacity(9)	constant capacity
 crates/solidcore-kernel/src/blend/weld_bead.rs	corner_beads	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/blend/weld_bead.rs	frame	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/blend/weld_bead.rs	wall_block	int-rem	1	proven	(i + 1) % 4	constant non-zero divisor

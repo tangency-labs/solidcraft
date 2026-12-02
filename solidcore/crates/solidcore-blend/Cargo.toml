@@ -1,0 +1,21 @@
+[package]
+name = "solidcore-blend"
+description = "solidcore's blend layer: fillets, chamfers, rounds, their corners and setbacks"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+rust-version.workspace = true
+
+[features]
+profile = ["solidcore-kernel/profile"]
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+
+[dev-dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel", features = ["test-support"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

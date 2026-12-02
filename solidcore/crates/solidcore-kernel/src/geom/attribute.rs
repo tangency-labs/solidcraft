@@ -1531,7 +1531,7 @@ impl AttributeStore {
     /// that outlived its users, or one only another store's objects held), so a store
     /// handed to one body carries that body's attributes alone. Handles stay valid: a
     /// deleted slot is never reused.
-    pub(crate) fn retain_listed(&mut self) {
+    pub fn retain_listed(&mut self) {
         let mut listed = vec![false; self.slots.len()];
         for h in self.lists.values().flatten() {
             if let Some(flag) = listed.get_mut(h.index()) {

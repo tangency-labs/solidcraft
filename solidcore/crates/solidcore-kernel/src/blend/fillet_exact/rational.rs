@@ -91,7 +91,8 @@ use crate::nurbs::b_spline_surface::{
 };
 use crate::surface::surface::Surface;
 
-pub(crate) const OP: &str = "blend::fillet_exact::rational";
+/// The operation this module's failures name.
+pub const OP: &str = "blend::fillet_exact::rational";
 
 /// The most spine segments a conic is cut into before the weights are made positive.
 pub const MAX_SPINE_SEGMENTS: f64 = 1.0e5;
@@ -107,7 +108,7 @@ pub(crate) struct VPoly {
 
 /// `sm_Segment`: a rational Bezier segment, homogeneous `(M, w)`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Segment {
+pub struct Segment {
     m: VPoly,
     w: Poly,
 }
@@ -125,7 +126,7 @@ fn put(p: &mut [f64], i: usize, v: f64) {
 }
 
 /// `x > 0.0` (`!positive` is the fork's `!( x > 0.0 )`, true for NaN).
-pub(crate) fn positive(x: f64) -> bool {
+pub fn positive(x: f64) -> bool {
     x.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater)
 }
 
@@ -411,20 +412,27 @@ fn round_rows(
 
 /// `sm_ConicKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConicKind {
+pub enum ConicKind {
+    /// `C + cos t A1 + sin t A2`.
     Ellipse,
+    /// `C + s (cosh t A1 + sinh t A2)` on the branch `s`.
     Hyperbola,
+    /// `C + t A2 + t^2 A1`.
     Parabola,
 }
 
 /// `sm_Conic`: ellipse `C + cos t A1 + sin t A2`, hyperbola `C + s (cosh t A1 + sinh t A2)`
 /// on the branch `s = +-1`, parabola `C + t A2 + t^2 A1`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Conic {
+pub struct Conic {
+    /// Which conic.
     pub kind: ConicKind,
+    /// The centre `C` (a parabola's vertex).
     pub c: Point3,
+    /// The axis `A1`.
     pub a1: Vec3,
     a2: Vec3,
+    /// A hyperbola's branch `s = +-1`.
     pub branch: f64,
 }
 
@@ -437,7 +445,7 @@ pub(crate) struct Conic {
 /// and `s²+t² = 1`. Thus `L N - B² = R H`: completing the square gives
 /// the centred constant `R H pn²/L - k0` directly, without a matrix eigensolve.
 #[allow(clippy::many_single_char_names)]
-pub(crate) fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Conic> {
+pub fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Conic> {
     // A rotational quadric has radial coefficient R and axial coefficient H.
     // Use the cutting plane's principal directions: u perpendicular to the
     // quadric's axis, v in the plane containing that axis and the plane normal.
@@ -590,7 +598,7 @@ pub(crate) fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Re
 }
 
 /// `sm_ConicPoint`.
-pub(crate) fn conic_point(k: &Conic, t: f64) -> Point3 {
+pub fn conic_point(k: &Conic, t: f64) -> Point3 {
     match k.kind {
         ConicKind::Ellipse => k.c + k.a1 * det::cos(t) + k.a2 * det::sin(t),
         ConicKind::Hyperbola => k.c + (k.a1 * det::cosh(t) + k.a2 * det::sinh(t)) * k.branch,
@@ -599,7 +607,7 @@ pub(crate) fn conic_point(k: &Conic, t: f64) -> Point3 {
 }
 
 /// `sm_ConicParam`: the conic's parameter of a point on it (or near it).
-pub(crate) fn conic_param(k: &Conic, x: Point3) -> f64 {
+pub fn conic_param(k: &Conic, x: Point3) -> f64 {
     let d = x - k.c;
     let px = d.dot(k.a1) / k.a1.dot(k.a1);
     let py = d.dot(k.a2) / k.a2.dot(k.a2);
@@ -629,7 +637,7 @@ pub(crate) fn conic_param(k: &Conic, x: Point3) -> f64 {
 /// conic ahead of the axis (the axis crosses the plane outside it, which a plane section of
 /// the axis's own cylinder or cone never does): the exact blend given is then not the one of
 /// the edge, the way round is unknown, and is not read about the conic's centre instead.
-pub(crate) fn ellipse_param_about_axis(
+pub fn ellipse_param_about_axis(
     k: &Conic,
     at: Point3,
     normal: Vec3,
@@ -687,7 +695,7 @@ pub(crate) fn ellipse_param_about_axis(
 }
 
 /// `sm_ConicSegment`: one rational quadratic segment of the conic from `t0` to `t1`.
-pub(crate) fn conic_segment(k: &Conic, t0: f64, t1: f64) -> Segment {
+pub fn conic_segment(k: &Conic, t0: f64, t1: f64) -> Segment {
     let p0 = conic_point(k, t0);
     let p2 = conic_point(k, t1);
     let tm = 0.5 * (t0 + t1);
@@ -730,7 +738,7 @@ fn bil(m: &[[f64; 3]; 3], x: &[f64; 3], y: &[f64; 3]) -> f64 {
 }
 
 /// A nodal quartic's rational cone construction and both branch tangents at its node.
-pub(crate) struct NodalArc {
+pub struct NodalArc {
     quadric: [[f64; 3]; 3],
     cone: [[f64; 3]; 3],
     node: Point3,
@@ -738,6 +746,7 @@ pub(crate) struct NodalArc {
     ray: Vec3,
     from: Vec3,
     to: Vec3,
+    /// The two branch directions through the node.
     pub branch: [Vec3; 2],
 }
 
@@ -759,7 +768,7 @@ impl NodalArc {
     }
 
     /// `G = gradient.V` and `W = V.A.V`, evaluated without power coefficients.
-    pub(crate) fn gw(&self, t: f64) -> (f64, f64) {
+    pub fn gw(&self, t: f64) -> (f64, f64) {
         let w = self.direction(t);
         let v = self.polar(w, w);
         let a = [v.x, v.y, v.z];
@@ -796,7 +805,7 @@ impl NodalArc {
         }
     }
     /// The builder's 16 nodal segments, with their homogeneous sign chosen at the midpoint.
-    pub(crate) fn segments(&self, s0: f64, s1: f64) -> Vec<Segment> {
+    pub fn segments(&self, s0: f64, s1: f64) -> Vec<Segment> {
         let mut segs = Vec::new();
         let wsign = if self.gw(0.5).1 > 0.0 { 1.0 } else { -1.0 };
         let n = 16;
@@ -823,7 +832,7 @@ impl NodalArc {
 /// point on it of the lines through one of its rays `v0` (a branch's tangent there) in
 /// the directions `w(s) = (1 - s) from + s to`; the point of the quartic along `v` is
 /// `q - 2 (g1.v) / (v.A1.v) v`.
-pub(crate) fn nodal_quartic(
+pub fn nodal_quartic(
     o1: &BlendQuadric,
     o2: &BlendQuadric,
     node: Point3,
@@ -949,7 +958,7 @@ pub(crate) fn nodal_quartic(
 ///
 /// Those of the original construction: nonpositive or excessive weight ranges, invalid
 /// canonical data, a surface off its ball or supports, and curve/surface evaluations.
-pub(crate) fn rational_spine_parts(
+pub fn rational_spine_parts(
     k: &Kernel,
     blend: &ExactBlend,
     mut segs: Vec<Segment>,
@@ -2340,7 +2349,7 @@ mod tests {
                     radius: 0.125,
                     ..ExactBlend::default()
                 };
-                super::super::classify_blend_spine(ends[0], 1e-7, &mut blend);
+                crate::blend::fillet_exact::class::classify_blend_spine(ends[0], 1e-7, &mut blend);
                 assert_eq!(blend.spine, BlendSpine::NodalQuartic, "{a:?}, {b:?}");
                 assert!(blend.point.distance(node) < 1e-14);
                 for base in [false, true] {

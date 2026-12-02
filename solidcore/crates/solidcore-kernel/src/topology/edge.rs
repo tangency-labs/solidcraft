@@ -3132,7 +3132,7 @@ pub fn set_curve(
 /// # Errors
 ///
 /// Those of [`set_curve`] and [`set_interval`].
-pub(crate) fn replace_3d_curve(
+pub fn replace_3d_curve(
     b: &mut Brep,
     e: EdgeId,
     curve: Option<Curve>,
@@ -3320,7 +3320,7 @@ pub fn blend_edgeuse_or_why(
 /// within half a degree of each other are tangent and a crease of 0.5 to 2 degrees is an
 /// edge the model means and is filleted (WR-621, the fork's 2e8758b; upstream's 88
 /// degrees refuses such a crease as tangent).
-pub(crate) const CREASE_ANGLE: f64 = 89.5;
+pub const CREASE_ANGLE: f64 = 89.5;
 
 /// A shell step-off keeps partial output only for an ordinary numerical failure.
 fn shell_step_off_status(status: Result<()>) -> Result<()> {

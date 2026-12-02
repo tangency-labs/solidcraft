@@ -42,7 +42,7 @@
 //! 2026-11-02 leaving-tangent addendum). No recursion here; [`algebra`]'s root search
 //! recurses at most 61 deep.
 
-pub mod algebra;
+pub use solidcore_kernel::blend::blend_corner::mixed::algebra;
 
 use crate::math::det;
 use algebra::{Crv, Side, TwistTerm, V4};

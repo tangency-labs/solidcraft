@@ -321,16 +321,16 @@ impl DefinitionIdentity {
 #[derive(Clone)]
 pub struct BlendDefinition {
     /// `m_apSupport`: the surfaces S1, S2 the ball rolls on (owned copies).
-    pub(crate) supports: [Box<Surface>; 2],
+    pub supports: [Box<Surface>; 2],
     /// `m_adSide`: the ball's side of each support, +-1 along its normal.
     pub(crate) sides: [f64; 2],
     /// `m_adR`: the ball's offsets from S1 and S2 (its radius, both), when there is no law.
-    pub(crate) offsets: [f64; 2],
+    pub offsets: [f64; 2],
     /// `m_pLaw`: the radius r(s) as the x of a curve over the leader's parameter, or none.
-    pub(crate) law: Option<BSplineCurve>,
+    pub law: Option<BSplineCurve>,
     /// `m_lOrder`: the section's order n, 0 to 4 (0 the chord, a chamfer: not the fork's,
     /// #2486).
-    pub(crate) order: u32,
+    pub order: u32,
     /// `m_dThumbweight`: n >= 2, the G^n section's thumbweight rule (0 for n = 1).
     pub(crate) thumbweight: f64,
     /// `m_pLeader`: the leader L(s).
@@ -341,13 +341,13 @@ pub struct BlendDefinition {
     pub bound: f64,
     /// A chamfer's sizes (order 0 only; not the fork's, #2486): what its offsets were
     /// asked as.
-    pub(crate) chamfer: Option<ChamferDefinition>,
+    pub chamfer: Option<ChamferDefinition>,
     /// `m_adA`: `(s, t) = (a[0] + b[0] p, a[1] + b[1] q)`.
     pub(crate) map_a: [f64; 2],
     /// `m_adB`.
     pub(crate) map_b: [f64; 2],
     /// `m_bSwapped`: `(p, q)` is `(v, u)`.
-    pub(crate) swapped: bool,
+    pub swapped: bool,
     /// `m_lSerial`: the definition's identity for the station memo, new whenever the
     /// definition is made or moved (`Renew`), never reused while it is held.
     pub(crate) identity: Arc<DefinitionIdentity>,

@@ -3524,23 +3524,24 @@ impl<'target> FilletSession<'target> {
         {
             return Site::default();
         }
-        Site {
-            edge: info.edge.as_ref().and_then(TargetEdge::of_fillet_object),
-            face: info
-                .side_face
-                .as_ref()
-                .and_then(TargetFace::of_fillet_object)
-                .or_else(|| {
-                    info.end_face
-                        .as_ref()
-                        .and_then(TargetFace::of_fillet_object)
-                }),
-            vertex: info
-                .vertex
-                .as_ref()
-                .and_then(TargetVertex::of_fillet_object),
-            at: info.location,
-        }
+        // `Site` is the kernel's and not exhaustive: filled field by field from outside it.
+        let mut site = Site::default();
+        site.edge = info.edge.as_ref().and_then(TargetEdge::of_fillet_object);
+        site.face = info
+            .side_face
+            .as_ref()
+            .and_then(TargetFace::of_fillet_object)
+            .or_else(|| {
+                info.end_face
+                    .as_ref()
+                    .and_then(TargetFace::of_fillet_object)
+            });
+        site.vertex = info
+            .vertex
+            .as_ref()
+            .and_then(TargetVertex::of_fillet_object);
+        site.at = info.location;
+        site
     }
 
     /// The fork's `SetSweptTurns` (smlib#79 step 4b; WR-697): a blend corner's Turn (two rounds of one

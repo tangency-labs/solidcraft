@@ -77,7 +77,7 @@ fn axes(frame: &PlaneFrame, normal: Vec3) -> Option<(Vec3, Vec3)> {
 /// The plane of a B-spline surface lying in one: axes so that its natural
 /// normal (x × y) points the way the B-spline's does at the middle of its domain, over the box
 /// of its control points in the plane with a margin. `None` otherwise.
-pub(crate) fn flat_spline_plane(k: &Kernel, surface: &Surface) -> Option<Surface> {
+pub fn flat_spline_plane(k: &Kernel, surface: &Surface) -> Option<Surface> {
     let SurfaceKind::BSpline(spline) = surface.kind() else {
         return None;
     };

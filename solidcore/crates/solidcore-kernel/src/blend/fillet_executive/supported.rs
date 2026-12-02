@@ -3,7 +3,7 @@
 use crate::math::EFF_ZERO_SQRT;
 
 /// The least radius or chamfer width [`is_radius_supported`] takes, in B-rep tolerances.
-pub(crate) const SUPPORTED_TOLERANCES: f64 = 8.0;
+pub const SUPPORTED_TOLERANCES: f64 = 8.0;
 
 /// `SmFilletExecutive::IsRadiusSupported`: `false` for a radius or chamfer width below
 /// [`SUPPORTED_TOLERANCES`] (8) times the B-rep tolerance `brep_tol` (below that, some

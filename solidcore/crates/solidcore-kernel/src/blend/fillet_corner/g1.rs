@@ -9,10 +9,10 @@ use crate::topology::{edge, Brep, EdgeId, VertexId};
 const OP_G1: &str = "blend::fillet_corner::p1::test_g1_continuity";
 
 /// The reason of the inputs upstream dereferences null on.
-pub(crate) const NULL_DEREF: &str = "upstream dereferences null";
+pub const NULL_DEREF: &str = "upstream dereferences null";
 
 /// A status upstream ignores: `Unported` propagates, anything else gives `fallback`.
-pub(crate) fn ignored<T>(r: Result<T>, fallback: T) -> Result<T> {
+pub fn ignored<T>(r: Result<T>, fallback: T) -> Result<T> {
     match r {
         Ok(v) => Ok(v),
         Err(e)

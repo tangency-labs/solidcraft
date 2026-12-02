@@ -41,9 +41,10 @@ const ZERO: Ivl = Ivl::new(0.0, 0.0);
 
 /// A number Krawczyk's operator is formed in: an interval, or a Taylor model in one
 /// variable over intervals (`feet_tm.rs`'s tube), every operation rounding outward.
-pub(crate) trait KNumber: Ring {
+pub trait KNumber: Ring {
     /// `self` times the number `y`, as each caller's copy formed it: [`Ivl`]'s product
     /// `y · self`, [`TmN::scale`].
+    #[must_use]
     fn scaled(self, y: f64) -> Self;
     /// The range of values `self` encloses: an [`Ivl`] itself, a [`TmN`]'s
     /// [`TmN::range`] over `[-1, 1]`.
@@ -108,7 +109,7 @@ pub fn krawczyk<const N: usize>(
 /// # Errors
 ///
 /// As [`krawczyk`].
-pub(crate) fn krawczyk_region<const N: usize>(
+pub fn krawczyk_region<const N: usize>(
     mid: [f64; N],
     c: [[f64; N]; N],
     value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
@@ -167,7 +168,7 @@ pub(crate) fn krawczyk_region<const N: usize>(
 /// order, and `q = max_i Σ_j |C_ij|`, each row's sum rounded up as it grows. The fork's
 /// order (`sm_GnEncloseOver`), shared with [`k_operator`] (tangency-labs/solidcraft#15140).
 /// Over Taylor models, `q` is taken over their ranges ([`KNumber::hull`]).
-pub(crate) fn contraction<T: KNumber, const N: usize>(
+pub fn contraction<T: KNumber, const N: usize>(
     y: &[[f64; N]; N],
     jac: &[[T; N]; N],
 ) -> ([[T; N]; N], f64) {
@@ -310,7 +311,7 @@ pub(crate) fn start_minus_y<T: KNumber, const N: usize>(
 /// `start_i + Σ_j c_ij delta_j`, each term added to `start_i` in `j`'s order: the second
 /// sum of Krawczyk's operator ([`k_operator`] with `delta = x − mid`; the feet's tube with
 /// its radii `[−r_j, r_j]`, and its coefficients' iteration and defect).
-pub(crate) fn plus_c_times<T: Ring, const N: usize>(
+pub fn plus_c_times<T: Ring, const N: usize>(
     start: [T; N],
     c: &[[T; N]; N],
     delta: &[T; N],
@@ -331,7 +332,7 @@ pub(crate) fn plus_c_times<T: Ring, const N: usize>(
 /// caller keeps its own centre, first box, preconditioner and widening, and a caller whose
 /// proof needs `q < 1` tests it itself (tangency-labs/solidcraft#15140). It is
 /// [`plus_c_times`] after [`start_minus_y`] from `mid`, with `delta = x − mid`.
-pub(crate) fn k_operator<const N: usize>(
+pub fn k_operator<const N: usize>(
     mid: &[f64; N],
     y: &[[f64; N]; N],
     g: &[Ivl; N],

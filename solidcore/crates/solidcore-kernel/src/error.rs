@@ -1651,7 +1651,7 @@ impl ErrorKind {
     /// The kind of an error that carries only a C++ status ([`SolidError::Upstream`],
     /// until it is retired): the status's kind where solidcore has one for it,
     /// [`ErrorKind::Failed`] otherwise.
-    pub(crate) const fn of_status(status: i32) -> Self {
+    pub const fn of_status(status: i32) -> Self {
         match status {
             SM_ERR_INVALID_INPUT => Self::InvalidInput,
             SM_ERR_NULL_POINTER => Self::Missing,
@@ -3684,14 +3684,15 @@ mod tests {
 /// Samples for the tests of the decisions that read [`SolidError::upstream_status`] (#13790):
 /// typed failures that replaced an [`SolidError::Upstream`], and typed failures that never
 /// stood for an upstream status.
-#[cfg(test)]
-pub(crate) mod replaced_upstream_samples {
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::missing_panics_doc, reason = "samples for tests")]
+pub mod replaced_upstream_samples {
     use super::SolidError;
 
     /// The typed failures of five areas that replaced an `Upstream` with `code` (#13790):
     /// an intersection's, a geometry utility's, a topology routine's, an offset routine's and
     /// a blend routine's, at `entity` when one is given.
-    pub(crate) fn replaced_upstream(
+    pub fn replaced_upstream(
         operation: &'static str,
         code: i32,
         entity: Option<crate::error::EntityRef>,
@@ -3729,7 +3730,7 @@ pub(crate) mod replaced_upstream_samples {
 
     /// Typed failures with `code` that never stood for an upstream status (#13790): a sweep's
     /// station cap and a curve length's floor.
-    pub(crate) fn native_failures(operation: &'static str, code: i32) -> [SolidError; 2] {
+    pub fn native_failures(operation: &'static str, code: i32) -> [SolidError; 2] {
         use crate::error::{curve::CurveFailure, sweep::SweepFailure, Failure, Reason};
         let typed = |reason: Reason| {
             Failure::new(operation, reason)

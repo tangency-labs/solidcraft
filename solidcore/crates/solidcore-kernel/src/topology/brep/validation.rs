@@ -33,7 +33,7 @@ pub use assert_valid::{
     validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
     ValidityScope,
 };
-pub(crate) use pointers::validate_geometry;
+pub use pointers::validate_geometry;
 pub(crate) use pointers::GROWTH_PAST_RATIO;
 pub use pointers::{
     edge_tube_reaches, edge_tube_reaches_trimmed, validate_pointers, vertex_ball_reaches,

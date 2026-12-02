@@ -295,7 +295,7 @@ pub struct CanonicalData<'a> {
 #[derive(Debug)]
 pub struct BSplineCurve {
     /// Image-space dimension (`SmCurve::m_lDim`).
-    pub(crate) dim: u64,
+    pub dim: u64,
     /// The NURB (`m_pNurb`); `None` is `NULL`.
     pub nurb: Option<Curve>,
     /// `m_bNurbIsBorrowed`.

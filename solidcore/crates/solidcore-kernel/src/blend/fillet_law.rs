@@ -19,7 +19,7 @@ mod radii;
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
-pub(crate) const ONE_DERIVATIVE: &str =
+pub const ONE_DERIVATIVE: &str =
     "an evaluation asked for one derivative returns the point and the derivative";
 
 /// The kind of a fillet law (CO-PORTED from unit `blend.fillet_executive_p1`): the
@@ -186,7 +186,7 @@ const OP_EVAL: &str = "blend::fillet_executive::p1::FilletLaw::evaluate";
 
 /// A missing thing the executive built: a [`BlendFailure::Defect`] keeping the upstream
 /// `NER` status `SM_ERR_NULL_POINTER`.
-pub(crate) fn null_defect(op: &'static str, why: &'static str) -> SolidError {
+pub fn null_defect(op: &'static str, why: &'static str) -> SolidError {
     Failure::new(op, BlendFailure::Defect { why })
         .with_status(SM_ERR_NULL_POINTER)
         .into_error()

@@ -14,7 +14,8 @@ use crate::surface::surface::p2::PLANE_TYPE;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 
-pub(crate) const OP: &str = "blend::fillet_exact";
+/// The operation this module's failures name.
+pub const OP: &str = "blend::fillet_exact";
 
 /// `SmBlendQuadric::Kind`: the natural quadric a surface lies on, or an offset of a
 /// cylinder or sphere by its radius collapsed onto its axis (a line) or centre (a point).
@@ -84,7 +85,7 @@ impl Default for BlendQuadric {
 }
 
 /// `sm_Across`: the component of `v` square to the unit `dir`.
-pub(crate) fn across(v: Vec3, dir: Vec3) -> Vec3 {
+pub fn across(v: Vec3, dir: Vec3) -> Vec3 {
     v - dir * v.dot(dir)
 }
 
@@ -108,11 +109,7 @@ fn bspline_part<'a>(k: &Kernel, surface: &'a Surface) -> Result<Option<&'a BSpli
 }
 
 /// `pSurface->EvaluatePoint(crUV)` and `EvaluateNormal(crUV, TRUE, TRUE)`.
-pub(crate) fn point_and_normal(
-    k: &Kernel,
-    surface: &Surface,
-    uv: Point2,
-) -> Result<(Point3, Vec3)> {
+pub fn point_and_normal(k: &Kernel, surface: &Surface, uv: Point2) -> Result<(Point3, Vec3)> {
     let p = surface.evaluate_point(k, uv)?;
     let n = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
     Ok((p, n))
@@ -772,7 +769,7 @@ fn line_spine(a: &BlendQuadric, b: &BlendQuadric, centre: Point3) -> Option<(Poi
 
 /// `sm_LinesMeet`: the point where two lines meet within `tol` (their nearest points'
 /// midpoint), `None` when they are parallel or miss each other.
-pub(crate) fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -> Option<Point3> {
+pub fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -> Option<Point3> {
     let w = p0 - p1;
     let b = d0.dot(d1);
     let den = d0.dot(d0) * d1.dot(d1) - b * b;
@@ -791,12 +788,7 @@ pub(crate) fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -
 
 /// `sm_Coaxial`: whether two quadrics of revolution (or a plane, or a sphere's centre)
 /// share their axis within `tol` at a distance `reach` from it; the axis.
-pub(crate) fn coaxial(
-    a: &BlendQuadric,
-    b: &BlendQuadric,
-    tol: f64,
-    reach: f64,
-) -> Option<(Point3, Vec3)> {
+pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Option<(Point3, Vec3)> {
     use QuadricKind as Q;
     let point_a = matches!(a.kind, Q::Sphere | Q::Point);
     let point_b = matches!(b.kind, Q::Sphere | Q::Point);
@@ -847,7 +839,7 @@ pub(crate) fn coaxial(
 
 /// `sm_InscribedRadius`: the radius of the ball about `c`, a point of the axis, that the
 /// cylinder or cone touches along a circle (negative: `c` beyond the apex).
-pub(crate) fn inscribed_radius(q: &BlendQuadric, c: Point3) -> f64 {
+pub fn inscribed_radius(q: &BlendQuadric, c: Point3) -> f64 {
     if q.kind == QuadricKind::Cylinder {
         return q.radius;
     }
@@ -887,11 +879,7 @@ fn pair_plane(
 /// One of the pair's two planes, by `sign`: (x - c).n = k, as `n`, `k` and the length of
 /// `n`; `None` for a plane not defined (the quadrics' axes along each other). `n` depends
 /// on the quadrics' axes alone, so a sign names the same plane's normal for every offset.
-pub(crate) fn pair_plane_form(
-    q: &[BlendQuadric; 2],
-    rho: f64,
-    sign: f64,
-) -> Option<(Vec3, f64, f64)> {
+pub fn pair_plane_form(q: &[BlendQuadric; 2], rho: f64, sign: f64) -> Option<(Vec3, f64, f64)> {
     let mut u = [Vec3::ZERO; 2];
     let mut kk = [0.0; 2];
     let mut s = [0.0; 2];
@@ -1335,7 +1323,7 @@ pub fn classify_ball_on_collapsed_offset(centre: Point3, tol: f64, blend: &mut E
 /// lies on that face along its contact arc), else it is traced. Its offset is read as the
 /// line through the centre ([`QuadricKind::Line`]), its direction that contact arc's axis,
 /// set where it is built.
-pub(crate) fn classify_faces(faces: [BlendQuadric; 2], inputs: &ClassInputs) -> ExactBlend {
+pub fn classify_faces(faces: [BlendQuadric; 2], inputs: &ClassInputs) -> ExactBlend {
     let tol = inputs.tol;
     let mut blend = ExactBlend {
         inputs: Some(*inputs),
@@ -1436,12 +1424,25 @@ pub fn classify_supports(
 /// axis and `z` the height along it from `a`: a line `p + t e` or a circle about `c` of
 /// radius `r`. `None` for a quadric that is not coaxial with it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Meridian {
-    Line { p: Point2, e: Point2 },
-    Circle { c: Point2, r: f64 },
+pub enum Meridian {
+    /// The line `p + t e`.
+    Line {
+        /// A point of the line.
+        p: Point2,
+        /// Its direction.
+        e: Point2,
+    },
+    /// The circle about `c` of radius `r`.
+    Circle {
+        /// Its centre.
+        c: Point2,
+        /// Its radius.
+        r: f64,
+    },
 }
 
-pub(crate) fn meridian(q: &BlendQuadric, a: Point3, d: Vec3) -> Option<Meridian> {
+/// The [`Meridian`] of `q` about the axis through `a` along the unit `d`; `None` for a quadric that is not coaxial with it.
+pub fn meridian(q: &BlendQuadric, a: Point3, d: Vec3) -> Option<Meridian> {
     let z = |x: Point3| (x - a).dot(d);
     let rho = |x: Point3| across(x - a, d).length();
     Some(match q.kind {
@@ -1480,7 +1481,7 @@ pub(crate) fn meridian(q: &BlendQuadric, a: Point3, d: Vec3) -> Option<Meridian>
 }
 
 /// The crossings of two meridians (at most two).
-pub(crate) fn meridians_cross(a: Meridian, b: Meridian) -> Vec<Point2> {
+pub fn meridians_cross(a: Meridian, b: Meridian) -> Vec<Point2> {
     let cross2 = |u: Point2, v: Point2| u.x * v.y - u.y * v.x;
     let sub = |u: Point2, v: Point2| Point2::new(u.x - v.x, u.y - v.y);
     let line_circle = |p: Point2, e: Point2, c: Point2, r: f64| {
@@ -1644,7 +1645,7 @@ pub fn class_surface(
 }
 
 /// Where two meridian lines meet (`None` when parallel).
-pub(crate) fn meet(a: ([f64; 2], [f64; 2]), b: ([f64; 2], [f64; 2])) -> Option<[f64; 2]> {
+pub fn meet(a: ([f64; 2], [f64; 2]), b: ([f64; 2], [f64; 2])) -> Option<[f64; 2]> {
     let ([px, py], [dx, dy]) = a;
     let ([qx, qy], [ex, ey]) = b;
     let cross = dx * ey - dy * ex;

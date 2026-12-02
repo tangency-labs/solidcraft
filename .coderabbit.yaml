@@ -94,7 +94,7 @@ reviews:
         through a kernel call: per solidcore/docs/layers.md it becomes a kernel primitive with its
         own tests, and ops calls it.
 
-    - path: "solidcore/crates/solidcore-kernel/src/blend/**"
+    - path: "solidcore/crates/solidcore-blend/src/**"
       instructions: |
         Fillets, chamfers, corners and setbacks: docs/generic-blend.md. They are one rolling-ball
         construction (spine, rails, section, ends, corners, fold check, overflow); a failing case

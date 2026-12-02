@@ -77,13 +77,13 @@ pub mod ball;
 pub mod chamfer;
 pub mod crossing_ends;
 pub mod end;
-pub mod event;
+pub use solidcore_kernel::blend::blend_corner::event;
 pub mod join_gap;
 pub mod mixed;
-pub mod on_face;
-pub mod patch;
+pub use solidcore_kernel::blend::blend_corner::on_face;
+pub use solidcore_kernel::blend::blend_corner::patch;
 pub(crate) mod piece;
-pub(crate) mod proved_trim;
+pub(crate) use solidcore_kernel::blend::blend_corner::proved_trim;
 pub mod rollover;
 pub mod section_mitre;
 pub mod separate_ends;
@@ -91,7 +91,7 @@ pub mod setback;
 pub mod support_ball;
 pub mod swept;
 pub mod tight_corner;
-pub mod tight_spec;
+pub use solidcore_kernel::blend::blend_corner::tight_spec;
 
 const OP_CLASSIFY: &str = "blend::blend_corner::classify";
 // The typed failures of the blend corner and its Swept turn and End (`swept`, `end`), each

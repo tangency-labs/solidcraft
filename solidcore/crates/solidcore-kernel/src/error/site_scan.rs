@@ -899,10 +899,12 @@ fn crate_sources() -> &'static [(String, String)] {
     SOURCES.get_or_init(|| {
         let solidcore = Path::new(env!("CARGO_MANIFEST_DIR"));
         let ops = solidcore.join("../solidcore-ops");
+        let blend = solidcore.join("../solidcore-blend");
         let offset = solidcore.join("../solidcore-offset");
         let mut out = Vec::new();
         for (name, dir, least) in [
             ("solidcore", solidcore, 400),
+            ("solidcore-blend", &*blend, 100),
             ("solidcore-offset", &*offset, 18),
             ("solidcore-ops", &*ops, 20),
         ] {

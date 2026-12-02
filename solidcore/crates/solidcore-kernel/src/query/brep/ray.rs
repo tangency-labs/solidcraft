@@ -19,7 +19,7 @@
 //! open mid-edit.
 
 mod live;
-pub(crate) use live::{
+pub use live::{
     solve_mutable_brep_point, solve_mutable_brep_point_kept, solve_mutable_ray, KeptFaceCaches,
 };
 pub use live::{

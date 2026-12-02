@@ -2088,7 +2088,7 @@ jobs:
       # The packaging check SolidCore's release workflow runs before publishing (no secrets).
       - name: Publish dry run
         if: matrix.check == 'publish dry run'
-        run: cargo publish -p solidcore-kernel -p solidcore-offset -p solidcore --locked --dry-run
+        run: cargo publish -p solidcore-kernel -p solidcore-blend -p solidcore-offset -p solidcore --locked --dry-run
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of

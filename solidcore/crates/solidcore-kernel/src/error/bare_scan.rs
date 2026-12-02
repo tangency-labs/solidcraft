@@ -14,7 +14,8 @@
 //! converted.
 //!
 //! A file's library code is what is left once comments, string, raw-string and char
-//! literals are blanked and every `#[cfg(test)]` (or `#[cfg(all(test, ..))]`) item is
+//! literals are blanked and every `#[cfg(test)]` (or `#[cfg(all(test, ..))]`, or the
+//! `test-support` feature's `#[cfg(any(test, feature = ..))]`) item is
 //! removed, wherever it sits: a test module in the middle of a file, a test-only `fn` or
 //! `impl`, or an out-of-line `mod x;` whose file is then skipped. `#![cfg(test)]` makes
 //! the whole file test code. Blanking keeps every byte offset and line break, so the
@@ -219,7 +220,9 @@ fn test_cfg_at(s: &[u8], i: usize) -> Option<(usize, bool)> {
         .collect();
     let test = condensed == "cfg(test)"
         || condensed == "cfg(all(test))"
-        || condensed.starts_with("cfg(all(test,");
+        || condensed.starts_with("cfg(all(test,")
+        // test helpers the layer crates' tests share (`test-support`); the literal is blanked
+        || condensed.starts_with("cfg(any(test,feature=");
     test.then_some((end, inner))
 }
 
@@ -342,7 +345,7 @@ pub(in crate::error) fn library_files(area: &str, least: usize) -> Vec<(String, 
 }
 
 /// The kernel's layer crates, which hold the areas cut out of `solidcore-kernel`.
-const LAYER_CRATES: [&str; 1] = ["solidcore-offset"];
+const LAYER_CRATES: [&str; 2] = ["solidcore-blend", "solidcore-offset"];
 
 /// The library files of a whole crate, everything under `<crate_dir>/src`, as
 /// (path relative to `src` with `/` separators, text with LF line ends), sorted by path,

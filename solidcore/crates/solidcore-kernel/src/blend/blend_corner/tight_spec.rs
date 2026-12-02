@@ -26,7 +26,7 @@ const OP_CREATE: &str = "blend::blend_corner::tight_corner::TightCornerSpec::new
 const MIN_HALF_TURN_COS: f64 = 1.0e-4;
 
 /// Maximum `|n_i . n_F|` tolerated for walls square to the floor plane.
-pub(crate) const ORTHO_TOL: f64 = 1.0e-6;
+pub const ORTHO_TOL: f64 = 1.0e-6;
 
 /// Minimum `1 - cos(theta_0 / 2)` accepted (excludes parallel walls `theta_0 ~ 0`).
 const MIN_TURN_DROP: f64 = 1.0e-10;

@@ -9,7 +9,7 @@ pub mod p1;
 pub mod p2;
 pub mod p3;
 pub mod session;
-pub mod supported;
+pub use solidcore_kernel::blend::fillet_executive::supported;
 pub mod topology_changes;
 
 // Supported public paths; numbered modules are implementation partitions.

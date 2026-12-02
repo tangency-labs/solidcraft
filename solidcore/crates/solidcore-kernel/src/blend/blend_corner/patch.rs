@@ -11,12 +11,13 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::Surface;
 
-pub(crate) const OP_EXACT: &str = "blend::blend_corner::exact_mitre_curve";
+/// The operation an exact mitre curve's failures name.
+pub const OP_EXACT: &str = "blend::blend_corner::exact_mitre_curve";
 
 /// A defect of `op` where something the kernel built or just checked is missing (`why`),
 /// with the `SM_ERR_NULL_POINTER` status of the `NER` it replaces.
 #[track_caller]
-pub(crate) fn missing_defect(op: &'static str, why: &'static str) -> SolidError {
+pub fn missing_defect(op: &'static str, why: &'static str) -> SolidError {
     Failure::new(op, BlendFailure::Defect { why })
         .with_status(SM_ERR_NULL_POINTER)
         .into_error()
@@ -26,7 +27,7 @@ pub(crate) fn missing_defect(op: &'static str, why: &'static str) -> SolidError 
 /// point of `surface` nearest `point`. On a surface affine in its parameters (a plane's) the
 /// step from any `uv` lands on the foot, also where the foot is past the surface's box.
 /// `None` where the normal equations are singular.
-pub(crate) fn foot_step(
+pub fn foot_step(
     k: &Kernel,
     surface: &Surface,
     point: Point3,
@@ -65,7 +66,7 @@ pub(crate) fn foot_step(
 /// `sm_FootOnSurface`: the point of `surface` nearest `point` (on it), from the guess
 /// `uv`: Newton on the foot's normal equations, to rounding. `None` where it does not
 /// converge in 40 steps (or the normal equations are singular).
-pub(crate) fn foot_on_surface(
+pub fn foot_on_surface(
     k: &Kernel,
     surface: &Surface,
     point: Point3,
@@ -86,7 +87,7 @@ pub(crate) fn foot_on_surface(
 
 /// `sm_BernsteinProduct21`: the product of two polynomials in Bernstein form on [0, 1], of
 /// degrees 2 (`q`) and 1 (`l`): the cubic's Bernstein coefficients.
-pub(crate) fn bernstein_product_21(q: [f64; 3], l: [f64; 2]) -> [f64; 4] {
+pub fn bernstein_product_21(q: [f64; 3], l: [f64; 2]) -> [f64; 4] {
     [
         q[0] * l[0],
         (q[0] * l[1] + 2.0 * q[1] * l[0]) / 3.0,
@@ -97,7 +98,7 @@ pub(crate) fn bernstein_product_21(q: [f64; 3], l: [f64; 2]) -> [f64; 4] {
 
 /// A rational B-spline of one span (`SmBSplineCurve::CreateCanonical`, end
 /// multiplicities `degree + 1` on `knots`).
-pub(crate) fn rational_span(
+pub fn rational_span(
     dim: u64,
     degree: usize,
     points: &[Point3],
