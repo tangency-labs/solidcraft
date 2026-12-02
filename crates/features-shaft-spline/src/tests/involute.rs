@@ -1004,10 +1004,10 @@ fn the_flank_and_fillet_chains_are_proved_and_never_coarser() -> solidcore::Resu
     for e in corpus() {
         let Ok(flank) = e.flank() else { continue };
         let fillet = lift(e.fillet())?;
-        if hubs.len() < 40 {
-            if let Ok(hub) = hub_for(&e, &fit()) {
-                hubs.push(hub);
-            }
+        if hubs.len() < 40
+            && let Ok(hub) = hub_for(&e, &fit())
+        {
+            hubs.push(hub);
         }
         for tolerance in TOLERANCES {
             compare_chains(

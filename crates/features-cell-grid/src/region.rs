@@ -91,12 +91,11 @@ pub(crate) fn dedupe(poly: Vec<Vec2>) -> Vec<Vec2> {
             out.push(p);
         }
     }
-    if out.len() > 1 {
-        if let (Some(f), Some(l)) = (out.first(), out.last()) {
-            if f.distance(*l) <= tol {
-                out.pop();
-            }
-        }
+    if out.len() > 1
+        && let (Some(f), Some(l)) = (out.first(), out.last())
+        && f.distance(*l) <= tol
+    {
+        out.pop();
     }
     out
 }
@@ -246,11 +245,11 @@ pub(crate) fn circle_segment_points(c: Vec2, r: f64, a: Vec2, b: Vec2) -> ([Vec2
     let slack = 1e-12 * len;
     for along in [-half, half] {
         let p = foot + u * along;
-        if (-slack..=len + slack).contains(&(p - a).dot(u)) {
-            if let Some(slot) = out.get_mut(n) {
-                *slot = p;
-                n += 1;
-            }
+        if (-slack..=len + slack).contains(&(p - a).dot(u))
+            && let Some(slot) = out.get_mut(n)
+        {
+            *slot = p;
+            n += 1;
         }
     }
     (out, n)
@@ -295,11 +294,11 @@ fn quarter_angles(lo: f64, hi: f64, base: f64) -> ([f64; 8], usize) {
         if a >= hi {
             break;
         }
-        if a > lo {
-            if let Some(slot) = out.get_mut(n) {
-                *slot = a;
-                n += 1;
-            }
+        if a > lo
+            && let Some(slot) = out.get_mut(n)
+        {
+            *slot = a;
+            n += 1;
         }
     }
     (out, n)
@@ -421,11 +420,11 @@ impl Prim {
         let mut cuts = [0.0f64; 8];
         let mut nc = 0;
         for &a in quarters.iter().take(nq) {
-            if det::sin(a).abs() > 0.5 {
-                if let Some(slot) = cuts.get_mut(nc) {
-                    *slot = a;
-                    nc += 1;
-                }
+            if det::sin(a).abs() > 0.5
+                && let Some(slot) = cuts.get_mut(nc)
+            {
+                *slot = a;
+                nc += 1;
             }
         }
         let Some(cuts) = cuts.get_mut(..nc) else {

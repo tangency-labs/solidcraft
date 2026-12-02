@@ -549,11 +549,12 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
         if l_mer <= 1e-12 {
             for i in 0..32 {
                 let phi = core::f64::consts::TAU * f64::from(i) / 32.0;
-                if let Some((h, d_sq, _)) = eval_at(theta, phi) {
-                    if d_sq <= r_reach * r_reach + 1e-9 && h > best_h {
-                        best_h = h;
-                        best_phi = phi;
-                    }
+                if let Some((h, d_sq, _)) = eval_at(theta, phi)
+                    && d_sq <= r_reach * r_reach + 1e-9
+                    && h > best_h
+                {
+                    best_h = h;
+                    best_phi = phi;
                 }
             }
             return (best_h >= 0.0).then_some((best_h, best_phi));
@@ -576,16 +577,16 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
         for i in 0..=32 {
             let delta = d_lo + (d_hi - d_lo) * f64::from(i) / 32.0;
             let phi = phi_peak + delta;
-            if let Some((h, d_sq, _)) = eval_at(theta, phi) {
-                if d_sq <= r_reach * r_reach + 1e-9 {
-                    if first_valid.is_none() {
-                        first_valid = Some(delta);
-                    }
-                    last_valid = Some(delta);
-                    if h > best_h {
-                        best_h = h;
-                        best_phi = phi;
-                    }
+            if let Some((h, d_sq, _)) = eval_at(theta, phi)
+                && d_sq <= r_reach * r_reach + 1e-9
+            {
+                if first_valid.is_none() {
+                    first_valid = Some(delta);
+                }
+                last_valid = Some(delta);
+                if h > best_h {
+                    best_h = h;
+                    best_phi = phi;
                 }
             }
         }
@@ -631,25 +632,26 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
     ] {
         for i in 0..=steps {
             let theta = lo + (hi - lo) * (i as f64) / (steps as f64);
-            if let Some((h, phi)) = best_for_theta(theta) {
-                if h > best_val {
-                    best_val = h;
-                    best_theta = theta;
-                    best_phi = phi;
-                    best_step = step_scale;
-                }
+            if let Some((h, phi)) = best_for_theta(theta)
+                && h > best_val
+            {
+                best_val = h;
+                best_theta = theta;
+                best_phi = phi;
+                best_step = step_scale;
             }
         }
     }
     let (mut dt, mut dp) = (best_step, (r_reach / minor).min(core::f64::consts::FRAC_PI_4));
     for _ in 0..16 {
         for (ot, op) in [(dt, 0.0), (-dt, 0.0), (0.0, dp), (0.0, -dp), (dt, dp), (-dt, -dp), (dt, -dp), (-dt, dp)] {
-            if let Some((h, d_sq, _)) = eval_at(best_theta + ot, best_phi + op) {
-                if d_sq <= r_reach * r_reach + 1e-9 && h > best_val {
-                    best_val = h;
-                    best_theta += ot;
-                    best_phi += op;
-                }
+            if let Some((h, d_sq, _)) = eval_at(best_theta + ot, best_phi + op)
+                && d_sq <= r_reach * r_reach + 1e-9
+                && h > best_val
+            {
+                best_val = h;
+                best_theta += ot;
+                best_phi += op;
             }
         }
         dt *= 0.5;
@@ -1179,10 +1181,10 @@ pub fn spline_face_entry_rise(
                 let vm = 0.5 * (patch.vc + patch.vd);
                 let mut any_front = false;
                 for (su, sv) in [(um, vm), (patch.ua, patch.vc), (patch.ub, patch.vc), (patch.ua, patch.vd), (patch.ub, patch.vd)] {
-                    if let Some(sn_n) = consider(&mut best_h, &mut best_uv, &mut best_q, su, sv) {
-                        if sn_n >= -1e-6 {
-                            any_front = true;
-                        }
+                    if let Some(sn_n) = consider(&mut best_h, &mut best_uv, &mut best_q, su, sv)
+                        && sn_n >= -1e-6
+                    {
+                        any_front = true;
                     }
                 }
                 let far_x = min_x.abs().max(max_x.abs());
@@ -1276,10 +1278,10 @@ pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f
         zs.sort_by(f64::total_cmp);
         let mut dedup: Vec<f64> = Vec::new();
         for z in zs {
-            if let Some(&last) = dedup.last() {
-                if z - last <= sep {
-                    continue;
-                }
+            if let Some(&last) = dedup.last()
+                && z - last <= sep
+            {
+                continue;
             }
             dedup.push(z);
         }
@@ -1304,14 +1306,14 @@ pub fn entry_lump_reentry(k: &Kernel, b: &mut Brep, origin: [f64; 3], normal: [f
             let Ok(pc) = classifier.point_3d_classify(k, pt, zone_tol, true) else {
                 continue;
             };
-            if let Some(solidcore::error::EntityRef::Region(region)) = pc.object() {
-                if let Ok(mat) = region_material(classifier.brep(), region) {
-                    if !mat {
-                        saw_air = true;
-                    } else if saw_air {
-                        min_reentry = Some(min_reentry.map_or(za, |m| m.min(za)));
-                        break;
-                    }
+            if let Some(solidcore::error::EntityRef::Region(region)) = pc.object()
+                && let Ok(mat) = region_material(classifier.brep(), region)
+            {
+                if !mat {
+                    saw_air = true;
+                } else if saw_air {
+                    min_reentry = Some(min_reentry.map_or(za, |m| m.min(za)));
+                    break;
                 }
             }
         }

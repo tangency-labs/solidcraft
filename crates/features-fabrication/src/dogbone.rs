@@ -103,10 +103,10 @@ impl Options {
         if !(self.radius.is_finite() && self.radius > 0.0 && self.radius <= MAX_SIZE) {
             return Err(invalid("the bit's radius must be more than 0 and at most 10⁶ mm"));
         }
-        if let Style::Minimal { gap } = self.style {
-            if !(gap.is_finite() && (0.0..=MAX_SIZE).contains(&gap)) {
-                return Err(invalid("the minimal style's gap must be at least 0 and at most 10⁶ mm"));
-            }
+        if let Style::Minimal { gap } = self.style
+            && !(gap.is_finite() && (0.0..=MAX_SIZE).contains(&gap))
+        {
+            return Err(invalid("the minimal style's gap must be at least 0 and at most 10⁶ mm"));
         }
         if !(self.max_angle.is_finite() && self.max_angle > 0.0 && self.max_angle <= std::f64::consts::PI) {
             return Err(invalid("the largest corner angle must be in (0°, 180°]"));

@@ -349,7 +349,7 @@ impl FootBlend {
         }
         let middle = interval.evaluate(0.5);
         let (_, tangent) = blend.root_at(k, middle)?;
-        let picked = bead_end::bead_pair(k, target, edge_id, pair, middle)?;
+        let picked = bead_pair(k, target, edge_id, pair, middle)?;
         let mut sides: Vec<FootSide> = Vec::with_capacity(2);
         for side in &picked {
             let surface = target
@@ -386,8 +386,8 @@ impl FootBlend {
         let [first, second] = picked;
         for i in 1..=9 {
             let t = interval.evaluate(f64::from(i) / 10.0);
-            let (_, n1, _) = bead_end::read_edge_use(k, target, first.eu, t)?;
-            let (b2, _, _) = bead_end::read_edge_use(k, target, second.eu, t)?;
+            let (_, n1, _) = read_edge_use(k, target, first.eu, t)?;
+            let (b2, _, _) = read_edge_use(k, target, second.eu, t)?;
             if n1.unitize()?.dot(b2) <= EFF_ZERO_RAD {
                 return Err(SolidError::invalid_input(
                     OP,

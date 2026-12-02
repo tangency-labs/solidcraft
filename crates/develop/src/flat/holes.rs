@@ -7,5 +7,4 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::math::Vec2;
 pub use solidcore::prism::circles::{Circle, note_beside, same_circle};

@@ -707,15 +707,15 @@ fn chamfer_size(
     if distance2.is_some() && angle.is_some() {
         return Err(TeethFailure::Refused(PlanRefusal::ChamferBothShapes { distance2: names.distance2, angle: names.angle, chamfer: names.chamfer }));
     }
-    if let Some(value) = distance2 {
-        if !(value.is_finite() && value > 0.0 && value <= MOST_MM) {
-            return Err(TeethFailure::Refused(PlanRefusal::ChamferDistanceRange { quantity: names.distance2, most: MOST_MM, value }));
-        }
+    if let Some(value) = distance2
+        && !(value.is_finite() && value > 0.0 && value <= MOST_MM)
+    {
+        return Err(TeethFailure::Refused(PlanRefusal::ChamferDistanceRange { quantity: names.distance2, most: MOST_MM, value }));
     }
-    if let Some(value) = angle {
-        if !(value.is_finite() && value > 0.0 && value < 90.0) {
-            return Err(TeethFailure::Refused(PlanRefusal::ChamferAngleRange { quantity: names.angle, value }));
-        }
+    if let Some(value) = angle
+        && !(value.is_finite() && value > 0.0 && value < 90.0)
+    {
+        return Err(TeethFailure::Refused(PlanRefusal::ChamferAngleRange { quantity: names.angle, value }));
     }
     let Some(size) = size.filter(|size| *size > 0.0) else {
         return Ok(None);
@@ -780,10 +780,10 @@ pub(crate) fn plan_typed(n: &SplineNumbers) -> Result<SplinePlan, TeethFailure> 
     }
     number(n.cutter_diameter, SplineQuantity::CutterDiameter)?;
     for (chamfer, quantity) in [(n.end_chamfer, SplineQuantity::EndChamfer), (n.entry_chamfer, SplineQuantity::EntryChamfer)] {
-        if let Some(size) = number(chamfer, quantity)? {
-            if !(0.0..=MOST_MM).contains(&size) {
-                return Err(TeethFailure::Refused(PlanRefusal::ChamferRange { quantity, most: MOST_MM, value: size }));
-            }
+        if let Some(size) = number(chamfer, quantity)?
+            && !(0.0..=MOST_MM).contains(&size)
+        {
+            return Err(TeethFailure::Refused(PlanRefusal::ChamferRange { quantity, most: MOST_MM, value: size }));
         }
     }
     let end_chamfer = chamfer_size(

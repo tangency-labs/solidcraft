@@ -223,10 +223,10 @@ pub fn bores(record: &Record) -> Result<Vec<Bore>, SolidError> {
             Some(Surface::Cone { frame, radius_at_origin, half_angle })
                 if material_outside(f.forward) && radius_at_origin.is_finite() && half_angle.is_finite() =>
             {
-                if let Some((point, axis)) = frame_axis(frame) {
-                    if let Some(t) = frame_extent(f) {
-                        cones.push(Cone { point, axis, radius_at_origin: *radius_at_origin, half_angle: *half_angle, t });
-                    }
+                if let Some((point, axis)) = frame_axis(frame)
+                    && let Some(t) = frame_extent(f)
+                {
+                    cones.push(Cone { point, axis, radius_at_origin: *radius_at_origin, half_angle: *half_angle, t });
                 }
             }
             _ => {}
@@ -510,10 +510,10 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
     let cell = o.axis_tolerance.max(1e-9);
     let mut cells: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
     for &r in &rounds {
-        if let Some(b) = bore(r) {
-            if let Some(c) = foot(b, cell) {
-                cells.entry(c).or_default().push(r);
-            }
+        if let Some(b) = bore(r)
+            && let Some(c) = foot(b, cell)
+        {
+            cells.entry(c).or_default().push(r);
         }
     }
     for (here, members) in &cells {
@@ -564,24 +564,25 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
             if crosses > MAX_CROSSES {
                 return Err(too_many());
             }
-            if let Some(sl) = bore(s) {
-                if parallel(sl.axis, axis) && offset(p, axis, sl) <= o.axis_tolerance {
-                    // The slot joins the line only where a round bore could actually run
-                    // with it: a bore far along the axis never reaches the slot's stretch,
-                    // and a slot held by such a bore would lose the slots it should stack
-                    // with.
-                    let st = extent(sl, p, axis);
-                    let reach = members.iter().any(|&m| {
-                        bore(m).is_some_and(|b| {
-                            let (m0, m1) = extent(b, p, axis);
-                            m0 <= st.1 + o.touching && st.0 <= m1 + o.touching
-                        })
-                    });
-                    if reach {
-                        members.push(s);
-                        if let Some(x) = threaded.get_mut(s) {
-                            *x = true;
-                        }
+            if let Some(sl) = bore(s)
+                && parallel(sl.axis, axis)
+                && offset(p, axis, sl) <= o.axis_tolerance
+            {
+                // The slot joins the line only where a round bore could actually run
+                // with it: a bore far along the axis never reaches the slot's stretch,
+                // and a slot held by such a bore would lose the slots it should stack
+                // with.
+                let st = extent(sl, p, axis);
+                let reach = members.iter().any(|&m| {
+                    bore(m).is_some_and(|b| {
+                        let (m0, m1) = extent(b, p, axis);
+                        m0 <= st.1 + o.touching && st.0 <= m1 + o.touching
+                    })
+                });
+                if reach {
+                    members.push(s);
+                    if let Some(x) = threaded.get_mut(s) {
+                        *x = true;
                     }
                 }
             }
@@ -597,10 +598,10 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
             if crosses > MAX_CROSSES {
                 return Err(too_many());
             }
-            if let (Some(a), Some(b)) = (bore(i), bore(j)) {
-                if same_slot_line(a, b, o.axis_tolerance) {
-                    join(&mut parent, i, j);
-                }
+            if let (Some(a), Some(b)) = (bore(i), bore(j))
+                && same_slot_line(a, b, o.axis_tolerance)
+            {
+                join(&mut parent, i, j);
             }
         }
     }

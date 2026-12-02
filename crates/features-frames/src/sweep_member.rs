@@ -202,10 +202,8 @@ pub fn orient(pieces: &mut [Piece]) -> Result<(), Refusal> {
     }
     if let (Some(first), Some(next)) = (pieces.first(), pieces.get(1)) {
         let flip = first.a.distance(next.a).min(first.a.distance(next.b)) < first.b.distance(next.a).min(first.b.distance(next.b));
-        if flip {
-            if let Some(first) = pieces.first_mut() {
-                first.reverse();
-            }
+        if flip && let Some(first) = pieces.first_mut() {
+            first.reverse();
         }
     }
     let mut end = None;

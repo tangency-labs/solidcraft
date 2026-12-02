@@ -404,14 +404,14 @@ impl Lattice {
     fn base_family(&self, k: usize) -> Family {
         match self.kind {
             Kind::Hex { h, r } => {
-                if k % 2 == 0 {
+                if k.is_multiple_of(2) {
                     Family::one(self.p / 2.0, 0.0)
                 } else {
                     Family::two(h, r / 2.0, -r / 2.0)
                 }
             }
             Kind::Square => {
-                if k % 2 == 0 {
+                if k.is_multiple_of(2) {
                     Family::two(self.p, self.s / 2.0, -self.s / 2.0)
                 } else {
                     Family::one(self.p / SQRT_2, 0.0)

@@ -1122,10 +1122,10 @@ fn old_one_piece(run: &[Piece], tolerance: f64) -> Result<(Piece, f64), TeethFai
     let mut points: Vec<Point> = Vec::new();
     for piece in run {
         let start = piece.start().ok_or(NOT_JOINED)?;
-        if let Some(&previous) = points.last() {
-            if distance(previous, start) > join {
-                return Err(NOT_JOINED);
-            }
+        if let Some(&previous) = points.last()
+            && distance(previous, start) > join
+        {
+            return Err(NOT_JOINED);
         }
         let own = match piece {
             Piece::Curve { points, .. } => points.clone(),

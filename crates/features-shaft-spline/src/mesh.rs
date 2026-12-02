@@ -173,12 +173,11 @@ pub(crate) fn gap_typed(a: &Body, b: &Body, reach: f64) -> Result<Option<Gap>, T
         // surface there only if the two distances together are no more than the piece is long.
         let mut note = |chord: usize, was: f64, from_point: Point, is: f64, to_point: Point| {
             let piece = det::hypot(from_point[0] - to_point[0], from_point[1] - to_point[1]);
-            if stride > reach || was + is <= piece * (1.0 + 1e-9) {
-                if let Ok(index) = u32::try_from(chord) {
-                    if may_cross.last() != Some(&index) {
-                        may_cross.push(index);
-                    }
-                }
+            if (stride > reach || was + is <= piece * (1.0 + 1e-9))
+                && let Ok(index) = u32::try_from(chord)
+                && may_cross.last() != Some(&index)
+            {
+                may_cross.push(index);
             }
         };
         for (i, (p, q)) in edges(&from.points).enumerate() {
@@ -192,12 +191,13 @@ pub(crate) fn gap_typed(a: &Body, b: &Body, reach: f64) -> Result<Option<Gap>, T
                     // though the point looked from is not in the other's (a corner of the other
                     // part over a long side of this one). The other part's own points find that,
                     // unless the distance is close to the reach.
-                    if distance >= 0.0 && distance * distance + stride * stride / 4.0 > reach * reach {
-                        if let Some(back) = own.signed(nearest, reach) {
-                            if back < 0.0 && least.is_none_or(|least| back < least.distance) {
-                                least = Some(Gap { distance: back, at: nearest });
-                            }
-                        }
+                    if distance >= 0.0
+                        && distance * distance + stride * stride / 4.0 > reach * reach
+                        && let Some(back) = own.signed(nearest, reach)
+                        && back < 0.0
+                        && least.is_none_or(|least| back < least.distance)
+                    {
+                        least = Some(Gap { distance: back, at: nearest });
                     }
                 }
                 if first {
@@ -217,10 +217,10 @@ pub(crate) fn gap_typed(a: &Body, b: &Body, reach: f64) -> Result<Option<Gap>, T
             note(chord, was, from_point, is, to_point);
         }
     }
-    if !least.is_some_and(|found| found.distance < 0.0) {
-        if let Some(found) = crossing(&grid_a, &grid_b, &may_cross, stride.min(reach), reach)? {
-            least = Some(found);
-        }
+    if !least.is_some_and(|found| found.distance < 0.0)
+        && let Some(found) = crossing(&grid_a, &grid_b, &may_cross, stride.min(reach), reach)?
+    {
+        least = Some(found);
     }
     Ok(least)
 }
@@ -300,10 +300,11 @@ fn crossing(grid_a: &Grid, grid_b: &Grid, near: &[u32], step: f64, reach: f64) -
                             continue;
                         }
                         let at = [from[0] + (to[0] - from[0]) * place / length, from[1] + (to[1] - from[1]) * place / length];
-                        if let Some(distance) = onto.signed(at, reach) {
-                            if distance < 0.0 && deepest.is_none_or(|found| distance < found.distance) {
-                                deepest = Some(Gap { distance, at });
-                            }
+                        if let Some(distance) = onto.signed(at, reach)
+                            && distance < 0.0
+                            && deepest.is_none_or(|found| distance < found.distance)
+                        {
+                            deepest = Some(Gap { distance, at });
                         }
                     }
                 }
@@ -407,11 +408,11 @@ impl<'a> Grid<'a> {
         let mut next = starts.clone();
         let mut entries = vec![0_u32; placed.len()];
         for &(c, index) in &placed {
-            if let Some(n) = next.get_mut(c as usize) {
-                if let Some(slot) = entries.get_mut(*n as usize) {
-                    *slot = index;
-                    *n = n.saturating_add(1);
-                }
+            if let Some(n) = next.get_mut(c as usize)
+                && let Some(slot) = entries.get_mut(*n as usize)
+            {
+                *slot = index;
+                *n = n.saturating_add(1);
             }
         }
         (grid.starts, grid.entries) = (starts, entries);
@@ -520,10 +521,10 @@ impl<'a> Grid<'a> {
         let around = (row.saturating_sub(1)..=(row + 1).min(self.rows.saturating_sub(1)))
             .flat_map(|r| (column.saturating_sub(1)..=(column + 1).min(self.columns.saturating_sub(1))).map(move |c| (c, r)));
         for (c, r) in std::iter::once((column, row)).chain(around.filter(|&cell| cell != (column, row))) {
-            if let Some((least, _, _)) = best {
-                if self.distance_to_cell(p, c, r) > least {
-                    continue;
-                }
+            if let Some((least, _, _)) = best
+                && self.distance_to_cell(p, c, r) > least
+            {
+                continue;
             }
             {
                 for &index in self.in_cell(c, r) {

@@ -496,7 +496,7 @@ impl Ring<'_> {
         let m = self.chain.len();
         // Chord i runs from point i to point i + 1 of the tooth (with the neighbours, points i + 1
         // and i + 2).
-        let mut level: Vec<Node> = (0..m / LEAF + usize::from(m % LEAF != 0))
+        let mut level: Vec<Node> = (0..m / LEAF + usize::from(!m.is_multiple_of(LEAF)))
             .map(|j| {
                 let (first, end) = (j * LEAF, ((j + 1) * LEAF).min(m));
                 let ends = points.get(first + 1..=end + 1).unwrap_or(&[]);
@@ -838,15 +838,15 @@ impl Outline {
                 }
                 size = size.max(x.abs()).max(y.abs());
             }
-            if let Piece::Curve { points, .. } = piece {
-                if points.len() < 2 || points.len() > MAX_CURVE_POINTS || points.iter().flatten().any(|v| !v.is_finite()) {
-                    return Err(NOT_FINITE);
-                }
+            if let Piece::Curve { points, .. } = piece
+                && (points.len() < 2 || points.len() > MAX_CURVE_POINTS || points.iter().flatten().any(|v| !v.is_finite()))
+            {
+                return Err(NOT_FINITE);
             }
-            if let Piece::Arc { centre, radius, start, sweep, .. } = piece {
-                if !(centre.iter().chain([radius, start, sweep]).all(|v| v.is_finite()) && *radius >= 0.0 && sweep.abs() <= TAU) {
-                    return Err(NOT_FINITE);
-                }
+            if let Piece::Arc { centre, radius, start, sweep, .. } = piece
+                && !(centre.iter().chain([radius, start, sweep]).all(|v| v.is_finite()) && *radius >= 0.0 && sweep.abs() <= TAU)
+            {
+                return Err(NOT_FINITE);
             }
             let within = less_gap(tolerance, *gap)?;
             if matches!(piece, Piece::Curve { .. }) {
@@ -865,10 +865,10 @@ impl Outline {
         }
         let join = 1e-9 * (1.0 + size);
         for pair in tooth.windows(2) {
-            if let [a, b] = pair {
-                if distance(a.end().ok_or(OPEN)?, b.start().ok_or(OPEN)?) > join {
-                    return Err(OPEN);
-                }
+            if let [a, b] = pair
+                && distance(a.end().ok_or(OPEN)?, b.start().ok_or(OPEN)?) > join
+            {
+                return Err(OPEN);
             }
         }
         let first = tooth.first().and_then(Piece::start).ok_or(OPEN)?;

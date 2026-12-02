@@ -201,11 +201,11 @@ fn relieve(body: &Brep, e: usize, along: Option<Vec3>, options: &Options, out: &
         skip(Why::NotStraight, out);
         return Ok(());
     }
-    if let Some(axis) = along {
-        if line.lean(axis).map_err(status)? > AXIS_TOLERANCE {
-            skip(Why::NotAlong, out);
-            return Ok(());
-        }
+    if let Some(axis) = along
+        && line.lean(axis).map_err(status)? > AXIS_TOLERANCE
+    {
+        skip(Why::NotAlong, out);
+        return Ok(());
     }
     let [first, second] = match edge.uses.as_slice() {
         [a, b] if a.face != b.face => [a.face as usize, b.face as usize],

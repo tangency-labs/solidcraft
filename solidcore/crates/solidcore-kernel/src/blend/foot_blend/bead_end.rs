@@ -1,39 +1,19 @@
 //! A weld bead's end on the foot blend: the faces it holds, the edge use it reads, the pair
 //! of faces it is built between.
 
-use crate::blend::blend_refusal::setback_below_resolution;
-use crate::blend::fillet_exact::ClassInputs;
-use crate::blend::fillet_executive::p1::is_radius_supported;
-use crate::blend::fillet_executive::NoRoomReason;
-use crate::boolean::api_brep::boolean_difference;
-use crate::curve::curve::p2::CurveKind;
-use crate::curve::curve::Curve;
-use crate::error::blend::{BlendFailure, WeldGap};
-use crate::error::{
-    Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge, TargetFace, TargetVertex,
-};
-use crate::geom::axis2_placement::Axis2Placement;
+use crate::error::blend::BlendFailure;
+use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::det;
-use crate::math::Vec2;
 use crate::math::EFF_ZERO_RAD;
-use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
-use crate::primitive::api_curves::create_line_segment;
-use crate::surface::plane::Plane;
-use crate::surface::procedural_blend::bead::{BeadArc, BeadDefinition, BeadSpan};
-use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
-use crate::surface::procedural_blend::exact::ExactRound;
-use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
-use crate::sweep::api_brep::create_linear_sweep;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 
 pub const OP: &str = "blend::weld_bead";
 

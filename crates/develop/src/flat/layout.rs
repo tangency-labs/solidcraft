@@ -255,10 +255,10 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
         }
     }
     for (flat, sides) in out.panels.iter_mut().zip(&sides) {
-        if let Some(flat) = flat {
-            if !sides.is_empty() {
-                *flat = cut_by_rips(flat, sides)?;
-            }
+        if let Some(flat) = flat
+            && !sides.is_empty()
+        {
+            *flat = cut_by_rips(flat, sides)?;
         }
     }
     out.cuts = sheet.corners.iter().filter_map(|c| corner_cut(&out, c)).collect();
@@ -824,10 +824,10 @@ fn cut_by_rips(flat: &FlatPanel, sides: &[RipSide]) -> Result<FlatPanel, Refusal
             let Some(end) = edges.get(i).map(|e| e.0.end()) else {
                 continue;
             };
-            if let Some((Seg2::Line { a, .. }, _)) = edges.get_mut((i + 1).checked_rem(count).unwrap_or(0)) {
-                if a.dist(end) <= hair {
-                    *a = end;
-                }
+            if let Some((Seg2::Line { a, .. }, _)) = edges.get_mut((i + 1).checked_rem(count).unwrap_or(0))
+                && a.dist(end) <= hair
+            {
+                *a = end;
             }
         }
         edges.retain(|(s, _)| s.length() > hair);

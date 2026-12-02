@@ -205,10 +205,11 @@ impl Sweep {
     /// A call that gives a number: an accepted one must be finite.
     fn number(&mut self, name: &'static str, f: impl FnOnce() -> solidcore::Result<f64>) -> solidcore::Result<f64> {
         let out = self.checked(name, f);
-        if let Ok(v) = out {
-            if !v.is_finite() && !KNOWN_NOT_FINITE.contains(&name) {
-                self.not_finite.push(format!("{name} gave {v}"));
-            }
+        if let Ok(v) = out
+            && !v.is_finite()
+            && !KNOWN_NOT_FINITE.contains(&name)
+        {
+            self.not_finite.push(format!("{name} gave {v}"));
         }
         out
     }

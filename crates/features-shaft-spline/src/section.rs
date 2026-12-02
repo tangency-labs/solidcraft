@@ -215,10 +215,10 @@ fn piece_segs(piece: &Piece, tolerance: f64, out: &mut Vec<Seg2>, joints: &mut V
                 None => e,
             })?;
             for (k, points) in pieces.iter().enumerate() {
-                if k > 0 {
-                    if let Some(&joint) = points.first() {
-                        joints.push(joint);
-                    }
+                if k > 0
+                    && let Some(&joint) = points.first()
+                {
+                    joints.push(joint);
                 }
                 out.push(bezier_seg(points)?);
             }

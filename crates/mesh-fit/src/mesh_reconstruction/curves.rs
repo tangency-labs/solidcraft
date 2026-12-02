@@ -199,10 +199,10 @@ fn fitted(points: &[Vec2], models: &[Circle], tolerance: f64, epsilon: f64) -> L
     let ring = ring_at_sharpest_corner(&points);
     // A whole circle has no preferred seam.
     for &model in models {
-        if let Some(Seg2::Arc { center, radius, sweep, .. }) = arc(&ring, model, tolerance, epsilon) {
-            if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-5 {
-                return circle(center, radius);
-            }
+        if let Some(Seg2::Arc { center, radius, sweep, .. }) = arc(&ring, model, tolerance, epsilon)
+            && (sweep.abs() - std::f64::consts::TAU).abs() < 1e-5
+        {
+            return circle(center, radius);
         }
     }
     let mut at = 0;

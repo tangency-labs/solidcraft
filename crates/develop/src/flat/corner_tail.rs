@@ -118,10 +118,10 @@ fn set_back_past_impl(region: &Region2, from: Vec2, m: Vec2, rise: f64, h: f64, 
     if let Some(first) = side_parents.first_mut() {
         *first = Some([Some(CornerTailParent { segment: k, whole: false }), None, None]);
     }
-    if pts.len() == 4 {
-        if let Some(last) = side_parents.last_mut() {
-            *last = Some([Some(CornerTailParent { segment: k, whole: false }), None, None]);
-        }
+    if pts.len() == 4
+        && let Some(last) = side_parents.last_mut()
+    {
+        *last = Some([Some(CornerTailParent { segment: k, whole: false }), None, None]);
     }
     if !up {
         side_parents.reverse();

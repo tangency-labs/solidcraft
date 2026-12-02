@@ -130,10 +130,11 @@ impl Flatten {
         if let Flatten::Cone { shift, scale } = *self {
             // Every line [`Flatten::seg`] follows by a spiral, within its piece budget.
             for s in std::iter::once(&r.outer).chain(&r.holes).flat_map(|lp| &lp.segs) {
-                if let Seg2::Line { a, b } = *s {
-                    if is_spiral(a, b) && spiral_pieces(a, b, shift, scale) > MAX_SPIRAL_PIECES as f64 {
-                        return Err(PanelRefusal::ConeSpiral);
-                    }
+                if let Seg2::Line { a, b } = *s
+                    && is_spiral(a, b)
+                    && spiral_pieces(a, b, shift, scale) > MAX_SPIRAL_PIECES as f64
+                {
+                    return Err(PanelRefusal::ConeSpiral);
                 }
             }
         }

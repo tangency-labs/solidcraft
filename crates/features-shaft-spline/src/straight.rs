@@ -581,11 +581,11 @@ fn corners_keep(shaft: &Profile, shaft_laid: &Laid, hub: &Profile, hub_laid: &La
     for (q, own) in outer_circles(shaft_laid) {
         let need = own + gap;
         let mut fits = dot(q, n) <= hub.offset - need + slack && length(q) <= hub.outer - need + slack;
-        if let OuterLaid::Round { centre, radius } = hub_laid.outer {
-            if radius > need {
-                let in_corner = dot(sub(q, centre), w) <= 0.0 && cross(centre, q) >= 0.0;
-                fits &= !in_corner || length(sub(q, centre)) <= radius - need + slack;
-            }
+        if let OuterLaid::Round { centre, radius } = hub_laid.outer
+            && radius > need
+        {
+            let in_corner = dot(sub(q, centre), w) <= 0.0 && cross(centre, q) >= 0.0;
+            fits &= !in_corner || length(sub(q, centre)) <= radius - need + slack;
         }
         if !fits {
             return Err(TeethFailure::Invalid(Why::HubRootRoundsTooClose));
@@ -594,11 +594,11 @@ fn corners_keep(shaft: &Profile, shaft_laid: &Laid, hub: &Profile, hub_laid: &La
     let (q, own) = (hub_laid.inner_centre.unwrap_or(hub_laid.inner_apex), hub.inner_round);
     let need = own + gap;
     let mut fits = dot(q, n) >= shaft.offset + need - slack && length(q) >= shaft.inner + need - slack;
-    if let Some(centre) = shaft_laid.inner_centre {
-        if shaft.inner_round > need {
-            let in_corner = dot(sub(q, centre), w) >= 0.0 && cross(centre, q) <= 0.0;
-            fits &= !in_corner || length(sub(q, centre)) <= shaft.inner_round - need + slack;
-        }
+    if let Some(centre) = shaft_laid.inner_centre
+        && shaft.inner_round > need
+    {
+        let in_corner = dot(sub(q, centre), w) >= 0.0 && cross(centre, q) <= 0.0;
+        fits &= !in_corner || length(sub(q, centre)) <= shaft.inner_round - need + slack;
     }
     if !fits {
         return Err(TeethFailure::Invalid(Why::HubTipsTooClose));

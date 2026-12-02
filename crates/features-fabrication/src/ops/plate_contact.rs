@@ -588,11 +588,11 @@ fn plan_joints(
         let (_, plan) = tab.tab_slot_plan_for(slot, p, &joint, spec, tol)?;
         let mut other_direction = None;
         for (plate, dir) in [(s, p.normal), (t, m)] {
-            if let Some(Some((had, by))) = dirs.get(plate) {
-                if !matches!(pc::bearing(*had, dir).map_err(status)?, pc::Bearing::Same | pc::Bearing::Opposite) {
-                    other_direction = Some(*by);
-                    break;
-                }
+            if let Some(Some((had, by))) = dirs.get(plate)
+                && !matches!(pc::bearing(*had, dir).map_err(status)?, pc::Bearing::Same | pc::Bearing::Opposite)
+            {
+                other_direction = Some(*by);
+                break;
             }
         }
         if let Some(by) = other_direction {

@@ -58,7 +58,7 @@ use solidcore::blend::fillet_exact::ClassInputs;
 use solidcore::blend::fillet_executive::NoRoomReason;
 use solidcore::blend::fillet_executive::p1::is_radius_supported;
 pub use solidcore::blend::foot_blend::bead_end::BeadEnd;
-use solidcore::blend::foot_blend::bead_end::{OP, PairSide, bead_pair, dropped, face_holds, read_edge_use};
+use solidcore::blend::foot_blend::bead_end::{OP, bead_pair, dropped, face_holds};
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::curve::curve::p2::CurveKind;
@@ -73,7 +73,7 @@ use solidcore::math::EFF_ZERO_RAD;
 use solidcore::math::Vec2;
 use solidcore::math::det;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
-use solidcore::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::nurbs::knots::Side;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::surface::plane::Plane;
@@ -84,8 +84,7 @@ use solidcore::surface::surface::Surface;
 use solidcore::surface::surface::p2::SurfaceKind;
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::edge;
-use solidcore::topology::edgeuse::p1 as eu1;
-use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use solidcore::topology::{Brep, EdgeId, FaceId, VertexId};
 
 /// The refusal of a bead the kernel does not build yet, for `gap`, at `site`.
 #[track_caller]
@@ -523,10 +522,10 @@ fn refuse_repeats_and_corners(target: &Brep, edges: &[EdgeId], pairs: &[Option<[
             if run_on {
                 let mine = bead_faces(target, e, pairs.get(i).copied().flatten())?;
                 let theirs = edges.get(j).map(|&other| bead_faces(target, other, pairs.get(j).copied().flatten())).transpose()?.flatten();
-                if let (Some(mine), Some(theirs)) = (mine, theirs) {
-                    if mine.iter().all(|f| theirs.contains(f)) {
-                        continue;
-                    }
+                if let (Some(mine), Some(theirs)) = (mine, theirs)
+                    && mine.iter().all(|f| theirs.contains(f))
+                {
+                    continue;
                 }
             }
             return Err(not_built(WeldGap::BeadsMeetAtVertex, Site::vertex(TargetVertex::of_target(v))));
@@ -725,10 +724,12 @@ pub fn bead_body(
     // edges (no span named: the planar bead has none), each straight between two planes,
     // are the planar bead's, exact ([`beads_apart`], no net, no ε); every other bead is the
     // foot blend's
-    if seen.is_empty() && spans.is_empty() && ends == [BeadEnd::Square; 2] {
-        if let Some(body) = planar_beads(k, target, edges, sizes, sagitta, pairs)? {
-            return Ok(body);
-        }
+    if seen.is_empty()
+        && spans.is_empty()
+        && ends == [BeadEnd::Square; 2]
+        && let Some(body) = planar_beads(k, target, edges, sizes, sagitta, pairs)?
+    {
+        return Ok(body);
     }
     if !seen.is_empty() {
         let refuse = |v: VertexId| {
@@ -927,10 +928,11 @@ fn no_leg_below_resolution(target: &Brep, refused: SolidError) -> SolidError {
         SolidError::Failed(failure) => failure,
         other => return other,
     };
-    if let Some(fit) = failure.fit {
-        if matches!(fit.measure, FitMeasure::Leg) && !is_radius_supported(fit.size, target.tolerance()) {
-            failure.fit = None;
-        }
+    if let Some(fit) = failure.fit
+        && matches!(fit.measure, FitMeasure::Leg)
+        && !is_radius_supported(fit.size, target.tolerance())
+    {
+        failure.fit = None;
     }
     SolidError::Failed(failure)
 }
@@ -1042,10 +1044,10 @@ fn bead_faces(target: &Brep, edge_id: EdgeId, pair: Option<[FaceId; 2]>) -> Resu
 fn edge_faces(target: &Brep, edge_id: EdgeId) -> Result<Vec<FaceId>> {
     let mut faces = Vec::new();
     for eu in edge::edgeuses(target, edge_id, None, None)? {
-        if let Some(f) = solidcore::topology::edgeuse::p1::face(target, eu)? {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
+        if let Some(f) = solidcore::topology::edgeuse::p1::face(target, eu)?
+            && !faces.contains(&f)
+        {
+            faces.push(f);
         }
     }
     Ok(faces)

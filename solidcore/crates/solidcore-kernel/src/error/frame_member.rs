@@ -1,7 +1,5 @@
 //! A frame member's refusals (named by ops' error).
 
-use crate::eval::Frame;
-
 /// Why an exact stock path or its section cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {

@@ -150,10 +150,10 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
             // the Boolean builds; where one fails, [`Refused::Failed`] keeps the facets.
             let mut outer = hole.reversed();
             for seg in &mut outer.segs {
-                if let Seg2::Arc { start, sweep, .. } = seg {
-                    if sweep.abs() >= TAU {
-                        *start += FRAC_PI_2;
-                    }
+                if let Seg2::Arc { start, sweep, .. } = seg
+                    && sweep.abs() >= TAU
+                {
+                    *start += FRAC_PI_2;
                 }
             }
             let tool = Region2 { outer, holes: Vec::new() };

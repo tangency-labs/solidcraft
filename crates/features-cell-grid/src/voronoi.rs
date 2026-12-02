@@ -549,14 +549,13 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         // The straight polygon reaches past its rounded corners: when the outline meets only
         // those, the rounded cell is still whole (trimmed, it comes back as one loop of its own
         // area).
-        if let (Some((core, r, prims, area)), None) = (&round, &exact) {
-            if !hits.is_empty() {
-                let cell = FreeCell::Rounded { core, r: *r, prims: prims.clone() };
-                let fits =
-                    free::clip_cell(&region, &cell).is_some_and(|p| matches!(p.as_slice(), [(_, a)] if (a - area).abs() <= 1e-9 * area.max(1.0)));
-                if fits {
-                    hits.clear();
-                }
+        if let (Some((core, r, prims, area)), None) = (&round, &exact)
+            && !hits.is_empty()
+        {
+            let cell = FreeCell::Rounded { core, r: *r, prims: prims.clone() };
+            let fits = free::clip_cell(&region, &cell).is_some_and(|p| matches!(p.as_slice(), [(_, a)] if (a - area).abs() <= 1e-9 * area.max(1.0)));
+            if fits {
+                hits.clear();
             }
         }
         let whole = || match &round {
@@ -609,10 +608,10 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
             // A corner the rim cut is rounded like the others when the piece allows it.
             if round.is_some() {
                 let straight = free::clip_cell(&region, &FreeCell::Polygon(&convex));
-                if let Some([(prims, _)]) = straight.as_deref() {
-                    if let Some((_, _, prims, area)) = convex_piece(prims).and_then(|pts| rounded(&pts, spec.corner_radius)) {
-                        pieces = Some(vec![(prims, area)]);
-                    }
+                if let Some([(prims, _)]) = straight.as_deref()
+                    && let Some((_, _, prims, area)) = convex_piece(prims).and_then(|pts| rounded(&pts, spec.corner_radius))
+                {
+                    pieces = Some(vec![(prims, area)]);
                 }
             }
             if pieces.as_ref().is_some_and(|p| !clear(p)) {

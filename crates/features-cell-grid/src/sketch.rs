@@ -112,10 +112,10 @@ fn layout(cell: &SketchCell) -> Result<(Vec2, Vec2), CellGridError> {
     if !(cell.cell_angle.is_finite() && cell.cell_angle.abs() <= 1e6) {
         return Err(CellGridError::Profile(format!("the cell angle must be finite and within a million radians, not {}", cell.cell_angle)));
     }
-    if let Some(o) = cell.origin {
-        if !(o.is_finite() && o.x.abs() <= MAX_COORD && o.y.abs() <= MAX_COORD) {
-            return Err(CellGridError::Profile("the origin must be a finite point within a billion mm of the profile's zero".into()));
-        }
+    if let Some(o) = cell.origin
+        && !(o.is_finite() && o.x.abs() <= MAX_COORD && o.y.abs() <= MAX_COORD)
+    {
+        return Err(CellGridError::Profile("the origin must be a finite point within a billion mm of the profile's zero".into()));
     }
     Ok(lattice_vectors(cell.pitch_x, cell.pitch_y, cell.stagger))
 }
@@ -217,10 +217,10 @@ fn reach_of(prims: &[Prim]) -> f64 {
     let mut m = 0.0_f64;
     for p in prims {
         m = m.max(p.start().length()).max(p.end().length());
-        if let Prim::Arc { c, r, .. } = *p {
-            if p.contains_angle(det::atan2(c.y, c.x), 0.0) {
-                m = m.max(c.length() + r);
-            }
+        if let Prim::Arc { c, r, .. } = *p
+            && p.contains_angle(det::atan2(c.y, c.x), 0.0)
+        {
+            m = m.max(c.length() + r);
         }
     }
     m

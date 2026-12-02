@@ -790,20 +790,20 @@ pub(super) fn certificate(spline: &Spline, points: &[Point], starts: &[f64], all
             (v_before, e_before) = (v, e);
         }
         let span = span_of(degree, &spline.knots, count, 0.5 * (ui + ui1));
-        if let Some(e) = by_span.get_mut(span) {
-            if !(guide <= *e) {
-                *e = guide;
-            }
+        if let Some(e) = by_span.get_mut(span)
+            && !(guide <= *e)
+        {
+            *e = guide;
         }
     }
     let params = spread(&params).ok_or(not_proved)?;
     let source = polyline(&vertices, &params).ok_or(not_proved)?;
     let between = certified_distance(&spline.curve, &source).map_err(|_| not_proved)?;
     let bound = up((exact(between) + exact(added)).hi);
-    if let Some(worst) = by_span.iter_mut().max_by(|x, y| x.total_cmp(y)) {
-        if !(bound <= *worst) {
-            *worst = bound;
-        }
+    if let Some(worst) = by_span.iter_mut().max_by(|x, y| x.total_cmp(y))
+        && !(bound <= *worst)
+    {
+        *worst = bound;
     }
     Ok((bound, by_span))
 }
@@ -1201,10 +1201,10 @@ pub(super) fn thinned(all: &[Datum], most: usize) -> Vec<Datum> {
     }
     let mut out: Vec<Datum> =
         all.iter().enumerate().filter(|(i, _)| i % step.max(1) == 0).map(|(_, d)| Datum { weight: d.weight * step as f64, ..*d }).collect();
-    if let (Some(last), Some(kept)) = (all.last(), out.last()) {
-        if kept.u != last.u {
-            out.push(*last);
-        }
+    if let (Some(last), Some(kept)) = (all.last(), out.last())
+        && kept.u != last.u
+    {
+        out.push(*last);
     }
     out
 }
@@ -1553,10 +1553,10 @@ fn joined(pieces: &[NurbCurve]) -> Result<Vec<Vec<Point>>, TeethFailure> {
         if segment.iter().flatten().any(|v| !v.is_finite()) {
             return Err(NOT_A_SPLINE);
         }
-        if let (Some(start), Some(&end)) = (segment.first_mut(), out.last().and_then(|before: &Vec<Point>| before.last())) {
-            if within_rounding(*start, end) {
-                *start = end;
-            }
+        if let (Some(start), Some(&end)) = (segment.first_mut(), out.last().and_then(|before: &Vec<Point>| before.last()))
+            && within_rounding(*start, end)
+        {
+            *start = end;
         }
         out.push(segment);
     }

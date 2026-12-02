@@ -3104,12 +3104,13 @@ fn two_fields_with_the_same_sketched_grid_line_up() {
     assert_eq!(a, again);
     let mut shared = 0;
     for x in &a.cells {
-        if let Some(y) = b.cells.iter().find(|y| (y.i, y.j) == (x.i, x.j)) {
-            if x.kind == CellKind::Whole && y.kind == CellKind::Whole {
-                assert_eq!(x.center, y.center);
-                assert_eq!(x.loops, y.loops);
-                shared += 1;
-            }
+        if let Some(y) = b.cells.iter().find(|y| (y.i, y.j) == (x.i, x.j))
+            && x.kind == CellKind::Whole
+            && y.kind == CellKind::Whole
+        {
+            assert_eq!(x.center, y.center);
+            assert_eq!(x.loops, y.loops);
+            shared += 1;
         }
     }
     assert!(shared > 0);
