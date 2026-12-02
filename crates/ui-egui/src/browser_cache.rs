@@ -21,6 +21,8 @@ pub(super) struct Node {
     pub grounded: bool,
     /// Its link passes values to its design (`component.link_parameters`).
     pub driven: bool,
+    /// A linked design placed it: it stays where that design has it.
+    pub kept: bool,
     pub first: bool,
     pub children: Vec<Vec<u64>>,
     pub hover_bodies: Option<Vec<String>>,
@@ -107,6 +109,9 @@ pub(super) struct Cache {
     project_link_tools: bool,
     components: BTreeMap<u64, Component>,
     ids: BTreeMap<u64, usize>,
+    /// The linked component that keeps an occurrence for its linked design, by the occurrence:
+    /// looked up for every row, where asking the design each time would search every link.
+    kept_by: HashMap<u64, u64>,
     scheduled: usize,
     pub root: Node,
     pub root_bodies: Vec<String>,
@@ -116,6 +121,9 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    /// Indexes the design for the rows, once for each evaluated design: nothing is done while the
+    /// design, its model, the sketch being edited and the two theme colours are the ones the cache
+    /// was made for.
     pub fn prepare(&mut self, app: &SolveApp) {
         let state = app.session.model.state();
         let t = Tokens::get();
@@ -139,6 +147,12 @@ impl Cache {
         self.components.clear();
         self.ids.clear();
         self.occurrences.clear();
+        self.kept_by.clear();
+        for (top, link) in &app.session.doc.links {
+            for occurrence in link.tree.iter().flat_map(|tree| tree.occurrences.values()) {
+                self.kept_by.insert(*occurrence, *top);
+            }
+        }
         for (i, component) in app.session.doc.components.iter().enumerate() {
             self.components.entry(component.id).or_default().definition = Some(i);
         }
@@ -182,6 +196,9 @@ impl Cache {
             .collect()
     }
 
+    /// The row of the placement at `path`, taken out of the cache for the caller to put back, and
+    /// made first when the cache has not got it. `None` when `path` leads to no placement of the
+    /// design.
     pub fn take_occurrence(&mut self, app: &mut SolveApp, path: &[u64]) -> Option<(Vec<u64>, Node)> {
         if let Some(cached) = self.occurrences.remove_entry(path) {
             return Some(cached);
@@ -208,6 +225,12 @@ impl Cache {
             tooltip.push('\n');
             tooltip.push_str(lines);
         }
+        // A placement a linked design made says so: it is changed in that design.
+        let keeper = self.kept_by.get(&occurrence.id).and_then(|top| doc.components.iter().find(|c| c.id == *top));
+        if let Some(keeper) = keeper {
+            tooltip.push('\n');
+            tooltip.push_str(&solidcraft_ui_text::format("browser.kept_by_link", &[("name", &keeper.name)]));
+        }
         let children = self.children(app, component, path, solidcraft_engine::doc::MAX_PLACEMENTS.saturating_sub(self.scheduled));
         self.scheduled += children.len();
         Some((
@@ -221,6 +244,7 @@ impl Cache {
                 tooltip,
                 grounded: occurrence.grounded,
                 driven: passed.is_some(),
+                kept: keeper.is_some(),
                 first,
                 children,
                 hover_bodies: None,

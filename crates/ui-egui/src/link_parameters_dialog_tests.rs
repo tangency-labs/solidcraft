@@ -65,6 +65,9 @@ fn insert_design_asks_which_values_the_link_passes_and_inserts_with_them() {
     h.app.run("parameters.add", json!({"name": "lift", "expression": "30 mm"})).unwrap();
     h.step(&json!({"choose_file": part.to_string_lossy()})).unwrap();
     h.app.pick_design_to_insert();
+    // Its options panel first; OK there, with "keep components" off, goes on to ask.
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     // The design is read beside the window; the window goes on drawing meanwhile.
     for _ in 0..2000 {
         if h.app.link_parameters.is_some() {
@@ -567,6 +570,9 @@ fn a_design_open_in_another_tab_asks_too() {
     let pick = |h: &mut crate::scenario::Harness| {
         let item = context_menu::entries(&h.app, &MenuTarget::InsertDesign).into_iter().find(|i| i.label == name).expect("listed");
         context_menu::run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+        // Its options panel first; OK there, with "keep components" off, goes on to ask.
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.settle();
     };
 
@@ -622,7 +628,10 @@ fn a_changed_file_is_taken_in_only_when_the_dialog_is_asked_to() {
     let link = app.session.doc.links.get(&component).unwrap().clone();
     assert_eq!(link.parameters.get("height").map(String::as_str), Some("lift"));
     assert!(!link.parameters.contains_key("h"));
-    assert_eq!(link.file_sha256.as_deref(), Some(solidcraft_engine::doc::DesignLink::file_digest(&std::fs::read(&part).unwrap()).as_str()));
+    // The digest a link made from the file as it is now keeps.
+    let mut fresh = Session::default();
+    fresh.execute("component.insert_design", &json!({"path": part})).unwrap();
+    assert_eq!(link.file_sha256, fresh.doc.links.values().next().unwrap().file_sha256);
     assert!((volume(&app) - 10.0 * 20.0 * 8.0).abs() < 1e-6, "{}", volume(&app));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -702,6 +711,9 @@ fn a_failed_insert_brings_its_draft_back_in_its_own_tab() {
         save_block(part);
         h.step(&json!({"choose_file": part.to_string_lossy()})).unwrap();
         h.app.pick_design_to_insert();
+        // Its options panel first; OK there, with "keep components" off, goes on to ask.
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         for _ in 0..2000 {
             if h.app.link_parameters.is_some() {
                 break;
@@ -771,6 +783,9 @@ fn inserts_from_two_designs_keep_each_draft() {
     let ask = |h: &mut crate::scenario::Harness, part: &Path, w: &str| {
         h.step(&json!({"choose_file": part.to_string_lossy()})).unwrap();
         h.app.pick_design_to_insert();
+        // Its options panel first; OK there, with "keep components" off, goes on to ask.
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         for _ in 0..2000 {
             if h.app.link_parameters.is_some() {
                 break;

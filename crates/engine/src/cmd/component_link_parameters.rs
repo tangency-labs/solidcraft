@@ -19,15 +19,10 @@
 //! design is taken out of the list while it is used, so a linked design that
 //! links another one (its own links driven by the values it was given) takes that one in turn.
 //!
-//! The first time a linked design is evaluated, its bodies go to this design as STEP text, read
-//! back as a STEP import is: that read names the bodies and carries the design's face names,
-//! materials and looks onto them. Reading the text costs far more than the rebuild, so a later
-//! drive whose bodies and face names match that read one for one hands over the design's own
-//! bodies as B-rep records instead ([`live_bodies`]): the Import feature keeps the records
-//! (`FeatureKind::Import::records`), and the kernel makes the bodies of them
-//! (`records_import_shared`) for the drive and again for every evaluation and every opening of
-//! the saved design, so the bodies a drive gives are the ones the design reopens with. A drive
-//! that doesn't match reads STEP text as the first did.
+//! A linked design's evaluated bodies go to this design as B-rep records, with no STEP text
+//! written or read (`session_bodies`, [`live_bodies`]): the Import feature keeps the records
+//! (`FeatureKind::Import::records`), so the bodies a drive gives are the ones the design reopens
+//! with.
 //!
 //! A linked design's own value edit reports only its own links ([`with_own_report`]). A design
 //! that links one that links it back (by file, at any depth) is a loop: the link that closes it
@@ -40,8 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
+use solidcraft_doc::DesignLink;
 use solidcraft_doc::expr::{self, Kind};
-use solidcraft_doc::{DesignLink, FeatureKind};
 
 use super::{Linked, SelectedConfiguration, component_key, digest, inherit_properties, read_linked, reply, selected_configuration, session_bodies};
 use crate::params::bad;
@@ -95,9 +90,6 @@ struct Source {
     session: Session,
     /// The design's own expression of each parameter a link has set in this session.
     original: BTreeMap<String, String>,
-    /// The first STEP read of the design's bodies, while they keep its bodies and face names one
-    /// for one, for [`live_bodies`].
-    template: Option<Template>,
     /// The design as its file holds it (before its configuration is activated), for a design
     /// whose rules switch features' suppression ([`switches_suppression`]) or whose own links are
     /// driven: each drive after the first starts from it ([`reset_source`]).
@@ -114,21 +106,6 @@ enum Drove {
     /// A link inside it kept its bodies, so its bodies don't have these values: each such link,
     /// as it said why. The link driving it keeps its own bodies and values too.
     Kept(Vec<String>),
-}
-
-/// A STEP read of a linked design's bodies that gave each of them back, in order, with its faces
-/// in order: while the design keeps those bodies and face names, its live bodies are handed over
-/// as records in the read's place, with the read's names, materials and looks.
-struct Template {
-    /// Each solid body's name and face names when it was read.
-    faces: Vec<(String, std::sync::Arc<Vec<String>>)>,
-    linked: Linked,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The times this thread's links handed over live bodies as records in place of a new read.
-    static RECORD_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 thread_local! {
@@ -370,17 +347,7 @@ fn open_source(file: &Path, bytes: &[u8], configuration: Option<SelectedConfigur
     if let Some(selected) = configuration {
         session.execute("config.activate", &json!({"row": selected.row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     }
-    Ok(Source {
-        file: file.to_path_buf(),
-        bytes: digest(bytes),
-        configuration,
-        validation,
-        session,
-        original: BTreeMap::new(),
-        template: None,
-        saved,
-        driven: false,
-    })
+    Ok(Source { file: file.to_path_buf(), bytes: digest(bytes), configuration, validation, session, original: BTreeMap::new(), saved, driven: false })
 }
 
 /// The bodies of the design in `bytes` (the file at `file`) with the user parameters `link` sets
@@ -553,132 +520,10 @@ fn drive_source(source: &mut Source, shown: &str, link: &DesignLink, strict: boo
     Ok(Drove::Bodies(Box::new((linked, applied, units))))
 }
 
-/// The linked bodies of `source`'s design as it stands: its own bodies as records in the first
-/// read's place when they still match it one for one, else read from a new STEP export (which
-/// becomes the template when it matches).
-fn live_bodies(source: &mut Source, shown: &str) -> Result<Linked> {
-    let session = &source.session;
-    if session.model.results.iter().any(|r| r.error.is_some()) {
-        return session_bodies(session, shown);
-    }
-    let world = session.world_state()?;
-    let solids: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| !b.body.is_mesh()).collect();
-    let faces: Vec<(String, std::sync::Arc<Vec<String>>)> = solids.iter().map(|b| (b.name.clone(), solidcraft_doc::naming::face_names(b))).collect();
-    if let Some(template) = source.template.as_ref().filter(|t| t.faces == faces)
-        && let Some(linked) = as_records(template, &world, &solids, shown, {
-            // Mesh bodies are not records: they come as the design has them now.
-            world.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| crate::cmd::file::mesh_data(&session.doc, b, &b.mesh())).collect()
-        })?
-    {
-        #[cfg(test)]
-        RECORD_READS.with(|n| n.set(n.get() + 1));
-        return Ok(linked);
-    }
-    let linked = session_bodies(session, shown)?;
-    // A read that gave each body back, in order, with its faces in order (the names carried onto
-    // them are the body's own) can stand for the next ones.
-    let one_for_one = linked.1.import.bodies.len() == solids.len()
-        && linked.1.import.bodies.iter().zip(&solids).zip(&linked.2).zip(&faces).all(|(((read, live), carried), (_, names))| {
-            read.name == live.name && read.body.face_count() == live.body.face_count() && carried.as_slice() == names.as_slice()
-        });
-    source.template = one_for_one.then(|| Template {
-        faces,
-        linked: (
-            linked.0.clone(),
-            solidcraft_io::StepFeature {
-                name: linked.1.name.clone(),
-                kind: linked.1.kind.clone(),
-                body_names: linked.1.body_names.clone(),
-                invisible: linked.1.invisible.clone(),
-                warnings: linked.1.warnings.clone(),
-                import: linked.1.import.clone(),
-            },
-            linked.2.clone(),
-            linked.3.clone(),
-            linked.4.clone(),
-            linked.5.clone(),
-        ),
-    });
-    Ok(linked)
-}
-
-/// `solids` (the design's, matching `template` one for one) handed over as B-rep records, with the
-/// template's names, colours (face colours and opacity too), materials and looks, and the
-/// cosmetic threads they have now. `None`
-/// when the kernel doesn't make each of them back (the caller reads STEP text instead).
-fn as_records(
-    template: &Template,
-    world: &solidcraft_doc::ModelState,
-    solids: &[&solidcraft_doc::ModelBody],
-    shown: &str,
-    meshes: Vec<solidcraft_doc::MeshData>,
-) -> Result<Option<Linked>> {
-    let (title, read, carried, metadata, properties, _) = &template.linked;
-    let FeatureKind::Import { file, skip, .. } = &read.kind else { return Ok(None) };
-    let mut bodies = Vec::with_capacity(solids.len());
-    for (live, was) in solids.iter().zip(&read.import.bodies) {
-        let Ok(brep) = solidcraft_kernel::brep_record(&live.body) else { return Ok(None) };
-        let faces = u64::try_from(live.body.face_count()).unwrap_or(u64::MAX);
-        bodies.push(solidcraft_kernel::RecordBody {
-            name: was.name.clone(),
-            path: was.path.clone(),
-            instance: was.instance.clone(),
-            color: was.color,
-            // The read's face colours and opacity, by the face they are on: the live body's faces
-            // are the read's one for one (the template's test), and each is its own file face.
-            paint: was.body.paint().cloned(),
-            hidden: was.hidden,
-            placement: None,
-            brep: Some(brep),
-            face_origin: (0..faces).collect(),
-            mesh: None,
-            copy_of: None,
-            sheet: !was.closed,
-        });
-    }
-    let tree = record_tree(&read.import.tree);
-    let records = solidcraft_kernel::ImportRecords { bodies, tree, warnings: Vec::new(), system: read.import.system.clone() };
-    let import = solidcraft_kernel::records_import_shared(&records).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-    if import.bodies.len() != solids.len() {
-        return Ok(None);
-    }
-    let kind = FeatureKind::Import {
-        file: file.clone(),
-        step: "".into(),
-        components: import.tree.clone(),
-        skip: skip.clone(),
-        records: Some(std::sync::Arc::new(records)),
-    };
-    let feature = solidcraft_io::StepFeature {
-        name: read.name.clone(),
-        kind,
-        body_names: read.body_names.clone(),
-        invisible: read.invisible.clone(),
-        warnings: read.warnings.clone(),
-        import,
-    };
-    // Threads follow the design's values; the rest of what the read carried stays as it was.
-    let mut properties = properties.clone();
-    for (props, live) in properties.iter_mut().zip(solids) {
-        props.threads = world.threads.iter().filter(|t| t.body == live.name).cloned().collect();
-    }
-    Ok(Some((title.clone(), feature, carried.clone(), metadata.clone(), properties, meshes)))
-}
-
-/// A STEP read's product tree for records: each node's bodies by their place among the records
-/// (the read's own order), with no STEP items or solids left out.
-fn record_tree(nodes: &[solidcraft_kernel::StepNode]) -> Vec<solidcraft_kernel::StepNode> {
-    nodes
-        .iter()
-        .map(|n| solidcraft_kernel::StepNode {
-            name: n.name.clone(),
-            transform: n.transform,
-            bodies: n.bodies.clone(),
-            items: Vec::new(),
-            left_out: Vec::new(),
-            children: record_tree(&n.children),
-        })
-        .collect()
+/// The linked bodies of `source`'s design as it stands, in one component: its evaluated bodies
+/// handed over as records, with no STEP text written or read (`session_bodies`).
+fn live_bodies(source: &Source, shown: &str) -> Result<Linked> {
+    session_bodies(&source.session, shown, false, false).map(|(linked, _)| linked)
 }
 
 /// Whether `link` sets any of its design's parameters.
@@ -711,8 +556,8 @@ pub(super) fn link_bodies_with_images(
     strict: bool,
 ) -> Result<(Linked, super::LinkedImages, BTreeMap<String, String>, BTreeMap<String, String>)> {
     if !drives(link) && !(strict && !link.parameters_kept.is_empty()) {
-        return super::design_bodies(&super::Source::File(file.to_path_buf()), bytes, configuration, s.validation())
-            .map(|(l, images)| (l, images, BTreeMap::new(), BTreeMap::new()));
+        return super::design_bodies(&super::Source::File(file.to_path_buf()), bytes, configuration, s.validation(), false, false)
+            .map(|(l, _, images)| (l, images, BTreeMap::new(), BTreeMap::new()));
     }
     // The command that called this reports the drive's warnings with the bodies (each in its
     // `warnings`), so this thread's report, which is for value edits, is left as it was.
@@ -792,7 +637,7 @@ fn take_bodies(
     link: &DesignLink,
     linked: Linked,
 ) -> Result<(bool, std::sync::Arc<solidcraft_kernel::StepImport>)> {
-    let (_, sf, faces, _, properties, meshes) = linked;
+    let (_, sf, faces, _, properties, meshes, _) = linked;
     let read = sf.import.clone();
     let same = s.doc.feature(link.feature).is_some_and(|f| super::same_import_source(&f.kind, &sf.kind));
     if let Some(f) = s.doc_mut().feature_mut(link.feature) {
@@ -830,7 +675,7 @@ fn settable_names(s: &Session, comp: u64, link: &DesignLink) -> Option<std::sync
     }
     let (_, file, bytes) = read_linked(s, comp, link).ok()?;
     // A link with no record of what it read is not known to hold this file's bytes either.
-    if link.file_sha256.as_ref().is_none_or(|kept| *kept != DesignLink::file_digest(&bytes)) {
+    if !super::link_holds(link, &bytes) {
         return None;
     }
     let (mut doc, _) = read_document(&file, &bytes, false).ok()?;
@@ -935,7 +780,7 @@ fn stale_links(s: &Session) -> Vec<String> {
 fn not_as_read(link: &DesignLink, file: &Path, bytes: &[u8]) -> Option<String> {
     match &link.file_sha256 {
         None => Some(format!("{} has no record of what this design last read from it; Update Links reads it", file.display())),
-        Some(kept) if *kept != DesignLink::file_digest(bytes) => {
+        Some(_) if !super::link_holds(link, bytes) => {
             Some(format!("{} changed since this design last read it; Update Links takes in the change", file.display()))
         }
         Some(_) => None,
@@ -1178,6 +1023,13 @@ fn takes_values(link: &DesignLink) -> std::result::Result<(), &'static str> {
     if link.path.is_empty() {
         return Err("that component's design has no file; save the design and insert it from its file to pass it values");
     }
+    // The components a link keeps are the design's as its file has them: values go to a design
+    // held in one component.
+    if link.tree.is_some() {
+        return Err(
+            "that link keeps its design's components, and values are passed to a design held in one component (component.link_mode with `structure: false` changes that)",
+        );
+    }
     Ok(())
 }
 
@@ -1232,8 +1084,8 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
     check_kept(cmd, &parameters, &kept)?;
     let cname = s.doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone());
     let (_, file, bytes) = read_linked(s, comp, &link).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
-    let read = DesignLink::file_digest(&bytes);
-    let changed = link.file_sha256.as_ref().is_some_and(|kept| *kept != read);
+    let read = super::digest_kept(&bytes);
+    let changed = link.file_sha256.is_some() && !super::link_holds(&link, &bytes);
     // Setting values never takes in a newer version of the file on its own: that is Update
     // Links' step, or this one's with `update` (a file whose parameters were renamed can't be
     // updated with the settings the link has, nor set without taking in the file).
@@ -1366,7 +1218,7 @@ pub(super) fn design_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let link = link.unwrap_or_default();
-    let changed = link.file_sha256.as_ref().is_some_and(|kept| *kept != DesignLink::file_digest(&bytes));
+    let changed = link.file_sha256.is_some() && !super::link_holds(&link, &bytes);
     reply(
         cmd,
         DesignParametersResult {

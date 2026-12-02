@@ -88,7 +88,7 @@ pub struct ArcStrip {
 }
 
 /// The arc from `start` about `center` turning `angle` about `axis`, swept along the unit `dir`,
-/// when its axis runs along `dir` ([`k::arc_strip`]).
+/// when its axis runs exactly along `dir` ([`k::arc_strip`]); any other axis is `None`.
 #[must_use]
 pub fn arc_strip(
     start: [f64; 3],

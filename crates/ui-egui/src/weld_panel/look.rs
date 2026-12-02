@@ -39,7 +39,7 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
 
 pub(super) fn process(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut Measurements) {
     section(ui, t, m, "process", |ui, _| {
-        kit::hint_field(ui, &mut state.process_search, tr("ui.weld.process.search"));
+        kit::hint_field(ui, &mut state.process_search, tr!("ui.weld.process.search"));
         let current = PROCESSES.iter().find(|(_, number, _)| *number == state.process).map_or(state.process.as_str(), |(id, _, _)| tr(id)).to_owned();
         let query = state.process_search.to_lowercase();
         kit::dropdown_menu(ui, "process", &current, |ui| {
@@ -159,13 +159,13 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, t: &Tokens, m: &mut 
             ui.horizontal(|ui| {
                 ui.add_sized(
                     vec2(t.form_label_width + t.space_6, t.control_height),
-                    egui::Label::new(RichText::new(tr("ui.weld.texture")).size(t.font_body).color(t.form_dim)),
+                    egui::Label::new(RichText::new(tr!("ui.weld.texture")).size(t.font_body).color(t.form_dim)),
                 );
                 texture(ui, state, t);
                 label(ui, "ui.weld.from_process", t, true);
             });
-            kit::checkbox(ui, tr("ui.weld.passes"), &mut state.passes_shown);
-            kit::checkbox(ui, tr("ui.weld.penetration"), &mut state.penetration_shown);
+            kit::checkbox(ui, tr!("ui.weld.passes"), &mut state.passes_shown);
+            kit::checkbox(ui, tr!("ui.weld.penetration"), &mut state.penetration_shown);
         }
     });
 }

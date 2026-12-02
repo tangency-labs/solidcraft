@@ -105,7 +105,17 @@ fn a_link_refuses_what_it_cannot_set() {
     run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift"}}));
     let deleted = fails(&mut s, "parameters.change", json!({"delete": "lift"}));
     assert!(deleted.contains("Plate"), "{deleted}");
+
+    // A link that passes values holds its design in one component, and one that keeps the
+    // design's components passes none: each is refused where it is asked, and nothing changes.
+    let kept = fails(&mut s, "component.link_mode", json!({"component": "Plate", "structure": true}));
+    assert!(kept.contains("passes parameter values"), "{kept}");
+    let both = fails(&mut s, "component.insert_design", json!({"path": part, "name": "Other", "structure": true, "parameters": {"h": "lift"}}));
+    assert!(both.contains("linked as one component"), "{both}");
     assert!((volume(&mut s) - 2400.0).abs() < 1e-6);
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Tree", "structure": true}));
+    let passed = fails(&mut s, "component.link_parameters", json!({"component": "Tree", "set": {"h": "lift"}}));
+    assert!(passed.contains("keeps its design's components"), "{passed}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -227,16 +237,12 @@ fn a_driven_links_cosmetic_threads_follow_the_values_it_passes() {
     run(&mut s, "parameters.add", json!({"name": "len", "expression": "20 mm"}));
     run(&mut s, "component.insert_design", json!({"path": part, "name": "Shaft", "parameters": {"h": "len"}}));
     assert!(same_fingerprint(&thread_extents(&s), &thread_extents(&shaft)), "{} vs {}", thread_extents(&s), thread_extents(&shaft));
-    let mut records = 0;
     for value in ["35 mm", "40 mm", "45 mm"] {
-        let before = super::RECORD_READS.with(std::cell::Cell::get);
         run(&mut s, "parameters.change", json!({"name": "len", "expression": value}));
-        records += super::RECORD_READS.with(std::cell::Cell::get) - before;
         run(&mut shaft, "parameters.change", json!({"name": "h", "expression": value}));
         let (here, own) = (thread_extents(&s), thread_extents(&shaft));
         assert!(same_fingerprint(&here, &own), "h = {value}: this design {here}, the shaft itself {own}");
     }
-    assert!(records > 0, "a drive handed the bodies over as records");
     run(&mut s, "edit.undo", json!({}));
     run(&mut shaft, "parameters.change", json!({"name": "h", "expression": "40 mm"}));
     assert!(same_fingerprint(&thread_extents(&s), &thread_extents(&shaft)), "undone: {}", thread_extents(&s));
@@ -340,15 +346,10 @@ fn a_link_driven_again_and_again_saves_what_a_new_read_of_its_bodies_gives() {
     run(&mut plate, "file.save", json!({"path": part}));
     let mut s = driven_assembly(&part);
     run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift"}}));
-    let before = super::RECORD_READS.with(std::cell::Cell::get);
     for lift in ["7 mm", "9 mm", "4 mm"] {
         let changed = run(&mut s, "parameters.change", json!({"name": "lift", "expression": lift}));
         assert_eq!(changed["linked"], json!(["Plate"]), "{changed}");
     }
-    // The hand-over starts with the first read that lists its faces as the rebuild did, which
-    // may be one drive late (see a_driven_design_reopens_in_a_fresh_process_with_the_bodies_it_had).
-    let records = super::RECORD_READS.with(std::cell::Cell::get) - before;
-    assert!((2..=3).contains(&records), "each drive after the first read takes the live bodies: {records} of 3");
     let shape = |s: &mut Session| {
         let measured = run(s, "inspect.measure", json!({}));
         let bodies: Vec<(String, f64)> = measured["bodies"]
@@ -870,13 +871,18 @@ fn a_link_back_to_a_design_passing_it_values_is_a_loop() {
     run(&mut sb, "parameters.add", json!({"name": "w", "expression": "5 mm"}));
     run(&mut sb, "component.insert_design", json!({"path": a, "name": "A", "parameters": {"h": "w"}}));
     run(&mut sb, "file.save", json!({"path": b}));
-    // a, saved where it was, links b, passing it its `h` as `w`.
+    // a links b, passing it its `h` as `w`. Insert Design and Save refuse a design that leads back
+    // to this one's file, so the loop is made as another program would: the design is saved
+    // under another name, and that file is put where a was.
+    let mut made = Session::default();
+    run(&mut made, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+    run(&mut made, "solid.box", json!({"length": 10, "width": 20, "height": "h", "body_name": "Plate"}));
+    run(&mut made, "component.insert_design", json!({"path": b, "name": "B", "parameters": {"w": "h"}}));
+    let aside = dir.join("aside.sc");
+    run(&mut made, "file.save", json!({"path": aside}));
+    std::fs::copy(&aside, &a).unwrap();
     let mut sa = Session::default();
-    run(&mut sa, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
-    run(&mut sa, "solid.box", json!({"length": 10, "width": 20, "height": "h", "body_name": "Plate"}));
-    run(&mut sa, "file.save", json!({"path": a}));
-    run(&mut sa, "component.insert_design", json!({"path": b, "name": "B", "parameters": {"w": "h"}}));
-    run(&mut sa, "file.save", json!({"path": a}));
+    run(&mut sa, "doc.open", json!({"path": a}));
     let before = sa.doc.links.values().next().unwrap().parameter_values.clone();
     let changed = run(&mut sa, "parameters.change", json!({"name": "h", "expression": "7 mm"}));
     assert!(changed.get("linked").is_none(), "{changed}");
@@ -1023,19 +1029,11 @@ fn a_driven_design_reopens_in_a_fresh_process_with_the_bodies_it_had() {
     let extruded = run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new", "name": "Boss"}));
     let boss_name = extruded["created_bodies"][0].as_str().unwrap_or_else(|| panic!("{extruded}")).to_string();
 
-    // Another hole: a new read. Then the same holes higher: records. (The first drive after the
-    // linked design was opened reads too, and so may the first after the new hole: a read can list
-    // a body's faces in another order than the rebuild did, and only a read that matches the live
-    // body face for face stands for the next ones.)
-    let mut records = Vec::new();
+    // Another hole, then the same holes higher.
     for (name, value) in [("lift", "12 mm"), ("count", "3"), ("lift", "13 mm"), ("lift", "13.5 mm"), ("lift", "14 mm")] {
-        let before = super::RECORD_READS.with(std::cell::Cell::get);
         let changed = run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
         assert_eq!(changed["linked"], json!(["Plate"]), "{changed}");
-        records.push(super::RECORD_READS.with(std::cell::Cell::get) - before);
     }
-    assert_eq!(records[1], 0, "a new hole reads STEP text: {records:?}");
-    assert!(records[2..].iter().sum::<usize>() >= 2 && records[4] == 1, "the drives that keep the topology hand over records: {records:?}");
     let live = fingerprint(&s);
     let boss = live["bodies"].as_array().unwrap().iter().find(|b| b["name"] == boss_name.as_str()).expect("the boss").clone();
     assert!((boss["bbox"][2].as_f64().unwrap() - 14.0).abs() < 1e-6, "the boss follows the plate's top face: {boss}");
@@ -1107,15 +1105,11 @@ fn a_driven_link_keeps_the_face_colours_its_bodies_came_with() {
         s.doc.face_colors(body).into_iter().find(|(f, _)| *f == face).map(|(_, look)| (look.color, (look.opacity * 100.0).round()))
     };
     assert_eq!(top(&s), Some(([190, 20, 30], 65.0)), "inserted");
-    let mut records = 0;
     for value in ["12 mm", "13 mm", "14 mm"] {
-        let before = super::RECORD_READS.with(std::cell::Cell::get);
         let changed = run(&mut s, "parameters.change", json!({"name": "lift", "expression": value}));
         assert_eq!(changed["linked"], json!(["Part"]), "{changed}");
-        records += super::RECORD_READS.with(std::cell::Cell::get) - before;
         assert_eq!(top(&s), Some(([190, 20, 30], 65.0)), "after lift = {value}: {}", looks(&s));
     }
-    assert!(records > 0, "a drive handed the bodies over as records");
     let live = fingerprint(&s);
     let saved = dir.join("assembly.sc");
     run(&mut s, "file.save", json!({"path": saved}));
@@ -1432,19 +1426,16 @@ fn a_rule_that_switches_a_feature_one_way_gives_each_drive_what_a_new_read_gives
     run(&mut s, "parameters.change", json!({"name": "on", "expression": "1"}));
     assert!(near(placements(&s)["A"]["volume"].as_f64().unwrap(), drilled), "{}", placements(&s));
     // The design stays open between drives (review of PR #1, loop 2: it was read from its file
-    // for each one): a drive that keeps its bodies and faces hands them over as records, and
-    // the rule still sees each drive as a new read of the file would.
+    // for each one), and the rule still sees each drive as a new read of the file would.
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "on", "expression": "1", "unit": ""}));
     run(&mut s, "parameters.add", json!({"name": "len", "expression": "10 mm"}));
     run(&mut s, "component.insert_design", json!({"path": part, "name": "A", "parameters": {"Enable": "on", "L": "len"}}));
-    let before = super::RECORD_READS.with(std::cell::Cell::get);
     for len in [11.0, 12.0] {
         run(&mut s, "parameters.change", json!({"name": "len", "expression": format!("{len} mm")}));
         let want = len * 100.0 - std::f64::consts::PI * 4.0 * 10.0;
         assert!(near(placements(&s)["A"]["volume"].as_f64().unwrap(), want), "{len}: {}", placements(&s));
     }
-    assert_eq!(super::RECORD_READS.with(std::cell::Cell::get) - before, 2, "each drive after the first takes the open design's bodies");
     run(&mut s, "parameters.change", json!({"name": "on", "expression": "0"}));
     assert!(near(placements(&s)["A"]["volume"].as_f64().unwrap(), 1200.0), "{}", placements(&s));
     run(&mut s, "parameters.change", json!({"name": "len", "expression": "13 mm"}));
@@ -1514,7 +1505,7 @@ fn a_parameter_renamed_in_the_linked_file_is_repaired_with_update() {
     let link = s.doc.links.get(&comp).expect("the same component").clone();
     assert_eq!(link.feature, feature);
     assert!(s.doc.occurrences.iter().any(|o| o.id == occurrence && o.component == comp));
-    assert_eq!(link.file_sha256.as_deref(), Some(solidcraft_doc::DesignLink::file_digest(&std::fs::read(&part).unwrap()).as_str()));
+    assert_eq!(link.file_sha256.as_deref(), Some(super::super::digest_kept(&std::fs::read(&part).unwrap()).as_str()));
     assert!((volume(&mut s) - 2400.0).abs() < 1e-6);
     let changed = run(&mut s, "parameters.change", json!({"name": "lift", "expression": "7 mm"}));
     assert_eq!(changed["linked"], json!(["Plate"]), "{changed}");
@@ -1535,7 +1526,7 @@ fn setting_a_legacy_links_parameters_records_the_file_it_read() {
         link.file_sha256 = None;
     }
     run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift"}}));
-    let read = solidcraft_doc::DesignLink::file_digest(&std::fs::read(&part).unwrap());
+    let read = super::super::digest_kept(&std::fs::read(&part).unwrap());
     assert_eq!(s.doc.links.values().next().unwrap().file_sha256.as_deref(), Some(read.as_str()));
     let mut edited = Session::default();
     run(&mut edited, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
@@ -1574,7 +1565,7 @@ fn a_value_edit_never_drives_a_link_with_no_record_of_its_file() {
 
     // Update Links reads the file with the link's values (10 × 20 × 7) and records it.
     run(&mut s, "component.update_links", json!({}));
-    let read = solidcraft_doc::DesignLink::file_digest(&std::fs::read(&part).unwrap());
+    let read = super::super::digest_kept(&std::fs::read(&part).unwrap());
     assert_eq!(s.doc.links.values().next().unwrap().file_sha256.as_deref(), Some(read.as_str()));
     assert!((volume(&mut s) - 1400.0).abs() < 1e-6);
     let driven = run(&mut s, "parameters.change", json!({"name": "lift", "expression": "9 mm"}));

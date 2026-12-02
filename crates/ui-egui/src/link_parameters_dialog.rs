@@ -4,13 +4,14 @@
 //! Both list the user parameters of the linked design (`component.design_parameters`): each
 //! with its value in that design, the value this design would give it by name, an expression of
 //! the link's own, and Keep its own. A switch takes every parameter that shares a name with one
-//! of this design's. Insert Design asks only when the picked design has user parameters a link
-//! can set, and its OK inserts with them (`parameters`, `by_name` and `keep` of
+//! of this design's. Insert Design asks only when the picked design comes in as one component
+//! (its options panel, `dialogs_insert_design`; a link that keeps the design's components passes
+//! no values) and has user parameters a link can set, and its OK inserts with them (`parameters`, `by_name` and `keep` of
 //! `component.insert_design`); Cancel inserts nothing. The Link Parameters… dialog's OK runs
 //! `component.link_parameters`; a refusal keeps the dialog open with the reason.
 //!
-//! Only the interactive entry points ask ([`ask_insert`] from Insert Design's file picker and its
-//! list of designs open in other tabs): a
+//! Only the interactive entry points ask ([`ask_insert`] from the OK of Insert Design's options
+//! panel, whether the design came from the file picker or the list of designs open in other tabs): a
 //! script, the control channel or MCP give the commands their own values and never meet a dialog.
 //!
 //! The linked design is read beside the window ([`Reading`]): a large or slow file never holds
@@ -396,7 +397,7 @@ fn finish(app: &mut SolveApp, target: Target, tab: u64, source: Option<String>, 
         (Target::Insert { path, hosts, note }, Ok(reply)) => {
             let mut form = Form::from_reply(Target::Insert { path: path.clone(), hosts, note: note.clone() }, tab, &reply);
             if form.rows.is_empty() {
-                app.insert_design_async(&path, note);
+                app.insert_design_async(&path, note, &[]);
                 return;
             }
             // Unticked, even when names match: Insert Design keeps the design's saved sizes until
@@ -404,7 +405,7 @@ fn finish(app: &mut SolveApp, target: Target, tab: u64, source: Option<String>, 
             form.by_name = false;
             app.link_parameters = Some(form);
         }
-        (Target::Insert { path, note, .. }, Err(_)) => app.insert_design_async(&path, note),
+        (Target::Insert { path, note, .. }, Err(_)) => app.insert_design_async(&path, note, &[]),
         (target @ Target::Link { .. }, Ok(reply)) => app.link_parameters = Some(Form { source, ..Form::from_reply(target, tab, &reply) }),
         (Target::Link { .. }, Err(e)) if !e.is_empty() => app.set_status(e, true),
         (Target::Link { .. }, Err(_)) => {}
