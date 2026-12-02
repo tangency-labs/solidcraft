@@ -5,7 +5,7 @@
 //! Lifted from h0witzer/solidcraft#8 by @alfonsotames (Apache-2.0, as SolidCraft is), the part
 //! of `crates/doc/src/sheet_surface_perforation_shapes.rs` that measures a hole against the
 //! edges of a sheet: [`Edge`] (a line, an arc, or a curve), its distance tests, `sweeps`,
-//! `to_segment` and `segment_distance`. What differs: the vector and curve types are solidcore's,
+//! `to_segment` and `segment_distance`. What differs: the vector and curve types are the plain values',
 //! the edges are bucketed over the field for a query to look only at the edges near a cell, the
 //! test is the planner's (the cell shrunk by [`EPS`] meets an edge, or lies nearer one than the
 //! `margin`), and a conic, cubic or Bézier is measured on its chords, not by a search for its
@@ -14,16 +14,15 @@
 //! whose chords cannot be cut to [`CHORD`] is refused ([`Edge::of`] is `None`). Lines and arcs
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
-
-use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Seg2, cross2};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
+use cad_values::Seg2;
 
 use super::gap;
 use super::region::{Bounds, Convex, EPS, Prim};
-use super::vec::ring_next;
+use super::region::ring_next;
 
 /// The room (mm) a cell is looked at with beyond its box: a curve is found in the buckets of its
 /// control points' box, and this keeps a boundary just outside a cell in view.
@@ -57,7 +56,7 @@ pub(crate) enum Edge {
 /// The segment `seg` moved as the planner moves the field into the lattice frame: turned by
 /// `turn` about the origin, then shifted.
 pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
-    let (s, c) = det::sin_cos(turn);
+    let (s, c) = turn.sin_cos();
     let f = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y) + shift;
     match *seg {
         Seg2::Line { a, b } => Seg2::Line { a: f(a), b: f(b) },
@@ -75,7 +74,7 @@ pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
 }
 
 fn unit(a: f64) -> Vec2 {
-    Vec2::new(det::cos(a), det::sin(a))
+    Vec2::new(a.cos(), a.sin())
 }
 
 fn perp(v: Vec2) -> Vec2 {
@@ -109,13 +108,13 @@ pub(super) fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     } else if t >= 1.0 {
         (f + d).length()
     } else {
-        cross2(f, d).abs() / len2.sqrt()
+        f.cross(d).abs() / len2.sqrt()
     }
 }
 
 /// The distance between segments `ab` and `cd` (0 where they cross).
 fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
-    let side = |p: Vec2, q: Vec2, r: Vec2| cross2(q - p, r - p);
+    let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).cross(r - p);
     let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
     if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
         return 0.0;
@@ -198,7 +197,7 @@ impl Edge {
             Edge::Line(a, b) => !(to_segment(p, a, b) > limit),
             Edge::Arc { center, radius, start, sweep } => {
                 let v = p - center;
-                let d = if sweeps(start, sweep, det::atan2(v.y, v.x)) {
+                let d = if sweeps(start, sweep, v.y.atan2(v.x)) {
                     (v.length() - radius).abs()
                 } else {
                     p.distance(self.start()).min(p.distance(self.end()))
@@ -242,7 +241,7 @@ impl Edge {
         }
         let u = d / len;
         let n = perp(u);
-        let side = cross2(u, f);
+        let side = u.cross(f);
         let h = side.abs();
         // Where along the segment, from `o`, the line comes nearest the centre.
         let foot_at = -f.dot(u);
@@ -254,14 +253,14 @@ impl Edge {
             for place in [foot_at - half, foot_at + half] {
                 if place >= -tol_t && place <= len + tol_t {
                     let q = foot + u * (place - foot_at);
-                    if sweeps(start, sweep, det::atan2(q.y, q.x)) {
+                    if sweeps(start, sweep, q.y.atan2(q.x)) {
                         return 0.0;
                     }
                 }
             }
         }
         // Nearest where the segment comes nearest the circle's centre.
-        if h > 1e-300 && foot_at > 0.0 && foot_at < len && sweeps(start, sweep, det::atan2(foot.y, foot.x)) {
+        if h > 1e-300 && foot_at > 0.0 && foot_at < len && sweeps(start, sweep, foot.y.atan2(foot.x)) {
             m = m.min((h - radius).abs());
         }
         m
@@ -274,7 +273,7 @@ impl Edge {
             return f64::NAN;
         };
         let v = p - center;
-        if sweeps(start, sweep, det::atan2(v.y, v.x)) { (v.length() - radius).abs() } else { p.distance(self.start()).min(p.distance(self.end())) }
+        if sweeps(start, sweep, v.y.atan2(v.x)) { (v.length() - radius).abs() } else { p.distance(self.start()).min(p.distance(self.end())) }
     }
 }
 

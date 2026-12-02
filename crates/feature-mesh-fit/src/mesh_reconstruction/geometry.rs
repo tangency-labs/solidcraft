@@ -4,7 +4,6 @@
 
 use solidcore::Result;
 use solidcore::eval::Frame;
-use solidcore::math::det;
 use solidcore::math::{Vec2, Vec3};
 use solidcore::prism::profile::{Loop2, Region2, Seg2, cross2};
 
@@ -61,7 +60,7 @@ pub(super) trait PlanarVector {
 
 impl PlanarVector for Vec2 {
     fn len(self) -> f64 {
-        det::hypot(self.x, self.y)
+        self.x.hypot(self.y)
     }
 
     fn len2(self) -> f64 {
@@ -98,7 +97,7 @@ pub(super) fn ring_at_sharpest_corner(points: &[Vec2]) -> Vec<Vec2> {
         .map(|(i, (a, b, c))| {
             let first = b - a;
             let second = c - b;
-            (i, det::atan2(first.cross(second), first.dot(second)).abs())
+            (i, first.cross(second).atan2(first.dot(second)).abs())
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(0, |(i, _)| i);
@@ -122,7 +121,7 @@ pub(super) fn distance_to_segment(segment: &Seg2, point: Vec2) -> f64 {
         }
         Seg2::Arc { center, start, sweep, .. } => {
             let offset = point - center;
-            let angle = det::atan2(offset.y, offset.x);
+            let angle = offset.y.atan2(offset.x);
             let along = ((angle - start) * sweep.signum()).rem_euclid(std::f64::consts::TAU);
             if along <= sweep.abs() {
                 along / sweep.abs()

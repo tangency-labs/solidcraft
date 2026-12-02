@@ -39,7 +39,7 @@ fn bad() -> Refused {
 
 /// The length of the straight stroke from `a` to `b`.
 pub fn straight_length(a: [f64; 2], b: [f64; 2]) -> f64 {
-    (Vec2::from(b) - Vec2::from(a)).len()
+    (Vec2::from(b) - Vec2::from(a)).length()
 }
 
 /// Whether the endpoints of a model line project to distinct points in the given plane.
@@ -80,7 +80,7 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
     }
     let (a, b) = (Vec2::from(a), Vec2::from(b));
     let d = b - a;
-    let length = d.len();
+    let length = d.length();
     if length <= EPS {
         return Err(bad());
     }
@@ -91,11 +91,11 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
         }
         let (p, q) = (Vec2::from(p), Vec2::from(q));
         let e = q - p;
-        if e.len() <= EPS {
+        if e.length() <= EPS {
             return Err(bad());
         }
         let denominator = cross(d, e);
-        if denominator.abs() <= ANGLE_EPS * length * e.len() {
+        if denominator.abs() <= ANGLE_EPS * length * e.length() {
             if cross(p - a, d).abs() <= EPS * length {
                 let first = (p - a).dot(d) / d.len2();
                 let second = (q - a).dot(d) / d.len2();
@@ -120,20 +120,20 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
         let points = corners.map(Vec2::from);
         let [p0, p1, p2, p3] = points;
         let edges = [p1 - p0, p2 - p1, p3 - p2, p0 - p3];
-        if edges.iter().any(|edge| edge.len() <= EPS) {
+        if edges.iter().any(|edge| edge.length() <= EPS) {
             return Err(bad());
         }
         let [e0, e1, e2, e3] = edges;
         let sign = cross(e0, e1).signum();
         let turns = [(e0, e1), (e1, e2), (e2, e3), (e3, e0)];
-        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * cross(first, second) <= ANGLE_EPS * first.len() * second.len()) {
+        if sign == 0.0 || turns.into_iter().any(|(first, second)| sign * cross(first, second) <= ANGLE_EPS * first.length() * second.length()) {
             return Err(bad());
         }
         let (mut lo, mut hi): (f64, f64) = (0.0, 1.0);
         for (&p, &edge) in points.iter().zip(edges.iter()) {
-            let c = sign * cross(edge, a - p) + margin * edge.len();
+            let c = sign * cross(edge, a - p) + margin * edge.length();
             let slope = sign * cross(edge, d);
-            if slope.abs() <= ANGLE_EPS * edge.len() * length {
+            if slope.abs() <= ANGLE_EPS * edge.length() * length {
                 if c < 0.0 {
                     lo = 1.0;
                     hi = 0.0;
@@ -179,7 +179,7 @@ pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f6
     }
     let (a, b) = (Vec2::from(a), Vec2::from(b));
     let d = b - a;
-    let length = d.len();
+    let length = d.length();
     if !length.is_finite() || length <= EPS {
         return Err(bad());
     }

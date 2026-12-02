@@ -16,7 +16,6 @@ use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_bounding_box;
 
 use crate::ops::dome::dome;
-use solidcore::math::det;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::session;
 use solidcore_ops::sweep::{Curve, DraftCorner, extrude};
@@ -87,7 +86,7 @@ fn pentagon(radius: f64, z: f64) -> Vec<Curve> {
     let corners: Vec<[f64; 2]> = (0..5)
         .map(|k| {
             let a = FRAC_PI_2 + 2.0 * PI * f64::from(k) / 5.0;
-            [radius * det::cos(a), radius * det::sin(a)]
+            [radius * a.cos(), radius * a.sin()]
         })
         .collect();
     polygon(&corners, z)
@@ -128,7 +127,7 @@ fn a_pentagon_top_domed_matches_two_thirds_a_h() {
     let top = flat_at(&b, &o, 10.0);
     let domed = dome(&b, &o, top, 10.0, DomeShape::Elliptical, false).unwrap();
     // a regular pentagon of circumradius R has area (5/2) R^2 sin 72 degrees
-    let area = 2.5 * 100.0 * det::sin(2.0 * PI / 5.0);
+    let area = 2.5 * 100.0 * (2.0 * PI / 5.0).sin();
     let exact = area * 10.0 + (2.0 / 3.0) * area * 10.0;
     assert!((volume(&domed) - exact).abs() <= exact * 1e-9, "volume {:.12} vs {exact}", volume(&domed));
     assert!((top_z(&domed) - 20.0).abs() <= 1e-9);
@@ -245,8 +244,8 @@ fn a_teardrop_top_domed_matches_two_thirds_a_h() {
     // tangent points are at -30 and 210 degrees, the tangents sqrt(75) long
     let r = 5.0_f64;
     let (from, to) = (-PI / 6.0, 7.0 * PI / 6.0);
-    let start = [r * det::cos(from), r * det::sin(from)];
-    let end = [r * det::cos(to), r * det::sin(to)];
+    let start = [r * from.cos(), r * from.sin()];
+    let end = [r * to.cos(), r * to.sin()];
     let profile = vec![
         line([0.0, -10.0], start, 0.0),
         Curve::Arc { center: [0.0, 0.0, 0.0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: r, start: from, end: to },

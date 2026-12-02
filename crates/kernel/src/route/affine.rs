@@ -5,7 +5,7 @@
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel_api::{Affine, OpKind};
 
-pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad};
+pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopArea, LoopPlacement, Matrix, OffsetQuad};
 
 use super::{Which, which};
 use crate::backend::Solidcore;
@@ -329,6 +329,30 @@ pub fn loop_placement(a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {
 pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
     match which(OpKind::Affine) {
         Which::Solidcore => Solidcore.region_extent_along(region, d, eps),
+    }
+}
+
+/// The signed area of the closed loop `lp` with the bound the kernel proves on its rounding. A
+/// malformed segment is refused, in the kernel's words.
+pub fn loop_signed_area(lp: &Loop2) -> Result<LoopArea, AffineRefused> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_signed_area(lp),
+    }
+}
+
+/// Whether the closed loop `lp` of lines and arcs crosses or touches itself away from its
+/// joins, pieces within `tol` counting as meeting: `None` where the kernel cannot decide.
+pub fn loop_crosses_itself(lp: &Loop2, tol: f64) -> Option<bool> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.loop_crosses_itself(lp, tol),
+    }
+}
+
+/// The parameters along the segment from `a` to `b` of those of `points` that lie on it within
+/// `tol`, in order along it.
+pub fn points_along_segment(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64> {
+    match which(OpKind::Affine) {
+        Which::Solidcore => Solidcore.points_along_segment(a, b, points, tol),
     }
 }
 

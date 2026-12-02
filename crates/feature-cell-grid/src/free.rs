@@ -7,11 +7,10 @@
 //! stays when both run the same way. The kept pieces chain into loops: outer loops counter-clockwise,
 //! holes clockwise.
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
 
-use super::vec::ring_next;
-use solidcore::prism::profile::cross2;
+use super::region::ring_next;
 
 use super::region::{Bounds, Convex, EPS, Loop, Prim, Region, circle_segment_points};
 
@@ -91,7 +90,7 @@ fn fraction(p: &Prim, x: Vec2) -> f64 {
             if l2 > 0.0 { (x - a).dot(d) / l2 } else { 0.0 }
         }
         Prim::Arc { c, a0, sweep, .. } => {
-            let a = det::atan2(x.y - c.y, x.x - c.x);
+            let a = (x.y - c.y).atan2(x.x - c.x);
             let along = if sweep >= 0.0 { (a - a0).rem_euclid(std::f64::consts::TAU) } else { (a0 - a).rem_euclid(std::f64::consts::TAU) };
             if sweep == 0.0 { 0.0 } else { along / sweep.abs() }
         }
@@ -104,16 +103,16 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
     match (*a, *b) {
         (Prim::Line { a: p, b: q, .. }, Prim::Line { a: r, b: s, .. }) => {
             let (d1, d2) = (q - p, s - r);
-            let den = cross2(d1, d2);
+            let den = d1.cross(d2);
             let scale = d1.length() * d2.length();
             if den.abs() > 1e-12 * scale && scale > 0.0 {
-                let t = cross2(r - p, d2) / den;
-                let u = cross2(r - p, d1) / den;
+                let t = (r - p).cross(d2) / den;
+                let u = (r - p).cross(d1) / den;
                 let (tt, uu) = (1e-9, 1e-9);
                 if (-tt..=1.0 + tt).contains(&t) && (-uu..=1.0 + uu).contains(&u) {
                     out.push(p + d1 * t.clamp(0.0, 1.0));
                 }
-            } else if scale > 0.0 && cross2(r - p, d1).abs() <= 1e-9 * d1.length() {
+            } else if scale > 0.0 && (r - p).cross(d1).abs() <= 1e-9 * d1.length() {
                 // Parallel and on one line: the ends of each that lie on the other.
                 for (pt, host) in [(r, a), (s, a), (p, b), (q, b)] {
                     let f = fraction(host, pt);
@@ -127,7 +126,7 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
             let arc = if matches!(a, Prim::Arc { .. }) { a } else { b };
             let (pts, n) = circle_segment_points(c, r, p, q);
             for &x in pts.iter().take(n) {
-                if arc.contains_angle(det::atan2(x.y - c.y, x.x - c.x), 1e-9) {
+                if arc.contains_angle((x.y - c.y).atan2(x.x - c.x), 1e-9) {
                     out.push(x);
                 }
             }
@@ -137,7 +136,7 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
             if d < 1e-12 {
                 if (r1 - r2).abs() < 1e-9 {
                     for (pt, host) in [(b0, a), (b1, a), (a0, b), (a1, b)] {
-                        if host.contains_angle(det::atan2(pt.y - host_center(host).y, pt.x - host_center(host).x), 1e-9) {
+                        if host.contains_angle((pt.y - host_center(host).y).atan2(pt.x - host_center(host).x), 1e-9) {
                             out.push(pt);
                         }
                     }
@@ -149,8 +148,8 @@ pub(super) fn intersections(a: &Prim, b: &Prim) -> Vec<Vec2> {
                 let mid = c1 + u * along;
                 let perp = Vec2::new(-u.y, u.x);
                 for x in [mid + perp * h, mid - perp * h] {
-                    let on_a = a.contains_angle(det::atan2(x.y - c1.y, x.x - c1.x), 1e-9);
-                    let on_b = b.contains_angle(det::atan2(x.y - c2.y, x.x - c2.x), 1e-9);
+                    let on_a = a.contains_angle((x.y - c1.y).atan2(x.x - c1.x), 1e-9);
+                    let on_b = b.contains_angle((x.y - c2.y).atan2(x.x - c2.x), 1e-9);
                     if on_a && on_b && !out.iter().any(|q: &Vec2| q.distance(x) < 1e-9) {
                         out.push(x);
                     }

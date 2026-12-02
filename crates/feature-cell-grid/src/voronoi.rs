@@ -50,15 +50,15 @@
 
 use std::f64::consts::{PI, TAU};
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, cross2};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
+use cad_values::Loop2;
 
 use super::exact;
 use super::free::{self, Cell as FreeCell, intersections};
 use super::lattice::Lattice;
 use super::region::{Convex, Loop, Prim, Region, clip_halfplane, keepout_loops, poly_area, poly_centroid};
-use super::vec::{Vec2Ext, ring_next, ring_prev};
+use super::region::{ring_next, ring_prev};
 use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, lattice_loops, points_to_prims, push};
 
 /// Rings of lattice neighbours a cell is cut against: enough at irregularity 1, the largest (see
@@ -107,7 +107,7 @@ fn site(lat: &Lattice, spec: &CellGridSpec, i: i64, j: i64) -> Vec2 {
     let angle = TAU * unit(h);
     // The square root spreads the sites evenly over the disc they may move in.
     let reach = unit(mix(h)).sqrt() * spec.irregularity * lat.p / 2.0;
-    c + Vec2::new(det::cos(angle), det::sin(angle)) * reach
+    c + Vec2::new(angle.cos(), angle.sin()) * reach
 }
 
 /// Cell `(i, j)` in the lattice frame, counter-clockwise, with its site; `None` when the web
@@ -150,7 +150,7 @@ fn centroid_clearance(poly: &[Vec2]) -> f64 {
         .filter_map(|k| {
             let (a, b) = (*poly.get(k)?, *poly.get(ring_next(k, n))?);
             let d = (b - a).normalized()?;
-            Some(cross2(d, c - a))
+            Some(d.cross(c - a))
         })
         .fold(f64::INFINITY, f64::min)
 }
@@ -172,7 +172,7 @@ fn without_slivers(poly: &[Vec2]) -> Vec<Vec2> {
         .filter_map(|k| {
             let (prev, at, next) = (*pts.get(ring_prev(k, n))?, *pts.get(k)?, *pts.get(ring_next(k, n))?);
             let (u, v) = ((at - prev).normalized()?, (next - at).normalized()?);
-            (det::atan2(cross2(u, v), u.dot(v)).abs() > ROUND_TOL).then_some(at)
+            (u.cross(v).atan2(u.dot(v)).abs() > ROUND_TOL).then_some(at)
         })
         .collect()
 }
@@ -208,8 +208,8 @@ fn rounded(poly: &[Vec2], r: f64) -> Option<(Convex, f64, Vec<Prim>, f64)> {
         perimeter += a.distance(b);
         prims.push(Prim::line(a + n0 * r, b + n0 * r));
         // The corner at `b`, from this side's normal round to the next side's.
-        let sweep = det::atan2(cross2(n0, n1), n0.dot(n1));
-        prims.push(Prim::arc(b, r, det::atan2(n0.y, n0.x), sweep));
+        let sweep = n0.cross(n1).atan2(n0.dot(n1));
+        prims.push(Prim::arc(b, r, n0.y.atan2(n0.x), sweep));
     }
     let area = poly_area(&core.pts) + perimeter * r + PI * r * r;
     Some((core, r, prims, area))
@@ -243,7 +243,7 @@ fn between(p: &Prim, from: Vec2, to: Vec2) -> Option<Prim> {
             let turn = sweep.signum();
             // How far round the arc a point is, from just before its start to just past its end.
             let along = |x: Vec2| {
-                let t = ((det::atan2(x.y - c.y, x.x - c.x) - a0) * turn).rem_euclid(TAU);
+                let t = (((x.y - c.y).atan2(x.x - c.x) - a0) * turn).rem_euclid(TAU);
                 if t > (sweep.abs() + TAU) / 2.0 { t - TAU } else { t }
             };
             // A whole circle starts and ends at one point.
@@ -274,7 +274,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
         let corner = p.end();
         let joined = corner.distance(q.start()) <= ROUND_TOL;
         let (u, v) = (p.direction_at(corner), q.direction_at(q.start()));
-        let turn = det::atan2(cross2(u, v), u.dot(v));
+        let turn = u.cross(v).atan2(u.dot(v));
         let (e, s) = (mp.end(), mq.start());
         let lines = matches!((p, q), (Prim::Line { .. }, Prim::Line { .. }));
         let joint = if e.distance(s) <= ROUND_TOL {
@@ -293,7 +293,7 @@ fn inset_loop(lp: &Loop, w: f64) -> Option<Loop> {
             (x, None, x)
         } else {
             let from = e - corner;
-            (e, Some(Prim::arc(corner, w, det::atan2(from.y, from.x), turn).with_start(e)), s)
+            (e, Some(Prim::arc(corner, w, from.y.atan2(from.x), turn).with_start(e)), s)
         };
         joints.push(joint);
     }
@@ -398,7 +398,7 @@ fn convex_piece(prims: &[Prim]) -> Option<Vec<Vec2>> {
         && (0..n).all(|k| {
             matches!(
                 (pts.get(ring_prev(k, n)), pts.get(k), pts.get(ring_next(k, n))),
-                (Some(&a), Some(&b), Some(&c)) if cross2(b - a, c - b) > 0.0
+                (Some(&a), Some(&b), Some(&c)) if (b - a).cross(c - b) > 0.0
             )
         });
     convex.then_some(pts)
@@ -416,9 +416,9 @@ fn facing_points(p: &Prim, q: &Prim) -> [Option<Vec2>; 4] {
             [(l > 0.0 && (0.0..=1.0).contains(&t)).then(|| a + d * t), None]
         }
         (Prim::Arc { c: pc, r, .. }, Prim::Arc { c, .. }) if pc.distance(c) > 0.0 => {
-            let toward = det::atan2(c.y - pc.y, c.x - pc.x);
+            let toward = (c.y - pc.y).atan2(c.x - pc.x);
             [toward, toward + PI].map(|ang| {
-                let (s, co) = det::sin_cos(ang);
+                let (s, co) = ang.sin_cos();
                 p.contains_angle(ang, 0.0).then(|| pc + Vec2::new(co, s) * r)
             })
         }

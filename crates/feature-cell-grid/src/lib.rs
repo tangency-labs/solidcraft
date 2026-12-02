@@ -48,7 +48,7 @@
 //!
 //! Not upstream: SolidCraft's cell grid planner, a kernel primitive because it computes
 //! geometry any client could use (docs/layers.md §1). The field is the kernel's own planar profile
-//! ([`solidcore::prism::profile::Loop2`]); a curve that is neither a line nor an arc is flattened, as
+//! ([`Loop2`]); a curve that is neither a line nor an arc is flattened, as
 //! the kernel has no exact clip of a free-form loop against a cell. No recursion.
 //!
 //! Inputs are hostile: sizes and the field are checked, and a field that would reach more than
@@ -65,23 +65,22 @@ pub(crate) mod lattice;
 pub(crate) mod region;
 mod sketch;
 pub(crate) mod snap;
-mod vec;
 pub(crate) mod voronoi;
 
 #[cfg(test)]
 mod tests;
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
-use solidcore::prism::profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
+use cad_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2};
 
 use free::Cell as FreeCell;
 use lattice::Lattice;
-use region::{Convex, Loop, MAX_LOOPS, MAX_PRIMS, Prim, Region, poly_area, poly_centroid, rotate, union_tiles};
-use vec::{Vec2Ext, ring_next};
+use region::{Convex, Loop, MAX_LOOPS, MAX_PRIMS, Prim, Region, poly_area, poly_centroid, ring_next, rotate, union_tiles};
 
 pub use lattice::MAX_CELLS;
-pub use sketch::{MAX_CELL_REACH, MAX_CELL_SEGMENTS, SketchCell, plan_sketch, sketch_cell_center};
+pub use data::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
+pub use sketch::{MAX_CELL_REACH, MAX_CELL_SEGMENTS, plan_sketch, sketch_cell_center};
 
 /// Most sides of a polygon cell.
 pub const MAX_SIDES: u32 = 64;
@@ -95,106 +94,6 @@ pub const MIN_SIZE: f64 = 1e-3;
 pub const FLATTEN_TOL: f64 = 1e-4;
 /// A loop whose ends are farther apart than this (mm) is not closed.
 const OPEN_TOL: f64 = 1e-4;
-
-/// What a cell looks like. Every shape has its inscribed diameter `size`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum CellShape {
-    /// Regular hexagons, flat-top at angle 0, tiling the plane with an even web.
-    #[default]
-    Hexagon,
-    /// Axis-aligned squares of side `size`.
-    Square,
-    /// Equilateral triangles pointing up and down alternately; parallel sides of neighbours are
-    /// one web apart. A triangle has no chord that is not a side, so a triangle is only ever cut whole.
-    Triangle,
-    /// Circles of diameter `size` on a [`DotGrid`].
-    Circle,
-    /// Regular polygons with `sides` sides and inscribed diameter `size`, a flat at the bottom,
-    /// on a [`DotGrid`].
-    Polygon,
-    /// Irregular convex cells: the Voronoi cells of the hexagonal grid's centres, each moved by a
-    /// pseudo-random offset from `seed`.
-    Voronoi,
-}
-
-/// The grid of centres for circles and polygons, which have no grid of their own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum DotGrid {
-    /// Rows of centres offset by half a pitch, as hexagons stack.
-    #[default]
-    Hexagonal,
-    /// Centres on a square grid.
-    Square,
-}
-
-/// What happens to a cell the field's edge crosses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Clip {
-    /// Only cells entirely inside the field.
-    Whole,
-    /// Edges move onto lattice lines; partial cells are cut along the cell's own chords.
-    #[default]
-    Snap,
-    /// Cells are trimmed to the field as drawn.
-    Free,
-}
-
-/// The grid's parameters, all in the sketch's units (mm and radians).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CellGridSpec {
-    /// The cell's shape.
-    pub shape: CellShape,
-    /// Sides of a [`CellShape::Polygon`] cell, 3 to [`MAX_SIDES`].
-    pub sides: u32,
-    /// For circles and polygons.
-    pub dot_grid: DotGrid,
-    /// The cell's inscribed diameter, at least [`MIN_SIZE`].
-    pub size: f64,
-    /// The gap between neighbouring cells, at least [`MIN_SIZE`].
-    pub web: f64,
-    /// The grid's rotation about the anchor, in the sketch plane.
-    pub angle: f64,
-    /// A cell centre sits here (sketch coordinates): this pins the lattice's phase.
-    pub anchor: Vec2,
-    /// What happens to a cell the field's edge crosses.
-    pub clip: Clip,
-    /// What happens to a cell a keep-out's edge crosses (`None`: the same as `clip`).
-    pub keepout_clip: Option<Clip>,
-    /// With [`Clip::Snap`], how many lattice lines further in each straight field edge moves
-    /// after it snaps (0: onto the nearest line). Keep-outs are not moved.
-    pub snap_inset: u32,
-    /// Which pseudo-random pattern a [`CellShape::Voronoi`] grid uses.
-    pub seed: u32,
-    /// How far a [`CellShape::Voronoi`] cell's centre moves, 0 to 1 (0: the hexagonal grid's
-    /// centres, 1: moved as far as they can be).
-    pub irregularity: f64,
-    /// Rounds each corner of a [`CellShape::Voronoi`] cell with this radius (0: sharp corners).
-    pub corner_radius: f64,
-    /// The least clearance from a cell's outline to every edge of the field and its keep-outs, with
-    /// [`Clip::Whole`] (0: a cell may touch an edge). Measured exactly, on the edges' own curves.
-    pub margin: f64,
-}
-
-impl Default for CellGridSpec {
-    fn default() -> Self {
-        CellGridSpec {
-            shape: CellShape::Hexagon,
-            sides: 8,
-            dot_grid: DotGrid::Hexagonal,
-            size: 5.0,
-            web: 1.2,
-            angle: 0.0,
-            anchor: Vec2::ZERO,
-            clip: Clip::Snap,
-            keepout_clip: None,
-            snap_inset: 0,
-            seed: 0,
-            irregularity: 0.7,
-            corner_radius: 0.0,
-            margin: 0.0,
-        }
-    }
-}
 
 impl CellGridSpec {
     fn validate(&self) -> Result<(), CellGridError> {
@@ -278,55 +177,6 @@ pub enum CellGridError {
     },
 }
 
-/// How a cell's opening came about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CellKind {
-    /// The whole cell.
-    Whole,
-    /// A cell cut exactly along snapped edges: every cut runs along a line between two of its vertices.
-    Exact,
-    /// A cell next to an edge that could not snap, cut to the largest single-chord piece that fits.
-    Fallback,
-    /// A cell trimmed to the field as drawn (`free` clipping).
-    Free,
-}
-
-/// One cell's opening.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GridCell {
-    /// Lattice indices: with the grid's parameters they name the cell.
-    pub i: i64,
-    /// The second lattice index.
-    pub j: i64,
-    /// How the opening came about.
-    pub kind: CellKind,
-    /// The lattice centre of the cell, in the sketch plane (the centre of a partial cell's whole cell).
-    pub center: Vec2,
-    /// The opening's closed loops in the sketch plane: outer loops counter-clockwise, holes
-    /// clockwise. One loop unless a keep-out splits the cell or sits inside it.
-    pub loops: Vec<Loop2>,
-    /// The opening's area (mm²).
-    pub area: f64,
-}
-
-/// The cells to open, and what they add up to.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct CellGridPlan {
-    /// The cells.
-    pub cells: Vec<GridCell>,
-    /// Cells opened whole.
-    pub whole: usize,
-    /// Cells opened partially, fallback cells included.
-    pub partial: usize,
-    /// Partial cells next to an edge that could not snap.
-    pub fallback: usize,
-    /// The total area of the openings (mm²).
-    pub open_area: f64,
-    /// Things worth telling the user: a loop that collapsed when snapped and was kept as drawn,
-    /// curves followed approximately.
-    pub warnings: Vec<String>,
-}
-
 impl GridCell {
     /// The opening as regions: each counter-clockwise loop an outer loop, each clockwise loop a
     /// hole of the outer loop that holds it.
@@ -339,7 +189,7 @@ impl GridCell {
         let mut regions: Vec<Region2> = Vec::new();
         let mut holes: Vec<&Loop2> = Vec::new();
         for lp in &self.loops {
-            let area = lp.signed_area().map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?;
+            let area = solidcraft_kernel::affine::loop_signed_area(lp).map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?;
             match area.sign() {
                 Some(true) => regions.push(Region2 { outer: lp.clone(), holes: Vec::new() }),
                 Some(false) => holes.push(lp),
@@ -352,10 +202,10 @@ impl GridCell {
             // own, and they lie inside the outer loops around it as well.
             let mut owner: Option<(f64, &mut Region2)> = None;
             for r in &mut regions {
-                if r.outer.holds(probe) != Some(true) {
+                if solidcraft_kernel::affine::loop_holds(&r.outer, probe) != Some(true) {
                     continue;
                 }
-                let area = r.outer.signed_area().map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?.value;
+                let area = solidcraft_kernel::affine::loop_signed_area(&r.outer).map_err(|e| CellGridError::Field(format!("a cell's loop has no area: {e}")))?.value;
                 if owner.as_ref().is_none_or(|(best, _)| area < *best) {
                     owner = Some((area, r));
                 }
@@ -755,7 +605,7 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
         let h = if d.x * d.x + d.y * d.y < f64::MIN_POSITIVE / f64::EPSILON {
             // The chord's squared length is too small to be a normal number, so `to_segment`'s
             // division is not within the bound of (c): the nearer end's distance stands in.
-            det::hypot((p1 - p0).x, (p1 - p0).y).min(det::hypot((p1 - p2).x, (p1 - p2).y))
+            ((p1 - p0).x).hypot((p1 - p0).y).min(((p1 - p2).x).hypot((p1 - p2).y))
         } else {
             exact::to_segment(p1, p0, p2)
         };
@@ -783,7 +633,6 @@ fn flatten_conic(a: Vec2, apex: Vec2, b: Vec2, w: f64, tol: f64) -> Option<Vec<V
     }
     Some(out)
 }
-pub mod convert;
 pub mod ops;
 pub mod data;
 pub mod api;

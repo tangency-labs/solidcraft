@@ -39,19 +39,17 @@
 //! exactly (the same trimming as the built-in cells, which needs no convexity). [`Clip::Snap`] is
 //! refused: it moves field edges onto the cell's own chords, which a sketched cell does not have.
 //! The nearness of a spline edge is measured as for the built-in cells (see [`super::exact`]).
-
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Seg2};
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
+use cad_values::{Loop2, Seg2};
 
 use super::exact::ExactField;
 use super::free::{self, Cell as FreeCell};
 use super::gap;
 use super::region::{Bounds, EPS, Loop, Prim, Region, keepout_loops, poly_area, poly_centroid, rotate};
-use super::vec::Vec2Ext;
-use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, MAX_CELLS, MAX_COORD, MIN_SIZE, OPEN_TOL, check_seg, lattice_loops, push};
+use super::{CellGridError, CellGridPlan, CellGridSpec, CellKind, Clip, SketchCell, MAX_CELLS, MAX_COORD, MIN_SIZE, OPEN_TOL, check_seg, lattice_loops, push};
 
 /// Most segments in a cell's profile.
 pub const MAX_CELL_SEGMENTS: usize = 256;
@@ -68,26 +66,6 @@ const MIN_CELL_AREA: f64 = MIN_SIZE * MIN_SIZE;
 const GRAZE: f64 = 1e-9;
 /// Two outlines this near meet (their interiors are then tested for overlap).
 const TOUCH: f64 = 1e-6;
-
-/// A sketched cell and how it is laid out, in the sketch's units (mm and radians).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SketchCell {
-    /// The cell's outline, a closed loop of lines and arcs in the cell's own coordinates.
-    pub profile: Loop2,
-    /// The cell's origin in those coordinates (`None`: the centroid of the outline).
-    pub origin: Option<Vec2>,
-    /// The distance along a row between cell origins, from [`MIN_SIZE`] to [`MAX_COORD`].
-    pub pitch_x: f64,
-    /// The distance between rows, from [`MIN_SIZE`] to [`MAX_COORD`].
-    pub pitch_y: f64,
-    /// How far each row is shifted along the row against the one before, as a fraction of
-    /// `pitch_x`, from 0 to 1 (0.5: alternate rows half a pitch apart).
-    pub stagger: f64,
-    /// The cell's turn about its own origin (radians), separate from the grid's `angle`.
-    pub cell_angle: f64,
-    /// Mirror the cells with `i + j` odd in the vertical axis through their origins.
-    pub flip: bool,
-}
 
 /// The lattice vectors `(a, b)` of the layout: the one place `pitch_x`, `pitch_y` and `stagger`
 /// become vectors.
@@ -190,10 +168,10 @@ fn centroid(prims: &[Prim]) -> Vec2 {
                 continue;
             }
             let s = 0.5 * r * r * flat * sweep.signum();
-            let dist = 4.0 * r * det::powi(det::sin(theta / 2.0), 3) / (3.0 * flat);
+            let dist = 4.0 * r * ((theta / 2.0).sin()).powi(3) / (3.0 * flat);
             let mid = a0 + sweep / 2.0;
             area += s;
-            moment += (c + Vec2::new(det::cos(mid), det::sin(mid)) * dist) * s;
+            moment += (c + Vec2::new(mid.cos(), mid.sin()) * dist) * s;
         }
     }
     if area.abs() > 1e-300 { moment / area } else { poly_centroid(&pts) }
@@ -207,7 +185,7 @@ fn theta_minus_sin(theta: f64) -> f64 {
         let t2 = theta * theta;
         theta * t2 / 6.0 * (1.0 - t2 / 20.0 * (1.0 - t2 / 42.0 * (1.0 - t2 / 72.0)))
     } else {
-        theta - det::sin(theta)
+        theta - theta.sin()
     }
 }
 
@@ -218,7 +196,7 @@ fn reach_of(prims: &[Prim]) -> f64 {
     for p in prims {
         m = m.max(p.start().length()).max(p.end().length());
         if let Prim::Arc { c, r, .. } = *p
-            && p.contains_angle(det::atan2(c.y, c.x), 0.0)
+            && p.contains_angle(c.y.atan2(c.x), 0.0)
         {
             m = m.max(c.length() + r);
         }

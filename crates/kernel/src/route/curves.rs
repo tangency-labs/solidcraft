@@ -76,6 +76,20 @@ pub fn closest_to_ray(curve: &Curve, origin: [f64; 3], direction: [f64; 3], tole
     }
 }
 
+/// The interval of an edge on its own curve, from its interval on its NURBS form `nurbs`: the
+/// same span in `curve`'s own parameter. `None` where the two forms cannot be matched.
+pub fn curve_interval(curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.curve_interval(curve, nurbs, interval),
+    }
+}
+
+/// The interval of `edge` on its own curve ([`curve_interval`] of its curve, NURBS form and
+/// interval).
+pub fn edge_curve_interval(edge: &solidcore_record::brep::Edge) -> Option<[f64; 2]> {
+    curve_interval(&edge.curve, edge.nurbs.as_ref(), edge.interval)
+}
+
 /// Exact arc length of `curve` over `interval` (or its natural range when `None`).
 pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused> {
     match which(OpKind::Curves) {

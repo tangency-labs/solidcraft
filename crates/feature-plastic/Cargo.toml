@@ -15,6 +15,7 @@ thiserror = { workspace = true }
 solidcore = { workspace = true }
 solidcore-ops = { workspace = true }
 solidcore-record = { workspace = true }
+cad-values = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
