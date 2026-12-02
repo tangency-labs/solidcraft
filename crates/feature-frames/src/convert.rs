@@ -1,4 +1,4 @@
-//! Frames: the record's frame data (`solidcore_record::frame`) and the kernel's frame values
+//! Frames: the record's frame data (`crate::frame_data`) and the kernel's frame values
 //! (`crate::sweep_member`, `crate::prism_member`, `crate::gusset`), both
 //! ways, field for field. Rebuilding a checked kernel value from data (`from_parts`) is the
 //! kernel's; these only copy.
@@ -8,7 +8,7 @@ use crate::prism_member as kt;
 use crate::sweep_member as km;
 use solidcore::curve::path::Segment as KSegment;
 use solidcore::math::Transform;
-use solidcore_record::frame::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Segment, Side, SupportData, SupportFrames};
+use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Segment, Side, SupportData, SupportFrames};
 
 use solidcore_convert::{plane, record_plane, record_region2, record_vec2, record_vec3, region2, vec3};
 

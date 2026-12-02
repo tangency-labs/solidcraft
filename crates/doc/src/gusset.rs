@@ -5,7 +5,7 @@ use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef, Result};
 use serde::{Deserialize, Serialize};
 use solidcore_record::Plane;
-use solidcore_record::frame::{self as geometry, SupportData};
+use solidcraft_feature_frames::frame_data::{self as geometry, SupportData};
 use solidcraft_kernel::{GussetFailure, KernelError};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]

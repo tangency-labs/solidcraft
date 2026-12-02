@@ -5,7 +5,7 @@
 use cad_values::Vec3;
 use solidcore_record::brep::Brep;
 
-use crate::Backend;
+use solidcraft_kernel_api::Backend;
 
 /// What a rebuilt mesh is made of, as the kernel certified it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

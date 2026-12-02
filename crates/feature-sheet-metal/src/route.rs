@@ -5,7 +5,7 @@
 //! ([`hermite`]). A fold, a bend in space and a smooth piece hold the kernel's own form.
 
 use crate::api::Develop;
-use solidcore_record::develop::{
+use crate::data::{
     Anchor, Bead, BeadForm, BeadOutline, Bend, Development, HoleMass, HolePanel, Lap, Mismatch, Rigid2, Rigid3, Sheet, Surface, Zone,
 };
 use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};

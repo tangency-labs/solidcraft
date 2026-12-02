@@ -1,12 +1,11 @@
 //! The router's cell grids ([`solidcraft_kernel_api::CellGrid`]).
 
-use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
+use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
 use solidcore_record::{Loop2, Region2};
 use solidcraft_kernel_api::{CellGrid, CellGridLimits, OpKind};
 
-use super::{Which, which};
-use crate::Result;
-use crate::backend::Solidcore;
+use solidcraft_kernel::Result;
+use solidcraft_kernel::backend::Solidcore;
 
 /// The ranges a cell grid's spec is taken in: the kernel's. This build holds solidcore only, so
 /// they are solidcore's, known when it is compiled.
@@ -14,33 +13,25 @@ pub const CELL_GRID_LIMITS: CellGridLimits = <Solidcore as CellGrid>::LIMITS;
 
 /// The grid a new cell grid starts from.
 pub fn default_cell_grid() -> CellGridSpec {
-    match which(OpKind::CellGrid) {
-        Which::Solidcore => Solidcore.default_cell_grid(),
-    }
+    Solidcore.default_cell_grid()
 }
 
 /// The cells of the grid `spec` over `field` (nested closed loops: a field, a keep-out inside it,
 /// and so on). A refusal is [`crate::KernelError::Invalid`] with the kernel's words.
 pub fn plan_cell_grid(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan> {
-    match which(OpKind::CellGrid) {
-        Which::Solidcore => Solidcore.plan_cell_grid(field, spec),
-    }
+    Solidcore.plan_cell_grid(field, spec)
 }
 
 /// The cells of a grid of the sketched cell `cell` over `field`, nested as for [`plan_cell_grid`].
 /// A refusal is [`crate::KernelError::Invalid`] with the kernel's words.
 pub fn plan_sketch_cell_grid(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan> {
-    match which(OpKind::CellGrid) {
-        Which::Solidcore => Solidcore.plan_sketch_cell_grid(field, cell, spec),
-    }
+    Solidcore.plan_sketch_cell_grid(field, cell, spec)
 }
 
 /// The opening of `cell` as regions. A refusal is [`crate::KernelError::Invalid`] with the
 /// kernel's words.
 pub fn cell_regions(cell: &GridCell) -> Result<Vec<Region2>> {
-    match which(OpKind::CellGrid) {
-        Which::Solidcore => Solidcore.cell_regions(cell),
-    }
+    Solidcore.cell_regions(cell)
 }
 
 #[cfg(test)]
@@ -55,7 +46,7 @@ mod tests {
 
     #[test]
     fn the_routed_grid_is_solidcores() {
-        use solidcraft_feature_cell_grid::ops::cell_grid as ops;
+        use crate::ops::cell_grid as ops;
         assert_eq!(CELL_GRID_LIMITS, CellGridLimits { min_size: ops::MIN_SIZE, max_sides: ops::MAX_SIDES, max_snap_inset: ops::MAX_SNAP_INSET });
         let spec = default_cell_grid();
         assert_eq!(spec, ops::default_spec());
@@ -72,8 +63,8 @@ mod tests {
 
     #[test]
     fn the_routed_sketched_grid_is_solidcores() {
-        use solidcore_record::cell_grid::{Clip, SketchCell};
-        use solidcraft_feature_cell_grid::ops::cell_grid as ops;
+        use crate::data::{Clip, SketchCell};
+        use crate::ops::cell_grid as ops;
         // a sketched cell has no chords of its own to snap along, so it takes whole cells
         let spec = CellGridSpec { clip: Clip::Whole, ..default_cell_grid() };
         let field = [square(60.0)];

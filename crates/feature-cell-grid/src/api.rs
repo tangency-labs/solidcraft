@@ -1,11 +1,11 @@
 //! Cell grids over a profile ([`CellGrid`]): the cells of one shape that fill a sketch area (an
 //! outer loop is the field, a loop inside it a keep-out), each cell's opening as regions to cut
-//! or raise. The spec, the plan and the cells are the record's (`solidcore_record::cell_grid`).
+//! or raise. The spec, the plan and the cells are the record's (`crate::data`).
 
 use cad_values::{Loop2, Region2};
-use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
+use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
 
-use crate::Backend;
+use solidcraft_kernel_api::Backend;
 
 /// The ranges a kernel takes a cell grid's spec in ([`CellGrid::LIMITS`]).
 #[derive(Clone, Copy, Debug, PartialEq)]

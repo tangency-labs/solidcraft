@@ -5,7 +5,7 @@
 use solidcore::math::Vec3;
 use solidcore_ops::make_box;
 use solidcore_ops::session;
-use solidcraft_feature_fabrication::ops::plate_contact::{Contact, PairSkip, Plane, PlateBody as _};
+use crate::ops::plate_contact::{Contact, PairSkip, Plane, PlateBody as _};
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();

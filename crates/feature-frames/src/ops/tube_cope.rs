@@ -8,8 +8,8 @@ use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::{Plane, Vec3};
 
 pub use crate::tube_cope::{AXIS_SNAP, MIN_SINE, Refusal, TemplateRefusal};
-/// The cope's data, the record's ([`solidcore_record::tube_cope`]).
-pub use solidcore_record::tube_cope::{Box3, Cope, Fit, Mate, Template, Terminal};
+/// The cope's data, the record's ([`crate::tube_cope_data`]).
+pub use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
 
 use solidcore_ops::Result;
 use solidcore_ops::error::status;

@@ -202,9 +202,9 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     // and its `shape` stays the default, unused.
     let is_sketch = p.get("shape").and_then(Value::as_str) == Some("sketch");
     let shape = if is_sketch {
-        solidcore_record::cell_grid::CellShape::Hexagon
+        solidcraft_feature_cell_grid::data::CellShape::Hexagon
     } else {
-        keyword(p, "shape", cmd, solidcore_record::cell_grid::CellShape::Hexagon, "hexagon, square, triangle, circle, polygon, voronoi or sketch")?
+        keyword(p, "shape", cmd, solidcraft_feature_cell_grid::data::CellShape::Hexagon, "hexagon, square, triangle, circle, polygon, voronoi or sketch")?
     };
     // The parse above took `shape` exactly as the record's snake_case name, so the string tells.
     if p.get("shape").and_then(Value::as_str) != Some("voronoi") {
@@ -217,18 +217,18 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let dot_grid = if is_sketch {
-        solidcore_record::cell_grid::DotGrid::Hexagonal
+        solidcraft_feature_cell_grid::data::DotGrid::Hexagonal
     } else {
-        keyword(p, "dot_grid", cmd, solidcore_record::cell_grid::DotGrid::Hexagonal, "hexagonal or square")?
+        keyword(p, "dot_grid", cmd, solidcraft_feature_cell_grid::data::DotGrid::Hexagonal, "hexagonal or square")?
     };
     // A sketched cell has no chords of its own to snap to: its grid is whole unless asked.
-    let clip_default = if is_sketch { solidcore_record::cell_grid::Clip::Whole } else { solidcore_record::cell_grid::Clip::Snap };
+    let clip_default = if is_sketch { solidcraft_feature_cell_grid::data::Clip::Whole } else { solidcraft_feature_cell_grid::data::Clip::Snap };
     let clip = keyword(p, "clip", cmd, clip_default, "whole, snap or free")?;
     let keepout_clip = match p.get("keepout_clip").filter(|v| !v.is_null()) {
         None => None,
         Some(_) => Some(keyword(p, "keepout_clip", cmd, clip, "whole, snap or free")?),
     };
-    if is_sketch && (clip == solidcore_record::cell_grid::Clip::Snap || keepout_clip == Some(solidcore_record::cell_grid::Clip::Snap)) {
+    if is_sketch && (clip == solidcraft_feature_cell_grid::data::Clip::Snap || keepout_clip == Some(solidcraft_feature_cell_grid::data::Clip::Snap)) {
         return Err(bad(cmd, "`clip: snap` is not for a sketched cell: snap needs the cell's own chords; use whole or free"));
     }
     let snap_inset = expr(p, "snap_inset");
@@ -239,7 +239,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         if !(n.is_finite() && n.fract() == 0.0 && (0.0..=most).contains(&n)) {
             return Err(bad(cmd, format!("`snap_inset` must be a whole number from 0 to {most}, not {n}")));
         }
-        if n > 0.0 && clip != solidcore_record::cell_grid::Clip::Snap {
+        if n > 0.0 && clip != solidcraft_feature_cell_grid::data::Clip::Snap {
             return Err(bad(cmd, "`snap_inset` needs `clip: snap`"));
         }
         if n > 0.0 && p.get("shape").and_then(Value::as_str) == Some("voronoi") {
@@ -316,7 +316,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, format!("`margin` must be 0 or more, not {v} mm")));
             }
             if v > 0.0
-                && (clip != solidcore_record::cell_grid::Clip::Whole || keepout_clip.is_some_and(|c| c != solidcore_record::cell_grid::Clip::Whole))
+                && (clip != solidcraft_feature_cell_grid::data::Clip::Whole || keepout_clip.is_some_and(|c| c != solidcraft_feature_cell_grid::data::Clip::Whole))
             {
                 return Err(bad(
                     cmd,

@@ -391,16 +391,16 @@ pub const CELL_GRID_MAX_SIDES: u32 = solidcraft_kernel::CELL_GRID_LIMITS.max_sid
 /// The most lattice lines a snapped field edge may be moved in.
 pub const CELL_GRID_MAX_SNAP_INSET: u32 = solidcraft_kernel::CELL_GRID_LIMITS.max_snap_inset;
 
-fn default_cell_shape() -> solidcore_record::cell_grid::CellShape {
-    solidcore_record::cell_grid::CellShape::Hexagon
+fn default_cell_shape() -> solidcraft_feature_cell_grid::data::CellShape {
+    solidcraft_feature_cell_grid::data::CellShape::Hexagon
 }
 
-fn default_cell_dot_grid() -> solidcore_record::cell_grid::DotGrid {
-    solidcore_record::cell_grid::DotGrid::Hexagonal
+fn default_cell_dot_grid() -> solidcraft_feature_cell_grid::data::DotGrid {
+    solidcraft_feature_cell_grid::data::DotGrid::Hexagonal
 }
 
-fn default_cell_clip() -> solidcore_record::cell_grid::Clip {
-    solidcore_record::cell_grid::Clip::Snap
+fn default_cell_clip() -> solidcraft_feature_cell_grid::data::Clip {
+    solidcraft_feature_cell_grid::data::Clip::Snap
 }
 
 /// A plate of a Tab and Slot feature: its body, and the point that picked it, when one did.
@@ -2367,14 +2367,14 @@ pub enum FeatureKind {
         #[serde(default)]
         mode: CellGridMode,
         #[serde(default = "default_cell_shape")]
-        shape: solidcore_record::cell_grid::CellShape,
+        shape: solidcraft_feature_cell_grid::data::CellShape,
         /// Sides of a polygon cell.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(unitless = "Sides")]
         sides: Option<Expr>,
         /// The centres' grid for circles and polygons.
         #[serde(default = "default_cell_dot_grid")]
-        dot_grid: solidcore_record::cell_grid::DotGrid,
+        dot_grid: solidcraft_feature_cell_grid::data::DotGrid,
         /// A cell's inscribed diameter. Not used by a sketched cell (`cell_sketch`), which has
         /// its own outline and is laid out by `pitch_x` and `pitch_y`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2426,10 +2426,10 @@ pub enum FeatureKind {
         anchor: Option<PointExpr>,
         /// What happens to a cell the field's edge crosses.
         #[serde(default = "default_cell_clip")]
-        clip: solidcore_record::cell_grid::Clip,
+        clip: solidcraft_feature_cell_grid::data::Clip,
         /// What happens to a cell a keep-out's edge crosses (default: the same as `clip`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        keepout_clip: Option<solidcore_record::cell_grid::Clip>,
+        keepout_clip: Option<solidcraft_feature_cell_grid::data::Clip>,
         /// With `clip: snap`, how many lattice lines further in each straight field edge moves
         /// after it snaps (default 0).
         #[serde(default, skip_serializing_if = "Option::is_none")]

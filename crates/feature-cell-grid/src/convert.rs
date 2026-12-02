@@ -2,7 +2,7 @@
 //! the kernel, the plan comes back (`crate`).
 
 use crate as k;
-use solidcore_record::cell_grid::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
+use crate::data::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
 
 use solidcore_convert::{loop2, record_loop2, record_vec2, vec2};
 

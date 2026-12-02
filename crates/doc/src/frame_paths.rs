@@ -5,7 +5,7 @@ use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore_record::frame::{PieceData, Segment};
+use solidcraft_feature_frames::frame_data::{PieceData, Segment};
 use solidcore_record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel as kernel;
 use solidcraft_kernel::{PathFailure, PathRefusal};

@@ -7,8 +7,7 @@ use solidcraft_kernel_api::mesh::Meshes;
 
 pub use solidcraft_kernel_api::mesh::{MeshRebuilt, MeshRefused, ReconstructionKind};
 
-use super::{Which, which};
-use crate::backend::Solidcore;
+use solidcraft_kernel::backend::Solidcore;
 
 /// The version of the face order a rebuilt mesh comes back in: the kernel's. This build holds
 /// solidcore only.
@@ -21,15 +20,13 @@ pub const FACE_ORDER_VERSION: u32 = <Solidcore as Meshes>::FACE_ORDER_VERSION;
 /// The kernel's refusal, in its words: a malformed or too large mesh, a tolerance it refuses, or a
 /// failure while building.
 pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshRebuilt, MeshRefused> {
-    match which(OpKind::Mesh) {
-        Which::Solidcore => Solidcore.reconstruct_mesh(positions, triangles, tolerance),
-    }
+    Solidcore.reconstruct_mesh(positions, triangles, tolerance)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_feature_mesh_fit::ops::mesh;
+    use crate::ops::mesh;
 
     #[test]
     fn routed_mesh_rebuilding_is_solidcores() {

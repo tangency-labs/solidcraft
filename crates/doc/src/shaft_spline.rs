@@ -13,9 +13,9 @@
 //! is where a refusal gets the parameter's name ([`key`]) and its words ([`SplineRefusal`]): the parameters are
 //! this app's, not the kernel's.
 
-use solidcore_record::shaft_spline::{PlanRefusal, ProfileWhy, RequiredUnit, SplineQuantity, SplineRefusal as Refused, ToothWhy};
+use solidcraft_feature_shaft_spline::shaft_spline_data::{PlanRefusal, ProfileWhy, RequiredUnit, SplineQuantity, SplineRefusal as Refused, ToothWhy};
 
-pub use solidcore_record::shaft_spline::{
+pub use solidcraft_feature_shaft_spline::shaft_spline_data::{
     MasterArc, MasterPlaced, OutlinePiece, SpaceSection, SplineCorner, SplineForm, SplineMade, SplineMake, SplineMaster, SplineNumbers, SplinePlan,
     ToothOutline, ToothRole,
 };
@@ -380,7 +380,7 @@ pub(crate) fn cutter_radius(diameter: f64, root: f64, out_to: f64, margin: f64) 
 /// # Errors
 ///
 /// The kernel's refusal of an outline that cannot be made into a profile.
-pub(crate) fn outline_loop(outline: &ToothOutline, turn: f64) -> Result<solidcore_record::shaft_spline::OutlineLoop, SplineRefusal> {
+pub(crate) fn outline_loop(outline: &ToothOutline, turn: f64) -> Result<solidcraft_feature_shaft_spline::shaft_spline_data::OutlineLoop, SplineRefusal> {
     solidcraft_kernel::shaft_spline::outline_loop(outline, turn).map_err(SplineRefusal::from)
 }
 
@@ -395,7 +395,7 @@ pub(crate) fn cutter_section(
     root: f64,
     cutter_radius: f64,
     out_to: f64,
-) -> Result<Option<solidcore_record::shaft_spline::CutterSection>, SplineRefusal> {
+) -> Result<Option<solidcraft_feature_shaft_spline::shaft_spline_data::CutterSection>, SplineRefusal> {
     solidcraft_kernel::shaft_spline::cutter_section(space, root, cutter_radius, out_to).map_err(SplineRefusal::from)
 }
 
@@ -405,7 +405,7 @@ pub(crate) fn cutter_section(
 /// # Errors
 ///
 /// The kernel's refusal of a floor that cannot be made into a profile.
-pub(crate) fn space_region(space: &SpaceSection, out_to: f64) -> Result<solidcore_record::shaft_spline::SpaceRegion, SplineRefusal> {
+pub(crate) fn space_region(space: &SpaceSection, out_to: f64) -> Result<solidcraft_feature_shaft_spline::shaft_spline_data::SpaceRegion, SplineRefusal> {
     solidcraft_kernel::shaft_spline::space_region(space, out_to).map_err(SplineRefusal::from)
 }
 
