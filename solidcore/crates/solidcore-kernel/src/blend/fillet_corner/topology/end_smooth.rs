@@ -444,7 +444,7 @@ impl FilletCorner {
 
         let origin = vertex::point(target, corner_vertex)?;
         let tol_3d = self.approx_tol_3d;
-        let ang_tol_cos = self.tangency_tol_radians.cos();
+        let ang_tol_cos = det::cos(self.tangency_tol_radians);
         let cap_normal = plane_normal_at(k, &cap, origin)?;
 
         let Some(hit) = find_step_wall_crossing(
@@ -594,8 +594,12 @@ impl FilletCorner {
         edge::set_interval(pseudo.brep_mut(), on_step, &on_step_ivl)?;
 
         // Update corner edges and remove old unsplit `rib` + `hit.side_cap_edge` from `pseudo` & `geom.side_eus`.
-        self.edges[0] = rib_cap;
-        self.edges[hit.cap_edge_index] = on_step;
+        if let Some(slot) = self.edges.get_mut(0) {
+            *slot = rib_cap;
+        }
+        if let Some(slot) = self.edges.get_mut(hit.cap_edge_index) {
+            *slot = on_step;
+        }
         pseudo
             .geom_mut(geom_id)?
             .side_eus
