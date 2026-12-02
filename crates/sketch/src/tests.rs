@@ -954,6 +954,69 @@ fn profiles_split_at_crossings_and_touch_points() {
     assert!(total > PI * 500.0, "{total}");
 }
 
+/// Two lines cutting the same circle close three regions even when their crossings are close.
+#[test]
+fn close_parallel_chords_split_a_circle_into_three_profiles() {
+    let radius: f64 = 10.0;
+    let half_width: f64 = 0.0001;
+    let strip = 2.0 * (radius * radius * (half_width / radius).asin() + half_width * (radius * radius - half_width * half_width).sqrt());
+    let cap = (PI * radius * radius - strip) / 2.0;
+
+    for angle in [0.0, PI / 4.0, PI / 2.0] {
+        let along = v(angle.cos(), angle.sin());
+        let across = along.perp();
+        let on_circle = (radius * radius - half_width * half_width).sqrt();
+        for ends in [[13.0, 13.0], [on_circle, 13.0], [on_circle, on_circle]] {
+            let mut sk = Sketch::new();
+            sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
+            for side in [-half_width, half_width] {
+                let midpoint = across * side;
+                sk.add_line(midpoint - along * ends[0], midpoint + along * ends[1], None, None, None).unwrap();
+            }
+            let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|profile| profile.area).collect();
+            areas.sort_by(f64::total_cmp);
+            assert_eq!(areas.len(), 3, "angle {angle}, ends {ends:?}: {areas:?}");
+            for (actual, expected) in areas.into_iter().zip([strip, cap, cap]) {
+                assert!((actual - expected).abs() < 1e-8, "angle {angle}, ends {ends:?}: {actual} vs {expected}");
+            }
+        }
+    }
+}
+
+/// Two chords that cross just outside the circle still bound three closed regions inside it.
+#[test]
+fn chords_crossing_just_outside_a_circle_keep_its_three_regions() {
+    let mut sk = Sketch::new();
+    let radius: f64 = 10.0;
+    let gap = 0.0001; // Ten times the profile graph's node merge tolerance.
+    let x = radius + gap;
+    sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
+    // Draw the two lines in opposite directions so the crossing outside the circle comes
+    // before the crossing on the circle on one line and after it on the other.
+    sk.add_line(v(x - 20.0, -20.0), v(x + 2.0, 2.0), None, None, None).unwrap();
+    sk.add_line(v(x + 2.0, -2.0), v(x - 20.0, 20.0), None, None, None).unwrap();
+
+    let profiles = find_profiles(&sk);
+    let (inside, outside): (Vec<_>, Vec<_>) = profiles.iter().partition(|profile| profile.centroid.x < radius);
+    assert_eq!(inside.len(), 3, "{:?}", inside.iter().map(|profile| profile.area).collect::<Vec<_>>());
+    // The two lines and the short circular arc also enclose a small region outside the disc.
+    // Its area is bounded by the triangle with height less than sqrt(2) times the gap.
+    assert_eq!(outside.len(), 1);
+    assert!(outside[0].area > 0.0 && outside[0].area < 2.0 * gap * gap, "{}", outside[0].area);
+    let disc = PI * radius * radius;
+    let d = x / 2.0_f64.sqrt();
+    let cap = radius * radius * (d / radius).acos() - d * (radius * radius - d * d).sqrt();
+    let mut areas: Vec<_> = inside.iter().map(|profile| profile.area).collect();
+    assert!((areas.iter().sum::<f64>() - disc).abs() < 1e-8, "{areas:?}");
+    areas.sort_by(f64::total_cmp);
+    for (actual, expected) in areas.into_iter().zip([cap, cap, disc - 2.0 * cap]) {
+        assert!((actual - expected).abs() < 1e-8, "{actual} vs {expected}");
+    }
+    for profile in &profiles {
+        assert!(profile.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-8), "open profile: {:?}", profile.region.outer);
+    }
+}
+
 /// Curves made tangent by the solver touch within rounding noise, either side of exact (#588):
 /// the touch still splits them. Lines running past their tangent points close the band between
 /// two circles, and a square's side tangent to a circle closes the square off from the disc.

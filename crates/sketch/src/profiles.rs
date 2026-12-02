@@ -362,16 +362,16 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
     runs.into_iter().flat_map(Run::into_segs).collect()
 }
 
-/// How a cut of a curve merges with the cuts next to it.
-#[derive(Clone, Copy, PartialEq)]
+/// How a cut of a curve merges with the cuts next to it, in order of precedence.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cut {
-    /// An end lying on the curve, or a crossing: one cut with any other a few tolerances away.
-    Firm,
     /// A crossing next to an end of one of the two curves that misses the other: it gives way to
     /// any other cut it is merged with.
     Weak,
-    /// A crossing next to another curve's end that lies on only one of the two: a point of its
-    /// own, one cut only with a cut within the tolerance of it.
+    /// An end lying on the curve, or a crossing: one cut with any other a few tolerances away.
+    Firm,
+    /// A crossing next to another curve's end that lies on only one of the two, or an exact chord's
+    /// crossing on a full circle: one cut only with a cut within the tolerance of it.
     Apart,
 }
 
@@ -1950,7 +1950,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     continue;
                 }
                 let (gi, gj) = (carrier.get(i).copied().unwrap_or(i), carrier.get(j).copied().unwrap_or(j));
-                let (Some((_, x)), Some((_, y)), Some((_, gx)), Some((_, gy))) = (shapes.get(i), shapes.get(j), shapes.get(gi), shapes.get(gj))
+                let (Some((ci, x)), Some((cj, y)), Some((_, gx)), Some((_, gy))) = (shapes.get(i), shapes.get(j), shapes.get(gi), shapes.get(gj))
                 else {
                     continue;
                 };
@@ -1982,6 +1982,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 {
                     pts = vec![(p + q) * 0.5];
                 }
+                // A drawn chord cuts the circle at two points. A second chord can cross it
+                // close to either point and still close a strip with the first chord.
+                let circle_chord = pts.len() == 2
+                    && (gi, gj) == (i, j)
+                    && analytic(*ci)
+                    && analytic(*cj)
+                    && ((x.is_full() && matches!(y, Shape::Line { .. })) || (y.is_full() && matches!(x, Shape::Line { .. })))
+                    && pts.iter().all(|p| {
+                        (x.param_on(*p, tol).is_some() || end_param(x, *p, tol).is_some())
+                            && (y.param_on(*p, tol).is_some() || end_param(y, *p, tol).is_some())
+                    });
                 for p in pts {
                     let on_x = x.param_on(p, tol).or_else(|| end_param(x, p, tol));
                     let on_y = y.param_on(p, tol).or_else(|| end_param(y, p, tol));
@@ -2017,21 +2028,30 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                         )
                     };
                     let (already, kind) = near_ends();
-                    if on_x.is_none() || on_y.is_none() || already {
-                        continue;
-                    }
                     if let (Some(tx), Some(ty)) = (on_x, on_y) {
-                        if x.param_on(p, tol).is_some()
+                        let cut = |sh: &Shape, other: &Shape| {
+                            // Both curves must keep the crossing. If the line merges it with
+                            // another cut, it can leave the circle's distinct cut disconnected.
+                            // A line endpoint already there still marks the crossing on the circle.
+                            let line_end_on_circle = already && sh.is_full() && end_param(other, p, tol).is_some();
+                            if circle_chord && (line_end_on_circle || (!already && kind == Cut::Firm)) {
+                                return Some(Cut::Apart);
+                            }
+                            (!already).then_some(kind)
+                        };
+                        if let Some(kind) = cut(x, y)
+                            && x.param_on(p, tol).is_some()
                             && let Some(c) = cuts.get_mut(i)
                         {
                             c.push((tx, kind));
                         }
-                        if y.param_on(p, tol).is_some()
+                        if let Some(kind) = cut(y, x)
+                            && y.param_on(p, tol).is_some()
                             && let Some(c) = cuts.get_mut(j)
                         {
                             c.push((ty, kind));
                         }
-                        if (gi, gj) != (i, j) {
+                        if !already && (gi, gj) != (i, j) {
                             anchors.push(p);
                         }
                     }
@@ -2103,7 +2123,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         };
         ts.dedup_by(|a, b| {
             let same = same(*a, *b, (a.0 - b.0).abs());
-            if same && b.1 == Cut::Weak && a.1 != Cut::Weak {
+            if same && a.1 > b.1 {
                 *b = *a;
             }
             same
@@ -2113,7 +2133,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             && ts.len() > 1
             && same(first, last, (first.0 + TAU - last.0).abs())
         {
-            if first.1 == Cut::Weak && last.1 != Cut::Weak {
+            if last.1 > first.1 {
                 ts.remove(0);
             } else {
                 ts.pop();
