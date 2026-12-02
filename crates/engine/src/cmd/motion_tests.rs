@@ -3411,17 +3411,20 @@ fn route_check_reports_the_turn_at_a_middle_anchor() {
             "samples": 5
         }),
     );
-    // The middle anchor and the arm's end are both on the arm, 15 mm apart; where the arm stands
-    // across the ground anchor, the route folds straight back: a 180° turn. The route's length
+    // The middle anchor and the arm's end are both on the arm, 15 mm apart. Where the arm
+    // points along x, the ground anchor, the middle anchor and the arm's end lie on one line:
+    // the route runs straight through, no turn. Where the arm points along y, the route turns
+    // by the angle between its legs there: acos(15 / sqrt(325)) ≈ 33.69°. The route's length
     // runs from 20 mm (the anchors in line) to 40 mm (folded).
+    let across = (15.0f64 / (325.0f64).sqrt()).acos();
     assert_eq!(checked["turns"].as_array().map(Vec::len), Some(1));
     let turn = &checked["turns"][0];
     assert_eq!(turn["anchor"].as_u64(), Some(1));
-    assert!((turn["max_deg"].as_f64().unwrap_or(f64::NAN) - 180.0).abs() < 1e-9, "{checked}");
-    assert!(turn["at_sample"].as_u64().is_some_and(|k| k == 1 || k == 3));
+    assert!((turn["max_deg"].as_f64().unwrap_or(f64::NAN) - across.to_degrees()).abs() < 1e-9, "{checked}");
+    assert!(turn["at_sample"].as_u64().is_some_and(|k| k == 0 || k == 2 || k == 4));
     assert!((turn["radius_mm"].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-9, "{checked}");
-    assert!((turn["arc_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * std::f64::consts::PI).abs() < 1e-9, "{checked}");
-    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-9, "{checked}");
+    assert!((turn["arc_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * across).abs() < 1e-9, "{checked}");
+    assert!((turn["bulge_mm"].as_f64().unwrap_or(f64::NAN) - 10.0 * (1.0 - (across / 2.0).cos())).abs() < 1e-9, "{checked}");
     assert!((checked["length"]["min_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{checked}");
     assert!((checked["length"]["max_mm"].as_f64().unwrap_or(f64::NAN) - 40.0).abs() < 1e-6, "{checked}");
 }

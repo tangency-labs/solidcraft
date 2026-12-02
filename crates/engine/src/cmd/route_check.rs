@@ -112,10 +112,12 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         let mut at = 0;
         let legs = sampled[i - 1].iter().zip(&sampled[i]).zip(&sampled[i + 1]);
         for (k, ((prev, this), next)) in legs.enumerate() {
-            let v1 = sub(*prev, *this);
+            // The turn is the change of travel direction at the anchor: 0 for a route that runs
+            // straight through, 180 for one that folds back on itself.
+            let v1 = sub(*this, *prev);
             let v2 = sub(*next, *this);
             let (l1, l2) = (norm(v1), norm(v2));
-            // Two anchors at one point: the route folds back on itself there.
+            // Anchors that coincide leave the direction unreadable: read the worst case.
             let turn = if l1 < 1e-9 || l2 < 1e-9 { std::f64::consts::PI } else { (dot(v1, v2) / (l1 * l2)).clamp(-1.0, 1.0).acos() };
             if turn > max_turn {
                 max_turn = turn;
