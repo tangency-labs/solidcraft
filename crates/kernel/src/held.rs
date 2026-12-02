@@ -598,6 +598,31 @@ mod tests {
         assert!(plain.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME));
     }
 
+    /// A registered kernel extrudes the profiles it takes (the probe: rectangles square to the
+    /// axes) into bodies it holds, asking no record; a profile it does not take is extruded by
+    /// solidcore, every region of it.
+    #[test]
+    fn a_registered_kernel_extrudes_the_profiles_it_takes() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let rect =
+            |pts: &[(f64, f64)]| Region2 { outer: Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()), holes: Vec::new() };
+        let a = rect(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]);
+        let b = rect(&[(10.0, 0.0), (12.0, 0.0), (12.0, 5.0), (10.0, 5.0)]);
+        let tri = rect(&[(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)]);
+        let (boxes, others) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
+            (crate::extrude(&plane, &[a, b], 1.0, 6.0).unwrap(), crate::extrude(&plane, &[tri], 0.0, 1.0).unwrap())
+        });
+        let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
+        assert_eq!(boxes.iter().map(probe).collect::<Vec<_>>(), [Some(0), Some(0)], "{:?}", record_reads().sites);
+        // The plane's normal is x; its sketch x is world y, its sketch y world z.
+        let bounds: Vec<_> = boxes.iter().map(|x| x.outline_bounds()).map(|b| (b.min, b.max)).collect();
+        assert_eq!(bounds, [(Vec3::new(1.0, 0.0, 2.0), Vec3::new(6.0, 4.0, 5.0)), (Vec3::new(1.0, 10.0, 2.0), Vec3::new(6.0, 12.0, 7.0))]);
+        assert!(others.iter().all(|x| probe(x).is_none()), "a triangle is solidcore's");
+        assert_eq!(others.iter().map(Body::face_count).collect::<Vec<_>>(), [5]);
+    }
+
     /// Two boxes the registered kernel holds are intersected by that kernel: the result is held
     /// by it and carries its history renumbered over both operands, and no record of any of the
     /// three is asked for. Boxes apart leave nothing.
