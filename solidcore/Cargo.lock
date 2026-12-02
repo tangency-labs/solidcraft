@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "solidcore-offset"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "serde_json",
  "solidcore-kernel",

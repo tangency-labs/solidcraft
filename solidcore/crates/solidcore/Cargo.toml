@@ -52,7 +52,7 @@ profile = ["solidcore-kernel/profile", "solidcore-offset/profile"]
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
-solidcore-offset = { version = "0.1.0", path = "../solidcore-offset" }
+solidcore-offset = { version = "1.0.1", path = "../solidcore-offset" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
