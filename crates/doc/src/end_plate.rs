@@ -275,6 +275,165 @@ pub fn plate_solid(p: &PlateNums, holes: &[HoleAt]) -> Result<solidcraft_kernel:
     Ok(body)
 }
 
+/// Cuts within this angle (rad) of each other fit the same type; a cut this near square is square.
+const ANGLE_TOL: f64 = 0.05 * PI / 180.0;
+
+/// The cut of an end face: the angle (rad) between its normal and the member's line, the profile
+/// axis it tilts about and which way it slopes (the sign of the normal along the other profile
+/// axis; 1 for a square end). `axis`: the member's direction, `normal`: the face's outward normal,
+/// `px`, `py`: the profile's x and y. Refuses a cut tilted about both (a compound cut).
+pub fn tilt_of(axis: Vec3, normal: Vec3, px: Vec3, py: Vec3) -> Result<(f64, TiltAxis, i8)> {
+    let invalid = DocError::Invalid;
+    let (Some(axis), Some(n)) = (axis.normalized(), normal.normalized()) else {
+        return Err(invalid("the end's direction is degenerate".into()));
+    };
+    let along = n.dot(axis).abs();
+    if along < 1e-3 {
+        return Err(invalid("the face lies along the member, not across its end".into()));
+    }
+    let (nx, ny) = (n.dot(px), n.dot(py));
+    if nx.abs().min(ny.abs()) > ANGLE_TOL.sin() {
+        return Err(invalid("the end has a compound cut (tilted about both profile axes); a plated end needs a cut about one".into()));
+    }
+    // Tilted about x: the normal leans along y, and the other way round.
+    let (tilt_axis, slope) = if nx.abs() <= ny.abs() { (TiltAxis::X, ny) } else { (TiltAxis::Y, nx) };
+    Ok((along.min(1.0).acos(), tilt_axis, if slope < 0.0 { -1 } else { 1 }))
+}
+
+/// Whether a profile is symmetric about its x (`TiltAxis::X`) or y axis, so a cut sloping either
+/// way about it fits the same plate. A sketch profile is taken as neither.
+pub fn symmetric_about(profile: &frame::MemberProfile, axis: TiltAxis) -> bool {
+    match profile {
+        frame::MemberProfile::Library { profile } => match profile.kind.as_str() {
+            "bar" | "round_bar" | "rect_tube" | "round_tube" | "i_beam" => true,
+            "channel" => axis == TiltAxis::X,
+            _ => false,
+        },
+        frame::MemberProfile::Sketch { .. } => false,
+    }
+}
+
+/// "square cut" or "40.1° cut".
+fn cut_label(tilt: f64) -> String {
+    if tilt < ANGLE_TOL { "square cut".into() } else { format!("{}° cut", frame::short(tilt.to_degrees())) }
+}
+
+/// Why an end of variant `got` doesn't fit a type made for `want`; None: it fits. Profiles
+/// compare by their resolved sizes, cuts within 0.05°, and the slope only when `want` has one.
+pub fn misfit(want: &Variant, got: &Variant) -> Option<String> {
+    use frame::MemberProfile::{Library, Sketch};
+    let resolve = |p: &frame::ProfileSpec| p.resolve(|_, e, kind| crate::eval::val(&std::collections::BTreeMap::new(), e, kind)).map(|p| p.filled());
+    match (&want.profile, &got.profile) {
+        (Sketch { .. }, _) | (_, Sketch { .. }) => return Some("not supported yet: sketch profiles".into()),
+        (Library { profile: w }, Library { profile: g }) => match (resolve(w), resolve(g)) {
+            (Ok(w), Ok(g)) if w == g => {}
+            (Ok(w), Ok(g)) => return Some(format!("this end is a {}; the type is sketched on a {}", g.description(), w.description())),
+            (Err(e), _) | (_, Err(e)) => return Some(format!("the profile can't be worked out: {e}")),
+        },
+    }
+    if (want.tilt - got.tilt).abs() > ANGLE_TOL {
+        return Some(format!("this end has a {}; the type is sketched on a {}", cut_label(got.tilt), cut_label(want.tilt)));
+    }
+    if want.tilt < ANGLE_TOL {
+        return None;
+    }
+    let name = |a: TiltAxis| if a == TiltAxis::X { "x" } else { "y" };
+    if want.axis != got.axis {
+        return Some(format!("this end's cut tilts about the profile's {}; the type's about its {}", name(got.axis), name(want.axis)));
+    }
+    if want.sign.is_some() && want.sign != got.sign {
+        return Some("this end's cut slopes the other way from the type's".into());
+    }
+    None
+}
+
+/// Where one end's plate goes. `plane`: the origin (the profile's centre on the end face) and the
+/// profile's x and y on the face; the plate stands on the face's outward side, which is
+/// `plane.normal() * hand`. `hand` is +1 at one end of a member and −1 at the other.
+#[derive(Clone, Debug)]
+pub struct EndFrame {
+    pub plane: Plane,
+    pub hand: i8,
+    /// The end's variant (profile resolved to numbers, cut, slope when it counts).
+    pub variant: Variant,
+    /// The member's body.
+    pub body: String,
+    /// This feature's frame to the member body's own (for the Inward cut).
+    pub to_member: crate::Mat,
+    /// The member's length as cut.
+    pub len: f64,
+    /// The projected section in plate mm: outer loop first, then holes.
+    pub section: Vec<Vec<[f64; 2]>>,
+}
+
+/// The plate frame of `end` in the frame of the feature's component `component`: any planar face
+/// at an end of its member, wherever the member's end now is and however it is cut (about one
+/// profile axis).
+pub fn end_frame(
+    doc: &Document,
+    vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+    component: u64,
+    st: &ModelState,
+    end: &End,
+) -> Result<EndFrame> {
+    let invalid = DocError::Invalid;
+    let lost = || invalid("the end is no longer on its member".into());
+    let PlaneRef::Face { anchor: Some(anchor), .. } = &end.plane else { return Err(lost()) };
+    if crate::end_cap::member(doc, st, &end.plane).ok().as_ref() != Some(&end.member) {
+        return Err(lost());
+    }
+    let face = doc.resolve_face_anchor(anchor, component, st).map_err(|e| match e {
+        DocError::Invalid(_) => invalid("this end isn't flat; a plated end needs a plain cut (turn off fitting for this member)".into()),
+        _ => lost(),
+    })?;
+    let body = st.body(&anchor.target.body).ok_or_else(lost)?;
+    let source = doc.feature(end.member.feature.0).ok_or_else(lost)?;
+    let crate::FeatureKind::FrameMember { profile, .. } = &source.kind else { return Err(lost()) };
+    let (section, len, region, _) = crate::eval::frame_member::member_section(doc, vals, source, st, &end.member.line)?;
+    let pivot = crate::eval::frame_member::member_pivot(doc, vals, source, st, &end.member.line)?;
+    let to_author = anchor.source_to_author(doc, component, body)?;
+    let degenerate = || invalid("the member's placement is degenerate".into());
+    let sec = Plane::new(
+        crate::apply_point(&to_author, section.origin),
+        crate::apply_vector(&to_author, section.x),
+        crate::apply_vector(&to_author, section.y),
+    )
+    .ok_or_else(degenerate)?;
+    let pivot = crate::apply_point(&to_author, pivot);
+    let axis = sec.normal();
+    let n = face.normal();
+    // Along the member's line, onto the face.
+    let onto = |v: Vec3| v - axis * (v.dot(n) / axis.dot(n));
+    let origin = pivot + axis * ((face.origin - pivot).dot(n) / axis.dot(n));
+    let at = (origin - sec.origin).dot(axis);
+    // Which end: the nearer one; the face's normal looks out of the member there.
+    let out = if at < len / 2.0 { -axis } else { axis };
+    let n = if n.dot(out) < 0.0 { -n } else { n };
+    let (tilt, tilt_axis, sign) = tilt_of(axis, n, sec.x, sec.y)?;
+    if !(at.is_finite() && (-len / 2.0..=1.5 * len).contains(&at)) {
+        return Err(lost());
+    }
+    let (sx, sy) = (onto(sec.x), onto(sec.y));
+    let (kx, ky) = (sx.len(), sy.len());
+    let plane = Plane::new(origin, sx, sy).ok_or_else(degenerate)?;
+    let hand = if plane.normal().dot(n) < 0.0 { -1 } else { 1 };
+    let profile = match profile {
+        frame::MemberProfile::Library { profile } => {
+            frame::MemberProfile::Library { profile: frame::ProfileSpec::of_profile(&profile.resolve(|_, e, kind| crate::eval::val(vals, e, kind))?) }
+        }
+        sketch => sketch.clone(),
+    };
+    let sign = (!symmetric_about(&profile, tilt_axis)).then_some(sign);
+    // The section about the pivot, stretched as the cut lays it on the face.
+    let (pu, pv) = ((pivot - sec.origin).dot(sec.x), (pivot - sec.origin).dot(sec.y));
+    let section = std::iter::once(&region.outer)
+        .chain(&region.holes)
+        .map(|lp| lp.polyline(0.05).iter().map(|q| [(q.x - pu) * kx, (q.y - pv) * ky]).collect())
+        .collect();
+    let to_member = crate::mat_inverse(&to_author).ok_or_else(degenerate)?;
+    Ok(EndFrame { plane, hand, variant: Variant { profile, tilt, axis: tilt_axis, sign }, body: anchor.target.body.clone(), to_member, len, section })
+}
+
 /// Builds the plates of a `FrameEndPlate` feature.
 pub(crate) fn evaluate(
     _doc: &Document,
@@ -428,6 +587,155 @@ mod tests {
         assert!(err.contains("hole chamfers add up to more than the plate thickness"), "{err}");
         assert!(plate_solid(&PlateNums { t: f64::NAN, ..square(0.0, 0.0) }, &[]).is_err());
         assert!(plate_solid(&square(-1.0, 0.0), &[]).is_err());
+    }
+
+    /// `v` turned `deg` degrees about X, or about Y.
+    fn rot_x(v: Vec3, deg: f64) -> Vec3 {
+        let (s, c) = deg.to_radians().sin_cos();
+        Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+    }
+
+    fn rot_y(v: Vec3, deg: f64) -> Vec3 {
+        let (s, c) = deg.to_radians().sin_cos();
+        Vec3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
+    }
+
+    #[test]
+    fn square_end_has_no_tilt() {
+        let (tilt, ..) = tilt_of(Vec3::Z, Vec3::Z, Vec3::X, Vec3::Y).unwrap();
+        assert!(tilt.abs() < 1e-12, "{tilt}");
+        // The start of a member faces back along it: still square.
+        let (tilt, ..) = tilt_of(Vec3::Z, -Vec3::Z, Vec3::X, Vec3::Y).unwrap();
+        assert!(tilt.abs() < 1e-12, "{tilt}");
+    }
+
+    #[test]
+    fn tilt_about_x() {
+        let (tilt, axis, sign) = tilt_of(Vec3::Z, rot_x(Vec3::Z, 40.0), Vec3::X, Vec3::Y).unwrap();
+        assert!((tilt - 40f64.to_radians()).abs() < 1e-9, "{}", tilt.to_degrees());
+        assert_eq!(axis, TiltAxis::X);
+        // Sloping the other way flips the sign, not the tilt.
+        let (tilt, axis, other) = tilt_of(Vec3::Z, rot_x(Vec3::Z, -40.0), Vec3::X, Vec3::Y).unwrap();
+        assert!((tilt - 40f64.to_radians()).abs() < 1e-9 && axis == TiltAxis::X && other == -sign, "{sign} {other}");
+        // About y, at a member's start (the face looking back along it).
+        let (tilt, axis, _) = tilt_of(Vec3::Z, -rot_y(Vec3::Z, 25.0), Vec3::X, Vec3::Y).unwrap();
+        assert!((tilt - 25f64.to_radians()).abs() < 1e-9 && axis == TiltAxis::Y, "{} {axis:?}", tilt.to_degrees());
+    }
+
+    #[test]
+    fn compound_cut_is_refused() {
+        let err = tilt_of(Vec3::Z, rot_y(rot_x(Vec3::Z, 30.0), 20.0), Vec3::X, Vec3::Y).unwrap_err().to_string();
+        assert!(err.contains("compound cut"), "{err}");
+        // A face lying along the member is no end at all.
+        assert!(tilt_of(Vec3::Z, Vec3::X, Vec3::X, Vec3::Y).is_err());
+    }
+
+    fn library(json: serde_json::Value) -> crate::frame::MemberProfile {
+        crate::frame::MemberProfile::Library { profile: serde_json::from_value(json).unwrap() }
+    }
+
+    fn i_beam(height: &str) -> crate::frame::MemberProfile {
+        library(serde_json::json!({"kind": "i_beam", "height": height, "width": "100", "web": "5.6", "flange": "8.5"}))
+    }
+
+    fn variant(profile: crate::frame::MemberProfile, deg: f64) -> Variant {
+        Variant { profile, tilt: deg.to_radians(), axis: TiltAxis::X, sign: None }
+    }
+
+    #[test]
+    fn misfit_names_profile_and_angle() {
+        let want = variant(i_beam("200"), 40.0);
+        assert_eq!(misfit(&want, &variant(i_beam("200"), 40.04)), None);
+        // The same size written another way fits: profiles compare by value.
+        assert_eq!(misfit(&want, &variant(i_beam("200 mm"), 40.0)), None);
+        let why = misfit(&want, &variant(i_beam("200"), 40.1)).unwrap();
+        assert!(why.contains("40.1°"), "{why}");
+        let channel = library(serde_json::json!({"kind": "channel", "height": "100", "width": "50", "web": "6", "flange": "8"}));
+        let why = misfit(&want, &variant(channel, 40.0)).unwrap();
+        assert!(why.contains("Channel 100x50x6"), "{why}");
+        let why = misfit(&want, &variant(i_beam("210"), 40.0)).unwrap();
+        assert!(why.contains("I-Beam 210x100x5.6"), "{why}");
+        // About the other axis, or sloping the other way when the sign counts.
+        assert!(misfit(&want, &Variant { axis: TiltAxis::Y, ..variant(i_beam("200"), 40.0) }).is_some());
+        let signed = Variant { sign: Some(1), ..variant(i_beam("200"), 40.0) };
+        assert!(misfit(&signed, &Variant { sign: Some(-1), ..signed.clone() }).is_some());
+        assert_eq!(misfit(&signed, &signed), None);
+        let sketch = crate::frame::MemberProfile::Sketch { sketch: crate::SketchId(1), profiles: crate::document::all_profiles() };
+        let why = misfit(&variant(sketch.clone(), 0.0), &variant(sketch, 0.0)).unwrap();
+        assert!(why.contains("not supported yet: sketch profiles"), "{why}");
+    }
+
+    #[test]
+    fn channel_is_symmetric_about_x_only() {
+        let channel = library(serde_json::json!({"kind": "channel", "height": "100", "width": "50", "web": "6", "flange": "8"}));
+        assert!(symmetric_about(&channel, TiltAxis::X) && !symmetric_about(&channel, TiltAxis::Y));
+        assert!(symmetric_about(&i_beam("200"), TiltAxis::X) && symmetric_about(&i_beam("200"), TiltAxis::Y));
+        let angle = library(serde_json::json!({"kind": "angle", "width": "50", "height": "50", "thickness": "5"}));
+        assert!(!symmetric_about(&angle, TiltAxis::X) && !symmetric_about(&angle, TiltAxis::Y));
+        let sketch = crate::frame::MemberProfile::Sketch { sketch: crate::SketchId(1), profiles: crate::document::all_profiles() };
+        assert!(!symmetric_about(&sketch, TiltAxis::X) && !symmetric_about(&sketch, TiltAxis::Y));
+    }
+
+    #[test]
+    fn end_frames_of_a_square_end_and_a_mitred_end() {
+        // An L of 40 tubes, mitred at (600, 0): the first member's start is square, its end cut at
+        // 45° about the profile's vertical axis.
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p: Vec<usize> =
+            [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(solidcore_record::Vec2::new(x, y), None).unwrap()).collect();
+        sk.add_line_pts(p[0], p[1], None).unwrap();
+        sk.add_line_pts(p[1], p[2], None).unwrap();
+        let mut doc = Document::new("end frames");
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let kind = serde_json::from_value(serde_json::json!({"type": "frame_member", "path_sketch": sketch, "corner": "mitre",
+            "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": "40", "height": "40", "wall": "2"}}}))
+        .unwrap();
+        doc.add_feature(kind, None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let vals = doc.evaluation_values();
+        // The end face of the member along x whose normal is `dir` (either way).
+        let end_at = |dir: Vec3| {
+            st.bodies
+                .iter()
+                .filter(|b| b.body.exact_bounds().unwrap().min.x < 1.0)
+                .find_map(|b| {
+                    let i = (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|f| f.normal().dot(dir).abs() > 1.0 - 1e-9))?;
+                    let picked = b.body.planar_face(i)?;
+                    let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
+                    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) };
+                    let member = crate::end_cap::member(&doc, &st, &plane).unwrap();
+                    Some(end_frame(&doc, &vals, 0, &st, &End { plane, member, number: 1 }).unwrap())
+                })
+                .unwrap()
+        };
+        let square = end_at(Vec3::X);
+        let mitre = end_at(Vec3::new(1.0, 1.0, 0.0).normalized().unwrap());
+        assert!(square.plane.origin.dist(Vec3::ZERO) < 1e-6, "{:?}", square.plane.origin);
+        assert!(mitre.plane.origin.dist(Vec3::new(600.0, 0.0, 0.0)) < 1e-6, "{:?}", mitre.plane.origin);
+        assert_eq!(square.hand, -mitre.hand);
+        assert!(square.variant.tilt.abs() < 1e-9 && (mitre.variant.tilt - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+        // The tube is symmetric: no slope kept. Its vertical axis is the profile's y.
+        assert_eq!(mitre.variant.sign, None);
+        assert_eq!(mitre.variant.axis, TiltAxis::Y);
+        assert_eq!(misfit(&square.variant, &square.variant), None);
+        assert!(misfit(&square.variant, &mitre.variant).unwrap().contains("45° cut"));
+        // The section lies on the face: 40 square at the square end, 40√2 wide across the mitre.
+        let size = |f: &EndFrame| {
+            let b: solidcraft_geom::Aabb2 = f.section[0].iter().map(|q| solidcore_record::Vec2::new(q[0], q[1])).collect();
+            (b.max.x - b.min.x, b.max.y - b.min.y, b.max.x + b.min.x, b.max.y + b.min.y)
+        };
+        let (w, h, cx, cy) = size(&square);
+        assert!((w - 40.0).abs() < 1e-6 && (h - 40.0).abs() < 1e-6 && cx.abs() < 1e-6 && cy.abs() < 1e-6, "{w} {h} {cx} {cy}");
+        let (w, h, ..) = size(&mitre);
+        assert!((w - 40.0 * 2f64.sqrt()).abs() < 1e-6 && (h - 40.0).abs() < 1e-6, "{w} {h}");
+        assert_eq!(square.section.len(), 2, "outline and the tube's hole");
+        // The plate's x and y lie in the face.
+        for f in [&square, &mitre] {
+            let n = f.plane.normal();
+            assert!(n.dot(Vec3::Z).abs() < 1e-9 && f.plane.y.dot(Vec3::Z).abs() > 1.0 - 1e-9, "{:?}", f.plane);
+        }
     }
 
     #[test]
