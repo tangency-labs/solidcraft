@@ -967,7 +967,14 @@ impl WindingHull {
                     .knots()
                     .windows(2)
                     .all(|w| matches!(w, [a, b] if a <= b));
-            let domain = trim.natural_interval();
+            // the edge's interval in the trim's domain, to a few roundings of its ends: a
+            // boolean's imprint can leave an edge's interval a unit in the last place past
+            // its new trim's knots, and every face classification on that face then walked
+            // every one of its holes (a tube cut by n pockets, n^2 walks). A parameter past
+            // the domain is clamped to its end (no out-of-bounds evaluation, checked
+            // below), the end control point, in the box.
+            let mut domain = trim.natural_interval();
+            domain.expand_absolute(4.0 * f64::EPSILON * (1.0 + domain.max_dimension()));
             let within = edge.interval.min() >= domain.min()
                 && edge.interval.max() <= domain.max()
                 && in_hull_domain(nurb, &edge.interval);

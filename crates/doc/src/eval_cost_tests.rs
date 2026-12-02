@@ -10859,3 +10859,166 @@ fn a_hole_at_an_apex_beside_another_bodys_face_is_decided_by_the_faces_with_a_no
     let got = super::hole_dir_into_face(&state, apex, dir, &[]).unwrap();
     assert!((got + dir).len2() < 1e-18, "the block's top face mirrors the direction into the block: {got:?}");
 }
+
+/// Outer and inner radius of [`tube_with_pockets`]'s tube, the radius the pockets' inner faces
+/// lie at, and the pockets' tangential width and axial height.
+const POCKET_TUBE: (f64, f64, f64, f64, f64) = (22.0, 20.0, 21.5, 1.0, 1.0);
+
+/// The pockets [`tube_with_pockets`] places around the tube at each height.
+const POCKETS_AROUND: usize = 25;
+
+/// The volume one pocket of [`tube_with_pockets`] takes out of the tube wall. A box `2a` wide
+/// across and `h` high, centred on a radius and standing radially from its inner face at `d` out
+/// past the outer wall of radius `r`, takes the part of it inside that wall. In the box's own frame
+/// (x radial, y across) the section is `d <= x <= sqrt(r^2 - y^2)` for `|y| <= a` (the inner wall
+/// at 20 lies inside `x >= d`), so its area is the integral of `sqrt(r^2 - y^2) - d` over `y`:
+/// `a sqrt(r^2 - a^2) + r^2 asin(a / r) - 2 a d`, times the height. An apart pocket is such a box
+/// with `a = w / 2`; a touching pair is one with `a = w`, the pair taking twice a pocket's
+/// volume, so a pocket of a pair is half of that.
+fn pocket_volume(touching: bool) -> f64 {
+    let (r, _, d, w, h) = POCKET_TUBE;
+    let a = if touching { w } else { w / 2.0 };
+    let section = (a * (r * r - a * a).sqrt() + r * r * (a / r).asin() - 2.0 * a * d) * h;
+    if touching { section / 2.0 } else { section }
+}
+
+/// A tube along Z (outer radius 22, inner 20) and `n` pocket bodies on its wall, in rings of
+/// [`POCKETS_AROUND`] every 2 mm along it: each a box 2 mm radial, 1 mm across and 1 mm high,
+/// centred at radius 22.5 and turned to face the axis, so it reaches from radius 21.5 out past
+/// the wall. With `touching`, each pocket has a twin beside it sharing its side face (the twin
+/// turned the same, 1 mm further across), so the tools meet in pairs and are no longer all apart;
+/// `n` counts both. One Combine cuts every pocket out of the tube. The document, the tube's name
+/// and the Combine.
+fn tube_with_pockets(n: usize, touching: bool) -> (Document, String, u64) {
+    let (ro, ri, d, w, h) = POCKET_TUBE;
+    let mut doc = Document::new("tube with pockets");
+    let rings = n.div_ceil(if touching { 2 * POCKETS_AROUND } else { POCKETS_AROUND });
+    let length = 2.0 * rings as f64 + 2.0;
+    let cylinder = |radius: f64, op: Operation| FeatureKind::Cylinder {
+        base: point_expr(Vec3::ZERO),
+        axis: point_expr(Vec3::Z),
+        radius: format!("{radius}").into(),
+        height: format!("{length}").into(),
+        operation: op,
+        references: Vec::new(),
+    };
+    let tube = doc.add_feature(cylinder(ro, Operation::NewBody), None).unwrap();
+    doc.add_feature(cylinder(ri, Operation::Cut), None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let tube = model.state().bodies.iter().find(|b| b.feature == tube).unwrap().name.clone();
+    let mut made = Vec::new();
+    'rings: for ring in 0..rings {
+        let z = 2.0 + 2.0 * ring as f64;
+        for k in 0..POCKETS_AROUND {
+            let t = std::f64::consts::TAU * k as f64 / POCKETS_AROUND as f64;
+            let (s, c) = t.sin_cos();
+            let radial = Vec3::new(c, s, 0.0);
+            let across = Vec3::new(-s, c, 0.0);
+            let turn: Mat = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let sides: &[f64] = if touching { &[-0.5, 0.5] } else { &[0.0] };
+            for &side in sides {
+                if made.len() == n {
+                    break 'rings;
+                }
+                let centre = radial * (d + 1.0) + across * (side * w) + Vec3::new(0.0, 0.0, z);
+                let kind = FeatureKind::Box {
+                    corner: point_expr(centre),
+                    length: "2".into(),
+                    width: format!("{w}").into(),
+                    height: format!("{h}").into(),
+                    operation: Operation::NewBody,
+                    centred: true,
+                    turn: Some(turn),
+                };
+                made.push(doc.add_feature(kind, None).unwrap());
+            }
+        }
+    }
+    model.evaluate(&doc);
+    let tools: Vec<BodyName> = made.iter().map(|id| model.state().bodies.iter().find(|b| b.feature == *id).unwrap().name.clone().into()).collect();
+    let combine = doc
+        .add_feature(
+            FeatureKind::Combine {
+                target: tube.clone().into(),
+                tools,
+                operation: Operation::Cut,
+                keep_tools: false,
+                offset: None,
+                offset_edges: OffsetEdges::Sharp,
+                offset_faces: Vec::new(),
+                offset_radius: None,
+                placement: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    (doc, tube, combine)
+}
+
+/// The tube of [`tube_with_pockets`] before any pocket: the wall between radius 20 and 22.
+fn tube_volume(n: usize, touching: bool) -> f64 {
+    let (ro, ri, ..) = POCKET_TUBE;
+    let rings = n.div_ceil(if touching { 2 * POCKETS_AROUND } else { POCKETS_AROUND });
+    std::f64::consts::PI * (ro * ro - ri * ri) * (2.0 * rings as f64 + 2.0)
+}
+
+/// A tube cut by many small pocket bodies in one Combine comes out with exactly the tube's
+/// volume less a pocket's for each of them ([`pocket_volume`], closed form), for pockets apart
+/// and pockets in touching pairs. Apart, each pocket adds five faces (its floor, two sides and
+/// two ends; the outer wall is only pierced).
+#[test]
+fn a_tube_cut_by_many_pocket_bodies_loses_exactly_their_volume() {
+    for (n, touching) in [(60, false), (60, true)] {
+        let (mut doc, tube, combine) = tube_with_pockets(n, touching);
+        let mut model = Model::new();
+        doc.feature_mut(combine).unwrap().suppressed = true;
+        model.evaluate(&doc);
+        let before = model.state().body(&tube).unwrap().body.face_count();
+        doc.feature_mut(combine).unwrap().suppressed = false;
+        model.evaluate(&doc);
+        assert!(model.result(combine).is_some_and(|r| r.error.is_none()), "{n} pockets: {:?}", model.result(combine));
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 1, "{n} pockets: the tools are consumed, the tube stays one body");
+        let body = &st.body(&tube).unwrap().body;
+        let expected = tube_volume(n, touching) - n as f64 * pocket_volume(touching);
+        let v = kernel::measure(body).unwrap().volume;
+        assert!((v - expected).abs() < 1e-9 * expected, "{n} pockets (touching {touching}): {v} against {expected}");
+        if !touching {
+            assert_eq!(body.face_count(), before + 5 * n, "{n} pockets");
+        }
+    }
+}
+
+/// How long one Combine takes to cut a tube by `SOLIDCRAFT_BENCH_POCKETS` (a comma list, default
+/// 50,200,800) pocket bodies, apart and, with `SOLIDCRAFT_BENCH_TOUCHING=1`, in touching pairs
+/// ([`tube_with_pockets`]). Run by name, release, `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_tube_cut_by_many_pocket_bodies() {
+    let counts: Vec<usize> =
+        std::env::var("SOLIDCRAFT_BENCH_POCKETS").unwrap_or_else(|_| "50,200,800".into()).split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    let touching = std::env::var("SOLIDCRAFT_BENCH_TOUCHING").is_ok_and(|v| v == "1");
+    for n in counts {
+        let (mut doc, tube, combine) = tube_with_pockets(n, touching);
+        let mut model = Model::new();
+        doc.feature_mut(combine).unwrap().suppressed = true;
+        model.evaluate(&doc);
+        doc.feature_mut(combine).unwrap().suppressed = false;
+        let start = std::time::Instant::now();
+        let work = counted(|| model.evaluate(&doc));
+        let secs = start.elapsed().as_secs_f64();
+        let st = model.state();
+        let body = &st.body(&tube).unwrap().body;
+        let v = kernel::measure(body).unwrap().volume;
+        let expected = tube_volume(n, touching) - n as f64 * pocket_volume(touching);
+        println!(
+            "pockets {n} touching {touching}: {secs:.2} s, cuts {} tool pieces {} apart unions {}, faces {}, volume error {:.2e}",
+            work.cut,
+            work.cut_tools,
+            work.apart_unions,
+            body.face_count(),
+            (v - expected) / expected
+        );
+    }
+}
