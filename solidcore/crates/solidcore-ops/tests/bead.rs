@@ -536,3 +536,59 @@ fn one_weld_s_beads_are_one_body_sized_by_legs_or_throat_along_spans() {
     }
     assert_eq!(t.to_smb(false).unwrap(), before, "the tee changed");
 }
+
+/// A weld follows its part: the tee turned by 37 degrees about z and about x (and that turn
+/// about (1, 2, 3) shifted too), each read back from its record as SolidCraft holds a moved
+/// part, takes the bead it takes in place. Read back, the joint's ends sit off their faces by
+/// the turn's rounding (nanometres), past the rounding the feet are otherwise solved to; the
+/// feet are solved to that gap there.
+#[test]
+fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
+    // the turns by 37 degrees about z, about x and about (1, 2, 3), as numbers (rows the images
+    // of x, y and z): ops computes no geometry, its tests neither
+    let about_z = [
+        [0.7986355100472928, 0.6018150231520483, 0.0],
+        [-0.6018150231520483, 0.7986355100472928, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let about_x = [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.7986355100472928, 0.6018150231520483],
+        [0.0, -0.6018150231520483, 0.7986355100472928],
+    ];
+    let about_123 = [
+        [0.8130186879010576, 0.5112918471750422, -0.2785341274170473],
+        [-0.45375913575998295, 0.856168221462352, 0.24714089761175967],
+        [0.36483319453963614, -0.07454276336658207, 0.928084110731176],
+    ];
+    let triangle = LEG * LEG / 2.0;
+    for (name, a, shift) in [
+        ("z", about_z, [0.0; 3]),
+        ("x", about_x, [0.0; 3]),
+        ("(1, 2, 3)", about_123, [10.0, -20.0, 5.0]),
+    ] {
+        let t = tee(0.0);
+        let row = |i: usize| [a[i][0], a[i][1], a[i][2], 0.0];
+        t.transform(&[row(0), row(1), row(2), [shift[0], shift[1], shift[2], 1.0]])
+            .unwrap();
+        let (record, _) = t.to_record().unwrap();
+        let (moved, _) = Body::from_record(&record, false).unwrap();
+        let p = [45.0, 50.0, 10.0];
+        let q: [f64; 3] =
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j]);
+        let (e, order) = record_edge_at(&moved, q);
+        let run = Run {
+            edge: e,
+            faces: None,
+            size: Size::Legs([LEG, LEG]),
+        };
+        let bead = weld_body(&moved, &order, &[run], 0.0, &[], [End::Square; 2])
+            .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        bead.check_solid().unwrap();
+        // the feet are solved to twice the ends' gap (nanometres) off the turned faces, so
+        // the volume is the one in place to the bead's area (about 2000 mm^2) times that:
+        // 1e-5 mm^3 holds a gap up to 2.5 nm
+        let v = bead.volume(1e-12).unwrap();
+        assert!((v - triangle * LENGTH).abs() <= 1e-5, "{name}: {v}");
+    }
+}

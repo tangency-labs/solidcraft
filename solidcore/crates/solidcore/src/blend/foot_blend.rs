@@ -524,10 +524,24 @@ impl FootBlend {
             match newton(k, surface, root, tangent, b, z, uv, tol)? {
                 Newton::Found(p, w) => return Ok(Ok((p, w, root_uv))),
                 Newton::WrongSide | Newton::Singular => miss = Some(MissKind::NoToe),
-                // stopped on the edge of the support's domain: the support ends within the leg
+                // stopped on the edge of the support's domain: the support ends within the leg,
+                // unless the foot is past it by no more than the root is off the support
+                // ([`rim_foot`])
                 Newton::NotConverged { uv, .. }
                     if on_rim(&domain, periods_of(k, surface, &domain)?, uv) =>
                 {
+                    let edge = RimEdge {
+                        domain: &domain,
+                        root,
+                        root_uv,
+                        tangent,
+                        b,
+                        z,
+                        tol,
+                    };
+                    if let Some((p, w)) = rim_foot(k, surface, &edge, uv)? {
+                        return Ok(Ok((p, w, root_uv)));
+                    }
                     miss = Some(MissKind::NoToe);
                 }
                 Newton::NotConverged { residual, step, .. } => {
@@ -649,6 +663,25 @@ impl FootBlend {
         match newton(k, surface, root, tangent, b, z, start, tol)? {
             Newton::Found(p, w) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
             Newton::Found(..) | Newton::WrongSide | Newton::Singular => Ok(Err(off)),
+            // stopped on the edge of the support's domain, the foot past it by no more than
+            // the root is off the support ([`rim_foot`]), within the proof's box
+            Newton::NotConverged { uv, .. }
+                if on_rim(&domain, periods_of(k, surface, &domain)?, uv) =>
+            {
+                let edge = RimEdge {
+                    domain: &domain,
+                    root,
+                    root_uv,
+                    tangent,
+                    b,
+                    z,
+                    tol,
+                };
+                match rim_foot(k, surface, &edge, uv)? {
+                    Some((p, w)) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
+                    _ => Ok(Err(off)),
+                }
+            }
             Newton::NotConverged { residual, step, .. } => Ok(Err(MissKind::NotConverged {
                 residual,
                 step,
@@ -1999,6 +2032,71 @@ fn newton(
 /// (Newton converges quadratically, so that costs a step or two); this tolerance sets how
 /// many stations the face between them needs, which is where the time goes.
 pub const WELD_FIT_TOLERANCE: f64 = 0.01;
+
+/// How far a foot blend's root may lie off a support and still have a foot taken at the edge
+/// of the support's domain ([`rim_foot`]): a micrometre, far below what a weld is made or
+/// measured to and far above the rounding a part's edge keeps on its faces when the part is
+/// moved. Chosen, not derived.
+const FOOT_ROOT_GAP: f64 = 1e-6;
+
+/// What [`rim_foot`] reads of a foot's solve: the support's domain, the root (and its
+/// parameters on the support), the station's tangent, the direction into the face, the leg
+/// and the solve's tolerance.
+struct RimEdge<'a> {
+    domain: &'a Extent2d,
+    root: Point3,
+    root_uv: Point2,
+    tangent: Vec3,
+    b: Vec3,
+    z: f64,
+    tol: f64,
+}
+
+/// The foot at `uv`, where a solve stopped on the edge of the support's domain, where the
+/// foot is past that edge by no more than the root is off the support: a part moved or made
+/// in other coordinates holds its edge on its faces to its rounding, not exactly, so the
+/// root at an end of the edge can lie past the face's end by that much, and its foot with
+/// it. The point at `uv` (held to the domain) is the foot where it meets the foot's
+/// equations to the solve's tolerance plus twice the root's gap (the gap and the solve's own
+/// rounding) and lies on the face's side; a root off the support by more than
+/// [`FOOT_ROOT_GAP`] gets none. Inside the domain the feet stay solved to rounding: this
+/// reads only the edge.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn rim_foot(
+    k: &Kernel,
+    surface: &Surface,
+    edge: &RimEdge<'_>,
+    uv: Point2,
+) -> Result<Option<(Point3, Point2)>> {
+    let at = |uv: Point2| -> Result<Option<Point3>> {
+        Ok(surface
+            .evaluate(k, uv, 0, 0, EvaluateFlags::default())?
+            .first()
+            .and_then(|r| r.first())
+            .copied())
+    };
+    let Some(on) = at(edge.root_uv)? else {
+        return Ok(None);
+    };
+    let gap = on.distance(edge.root);
+    if gap.is_nan() || gap > FOOT_ROOT_GAP {
+        return Ok(None);
+    }
+    let (lo, hi) = (edge.domain.min(), edge.domain.max());
+    let uv = Point2::new(uv.x.max(lo.x).min(hi.x), uv.y.max(lo.y).min(hi.y));
+    let Some(p) = at(uv)? else {
+        return Ok(None);
+    };
+    let w = p - edge.root;
+    let reach = edge.tol + 2.0 * gap;
+    let met = w.dot(edge.tangent).abs() <= reach
+        && (w.dot(w) - edge.z * edge.z).abs() <= reach * edge.z
+        && w.dot(edge.b) > 0.0;
+    Ok(met.then_some((p, uv)))
+}
 
 /// The most times [`FootBlend::section_face`] doubles its stations.
 const REFINEMENTS: usize = 9;
