@@ -487,7 +487,8 @@ fn crossed_cylinders(xseam: f64, zseam: f64) -> Body {
 /// A blend of the cylinders' intersection curve is the same solid wherever either cylinder's
 /// seam lies: across the curve, splitting it in two, or at another point of it (#25530: a
 /// chamfer 1 across the X seam, or with the Z seam at 90 or 45, added 84.48 or 33.82 mm3
-/// against 16.92, a valid body). The X seam's two pieces take a blend face each (9 faces).
+/// against 16.92, a valid body). Each piece the seams' vertices cut the curve into takes a blend
+/// face, as a round's does.
 #[test]
 fn a_blend_across_the_other_cylinders_seam_equals_its_twin() {
     all_fixes();
@@ -505,18 +506,20 @@ fn a_blend_across_the_other_cylinders_seam_equals_its_twin() {
         let reference = blended_edge(&plain, kind, size, edge_within(&plain, top, 1e-5))
             .unwrap_or_else(|e| panic!("{kind:?} with the seams off the curves' middles: {e}"));
         let mut failed = Vec::new();
-        for (xseam, zseam, at, split) in [
-            (0.0, 0.0, bottom, false),
-            (90.0, 0.0, top, true),
-            (90.0, 0.0, bottom, false),
-            (-90.0, 0.0, bottom, true),
-            (-90.0, 0.0, top, false),
-            (0.0, 90.0, top, false),
-            (0.0, 45.0, bottom, false),
-            (90.0, 45.0, top, true),
+        // `more`: the pieces the seams' vertices add to the curve, a blend face each, as the
+        // round's are today (deliberately exact: a change in that is to be seen)
+        for (xseam, zseam, at, more) in [
+            (0.0, 0.0, bottom, 0),
+            (90.0, 0.0, top, 1),
+            (90.0, 0.0, bottom, 0),
+            (-90.0, 0.0, bottom, 1),
+            (-90.0, 0.0, top, 0),
+            (0.0, 90.0, top, 0),
+            (0.0, 45.0, bottom, 0),
+            (90.0, 45.0, top, 2),
         ] {
             let b = crossed_cylinders(xseam, zseam);
-            let faces = reference.1 + usize::from(split);
+            let faces = reference.1 + more;
             match blended_edge(&b, kind, size, edge_within(&b, at, 1e-5)) {
                 Ok(got) if rel(got.0, reference.0) < 1e-7 && got.1 == faces => {}
                 Ok(got) => failed.push(format!(
@@ -531,4 +534,37 @@ fn a_blend_across_the_other_cylinders_seam_equals_its_twin() {
         }
         assert!(failed.is_empty(), "{kind:?}: {failed:#?}");
     }
+}
+
+/// The station where the faces' wedge is narrowest along a curve whose wedge varies: with the
+/// Z seam at 90 the top curve's middle is at (0, -10, 11.18), where the faces open to 131.8
+/// degrees, and the station is where they meet square, at (+-10, 0, 15) (#25530).
+#[test]
+fn the_narrowest_wedge_of_the_crossing_curve_is_off_its_middle() {
+    use solidcore::blend::chamfer_side::{narrowest_wedge_station, wedge_at_middle};
+    all_fixes();
+    let b = crossed_cylinders(0.0, 90.0);
+    let (c, s) = (
+        10.0 * 20f64.to_radians().cos(),
+        10.0 * 20f64.to_radians().sin(),
+    );
+    let i = edge_within(&b, [c, s, (225.0 - s * s).sqrt()], 1e-5);
+    let (k, mut brep) = kernel_copy(&b);
+    let e = brep.edge_list()[i];
+    let middle = wedge_at_middle(&k, &mut brep, e).unwrap().to_degrees();
+    // the outward normals there are 48.19 degrees apart (the faces open to 131.81), not square
+    assert!(
+        (middle - 90.0).abs() > 30.0,
+        "the middle's normals {middle}"
+    );
+    let t = narrowest_wedge_station(&k, &mut brep, e, 1e-9).unwrap();
+    let p = edge::curve(&brep, e)
+        .unwrap()
+        .unwrap()
+        .evaluate_point(&k, t)
+        .unwrap();
+    assert!(
+        (p.x.abs() - 10.0).abs() < 1e-3 && p.y.abs() < 1e-3 && (p.z - 15.0).abs() < 1e-3,
+        "the station {p:?}"
+    );
 }
