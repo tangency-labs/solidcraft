@@ -9566,6 +9566,38 @@ mod tests {
             assert!(!Surface::step_inversion_answered::<()>(&Err(other)));
         }
     }
+
+    /// An analytic inversion answers with its cause: the point is off the surface, or
+    /// outside a surface of revolution's sweep. A failure of another cause that records
+    /// the same status is no answer.
+    #[test]
+    fn step_inversion_answered_matches_the_inversions_answer() {
+        use crate::error::intersect::IntersectFailure;
+        use crate::error::primitive::PrimitiveFailure;
+        for answer in [
+            SurfaceFailure::PointOffSurface,
+            SurfaceFailure::PointOutsideSweep,
+        ] {
+            let e = SolidError::surface("surface::x", answer);
+            assert!(Surface::step_inversion_answered::<()>(&Err(e)));
+        }
+        let same_status = [
+            SolidError::intersect("surface::x", IntersectFailure::SeamJumpNotSnapped),
+            SolidError::primitive(
+                "surface::x",
+                PrimitiveFailure::HelixDeviates {
+                    deviation: 1e-3,
+                    tolerance: 1e-6,
+                },
+            ),
+        ];
+        for other in same_status {
+            assert!(
+                !Surface::step_inversion_answered::<()>(&Err(other.clone())),
+                "{other:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
