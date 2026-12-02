@@ -28,10 +28,6 @@ impl Queries for Solidcore {
             .map_err(|e| QueryRefused(e.to_string()))
     }
 
-    fn face_form_turns(&self, record: &Brep, face: usize) -> Option<bool> {
-        solidcore_ops::label::form_turns(record.faces.get(face)?)
-    }
-
     fn face_rise_in_cylinder(
         &self,
         body: &crate::Body,
