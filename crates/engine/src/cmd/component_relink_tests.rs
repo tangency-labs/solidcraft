@@ -2357,6 +2357,65 @@ fn a_design_saved_without_linked_bodies_reads_them_from_the_linked_files_when_it
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Each body the session shows: its name and its box (to 1e-6 mm), sorted by name.
+fn named_boxes(s: &mut Session) -> Vec<(String, Vec<f64>)> {
+    let measured = run(s, "inspect.measure", json!({}));
+    let mut bodies: Vec<(String, Vec<f64>)> = measured["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let corners =
+                ["min", "max"].iter().flat_map(|k| b["bbox"][k].as_array().unwrap().iter().map(|v| (v.as_f64().unwrap() * 1e6).round() / 1e6));
+            (b["name"].as_str().unwrap().to_string(), corners.collect())
+        })
+        .collect();
+    bodies.sort_by(|a, b| a.0.cmp(&b.0));
+    bodies
+}
+
+/// #25325: a link that keeps the design's components (`structure: true`) holds the bodies of
+/// each component's first placement only and shows the other placements itself. Saved without
+/// linked bodies, the design read them back as a flat link does, every placement a body, so a
+/// component placed twice came back with its second placement twice. A flat link to the same
+/// file in the same design takes all of the file's bodies again, not the structured read's.
+#[test]
+fn a_link_that_keeps_the_components_reads_its_bodies_back_once_per_placement() {
+    let dir = folder("left-out-structure");
+    let source = dir.join("part.sc");
+    let mut part = Session::default();
+    let block = run(&mut part, "component.create", json!({"name": "Block", "activate": true}))["occurrence"].as_u64().unwrap();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0,0,0], "body_name": "Block"}));
+    run(&mut part, "occurrence.copy", json!({"occurrence": block, "translate": [30, 0, 0]}));
+    run(&mut part, "file.save", json!({"path": source}));
+    // One 10 mm cube for each placement: at the origin, and 30 mm along X.
+    let placed = [vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0], vec![30.0, 0.0, 0.0, 40.0, 10.0, 10.0]];
+    for (assembly, flat_too) in [("assembly.sc", false), ("both.sc", true)] {
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": source, "structure": true}));
+        if flat_too {
+            run(&mut s, "component.insert_design", json!({"path": source}));
+        }
+        let before = named_boxes(&mut s);
+        let links = if flat_too { 2 } else { 1 };
+        assert_eq!(before.len(), 2 * links, "{assembly}: two placements for each link: {before:?}");
+        let mut boxes: Vec<Vec<f64>> = before.iter().map(|(_, b)| b.clone()).collect();
+        boxes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut expected: Vec<Vec<f64>> = placed.iter().flat_map(|b| std::iter::repeat_n(b.clone(), links)).collect();
+        expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(boxes, expected, "{assembly}");
+        let file = dir.join(assembly);
+        run(&mut s, "file.save", json!({"path": file, "linked_bodies": false}));
+        assert!(linked_payloads(&file).iter().all(|kept| !kept), "{assembly}: saved without the linked bodies");
+
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": file}));
+        assert_eq!(reply["errors"], 0, "{assembly}: {reply}");
+        assert_eq!(named_boxes(&mut opened), before, "{assembly}: the same bodies, names and places as before the save");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A linked design that changed, or is gone, when a design saved without its bodies opens.
 #[test]
 fn a_design_saved_without_linked_bodies_says_which_linked_files_changed_or_are_missing() {

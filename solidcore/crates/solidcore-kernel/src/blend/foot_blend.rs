@@ -57,7 +57,7 @@
 pub mod bead_end;
 pub use bead_end::{bead_pair, face_holds, read_edge_use, BeadEnd};
 
-use crate::blend::fillet_executive::p1::is_radius_supported;
+use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
@@ -1014,7 +1014,7 @@ impl FootBlend {
                         let f = Failure::new(
                             OP,
                             BlendFailure::NoRoom(
-                                crate::blend::fillet_executive::NoRoomReason::NoToeAtLeg,
+                                crate::error::blend::NoRoomReason::NoToeAtLeg,
                             ),
                         )
                         .or_at(Site { face, ..site(at) });
@@ -1055,9 +1055,7 @@ impl FootBlend {
             Miss::Cuts { root, .. } => {
                 let f = Failure::new(
                     OP,
-                    BlendFailure::NoRoom(
-                        crate::blend::fillet_executive::NoRoomReason::BeadCutsFace,
-                    ),
+                    BlendFailure::NoRoom(crate::error::blend::NoRoomReason::BeadCutsFace),
                 )
                 .or_at(site(Some(root)));
                 match fit {
@@ -1536,7 +1534,7 @@ impl FootBlend {
         within: &[[f64; 2]],
         refused: SolidError,
     ) -> Result<SolidError> {
-        use crate::blend::fillet_executive::NoRoomReason;
+        use crate::error::blend::NoRoomReason;
         let no_toe = matches!(
             refused.blend_failure(),
             Some(BlendFailure::NoRoom(NoRoomReason::NoToeAtLeg))
@@ -1886,7 +1884,7 @@ impl FootBlend {
     ///
     /// # Errors
     ///
-    /// The refusal [`crate::blend::fillet_executive::NoRoomReason::LegPastFace`] at the first
+    /// The refusal [`crate::error::blend::NoRoomReason::LegPastFace`] at the first
     /// toe found off its face, naming the face and the edge, with the largest leg on that side
     /// whose toes stay on the face at those stations (halved down from the leg until the bracket
     /// is `1e-7 (1 + hi)` wide, `hi` its upper end, less the face's tolerance, up to which a toe
@@ -1966,12 +1964,37 @@ impl FootBlend {
         legs: [f64; 2],
         within: &[[f64; 2]],
     ) -> Result<()> {
+        let square = [BeadEnd::Square; 2];
+        self.toes_on_bodies_except(k, targets, legs, within, square, &|_| false)
+    }
+
+    /// [`FootBlend::toes_on_bodies`] under the shaped ends' leg laws `ends`, with the toes
+    /// `excused` holds counting as on their faces, as [`FootBlend::toes_on_faces_except`] on
+    /// one body: a bead between two bodies cut at a neighbour's wall at a corner
+    /// (`beads_among` in the weld feature crate). The strips between the toes are proved as
+    /// [`FootBlend::toes_on_bodies`] proves them, over the whole joint at the full legs:
+    /// `within`, `ends` and `excused` do not narrow that proof, so it can refuse a bead whose
+    /// spans, shaped ends or cut stay clear of a face's gap (stricter than needed, never
+    /// looser; the strip proof over the spans is #22284's open follow-up).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_bodies`], the size named searched under the ends' leg
+    /// laws.
+    pub fn toes_on_bodies_except(
+        &self,
+        k: &Kernel,
+        targets: [&Brep; 2],
+        legs: [f64; 2],
+        within: &[[f64; 2]],
+        ends: [BeadEnd; 2],
+        excused: &dyn Fn(Point3) -> bool,
+    ) -> Result<()> {
         let [first, second] = targets;
         let mut first = first.clone_standing_for_self()?;
         let mut second = second.clone_standing_for_self()?;
         let targets = Toes::Two([&mut first, &mut second]);
-        let square = [BeadEnd::Square; 2];
-        self.toes_held(k, targets, legs, within, square, &|_| false, true)
+        self.toes_held(k, targets, legs, within, ends, excused, true)
     }
 
     /// [`FootBlend::toes_on_faces`] on `targets`, under the shaped ends' leg laws `ends` with
@@ -2175,7 +2198,7 @@ impl FootBlend {
         let face = face.filter(|_| !self.bodies);
         Err(Failure::new(
             OP,
-            BlendFailure::NoRoom(crate::blend::fillet_executive::NoRoomReason::LegPastFace),
+            BlendFailure::NoRoom(crate::error::blend::NoRoomReason::LegPastFace),
         )
         .or_at(Site {
             edge,
@@ -3231,7 +3254,7 @@ impl FootBlend {
     ///
     /// # Errors
     ///
-    /// [`crate::blend::fillet_executive::NoRoomReason::BeadCutsFace`] with the sagitta that
+    /// [`crate::error::blend::NoRoomReason::BeadCutsFace`] with the sagitta that
     /// fits, at the leader's point the least bound is near; as
     /// [`FootBlend::sagitta_that_fits`].
     fn sagitta_within(
@@ -3528,7 +3551,7 @@ impl FootBlend {
     ///
     /// # Errors
     ///
-    /// [`crate::blend::fillet_executive::NoRoomReason::BeadCutsFace`] at the station's root,
+    /// [`crate::error::blend::NoRoomReason::BeadCutsFace`] at the station's root,
     /// with no size; those of [`FootBlend::station_bound`].
     fn ramp_sagitta(&self, k: &Kernel, s: &FootStation, sagitta: f64) -> Result<()> {
         if self.planar.is_some() || self.straight_between_planes()? {

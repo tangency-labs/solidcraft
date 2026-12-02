@@ -20,6 +20,7 @@
 
 use solidcore::EntityRef;
 use solidcore::blend::fillet_executive::session::FilletSession;
+use solidcore::blend::foot_blend::FootBlend;
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::FitMeasure;
@@ -40,10 +41,11 @@ use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSi
 use solidcore::surface::procedural_blend::convert::exact_to_record;
 use solidcore::surface::procedural_blend::exact::ExactClass;
 use solidcore::sweep::api_brep::create_linear_sweep;
-use solidcore::topology::api_files::write_brep_to_file;
+use solidcore::topology::api_files::{read_brep_from_file, write_brep_to_file};
 use solidcore::topology::brep::p1 as bp1;
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p7::copy_faces;
+use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::edge;
 use solidcore::topology::topology::NotifyRecords;
@@ -792,7 +794,6 @@ fn a_shallow_concave_throat_keeps_its_digits() {
 /// builds; the part's file is unchanged.
 #[test]
 fn a_bead_apart_whose_toe_runs_past_its_face_is_refused_with_the_leg_that_fits() {
-    use solidcore::error::{ErrorKind, FitMeasure};
     let mut k = kernel();
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
@@ -815,7 +816,6 @@ fn a_bead_apart_whose_toe_runs_past_its_face_is_refused_with_the_leg_that_fits()
 /// sagitta a hair under it builds.
 #[test]
 fn a_bead_apart_past_its_sagitta_bound_is_refused_with_the_bound() {
-    use solidcore::error::{ErrorKind, FitMeasure};
     let mut k = kernel();
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
@@ -1049,8 +1049,6 @@ fn a_planar_and_a_curved_bead_in_one_call_are_each_built_as_alone() {
 /// and the part's file is unchanged.
 #[test]
 fn a_convex_bead_round_a_rod_stops_at_its_overhang_bound() {
-    use solidcore::error::{ErrorKind, FitMeasure};
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
@@ -1079,8 +1077,6 @@ fn a_convex_bead_round_a_rod_stops_at_its_overhang_bound() {
 #[test]
 fn a_leg_past_the_end_of_a_rod_is_refused_with_the_leg_that_fits() {
     use solidcore::blend::fillet_executive::NoRoomReason;
-    use solidcore::error::FitMeasure;
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
@@ -1208,7 +1204,6 @@ fn a_concave_bead_that_cuts_into_a_tube_is_refused() {
 /// angle (each foot on its own face's side). The corner's file is unchanged.
 #[test]
 fn a_foot_blend_puts_each_foot_at_its_leg_between_planes() {
-    use solidcore::blend::foot_blend::FootBlend;
     for adeg in [60.0_f64, 90.0, 120.0] {
         for legs in [[5.0, 5.0], [4.0, 8.0]] {
             let alpha = adeg.to_radians();
@@ -1238,7 +1233,6 @@ fn a_foot_blend_puts_each_foot_at_its_leg_between_planes() {
 /// feet on different tubes). A chamfer's constant offsets give legs from 3.1 to 6.9 mm here.
 #[test]
 fn a_foot_blend_keeps_its_legs_round_a_tube_joint() {
-    use solidcore::blend::foot_blend::FootBlend;
     let joint = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
     let mut k = kernel();
     let (part, joints) = tubes(&mut k, &joint);
@@ -1271,7 +1265,6 @@ fn a_foot_blend_keeps_its_legs_round_a_tube_joint() {
 /// the root, square to the joint, on its own tube. Without the second start it is a miss.
 #[test]
 fn a_station_the_root_s_direction_misses_is_found_from_its_neighbour_s_foot() {
-    use solidcore::blend::foot_blend::FootBlend;
     let joint = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
     let mut k = kernel();
     let (part, joints) = tubes(&mut k, &joint);
@@ -1304,7 +1297,7 @@ fn a_station_the_root_s_direction_misses_is_found_from_its_neighbour_s_foot() {
 /// concave bead past 1.4645 mm is refused.
 #[test]
 fn a_foot_blend_section_face_runs_from_foot_to_foot_between_planes() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     let tol = WELD_FIT_TOLERANCE;
     for (legs, h) in [([5.0, 5.0], 0.0), ([5.0, 5.0], 1.0), ([4.0, 8.0], 1.5), ([5.0, 5.0], -1.0)] {
         let mut k = kernel();
@@ -1335,7 +1328,7 @@ fn a_foot_blend_section_face_runs_from_foot_to_foot_between_planes() {
 /// convex and concave, to the weld's fit tolerance (0.01 mm).
 #[test]
 fn a_foot_blend_section_face_runs_round_a_tube_joint() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     let tol = WELD_FIT_TOLERANCE;
     let mut k = kernel();
     let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
@@ -1364,7 +1357,7 @@ fn a_foot_blend_section_face_runs_round_a_tube_joint() {
 /// that saves, and the corner's file unchanged.
 #[test]
 fn a_foot_blend_body_is_its_section_along_the_edge() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     for (adeg, legs, h) in [
         (90.0_f64, [5.0, 5.0], 0.0),
         (90.0, [5.0, 5.0], 1.0),
@@ -1405,7 +1398,7 @@ fn a_foot_blend_body_is_its_section_along_the_edge() {
 /// chord's, and the tubes' file is unchanged.
 #[test]
 fn a_foot_blend_body_runs_round_a_tube_joint() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     let mut k = kernel();
     let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
     let before = smb(&k, &part);
@@ -1505,7 +1498,6 @@ fn a_bead_face_keeps_the_foot_blend_and_rebuilds_from_its_record() {
 #[test]
 fn a_flat_bead_united_with_a_block_keeps_its_record() {
     use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
-    use solidcore::primitive::api_primitives::create_box;
     use solidcore::surface::procedural_blend::convert::{foot_blend_rebuild, foot_blend_to_record};
     use solidcore::surface::procedural_blend::record::{FootBlendRecord, SupportKindRecord};
     use solidcore::surface::surface::SurfaceKind;
@@ -1592,7 +1584,6 @@ fn a_changed_foot_blend_record_is_refused() {
 /// corner's edge); that leg builds. The corner's file is unchanged.
 #[test]
 fn a_toe_past_its_face_is_refused_with_the_leg_that_fits() {
-    use solidcore::error::{ErrorKind, FitMeasure};
     let mut k = kernel();
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
@@ -1616,7 +1607,6 @@ fn a_toe_past_its_face_is_refused_with_the_leg_that_fits() {
 /// and a bead a tenth shallower than it builds. Neither part changes.
 #[test]
 fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
-    use solidcore::error::{ErrorKind, FitMeasure};
     let mut k = kernel();
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
@@ -1651,7 +1641,6 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
 /// is refused. The part does not change.
 #[test]
 fn a_bead_between_planes_takes_the_planar_bead_s_sagittas() {
-    use solidcore::error::FitMeasure;
     for alpha in [FRAC_PI_2, FRAC_PI_3, 2.0 * FRAC_PI_3] {
         let mut k = kernel();
         let (mut b, at) = corner(&mut k, alpha);
@@ -1695,7 +1684,6 @@ fn a_bead_between_planes_takes_the_planar_bead_s_sagittas() {
 /// tightest.
 #[test]
 fn a_stitch_too_deep_names_the_least_depth_of_its_spans() {
-    use solidcore::error::FitMeasure;
     let mut k = kernel();
     let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
     let size = ChamferSize::Distances([4.0; 2]);
@@ -1731,7 +1719,7 @@ fn a_stitch_too_deep_names_the_least_depth_of_its_spans() {
 /// tolerance holds on the same joint.
 #[test]
 fn a_tolerance_the_net_cannot_hold_is_refused_at_the_station_cap() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     let mut k = kernel();
     let (b, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &b, at);
@@ -1763,7 +1751,6 @@ fn a_tolerance_the_net_cannot_hold_is_refused_at_the_station_cap() {
 /// this test is to be rewritten.
 #[test]
 fn a_sagitta_s_fit_is_named_only_where_the_feet_are_proved() {
-    use solidcore::error::FitMeasure;
     let mut k = kernel();
     let offset = [
         Tube { o: Point3::new(0.0, 0.0, -60.0), d: Vec3::new(0.0, 0.0, 1.0), r: 20.0, len: 120.0 },
@@ -1901,7 +1888,6 @@ fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
 /// file is unchanged.
 #[test]
 fn a_convex_bead_under_a_face_beyond_its_toe_is_refused() {
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
@@ -1933,8 +1919,6 @@ fn a_convex_bead_under_a_face_beyond_its_toe_is_refused() {
 /// legs, and no bound is proved. Prints the lower end, that least and the time.
 #[test]
 fn the_bound_enclosed_over_a_joint_is_below_the_bound_at_every_parameter() {
-    use solidcore::blend::foot_blend::FootBlend;
-    use solidcore::primitive::api_primitives::create_box;
     let offset = [
         Tube { o: Point3::new(0.0, 0.0, -60.0), d: Vec3::new(0.0, 0.0, 1.0), r: 20.0, len: 120.0 },
         Tube { o: Point3::new(0.0, 6.0, 0.0), d: Vec3::new(1.0, 0.0, 0.3).unitize().unwrap(), r: 10.0, len: 60.0 },
@@ -1988,7 +1972,6 @@ fn the_bound_enclosed_over_a_joint_is_below_the_bound_at_every_parameter() {
 /// and at exactly that depth both beads build, in either order.
 #[test]
 fn a_sagitta_too_large_for_several_joints_is_refused_with_the_smallest_fit() {
-    use solidcore::error::FitMeasure;
     let mut k = kernel();
     let [main, _] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
     let x = Tube { o: Point3::new(0.0, 0.0, -30.0), d: Vec3::new(1.0, 0.0, 0.0), r: 10.0, len: 60.0 };
@@ -2061,7 +2044,6 @@ fn spans_round_a_tube_joint_are_one_body_of_lumps() {
 /// keeps both spans, and the part's file is unchanged.
 #[test]
 fn spans_that_meet_at_a_closed_joint_s_seam_are_one_piece() {
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
@@ -2398,8 +2380,6 @@ fn a_moved_bead_keeps_its_motion_and_a_scale_or_mirror_leaves_its_definition() {
 #[test]
 fn a_toe_in_a_notch_of_its_face_is_refused_with_the_leg_that_fits() {
     use solidcore::boolean::api_brep::boolean_difference;
-    use solidcore::error::{ErrorKind, FitMeasure};
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let (b, at) = corner(&mut k, FRAC_PI_2);
     let notch = create_box(&mut k, Point3::new(30.0, -12.0, 40.0), 15.0, 13.0, 20.0).unwrap();
@@ -2453,8 +2433,6 @@ fn a_toe_in_a_notch_of_its_face_is_refused_with_the_leg_that_fits() {
 fn a_tapered_end_s_toes_are_checked_under_its_leg_law() {
     use solidcore::blend::fillet_executive::NoRoomReason;
     use solidcore::boolean::api_brep::boolean_difference;
-    use solidcore::error::{ErrorKind, FitMeasure};
-    use solidcore::primitive::api_primitives::create_box;
     let tapers = [BeadEnd::Taper, BeadEnd::Taper];
     let size = ChamferSize::Distances([35.0, 35.0]);
     let refused_past_face = |err: &SolidError| {
@@ -2508,7 +2486,7 @@ fn a_tapered_end_s_toes_are_checked_under_its_leg_law() {
 /// stations); the T-joint's count is printed.
 #[test]
 fn the_feet_are_proved_between_the_stations() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     for adeg in [60.0_f64, 90.0, 120.0] {
         for legs in [[5.0, 5.0], [4.0, 8.0]] {
             let mut k = kernel();
@@ -2572,7 +2550,6 @@ fn the_feet_series_round_a_rod_hold_their_closed_forms() {
     use solidcore::blend::fillet_section::certificate::{NurbsCurve, curve_derivs_over};
     use solidcore::blend::fillet_section::interval::Ivl;
     use solidcore::blend::foot_blend::{FEET_SERIES_ORDER, FootBlend};
-    use solidcore::primitive::api_primitives::create_box;
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 100.0, 10.0).unwrap();
     let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 40.0).unwrap();
@@ -2613,8 +2590,7 @@ fn the_feet_series_round_a_rod_hold_their_closed_forms() {
 /// within that bound of the true feet and the chord's midpoint there.
 #[test]
 fn the_chord_s_section_face_is_within_its_proved_bound() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
-    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     let mut k = kernel();
     let (corner_part, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &corner_part, at);
@@ -2650,8 +2626,7 @@ fn the_chord_s_section_face_is_within_its_proved_bound() {
 /// within it of the true arc (sampled densely: 4000 points along it).
 #[test]
 fn the_arc_s_section_face_is_within_its_proved_bound() {
-    use solidcore::blend::foot_blend::{FootBlend, WELD_FIT_TOLERANCE};
-    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     let mut k = kernel();
     let (corner_part, at) = corner(&mut k, FRAC_PI_2);
     let edge = pick(&k, &corner_part, at);
@@ -2701,7 +2676,6 @@ fn the_arc_s_section_face_is_within_its_proved_bound() {
 /// where the wall does, so its last toes lie on the wall face's boundary.
 fn walls_on_a_floor(k: &mut Kernel) -> Brep {
     use solidcore::boolean::api_brep::boolean_union;
-    use solidcore::primitive::api_primitives::create_box;
     let floor = create_box(k, Point3::new(-60.0, -60.0, -10.0), 120.0, 120.0, 10.0).unwrap();
     let a = create_box(k, Point3::new(0.0, 0.0, 0.0), 50.0, 10.0, 40.0).unwrap();
     let b = create_box(k, Point3::new(0.0, 0.0, 0.0), 10.0, 50.0, 40.0).unwrap();
@@ -2718,7 +2692,6 @@ fn walls_on_a_floor(k: &mut Kernel) -> Brep {
 /// a face's boundary (the bead's last station, where the wall ends) count as on the face.
 #[test]
 fn a_part_without_some_uv_curves_is_only_read() {
-    use solidcore::error::{ErrorKind, FitMeasure};
     let mut k = kernel();
     let mut part = walls_on_a_floor(&mut k);
     let before = smb(&k, &part);
@@ -2875,7 +2848,6 @@ fn ledge(k: &mut Kernel, w: f64) -> (Brep, [f64; 3]) {
 /// `1e-7 (1 + 0.05)`. At the leg named the bead builds.
 #[test]
 fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
-    use solidcore::error::FitMeasure;
     let mut k = kernel();
     let (mut b, at) = ledge(&mut k, 0.05);
     let joint = pick(&k, &b, at);
@@ -2915,7 +2887,6 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
 #[test]
 fn a_leg_too_large_on_a_tee_names_a_leg_whose_feet_are_proved() {
     use solidcore::blend::fillet_executive::NoRoomReason;
-    use solidcore::error::FitMeasure;
     let mut k = kernel();
     let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
     let joint = joints[0];
@@ -3033,7 +3004,6 @@ fn a_leg_below_the_body_s_resolution_is_refused_by_the_foot_blend_too() {
 /// the exact bead's is the float below).
 #[test]
 fn a_shaped_bead_s_legs_are_refused_on_every_joint_before_a_sagitta() {
-    use solidcore::error::FitMeasure;
     let mut k = kernel();
     let mut t = tee(&mut k);
     let left = pick(&k, &t, [-5.0, 0.0, LENGTH / 2.0]);
@@ -3060,7 +3030,6 @@ fn a_shaped_bead_s_legs_are_refused_on_every_joint_before_a_sagitta() {
 /// that fits the sagitta is refused, and at the sagitta that fits the exact bead builds.
 #[test]
 fn an_oversized_leg_is_refused_before_an_oversized_sagitta() {
-    use solidcore::error::FitMeasure;
     let mut k = kernel();
     let (mut b, at) = corner(&mut k, FRAC_PI_2);
     let joint = pick(&k, &b, at);
@@ -4486,5 +4455,247 @@ fn shaped_ends_read_only_the_bead_s_two_faces() {
             }
         }
         assert!(smb(&k, &b) == before, "{ends:?}: the sheet changed");
+    }
+}
+
+mod among {
+    //! Beads of one weld on several parts (`beads_among`): a gusset standing on a plate against a
+    //! square post, three separate bodies, with a bead on each pair (gusset and plate, gusset and
+    //! post, post and plate) meeting in the inside corner at the gusset's foot. The corner is
+    //! built by the inside-corner rules (`generic-blend.md` §2.5, Corners: joined as they are
+    //! at 90 degrees), found where the joints' ends meet, not at a vertex the parts share (they
+    //! share none). The flat beads' volume is the closed form, and every part is the same after,
+    //! in its file bytes. The weld built again on the parts saved and read back is the same: its
+    //! faces, its volume and its section faces' records (T32).
+    //!
+    //! The volume: each flat bead is a prism of the right triangle of legs `L`; two of them meet
+    //! in `{a, b, c >= 0: a + b <= L, b + c <= L}` (`L^3 / 3`), all three in
+    //! `{a + b, b + c, a + c <= L}` (`L^3 / 4`), so the union is
+    //! `L^2 / 2 (45 + 35 + 12) - 3 L^3 / 3 + L^3 / 4` = 1494 for `L` 6. The beads are planes,
+    //! on which the volume's rule is exact, so it is held to the accuracy asked.
+
+    use super::*;
+    use solidcraft_features_weld::weld_bead::{BeadJoint, beads_among};
+
+    const L: f64 = 6.0;
+
+    /// The volume's accuracy asked, relative.
+    const ACCURACY: f64 = 1e-9;
+
+    const SQUARE: [BeadEnd; 2] = [BeadEnd::Square; 2];
+
+    /// The parts' places in the list given to `beads_among`.
+    const PLATE: usize = 0;
+    const POST: usize = 1;
+    const GUSSET: usize = 2;
+
+    fn kernel() -> Kernel {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let mut f = UpstreamFixes::default();
+        for &name in UpstreamFixes::NAMES {
+            if name != "geometric_g2_continuity" {
+                *f.flag_mut(name).unwrap() = true;
+            }
+        }
+        k.fixes = f;
+        k
+    }
+
+    fn block(k: &mut Kernel, at: [f64; 3], size: [f64; 3]) -> Brep {
+        create_box(k, Point3::new(at[0], at[1], at[2]), size[0], size[1], size[2]).unwrap()
+    }
+
+    /// The plate (top at `z = 0`), the post (its face `x = 15` toward the gusset) and the
+    /// gusset (`y` from -3 to 3, its end on the post's face, its foot on the plate).
+    fn parts(k: &mut Kernel) -> Vec<Brep> {
+        vec![
+            block(k, [-40.0, -40.0, -6.0], [110.0, 80.0, 6.0]),
+            block(k, [-15.0, -15.0, 0.0], [30.0, 30.0, 50.0]),
+            block(k, [15.0, -3.0, 0.0], [45.0, 6.0, 35.0]),
+        ]
+    }
+
+    /// The edge of `b` nearest `p`.
+    fn edge_at(k: &Kernel, b: &Brep, p: [f64; 3]) -> EdgeId {
+        let q = Point3::new(p[0], p[1], p[2]);
+        let mut best = (f64::INFINITY, None);
+        for &e in b.edge_list() {
+            if let Ok(c) = edge_closest_point(k, b, e, q)
+                && c.closest.distance < best.0
+            {
+                best = (c.closest.distance, Some(e));
+            }
+        }
+        best.1.unwrap()
+    }
+
+    /// The face of `b` that the edges nearest `p` and `q` share.
+    fn face_at(k: &Kernel, b: &Brep, p: [f64; 3], q: [f64; 3]) -> FaceId {
+        let a = edge::faces(b, edge_at(k, b, p), None).unwrap();
+        let c = edge::faces(b, edge_at(k, b, q), None).unwrap();
+        let shared: Vec<FaceId> = a.into_iter().filter(|f| c.contains(f)).collect();
+        assert_eq!(shared.len(), 1, "{p:?} {q:?}");
+        *shared.first().unwrap()
+    }
+
+    fn line(a: [f64; 3], b: [f64; 3]) -> Box<Curve> {
+        Box::new(Curve::from(create_line_segment(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2])).unwrap()))
+    }
+
+    /// The three joints on the gusset's `+y` side, all starting at the corner `(15, 3, 0)`.
+    fn joints(k: &Kernel, parts: &[Brep]) -> Vec<BeadJoint> {
+        let top = face_at(k, parts.get(PLATE).unwrap(), [0.0, -40.0, 0.0], [0.0, 40.0, 0.0]);
+        let post = face_at(k, parts.get(POST).unwrap(), [15.0, 0.0, 0.0], [15.0, 0.0, 50.0]);
+        let side = face_at(k, parts.get(GUSSET).unwrap(), [37.0, 3.0, 0.0], [37.0, 3.0, 35.0]);
+        vec![
+            BeadJoint::Faces { bodies: [GUSSET, PLATE], faces: [side, top], joint: line([15.0, 3.0, 0.0], [60.0, 3.0, 0.0]) },
+            BeadJoint::Faces { bodies: [GUSSET, POST], faces: [side, post], joint: line([15.0, 3.0, 0.0], [15.0, 3.0, 35.0]) },
+            BeadJoint::Faces { bodies: [POST, PLATE], faces: [post, top], joint: line([15.0, 3.0, 0.0], [15.0, 15.0, 0.0]) },
+        ]
+    }
+
+    /// The weld across the three parts, at `sagitta`.
+    fn weld(k: &mut Kernel, parts: &mut [Brep], sagitta: f64) -> Brep {
+        let joints = joints(k, parts);
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        beads_among(k, &mut refs, &joints, &sizes, sagitta, &[], SQUARE).unwrap()
+    }
+
+    fn smb(k: &Kernel, b: &Brep) -> Vec<u8> {
+        let store = AttributeStore::new();
+        let records = NotifyRecords::new();
+        let env = FromBrepEnv {
+            attributes: &store,
+            key_of: &|e| b.owner_identity(e),
+            records: &records,
+            curve_key: &|_: EdgeId| ObjectKey(0),
+            uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
+            surface_key: &|_: FaceId| ObjectKey(0),
+        };
+        write_brep_to_file(k, Some(b), &env, true).unwrap()
+    }
+
+    /// `bytes` (a text .smb, as [`smb`] writes it) read back as a body.
+    fn load(k: &mut Kernel, bytes: &[u8]) -> Brep {
+        let fresh = Brep::new();
+        let mut store = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv { all_attributes: &[], attributes: &mut store, key_of: &key_of, records: &mut records, next_key: 1 << 50 };
+        let mut b = read_brep_from_file(k, Some(bytes.to_vec()), true, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    }
+
+    fn volume(k: &Kernel, b: &mut Brep) -> f64 {
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes { store: &store, key_of: &key_of };
+        brep_volume(k, b, ACCURACY, &attrs).unwrap()
+    }
+
+    /// The section faces' records, as JSON, sorted.
+    fn records(k: &Kernel, body: &Brep) -> Vec<String> {
+        use solidcore::surface::procedural_blend::convert::foot_blend_to_record;
+        let mut out: Vec<String> = body
+            .face_list()
+            .iter()
+            .filter_map(|&f| body.face(f).ok()?.surface.clone())
+            .filter(|s| matches!(s.procedural_blend(), Some(BlendRef::FootBlend { .. })))
+            .map(|s| serde_json::to_string(&foot_blend_to_record(k, &s).unwrap()).unwrap())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// One weld across a plate, a post and a gusset (three bodies): the three beads meet in the
+    /// inside corner at the gusset's foot, joined as they are; the flat body's volume is the
+    /// closed form 1494, and no part changes.
+    #[test]
+    fn a_gusset_on_a_plate_against_a_post_is_one_weld_across_three_parts() {
+        let mut k = kernel();
+        let mut parts = parts(&mut k);
+        let before: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+        let mut body = weld(&mut k, &mut parts, 0.0);
+        let after: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+        assert!(before == after, "a part changed");
+        let want = L * L / 2.0 * (45.0 + 35.0 + 12.0) - L * L * L + L * L * L / 4.0;
+        let v = volume(&k, &mut body);
+        println!("three parts, flat beads: volume {v}, closed form {want}");
+        assert!((v - want).abs() <= 10.0 * ACCURACY * want, "{v} {want}");
+        // each joint read on its own pair of parts keeps the foot blend's definition
+        assert_eq!(records(&k, &body).len(), 3);
+        let joints = joints(&k, &parts);
+        for j in &joints {
+            let BeadJoint::Faces { bodies: [a, b], faces: [fa, fb], joint } = j else {
+                panic!("a joint of two faces");
+            };
+            FootBlend::of_faces(&k, parts.get(*a).unwrap(), *fa, parts.get(*b).unwrap(), *fb, joint).unwrap();
+        }
+    }
+
+    /// A joint naming a part not given is refused as invalid input before anything is built.
+    #[test]
+    fn a_part_not_given_is_refused() {
+        let mut k = kernel();
+        let mut parts = parts(&mut k);
+        let mut joints = joints(&k, &parts);
+        if let Some(BeadJoint::Faces { bodies, .. }) = joints.first_mut() {
+            bodies[1] = 7;
+        }
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+        let err = beads_among(&mut k, &mut refs, &joints, &sizes, 0.0, &[], SQUARE).err().unwrap();
+        assert!(format!("{err:?}").contains("a part that is not given"), "{err:?}");
+    }
+
+    /// T32: the weld built again on the parts saved as .smb and read back is the same: as many
+    /// faces, the same volume to the accuracy asked, and the same records of its section faces
+    /// (flat, convex and concave), so a weld rebuilt from its record and the parts finds the body
+    /// it found before.
+    #[test]
+    fn a_weld_across_parts_rebuilds_the_same_on_the_parts_read_back() {
+        for h in [0.0, 1.0, -0.5] {
+            let mut k = kernel();
+            let mut parts = parts(&mut k);
+            let mut first = weld(&mut k, &mut parts, h);
+            let saved: Vec<Vec<u8>> = parts.iter().map(|p| smb(&k, p)).collect();
+            drop(parts);
+            let mut k2 = kernel();
+            let mut back: Vec<Brep> = saved.iter().map(|b| load(&mut k2, b)).collect();
+            let mut again = weld(&mut k2, &mut back, h);
+            assert_eq!(first.face_list().len(), again.face_list().len(), "h {h}: the faces");
+            let (v1, v2) = (volume(&k, &mut first), volume(&k2, &mut again));
+            println!("h {h}: volume {v1}, read back {v2}");
+            assert!((v1 - v2).abs() <= 10.0 * ACCURACY * v1, "h {h}: {v1} {v2}");
+            let (r1, r2) = (records(&k, &first), records(&k2, &again));
+            assert_eq!(r1.len(), 3, "h {h}");
+            assert!(r1 == r2, "h {h}: the section faces' records differ");
+        }
+    }
+
+    /// Joint ends chained within the fit tolerance (0.009 apart, the outer two 0.0127 apart) are
+    /// one group whatever the joints' order, and refused there as not all within the tolerance of
+    /// each other: listed either way round, the same refusal at the corner, before any bead.
+    #[test]
+    fn ends_linked_within_the_tolerance_are_grouped_whatever_their_order() {
+        let mut k = kernel();
+        let mut parts = parts(&mut k);
+        let mut joints = joints(&k, &parts);
+        // the gusset-and-plate joint starts 0.009 along +x, the post-and-plate one 0.009 along -y
+        if let Some(BeadJoint::Faces { joint, .. }) = joints.get_mut(0) {
+            *joint = line([15.009, 3.0, 0.0], [60.0, 3.0, 0.0]);
+        }
+        if let Some(BeadJoint::Faces { joint, .. }) = joints.get_mut(2) {
+            *joint = line([15.0, 2.991, 0.0], [15.0, 15.0, 0.0]);
+        }
+        let sizes = vec![ChamferSize::Distances([L; 2]); joints.len()];
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+            let listed: Vec<BeadJoint> = order.iter().map(|&i| joints.get(i).unwrap().clone()).collect();
+            let mut refs: Vec<&mut Brep> = parts.iter_mut().collect();
+            let err = beads_among(&mut k, &mut refs, &listed, &sizes, 0.0, &[], SQUARE).err().unwrap();
+            assert!(format!("{err:?}").contains("BeadsMeetAtVertex"), "{order:?}: {err:?}");
+        }
     }
 }

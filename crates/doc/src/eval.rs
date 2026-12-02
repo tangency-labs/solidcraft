@@ -1485,6 +1485,21 @@ pub struct ModelState {
     /// its sketch plane and the interval along the plane's normal it ran over. A pocket it leaves
     /// is as deep as the extrude ran from the panel's face (see `sheet_surface_cuts`).
     cut_extents: BTreeMap<u64, (Plane, (f64, f64))>,
+    /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
+    /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
+    /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
+    pub(crate) fold_runs: BTreeMap<u64, FoldRun>,
+}
+
+/// Resolved geometry of one evaluated [`FeatureKind::SheetFold`], in the folded sheet's component
+/// frame, for Pattern and Mirror replay (#25429).
+#[derive(Clone, Debug)]
+pub(crate) struct FoldRun {
+    pub(crate) body: String,
+    pub(crate) a: Vec3,
+    pub(crate) b: Vec3,
+    pub(crate) radius: f64,
+    pub(crate) markers: [Vec3; 3],
 }
 
 /// The model as it was before each feature ran (by feature id), for the features a pattern
@@ -1567,6 +1582,7 @@ impl ModelState {
             member_ends,
             legacy_picks,
             cut_extents,
+            fold_runs,
             dogbones,
             tab_slots,
         } = self;
@@ -1592,6 +1608,7 @@ impl ModelState {
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
             cut_extents: cut_extents.clone(),
+            fold_runs: fold_runs.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
         }
@@ -14187,8 +14204,12 @@ fn hole_tools_reaching(
             }
             tools.extend(bore(tip_angle.as_ref())?);
         }
-        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle } => {
+        HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, head_clearance } => {
             let (rc, half) = (val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0);
+            let hc = match head_clearance {
+                Some(e) => val(vals, e, Kind::Length)?,
+                None => 0.0,
+            };
             // The angle and the width are told apart: an angle out of range is not a countersink
             // too narrow (#9625). The cone's length grows as 1 / tan(half), so a near-flat angle
             // is refused at a floor the message names, rather than built kilometres long.
@@ -14202,18 +14223,27 @@ fn hole_tools_reaching(
             if !(rc > r) {
                 return Err(DocError::Invalid("the countersink must be wider than the hole".into()));
             }
-            // One revolved tool: the cone from its rim on the face to just inside the hole
-            // radius, and above the face the rim's cylinder, as the bore's own cylinder runs on
-            // above it. The cone widening on above the face would cut what stands beside the rim
-            // (#5041). The cone is the profile's first segment (`csink:side:0`).
+            if !(hc >= 0.0 && hc.is_finite()) {
+                return Err(DocError::Invalid("the countersink head clearance must be non-negative".into()));
+            }
+            let hc = if hc == 0.0 { 0.0 } else { hc };
+            if hc > 0.0 && !(-hc > bottom) {
+                return Err(DocError::Invalid("the countersink head clearance must be shallower than the hole".into()));
+            }
+            // One revolved tool: the cylindrical head-clearance pocket from `+top` down to `-hc`
+            // (when `hc > 0`), then the cone from its rim at `-hc` to just inside the hole radius,
+            // and above the face the rim's cylinder, as the bore's own cylinder runs on above it.
+            // The cone widening on above the face would cut what stands beside the rim (#5041).
+            // The cone is the profile's first segment (`csink:side:0`).
             // The cone stops at the hole's depth when that comes first: a countersink deeper
             // than its hole is cut to the hole (#10697).
             let reach = (rc - r * 0.9) / half.tan();
-            let len = reach.min(-bottom);
+            let len = reach.min((-bottom - hc).max(0.0));
             let r_end = rc - len * half.tan();
+            let z_rim = 0.0 - hc;
             let up = -dir;
             let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let pts = [Vec2::new(rc, 0.0), Vec2::new(r_end, -len), Vec2::new(0.0, -len), Vec2::new(0.0, top), Vec2::new(rc, top)];
+            let pts = [Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top), Vec2::new(rc, top)];
             let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
             tools.extend(
                 kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -19579,6 +19609,12 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
         };
+        // A hole's start face named on two bodies at its point (a cut that keeps its tool, #25379):
+        // the one the hole's axis enters.
+        let hit = match (hit, k, hole_axis) {
+            (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
+            (hit, ..) => hit,
+        };
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
             // such points named none (#12968), stays where it is: the name would move it into the
@@ -20881,6 +20917,16 @@ fn replay_planned(
             }
             continue;
         }
+        // A sheet-metal Fold repeats on the copy of its bend line against the sheet, keeping its
+        // angle, radius, bend position, flip, and the side that stays (mirrored under a mirror,
+        // unchanged under a translation or rotation), in pattern order (#25429).
+        if matches!(src.kind, FeatureKind::SheetFold { .. }) {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            more::replay_sheet_fold(doc, vals, f, src, own, mats, st, sources)?;
+            continue;
+        }
         // A component pattern places assembly occurrences rather than solid geometry.
         if doc.validate_component_pattern(src.id)? {
             return Err(DocError::Invalid(format!(
@@ -21208,6 +21254,10 @@ fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> 
             Some(position.0),
         ),
         FeatureKind::Thread { face, target_bodies, .. } => (target_bodies.first().map(|n| &**n), Some(face.0)),
+        FeatureKind::SheetFold { body, a, b, .. } => {
+            let run = st.fold_runs.get(&src.id);
+            (run.map(|r| r.body.as_str()).or(body.as_deref()), Some(run.map_or((a.0 + b.0) * 0.5, |r| (r.a + r.b) * 0.5)))
+        }
         _ => return None,
     };
     if let Some(n) = named {
