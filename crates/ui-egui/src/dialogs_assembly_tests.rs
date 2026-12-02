@@ -1170,15 +1170,14 @@ fn joint_from_two_snaps() {
     // The bottom face of B snaps at its centre, z down.
     let sb = snap_of(&app.session, &d.inputs[1].items[0]).unwrap();
     assert!(sb.at.dist(Vec3::new(40.0, 10.0, 0.0)) < 1e-6 && sb.z.dist(-Vec3::Z) < 1e-9, "{sb:?}");
-    // Offset X stays separate from the explicit attachment frame.
+    // Offset X keeps component 1's origin on its face (#23822): A's top face has its frame x
+    // along world Y and y along -X, so world X is the joint's own y, kept as typed.
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
         f.offset[0] = "5 mm".into();
     }
     let p = apply_commands(&app, &d).unwrap()[0].1.clone();
-    let o = &p["a"]["frame"]["origin"];
-    let at = Vec3::new(o[0].as_f64().unwrap(), o[1].as_f64().unwrap(), o[2].as_f64().unwrap());
-    assert!(at.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-9, "{p}");
-    assert_eq!(p["offset_x"], json!("5 mm"));
+    assert!(p["a"]["face"].is_array() && p["a"].get("frame").is_none(), "{p}");
+    assert_eq!((&p["offset_x"], &p["offset_y"]), (&json!(0.0), &json!("5 mm")), "{p}");
     // OK makes it.
     for (id, p) in apply_commands(&app, &d).unwrap() {
         app.run(&id, p).unwrap();
@@ -1245,7 +1244,8 @@ fn editing_a_joint_keeps_all_three_offsets() {
     harness.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     harness.settle();
     let changed = &harness.app.session.doc.assembly.joints[0];
-    assert_eq!(changed.offset_xy, [20.0, 40.0]);
+    // World X 20 and Y 40 on A's top face, whose frame x is world Y and y is -X (#23822).
+    assert_eq!(changed.offset_xy, [-40.0, 20.0]);
     assert_eq!(changed.offset, 30.0);
     harness.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(harness.app.session.doc, before, "Undo restores all offsets and the saved attachment");
@@ -1606,6 +1606,7 @@ fn joint_and_drive_preview_on_the_placed_model() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
+        wireframe: false,
     };
     let cmds = preview_commands(&app, &d).unwrap();
     let b = world_preview(&app.session, &cmds, colors).unwrap().unwrap();
@@ -1737,8 +1738,10 @@ fn edit_joint_keeps_an_offset_typed_as_an_expression() {
     let id = app.session.doc.assembly.joints[0].id;
     let mut d = edit_joint(&app, id).unwrap();
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
-        assert_eq!(f.offset[0], "gap * 2");
-        assert_eq!(f.offset[1], "-gap");
+        // A's top face has its frame x along world Y and y along -X: Offset X (world X) is the
+        // joint's y and Offset Y is minus its x, each still the expression (#23822).
+        assert_eq!(f.offset[0], "-gap");
+        assert_eq!(f.offset[1], "-(gap * 2)");
         assert_eq!(f.offset[2], "gap");
         f.flip = true;
     }
@@ -1768,13 +1771,14 @@ fn zero_valued_lateral_offset_expression_keeps_face_reference() {
     f.offset[0] = "dx".into();
     let cmds = apply_commands(&app, &d).unwrap();
     assert!(cmds[0].1["a"].get("face").is_some(), "zero-valued expression keeps face reference: {}", cmds[0].1);
-    assert_eq!(cmds[0].1["offset_x"], json!("dx"));
+    // Offset X (world X) is the joint's own y on A's top face (#23822).
+    assert_eq!((&cmds[0].1["offset_x"], &cmds[0].1["offset_y"]), (&json!(0.0), &json!("dx")));
     for (id, p) in cmds {
         app.run(&id, p).unwrap();
     }
-    assert_eq!(app.session.doc.assembly.joints[0].exprs.offset_x.as_deref(), Some("dx"));
+    assert_eq!(app.session.doc.assembly.joints[0].exprs.offset_y.as_deref(), Some("dx"));
     app.run("parameters.change", json!({"name": "dx", "expression": "15 mm"})).unwrap();
-    assert_eq!(app.session.doc.assembly.joints[0].offset_xy, [15.0, 0.0]);
+    assert_eq!(app.session.doc.assembly.joints[0].offset_xy, [0.0, 15.0]);
 }
 
 /// Edit Joint shows both sides pre-filled, each on its own component. OK sends no side while
@@ -3361,6 +3365,7 @@ fn drive_says_where_a_loop_stopped_it() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
+        wireframe: false,
     };
     let rocker = app.session.doc.assembly.joints.iter().position(|j| j.name == "Rocker").unwrap();
     let mut d = drive_joint(&app, app.session.doc.assembly.joints[rocker].id).unwrap();
@@ -3428,6 +3433,7 @@ fn drive_says_when_its_joint_is_joined_to_nothing_grounded() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
+        wireframe: false,
     };
     let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
     let why = b.stopped.as_ref().and_then(drive_stop).unwrap();
@@ -3544,7 +3550,8 @@ fn edit_joint_from_drive_joints_keeps_its_two_sides() {
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(commands[0].0, "joint.edit");
     assert_eq!(commands[0].1["joint"], json!(glue));
-    assert_eq!(commands[0].1["offset_x"], json!("20 mm"));
+    // Component 1's origin faces +X, so Offset X goes along world Z, which is the joint's -x (#23822).
+    assert_eq!((&commands[0].1["offset_x"], &commands[0].1["offset_y"]), (&json!("-(20 mm)"), &json!(0.0)));
     // The two sides are the first two inputs; the Joint dialog holds the alignment references
     // after them, so the sides are read by their place and not by the count of the inputs.
     assert!(d.inputs.len() >= 2, "the Edit Joint dialog keeps its two sides");
@@ -3756,10 +3763,9 @@ fn inch_joint_offsets_limits_and_drive_values_keep_their_units() {
     let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
     assert_eq!(p["offset"], json!("2 mm"));
     assert_eq!(p["limits"], json!([["0 in", "0.5 in"]]));
-    let origin = &p["a"]["frame"]["origin"];
-    let at = Vec3::new(origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap(), origin[2].as_f64().unwrap());
-    assert!(at.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-9);
-    assert_eq!(p["offset_x"], json!("0.25 in"));
+    assert!(p["a"]["face"].is_array(), "{p}");
+    // Offset X (world X) is the joint's own y on A's top face (#23822).
+    assert_eq!((&p["offset_x"], &p["offset_y"]), (&json!(0.0), &json!("0.25 in")));
     app.run("joint.create", p).unwrap();
     let joint = app.session.doc.assembly.joints[0].id;
     app.start("joint.drive");
@@ -4652,7 +4658,8 @@ fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     harness.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
     harness.settle();
     assert_eq!(harness.app.session.doc.assembly.joints[0].constraint, None);
-    assert_eq!(harness.app.session.doc.assembly.joints[0].offset_xy, [12.0, 0.0]);
+    // Offset X goes along world X, which is the joint's own y on A's top face (#23822).
+    assert_eq!(harness.app.session.doc.assembly.joints[0].offset_xy, [0.0, 12.0]);
 }
 
 /// A joint origin clicked inside a face, a few points from its edge, is the face: an edge is taken
@@ -4941,4 +4948,109 @@ fn joint_dialog_between_two_faces_create_and_edit_roundtrip() {
     assert_eq!(edit_cmds[0].0, "joint.edit");
     assert!(edit_cmds[0].1.get("a").is_none(), "{edit_cmds:?}");
     assert_eq!(edit_cmds[0].1["offset"], json!("5 mm"));
+}
+
+/// A 20 mm cube jointed face to face onto a grounded 100 x 100 x 10 plate (the case in #23822).
+fn cube_on_plate() -> SolveApp {
+    let mut s = Session::default();
+    for (name, size, corner, grounded) in [("Base", [100, 100, 10], [0, 0, 0], true), ("Block", [20, 20, 20], [200, 0, 0], false)] {
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": name, "activate": true, "grounded": grounded})).unwrap();
+        s.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner})).unwrap();
+    }
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    SolveApp::new(s, Services::default())
+}
+
+/// Offset X and Offset Y in the Joint dialog move the part along world X and Y: on a cube
+/// jointed onto a plate, Offset X = 10 mm puts the cube 10 mm along +X, not along Y (#23822).
+#[test]
+fn joint_offset_x_and_y_move_the_part_along_world_x_and_y() {
+    for (offset, expected) in [(["0", "0"], [50.0, 50.0]), (["10 mm", "0"], [60.0, 50.0]), (["0", "10 mm"], [50.0, 60.0])] {
+        let mut app = cube_on_plate();
+        app.start("joint.create");
+        let mut d = app.dialog.clone().unwrap();
+        // Component 1: the cube's bottom face; component 2: the plate's top face.
+        for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+            d.pick(&app.session, face_sel(&app.session, at).unwrap());
+        }
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+        f.kind = 0; // rigid
+        f.offset[0] = offset[0].into();
+        f.offset[1] = offset[1].into();
+        for (id, p) in apply_commands(&app, &d).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let b = occurrence_bounds(&app.session, &[occ(&app, "Block")]);
+        let centre = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0];
+        assert!(
+            (centre[0] - expected[0]).abs() < 1e-6 && (centre[1] - expected[1]).abs() < 1e-6 && (b.min.z - 10.0).abs() < 1e-6,
+            "Offset X {}, Offset Y {}: the cube's centre is at x {:.3}, y {:.3} (bottom z {:.3}), expected x {}, y {} on the plate",
+            offset[0],
+            offset[1],
+            centre[0],
+            centre[1],
+            b.min.z,
+            expected[0],
+            expected[1]
+        );
+    }
+}
+
+/// Edit Joint shows a joint's lateral offsets along world X and Y as they were typed, sends
+/// nothing for them when they are left as shown, and moves the part along world X when Offset X
+/// changes (#23822).
+#[test]
+fn edit_joint_shows_and_sends_offsets_along_world_x_and_y() {
+    let mut app = cube_on_plate();
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+    f.offset[0] = "10 mm".into();
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let joint = &app.session.doc.assembly.joints[0];
+    assert!(matches!(joint.a.snap, Snap::FaceCenter { .. }), "component 1 stays on its face: {:?}", joint.a.snap);
+    let id = joint.id;
+    let mut edit = edit_joint(&app, id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    let value = |t: &str| crate::length_input::eval(&app.session.doc, t, ValueKind::Length).unwrap();
+    assert!((value(&f.offset[0]) - 10.0).abs() < 1e-9 && value(&f.offset[1]).abs() < 1e-9, "shown {:?}", f.offset);
+    let p = apply_commands(&app, &edit).unwrap()[0].1.clone();
+    assert!(p.get("offset_x").is_none() && p.get("offset_y").is_none(), "offsets left as shown aren't sent: {p}");
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    f.offset[0] = "25 mm".into();
+    for (id, p) in apply_commands(&app, &edit).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let b = occurrence_bounds(&app.session, &[occ(&app, "Block")]);
+    let centre = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0];
+    assert!((centre[0] - 75.0).abs() < 1e-6 && (centre[1] - 50.0).abs() < 1e-6, "the cube's centre is at {centre:?}");
+}
+
+/// On a part turned 45 degrees about Z, each of the joint's axes mixes world X and Y: an offset
+/// typed as an expression is sent as that mix of expressions, worth the mapped value, so the
+/// joint still follows its parameter (#23822).
+#[test]
+fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let turned = [[h, h, 0.0, 0.0], [-h, h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let m = offset_map(&turned, 1.0).unwrap();
+    let sent = frame_offsets(&m, ["gap", "0 mm"], [4.0, 0.0]);
+    for (r, value) in sent.iter().enumerate() {
+        let text = value.as_str().unwrap_or_else(|| panic!("an expression, not {value}"));
+        assert!(text.contains("gap"), "{text}");
+        let worth = crate::length_input::eval(&app.session.doc, text, ValueKind::Length).unwrap();
+        assert!((worth - m[r][0] * 4.0).abs() < 1e-9, "{text} is {worth}");
+    }
+    // Plain numbers still go as values, and a swap of world axes keeps the text as typed.
+    assert_eq!(frame_offsets(&m, ["4 mm", "0"], [4.0, 0.0])[0], json!(m[0][0] * 4.0));
+    let up = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
 }

@@ -223,6 +223,51 @@ fn the_portable_zip_swaps_both_executables() {
 }
 
 #[test]
+fn a_lone_exe_takes_the_app_out_of_the_portable_zip() {
+    let dir = scratch("lone-exe");
+    let exe = dir.join("SolidCraft-9.9.8-windows-x64.exe");
+    std::fs::write(&exe, b"MZ old app").unwrap();
+    let mut zip_bytes = Vec::new();
+    {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+        let o = zip::write::SimpleFileOptions::default();
+        for (n, b) in [("solidcraft.exe", &b"MZ new app"[..]), ("solidcraft-cli.exe", b"MZ new cli")] {
+            z.start_file(format!("solidcraft-9.9.9-windows-x64-portable/{n}"), o).unwrap();
+            z.write_all(b).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let name = "solidcraft-windows-x64-portable.zip";
+    let r = release_with(&[(name, zip_bytes.len()), ("SolidCraft-9.9.9-windows-x64.exe", 10), (SUMS, 100)]);
+    let n = net(vec![(name.into(), zip_bytes.clone()), (SUMS.into(), format!("{}  {name}\n", hex(&zip_bytes)).into_bytes())]);
+    let out = run(&r, &InstallKind::WindowsExe, &Method::Exe(exe.clone()), "x86_64", &n, &dir.join("staging"), &Progress::default()).unwrap();
+    assert_eq!(out, Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new app");
+    // Only the app: no CLI appears beside a lone .exe, and neither the zip nor a part file stays.
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["SolidCraft-9.9.8-windows-x64.exe"]);
+    // A zip without the app is refused and changes nothing.
+    let empty = dir.join("empty.zip");
+    std::fs::write(&empty, {
+        let mut b = Vec::new();
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut b));
+        z.start_file("README.md", zip::write::SimpleFileOptions::default()).unwrap();
+        z.finish().unwrap();
+        b
+    })
+    .unwrap();
+    assert!(apply(&Method::Exe(exe.clone()), &empty).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new app");
+    // A raw .exe (a release without the zip) still replaces it as it is.
+    let raw = dir.join("raw.exe");
+    std::fs::write(&raw, b"MZ newer app").unwrap();
+    assert_eq!(apply(&Method::Exe(exe.clone()), &raw).unwrap(), Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ newer app");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn installers_and_disk_images_are_handed_over() {
     let dir = scratch("msi");
     let pkg = dir.join("solidcraft-windows-x64.msi");

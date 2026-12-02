@@ -171,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, from its tessellation) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] (mm). Measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, from its tessellation) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's mesh does not close, total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about {point, inertia_g_mm2}. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
     CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
-        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
+        .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] (mm). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
     CommandSpec::new("component.rename", "Rename Component", crate::checked!("component.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -288,7 +288,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("move")
         .contract(&MOVE_CONTRACT)
         .output(output_schema_for::<MoveResult>)
-        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint"),
+        .params("occurrence; path?: exact placement; space?: local|world (default local); translate?: [x,y,z] (numbers or length expressions: an occurrence moved by expressions that name parameters keeps them and moves with them when the parameters change, along the axes the move was given in; other moves of it stay; a parameter they use can't be deleted, and a renamed one carries into them); axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z] (numbers or length expressions, kept like translate's: the point the turn is about moves the part by what the turn leaves behind when a parameter in it changes); to?: {position: [x,y,z], axis?: [x,y,z], angle?} or to_matrix?: [12 or 16 numbers] (absolute placement: where it goes in space, not a move; not with translate/axis/angle/origin/matrix); matrix?: [12 or 16 numbers] (instead of translate/axis/angle/origin: a rigid move as a row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, its translation column (entries 4, 8 and 12) numbers or length expressions that are kept and followed like translate's; one that is a rotation only up to rounding is orthonormalised, a scale, shear or mirror is refused); tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); capture?: bool (default true; false keeps it pending until Capture Position); move_grounded?: bool (default false: a grounded occurrence refuses; true moves it and it stays grounded). Nested occurrence definitions remain shared. Replies {occurrence, transform, pending}; when joints hold it to something fixed and put it back, transform is where it is and the reply adds reverted: true and a warning naming the joint. keep_joints?: true changes the plain rigid joints holding it in place (same names and partners) so they hold it where a translation puts it, as joint.edit translate_world; a joint toward the fixed parts that is not plain rigid refuses the move, and parts it carries follow; one undo step (default false)"),
     CommandSpec::new("occurrence.drag", "Drag Occurrence", crate::checked!("occurrence.drag", drag::drag)).begins_edit()
         .icon("move")
         .contract(&DRAG_CONTRACT)
@@ -823,6 +823,16 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Placements of component `id` still named after it (`Old:2`) follow its rename to `new` (#1665); others keep their name.
+pub(super) fn rename_placements(d: &mut Document, id: u64, old: &str, new: &str) {
+    for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
+        let k = o.name.strip_prefix(old).and_then(|r| r.strip_prefix(':'));
+        if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+            o.name = format!("{new}:{k}");
+        }
+    }
+}
+
 /// `component.rename`: a new name for a component, or for the design itself when the component
 /// is the root.
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
@@ -843,13 +853,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         d.name = name.to_string();
     } else if let Some(c) = d.components.iter_mut().find(|c| c.id == id) {
         let old = std::mem::replace(&mut c.name, name.to_string());
-        // Placements still named after the component ("Old:2") follow it (#1665); others keep theirs.
-        for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
-            let k = o.name.strip_prefix(old.as_str()).and_then(|r| r.strip_prefix(':'));
-            if let Some(k) = k.filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
-                o.name = format!("{name}:{k}");
-            }
-        }
+        rename_placements(d, id, &old, name);
         // A sketch projecting a body of one of those placements keeps it.
         super::sketch_project::follow_placed_renames(d, &st, &placed, None);
     }
@@ -878,6 +882,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
         s.doc.links.iter().map(|(&c, l)| (c, l.inherited.iter().map(|p| p.material.clone()).collect())).collect();
+    // The timeline folders that hold something now: one the removal empties goes with it (#24529).
+    let held: std::collections::BTreeSet<u64> =
+        s.doc.timeline_groups.iter().filter(|g| !g.features.is_empty() || !g.joints.is_empty()).map(|g| g.id).collect();
     let removed = s.doc_mut().remove_component_tree(id).map_err(|e| match e {
         solidcraft_doc::DocError::Invalid(msg) => bad(cmd, msg),
         e => e.into(),
@@ -931,11 +938,39 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     super::component_link::prune_unused_linked_materials(d, &prune_candidates);
+    remove_emptied_folders(d, &held);
     let gone = removed.components;
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
     reply(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+}
+
+/// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
+/// features or joints before it) that now holds none and no folder, then each folder around one
+/// removed that is left empty by it. A folder that was empty before stays, as the user made it.
+fn remove_emptied_folders(d: &mut solidcraft_doc::Document, held: &std::collections::BTreeSet<u64>) {
+    let mut emptied: std::collections::BTreeSet<u64> = held.clone();
+    let mut gone: Vec<u64> = Vec::new();
+    loop {
+        let groups = &d.timeline_groups;
+        let empty: Vec<u64> = groups
+            .iter()
+            .filter(|g| emptied.contains(&g.id) && g.features.is_empty() && g.joints.is_empty())
+            .filter(|g| !groups.iter().any(|child| child.parent == Some(g.id)))
+            .map(|g| g.id)
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        // The folders these sat in may be left empty in turn.
+        emptied.extend(groups.iter().filter(|g| empty.contains(&g.id)).filter_map(|g| g.parent));
+        d.timeline_groups.retain(|g| !empty.contains(&g.id));
+        gone.extend(empty);
+    }
+    if !gone.is_empty() {
+        d.remove_configuration_folders(&gone);
+    }
 }
 
 /// The bodies of the component tree `root` that an Import feature outside it builds (#17578): an
@@ -1165,6 +1200,11 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
+    // What the source placement hides, the copy hides (#25107).
+    let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    let (before, hidden) = (s.placed_body_names(), s.visibility.hidden_bodies.clone());
+    s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 
@@ -1476,6 +1516,18 @@ fn place_occurrence(
         return Err(bad(cmd, "move transform exceeds supported numeric range"));
     }
     let capture = bool_(p, "capture").unwrap_or(true);
+    // `keep_joints` (#24112): the rigid joints holding the occurrence take the new relative pose
+    // before it moves, so the solve agrees with the move instead of putting it back.
+    let mut kept_joints = Vec::new();
+    if bool_(p, "keep_joints") == Some(true) {
+        if !capture {
+            return Err(bad(cmd, "keep_joints needs a captured move (capture: true)"));
+        }
+        if expressed.is_some() {
+            return Err(bad(cmd, "keep_joints moves by numbers: a move that follows parameter expressions would leave its joints behind"));
+        }
+        kept_joints = keep_joints(s, p, id, &next, cmd)?;
+    }
     if capture {
         s.clear_pending_move(id);
         let kept = expressed.is_some();
@@ -1489,9 +1541,13 @@ fn place_occurrence(
             prev_move = Some((prev, prev_base));
         }
         if !s.doc.assembly.joints.is_empty() {
-            let result = after_joints(s, p, id, next, cmd);
+            let mut result = after_joints(s, p, id, next, cmd);
             if result.reverted {
-                // The joints put it back: the move doesn't hold, so nothing follows it.
+                // The joints put it back: the move doesn't hold, so nothing follows it. The joints
+                // we shifted go back first, so the base is adjusted against where the part ends up.
+                if !kept_joints.is_empty() {
+                    super::joints::restore_joints(s, kept_joints);
+                }
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
                     if let Some((prev, prev_base)) = prev_move {
                         let now = x.transform;
@@ -1501,6 +1557,10 @@ fn place_occurrence(
                     if kept {
                         x.expressed_moves.pop();
                     }
+                }
+                // Where the part is once the joints are back.
+                if let Some(x) = s.doc.occurrences.iter().find(|x| x.id == id) {
+                    result.transform = x.transform;
                 }
             }
             repin_after_move(s, id);
@@ -1518,6 +1578,26 @@ fn place_occurrence(
         s.revision += 1;
     }
     reply(MoveResult { occurrence: id, transform: next, pending: !capture, reverted: false, warning: None, param_warnings: Vec::new() })
+}
+
+/// `occurrence.move`'s `keep_joints` (#24112): changes the rigid joints that hold occurrence `id`
+/// in place, so they hold it at `next`, and gives back what they were (for a move the joints put
+/// back). The move must be a translation: its world vector is the move's translation carried by
+/// the parent's frame. Nothing changes when a joint toward the fixed parts is not a plain rigid
+/// one; joints to parts the occurrence carries are left as they are.
+fn keep_joints(s: &mut Session, p: &Value, id: u64, next: &Mat, cmd: &str) -> Result<Vec<solidcraft_doc::joints::Joint>> {
+    // The joints encode where the part is in the document: the move is judged from there, whatever
+    // pending move or `base_transform` it was worked out from.
+    let cur = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).ok_or_else(|| bad(cmd, "occurrence"))?;
+    let turned = (0..3).any(|r| (0..3).any(|c| (next[r][c] - cur[r][c]).abs() > 1e-9));
+    if turned {
+        return Err(bad(cmd, "keep_joints moves by translation only: a turn would need the joints' angles changed too"));
+    }
+    let path = occurrence_path(s, p, id, cmd)?;
+    let placement = s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    let in_parent = Vec3::new(next[3][0] - cur[3][0], next[3][1] - cur[3][1], next[3][2] - cur[3][2]);
+    let world = solidcraft_doc::apply_vector(&placement.parent_world, in_parent);
+    super::joints::shift_joints_of(s, id, world, cmd)
 }
 
 /// A move's `base_transform`: a 4×4 matrix that is finite, affine and invertible, or what is
@@ -1959,7 +2039,17 @@ pub fn to_active_frame_geometry(s: &Session, kind: &mut FeatureKind) {
         return;
     }
     if let Some(inv) = solidcraft_doc::mat_inverse(&m) {
+        // A new box is square to its component: only its corner goes into the frame. The turn a
+        // box gets is for one that moves or is pasted into a turned component, which keeps its
+        // place in the world (`transform_geometry` on that path).
+        let box_turn = match kind {
+            FeatureKind::Box { turn, .. } => Some(*turn),
+            _ => None,
+        };
         kind.transform_geometry(&inv);
+        if let (Some(kept), FeatureKind::Box { turn, .. }) = (box_turn, kind) {
+            *turn = kept;
+        }
     }
 }
 

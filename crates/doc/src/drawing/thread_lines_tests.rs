@@ -1,5 +1,5 @@
 use super::*;
-use crate::thread_forms::{ThreadForm, ThreadHand};
+use crate::thread_forms::{ThreadHand, ThreadItem};
 use solidcore_record::Vec2;
 use solidcraft_geom::drawing_view::{NamedView, Scale, ViewFrame, basis_looking};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -447,14 +447,14 @@ fn seeded_lines_pair_onto_root_lines_only() {
 }
 
 /// A cosmetic thread's record as a view draws it: an M8 screw's root at the minor radius its
-/// modelled thread is cut to (4 - 5H/8, H = 1.25 √3 / 2), an M8 tapped hole's at the major radius,
-/// both crests at the face's own radius; a taper thread draws none.
+/// modelled thread is cut to (D1 / 2, D1 = 8 - 1.082532 x 1.25 by ISO 724's factor), an M8 tapped
+/// hole's at the major radius, both crests at the face's own radius; a taper thread draws none.
 #[test]
 fn a_cosmetic_thread_is_drawn_from_its_record() {
-    let info = |internal: bool, radius: f64, form: ThreadForm| ThreadInfo {
+    let info = |internal: bool, radius: f64, series: ThreadItem, designation: &str| ThreadInfo {
         feature: 1,
         body: "Body".into(),
-        designation: "M8".into(),
+        designation: designation.into(),
         major_diameter: 8.0,
         radius,
         pitch: 1.25,
@@ -463,21 +463,23 @@ fn a_cosmetic_thread_is_drawn_from_its_record() {
         axis: UnitVec3::new(Vec3::Z).unwrap(),
         start: 0.0,
         end: 10.0,
-        form,
+        series,
+        class: None,
         hand: ThreadHand::default(),
         starts: 1,
     };
-    let screw = Thread::of(&info(false, 4.0, ThreadForm::Metric)).unwrap();
-    let minor = 4.0 - 5.0 * (1.25 * 3f64.sqrt() / 2.0) / 8.0;
+    let screw = Thread::of(&info(false, 4.0, ThreadItem::IsoMetricCoarse, "M8")).unwrap();
+    // The groove's root: the profile's basic minor, d - 5H/4 exactly (ISO 724 prints 1.082532 P).
+    let minor = (8.0 - 5.0 * 3f64.sqrt() / 8.0 * 1.25) / 2.0;
     assert!((screw.root_radius - minor).abs() < 1e-12 && screw.crest_radius == 4.0 && !screw.internal, "{screw:?}");
     assert_eq!((screw.axis_point, screw.start, screw.end, screw.limits), (Vec3::new(1.0, 2.0, 3.0), 0.0, 10.0, [false, false]));
-    let tapped = Thread::of(&info(true, 3.4, ThreadForm::Metric)).unwrap();
+    let tapped = Thread::of(&info(true, 3.4, ThreadItem::IsoMetricCoarse, "M8")).unwrap();
     assert_eq!((tapped.root_radius, tapped.crest_radius, tapped.internal), (4.0, 3.4, true));
-    for form in [ThreadForm::Bspt, ThreadForm::Npt] {
-        assert_eq!(Thread::of(&info(false, 4.0, form)), None, "{form:?}");
+    for (series, designation) in [(ThreadItem::BsptR, "R 1/2"), (ThreadItem::Npt, "1/2-14 NPT")] {
+        assert_eq!(Thread::of(&info(false, 4.0, series, designation)), None, "{designation}");
     }
     // A record saved without its face's radius (0) can't be drawn.
-    assert_eq!(thread_lines(&NamedView::Front.basis(), &Thread::of(&info(true, 0.0, ThreadForm::Metric)).unwrap()), None);
+    assert_eq!(thread_lines(&NamedView::Front.basis(), &Thread::of(&info(true, 0.0, ThreadItem::IsoMetricCoarse, "M8")).unwrap()), None);
 }
 
 /// Where crests of two visibilities overlap (two faces' lines on one silhouette), the most seen

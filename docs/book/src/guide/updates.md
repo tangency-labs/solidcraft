@@ -87,6 +87,9 @@ SolidCraft compares the answer with its own version on your computer.
   again an hour later (or at the next start, whichever comes first).
 - GitHub's rate limit for anonymous requests (60 an hour per address) is respected: when GitHub
   says to wait, SolidCraft waits that long, Check now and the check at start included.
+- An administrator can set the hours between checks while SolidCraft stays open with the policy
+  `UpdateCheckInterval`, 1 to 168 ([Managed deployment](managed-deployment.md)). The check at
+  start stays. SolidCraft 0.54 or later.
 - Turning off **Check for updates automatically** stops the checks; only **Check now** asks.
 - Setting the environment variable `SOLIDCRAFT_UPDATE_CHECK=0` turns all checks off, for
   example on managed machines.
@@ -132,7 +135,7 @@ and SolidCraft picks the one matching how it was installed:
 | `.tar.gz` | anywhere else on Linux | `solidcraft-<version>-linux-<arch>.tar.gz` | Unpack over the old copy |
 | Windows installer | under Program Files, or in the folder the installer recorded (an install just for you is updated just for you, with no administrator) | `solidcraft-windows-<arch>.msi` | Run the installer |
 | Windows portable | `solidcraft-cli.exe` beside it | `solidcraft-windows-<arch>-portable.zip` | Unzip over the old copy |
-| Windows `.exe` | anywhere else on Windows | `SolidCraft-<version>-windows-x64.exe` | Replace the old `.exe` |
+| Windows `.exe` | anywhere else on Windows | `solidcraft-windows-<arch>-portable.zip` (its `solidcraft.exe`; `SolidCraft-<version>-windows-x64.exe` for releases without the zip) | Replace the old `.exe` with the zip's `solidcraft.exe` |
 | macOS | inside `SolidCraft.app` | `solidcraft-macos-universal.dmg` | Quit SolidCraft, then drag the new app to Applications |
 
 The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The

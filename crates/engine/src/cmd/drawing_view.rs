@@ -47,7 +47,6 @@ use serde_json::{Value, json};
 use solidcore_record::Plane;
 use solidcore_record::Vec2;
 use solidcraft_doc::config::RowKey;
-use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::balloon::Balloon;
 use solidcraft_doc::drawing::centre_line::CentreLine;
@@ -502,7 +501,8 @@ fn measurements(s: &Session, request: &SnapshotParams, basis: &Plane, scale: Sca
         return Err(bad(CMD, format!("decimals is 0 to {MAX_DECIMALS}")));
     }
     let units = request.units.as_deref().unwrap_or(s.doc.units.as_str());
-    if unit_scale(units).1 != units {
+    let length = units.trim() == units && solidcraft_doc::expr::unit_info(units).is_some_and(|(kind, _)| kind == solidcraft_doc::expr::Kind::Length);
+    if !length {
         return Err(bad(CMD, "units is mm, cm, m, in or ft"));
     }
     let length = |kind, reading: Measured, label: LabelKind| MeasurementResult {

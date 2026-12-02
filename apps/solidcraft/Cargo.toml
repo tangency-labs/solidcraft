@@ -14,6 +14,8 @@ default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats"]
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
 bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 raytrace-cpu = ["solidcraft-engine/raytrace-cpu"]
+# The probe kernel compiled in (SOLIDCRAFT_KERNEL=probe): for testing the kernel layer's seam only.
+kernel-probe = ["solidcraft-cli/kernel-probe"]
 # The profiler, compiled in so any build can say where its time goes (the Profile operations
 # preference, SOLIDCRAFT_PROFILE=1, diagnostics.profile); it records nothing until asked.
 profile = ["solidcraft-engine/profile"]
@@ -38,6 +40,9 @@ neg_cmp_op_on_partial_ord = "allow"
 print_stderr = "deny"
 
 [dependencies]
+# The CLI, linked in so every desktop package ships one copy of the engine: `solidcraft-cli`
+# starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
+solidcraft-cli = { path = "../solidcraft-cli" }
 solidcraft-viewport-gpu = { workspace = true }
 # Our own window runner, when asked for (`own_runner`).
 solidcraft-window-gpu = { workspace = true }
@@ -98,6 +103,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",
@@ -136,10 +142,6 @@ block2 = "0.6"
 libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
-# The CLI, linked in so the macOS, Linux and FreeBSD packages ship one copy of the engine:
-# `solidcraft-cli` starts this same executable with `--cli` (src/main.rs, packaging/*/package.*).
-# Windows keeps the real CLI: its CLI must start on a headless Server Core box.
-solidcraft-cli = { path = "../solidcraft-cli" }
 # A shutdown's SIGTERM closes the app cleanly (src/system_quit.rs), through a safe API (no unsafe);
 # its signal-hook-registry is already in the tree.
 signal-hook = { version = "0.4.5", default-features = false, features = ["iterator"] }

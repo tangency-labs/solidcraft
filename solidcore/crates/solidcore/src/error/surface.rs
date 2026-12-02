@@ -441,6 +441,12 @@ pub enum SurfaceFailure {
     /// The offset surface given has a base that is an offset surface whose own base is an
     /// offset surface: offsets nest one deep at most. [`ErrorKind::InvalidInput`].
     OffsetNestedTooDeep,
+    /// The planar maximum's UV rectangle has non-finite or reversed bounds.
+    /// [`ErrorKind::InvalidInput`].
+    PlanarMaximumDomainInvalid,
+    /// A corner distance in a planar maximum is not finite.
+    /// [`ErrorKind::InvalidInput`].
+    PlanarMaximumDistanceNotFinite,
     /// The solve operation asked for is not one the routine takes (a plane's fast drop
     /// takes minimize, normalize and intersect). [`ErrorKind::InvalidInput`].
     OperationNotTaken,
@@ -832,6 +838,8 @@ impl SurfaceFailure {
             | Self::InvalidValue(_)
             | Self::LineDirectionZero
             | Self::NormalsCancel
+            | Self::PlanarMaximumDomainInvalid
+            | Self::PlanarMaximumDistanceNotFinite
             | Self::RecordDoesNotRebuild => SM_ERR_INVALID_INPUT,
             Self::OffSurface(_) | Self::PointOffSurface => SM_ERR_NOT_WITHIN_TOLERANCE,
             Self::OutsideDomain(_) | Self::PointOutsideSweep => SM_ERR_OUTSIDE_OF_DOMAIN,
@@ -841,9 +849,10 @@ impl SurfaceFailure {
     }
 
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::InvalidInput`] for a check of the
-    /// caller's argument, surface, curve or file, otherwise the kind of the status it
-    /// replaced ([`ErrorKind::Failed`], [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`],
-    /// [`ErrorKind::OutsideDomain`], [`ErrorKind::NotWithinTolerance`]).
+    /// caller's argument, surface, curve or file, otherwise the kind the status it replaced
+    /// had ([`ErrorKind::Failed`], [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`],
+    /// [`ErrorKind::OutsideDomain`], [`ErrorKind::NotWithinTolerance`]), named per variant
+    /// so the kind never depends on the status recorded with it.
     /// [`SurfaceFailure::Defect`] is [`ErrorKind::StageFailed`], a defect. Each named
     /// cause has the class its doc names.
     #[must_use]
@@ -875,6 +884,7 @@ impl SurfaceFailure {
             | Self::GeneratorOnAxis
             | Self::InputNotGiven { .. }
             | Self::InvalidDerivativeSurface
+            | Self::InvalidValue(_)
             | Self::LeanNotFinite
             | Self::LineDirectionZero
             | Self::LineSearchNormUnsigned
@@ -887,6 +897,8 @@ impl SurfaceFailure {
             | Self::NodeNotSurfaceNode
             | Self::OffsetNestedTooDeep
             | Self::OperationNotTaken
+            | Self::PlanarMaximumDomainInvalid
+            | Self::PlanarMaximumDistanceNotFinite
             | Self::ParameterOutsideInterval { .. }
             | Self::RadiusNotPositive
             | Self::RecordDoesNotRebuild
@@ -921,6 +933,8 @@ impl SurfaceFailure {
             | Self::UnsupportedSurfaceKind
             | Self::UnsupportedTangencyType => ErrorKind::Unsupported,
             Self::AngleNotMeasured
+            | Self::AsItselfNetUnexpected
+            | Self::AsItselfWeightNotPositive
             | Self::BlendSurfaceNotMade
             | Self::CallFailed
             | Self::CentreHasNoParameters
@@ -928,14 +942,29 @@ impl SurfaceFailure {
             | Self::CurveCacheTreeNotBuilt
             | Self::CurveInversionFailed
             | Self::DegenerateParameterNotFound
+            | Self::DirectrixNotFound
             | Self::DistanceNotEnclosed
+            | Self::EllipseBoundsNotCertified
+            | Self::EllipsesNotOnOneExactPlane
             | Self::EvaluationFailed
+            | Self::EvaluationFailedBefore
+            | Self::ExtensionNotMadeInBracket
+            | Self::ExtensionSpanNotPositive
+            | Self::ExtensionSpansPastBound
+            | Self::ExtensionTowardFailed
+            | Self::Failed(_)
             | Self::FartherThanGuess { .. }
+            | Self::GeneratorCircleUndefined
             | Self::GeneratorNotMade
+            | Self::InvertedPointOffOffset
+            | Self::IsoCircleUndefined
             | Self::KnotsAndContinuitiesDisagree { .. }
             | Self::MergedRangeReversed { .. }
+            | Self::NetNotCertified
+            | Self::NoCommonEllipsePlane
             | Self::NoContinuousDomain
             | Self::NoControlPoints
+            | Self::NoNonsingularStepoff
             | Self::NoParameterDirection
             | Self::NoPolarConverter
             | Self::NoTangentTowardDirection
@@ -943,16 +972,25 @@ impl SurfaceFailure {
             | Self::NothingLifted
             | Self::NurbEvaluationFailed
             | Self::NurbNotMade
+            | Self::PlaneCanvasNotFinite
+            | Self::PlanesLineNearlySingular
             | Self::PointDoesNotDrop
+            | Self::PointNotOnGenerator
+            | Self::PointOnAxis
             | Self::RecursionPastBound { .. }
+            | Self::RevolutionArcOutOfRange
+            | Self::RevolutionAxisDegenerate
+            | Self::RotationSenseUndefined
             | Self::SingularBoundaryNotPole { .. }
             | Self::SolveCacheNotMade
             | Self::SurfaceCacheNotBuilt
-            | Self::SurfaceCacheTreeNotBuilt => ErrorKind::Failed,
+            | Self::SurfaceCacheTreeNotBuilt
+            | Self::VectorNotDropped => ErrorKind::Failed,
             Self::BoxOutsideBendHalfSpace { .. }
             | Self::BoxOutsideParamDomain
             | Self::BoxOutsideZeroPeriod { .. }
             | Self::DomainPastApex
+            | Self::OutsideDomain(_)
             | Self::ParameterOutsideGenerator
             | Self::PointOutsideGivenDomain { .. }
             | Self::PointOutsideSweep
@@ -977,8 +1015,9 @@ impl SurfaceFailure {
             | Self::TooFewUniqueKnots
             | Self::ZeroLengthTangent
             | Self::ZeroVolumeTangent { .. } => ErrorKind::Degenerate,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::NoRoughGuess => ErrorKind::NotFound,
-            _ => ErrorKind::of_status(self.comparison_status()),
+            Self::OffSurface(_) | Self::PointOffSurface => ErrorKind::NotWithinTolerance,
         }
     }
 }
@@ -1201,6 +1240,8 @@ impl core::fmt::Display for SurfaceFailure {
             }
             Self::NurbNotMade => f.write_str("the surface's NURB form could not be made"),
             Self::OffsetNestedTooDeep => f.write_str("the base of the offset surface's base is an offset surface"),
+            Self::PlanarMaximumDomainInvalid => f.write_str("invalid planar UV domain"),
+            Self::PlanarMaximumDistanceNotFinite => f.write_str("nonfinite planar distance"),
             Self::OperationNotTaken => {
                 f.write_str("the solve operation is not one the routine takes")
             }
@@ -1378,6 +1419,53 @@ mod tests {
     use super::*;
     use crate::error::EntityRef;
     use crate::SolidError;
+
+    /// The causes that took their class from their status have it whatever status they are
+    /// recorded with (#21871).
+    #[test]
+    fn surface_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_kind_of_cause(&[
+            (SurfaceFailure::AsItselfNetUnexpected, ErrorKind::Failed),
+            (SurfaceFailure::AsItselfWeightNotPositive, ErrorKind::Failed),
+            (SurfaceFailure::DirectrixNotFound, ErrorKind::Failed),
+            (SurfaceFailure::EllipseBoundsNotCertified, ErrorKind::Failed),
+            (
+                SurfaceFailure::EllipsesNotOnOneExactPlane,
+                ErrorKind::Failed,
+            ),
+            (SurfaceFailure::EvaluationFailedBefore, ErrorKind::Failed),
+            (SurfaceFailure::ExtensionNotMadeInBracket, ErrorKind::Failed),
+            (SurfaceFailure::ExtensionSpanNotPositive, ErrorKind::Failed),
+            (SurfaceFailure::ExtensionSpansPastBound, ErrorKind::Failed),
+            (SurfaceFailure::ExtensionTowardFailed, ErrorKind::Failed),
+            (SurfaceFailure::Failed("x"), ErrorKind::Failed),
+            (SurfaceFailure::GeneratorCircleUndefined, ErrorKind::Failed),
+            (SurfaceFailure::InvalidValue("x"), ErrorKind::InvalidInput),
+            (SurfaceFailure::InvertedPointOffOffset, ErrorKind::Failed),
+            (SurfaceFailure::IsoCircleUndefined, ErrorKind::Failed),
+            (SurfaceFailure::Missing("x"), ErrorKind::Missing),
+            (SurfaceFailure::NetNotCertified, ErrorKind::Failed),
+            (SurfaceFailure::NoCommonEllipsePlane, ErrorKind::Failed),
+            (SurfaceFailure::NoNonsingularStepoff, ErrorKind::Failed),
+            (
+                SurfaceFailure::OffSurface("x"),
+                ErrorKind::NotWithinTolerance,
+            ),
+            (SurfaceFailure::OutsideDomain("x"), ErrorKind::OutsideDomain),
+            (SurfaceFailure::PlaneCanvasNotFinite, ErrorKind::Failed),
+            (SurfaceFailure::PlanesLineNearlySingular, ErrorKind::Failed),
+            (SurfaceFailure::PointNotOnGenerator, ErrorKind::Failed),
+            (
+                SurfaceFailure::PointOffSurface,
+                ErrorKind::NotWithinTolerance,
+            ),
+            (SurfaceFailure::PointOnAxis, ErrorKind::Failed),
+            (SurfaceFailure::RevolutionArcOutOfRange, ErrorKind::Failed),
+            (SurfaceFailure::RevolutionAxisDegenerate, ErrorKind::Failed),
+            (SurfaceFailure::RotationSenseUndefined, ErrorKind::Failed),
+            (SurfaceFailure::VectorNotDropped, ErrorKind::Failed),
+        ]);
+    }
 
     #[test]
     fn surface_failures_keep_the_status_and_kind_of_the_upstream_they_replace() {
