@@ -2057,8 +2057,9 @@ fn measure_rows(
         // Each item's diameter only: a row's own figures follow.
         for (i, it) in r["items"].as_array().into_iter().flatten().enumerate() {
             let label = tr!("measure.item", number = &(i + 1).to_string());
-            let size = crate::quick_measure::item_lines_with_units(app, it, *dual).into_iter().next().unwrap_or_default();
-            ui_kit::text(ui, &format!("{label}  {size}"), ui_kit::Text::Report(&format!("measure_item_{i}_0"), false));
+            let mut size = crate::quick_measure::item_parts_with_units(app, it, *dual).into_iter().next().unwrap_or_default();
+            size.insert(0, (format!("{label}  "), false));
+            measure_parts_report(ui, &size, &format!("measure_item_{i}_0"));
         }
         measure_spacing_rows(app, ui, sp, *dual);
         return;
@@ -2068,16 +2069,14 @@ fn measure_rows(
     let mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure_parts(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
-        for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate() {
+        for (k, mut line) in crate::quick_measure::item_parts_with_units(app, item, *dual).into_iter().enumerate() {
             // Item descriptions include coordinate triples: keep the complete line wrapping
             // above the comparable results, without widening their value/action columns.
-            let text = if k == 0 {
+            if k == 0 {
                 let item = tr!("measure.item", number = &(i + 1).to_string());
-                format!("{item}  {line}")
-            } else {
-                line
-            };
-            ui_kit::text(ui, &text, ui_kit::Text::Report(&format!("measure_item_{i}_{k}"), false));
+                line.insert(0, (format!("{item}  "), false));
+            }
+            measure_parts_report(ui, &line, &format!("measure_item_{i}_{k}"));
         }
     }
     let distance = shown_distance(r, *show);
@@ -2195,6 +2194,18 @@ fn measure_value_text((primary, secondary): &(String, Option<String>)) -> String
     match secondary {
         Some(secondary) => format!("{primary} {secondary}"),
         None => primary.clone(),
+    }
+}
+
+/// A Measure item line: with Dual units its second units in the weaker ink, as in
+/// [`measure_value_report`]; otherwise the plain report line it always was.
+fn measure_parts_report(ui: &mut egui::Ui, parts: &[(String, bool)], report: &str) -> egui::Response {
+    if parts.iter().any(|(_, weak)| *weak) {
+        let parts: Vec<(&str, bool)> = parts.iter().map(|(text, weak)| (text.as_str(), *weak)).collect();
+        ui_kit::report_parts(ui, &parts, report)
+    } else {
+        let text: String = parts.iter().map(|(text, _)| text.as_str()).collect();
+        ui_kit::text(ui, &text, ui_kit::Text::Report(report, false))
     }
 }
 

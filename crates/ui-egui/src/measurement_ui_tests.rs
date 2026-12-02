@@ -726,6 +726,27 @@ fn dual_measure_panel_paints_the_second_unit_weaker() {
     }
 }
 
+/// #23600: an item's own line ("Item 2  At 3.00 mm [0.1181 in], …") sets each second unit apart
+/// as the distance does, while its text stays the one line it always was.
+#[test]
+fn dual_measure_item_lines_paint_the_second_unit_weaker() {
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.app.preferences.length_decimals = 2;
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let t = solidcraft_theme::Tokens::get();
+    let lines = two_part_lines(&mut h, "3.00 mm [0.1181 in], 4.00 mm [0.1575 in], 12.00 mm [0.4724 in]");
+    assert_eq!(lines.len(), 1, "the second item's line is painted in parts");
+    let job = &lines[0].1;
+    for primary in ["3.00 mm", "4.00 mm", "12.00 mm"] {
+        assert_eq!(colour_of(job, primary), t.form_ink, "{primary}: {:?}", job.text);
+    }
+    for secondary in ["[0.1181 in]", "[0.1575 in]", "[0.4724 in]"] {
+        assert_eq!(colour_of(job, secondary), t.form_dim, "{secondary}: {:?}", job.text);
+    }
+    assert_ne!(t.form_ink, t.form_dim);
+}
+
 /// #23600: the canvas labels set the second unit apart too: the distance and each axis
 /// offset in the label ink, their second unit in the weaker ink.
 #[test]

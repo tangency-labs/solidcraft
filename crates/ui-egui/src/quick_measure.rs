@@ -166,54 +166,85 @@ pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
 
 /// Measure can add a second unit to each dimensional item value.
 pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> Vec<String> {
-    let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_measure(app, x, 1, dual)).unwrap_or_default();
+    item_parts_with_units(app, it, dual).into_iter().map(|line| line.into_iter().map(|(text, _)| text).collect()).collect()
+}
+
+/// One line in runs, each flagged when it is a second unit (" [1.9685 in]"), which the Measure
+/// panel draws weaker (#23600); joined, the runs are the line [`item_lines_with_units`] gives.
+pub(crate) type MeasureParts = Vec<(String, bool)>;
+
+/// A line being built from plain text and measured values.
+#[derive(Default)]
+struct Parts(MeasureParts);
+
+impl Parts {
+    fn text(mut self, text: impl AsRef<str>) -> Self {
+        match self.0.last_mut() {
+            Some((last, false)) => last.push_str(text.as_ref()),
+            _ => self.0.push((text.as_ref().to_owned(), false)),
+        }
+        self
+    }
+
+    fn value(self, (primary, secondary): (String, Option<String>)) -> Self {
+        let mut line = self.text(primary);
+        if let Some(secondary) = secondary {
+            line.0.push((format!(" {secondary}"), true));
+        }
+        line
+    }
+}
+
+/// [`item_lines_with_units`] with each second unit as its own run.
+pub(crate) fn item_parts_with_units(app: &SolveApp, it: &Value, dual: bool) -> Vec<MeasureParts> {
+    let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_measure_parts(app, x, 1, dual)).unwrap_or_default();
     let component = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
-    let mut lines: Vec<String> = Vec::new();
+    let labelled = |label: &str, value: &Value| Parts::default().text(format!("{label}  ")).value(mm(value)).0;
+    let triple = |label: &str, p: &Value| {
+        Parts::default().text(format!("{label}  ")).value(mm(&p[0])).text(", ").value(mm(&p[1])).text(", ").value(mm(&p[2])).0
+    };
+    let mut lines: Vec<MeasureParts> = Vec::new();
     if it.get("diameter").is_some() {
-        lines.push(format!("Ø  {}", mm(&it["diameter"])));
-        lines.push(format!("R  {}", mm(&it["radius"])));
+        lines.push(labelled("Ø", &it["diameter"]));
+        lines.push(labelled("R", &it["radius"]));
         if it.get("circumference").is_some() {
-            lines.push(format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])));
+            lines.push(labelled(tr!("Circumference"), &it["circumference"]));
         } else if let Some(a) = it["angle_deg"].as_f64() {
-            lines.push(format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])));
-            lines.push(format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")));
+            lines.push(labelled(tr!("Arc length"), &it["arc_length"]));
+            lines.push(Parts::default().text(format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle"))).0);
         }
     }
     if let Some(sl) = it.get("slot") {
-        lines.push(format!("{}  {}", tr!("Slot width"), mm(&sl["width"])));
-        lines.push(format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])));
-        lines.push(format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])));
+        lines.push(labelled(tr!("Slot width"), &sl["width"]));
+        lines.push(labelled(tr!("Centre to centre"), &sl["center_distance"]));
+        lines.push(labelled(tr!("Overall length"), &sl["overall_length"]));
     }
     let round = it.get("diameter").is_some();
     match it["type"].as_str() {
-        Some("edge" | "sketch_curve") if !round => lines.push(format!("{}  {}", tr!("Length"), mm(&it["length_mm"]))),
+        Some("edge" | "sketch_curve") if !round => lines.push(labelled(tr!("Length"), &it["length_mm"])),
         Some("face" | "profile") => {
-            lines.push(format!("{}  {}", tr_by_id("Area"), crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual)));
+            let area = crate::prefs::show_measure_parts(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual);
+            lines.push(Parts::default().text(format!("{}  ", tr_by_id("Area"))).value(area).0);
             for (id, key) in [
                 ("measure.perimeter", "perimeter_mm"),
                 ("measure.perimeter_outer", "outer_perimeter_mm"),
                 ("measure.perimeter_inner", "inner_perimeter_mm"),
             ] {
                 if it.get(key).is_some() {
-                    lines.push(format!("{}  {}", tr_by_id(id), mm(&it[key])));
+                    lines.push(labelled(tr_by_id(id), &it[key]));
                 }
             }
         }
-        Some("vertex" | "sketch_point" | "point") => {
-            let p = &it["position"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
-        }
+        Some("vertex" | "sketch_point" | "point") => lines.push(triple(tr!("measure.at"), &it["position"])),
         Some("plane") => {
-            let p = &it["point"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push(triple(tr!("measure.at"), &it["point"]));
             let n = &it["normal"];
-            lines.push(format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2])));
+            lines.push(Parts::default().text(format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2]))).0);
         }
         Some("axis") => {
-            let p = &it["origin"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push(triple(tr!("measure.at"), &it["origin"]));
             let d = &it["direction"];
-            lines.push(format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])));
+            lines.push(Parts::default().text(format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2]))).0);
         }
         _ => {}
     }

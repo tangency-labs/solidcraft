@@ -1014,11 +1014,18 @@ pub fn text(ui: &mut Ui, text: &str, style: Text<'_>) -> Response {
 /// A `Text::Report(key, false)` line followed by a weaker aside in the hint ink (Measure's
 /// second unit, #23600): one wrapping label, so the line still reads as one text.
 pub fn report_with_aside(ui: &mut Ui, text: &str, aside: &str, key: &str) -> Response {
+    report_parts(ui, &[(text, false), (&format!(" {aside}"), true)], key)
+}
+
+/// A `Text::Report(key, false)` line in runs: each in the report ink, or in the weaker hint ink
+/// when its flag is set (each second unit of a Measure item line, #23600). One wrapping label.
+pub fn report_parts(ui: &mut Ui, parts: &[(&str, bool)], key: &str) -> Response {
     let t = Tokens::get();
     let font = egui::FontId::proportional(t.font_label);
     let mut job = egui::text::LayoutJob::default();
-    job.append(text, 0.0, egui::TextFormat::simple(font.clone(), t.form_ink));
-    job.append(&format!(" {aside}"), 0.0, egui::TextFormat::simple(font, t.form_dim));
+    for (part, weak) in parts {
+        job.append(part, 0.0, egui::TextFormat::simple(font.clone(), if *weak { t.form_dim } else { t.form_ink }));
+    }
     let response = ui.add(egui::Label::new(job).wrap());
     let id = format!("dialog:report:{key}");
     solidcraft_ui_registry::publish_rect(&id, response.rect);
