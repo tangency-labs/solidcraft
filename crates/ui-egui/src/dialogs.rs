@@ -349,10 +349,15 @@ crate::dialog_descriptor::dialog_descriptors! {
                 angle: String,
             },
             /// Loft through profiles of different sketches, in pick order; `rail_fit` how its guide
-            /// rails reshape the sections (an index into the sweep dialog's rail fits).
+            /// rails reshape the sections (an index into the sweep dialog's rail fits);
+            /// `rail_type` what its rail rows pick (an index into the loft's rail types): guide
+            /// rails, or the centerline the loft follows; `tip` how it closes at a sketch point among
+            /// its profiles (0 pointed, 1 tangent: a dome).
             Loft {
                 operation: usize,
                 rail_fit: usize,
+                rail_type: usize,
+                tip: usize,
             },
             /// Sweep a profile along a path of sketch curves.
             Sweep {
@@ -409,13 +414,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The last automatic size; a different value is a manual override. Keep automatic
                 /// features automatic when applying, even though their resolved size is visible.
                 suggested: Option<String>,
-                /// The last size filled in for a cylinder past the coarse table (`M150x4`). It is
-                /// kept out of `suggested`, which tells command construction to leave the size out;
-                /// like `suggested`, a different designation is a manual override.
-                filled: Option<String>,
                 /// The picks used for the suggestion, so an unchanged dialog does no geometry work.
                 of: Vec<Sel>,
                 options: crate::dialogs_thread::Options,
+                /// The side of the face picked (a shaft's or a hole's): the Class row offers its
+                /// classes, and a hole lists the sizes a hole takes.
+                side: crate::dialogs_thread::Side,
             },
             /// A rib (one wall along open curves) or a web (a wall per curve).
             Rib {
@@ -595,6 +599,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// The Custom View Navigator panel (`view_gizmo`): the app's navigator, not the design.
             ViewNavigator(crate::view_gizmo::Form),
             UrdfExport(crate::dialogs_urdf::UrdfExport),
+            Package(crate::dialogs_package::Package),
             ViewDxf {
                 dashed: bool,
                 tolerance: f64,
@@ -684,7 +689,11 @@ pub struct HoleOpts {
     pub tip_angle: String,
     /// Tap type: tapped (a cosmetic thread) instead of simple.
     pub tapped: bool,
+    /// The tapped thread's designation, as the thread service reads it (the command's `thread`).
     pub thread: String,
+    /// The tapped thread's series in the Series row: the designation's, and the one chosen last
+    /// while a designation is being typed.
+    pub thread_series: solidcraft_engine::doc::thread_forms::ThreadItem,
     /// Tap type: a clearance hole for a bolt (the command's `clearance` and `fit`, ISO 273).
     pub clearance: bool,
     /// The bolt size a clearance hole is for, as `clearance` takes it (`M4`).
@@ -702,6 +711,10 @@ pub struct HoleOpts {
     pub head_filled: Option<(usize, String)>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<crate::dialogs_thread::HoleThreadDraft>,
+    /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
+    /// which make its designation; none for another series. Boxed, so that the Hole dialog's
+    /// [`Kind`] variant stays near its other variants' size.
+    pub custom_rows: Option<Box<crate::dialogs_thread::CustomRows>>,
     /// The Single hole's reference edge distances (`hole_refs`, #37).
     pub refs: Box<crate::hole_refs::Refs>,
     /// Use the full useful cylindrical wall, independently of the drill extents.
@@ -713,12 +726,27 @@ pub struct HoleOpts {
     pub modeled: bool,
     /// A modelled tapped thread's inner end, towards the bottom: square or a fade.
     pub ease_out: crate::dialogs_thread::Ease,
-    /// A tapped hole's drill when it is not the tap maker's for the size (the command's
-    /// `diameter`); none: the tap maker's.
+    /// A tapped hole's drill when it is not the thread service's for the size (the command's
+    /// `diameter`); none: the service's.
     pub drill: Option<String>,
+    /// The tapped thread's tolerance class (the command's `thread_class`), from its Class row: one
+    /// of the internal classes the thread service gives the size.
+    pub thread_class: Option<String>,
     /// Counterbore: the thickness of each 3D-printing bridge layer below its floor; empty for none.
     pub bridge: String,
+    /// The seat on the far side, where the hole comes out (#17908): an index into
+    /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink). Sent with Through All or To Object.
+    pub far: usize,
+    /// The far seat's diameter.
+    pub far_diameter: String,
+    /// The far counterbore's depth.
+    pub far_depth: String,
+    /// The far countersink's angle.
+    pub far_angle: String,
 }
+
+/// The Hole window's choices for the seat on the far side (#17908).
+pub(crate) const FAR_SEAT_LABELS: [&str; 3] = ["None", "Counterbore", "Countersink"];
 
 impl Default for HoleOpts {
     fn default() -> Self {
@@ -729,6 +757,7 @@ impl Default for HoleOpts {
             tip_angle: "118 deg".into(),
             tapped: false,
             thread: "M5".into(),
+            thread_series: solidcraft_engine::doc::thread_forms::default_series(),
             clearance: false,
             clearance_size: "M4".into(),
             clearance_fit: crate::dialogs_hole::NORMAL_FIT,
@@ -736,6 +765,7 @@ impl Default for HoleOpts {
             head: 0,
             head_filled: None,
             custom_thread: None,
+            custom_rows: None,
             refs: Default::default(),
             thread_full_depth: true,
             thread_depth: "10 mm".into(),
@@ -743,7 +773,12 @@ impl Default for HoleOpts {
             modeled: false,
             ease_out: crate::dialogs_thread::Ease::default(),
             drill: None,
+            thread_class: None,
             bridge: String::new(),
+            far: 0,
+            far_diameter: "10 mm".into(),
+            far_depth: "3 mm".into(),
+            far_angle: "90 deg".into(),
         }
     }
 }
@@ -826,6 +861,9 @@ pub struct Dialog {
     /// open, as an edited feature's sketch does, so its profiles can be picked even when an
     /// earlier feature uses the sketch and hides it. Apply keeps it for the next feature.
     pub(crate) started_from_sketch: Option<u64>,
+    /// Sketch used by the last Invert Profiles action, even when it left no profiles selected.
+    /// Dialog-only state: never passed as a feature/command parameter.
+    profile_invert_sketch: Option<u64>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
@@ -998,11 +1036,13 @@ fn computes_on_ok(d: &Dialog) -> bool {
 
 /// Desktop feature dialogs evaluate the entire command and its dependent suffix once; so does
 /// any feature edit, with a live preview or without. Results wait until a later frame before
-/// adoption, keeping the computing state visible.
+/// adoption, keeping the computing state visible. Convert Mesh and Reduce Mesh have no preview
+/// but take seconds on a large mesh: computed on the window thread, the window froze until they
+/// were done; beside it, the window goes on and Cancel stops them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
-    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. }) && d.editing.is_none() {
+    if !computes_on_ok(d) && !matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. }) && d.editing.is_none() {
         return None;
     }
     let computation = DialogComputation::new(app, d).ok()?;
@@ -1170,6 +1210,7 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
+            profile_invert_sketch: None,
             auto: None,
             new_sketch: false,
             drag_undo: Default::default(),
@@ -1236,19 +1277,21 @@ impl Dialog {
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
             "sketch.intersect" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchIntersect { bodies, projection_link: true, construction: s.project_construction },
-                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true)],
+                    Kind::SketchIntersect { bodies, projection_link: true, construction },
+                    vec![SelInput::new("ui.sketch_intersect_geometry", if bodies { BODIES } else { INTERSECT_GEOMETRY }, true).other_sketches()],
                 )
             }
             "sketch.project" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
+                let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchProject { bodies, projection_link: true, construction: s.project_construction },
+                    Kind::SketchProject { bodies, projection_link: true, construction },
                     vec![if bodies {
-                        SelInput::new("ui.sketch_project_geometry", BODIES, true)
+                        SelInput::new("ui.sketch_project_geometry", BODIES, true).other_sketches()
                     } else {
-                        SelInput::new("ui.sketch_project_geometry", PROJECT_GEOMETRY, true).chains()
+                        SelInput::new("ui.sketch_project_geometry", PROJECT_GEOMETRY, true).chains().other_sketches()
                     }],
                 )
             }
@@ -1379,9 +1422,9 @@ impl Dialog {
                     designation: String::new(),
                     length: String::new(),
                     suggested: None,
-                    filled: None,
                     of: Vec::new(),
                     options: Default::default(),
+                    side: Default::default(),
                 },
                 crate::dialogs_thread::inputs(),
             ),
@@ -1434,7 +1477,7 @@ impl Dialog {
                 Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() },
                 vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
             ),
-            "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0 }, {
+            "solid.loft" => Dialog::new(Kind::Loft { operation: usize::from(has_bodies), rail_fit: 0, rail_type: 0, tip: 0 }, {
                 let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
                 vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
             }),
@@ -1565,9 +1608,11 @@ impl Dialog {
         };
         recall(app, &mut d);
         crate::op_auto::start_new_body(app, &mut d);
-        // Patterns of features picked in the timeline: the objects are features.
+        // Patterns of features picked in the timeline: the objects are features. Construction
+        // planes, axes and points stand for their geometry (e.g. a mirror plane or pattern axis),
+        // not features to repeat (#25338).
         if is_pattern(&d.kind)
-            && s.selection.iter().any(|x| matches!(x, Sel::Feature { .. }))
+            && s.selection.iter().any(|x| matches!(x, Sel::Feature { id } if s.doc.feature(*id).is_some_and(|f| !f.kind.is_construction())))
             && let Some(inp) = d.inputs.first_mut()
         {
             inp.accept = selection::FEATURES;
@@ -1605,6 +1650,16 @@ impl Dialog {
             if !matches!(d.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. }) && is_wire_point(s, sel) {
                 continue;
             }
+            // Construction features picked in History or Browser Features stand for their plane,
+            // axis or point in every tool except ChatContext (#25338): e.g. Mirror takes a
+            // pre-selected construction plane as the mirror plane, never as a feature to mirror.
+            let as_construction = (!matches!(d.kind, Kind::ChatContext))
+                .then(|| match sel {
+                    Sel::Feature { id } => crate::timeline::viewport_sel_of_feature(&s.doc, *id),
+                    _ => None,
+                })
+                .flatten();
+            let sel = as_construction.as_ref().unwrap_or(sel);
             // A sketch line drawn over a body edge is what a click there picks; a command that
             // takes edges and no sketch curves takes it as that edge (#8927).
             let as_edge = (!d.inputs.iter().any(|i| fits(i.accept, sel)) && d.inputs.iter().any(|i| i.accept & EDGES != 0))
@@ -1792,19 +1847,21 @@ impl Dialog {
     /// Resolve a newly selected face without replacing an authored size or changing the
     /// document. Clearing the face also clears a suggestion that no longer applies.
     fn sync_thread(&mut self, s: &Session) {
-        let Kind::Thread { designation, suggested, filled, of, options, .. } = &mut self.kind else { return };
-        let automatic = suggested.as_deref() == Some(designation.as_str()) || filled.as_deref() == Some(designation.as_str());
+        let Kind::Thread { designation, suggested, of, options, side, .. } = &mut self.kind else { return };
+        let picks = self.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+        // The side of the face picked, for the Class row, an authored size or not: worked out
+        // again only when the picks change.
+        side.sync(s, picks);
+        let automatic = suggested.as_deref() == Some(designation.as_str());
         if !designation.trim().is_empty() && !automatic {
             return;
         }
-        let picks = self.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
         if picks == of.as_slice() {
             return;
         }
         *of = picks.to_vec();
         *suggested = crate::dialogs_thread::suggested(s, picks, options);
-        *filled = if suggested.is_some() { None } else { crate::dialogs_thread::large_size(s, picks, options) };
-        *designation = suggested.clone().or_else(|| filled.clone()).unwrap_or_default();
+        *designation = suggested.clone().unwrap_or_default();
     }
 
     pub fn rename(feature: u64, name: &str) -> Dialog {
@@ -2376,10 +2433,15 @@ impl Dialog {
             .sketch(id)
             .map(|ss| drawn_profiles(ss).into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
             .unwrap_or_default();
-        let Some(input) = self.inputs.first_mut() else { return false };
         if profiles.is_empty() {
             return false;
         }
+        // Selecting a sketch from Browser or History also changes the context for Invert,
+        // even if the user then clears every profile from this input (#18704).
+        if matches!(self.kind, Kind::Extrude { .. }) {
+            self.profile_invert_sketch = Some(id);
+        }
+        let Some(input) = self.inputs.first_mut() else { return false };
         input.items = profiles;
         self.drag_undo.picked();
         if !input.multi {
@@ -2405,6 +2467,27 @@ impl Dialog {
         }
         self.error = Some(SKETCH_NOT_OBJECT.to_string());
         true
+    }
+
+    /// Esc on a dialog that has accumulated places (Move/Copy's point to point "To", a surface's
+    /// "Keep" points): the first press empties those lists and keeps the dialog open, so the
+    /// places just picked are cancellable without losing the dialog (#24375); the next press
+    /// closes it like any other. Only multi inputs that take several places (`places()`) count:
+    /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
+    /// True when it emptied something, which is how the two callers above let the press stop here.
+    pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        let mut cleared = false;
+        for input in &mut self.inputs {
+            if input.multi && input.places && !input.items.is_empty() {
+                input.items.clear();
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.list_hover = None;
+            self.pick_refused = Some("dialog.places_cleared");
+        }
+        cleared
     }
 
     /// A pick in the viewport (already accepted by the active input).
@@ -2442,6 +2525,14 @@ impl Dialog {
         }
         if !crate::dialogs_assembly::alignment_accepts(s, self, &sel) || self.take_extrude_target(s, &sel) {
             return;
+        }
+        // A deliberate profile pick changes the sketch Invert operates on, even when this
+        // same pick toggles the last profile off. A cleared input cannot identify that sketch.
+        if self.active == 0
+            && matches!(self.kind, Kind::Extrude { .. })
+            && let Sel::Profile { sketch, .. } = &sel
+        {
+            self.profile_invert_sketch = Some(*sketch);
         }
         // A new placement plane replaces the saved direction; the Direction field can override it afterward.
         if self.active == 0 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }) && matches!(sel, Sel::Plane { .. }) {
@@ -3040,6 +3131,61 @@ fn retain_profile_sketch(kind: &Kind, input: &mut SelInput, sel: &Sel) {
     {
         input.items.retain(|x| !matches!(x, Sel::Profile { sketch: other, .. } if other != sketch));
     }
+}
+
+/// The sketch whose drawn profiles Extrude's Invert Selection works on: prefer a newly
+/// picked profile, then the last inverted sketch (which survives clearing every profile),
+/// then an active sketch or the most recent sketch (#18704).
+fn invert_profile_sketch(d: &Dialog, s: &Session) -> Option<u64> {
+    if !matches!(d.kind, Kind::Extrude { .. }) || !d.inputs.first().is_some_and(|i| i.accept & PROFILES != 0) {
+        return None;
+    }
+    d.inputs
+        .first()?
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Sel::Profile { sketch, .. } => Some(*sketch),
+            _ => None,
+        })
+        .or(d.profile_invert_sketch)
+        .or(s.active_sketch)
+        .or_else(|| s.doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id))
+}
+
+/// Swap picked and unpicked drawn profiles of one sketch, including when no profile is picked.
+/// Other input items (for example picked faces) are preserved. The sketch's existing hole and
+/// projection rules are shared with the Browser's "pick sketch" action (#18704).
+fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
+    let Some(sketch) = invert_profile_sketch(d, s) else { return false };
+    let state = crate::open_meshing::session_world(s);
+    let Some(solved) = state.sketch(sketch) else { return false };
+    let candidates = drawn_profiles(solved);
+    if candidates.is_empty() {
+        return false;
+    }
+    let Some(input) = d.inputs.first_mut() else { return false };
+    let selected: Vec<usize> = input
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Sel::Profile { sketch: id, index } if *id == sketch => Some(*index),
+            _ => None,
+        })
+        .collect();
+    input.items.retain(|item| !matches!(item, Sel::Profile { sketch: id, .. } if *id == sketch));
+    input.items.extend(candidates.into_iter().filter(|index| !selected.contains(index)).map(|index| Sel::Profile { sketch, index }));
+    d.profile_invert_sketch = Some(sketch);
+    d.profile_selection_changed = true;
+    d.active = 0;
+    d.awaiting_pick = true;
+    d.pick_refused = None;
+    d.error = None;
+    if let Kind::Extrude { smart, .. } = &mut d.kind {
+        smart.profiles_chosen = true;
+    }
+    d.sync_thread(s);
+    true
 }
 
 /// The profiles of a sketch that aren't the island inside another profile's hole: a circle in a
@@ -3776,6 +3922,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Surface(k) => k.title(),
         Kind::SaveMesh(_) => "SAVE AS MESH",
         Kind::UrdfExport(_) => "Export URDF",
+        Kind::Package(_) => "cmd.file.package",
         Kind::ViewDxf { .. } => "Export Current View as DXF",
         Kind::ViewNavigator(_) => "CUSTOM VIEW NAVIGATOR",
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::title(p),
@@ -4434,6 +4581,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     }
     let t = Tokens::get();
     let mut clear: Option<usize> = None;
+    let mut invert = false;
     let mut activate: Option<usize> = None;
     let mut remove = None;
     // Only one field may look active at a time (#10066): while any control in this dialog
@@ -4452,6 +4600,19 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             .and_then(|key| d.extra.get(key))
             .or(alignment.as_ref())
             .filter(|_| inp.items.is_empty() && !(i == 1 && unresolved_axis));
+        // Keep the full control column for the profile picker. A narrow chip
+        // places its centre under the clear/list actions. Draw Invert just
+        // before the picker so Tab from Profiles still reaches Name directly.
+        if i == 0 && invert_profile_sketch(d, s).is_some() {
+            form_row(ui, "", |ui| {
+                let response = crate::ui_kit::button(ui, tr!("dialog.invert_profiles"), crate::ui_kit::Button::Small);
+                crate::scenario::publish_target("dialog:invert_profiles", response.rect);
+                if response.clicked() {
+                    invert = true;
+                    surrender_keyboard_focus(ui);
+                }
+            });
+        }
         form_row(ui, inp.label, |ui| {
             ui.horizontal(|ui| {
                 let active = i == d.active && !keyboard_focus;
@@ -4621,6 +4782,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         d.awaiting_pick = true;
         d.pick_refused = None;
     }
+    if invert {
+        invert_extrude_profiles(d, s);
+    }
     if let Some(i) = clear {
         clear_input(d, i);
     }
@@ -4648,6 +4812,15 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     d.awaiting_pick = true;
     d.pick_refused = None;
 }
+
+/// The distance types a rectangular pattern direction offers, in the order of
+/// [`PatternDistance`]'s words: the solid and the sketch Rectangular Pattern windows show the same.
+pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
+    (PatternDistance::CountSpacing, "ui.pattern_count_spacing"),
+    (PatternDistance::CountExtent, "ui.pattern_count_extent"),
+    (PatternDistance::SpacingExtent, "ui.pattern_spacing_extent"),
+    (PatternDistance::CountList, "ui.pattern_count_list"),
+];
 
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
@@ -4853,7 +5026,8 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
             let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
                 let names = crate::refused_part::operands(app, &c, &d.items());
-                crate::refused_part::needs_repair_among(&app.session.model, names.iter().map(String::as_str))
+                let world = crate::open_meshing::session_world(&app.session);
+                crate::refused_part::needs_repair_among(&app.session.model, &world, names.iter().map(String::as_str))
             });
             let mut apply_fit: Option<String> = None;
             let mut run_repair: Option<String> = None;
@@ -5554,6 +5728,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::ConfirmDelete { .. } => ("Delete", "Cancel"),
         Kind::SaveMesh(k) => (crate::dialogs_save_mesh::button(k), "Cancel"),
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
+        Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
         _ => ("OK", "Cancel"),
     }
@@ -5920,8 +6095,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let enter_applies = enter_applies(&d);
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
+    // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
+    let moved_on = enter_free
+        && nothing_focused
+        && !(enter || canvas_enter || confirm || preset_prompt || report_active)
+        && app.applying.is_none()
+        && crate::sketch_modify_ui::enter_moves_on(app, &mut d);
     if !preset_prompt
         && !report_active
+        && !moved_on
         && enter_applies
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
@@ -5940,7 +6122,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if !preset_prompt && !report_active && esc && !app.esc_handled && escape_routed_here {
         app.esc_handled = true;
-        cancel = true;
+        // Places the user just accumulated are cancelled first; the dialog closes on the next Esc.
+        // While an apply computes, Escape belongs to that operation: this branch must not swallow
+        // the press that ends it (#14205).
+        let cleared = app.applying.is_none() && d.cancel_pending_places();
+        if !cleared {
+            cancel = true;
+        }
     }
     // A plane picked for a new sketch starts it right away.
     let mut then_start = None;
@@ -6097,6 +6285,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Cancel while computing: the result goes (its worker stops at its next feature).
     if cancel && !applied && app.applying.take().is_some() {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
+    }
+    if cancel
+        && !applied
+        && let Kind::Appearance(k) = &mut d.kind
+    {
+        crate::dialogs_appearance::cancelled(app, k);
     }
     if !keep || cancel {
         app.session.feature_edit_sketch = None;
@@ -6267,18 +6461,15 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::PathPlane { sketch, .. }, Kind::PathPlane { sketch: fresh, .. }) => *sketch = *fresh,
         // The sizes come back; which ends an edit could not find belonged to that edit.
         (Kind::EndCap(c), Kind::EndCap(_)) => c.unresolved.clear(),
-        (
-            Kind::Thread { designation, suggested, filled, of, .. },
-            Kind::Thread { suggested: fresh_suggested, filled: fresh_filled, of: fresh_of, .. },
-        ) => {
-            // A remembered auto-suggestion belonged to the old face: the new face gets its own.
-            // An authored designation stays.
-            if suggested.as_deref() == Some(designation.as_str()) || filled.as_deref() == Some(designation.as_str()) {
-                *designation = fresh_suggested.clone().or_else(|| fresh_filled.clone()).unwrap_or_default();
+        (Kind::Thread { designation, suggested, of, side, .. }, Kind::Thread { suggested: fresh_suggested, of: fresh_of, side: fresh_side, .. }) => {
+            // A remembered auto-suggestion belonged to the old face: the new face gets its own,
+            // and its side, whose classes the Class row offers. An authored designation stays.
+            if suggested.as_deref() == Some(designation.as_str()) {
+                *designation = fresh_suggested.clone().unwrap_or_default();
             }
             *suggested = fresh_suggested.clone();
-            *filled = fresh_filled.clone();
             *of = fresh_of.clone();
+            *side = fresh_side.clone();
         }
         (Kind::BoundaryFill { cells, of, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, .. }) => {
             *cells = fresh_cells.clone();
@@ -6446,6 +6637,12 @@ fn pick_first(input: &SelInput) -> String {
 
 /// Close the dialog without applying it (Esc, Cancel). An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
+    if let Some(mut d) = app.dialog.take() {
+        if let Kind::Appearance(k) = &mut d.kind {
+            crate::dialogs_appearance::cancelled(app, k);
+        }
+        app.dialog = Some(d);
+    }
     app.prepared_edit_starts.remove(&app.session.uid);
     app.session.cancel_prepared_edit_start();
     app.session.feature_edit_sketch = None;
@@ -6878,7 +7075,8 @@ fn hole_defaults(s: &Session) -> Kind {
         cb_depth: length_default(s, "3"),
         cs_diameter: length_default(s, "10"),
         cs_angle: "90 deg".into(),
-        opts: HoleOpts { head: 1, ..HoleOpts::default() },
+        // The far seat's sizes in the design's units, as the near seat's (#17908).
+        opts: HoleOpts { head: 1, far_diameter: length_default(s, "10"), far_depth: length_default(s, "3"), ..HoleOpts::default() },
     }
 }
 
@@ -7166,6 +7364,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     if let Kind::UrdfExport(f) = &d.kind {
         return crate::dialogs_urdf::run(app, f);
+    }
+    if let Kind::Package(f) = &d.kind {
+        return crate::dialogs_package::run(app, f);
     }
     if let Kind::InsertDesign(f) = &d.kind {
         return crate::dialogs_insert_design::run(app, f);
@@ -8005,7 +8206,11 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::Mirror => {
             need(0, "objects")?;
             need(1, "the mirror plane")?;
-            let plane = plane_value(s, sels(d, 1).first()).ok_or("the mirror plane must be a plane or a planar face")?;
+            let plane = match sels(d, 1).first() {
+                Some(sel @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, sel),
+                sel => plane_value(s, sel),
+            }
+            .ok_or("the mirror plane must be a plane or a planar face")?;
             let mut p = json!({"plane": plane});
             pattern_objects(s, sels(d, 0), &mut p);
             ("solid.mirror", p)
@@ -8046,7 +8251,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             pattern_objects(s, sels(d, 0), &mut p);
             ("solid.pattern.circular", p)
         }
-        Kind::Loft { operation, rail_fit } => {
+        Kind::Loft { operation, rail_fit, rail_type, tip } => {
             need(0, "profiles of two or more sketches, or flat faces of bodies")?;
             // Sections follow the picks. Profiles picked one after another in one sketch are one
             // section, such as both halves of a split outline (#11720); a later return to that
@@ -8071,7 +8276,12 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                     }
                     Sel::SketchPoint { id } => {
                         if let Some((sk, point)) = id.split_once(':').and_then(|(sk, point)| Some((sk.parse::<u64>().ok()?, point))) {
-                            sections.push(json!({"sketch": sk, "point": point}));
+                            let mut section = json!({"sketch": sk, "point": point});
+                            // Pointed is the command's default, and stays out of the parameters.
+                            if *tip == 1 {
+                                section["tip"] = json!("tangent");
+                            }
+                            sections.push(section);
                             apexes += 1;
                         }
                     }
@@ -8091,6 +8301,9 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
             let mut p = json!({"sections": sections, "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let rails: Vec<&[Sel]> = (1..d.inputs.len()).map(|i| sels(d, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            if crate::dialogs_sweep::is_centerline(*rail_type) {
+                crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+            }
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -8599,6 +8812,10 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         }
         Kind::Thread { designation, length, suggested, options, .. } => {
             need(0, "a cylindrical face")?;
+            // A custom thread's row that is no length or angle makes no designation to apply.
+            if let Some(error) = options.custom_error() {
+                return Err(error.to_string());
+            }
             let mut common = Value::Object(d.extra.clone());
             if let Some(params) = common.as_object_mut() {
                 params.remove("face");
@@ -8772,15 +8989,33 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }
+                // The seat where the hole comes out (#17908), for a hole that comes out or already has one.
+                if crate::dialogs_hole::far_side_offered(opts, to_object_on(&d.inputs)) {
+                    match opts.far {
+                        1 => {
+                            params["far"] = json!({"type": "counterbore", "cb_diameter": opts.far_diameter.trim(), "cb_depth": opts.far_depth.trim()})
+                        }
+                        2 => {
+                            params["far"] = json!({"type": "countersink", "cs_diameter": opts.far_diameter.trim(), "cs_angle": opts.far_angle.trim()})
+                        }
+                        _ => {}
+                    }
+                }
                 if ty == "drilled" || (opts.angled && !opts.all) {
                     params["tip_angle"] = json!(opts.tip_angle);
                 }
                 if opts.tapped {
-                    if let Some(error) = opts.custom_thread.as_ref().and_then(|draft| draft.error.as_ref()) {
-                        return Err(error.clone());
+                    // A row of a custom size or of the Custom series that makes no designation.
+                    if let Some(error) = crate::dialogs_thread::hole_thread_error(opts) {
+                        return Err(error.to_string());
                     }
+                    // A thread the thread service reads, of a hole's side (a text parameter or
+                    // expression by the size it comes to now); the refusal is the document's.
                     crate::dialogs_thread::tapped_size(&s.doc, &opts.thread)?;
                     params["thread"] = json!(opts.thread.trim());
+                    if let Some(class) = crate::dialogs_thread::hole_class_param(&s.doc, &opts.thread, opts.thread_class.as_deref()) {
+                        params["thread_class"] = class;
+                    }
                     if !opts.thread_full_depth {
                         params["thread_depth"] = json!(opts.thread_depth.trim());
                     }
@@ -9056,7 +9291,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
         Kind::SketchModify(k) => return crate::sketch_modify_ui::commands(app, k, &d.inputs, &d.extra),
         Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands(k, &d.inputs),
-        Kind::UrdfExport(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) | Kind::InsertDesign(_) => return Ok(Vec::new()),
+        Kind::UrdfExport(_) | Kind::Package(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) | Kind::InsertDesign(_) => return Ok(Vec::new()),
         Kind::InsertDrawing(p) => return crate::dialogs_insert_drawing::commands(p),
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
@@ -10160,8 +10395,22 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
         return None;
     }
     let st = crate::open_meshing::session_world(s);
-    let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, f.edge_names.get(k).map(String::as_str))).collect();
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
+    // On a reference circle (#18047): the circle where it is now, with its saved offset.
+    if let [r] = references.as_slice()
+        && let Some(o) = &r.circle
+    {
+        let found = match (x, y, z, axis_now(s, &pt_expr(axis))) {
+            (Some(x), Some(y), Some(z), Some(dir)) => {
+                let name = f.edge_names.first().map(String::as_str);
+                solidcraft_engine::doc::hole_reference::circle_frame(&st, Vec3::new(x, y, z), -dir, (r.edge.0, name), false).ok()
+            }
+            _ => None,
+        };
+        let now = found.and_then(|c| Some(crate::selection::polyline_mid(st.body(&c.body)?.mesh().edges.get(c.edge)?)));
+        return Some(vec![json!({"circle": pt3(now.unwrap_or(r.edge.0)), "offset": [o.x.to_string(), o.y.to_string()]})]);
+    }
+    let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, f.edge_names.get(k).map(String::as_str))).collect();
     let found = match (x, y, z, axis_now(s, &pt_expr(axis))) {
         (Some(x), Some(y), Some(z), Some(dir)) => {
             solidcraft_engine::doc::hole_reference::reference_frame(&st, Vec3::new(x, y, z), -dir, &edges, false).ok()
@@ -10505,29 +10754,57 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             ease_out,
             to,
             references,
-            // Not in the Hole window yet: an edit keeps it (`timeline.redefine`).
-            thread_class: _,
+            // The Class row's; a size without one keeps it through an edit (`timeline.redefine`).
+            thread_class,
+            // Not a dialog option, and dropped by the edit: the edited hole's modelled thread is
+            // made at the thread's size.
+            face_as_drawn: _,
             old_surface_start: _,
+            mirror_outward: _,
+            measure_from: _,
             auto_thread_diameter,
+            // An older design's drill, shown as the hole's own while its thread comes to the size
+            // it was saved for, so OK keeps it (`timeline.redefine`).
+            saved_drill_for,
             // A hole with hardware is edited in the Hardware window (above).
             hardware: _,
+            far,
         } => {
             let mut d = start("solid.hole")?;
             let mut k = hole_defaults(s);
             if let Kind::Hole { diameter: dia, depth: dep, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &mut k {
                 *dia = diameter.to_string();
+                match far {
+                    Some(solidcraft_engine::doc::HoleSeat::Counterbore { cb_diameter: a, cb_depth: b }) => {
+                        opts.far = 1;
+                        opts.far_diameter = a.to_string();
+                        opts.far_depth = b.to_string();
+                    }
+                    Some(solidcraft_engine::doc::HoleSeat::Countersink { cs_diameter: a, cs_angle: b }) => {
+                        opts.far = 2;
+                        opts.far_diameter = a.to_string();
+                        opts.far_angle = b.to_string();
+                    }
+                    None => {}
+                }
                 opts.all = depth.is_none();
                 opts.angled = matches!(hole, HoleKind::Drilled { .. });
                 opts.multiple = points.as_ref().is_some_and(|sp| !sp.single);
                 if let Some(th) = thread {
                     opts.tapped = true;
                     opts.thread = th.clone();
+                    opts.thread_class.clone_from(thread_class);
                     opts.hand = *hand;
                     opts.modeled = *modeled;
                     opts.ease_out = crate::dialogs_thread::Ease::of(ease_out);
-                    // Automatic drills follow the evaluated size on rebuild. Explicit drills
-                    // stay explicit, even when they equal the table's current value.
-                    if !auto_thread_diameter {
+                    // A drill left to a thread given as a text parameter or expression follows the
+                    // size it comes to on rebuild; any other saved drill is the hole's own, even one
+                    // equal to the thread service's drill for the size (an older design's d - P
+                    // metric drill among them). So is an older design's drill while the thread
+                    // comes to the size it was saved for (`saved_drill_for`): the field shows it and
+                    // OK sends it, which the edit keeps; a new size takes its own drill.
+                    let size_now = crate::dialogs_thread::tapped_size(&s.doc, th).ok().map(|t| t.designation);
+                    if !auto_thread_diameter || (saved_drill_for.is_some() && *saved_drill_for == size_now) {
                         opts.drill = Some(diameter.to_string());
                     }
                 }
@@ -10572,10 +10849,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     // A Single hole at a sketch point: picked on its face where the point is now.
                     let id = sp.ids.first().cloned().unwrap_or_default();
                     let st = crate::open_meshing::session_world(s);
-                    let at = st
-                        .sketch(sp.sketch.0)
-                        .and_then(|ss| ss.sketch.points.iter().find(|p| p.id == id).map(|p| ss.plane.to_world(p.pos)))
-                        .unwrap_or(position.0);
+                    let at =
+                        st.sketch(sp.sketch.0).and_then(|ss| ss.sketch.point_by_ref(&id).map(|p| ss.plane.to_world(p.pos))).unwrap_or(position.0);
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
@@ -10588,7 +10863,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     d.inputs = vec![SelInput::new("Points", selection::POINTS, true)];
                     // Points gone from the sketch are left out (#8087), so OK drops them.
                     let st = crate::open_meshing::session_world(s);
-                    let kept = |id: &&String| st.sketch(sp.sketch.0).is_none_or(|ss| ss.sketch.points.iter().any(|p| &p.id == *id));
+                    let kept = |id: &&String| st.sketch(sp.sketch.0).is_none_or(|ss| ss.sketch.point_by_ref(id).is_some());
                     if let Some(inp) = d.inputs.first_mut() {
                         inp.items = sp.ids.iter().filter(kept).map(|id| Sel::SketchPoint { id: format!("{}:{id}", sp.sketch) }).collect();
                     }
@@ -10634,7 +10909,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Box { corner, length, width, height, operation, centred } => {
+        FeatureKind::Box { corner, length, width, height, operation, centred, .. } => {
             let mut d = start("solid.box")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.box",
@@ -11105,10 +11380,18 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit, centerline } => {
             let mut d = start("solid.loft")?;
-            d.kind = Kind::Loft { operation: op_index(operation), rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit) };
-            crate::dialogs_sweep::fill_rails(&mut d.inputs, 1, crate::dialogs_sweep::rail_sels(rails, s.active_sketch));
+            let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
+            d.kind = Kind::Loft {
+                operation: op_index(operation),
+                rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
+                rail_type: crate::dialogs_sweep::rail_type_index(centerline.is_some()),
+                tip: usize::from(tangent),
+            };
+            // A centerline is picked in the first rail row, as the rail type says.
+            let picked = centerline.as_ref().map_or(rails.as_slice(), std::slice::from_ref);
+            crate::dialogs_sweep::fill_rails(&mut d.inputs, 1, crate::dialogs_sweep::rail_sels(picked, s.active_sketch));
             crate::dialogs_sweep::grow_loft_rails(&mut d);
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = sections
@@ -11955,6 +12238,7 @@ mod refused_ok_tests {
                     glass_new: false,
                     cut_tint: true,
                     replaced_ghost: true,
+                    wireframe: false,
                 },
             )
             .unwrap();
@@ -12215,6 +12499,7 @@ mod refused_ok_tests {
                 cut_tint: true,
                 replaced_ghost: true,
                 glass_new: false,
+                wireframe: false,
             },
         )
         .expect("the angled plane previews");
@@ -12415,6 +12700,63 @@ mod refused_ok_tests {
             h.frames(2);
             assert!(crate::scenario::rect_of("dialog:widget:Drill Point").is_none());
         }
+    }
+
+    /// #17908: the Far Side row shows for a hole that comes out of the part, sends its seat, and
+    /// an edited hole opens with the seat it has.
+    #[test]
+    fn far_side_seat_row_sends_its_seat_and_edits_keep_it() {
+        let mut h = hole_dialog();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_none(), "a blind hole has no far side");
+        if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            opts.all = true;
+            opts.far = 2;
+            opts.far_diameter = "12 mm".into();
+        }
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some());
+        // Its sizes stand in the section, at the bottom of the hole.
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_cs_angle").is_some());
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_cs_diameter").is_some());
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1["far"], json!({"type": "countersink", "cs_diameter": "12 mm", "cs_angle": "90 deg"}));
+        // Distance: a seat already chosen is kept and sent (the engine refuses it on a hole that
+        // doesn't come out); with none chosen, the row goes and nothing is sent.
+        if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            opts.all = false;
+        }
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("far").is_some());
+        if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            opts.far = 0;
+        }
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_none(), "a blind hole without a seat has no Far Side row");
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("far").is_none());
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10})).unwrap();
+        let far = json!({"type": "counterbore", "cb_diameter": "11 mm", "cb_depth": "3 mm"});
+        h.app.run("solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "far": far, "name": "H"})).unwrap();
+        let feature = h.app.session.doc.find_feature("H").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(1);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!((opts.far, opts.far_diameter.as_str(), opts.far_depth.as_str()), (1, "11 mm", "3 mm"));
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
+
+        // A hole whose depth ends on the far face keeps its seat through an edit: the row shows,
+        // and the seat is sent again.
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10})).unwrap();
+        h.app
+            .run("solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "far": far, "name": "D"}))
+            .unwrap();
+        let feature = h.app.session.doc.find_feature("D").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_far_side").is_some(), "a fixed-depth hole with a far seat shows it");
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["far"], far);
     }
 
     #[test]

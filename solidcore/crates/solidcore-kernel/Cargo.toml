@@ -1,0 +1,25 @@
+[package]
+name = "solidcore-kernel"
+description = "The solidcore kernel's code; the solidcore crate re-exports it"
+edition.workspace = true
+license.workspace = true
+# Tracks the upstream SMLib release it is ported from and matched against (usd-brep v1.0.1).
+version = "1.0.1"
+rust-version.workspace = true
+
+
+[features]
+# The profiler (`solidcore::profile`): scopes and counters recorded in `Kernel::profiler`,
+# written as JSON Lines. Off, every scope compiles to nothing. Results never depend on it.
+profile = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+spade = { version = "2.15", default-features = false, features = ["std"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

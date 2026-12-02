@@ -4877,7 +4877,8 @@ pub(crate) fn joint_glyph_tip(app: &SolveApp, id: u64) -> Option<String> {
 /// type, the same size wherever it sits ([`crate::joint_symbols::badge_shapes`]): joints that
 /// don't let their parts move draw quiet, a joint with a limit has a mark on its rim, and a picked
 /// joint's badge is larger and filled.
-/// Glyphs are never picked in the viewport; hovering one names the joint and its type.
+/// Clicking a glyph picks its joint before the face, edge or vertex under it, and a right-click
+/// opens the joint's menu; hovering one names the joint and its type.
 pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let plan = joint_glyph_plan(app, proj);
     if plan.is_empty() {
@@ -4935,10 +4936,12 @@ pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
-/// A joint glyph's core stroke and, while it is picked or its browser row is hovered, the
-/// lighter rim under it: the colours and widths a selected or hovered body's edges use.
+/// A joint glyph's core stroke and, while it is picked or hovered (its browser row or the glyph
+/// itself), the lighter rim under it: the colours and widths a selected or hovered body's edges
+/// use.
 pub(crate) fn glyph_strokes(app: &SolveApp, id: u64, picked: bool, suppressed: bool) -> (Stroke, Option<Stroke>) {
-    lit_strokes(&Tokens::get(), picked, app.viewport.hover_joint == Some(id), suppressed)
+    let hovered = app.viewport.hover_joint == Some(id) || app.viewport.hover_glyph == Some(id);
+    lit_strokes(&Tokens::get(), picked, hovered, suppressed)
 }
 
 /// [`glyph_strokes`] from a joint's state alone: picked, it takes the selection's core and rim,

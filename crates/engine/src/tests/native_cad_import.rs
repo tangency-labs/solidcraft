@@ -2,7 +2,8 @@
 //! component named after the file (#1426), with the `up` and `names` options (#1312). A FreeCAD
 //! file's feature history is rebuilt as features in that component unless `history: solids`.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;
@@ -234,6 +235,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         shell_piece_order: false,
         kernel_piece_order: false,
         least_face_piece_order: false,
+        section_face_order: false,
         pattern_names_in_order: false,
         inserted: false,
         link_faces: Vec::new(),

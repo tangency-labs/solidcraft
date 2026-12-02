@@ -4,10 +4,11 @@
 //! values are the record's (`solidcore_record::brep`, `solidcore_record::curve_query`,
 //! `solidcore_record::projection`), so the application holds no kernel type.
 
-use solidcore_record::brep::{Curve, Curve2};
+use cad_values::{Plane, Seg2, Vec2};
+pub use solidcore_record::brep::Curve;
+use solidcore_record::brep::Curve2;
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
-use solidcore_record::{Plane, Seg2, Vec2};
 
 use crate::Backend;
 

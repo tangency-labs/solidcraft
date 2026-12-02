@@ -63,6 +63,13 @@ enum Term {
         at: (usize, usize),
         decimals: Option<u8>,
     },
+    /// `number(expression, decimals)`: a number expression (`max(a, 2 mm) / (1 mm)`), with the
+    /// expression's byte range.
+    NumberExpr {
+        expr: String,
+        at: (usize, usize),
+        decimals: Option<u8>,
+    },
 }
 
 /// How the words show a number parameter.
@@ -161,18 +168,38 @@ fn skip_blanks(cs: &[(usize, char)], mut i: usize) -> usize {
     i
 }
 
-/// `number(` has been read up to `i`: the name, optional decimals and `)`; the term and where
-/// it ends.
+/// `number(` has been read up to `i`: a number parameter or number expression and, if wanted,
+/// its decimals, then `)`; the term and where it ends.
 fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)> {
     let at = |i: usize| cs.get(i).map_or(s.len(), |x| x.0);
-    let usage = || DocError::Expr("number() takes a number parameter and, if wanted, its decimals: number(Width, 2)".into());
-    let start = skip_blanks(cs, i);
-    if !cs.get(start).is_some_and(|x| x.1.is_alphabetic() || x.1 == '_') {
+    let usage = || DocError::Expr("number() takes a number parameter or expression and, if wanted, its decimals: number(Width, 2)".into());
+    // The argument runs to the first comma or closing bracket outside any brackets.
+    let mut depth = 0usize;
+    let mut end = i;
+    while let Some(&(_, c)) = cs.get(end) {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => break,
+            ')' => depth -= 1,
+            ',' if depth == 0 => break,
+            // An inch or foot mark is a unit only straight after a number (`1"`, `2.5'`), as in
+            // the numeric lexer; any other quote starts a text, which number() does not take.
+            '\'' | '"' if end > i && cs.get(end - 1).is_some_and(|x| x.1.is_ascii_digit() || x.1 == '.') => {}
+            '\'' | '"' => return Err(usage()),
+            _ => {}
+        }
+        end += 1;
+    }
+    let first = skip_blanks(cs, i);
+    let mut last = end;
+    while last > first && cs.get(last - 1).is_some_and(|x| x.1.is_whitespace()) {
+        last -= 1;
+    }
+    if first >= last {
         return Err(usage());
     }
-    let end = word_end(cs, start);
-    let name = s.get(at(start)..at(end)).unwrap_or_default().to_string();
-    let mut i = skip_blanks(cs, end);
+    let arg = s.get(at(first)..at(last)).unwrap_or_default().to_string();
+    let mut i = end;
     let mut decimals = None;
     if cs.get(i).is_some_and(|x| x.1 == ',') {
         let from = skip_blanks(cs, i + 1);
@@ -191,7 +218,12 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
     if !cs.get(i).is_some_and(|x| x.1 == ')') {
         return Err(usage());
     }
-    Ok((Term::Number { name, at: (at(start), at(end)), decimals }, i + 1))
+    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str())
+        && arg.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && arg.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
+    let at = (at(first), at(last));
+    let term = if bare { Term::Number { name: arg, at, decimals } } else { Term::NumberExpr { expr: arg, at, decimals } };
+    Ok((term, i + 1))
 }
 
 /// A number parameter's value as the words show it: lengths in the design's units, angles in
@@ -234,10 +266,15 @@ pub fn references(s: &str) -> Vec<String> {
     crate::params::param_rows_tests::count_words_read();
     let mut out: Vec<String> = Vec::new();
     for (t, _, _) in terms(s).unwrap_or_default() {
-        if let Term::Name(n) | Term::Number { name: n, .. } = t
-            && !out.contains(&n)
-        {
-            out.push(n);
+        let names = match t {
+            Term::Name(n) | Term::Number { name: n, .. } => vec![n],
+            Term::NumberExpr { expr, .. } => crate::expr::references(&expr),
+            Term::Text(_) => Vec::new(),
+        };
+        for n in names {
+            if !out.contains(&n) {
+                out.push(n);
+            }
         }
     }
     out
@@ -249,13 +286,16 @@ pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (t, a, b) in terms {
-        let at = match &t {
-            Term::Name(n) if n == old => (a, b),
-            Term::Number { name, at, .. } if name == old => *at,
+        let (at, renamed) = match &t {
+            Term::Name(n) if n == old => ((a, b), new.to_string()),
+            Term::Number { name, at, .. } if name == old => (*at, new.to_string()),
+            Term::NumberExpr { expr, at, .. } if crate::expr::references(expr).iter().any(|r| r == old) => {
+                (*at, crate::expr::rename_reference(expr, old, new))
+            }
             _ => continue,
         };
         out.push_str(s.get(last..at.0).unwrap_or_default());
-        out.push_str(new);
+        out.push_str(&renamed);
         last = at.1;
     }
     out.push_str(s.get(last..).unwrap_or_default());
@@ -264,12 +304,18 @@ pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
 
 /// The words an expression comes to, each parameter's text from `lookup`.
 pub fn eval(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>) -> Result<String> {
+    eval_with_numbers(s, lookup, &|_, _| Err(DocError::Expr("number() takes a number parameter here".into())))
+}
+
+/// [`eval`], where `number(expression, decimals)` shows what `numbers` makes of the expression.
+pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>, numbers: &dyn Fn(&str, Show) -> Result<String>) -> Result<String> {
     let mut out = String::new();
     for (t, _, _) in terms(s)? {
         match t {
             Term::Text(text) => out.push_str(&text),
             Term::Name(n) => out.push_str(&lookup(&n, Show::Named)?),
             Term::Number { name, decimals, .. } => out.push_str(&lookup(&name, Show::Number(decimals))?),
+            Term::NumberExpr { expr, decimals, .. } => out.push_str(&numbers(&expr, Show::Number(decimals))?),
         }
         if out.len() > MAX_LEN {
             return Err(DocError::Expr("the text is too long".into()));
@@ -285,9 +331,9 @@ impl Document {
 
     /// Resolve a thread size with the sketch text evaluator, preserving literal designations.
     pub fn eval_thread_designation(&self, source: &str, vals: &BTreeMap<String, Value>) -> String {
-        if crate::parse_tapped_thread(source).is_some()
-            || crate::thread_forms::ThreadForm::of_designation(source).is_some_and(|form| form.parse(source, 1).is_ok())
-        {
+        // A designation the thread service reads is literal, whatever words it shares with a
+        // parameter's name.
+        if crate::read_thread(source).is_ok() {
             return source.to_string();
         }
         self.eval_words(source, vals).unwrap_or_else(|_| source.to_string())
@@ -295,13 +341,27 @@ impl Document {
 
     /// The words a words expression comes to in this design, number parameters from `vals`.
     pub fn eval_words(&self, e: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
-        eval(e, &|n, show| match (self.text_param(n), vals.get(n)) {
-            (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
-            (Some(p), _) => Ok(p.text.clone()),
-            (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
-            (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
-            (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
-        })
+        let number = |expr: &str, show: Show| {
+            let value = crate::expr::eval_with(expr, &|n| {
+                if self.text_param(n).is_some() {
+                    return Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number")));
+                }
+                vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+            })
+            .map_err(|error| DocError::Expr(format!("number({expr}): {error}")))?;
+            show_number(value, &self.units, show)
+        };
+        eval_with_numbers(
+            e,
+            &|n, show| match (self.text_param(n), vals.get(n)) {
+                (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
+                (Some(p), _) => Ok(p.text.clone()),
+                (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
+                (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
+                (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
+            },
+            &number,
+        )
     }
 
     /// Set text parameter `name` to `text` (as typed: [`unquote`]), adding it when new.
@@ -412,8 +472,44 @@ mod tests {
             assert!(eval(bad, &look).is_err(), "{bad}");
         }
         assert_eq!(references("number(Width, 1) + Count"), ["Width", "Count"]);
+        assert_eq!(references("'M' + number(max(Width, 2 mm) / (1 mm), 0)"), ["Width"]);
+        assert_eq!(rename_reference("number( max(Width, 2 mm) / (1 mm) , 0)", "Width", "W"), "number( max(W, 2 mm) / (1 mm) , 0)");
         assert_eq!(rename_reference("number(Width, 1) + Width + 'Width'", "Width", "W"), "number(W, 1) + W + 'Width'");
         assert_eq!(show_number(Value::length(-0.0001), "mm", Show::Named).unwrap(), "0 mm");
         assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());
+    }
+
+    /// A number expression inside `number()`: the words show its value, hostile input is refused.
+    #[test]
+    fn number_shows_a_number_expression() {
+        let doc = Document::new("Expression labels");
+        let defs = [crate::expr::ParamDef { name: "m_left".into(), expr: "5".into(), unit: "mm".into() }];
+        let (vals, errors) = crate::expr::eval_params(&defs, 1.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        let words = "'M' + number(max(m_left, 2 mm) / (1 mm), 0)";
+        assert_eq!(doc.eval_words(words, &vals).unwrap(), "M5");
+        assert_eq!(doc.eval_words("number(m_left * 2, 1)", &vals).unwrap(), "10.0");
+        for bad in ["number(m_left +, 0)", "number(m_left / 0)", "number(nope + 1)", "number((m_left)", "number(m_left,)", "number('a' + 1)"] {
+            assert!(doc.eval_words(bad, &vals).is_err(), "{bad}");
+        }
+    }
+
+    /// Inch and foot marks after a number and constants work in `number()`; quoted texts do not.
+    #[test]
+    fn number_takes_unit_marks_and_constants() {
+        let doc = Document::new("Mark labels");
+        let (vals, _) = crate::expr::eval_params(&[], 1.0);
+        assert_eq!(doc.eval_words("number(1\" / (1 mm), 1)", &vals).unwrap(), "25.4");
+        assert_eq!(doc.eval_words("number(1' / (1 mm), 1)", &vals).unwrap(), "304.8");
+        assert_eq!(doc.eval_words("number(pi, 2)", &vals).unwrap(), "3.14");
+        for bad in ["number('a')", "number(\"a\")", "number('a)')", "number(\"a,1\")", "number(1 + 'a)')"] {
+            assert!(doc.eval_words(bad, &vals).is_err(), "{bad}");
+        }
+        let look = |n: &str, _: Show| match n {
+            "Pitch" => Ok("1.5".to_string()),
+            _ => Err(DocError::Expr(format!("unknown `{n}`"))),
+        };
+        assert_eq!(eval("number(Pitch)", &look).unwrap(), "1.5");
+        assert_eq!(references("number(Pitch, 1)"), ["Pitch"]);
     }
 }

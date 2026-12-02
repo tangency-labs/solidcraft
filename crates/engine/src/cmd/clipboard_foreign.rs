@@ -288,7 +288,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
             // Patterns and text words have expressions outside FeatureKind's numeric inputs.
             for pattern in &mut sketch.patterns {
-                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()) {
+                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()).chain(pattern.kind.row_expressions_mut()) {
                     *e = solidcraft_doc::clone_expression(e, &mapped);
                 }
             }

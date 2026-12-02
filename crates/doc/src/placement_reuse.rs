@@ -108,7 +108,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
     match &f.kind {
         // A cylinder placed by reference edges follows the body it stands on.
         FeatureKind::Cylinder { references, .. } if !references.is_empty() => false,
-        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation: Operation::NewBody, centred: _ }
+        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation: Operation::NewBody, centred: _, turn: _ }
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
@@ -138,6 +138,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 corner: _,
                 to_body_apart: _,
                 from_level: _,
+                pick_clamped: _,
                 from_curved_level: _,
                 picked_placements: _,
                 one_sided_direction: _,
@@ -294,6 +295,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             start: _,
             start_fraction: _,
             follow_frame: _,
+            // Reads only where the patterned bodies sit, which the caller requires to be local.
+            from_seed: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
@@ -316,6 +319,11 @@ fn local_replayed_features(doc: &Document, f: &Feature, before: &ModelState, aft
         match &src.kind {
             FeatureKind::Pattern { features: inner, bodies, components, .. }
                 if bodies.is_empty() && components.is_empty() && !inner.iter().all(|id| super::source_feature(doc, *id).is_ok()) =>
+            {
+                return false;
+            }
+            FeatureKind::Pattern { bodies, placements, .. }
+                if !bodies.is_empty() && (!placements.is_empty() || !bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))) =>
             {
                 return false;
             }
@@ -358,7 +366,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && sketch.wire_constraints.iter().all(|c| c.kind.model_plane().is_none())
                 && local_plane(plane, 0)
         }
-        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _ }
+        FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation }
         | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation } => {
@@ -387,6 +395,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 to2,
                 to_offset2: _,
                 from_level: _,
+                pick_clamped: _,
                 from_curved_level: _,
                 to_body_apart: _,
                 picked_placements,
@@ -452,14 +461,18 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             no_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
-                && rails.iter().all(|r| own_sketch(doc, components, r.sketch.0, f.component))
+                && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _ } => {
+        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline } => {
             no_attachments(f)
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
-                && rails.iter().all(|r| own_sketch(doc, components, r.sketch.0, f.component))
+                && rails
+                    .iter()
+                    .chain(centerline)
+                    .flat_map(crate::SweepRail::sketches)
+                    .all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, before, f, *operation, targets)
         }
         FeatureKind::Fillet { edges: _, radius: _, body, style: _, fit: _, corner: _, setbacks: _, turn: _, tangent_chain: _, edge_radii: _ }
@@ -497,6 +510,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             points,
             thread: _,
             auto_thread_diameter: _,
+            saved_drill_for: _,
             thread_depth: _,
             hand: _,
             thread_class: _,
@@ -505,7 +519,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             to,
             references,
             old_surface_start: _,
+            mirror_outward: _,
+            measure_from: _,
             hardware: _,
+            face_as_drawn: _,
+            far: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -516,6 +534,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         }
         FeatureKind::Pattern {
             body_name_template: _,
+            body_name_start: _,
             features,
             pattern,
             bodies,
@@ -524,7 +543,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             occurrences: _,
             join: _,
         } => {
-            if !no_attachments(f) || !pat_components.is_empty() || !placements.is_empty() {
+            if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
             }
             if !local_pattern_kind(doc, before, components, pattern, f.component) {
@@ -554,7 +573,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _ } => {
+        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
             no_attachments(f)
                 && matches!(about, None | Some(ScaleAbout::Centre))
                 && !bodies.is_empty()
@@ -754,6 +773,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         format_pending,
         name,
         units,
+        certify_geometry,
         metadata,
         params,
         features,
@@ -802,6 +822,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         notes: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        // Display only: where a plugin's canvas is drawn shapes nothing.
+        plugin_screens: _,
+        // Container provenance is informational and cannot affect geometry.
+        container_generator: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
     } = a;
@@ -810,6 +834,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *format_pending == b.format_pending
         && *name == b.name
         && *units == b.units
+        && *certify_geometry == b.certify_geometry
         && *metadata == b.metadata
         && *params == b.params
         && features.len() == b.features.len()
@@ -882,6 +907,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        section_face_order,
         pattern_names_in_order,
         inserted,
         link_faces,
@@ -905,6 +931,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *section_face_order == b.section_face_order
         && *pattern_names_in_order == b.pattern_names_in_order
         && *inserted == b.inserted
         && *link_faces == b.link_faces
