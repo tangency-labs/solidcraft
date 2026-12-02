@@ -131,11 +131,11 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
             m.widgets.extend(solidcraft_ui_registry::rect_of(&format!("weld:size:input:{index}")));
             m.fields.extend(solidcraft_ui_registry::rect_of(&format!("weld:size:row:{index}")));
         }
-        if state.weld_type == WeldType::Fillet {
-            if let Some(hint) = leg_hint(state) {
-                let rows = [Report::Note("equal_leg".into(), hint)];
-                render(ui, [Field::content("equal_leg", Content::Report(&rows))]);
-            }
+        if state.weld_type == WeldType::Fillet
+            && let Some(hint) = leg_hint(state)
+        {
+            let rows = [Report::Note("equal_leg".into(), hint)];
+            render(ui, [Field::content("equal_leg", Content::Report(&rows))]);
         }
         advanced(ui, state, m);
         let mut notices = Vec::new();
