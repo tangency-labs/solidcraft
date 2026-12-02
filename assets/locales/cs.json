@@ -2356,7 +2356,6 @@
   "dialog.new_sketch_hint": "Nakreslete pro tento prvek nový náčrt: vyberte rovinu nebo rovinnou plochu. Dokončit náčrt vás vrátí sem; má-li náčrt jen jeden profil, bude vybraný, při více profilech vyberete ty, které chcete.",
   "dialog.new_sketch_return": "Dokončete náčrt a vraťte se do příkazu {command}",
   "dialog.no_cut_body": "Není zaškrtnuté žádné těleso k vyříznutí: zaškrtněte jedno nebo zvolte jinou operaci",
-  "dialog.no_shown_body": "Není zobrazeno žádné těleso ke změně: zobrazte nějaké nebo zvolte Nové těleso",
   "dialog.pattern_sketch_not_object": "Vyberte tělesa nebo prvky: náčrt není ani jedno. Opakujte jeho křivky vlastním nástrojem Pole nebo Zrcadlit v náčrtu, nebo jej nejprve vysuňte.",
   "dialog.preview_alignment_on_hover": "Náhled zarovnání při najetí myší",
   "dialog.primitive_point_tip": "Bod, který vyplní X, Y a Z: klikněte sem a pak na vrchol, hranu nebo plochu modelu, bod náčrtu nebo počátek.",

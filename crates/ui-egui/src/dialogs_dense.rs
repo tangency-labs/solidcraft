@@ -557,13 +557,19 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     } else if matches!(d.kind, Kind::Frame(_)) {
         // Corner Overrides shows among Frame Member's own rows, under the corner settings.
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..2);
-    } else if matches!(d.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) && d.inputs.len() > 5 {
+    } else if matches!(d.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }))
+        && super::targets::own_inputs_end(&d.inputs) > 5
+    {
         // More than four rails: the rail rows share one list that scrolls, about four in view (#12185).
+        // Target Bodies follows the list.
         let rail_list_height = Tokens::get().control_height * 4.5;
+        let end = super::targets::own_inputs_end(&d.inputs);
         input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 0..1);
         egui::ScrollArea::vertical().id_salt("loft_rails").max_height(rail_list_height).show(ui, |ui| {
-            input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..d.inputs.len());
+            input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, 1..end);
         });
+        let n = d.inputs.len();
+        input_rows_range(d, ui, &app.session, app.preferences.origin_plane_names, end..n);
     } else if d.inputs.is_empty() {
         crate::command_sketch::offer_row(app, d, ui);
     } else {
@@ -794,8 +800,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             }
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
-            set_extrude_targets(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
-            if crate::dialogs::targets_picked_by_hand(&d.inputs, &d.auto_targets) {
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
+            if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
             ui_kit::section(ui, "extrude_options", "Options", true, |ui| {
@@ -1903,8 +1909,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
         }
         _ => {}
     }
-    // A Cut with bodies in several components lists the ones it may cut (#20647).
-    crate::cut_bodies::rows(app, d, ui);
+    // Target Bodies pick bodies in any component, so a Cut can reach another component's (#20647).
+    target_bodies_row(d, ui, &app.session, app.preferences.origin_plane_names);
     enter
 }
 

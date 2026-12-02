@@ -4767,3 +4767,36 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
 }
+
+/// A Box's Target Bodies: empty, it is All; the bodies picked there are the ones its Cut cuts,
+/// stored as its participants, and the edit shows them again (#17895).
+#[test]
+fn a_box_cut_cuts_the_bodies_in_its_target_bodies() {
+    let mut h = Harness::new();
+    // Two overlapping blocks round the origin, where the 20 mm box goes.
+    for name in ["A", "B"] {
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20],"body_name":name})).unwrap();
+    }
+    h.app.start("solid.box");
+    h.frames(4);
+    if let Some(Kind::Primitive { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    h.ctx.data_mut(|m| m.insert_temp(crate::op_auto::picked_id(), true));
+    h.frames(2);
+    let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+    assert_eq!(shown(&h), Some(vec![]), "a box has no body of its own to start with: All");
+    crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &["A"]);
+    h.frames(2);
+    assert_eq!(shown(&h), Some(vec!["A".to_string()]));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    assert_eq!(f.participants, ["A"]);
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let volume = |name: &str| solidcraft_engine::doc::kernel::measure(&st.body(name).unwrap().body).unwrap().volume;
+    assert!((volume("A") - 56_000.0).abs() < 1e-6 && (volume("B") - 64_000.0).abs() < 1e-6, "{} {}", volume("A"), volume("B"));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":f.name}})).unwrap();
+    h.frames(8);
+    assert_eq!(shown(&h), Some(vec!["A".to_string()]), "the edit shows the stored body");
+}

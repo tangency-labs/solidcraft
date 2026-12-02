@@ -40,7 +40,21 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<BoxParams>(),
-        &["body_name", "body_names", "center", "corner", "height", "length", "name", "operation", "participants", "targets", "touching", "width"],
+        &[
+            "all_bodies_touched",
+            "body_name",
+            "body_names",
+            "center",
+            "corner",
+            "height",
+            "length",
+            "name",
+            "operation",
+            "participants",
+            "targets",
+            "touching",
+            "width",
+        ],
     );
     assert_keys(
         input_schema_for::<ExtrudeParams>(),
@@ -89,6 +103,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<RevolveParams>(),
         &[
+            "all_bodies_touched",
             "angle",
             "angle2",
             "axis",
@@ -115,19 +130,34 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<CylinderParams>(),
-        &["axis", "base", "body_name", "body_names", "diameter", "height", "name", "operation", "participants", "radius", "references", "targets"],
+        &[
+            "all_bodies_touched",
+            "axis",
+            "base",
+            "body_name",
+            "body_names",
+            "diameter",
+            "height",
+            "name",
+            "operation",
+            "participants",
+            "radius",
+            "references",
+            "targets",
+        ],
     );
     assert_keys(
         input_schema_for::<SphereParams>(),
-        &["body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
+        &["all_bodies_touched", "body_name", "body_names", "center", "diameter", "name", "operation", "participants", "radius", "targets"],
     );
     assert_keys(
         input_schema_for::<TorusParams>(),
-        &["body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
+        &["all_bodies_touched", "body_name", "body_names", "center", "major", "minor", "name", "operation", "participants", "targets"],
     );
     assert_keys(
         input_schema_for::<ConeParams>(),
         &[
+            "all_bodies_touched",
             "axis",
             "base",
             "body_name",
@@ -146,6 +176,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<PipeParams>(),
         &[
+            "all_bodies_touched",
             "body_name",
             "body_names",
             "diameter",
@@ -521,6 +552,7 @@ fn combine_replies_with_combine_result() {
 fn sweep_schemas_and_the_key_check_agree() {
     let shape = ["orientation", "rail_fit", "rails", "scale", "twist"];
     let mut solid = vec![
+        "all_bodies_touched",
         "body",
         "body_name",
         "body_names",

@@ -152,8 +152,11 @@ pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
     if !matches!(d.kind, crate::dialogs::Kind::Loft { .. } | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) {
         return;
     }
-    grow_rails(&mut d.inputs, 1);
-    d.active = d.active.min(d.inputs.len() - 1);
+    // Target Bodies stays after the rails.
+    crate::dialogs::targets::without_input(d, |d| {
+        grow_rails(&mut d.inputs, 1);
+        d.active = d.active.min(d.inputs.len().saturating_sub(1));
+    });
     if d.listed.is_some_and(|i| i >= d.inputs.len()) {
         d.listed = None;
     }

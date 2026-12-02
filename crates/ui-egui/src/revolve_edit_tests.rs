@@ -642,3 +642,100 @@ fn dialog_axis_from_another_sketch_keeps_its_sketch() {
     let expected = std::f64::consts::PI * 300.0 * 10.0;
     assert!((volume - expected).abs() / expected < 1e-4, "{volume} != {expected}");
 }
+
+/// The bodies the open window's Target Bodies hold.
+fn target_bodies(h: &Harness) -> Option<Vec<String>> {
+    crate::dialogs::targets::bodies(h.app.dialog.as_ref()?)
+}
+
+/// Start a Revolve of `sketch`'s first profile about `axis`, its operation Join picked by hand.
+fn start_join(h: &mut Harness, sketch: u64, axis: &str) {
+    h.app.start("solid.revolve");
+    h.frames(4);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::Axis { name: axis.into() }];
+    let Kind::Revolve { operation, .. } = &mut d.kind else { panic!("revolve") };
+    *operation = 1;
+    h.ctx.data_mut(|m| m.insert_temp(crate::op_auto::picked_id(), true));
+    h.frames(2);
+}
+
+/// The Revolve window shows the bodies a Join joins, and joins the body picked there (#17895).
+/// With none picked (All), a Join takes every body the material meets.
+#[test]
+fn revolve_join_joins_the_target_bodies_picked_in_the_dialog() {
+    for picked in [vec![], vec!["Left"]] {
+        let mut h = Harness::new();
+        // Two slabs the revolved ring passes through: All joins both of them.
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,-10,-10],"body_name":"Left"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[30,-10,-10],"body_name":"Right"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Ring"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[40,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        start_join(&mut h, sketch, "Y");
+        assert_eq!(target_bodies(&h), Some(vec![]), "a sketch on no body: All");
+        if !picked.is_empty() {
+            crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
+            h.frames(2);
+            assert_eq!(target_bodies(&h), Some(picked.iter().map(|n| n.to_string()).collect()));
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let FeatureKind::Revolve { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("revolve") };
+        let targets: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+        let bodies = crate::open_meshing::session_world(&h.app.session).bodies.len();
+        if picked.is_empty() {
+            assert!(targets.is_empty(), "All stores no targets");
+            assert_eq!(bodies, 1, "the ring joins both slabs");
+        } else {
+            assert_eq!(targets, picked, "the picked bodies");
+            assert_eq!(bodies, 2, "the slab that was not picked stays apart");
+        }
+    }
+}
+
+/// A Revolve from a profile sketched on a body's face starts with that body in Target Bodies, as
+/// an Extrude does, and OK stores it; the edit shows it again. Cleared, the box is All: the
+/// feature then stores no targets and no participants, and joins every body it meets.
+#[test]
+fn a_revolve_from_a_bodys_face_shows_that_body_in_target_bodies() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+    // Crossed by the ring on the other side of the Z axis, apart from Base.
+    h.app.run("solid.box", json!({"length":4,"width":4,"height":4,"corner":[-12,-2,3],"body_name":"Under"})).unwrap();
+    // On Base's side face in the XZ plane, which holds the Z axis: a ring of radii 5 to 10 about Z.
+    let sketch = h.app.run("sketch.create", json!({"plane":{"face":[10,0,5]},"name":"Side"})).unwrap()["sketch"].as_u64().unwrap();
+    let plane = h.app.session.model.state().sketch(sketch).unwrap().plane;
+    let at = |x: f64, z: f64| {
+        let p = plane.to_local(Vec3::new(x, 0.0, z));
+        json!([p.x, p.y])
+    };
+    h.app.run("sketch.rectangle.two_point", json!({"p0": at(5.0, 2.0), "p1": at(10.0, 8.0)})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    start_join(&mut h, sketch, "Z");
+    assert_eq!(target_bodies(&h), Some(vec!["Base".to_string()]), "the body the sketch is on");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let FeatureKind::Revolve { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("revolve") };
+    assert_eq!(targets, &["Base"]);
+    assert!(crate::open_meshing::session_world(&h.app.session).body("Under").is_some(), "Under stays apart");
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert_eq!(target_bodies(&h), Some(vec!["Base".to_string()]), "the edit shows the stored body");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        if let Some(input) = d.inputs.iter_mut().find(|i| i.label == "Target Bodies") {
+            input.items.clear();
+        }
+    }
+    h.frames(2);
+    assert_eq!(target_bodies(&h), Some(vec![]), "cleared, it stays All");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let f = h.app.session.doc.find_feature(&name).unwrap();
+    let FeatureKind::Revolve { targets, .. } = &f.kind else { panic!("revolve") };
+    assert!(targets.is_empty() && f.participants.is_empty(), "All: {targets:?}, {:?}", f.participants);
+    assert!(crate::open_meshing::session_world(&h.app.session).body("Under").is_none(), "All joins Under too");
+}

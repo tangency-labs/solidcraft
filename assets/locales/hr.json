@@ -1373,7 +1373,6 @@
   "dialog.dimension_insert_hint": "Kliknite drugu pogonsku kotu kako biste umetnuli njezin naziv",
   "dialog.dimension_name": "Kota: {name}",
   "dialog.edit_title": "UREDI {title}",
-  "dialog.no_shown_body": "Nema prikazanog tijela za promjenu: prikažite jedno ili odaberite Novo tijelo",
   "dialog.pattern_sketch_not_object": "Odaberite tijela ili značajke: skica nije ni jedno ni drugo. Ponovite njezine krivulje pomoću alata Niz ili Zrcali u samoj skici ili je najprije ekstrudirajte.",
   "dialog.select": "↖ Odaberi",
   "dialog.selected_count": "↖ Odabrano: {count}",

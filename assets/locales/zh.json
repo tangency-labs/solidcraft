@@ -2442,7 +2442,6 @@
   "dialog.new_sketch_hint": "为此特征绘制新草图：选择一个平面或平整的面。“完成草图”后返回此处；草图只有一个轮廓时会选中它，有多个轮廓时由您选择要使用的轮廓。",
   "dialog.new_sketch_return": "完成草图以返回 {command}",
   "dialog.no_cut_body": "没有勾选要切除的实体：请勾选一个，或选择其他操作",
-  "dialog.no_shown_body": "没有可更改的显示实体：请显示一个实体，或选择新建实体",
   "dialog.no_shown_body_show_one": "没有可更改的显示实体：请显示一个实体",
   "dialog.pattern_sketch_not_object": "请选择实体或特征：草图两者都不是。请用草图自身的阵列或镜像重复其曲线，或先将其拉伸。",
   "dialog.preview_alignment_on_hover": "悬停时预览对齐",

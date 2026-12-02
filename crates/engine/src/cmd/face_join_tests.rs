@@ -370,6 +370,41 @@ fn join_extrude_with_all_bodies_touched_takes_hidden_bodies_too() {
     }
 }
 
+/// `all_bodies_touched` on a Revolve from a profile on a body's face takes no default: every body
+/// the ring touches joins, not only the face's body. Without it the face's body is its target, as
+/// for an extrude (#17895). Sweep and Loft read it the same way.
+#[test]
+fn a_revolve_from_a_face_with_all_bodies_touched_joins_every_body_it_touches() {
+    for all in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Base"}));
+        // Crossed by the ring on the other side of the Z axis, apart from Base.
+        run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[-12,-2,3],"body_name":"Target"}));
+        // On Base's side face in the XZ plane, which holds the Z axis: a ring of radii 5 to 10.
+        let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[10,0,5]}}))["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(sketch).unwrap().plane;
+        let at = |x: f64, z: f64| {
+            let p = plane.to_local(Vec3::new(x, 0.0, z));
+            json!([p.x, p.y])
+        };
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": at(5.0, 2.0), "p1": at(10.0, 8.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        let params = json!({"sketch":sketch,"axis":"Z","angle":"360 deg","operation":"join","all_bodies_touched":all});
+        let id = run(&mut s, "solid.revolve", params)["feature"].as_u64().unwrap();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let f = s.doc.feature(id).unwrap();
+        let FeatureKind::Revolve { targets, .. } = &f.kind else { panic!("a revolve") };
+        let bodies = s.model.state().bodies.len();
+        if all {
+            assert!(targets.is_empty() && f.participants.is_empty(), "{targets:?} {:?}", f.participants);
+            assert_eq!(bodies, 1, "the ring joins Base and Target");
+        } else {
+            assert_eq!(targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Base"]);
+            assert_eq!(bodies, 2, "Target stays apart");
+        }
+    }
+}
+
 /// A redefine that asks for All (`all_bodies_touched`, no targets) takes every body the tool
 /// touches: participants stored before, the shown bodies when a body was hidden (#2464), are no
 /// scope of it. A redefine that doesn't ask for All keeps them.

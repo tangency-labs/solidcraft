@@ -649,3 +649,50 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
     assert_eq!(sections(&h), stored);
     assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
 }
+
+/// The Loft window shows the bodies a Join joins, and joins the body picked there (#17895).
+/// With none picked (All), a Join takes every body the material meets. Target Bodies stays after
+/// the rail rows, however many there are.
+#[test]
+fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
+    for picked in [vec![], vec!["Left"]] {
+        let mut h = Harness::new();
+        // Two slabs the lofted cylinder passes through: All joins both of them.
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":10,"corner":[8,-3,-5],"body_name":"Left"})).unwrap();
+        h.app.run("solid.box", json!({"length":6,"width":6,"height":15,"corner":[-3,8,30],"body_name":"Right"})).unwrap();
+        let (base, top, _) = setup(&mut h);
+        h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+        h.frames(3);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Profile { sketch: base, index: 0 }, Sel::Profile { sketch: top, index: 0 }];
+            let Kind::Loft { operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+            *operation = 1;
+        }
+        // The operation is picked by hand, as in the window's list.
+        h.ctx.data_mut(|m| m.insert_temp(crate::op_auto::picked_id(), true));
+        h.frames(2);
+        let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
+        assert_eq!(shown(&h), Some(vec![]), "sections on no body: All");
+        let labels = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels(&h).last(), Some(&"Target Bodies"), "{:?}", labels(&h));
+        if !picked.is_empty() {
+            crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
+            h.frames(2);
+            assert_eq!(shown(&h), Some(picked.iter().map(|n| n.to_string()).collect()));
+            assert_eq!(labels(&h).last(), Some(&"Target Bodies"), "{:?}", labels(&h));
+        }
+        ok(&mut h);
+        let FeatureKind::Loft { targets, rails, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("loft") };
+        assert!(rails.is_empty(), "Target Bodies is no rail: {rails:?}");
+        let targets: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+        let bodies = crate::open_meshing::session_world(&h.app.session).bodies.len();
+        if picked.is_empty() {
+            assert!(targets.is_empty(), "All stores no targets");
+            assert_eq!(bodies, 1, "the lofted cylinder joins both slabs");
+        } else {
+            assert_eq!(targets, picked, "the picked bodies");
+            assert_eq!(bodies, 2, "the slab that was not picked stays apart");
+        }
+    }
+}

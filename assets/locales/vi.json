@@ -2442,7 +2442,6 @@
   "dialog.new_sketch_hint": "Vẽ một phác thảo mới cho tính năng này: chọn một mặt phẳng hoặc một mặt phẳng của vật thể. Hoàn tất phác thảo sẽ quay lại đây; nếu phác thảo chỉ có một biên dạng thì biên dạng đó được chọn, nếu có nhiều hơn thì bạn chọn những biên dạng mình muốn.",
   "dialog.new_sketch_return": "Hoàn tất phác thảo để quay lại {command}",
   "dialog.no_cut_body": "Chưa chọn thân nào để cắt: hãy chọn một thân hoặc chọn thao tác khác",
-  "dialog.no_shown_body": "Không có thân khối đang hiển thị để thay đổi: hãy hiển thị một thân khối, hoặc chọn “Tạo mới Thân khối”",
   "dialog.no_shown_body_show_one": "Không có thân khối đang hiển thị để thay đổi: hãy hiển thị một thân khối",
   "dialog.pattern_sketch_not_object": "Hãy chọn thân khối hoặc tính năng: bản phác thảo không phải là cả hai. Lặp lại các đường cong của nó bằng Mảng hoặc Lấy đối xứng trong chính bản phác thảo, hoặc đùn khối nó trước.",
   "dialog.preview_alignment_on_hover": "Xem trước căn chỉnh khi di chuột",

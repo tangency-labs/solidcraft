@@ -2155,7 +2155,6 @@
   "dialog.hole_held_off_its_line": "A aresta de referência mantém este furo em uma linha que sai da face antes do ponto escolhido. Escolha onde a linha cruza a face, ou retire a aresta para mover o furo livremente.",
   "dialog.move_kept_axis": "Gira em torno do eixo salvo até você selecionar outro.",
   "dialog.move_kept_edge": "Gira em torno da aresta ou face salva até você selecionar outro eixo.",
-  "dialog.no_shown_body": "Nenhum corpo visível para alterar: mostre um ou escolha Novo corpo",
   "dialog.pattern_sketch_not_object": "Escolha corpos ou recursos: um esboço não é nenhum dos dois. Repita suas curvas com o Padrão ou Espelhar do próprio esboço, ou extrude-o primeiro.",
   "dialog.primitive_point_tip": "Um ponto que preenche X, Y e Z: clique aqui e depois clique em um vértice, aresta ou face do modelo, em um ponto de um esboço ou na origem.",
   "dialog.reference_edge_tip": "Uma aresta reta da face escolhida a partir da qual medir a distância abaixo: clique aqui e depois clique na aresta.",

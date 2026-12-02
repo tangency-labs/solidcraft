@@ -2417,7 +2417,6 @@
   "dialog.new_sketch_hint": "이 피처에 사용할 새 스케치를 그립니다. 평면이나 평평한 면을 선택하세요. 스케치 종료를 누르면 여기로 돌아옵니다. 프로파일이 하나뿐이면 자동으로 선택되고, 여러 개면 원하는 것을 선택합니다.",
   "dialog.new_sketch_return": "스케치를 종료하면 {command}(으)로 돌아갑니다",
   "dialog.no_cut_body": "절단할 바디가 선택되지 않았습니다. 하나를 선택하거나 다른 작업을 고르세요",
-  "dialog.no_shown_body": "변경할 수 있는 표시된 바디가 없습니다. 바디를 표시하거나 새 바디를 선택하세요",
   "dialog.no_shown_body_show_one": "변경할 수 있는 표시된 바디가 없습니다. 바디를 표시하세요",
   "dialog.pattern_sketch_not_object": "바디나 피처를 선택하세요. 스케치는 둘 다 아닙니다. 곡선은 스케치 안의 패턴이나 대칭 복사로 반복하거나, 먼저 돌출하세요.",
   "dialog.preview_alignment_on_hover": "마우스를 올리면 정렬 미리보기",

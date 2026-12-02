@@ -1591,11 +1591,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         };
     }
     let mut targets = string_list(cmd, p, "targets")?;
-    let all_touched = match p.get("all_bodies_touched") {
-        None => false,
-        Some(Value::Bool(all)) => *all,
-        Some(_) => return Err(bad(cmd, "`all_bodies_touched` must be true or false")),
-    };
+    let all_touched = all_bodies_touched(p, cmd)?;
     // Only a Join takes the bodies it runs to, so only a Join can keep them apart (#19671).
     if extent.to_body_apart && (operation != Operation::Join || !to_object) {
         return Err(bad(cmd, "`to_body_apart: true` needs a Join that runs to an object (`to` or `to2`)"));
@@ -1926,10 +1922,10 @@ fn shown_face_body(s: &Session, sketch: u64, cmd: &str) -> Result<Option<String>
 /// The bodies a Join named none for: the body whose face a profile sketch is on (the first
 /// sketch that is on one), as for an extrude, also in a component inside the active one, moved
 /// or turned (#5679; refused as [`shown_face_body`] says). Explicit `targets` or
-/// `participants` keep theirs.
+/// `participants` keep theirs, and `all_bodies_touched` takes no default.
 fn face_join_targets(s: &Session, p: &Value, operation: Operation, sketches: &[u64], cmd: &str) -> Result<Vec<BodyName>> {
     let mut targets = string_list(cmd, p, "targets")?;
-    if operation == Operation::Join && targets.is_empty() && string_list(cmd, p, "participants")?.is_empty() {
+    if operation == Operation::Join && targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty() {
         for sketch in sketches {
             if let Some(body) = shown_face_body(s, *sketch, cmd)? {
                 targets.push(body);
@@ -1938,6 +1934,17 @@ fn face_join_targets(s: &Session, p: &Value, operation: Operation, sketches: &[u
         }
     }
     Ok(targets.into_iter().map(BodyName).collect())
+}
+
+/// `all_bodies_touched`, the window's All: with no `targets`, a Join, Cut or Intersect takes every
+/// body it touches, at each rebuild, hidden or not, with no default of its own (no body a
+/// profile's face is on, no shown bodies kept as participants).
+pub(crate) fn all_bodies_touched(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("all_bodies_touched") {
+        None => Ok(false),
+        Some(Value::Bool(all)) => Ok(*all),
+        Some(_) => Err(bad(cmd, "`all_bodies_touched` must be true or false")),
+    }
 }
 
 /// The bodies a Join, Cut or Intersect that names none may change, less the hidden ones, when
@@ -2271,7 +2278,7 @@ fn revolve(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
-    let unnamed = targets.is_empty() && string_list(cmd, p, "participants")?.is_empty();
+    let unnamed = targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty();
     if let Some(body) = face_body.as_deref().filter(|_| unnamed && operation != Operation::NewBody) {
         // A cut changes the picked body only inside the active component (`cut_scope`).
         let st = s.model.state();
@@ -6316,7 +6323,7 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
     // A sweep from a face joins the body the face is on, as a revolve's does (#2747).
-    if targets.is_empty() && operation == Operation::Join && string_list(cmd, p, "participants")?.is_empty() {
+    if targets.is_empty() && operation == Operation::Join && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty() {
         targets.extend(face_body.clone().map(BodyName));
     }
     let profiles = match face_profile {
@@ -6646,7 +6653,11 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
     let operation = operation(p, cmd)?;
     let sketches: Vec<u64> = sections.iter().map(|sec| sec.sketch.0).collect();
     let mut targets = face_join_targets(s, p, operation, &sketches, cmd)?;
-    if operation == Operation::Join && string_list(cmd, p, "targets")?.is_empty() && string_list(cmd, p, "participants")?.is_empty() {
+    if operation == Operation::Join
+        && string_list(cmd, p, "targets")?.is_empty()
+        && !all_bodies_touched(p, cmd)?
+        && string_list(cmd, p, "participants")?.is_empty()
+    {
         let st = s.model.state();
         let candidates: Vec<_> = st
             .bodies
