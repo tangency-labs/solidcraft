@@ -3106,11 +3106,19 @@ fn fixed_anchors(sk: &solidcraft_engine::sketch::Sketch) -> Vec<(String, Fixed, 
             out.push((cu.id.clone(), Fixed::Curve(ci), at, dir));
         }
     }
-    let shown_by_curve = |pi: usize| {
-        sk.curves.iter().enumerate().any(|(ci, cu)| cu.kind.uses(pi) && (sk.curve_locked(ci) || sk.equations.iter().any(|e| e.curve == cu.id)))
-    };
+    // The points of locked and equation curves, found in one pass over the curves.
+    let mut shown_by_curve = vec![false; sk.points.len()];
+    for (ci, cu) in sk.curves.iter().enumerate() {
+        if sk.curve_locked(ci) || sk.equations.iter().any(|e| e.curve == cu.id) {
+            for pi in cu.kind.point_ids() {
+                if let Some(shown) = shown_by_curve.get_mut(pi) {
+                    *shown = true;
+                }
+            }
+        }
+    }
     for (pi, pt) in sk.points.iter().enumerate() {
-        if pi != 0 && pt.fixed && pt.link.is_none() && !shown_by_curve(pi) {
+        if pi != 0 && pt.fixed && pt.link.is_none() && !shown_by_curve.get(pi).copied().unwrap_or(false) {
             out.push((pt.id.clone(), Fixed::Point(pi), pt.pos, None));
         }
     }
@@ -3839,6 +3847,8 @@ mod glyph_zoom_tests {
         h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"})).unwrap();
         h.app.run("sketch.line", json!({"points": [[20, 0], [40, 10]], "infer": false, "ids": ["l"]})).unwrap();
         h.app.run("sketch.point", json!({"point": [30, "Y"], "id": "p", "connect": false})).unwrap();
+        // An equation curve's fit points are fixed, placed by its formula: they show no glyph.
+        h.app.run("sketch.equation_curve", json!({"x": "t", "y": "t * t - 30", "start": -2, "end": 2})).unwrap();
         h.call("ui.view", json!({"view": "top"}));
         h.settle();
         h.frames(2);
