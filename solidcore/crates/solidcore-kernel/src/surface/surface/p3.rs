@@ -2402,8 +2402,10 @@ fn with_pole_v(domain: Extent2d, pole_v: &Extent1d) -> Extent2d {
 }
 
 /// Whether `surface` sweeps a planar generator round an axis, its STEP u the sweep angle in
-/// degrees, and inverts in closed form over its own sweep: a cone, or a torus or surface of
-/// revolution with a planar generator.
+/// degrees, and inverts in closed form over its own sweep: a cone or a sphere, or a torus or
+/// surface of revolution with a planar generator. A sphere's two faces split along a meridian
+/// (a half-sphere cap the boolean leaves in two) cover each other across the turn, as a split
+/// cone's do.
 pub(crate) fn sweeps_in_closed_form(surface: &Surface) -> bool {
     match surface.kind() {
         SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) => true,
