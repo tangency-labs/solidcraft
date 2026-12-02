@@ -1226,7 +1226,9 @@ fn a_new_library_is_made_in_its_own_folder_and_read_back_at_once() {
 /// the folder once (the folder check's own words, not the path again in front of them).
 #[test]
 fn a_write_outside_the_callers_folders_names_its_folder_once() {
-    let dir = tempfile::tempdir().unwrap();
+    // The temporary folder spelled with long names: a caller's folder list refuses Windows short
+    // (8.3) names, which `std::env::temp_dir` can give.
+    let dir = tempfile::Builder::new().prefix("solidcraft-library-scope-").tempdir_in(crate::vfs::temp_dir()).unwrap();
     let place = dir.path().join("libraries");
     std::fs::create_dir_all(&place).unwrap();
     let libraries = libraries_of(vec![row(Place::Folder(path(&place)))]);
