@@ -2587,10 +2587,11 @@ impl Dialog {
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         // A body picked into Target Bodies is a choice by hand: Extrude stops choosing its
         // operation now, before a check (at once on the web) can turn Join and the pick away.
-        if self.inputs.get(self.active).is_some_and(|i| i.label == EXTRUDE_TARGETS)
-            && let Kind::Extrude { auto_op, .. } = &mut self.kind
-        {
-            *auto_op = false;
+        if self.inputs.get(self.active).is_some_and(|i| i.label == EXTRUDE_TARGETS) {
+            if let Kind::Extrude { auto_op, .. } = &mut self.kind {
+                *auto_op = false;
+            }
+            clear_hole_saved_targets(self, self.active);
         }
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if is_fillet {
@@ -2737,6 +2738,9 @@ impl Dialog {
                 // same: unticking Tangent Chain keeps it.
                 inp.chain_seeds.push((x, None));
             }
+        }
+        if accepted || !add {
+            clear_hole_saved_targets(self, self.active);
         }
         // A marquee that took something is the pick a waiting pick field waited for (#10428).
         if accepted {
@@ -2919,6 +2923,7 @@ impl Dialog {
             gone.extend(seeds);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, i);
+        clear_hole_saved_targets(self, i);
         let Some(inp) = self.inputs.get_mut(i) else { return };
         match (shell_chain, item, state.as_ref()) {
             (true, Sel::Face { body, index, .. }, Some(st)) => {
@@ -4811,6 +4816,14 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
     d.sync_thread(s);
 }
 
+/// Changing a Hole's Target Bodies drops any saved wildcard (`participants: ["*"]`) preserved from
+/// Edit Feature so a subsequent clear returns to automatic scoping (#25466).
+fn clear_hole_saved_targets(d: &mut Dialog, index: usize) {
+    if matches!(d.kind, Kind::Hole { .. }) && d.inputs.get(index).is_some_and(|i| i.label == EXTRUDE_TARGETS) {
+        d.extra.remove("participants");
+    }
+}
+
 /// The clear button of input `i`: its picks go and it becomes the active, waiting input.
 pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     crate::dialogs_assembly::clear_alignment(&mut d.kind, i);
@@ -4818,6 +4831,7 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
         d.extra.remove(key);
     }
     crate::dialogs_cell_grid::input_touched(&d.kind, &mut d.extra, i);
+    clear_hole_saved_targets(d, i);
     if d.listed == Some(i) {
         d.listed = None;
         d.list_hover = None;
@@ -12907,6 +12921,23 @@ mod refused_ok_tests {
         assert!(h.app.dialog.is_none());
         assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["*"]);
         assert!(has_bore(&h, "Wall") && has_bore(&h, "Back") && has_bore(&h, "Third"));
+
+        // Picking a body and then clearing Target Bodies on that wildcard Hole discards `["*"]`
+        // and returns it to automatic scoping (only the sketch's host Wall).
+        h.app.edit_feature(id);
+        h.frames(2);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            let ti = d.inputs.iter().position(|i| i.label == EXTRUDE_TARGETS).unwrap();
+            d.active = ti;
+            d.pick(&h.app.session, Sel::Body { name: "Wall".into() });
+            clear_input(d, ti);
+        }
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
+        assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back") && !has_bore(&h, "Third"));
     }
 
     #[test]
