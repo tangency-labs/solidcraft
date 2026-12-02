@@ -38,6 +38,25 @@ pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: Boo
     })
 }
 
+/// Where `p` lies against `region`, decided exactly by each loop's even–odd test; on a loop or
+/// within rounding of it is the boundary. solidcore's
+/// ([`solidcore_ops::prism::region_place`]).
+pub fn region_place(region: &Region2, p: Vec2) -> Result<solidcraft_kernel_api::RegionPlace> {
+    use solidcore_ops::prism::RegionPlace as Place;
+    use solidcraft_kernel_api::RegionPlace;
+    let place = crate::guard("region place", || {
+        solidcore_ops::prism::region_place(region, p).map_err(|e| match e {
+            solidcore_ops::Error::Argument => KernelError::Invalid("region place: a point that is not finite".into()),
+            e => planar_error(e),
+        })
+    })?;
+    Ok(match place {
+        Place::Inside => RegionPlace::Inside,
+        Place::Outside => RegionPlace::Outside,
+        Place::Boundary => RegionPlace::Boundary,
+    })
+}
+
 fn planar_operation(op: BoolOp) -> solidcore_ops::BooleanOp {
     match op {
         BoolOp::Union => solidcore_ops::BooleanOp::Union,

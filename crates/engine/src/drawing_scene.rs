@@ -1210,7 +1210,8 @@ fn wall_outlines(
     // obscure these edges. Clip their display curves as the view clips sketch curves.
     let chord = request.chord_mm / frame.scale().factor();
     let placed = mesh_lines::placed(s, &set.state, |b| occluders.contains(b.name.as_str()), CMD)?;
-    let scene = mesh_lines::prepare_placed(&placed, CMD, chord, Ask { tangent_edges: false, sources: false }, |e| e.to_string())?;
+    let scene =
+        mesh_lines::prepare_placed(&placed, CMD, chord, Ask { tangent_edges: false, sources: false, tangent_joins: false }, |e| e.to_string())?;
     let mut parts = Vec::with_capacity(edges.len());
     let mut points_left = MAX_RECORDS;
     for (plane, edge) in edges {
@@ -1752,7 +1753,7 @@ struct Assembly {
     dimensions: Vec<DimensionState>,
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
-    gap_obstacles: solidcraft_kernel::drawing_centre_mark::GapObstacles,
+    gap_obstacles: solidcraft_features_drawing::drawing_centre_mark::GapObstacles,
     gap_checks: usize,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
