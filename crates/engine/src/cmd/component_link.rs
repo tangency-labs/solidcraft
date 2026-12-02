@@ -9181,7 +9181,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let step_path = dir.join("bracket.step");
 
-        let box_body = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let box_body = solidcraft_kernel::box_solid([0.0; 3].into(), [10.0, 10.0, 10.0].into()).unwrap();
         let at = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let products = vec![
             solidcraft_kernel::ExportProduct { name: "Asm".into(), bodies: Vec::new(), children: vec![(1, at, "Inst".into())] },
@@ -9311,7 +9311,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let step_path = dir.join("board.step");
 
-        let pin = solidcraft_kernel::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(2.0, 2.0, 10.0)).unwrap();
+        let pin = solidcraft_kernel::box_solid([0.0; 3].into(), [2.0, 2.0, 10.0].into()).unwrap();
         let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
         let products = vec![
             solidcraft_kernel::ExportProduct {
