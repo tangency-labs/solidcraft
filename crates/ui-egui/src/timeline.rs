@@ -219,20 +219,63 @@ fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u
     face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
 }
 
-/// The feature of the face, edge or vertex under the pointer in the view.
+/// The sketch feature `sketch`, if the design has it.
+fn sketch_feature(app: &SolveApp, sketch: u64) -> Option<u64> {
+    app.session.doc.feature(sketch).filter(|feature| matches!(feature.kind, FeatureKind::Sketch { .. })).map(|feature| feature.id)
+}
+
+/// The construction plane, axis or point named `name`. Origin planes and axes are no feature.
+fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
+    app.session
+        .doc
+        .features
+        .iter()
+        .find(|feature| {
+            feature.name == name
+                && matches!(
+                    feature.kind,
+                    FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. }
+                )
+        })
+        .map(|feature| feature.id)
+}
+
+/// The feature of the face, edge or vertex under the pointer in the view, or the sketch or
+/// construction feature under it (#25290).
 pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
+    use crate::viewport::Hit;
     match &app.viewport.hover {
-        Some(crate::viewport::Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
-        Some(crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
+        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(
+            Hit::SketchPoint { sketch, .. }
+            | Hit::PlacedSketchPoint { sketch, .. }
+            | Hit::SketchPoint3d { sketch, .. }
+            | Hit::SketchMidpoint { sketch, .. }
+            | Hit::SketchCurve { sketch, .. }
+            | Hit::Profile { sketch, .. },
+        ) => sketch_feature(app, *sketch),
+        Some(Hit::Plane { name, .. } | Hit::Axis { name } | Hit::ConstructionPoint { name }) => construction_feature(app, name),
         _ => None,
     }
 }
 
-/// The feature of the first face or edge picked in the view.
+/// The feature of the first face or edge picked in the view, or of the first sketch geometry,
+/// profile or construction feature picked there.
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
+    use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
-        solidcraft_engine::Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
-        solidcraft_engine::Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
+        Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Profile { sketch, .. }
+        | Sel::ExternalSketchCurve { sketch, .. }
+        | Sel::ExternalSketchPoint { sketch, .. }
+        | Sel::PlacedSketchPoint { sketch, .. }
+        | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => {
+            app.session.active_sketch.and_then(|sketch| sketch_feature(app, sketch))
+        }
+        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => construction_feature(app, name),
         _ => None,
     })
 }
@@ -4867,6 +4910,39 @@ mod tests {
             assert_eq!(h.app.viewport.hover_feature, None, "left={left}");
             assert_eq!(super::from_view(&h.app), [None, None], "left={left}");
         }
+    }
+
+    #[test]
+    fn view_hover_and_pick_of_a_sketch_or_construction_plane_highlight_it_in_the_timeline_25290() {
+        use crate::viewport::Hit;
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_timeline = true;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"MySketch"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Lid"})).unwrap();
+        let sketch = h.app.session.doc.find_feature("MySketch").unwrap().id;
+        let lid = h.app.session.doc.find_feature("Lid").unwrap().id;
+        h.frames(2);
+        let point = solidcore_record::Vec3::ZERO;
+        let curve = Hit::SketchCurve { sketch, id: "l1".into(), straight: true, point, ink_frame: None };
+        for (hit, lit, what) in [
+            (curve, Some(sketch), "a curve of the sketch"),
+            (Hit::Profile { sketch, index: 0 }, Some(sketch), "a profile of the sketch"),
+            (Hit::Plane { name: "Lid".into(), point }, Some(lid), "a construction plane"),
+            (Hit::Plane { name: "XY".into(), point }, None, "an origin plane is no feature"),
+        ] {
+            h.app.viewport.hover = Some(hit);
+            assert_eq!(super::from_view(&h.app), [lit, None], "{what}");
+        }
+        h.app.viewport.hover = None;
+        h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+        assert_eq!(super::from_view(&h.app), [None, Some(sketch)], "a profile picked in the view");
+        h.app.session.selection = vec![Sel::Plane { name: "Lid".into() }];
+        assert_eq!(super::from_view(&h.app), [None, Some(lid)], "a construction plane picked in the view");
     }
 
     #[test]
