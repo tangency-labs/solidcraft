@@ -195,7 +195,7 @@ impl FaceSurface {
 /// the form does not evaluate or the record has no such face.
 #[must_use]
 pub fn face_form_turns(record: &Brep, face: usize) -> Option<bool> {
-    kernel().face_form_turns(record, face)
+    kernel().face_form_turns(record.faces.get(face)?)
 }
 
 /// How far face `face` of `body` rises along `axis` (a unit vector) above the plane through
