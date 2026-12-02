@@ -1076,6 +1076,7 @@ impl SolveApp {
 
     /// Take a control request off the window thread when it computes long (see the module
     /// notes). Returns it when it should simply run here now.
+    #[cfg(test)]
     pub(crate) fn offload_control(&mut self, ctx: &egui::Context, req: ControlRequest) -> Option<ControlRequest> {
         self.offload_control_into(ctx, req, JobTarget::App)
     }
