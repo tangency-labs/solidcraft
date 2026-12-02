@@ -158,6 +158,8 @@ const XORD: usize = ORDER + 1;
 /// The coefficients of a series in two variables of total degree at most `XORD`.
 const LEN: usize = (XORD + 1) * (XORD + 2) / 2;
 
+/// The enclosure of a quantity nothing is known of yet.
+const WHOLE: Ivl = Ivl::new(f64::NEG_INFINITY, f64::INFINITY);
 const IZ: Ivl = Ivl::new(0.0, 0.0);
 
 /// What an enclosure cost, machine independent.
@@ -1005,6 +1007,15 @@ struct Item {
     depth: u32,
     /// The remainder degree it is evaluated at ([`FIRST_ORDER`], then [`ORDER`]).
     order: usize,
+    /// Evaluated again at [`ORDER`] before it is cut (a starting cell).
+    promote: bool,
+    /// The order its halves are evaluated at once it is cut: [`ORDER`] where the full order
+    /// narrowed it at least as much as a cut would, else [`FIRST_ORDER`] (a rational piece
+    /// whose high derivatives' enclosures are wider than the cell's whole range).
+    child_order: usize,
+    /// An enclosure of this same cell's integral already proved (by its lower-order model),
+    /// intersected with the one it is evaluated to: [`WHOLE`] for a new cell.
+    prior: Ivl,
     /// A strip cell whose width is mostly a gap no cut removes ([`Work::strip_cell`]): kept
     /// as it is.
     settled: bool,
@@ -1672,14 +1683,34 @@ impl<'a> Work<'a> {
 
     /// Adds the cells of one pcurve on face `face`: each polynomial piece, cut where it may
     /// cross a knot line of the surface, swept down to the base.
+    ///
+    /// Below the level its trim is in, a cell's integral is `int H_j(u(t)) u'(t) dt` with
+    /// `H_j(u) = int g dv` over the whole level `j`: it depends on `u(t)` alone, so the
+    /// whole-level cells of consecutive pieces sum to `K_j(u(t_e)) - K_j(u(t_s))` (`K_j' =
+    /// H_j`) over the run of pieces above that level, whatever the trim does in between
+    /// ([`Work::add_run`]). Only the cell of the level each piece lies in follows the trim.
     fn add_piece(&mut self, face: usize, cn: &NurbsCurve, dir: f64) -> Result<()> {
         let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
         let lines_u = fg.lines_u.clone();
         let levels = fg.levels.clone();
         let lines_v = levels.get(1..).unwrap_or(&[]);
+        // for each level, where the run of pieces above it began
+        let mut runs: Vec<Option<f64>> = vec![None; levels.len()];
+        let mut last = None;
         for (s, a, z) in curve_spans(cn) {
+            // the identity holds where `u(t)` is continuous: a knot of full multiplicity
+            // inside the curve may be a jump, and ends every run
+            let jump = cn.u.iter().filter(|&&k| k == a).count() > cn.p;
+            if let (true, Some(end)) = (jump, last) {
+                for (j, run) in runs.iter_mut().enumerate() {
+                    if let Some(start) = run.take() {
+                        self.add_run(face, cn, dir, j, start, end)?;
+                    }
+                }
+            }
             // a piece of constant u has no flux (its cells' integrand carries u' = 0): no
-            // cells, and the enclosure is that of the other pieces
+            // cells, and the enclosure is that of the other pieces; nor does it end a run,
+            // whose ends' u it leaves as they are
             if constant_u(cn, s) {
                 continue;
             }
@@ -1698,29 +1729,126 @@ impl<'a> Work<'a> {
                 let &[t0, t1] = pair else {
                     continue;
                 };
-                // the decomposition below the trim, by where its middle lies: the whole
-                // spans under it and the part of the span it is in
+                // the level the trim is in, by where its middle lies
                 let mid = curve_derivs_over(cn, Ivl::from(0.5 * (t0 + t1)), 0, Some(s))?;
                 let vc = mid.first().map_or(f64::NAN, |p| p.y.mid());
                 let j_top = levels.iter().rposition(|&l| l <= vc).unwrap_or(0);
-                for j in 0..=j_top {
-                    let whole = j < j_top;
-                    if !whole && levels.get(j).is_some_and(|&l| constant_v_at(cn, s, l)) {
-                        continue;
+                for (j, run) in runs.iter_mut().enumerate() {
+                    if j < j_top {
+                        run.get_or_insert(t0);
+                    } else if let Some(start) = run.take() {
+                        self.add_run(face, cn, dir, j, start, last.unwrap_or(t0))?;
                     }
-                    self.push(Item {
-                        kind: Kind::Sweep { piece, j, whole },
-                        t: (t0, t1),
-                        s: (0.0, 1.0),
-                        depth: 0,
-                        order: FIRST_ORDER,
-                        settled: false,
-                        least: 0.0,
-                        enc: IZ,
-                        split_t: true,
-                    })?;
+                }
+                last = Some(t1);
+                if levels.get(j_top).is_some_and(|&l| constant_v_at(cn, s, l)) {
+                    continue;
+                }
+                self.push(Item {
+                    kind: Kind::Sweep {
+                        piece,
+                        j: j_top,
+                        whole: false,
+                    },
+                    t: (t0, t1),
+                    s: (0.0, 1.0),
+                    depth: 0,
+                    order: FIRST_ORDER,
+                    promote: true,
+                    child_order: ORDER,
+                    prior: WHOLE,
+                    settled: false,
+                    least: 0.0,
+                    enc: IZ,
+                    split_t: true,
+                })?;
+            }
+        }
+        if let Some(end) = last {
+            for (j, run) in runs.into_iter().enumerate() {
+                if let Some(start) = run {
+                    self.add_run(face, cn, dir, j, start, end)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The whole-level cells of level `j` under the run of pcurve `cn` from `ts` to `te`:
+    /// `K_j(u(te)) - K_j(u(ts))`, as the flux of straight pieces along the level from `u(ts)`
+    /// to `u(te)`, one for each knot span of the surface they cross (so each is one polynomial
+    /// piece of it). The ends' u are enclosures, and the pieces end at their middles: each
+    /// end's error is at most its width times `int |g| dv` over the level there, added to the
+    /// fixed terms, as [`Work::rounding_gap`] bounds a loop's.
+    fn add_run(
+        &mut self,
+        face: usize,
+        cn: &NurbsCurve,
+        dir: f64,
+        j: usize,
+        ts: f64,
+        te: f64,
+    ) -> Result<()> {
+        let fg = self.faces.get(face).ok_or_else(|| defect(NO_ENTRY))?;
+        let (Some(&a), Some(&top)) = (fg.levels.get(j), fg.levels.get(j + 1)) else {
+            return Err(defect(
+                "a run of whole cells has no level above it, though a cell is whole only \
+                 below the top level its trim reaches",
+            ));
+        };
+        let mut ends = [0.0; 2];
+        for (slot, t) in ends.iter_mut().zip([ts, te]) {
+            let d = curve_derivs_over(cn, Ivl::from(t), 0, None)?;
+            let u = d.first().ok_or_else(|| defect(NO_DERIVATIVE))?.x;
+            let g = g_integral(&fg.cn, u, a, top, &self.weight)?;
+            let gap = Ivl::from(width(u)) * Ivl::from(g);
+            self.fixed = self.fixed + Ivl::new(-gap.hi, gap.hi);
+            *slot = u.mid();
+        }
+        let [us, ue] = ends;
+        if us == ue {
+            return Ok(());
+        }
+        // the surface's knot lines strictly between the ends, in the run's direction
+        let (lo, hi) = (us.min(ue), us.max(ue));
+        let mut stops: Vec<f64> = fg
+            .lines_u
+            .iter()
+            .copied()
+            .filter(|&k| lo < k && k < hi)
+            .collect();
+        if ue < us {
+            stops.reverse();
+        }
+        let mut at = us;
+        for next in stops.into_iter().chain([ue]) {
+            let seg = segment([at, top], [next, top])?;
+            let piece = self.pieces.len();
+            self.pieces.push(Piece {
+                face,
+                cn: seg,
+                span: 1,
+                dir,
+            });
+            self.push(Item {
+                kind: Kind::Sweep {
+                    piece,
+                    j,
+                    whole: true,
+                },
+                t: (0.0, 1.0),
+                s: (0.0, 1.0),
+                depth: 0,
+                order: FIRST_ORDER,
+                promote: true,
+                child_order: ORDER,
+                prior: WHOLE,
+                settled: false,
+                least: 0.0,
+                enc: IZ,
+                split_t: true,
+            })?;
+            at = next;
         }
         Ok(())
     }
@@ -1809,6 +1937,9 @@ impl<'a> Work<'a> {
                     s: (0.0, 1.0),
                     depth: 0,
                     order: FIRST_ORDER,
+                    promote: true,
+                    child_order: ORDER,
+                    prior: WHOLE,
                     settled: false,
                     least: 0.0,
                     enc: IZ,
@@ -1887,10 +2018,12 @@ impl<'a> Work<'a> {
         if !taylor_used {
             it.order = ORDER;
         }
-        it.enc = enc;
+        // the lower order's enclosure of the same integral holds too: a model wider than the
+        // cell's earlier one never widens it
+        it.enc = intersect(enc, it.prior)?;
         it.split_t = split_t;
         let index = self.items.len();
-        let width = enc.hi - enc.lo;
+        let width = it.enc.hi - it.enc.lo;
         let key = if width >= 0.0 { width } else { f64::INFINITY };
         self.items.push(it);
         self.alive.push(true);
@@ -2532,7 +2665,7 @@ impl<'a> Work<'a> {
             if it.settled {
                 continue; // a gap no cut narrows: kept as it is
             }
-            if it.order < ORDER {
+            if it.promote && it.order < ORDER {
                 // evaluated again at the full order before it is cut
                 if let Some(a) = self.alive.get_mut(i) {
                     *a = false;
@@ -2543,7 +2676,18 @@ impl<'a> Work<'a> {
                 } else {
                     inf_count = inf_count.saturating_sub(1);
                 }
-                self.push(Item { order: ORDER, ..it })?;
+                self.push(Item {
+                    order: ORDER,
+                    promote: false,
+                    prior: it.enc,
+                    ..it
+                })?;
+                if let Some(n) = self.items.last_mut() {
+                    // a cut halves the cell, so the full order pays for its halves only where it
+                    // narrowed this cell at least as much
+                    let paid = !(width(n.enc) > 0.5 * width(it.enc));
+                    n.child_order = if paid { ORDER } else { FIRST_ORDER };
+                }
                 if let Some(n) = self.items.last() {
                     if is_area || (n.enc.lo.is_finite() && n.enc.hi.is_finite()) {
                         lo += n.enc.lo;
@@ -2572,12 +2716,18 @@ impl<'a> Work<'a> {
                 [(it.t.0, tm), (tm, it.t.1)].map(|t| Item {
                     t,
                     depth: it.depth + 1,
+                    order: it.child_order,
+                    promote: false,
+                    prior: WHOLE,
                     ..it
                 })
             } else if can_s {
                 [(it.s.0, sm), (sm, it.s.1)].map(|s| Item {
                     s,
                     depth: it.depth + 1,
+                    order: it.child_order,
+                    promote: false,
+                    prior: WHOLE,
                     ..it
                 })
             } else {
@@ -2656,7 +2806,14 @@ fn add_knot_crossings(
     lines_v: &[f64],
     out: &mut Vec<f64>,
 ) -> Result<()> {
-    let (hu, hv) = piece_hull(cn, s);
+    // the lines the curve can reach over `(a, z)`: within its piece's control hull and its
+    // enclosure over the interval (a short interval of a long piece reaches few of the
+    // lines the whole piece's hull spans, and a line it does not reach has no crossing)
+    let (hull_u, hull_v) = piece_hull(cn, s);
+    let d = curve_derivs_over(cn, Ivl::new(a, z), 0, Some(s))?;
+    let p = d.first().copied().ok_or_else(|| defect(NO_DERIVATIVE))?;
+    let within = |h: Ivl, e: Ivl| Ivl::new(h.lo.max(e.lo), h.hi.min(e.hi));
+    let (hu, hv) = (within(hull_u, p.x), within(hull_v, p.y));
     let mut samples: Option<Vec<(f64, [f64; 2])>> = None;
     for (c, lines, h) in [(0usize, lines_u, hu), (1, lines_v, hv)] {
         if h.lo.partial_cmp(&h.hi) != Some(core::cmp::Ordering::Less) {
