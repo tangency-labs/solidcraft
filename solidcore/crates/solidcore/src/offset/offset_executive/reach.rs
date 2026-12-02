@@ -3591,6 +3591,92 @@ fn corner_refusal(
     side_misses_face(b, [first, second], &[Some(vertex)], is_moved)
 }
 
+/// (not in the fork, solidcraft#18252) The reason a corner of two planes and a cone or
+/// cylinder, the `three` surfaces of `faces` at `vertex` (`p`), whose planes' line is proved
+/// apart from the quadric ([`CornerMeeting::Nowhere`] on a line `line` says exists), has
+/// nowhere to go: the quadric's face stays, a plane's face moves, its old plane crossed the
+/// quadric at the vertex (more than `tangent_sine` from tangent: a sharp edge, not a tangent
+/// one the move carries along), and its new plane and the quadric have no common point within
+/// more than the B-rep tolerance of the vertex ([`quadric::plane_apart_near`]): the moved
+/// plane passes the kept wall there (a notch through the rim of a drafted block's side,
+/// passed leaning in or left inside the top leaning out), so the vertex has no image and the
+/// wall would have to be cut back or closed ([`OffsetFailure::SideMissesFace`]). `None`
+/// otherwise: the corner adds no reach, as before.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the old plane's exact class.
+#[allow(clippy::too_many_arguments)] // the corner's context
+fn corner_passes_wall(
+    k: &Kernel,
+    b: &Brep,
+    vertex: crate::topology::VertexId,
+    p: Vec3,
+    faces: [Option<FaceId>; 3],
+    three: [&Exact; 3],
+    is_moved: &dyn Fn(Option<FaceId>) -> bool,
+    tangent_sine: f64,
+) -> Result<Option<SolidError>> {
+    let mut wall = None;
+    let mut planes = Vec::new();
+    for (&f, c) in faces.iter().zip(three) {
+        match c {
+            Exact::Plane(t) => planes.push((f, *t)),
+            Exact::Quadric(q) => wall = Some((f, *q)),
+            _ => return Ok(None),
+        }
+    }
+    let (Some((side, q)), [_, _]) = (wall, planes.as_slice()) else {
+        return Ok(None);
+    };
+    let Some(side) = side.filter(|_| !is_moved(side)) else {
+        return Ok(None);
+    };
+    let Some(gradient) = quadric::gradient_at(&q, p) else {
+        return Ok(None);
+    };
+    let g = [gradient.x.v, gradient.y.v, gradient.z.v];
+    for (face, plane) in planes {
+        let Some(face) = face.filter(|_| is_moved(face)) else {
+            continue;
+        };
+        // the old plane, crossing the wall at the vertex
+        let old = match crate::topology::face::p2::surface(b, face)? {
+            Some(s) => exact_class(k, s, b.tolerance())?,
+            None => None,
+        };
+        let Some(Exact::Plane(old)) = old else {
+            continue;
+        };
+        let n = [old.raw.x, old.raw.y, old.raw.z].map(Ivl::from);
+        let cross = [
+            n[1] * g[2] - n[2] * g[1],
+            n[2] * g[0] - n[0] * g[2],
+            n[0] * g[1] - n[1] * g[0],
+        ];
+        let square = |v: [Ivl; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        let sine = (tangent_sine * tangent_sine).max(EFF_ZERO);
+        let bound = Ivl::from(sine) * square(n) * square(g);
+        // (a bound not a number decides nothing: not transverse)
+        let transverse = square(cross).lo > bound.hi;
+        if !transverse {
+            continue;
+        }
+        let clear =
+            quadric::plane_apart_near(plane.point, plane.raw, &q, p).filter(|&h| h > b.tolerance());
+        if let Some(clear) = clear {
+            let why = OffsetFailure::SideMissesFace {
+                face,
+                side,
+                vertex,
+                clear,
+            };
+            return Ok(Some(Failure::new(LOCAL_OP, why).into_error()));
+        }
+    }
+    Ok(None)
+}
+
 /// A vertex of a face whose corner [`corner`] bounds, with the tolerances it decides by.
 #[derive(Debug, Clone, Copy)]
 struct Corner {
@@ -3697,6 +3783,29 @@ fn corner(
                     let meeting = corner_with_quadric(p, x, y, q, at.tangent_sine, at.tolerance);
                     match meeting {
                         CornerMeeting::Within(reach) => Some(reach),
+                        // (solidcraft#18252) the planes' line apart from the quadric at a
+                        // corner of three faces: a moved plane that passes a kept wall
+                        // there is refused naming the wall, where that is proved
+                        CornerMeeting::Nowhere
+                            if others.len() == 2
+                                && planes_line(p, x, y, at.tangent_sine).is_some() =>
+                        {
+                            let faces = [at.own, Some(*fc), Some(*fd)];
+                            let named = corner_passes_wall(
+                                k,
+                                b,
+                                at.vertex,
+                                p,
+                                faces,
+                                three,
+                                is_moved,
+                                at.tangent_sine,
+                            )?;
+                            if let Some(named) = named {
+                                return Err(named);
+                            }
+                            None
+                        }
                         CornerMeeting::Nowhere => None,
                         CornerMeeting::Uncertified => return Err(refuse()),
                     }

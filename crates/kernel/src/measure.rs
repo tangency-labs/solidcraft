@@ -1,6 +1,7 @@
 use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
+use solidcraft_geom::prelude::*;
 
 use crate::Result;
 use crate::body::Body;
@@ -209,6 +210,25 @@ pub fn measure_mass_many(bodies: &[&Body]) -> Vec<Result<MassMeasure>> {
 /// its exact box read there), so the span is the body's own, not the shadow of its world box.
 /// A mesh body has no solidcore form and is refused.
 pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    let _span = solidcraft_profile::span("kernel", "levels_along");
+    // Along an axis the body's own exact box gives the span: no copy turned into the plane's frame.
+    let n = plane.normal();
+    let len = n.len();
+    if len.is_finite() && len > 0.0 && !b.is_mesh() {
+        let n = n / len;
+        let axes = [n.x, n.y, n.z];
+        if let Some(axis) = axes.iter().position(|c| (c.abs() - 1.0).abs() <= 1e-12) {
+            let sign = axes.get(axis).copied().unwrap_or(1.0).signum();
+            let bb = b.exact_bounds()?;
+            let pick = |v: solidcore_record::Vec3| [v.x, v.y, v.z].get(axis).copied().unwrap_or(f64::NAN);
+            let at = pick(plane.origin);
+            let (lo, hi) = ((pick(bb.min) - at) * sign, (pick(bb.max) - at) * sign);
+            let span = if sign > 0.0 { [lo, hi] } else { [hi, lo] };
+            if span.iter().all(|v| v.is_finite()) {
+                return Ok(span);
+            }
+        }
+    }
     let form = b.ops_body_result("the body's reach along the plane's normal", || {
         crate::KernelError::Failed("the body's reach along the plane's normal: the body has no solidcore form".into())
     })?;
@@ -216,6 +236,47 @@ pub fn levels_along(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2
     let (o, x, y) = (plane.origin, plane.x, plane.y);
     ops.levels_along([o.x, o.y, o.z], [x.x, x.y, x.z], [y.x, y.y, y.z])
         .map_err(|e| crate::KernelError::Invalid(format!("the body's reach along the plane's normal can't be measured: {e}")))
+}
+
+/// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
+/// reach ([`levels_along`]), and only the box's corners to read.
+pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    let bb = b.exact_bounds()?;
+    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+    for k in 0..8 {
+        let c = Vec3::new(
+            if k & 1 == 0 { bb.min.x } else { bb.max.x },
+            if k & 2 == 0 { bb.min.y } else { bb.max.y },
+            if k & 4 == 0 { bb.min.z } else { bb.max.z },
+        );
+        let level = plane.height(c);
+        span = [span[0].min(level), span[1].max(level)];
+    }
+    Ok(span)
+}
+
+/// Whether some of `b` lies more than `tol` past `plane` (along its normal), when its box or its vertices tell:
+/// `Some(false)` when its box lies within `tol` of the plane or behind it, `Some(true)` when a vertex lies past it,
+/// `None` when neither does (a curve or a face may still bulge past). A mesh body is `None`.
+pub fn past_plane_by_box_or_vertex(b: &Body, plane: &solidcore_record::Plane, tol: f64) -> Result<Option<bool>> {
+    if b.is_mesh() {
+        return Ok(None);
+    }
+    if box_levels(b, plane)?[1] <= tol {
+        return Ok(Some(false));
+    }
+    let past = b.record().vertices.iter().any(|v| plane.height(Vec3::new(v.point[0], v.point[1], v.point[2])) > tol);
+    Ok(past.then_some(true))
+}
+
+/// Whether some of `b` lies more than `tol` past `plane` (along its normal): its box or its vertices tell
+/// ([`past_plane_by_box_or_vertex`]), and only else is its reach measured ([`levels_along`], which turns a copy).
+pub fn reaches_past_plane(b: &Body, plane: &solidcore_record::Plane, tol: f64) -> Result<bool> {
+    let _span = solidcraft_profile::span("kernel", "reaches_past_plane");
+    match past_plane_by_box_or_vertex(b, plane, tol)? {
+        Some(past) => Ok(past),
+        None => Ok(levels_along(b, plane)?[1] > tol),
+    }
 }
 
 /// Whether the endless line through `o` along `d` meets the box `b`, its sides included (never an
@@ -232,6 +293,7 @@ pub fn line_meets_box(b: &Aabb3, o: Vec3, d: Vec3) -> bool {
 /// ([`solidcore_ops::section_corners::reach_past`]); 0 when none of it lies past. A mesh body has
 /// no solidcore form and is refused.
 pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_record::Vec3) -> Result<f64> {
+    let _span = solidcraft_profile::span("kernel", "reach_past");
     let Some(form) = b.ops_body() else {
         return Err(crate::KernelError::Failed("how far the body runs past its end: the body has no solidcore form".into()));
     };
@@ -244,7 +306,6 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
 mod tests {
     use super::*;
     use crate::{BoolOp, boolean, cylinder, torus};
-    use solidcraft_geom::prelude::*;
 
     /// A line meets a box when it passes through it or along a side, never when it passes by, and
     /// never an empty box or a zero direction.

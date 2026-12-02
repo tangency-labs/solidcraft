@@ -97,11 +97,7 @@ fn unified_threads_require_a_saved_form_but_new_and_edited_threads_record_it() {
     // support).
     let mut legacy = saved;
     legacy["features"].as_array_mut().unwrap().last_mut().unwrap().as_object_mut().unwrap().remove("series");
-    // A released format names no pending changes, so there is no marker to take out then
-    // (`get_mut`: indexing would add a null `format_pending`, which a file may not have).
-    if let Some(pending) = legacy.get_mut("format_pending").and_then(Value::as_array_mut) {
-        pending.retain(|change| change.as_str() != Some("thread-series"));
-    }
+    crate::format_test_util::saved_without(&mut legacy, "thread-series");
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&legacy.to_string()).unwrap());
     let error = reopened.model.results.last().unwrap().error.as_deref().unwrap();
     assert!(error.contains("`1/4-20 UNC` is a unified designation, not metric"), "{error}");
@@ -4785,9 +4781,7 @@ fn saved_before_scale_dropped_threads(s: &Session) -> String {
     for f in v["features"].as_array_mut().unwrap() {
         f.as_object_mut().unwrap().remove("keeps_thread_records");
     }
-    if let Some(pending) = v.get_mut("format_pending").and_then(Value::as_array_mut) {
-        pending.retain(|name| name != "scale-drops-thread-records");
-    }
+    crate::format_test_util::saved_without(&mut v, "scale-drops-thread-records");
     v.to_string()
 }
 
