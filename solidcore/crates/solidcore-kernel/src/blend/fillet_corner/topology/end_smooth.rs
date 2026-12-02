@@ -930,7 +930,7 @@ pub(crate) fn cap_plane_through(
     k: &Kernel,
     target: &mut Brep,
     faces: [FaceId; 2],
-    origin: crate::math::Point3,
+    origin: Point3,
     normal: Vec3,
 ) -> Result<Surface> {
     let mut x = if normal.x.abs() < 0.9 {
