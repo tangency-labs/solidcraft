@@ -12,21 +12,22 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-mod assemble;
-mod backend;
+pub mod lip_refusal;
+pub use lip_refusal::LipRefusal;
+pub mod assemble;
+pub mod backend;
 mod blend;
 mod blend_corner;
 mod blend_smlib;
 mod blend_variable;
 #[cfg(test)]
 mod blend_wrong_way_tests;
-mod body;
+pub mod body;
 mod boolean_record;
 mod boundary;
 mod boundary_network;
 mod bridge;
-mod build;
-pub mod cam;
+pub mod build;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 mod continuity;
@@ -38,10 +39,7 @@ mod curvature_comb;
 mod delete_face;
 mod distance;
 pub mod dogbone;
-mod dome;
 mod draft_corners;
-pub mod drawing_centre_mark;
-mod emboss;
 pub mod entry_rise;
 mod eval_geometry;
 pub mod exact;
@@ -97,7 +95,6 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
-mod lip;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -117,14 +114,14 @@ mod mesh_cache;
 mod meshbody;
 #[cfg(test)]
 mod modify_history_tests;
-mod native;
-mod numbered;
-mod offset;
+pub mod native;
+pub mod numbered;
+pub mod offset;
 mod offset_backend;
 mod offset_curve;
 #[cfg(test)]
 mod offset_curve_tests;
-mod ops;
+pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
@@ -146,7 +143,7 @@ mod placement;
 #[cfg(test)]
 mod planar_faces_tests;
 mod plane_fit;
-mod point_path;
+pub mod point_path;
 mod polybool;
 mod polyhedron;
 mod prism;
@@ -155,12 +152,12 @@ mod prism_measure;
 pub mod profile;
 pub mod provenance;
 mod ray_pick;
-mod record;
+pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
 mod repair;
 mod round_face;
-mod route;
+pub mod route;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -174,7 +171,7 @@ mod smooth_edges;
 mod sphere_area_tests;
 #[cfg(test)]
 mod sphere_lens_tests;
-mod splitface;
+pub mod splitface;
 mod step;
 mod step_in;
 mod step_out;
@@ -188,7 +185,7 @@ mod surface_ruled;
 mod surface_second_derivative_tests;
 mod surface_trim;
 mod surface_untrim;
-mod surfaces;
+pub mod surfaces;
 mod sweep_api;
 mod sweep_path;
 #[cfg(test)]
@@ -354,20 +351,12 @@ pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
 pub use distance::point_closest;
 pub use distance::segment_closest;
-pub use dome::dome;
 pub use draft_corners::CornerFill;
 pub use draft_corners::CornerOption;
 pub use draft_corners::CornerRefusal;
 pub use draft_corners::CornerReport;
 pub use draft_corners::DraftCorner;
 pub use draft_corners::draft_corners;
-pub use emboss::cylinder_emboss_anchor;
-pub use emboss::emboss_anchor;
-pub use emboss::emboss_cylinder;
-pub use emboss::emboss_cylinder_at;
-pub use emboss::emboss_project_face;
-pub use emboss::has_cylinder_emboss_wall;
-pub use emboss::infer_cylinder_emboss;
 pub use eval_geometry::BoundaryEdge;
 pub use eval_geometry::CurveGeometry;
 pub use eval_geometry::FaceGeometry;
@@ -421,9 +410,6 @@ pub use iso::IsoLine;
 pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
-pub use lip::LipRefusal;
-pub use lip::raise_band;
-pub use lip::rim_band;
 pub use loft_blend::loft_blend;
 pub use loft_centerline::loft_along_centerline;
 pub use matchsurf::match_surface;
@@ -527,7 +513,6 @@ pub use route::cope_gap_moves;
 pub use route::curves;
 pub use route::cylinder;
 pub use route::default_cell_grid;
-pub use route::develop;
 pub use route::draft;
 pub use route::dxf;
 pub use route::extrude;
@@ -612,9 +597,8 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
-pub use solidcore_ops::dome::DomeRefusal;
-pub use solidcore_ops::dome::DomeShape;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, OpenStretch, SideEdges, flush_edges};
+pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::ParallelTurnError;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
@@ -625,11 +609,11 @@ pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
 pub use solidcore_ops::measure::{Straight, StraightBy};
-pub use solidcore_ops::section_reach as section;
-pub use solidcore_ops::section_reach::{box_reach, hatch_origin};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
+pub use solidcraft_features_drawing::ops::section_reach as section;
+pub use solidcraft_features_drawing::ops::section_reach::{box_reach, hatch_origin};
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors.
 pub use solidcraft_kernel_api as api;

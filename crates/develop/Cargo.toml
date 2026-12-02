@@ -11,5 +11,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcore-record = { workspace = true }
+solidcore-convert = { workspace = true }
+solidcore = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
+cad-values = { workspace = true }
 thiserror = { workspace = true }
