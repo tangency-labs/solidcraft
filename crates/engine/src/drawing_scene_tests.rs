@@ -8784,14 +8784,16 @@ fn four_equal_holes_round_one_circle_get_marks_and_a_bolt_circle() {
     let groups = automatic_scene_groups(&scene, front);
     assert_eq!(groups.len(), 5, "four marks and one bolt circle");
     let (crosses, circles): (Vec<_>, Vec<_>) = groups.iter().partition(|g| {
-        g.items.iter().all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcore_record::Seg2::Line { .. }))))
+        g.items
+            .iter()
+            .all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcraft_kernel::api::record::Seg2::Line { .. }))))
     });
     assert_eq!((crosses.len(), circles.len()), (4, 1));
     let boxes: Vec<_> = crosses.iter().map(|g| reach(g)).collect();
     let middle = boxes.iter().fold(Vec2::ZERO, |sum, (lo, hi, _)| sum + (*lo + *hi) * 0.5) * 0.25;
     for item in &circles[0].items {
         let Item::Stroke { path, pattern, .. } = item else { panic!("a stroke") };
-        let Some(solidcore_record::Seg2::Arc { center, radius, .. }) = path.first() else { panic!("an arc") };
+        let Some(solidcraft_kernel::api::record::Seg2::Arc { center, radius, .. }) = path.first() else { panic!("an arc") };
         assert!((radius - 12.5).abs() < 1e-6 && center.dist(middle) < 1e-6, "{center:?} {radius}");
         assert!(pattern.is_some());
     }
@@ -8813,7 +8815,9 @@ fn rows_and_uneven_rings_draw_marks_but_no_bolt_circle() {
         let groups = automatic_scene_groups(&scene, front);
         assert_eq!(groups.len(), marks, "{centres:?}");
         assert!(groups.iter().all(|g| {
-            g.items.iter().all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcore_record::Seg2::Line { .. }))))
+            g.items
+                .iter()
+                .all(|i| matches!(i, Item::Stroke { path, .. } if matches!(path.first(), Some(solidcraft_kernel::api::record::Seg2::Line { .. }))))
         }));
     }
 }

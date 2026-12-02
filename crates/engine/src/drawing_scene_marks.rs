@@ -273,7 +273,7 @@ fn bolt_circle_group(id: u64, centre: Vec2, radius: f64) -> Group {
     if centre.is_finite() && radius.is_finite() && radius > 0.0 {
         let (lengths_mm, phase_mm) = (vec![3.6, 0.54, 0.18, 0.54], 0.0);
         for start in [0.0, PI] {
-            let arc = solidcore_record::Seg2::Arc { center: centre, radius, start, sweep: PI };
+            let arc = solidcraft_kernel::api::record::Seg2::Arc { center: centre, radius, start, sweep: PI };
             items.push(Item::Stroke {
                 path: vec![arc],
                 closed: false,
