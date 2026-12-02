@@ -762,3 +762,19 @@ fn a_bottom_moves_out_past_two_pins_overlapping_or_apart() {
         bottom_moved_past_two_pins(y, 0.07);
     }
 }
+
+/// tangency-labs/solidcraft#25355: the pins touch exactly (y 0.07), side to side along the
+/// line x 1.5, y 0, and share no area, so the bottom moved out 0.07 leaves
+/// 4 x 4 x 1.07 + 2 pi 0.07^2 0.07 = 17.12 + 0.0021551326 = 17.1221551326 (and moved in 0.05,
+/// 16 x 0.95 + 2 pi 0.07^2 0.19). The move was refused before anything changed: the boolean
+/// splits each pin's side in two at the touch, so at the touch on the bottom four cylinder
+/// faces meet, two pieces of each pin's cylinder, and the extension reach had no bound for a
+/// corner of three quadrics unless every two are parallel.
+#[test]
+fn a_bottom_moves_past_two_pins_that_touch() {
+    let want = 17.12 + 0.07 * 2.0 * PI * 0.0049;
+    assert!((want - 17.122_155_132_6).abs() < 1e-9, "the closed form {want}");
+    assert!(lens(0.07, 0.07).abs() < 1e-18, "touching pins share no area");
+    bottom_moved_past_two_pins(0.07, 0.07);
+    bottom_moved_past_two_pins(0.07, -0.05);
+}
