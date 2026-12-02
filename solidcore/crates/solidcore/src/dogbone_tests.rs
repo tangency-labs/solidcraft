@@ -896,3 +896,19 @@ fn a_relief_stops_short_of_a_tilted_blind_floor() {
     assert_eq!(c.base.z, 4.0);
     assert_eq!(c.height, 6.0 + R);
 }
+
+/// Review of PR 24576: the chord comes from the centre's distance from the wall's line, so a
+/// centre far from the corner keeps it (h² − (|c|² − r²) loses it to cancellation), a circle
+/// tangent within rounding touches the wall, and one wholly behind the corner still misses it.
+#[test]
+fn a_far_circle_keeps_its_chord_and_a_tangent_one_touches() {
+    let far = 2f64.powi(27);
+    assert_eq!(
+        wall_chord(Vec3::X * far, Vec3::X, 1.0),
+        Some((far - 1.0, far + 1.0))
+    );
+    let touch = wall_chord(Vec3::new(4.0, 1.0 + f64::EPSILON, 0.0), Vec3::X, 1.0);
+    assert_eq!(touch, Some((4.0, 4.0)));
+    assert_eq!(wall_chord(Vec3::new(4.0, 1.0 + 1e-9, 0.0), Vec3::X, 1.0), None);
+    assert_eq!(wall_chord(Vec3::X * -far, Vec3::X, 1.0), None);
+}

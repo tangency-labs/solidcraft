@@ -274,13 +274,23 @@ fn bites(centre: Vec3, d: Vec3, r: f64) -> bool {
 /// wall; for a T-bone's at 90°, `(0, 2r)` on the wall it bites and `(0, 0)` on the other.
 #[must_use]
 pub fn wall_chord(centre: Vec3, d: Vec3, r: f64) -> Option<(f64, f64)> {
-    // |s d - c|² = r²: s² - 2 s (c·d) + |c|² - r² = 0.
+    // |s d - c|² = r²: s = h ± √(r² − p²), h = c·d the foot of the centre on the line and p
+    // the centre's distance from it. (r − p)(r + p) from p, not h² − (|c|² − r²): a centre far
+    // from the corner would lose the chord to cancellation.
     let h = centre.dot(d);
-    let disc = h * h - (centre.length_squared() - r * r);
-    if !disc.is_finite() || disc < 0.0 {
+    let p = (centre - d * h).length();
+    if !(h.is_finite() && p.is_finite() && r.is_finite()) {
         return None;
     }
-    let root = disc.sqrt();
+    // Tangent (p = r within rounding, as a T-bone's centre on its other wall at 90°): a chord of
+    // length 0 at the foot. Farther off, the circle misses the line.
+    let root = if (p - r).abs() <= 4.0 * f64::EPSILON * r {
+        0.0
+    } else if p < r {
+        ((r - p) * (r + p)).sqrt()
+    } else {
+        return None;
+    };
     let far = h + root;
     if far < 0.0 {
         return None;
