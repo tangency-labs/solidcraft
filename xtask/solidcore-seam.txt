@@ -4,7 +4,6 @@
 # list does not name, and on a listed use that is gone: remove its line in the same pull request.
 # Never add a line: call solidcore-ops or solidcore-tess (solidcore docs/layers.md).
 crates/smlib -> solidcore  the kernel wrapper calls the kernel crate directly until the switch commit of the solidcore ops stage 3b plan
-crates/features-cam -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/features-drawing -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/features-holes -> solidcore  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B
 crates/features-holes -> solidcore-convert  stage A of the feature-maths move (#25258): the crate moves onto kernel-api in stage B

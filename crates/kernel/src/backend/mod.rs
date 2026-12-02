@@ -15,6 +15,7 @@ mod cell_grid;
 mod curves;
 mod dxf;
 pub(crate) mod exchange;
+mod foot_blend;
 mod frames;
 mod hatch;
 mod hole_stacks;
