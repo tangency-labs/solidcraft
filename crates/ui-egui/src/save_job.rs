@@ -495,7 +495,12 @@ fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previou
     if let Some(path_str) = path.as_deref() {
         app.home.add_recent(path_str);
     }
-    if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, uid, document_id) {
+    let owner = if app.session.uid == uid && app.session.document_id == document_id {
+        Some(&app.session)
+    } else {
+        app.docs.background().find(|session| session.uid == uid && session.document_id == document_id)
+    };
+    if let Some(owner) = owner {
         crate::home::remember_session(&mut app.home, owner);
     }
     crate::control::post_design_saved_for(app, document_id, path.clone(), disk, previous_path);
