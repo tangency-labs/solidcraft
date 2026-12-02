@@ -2088,6 +2088,59 @@ fn new_component_with_a_body_picked_and_activate_off_keeps_the_active_component(
     assert!(doc.timeline_groups.is_empty(), "one move needs no folder");
 }
 
+#[test]
+fn new_component_moves_a_body_from_the_picked_nested_placement() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Root"})).unwrap();
+    let parent = app.run("component.create", json!({"name": "Assembly", "activate": true})).unwrap()["occurrence"].as_u64().unwrap();
+    let child = app.run("component.create", json!({"name": "Part", "activate": true})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Nested"})).unwrap();
+    let copy = app.run("occurrence.copy", json!({"occurrence": parent, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let picked = app
+        .session
+        .doc
+        .body_frames_with_source(&app.session.model.state())
+        .into_iter()
+        .find(|(_, name, _, path, _)| name == "Nested" && path == &[copy, child])
+        .unwrap()
+        .0;
+    assert_ne!(picked, "Nested", "the chosen copy has a qualified world name");
+    let min_x = |app: &SolveApp, name: &str| app.session.world_state().unwrap().body(name).unwrap().body.exact_bounds().unwrap().min.x;
+    let picked_x = min_x(&app, &picked);
+    assert!((picked_x - min_x(&app, "Nested") - 100.0).abs() < 1e-6);
+    app.session.selection = vec![Sel::Body { name: "Root".into() }, Sel::Body { name: picked.clone() }];
+    app.start("component.create");
+    let mut dialog = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::NewComponent { name, .. }) = &mut dialog.kind else { panic!("expected New Component") };
+    *name = "Holder".into();
+    let before = app.session.doc.to_json();
+    let undo = app.session.undo.len();
+
+    crate::dialogs::run_dialog(&mut app, &dialog).unwrap();
+
+    let holder = occ(&app, "Holder");
+    assert_eq!(occurrence_of_body(&app.session, "Root"), Some(holder));
+    assert_eq!(occurrence_of_body(&app.session, "Nested"), Some(holder));
+    assert!((min_x(&app, "Nested") - picked_x).abs() < 1e-6, "the moved body keeps the picked pose");
+    assert_eq!(app.session.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), before);
+
+    let redo = app.session.redo.len();
+    dialog.inputs[0].items = vec![Sel::Body { name: "Nested".into() }, Sel::Body { name: picked.clone() }];
+    let error = crate::dialogs::run_dialog(&mut app, &dialog).unwrap_err();
+    assert!(error.contains("only one placement"), "{error}");
+    assert_eq!(app.session.doc.to_json(), before);
+
+    // The first transfer succeeds, then the later group is refused. The whole creation rolls back.
+    dialog.inputs[0].items = vec![Sel::Body { name: picked }, Sel::Body { name: "Missing".into() }];
+    let error = crate::dialogs::run_dialog(&mut app, &dialog).unwrap_err();
+    assert!(error.contains("no body `Missing`"), "{error}");
+    assert_eq!(app.session.doc.to_json(), before);
+    assert_eq!((app.session.undo.len(), app.session.redo.len()), (undo, redo));
+}
+
 /// A move the engine refuses leaves no empty component and no undo step behind, and the window
 /// gets the reason.
 #[test]

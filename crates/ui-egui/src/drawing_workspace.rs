@@ -441,6 +441,9 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         print::start(app);
         return true;
     }
+    // The File menu's current-view DXF entry exports the sheet when a drawing is open.
+    let sheet_dxf = id == "file.export_view_dxf" && app.session.open_drawing.is_some();
+    let id = if sheet_dxf { "drawing.export" } else { id };
     if !active(app) || !can_open_options(id) {
         return false;
     }
@@ -464,6 +467,9 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             app.drawing_workspace.options = Some(Tool::Base);
         }
         _ => app.drawing_workspace.options = Tool::for_command(id),
+    }
+    if sheet_dxf {
+        app.drawing_workspace.export.get_or_insert_default().format = export::DXF_FORMAT;
     }
     true
 }
