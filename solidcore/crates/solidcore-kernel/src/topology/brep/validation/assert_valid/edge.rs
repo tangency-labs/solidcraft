@@ -1299,7 +1299,7 @@ mod tests {
         use crate::topology::topology::NotifyRecords;
         let bytes = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/data/issue_2621_solidcraft_m10_filleted_boss.smb"
+            "/../solidcore/tests/data/issue_2621_solidcraft_m10_filleted_boss.smb"
         ));
         let fresh = Brep::new();
         let mut store = AttributeStore::new();
