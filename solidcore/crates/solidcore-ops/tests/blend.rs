@@ -11868,3 +11868,236 @@ fn a_closed_chord_round_is_smooth_across_its_seam() {
         "the ring kinks by {worst_kink:e} rad at its seam"
     );
 }
+
+/// A concave round of radius `r` at the foot of a tube of radius `tube` whose axis lies
+/// `depth` inside a plane face, in the section square to the face through the tube's axis (a
+/// plane square to the axis along its straight part, a meridian about the face's normal
+/// through a half-sphere cap's centre on a cap: the same section). Coordinates: `s` along the
+/// face away from the axis, `h` up from the face. The tube's circle is centred at (0, -depth);
+/// the ball, `r` over the face and `tube + r` from that centre, at (`sc`, r) with
+/// `sc^2 = (tube + r)^2 - (r + depth)^2`. The round's region at height h runs from the tube,
+/// `s = sqrt(tube^2 - (h + depth)^2)`, out to the ball, `s = sc - sqrt(r^2 - (r - h)^2)`, for h
+/// from 0 up to the ball's touch on the tube, `(r + depth) tube / (tube + r) - depth`.
+#[derive(Clone, Copy)]
+struct TubeFoot {
+    tube: f64,
+    depth: f64,
+    r: f64,
+}
+
+impl TubeFoot {
+    /// The integral of `weight(s, h)` over the section's region: the midpoint rule in
+    /// `t = sqrt(h / top)`, which takes the ball's square-root foot at h = 0 out of the
+    /// integrand, and in s, `n` steps each.
+    fn integral(self, n: u32, weight: impl Fn(f64, f64) -> f64) -> f64 {
+        let Self { tube, depth, r } = self;
+        let sc = ((tube + r) * (tube + r) - (r + depth) * (r + depth)).sqrt();
+        let top = (r + depth) * tube / (tube + r) - depth;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let t = (f64::from(i) + 0.5) / f64::from(n);
+            let h = top * t * t;
+            let dh = 2.0 * top * t / f64::from(n);
+            let lo = (tube * tube - (h + depth) * (h + depth)).sqrt();
+            let hi = sc - (r * r - (r - h) * (r - h)).max(0.0).sqrt();
+            let ds = (hi - lo) / f64::from(n);
+            for j in 0..n {
+                let s = lo + (f64::from(j) + 0.5) * ds;
+                sum += weight(s, h) * ds * dh;
+            }
+        }
+        sum
+    }
+
+    /// Whether the point (s, h) lies in the section's region.
+    fn holds(self, s: f64, h: f64) -> bool {
+        let Self { tube, depth, r } = self;
+        let sc = ((tube + r) * (tube + r) - (r + depth) * (r + depth)).sqrt();
+        let top = (r + depth) * tube / (tube + r) - depth;
+        if !(0.0..=top).contains(&h) {
+            return false;
+        }
+        let lo = (tube * tube - (h + depth) * (h + depth)).sqrt();
+        let hi = sc - (r * r - (r - h) * (r - h)).max(0.0).sqrt();
+        (lo..=hi).contains(&s)
+    }
+}
+
+/// A round of [`capped_tube_across_a_crease`] on one face, about one cap: the face's
+/// [`TubeFoot`], the cap's centre `o`, and the frame the meridians turn in: `along`, the face's
+/// direction square to the tube's axis away from it (angle 0, where the cap meets the tube's
+/// straight part), `out`, the tube's axis out of the cap, and `up`, the face's outward normal.
+#[derive(Clone, Copy)]
+struct CapRound {
+    foot: TubeFoot,
+    o: Vec3,
+    along: Vec3,
+    out: Vec3,
+    up: Vec3,
+}
+
+impl CapRound {
+    /// The point at (s, h) of the meridian at angle `phi` (radians) from `along` towards `out`.
+    fn point(self, s: f64, h: f64, phi: f64) -> Vec3 {
+        self.o
+            + (self.along * det::cos(phi) + self.out * det::sin(phi)) * s
+            + self.up * (h + self.foot.depth)
+    }
+
+    /// Whether `p` lies in the round run on about the cap from angle 0 to `phi_max`.
+    fn holds(self, p: Vec3, phi_max: f64) -> bool {
+        let d = p - self.o;
+        let h = d.dot(self.up) - self.foot.depth;
+        let (a, x) = (d.dot(self.along), d.dot(self.out));
+        let phi = det::atan2(x, a);
+        (0.0..=phi_max).contains(&phi) && self.foot.holds((a * a + x * x).sqrt(), h)
+    }
+}
+
+/// The block of [`capped_tube_across_a_crease`] with its R3 tube rounded r 1 at its foot on
+/// the front, on the slope, or on both: the issue's case 2, read from what SolidCraft 0.53.0
+/// handed the kernel (`data/issue_20980_capped_tube_across_a_crease.smb`). The block's front
+/// y = 0 meets its slope z = 25 + y / 2 in a sharp convex crease along x at z = 25; the tube
+/// lies along x from 20 to 80 on the axis (y, z) = (0.5, 25), capped by half spheres, so its
+/// rim on each face is a line and two circles that meet at the crease at x = 17.042 and
+/// 82.958. The far cap is two faces of one sphere, split along its seam meridian from the
+/// slope's rim to the pole at (80, 0.5, 28): the boolean leaves that edge, which runs on the
+/// seam. It cuts a piece 0.56 long off the slope's rim beside the crease, and the round on the
+/// slope failed there ("Fillet Corner Error: Unable to Compute Geometry"), alone or with the
+/// front's. The blend now joins the two faces across the seam's edge on their sphere turned so
+/// that its seam lies in the gap the rim's arcs leave, and the rim is one edge there.
+///
+/// The volume each round adds, derived by parts (the axis lies d = 0.5 inside the front and
+/// 1 / sqrt(20) inside the slope):
+/// - along the tube's 60, the section of [`TubeFoot`] (area A, by quadrature);
+/// - about each cap, the same section revolved about the face's normal through the cap's
+///   centre (Pappus: s along the section) from the tube's end up to where the round ends.
+///   Alone, a round ends on the other face's plane at the crease (an End), so it keeps the
+///   part of its revolved section on the far side: the front's below the slope's plane,
+///   `cos(phi) >= h / 2s`, the slope's at y >= 0, `cos(phi) >= (h - 0.4 sqrt5) / 2s`.
+///
+/// Front alone 6.754238, slope alone 8.450961. Rounded together, the two concave rounds turn
+/// at the sharp convex crease (a Mitre): each runs on past the crease and the round's material
+/// is also the part where both run-ons overlap, in the air beyond the crease, by quadrature
+/// over the front's section of the slope's run-on along each meridian (each run on to 110
+/// and 115 degrees, past the overlap: 110/115 and 125/130 give the same to 1e-6), 0.0350752 a
+/// cap: 15.275350. The tube's straight part and the block's other faces are untouched.
+#[test]
+fn a_capped_tube_s_foot_rounds_across_a_crease_beside_its_cap_s_seam_edge() {
+    rig_fixes();
+    let read = || {
+        Body::from_smb(
+            include_bytes!("data/issue_20980_capped_tube_across_a_crease.smb").to_vec(),
+            false,
+        )
+        .unwrap()
+    };
+    let s5 = 5.0_f64.sqrt();
+    let front = TubeFoot {
+        tube: 3.0,
+        depth: 0.5,
+        r: 1.0,
+    };
+    let slope = TubeFoot {
+        tube: 3.0,
+        depth: 1.0 / 20.0_f64.sqrt(),
+        r: 1.0,
+    };
+    let n = 300;
+    // the midpoint rule in t is second order: Richardson's step on n and 2n takes its error term
+    let quad = |foot: TubeFoot, w: &dyn Fn(f64, f64) -> f64| {
+        (4.0 * foot.integral(2 * n, w) - foot.integral(n, w)) / 3.0
+    };
+    let section = |foot: TubeFoot| quad(foot, &|_, _| 1.0);
+    let front_cap = quad(front, &|s, h| s * det::acos((h / (2.0 * s)).min(1.0)));
+    let slope_cap = quad(slope, &|s, h| {
+        s * det::acos(((h - 0.4 * s5) / (2.0 * s)).clamp(-1.0, 1.0))
+    });
+    let front_alone = 60.0 * section(front) + 2.0 * front_cap;
+    let slope_alone = 60.0 * section(slope) + 2.0 * slope_cap;
+    // the far cap's rounds, run on; the near cap's are its mirror image in x = 50
+    let o = Vec3::new(80.0, 0.5, 25.0);
+    let out = Vec3::new(1.0, 0.0, 0.0);
+    let front_round = CapRound {
+        foot: front,
+        o,
+        along: Vec3::new(0.0, 0.0, -1.0),
+        out,
+        up: Vec3::new(0.0, -1.0, 0.0),
+    };
+    let slope_round = CapRound {
+        foot: slope,
+        o,
+        along: Vec3::new(0.0, 2.0 / s5, 1.0 / s5),
+        out,
+        up: Vec3::new(0.0, -1.0 / s5, 2.0 / s5),
+    };
+    let (front_on, slope_on) = (110.0_f64.to_radians(), 115.0_f64.to_radians());
+    // along each meridian of the front's run-on, the angles in the slope's run-on: sampled,
+    // each change of side found by bisection
+    let overlap = front.integral(n / 2, |s, h| {
+        let inside = |phi: f64| slope_round.holds(front_round.point(s, h, phi), slope_on);
+        let steps = 200;
+        let at = |i: u32| front_on * f64::from(i) / f64::from(steps);
+        let (mut length, mut from) = (0.0, inside(0.0).then_some(0.0));
+        let mut was = inside(0.0);
+        for i in 1..=steps {
+            let now = inside(at(i));
+            if now != was {
+                let (mut a, mut z) = (at(i - 1), at(i));
+                for _ in 0..50 {
+                    let m = 0.5 * (a + z);
+                    if inside(m) == was {
+                        a = m;
+                    } else {
+                        z = m;
+                    }
+                }
+                let cross = 0.5 * (a + z);
+                match from.take() {
+                    Some(f) => length += cross - f,
+                    None => from = Some(cross),
+                }
+                was = now;
+            }
+        }
+        if let Some(f) = from {
+            length += front_on - f;
+        }
+        s * length
+    });
+    for (pick, want) in [
+        ("front", front_alone),
+        ("slope", slope_alone),
+        ("both", front_alone + slope_alone + 2.0 * overlap),
+    ] {
+        let b = read();
+        let before = volume(&b);
+        let front_edges = [
+            [82.092, 0.0, 22.908],
+            [50.0, 0.0, 22.042],
+            [17.908, 0.0, 22.908],
+        ];
+        let slope_edges = [
+            [82.974, 0.25, 25.125],
+            [17.736, 2.14, 26.07],
+            [50.0, 3.076, 26.538],
+            [82.072, 2.326, 26.163],
+        ];
+        let points: Vec<[f64; 3]> = match pick {
+            "front" => front_edges.to_vec(),
+            "slope" => slope_edges.to_vec(),
+            _ => front_edges.iter().chain(&slope_edges).copied().collect(),
+        };
+        let edges: Vec<usize> = points.iter().map(|&p| nearest_edge(&b, p)).collect();
+        blend(&b, Blend::Round, &edges, &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{pick}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{pick}: {}", report.text);
+        let added = volume(&b) - before;
+        assert!(
+            (added - want).abs() < 2e-6,
+            "{pick}: {added} added, want {want}"
+        );
+    }
+}
