@@ -12,13 +12,11 @@
 //! are the profile's exact Green terms ([`Loop2::signed_area`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
-
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
-use super::plane::{Planar, X, from_angle};
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2};
+use crate::planar::{Planar, X, from_angle};
+use cad_values::Vec2;
+use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2};
 
 /// Gauss–Legendre nodes and weights on [0, 1], five points.
 const GL5: [(f64, f64); 5] = [
@@ -311,7 +309,7 @@ impl SegMeasure for Seg2 {
             Seg2::Line { a, b } => vec![a, b],
             Seg2::Arc { radius, sweep, .. } => {
                 let tol = tol.max(radius.abs() * 1e-6).max(1e-9);
-                let step = if tol < radius { 2.0 * det::acos((1.0 - tol / radius).clamp(-1.0, 1.0)) } else { TAU / 8.0 };
+                let step = if tol < radius { 2.0 * ((1.0 - tol / radius).clamp(-1.0, 1.0)).acos() } else { TAU / 8.0 };
                 points(pieces(sweep.abs() / step.max(1e-6)))
             }
             Seg2::Cubic { p0, p1, p2, p3 } => {
