@@ -5,7 +5,7 @@
 //! before the click. Joints and drives preview on the placed (world) model: the moving
 //! component shows where it goes, and with Animate the joint plays its motion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::type_face::RichTextExt as _;
@@ -1196,8 +1196,14 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
     if !matches!(k, Asm::NewComponent { .. }) {
         return None;
     }
-    let commands = commands(app, k, inputs).ok()?;
-    let [(create, create_params), (moving, move_params)] = commands.as_slice() else { return None };
+    let commands = match commands(app, k, inputs) {
+        Ok(commands) => commands,
+        Err(error) => return Some(Err(error)),
+    };
+    let ((create, create_params), moves) = commands.split_first()?;
+    if moves.is_empty() {
+        return None;
+    }
     Some((|| {
         // What a refused move puts back: the create drops redo steps (and at the undo limit the
         // oldest undo step), and taking the component out again leaves the root active.
@@ -1206,26 +1212,32 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
         let (active, path) = (s.active_component, s.active_occurrence_path.clone());
         let (selection, all_bodies) = (s.selection.clone(), s.selection_all_bodies);
         let made = app.run(create, create_params.clone())?;
-        let mut move_params = move_params.clone();
-        if let Some(id) = made.get("component") {
-            move_params["component"] = id.clone();
-        }
         let history = std::mem::take(&mut app.session.undo);
-        let moved = match app.run(moving, move_params) {
-            Ok(moved) => moved,
-            Err(error) => {
-                app.session.undo = history;
-                if let Err(why) = app.run("edit.undo", json!({})) {
-                    return Err(format!("{error}; the new component could not be taken back out: {why}"));
-                }
-                let s = &mut app.session;
-                (s.undo, s.redo) = (undo, redo);
-                (s.active_component, s.active_occurrence_path) = (active, path);
-                (s.selection, s.selection_all_bodies) = (selection, all_bodies);
-                return Err(error);
+        let mut features = Vec::new();
+        for (moving, move_params) in moves {
+            let mut params = move_params.clone();
+            if let Some(id) = made.get("component") {
+                params["component"] = id.clone();
             }
-        };
-        let features = moved.get("features").and_then(Value::as_array).cloned().unwrap_or_default();
+            match app.run(moving, params) {
+                Ok(moved) => {
+                    if let Some(added) = moved["features"].as_array() {
+                        features.extend(added.iter().cloned());
+                    }
+                }
+                Err(error) => {
+                    app.session.undo = history;
+                    if let Err(why) = app.run("edit.undo", json!({})) {
+                        return Err(format!("{error}; the new component could not be taken back out: {why}"));
+                    }
+                    let s = &mut app.session;
+                    (s.undo, s.redo) = (undo, redo);
+                    (s.active_component, s.active_occurrence_path) = (active, path);
+                    (s.selection, s.selection_all_bodies) = (selection, all_bodies);
+                    return Err(error);
+                }
+            }
+        }
         if features.len() > 1
             && let Err(error) = app.run("timeline.group", json!({ "name": made["name"], "features": features }))
         {
@@ -2866,7 +2878,7 @@ pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
 
 pub(crate) fn alignment_hover_commands(app: &SolveApp, d: &Dialog) -> Option<Vec<(String, Value)>> {
     let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return None };
-    if !f.preview_alignment_on_hover {
+    if !f.preview_alignment_on_hover || d.list_hover.is_some() {
         return None;
     }
     let side = alignment_side(&d.kind, d.active)?;
@@ -3262,6 +3274,52 @@ fn occurrences(s: &Session, items: &[Sel], whole: &[WholeComponent]) -> Vec<u64>
     out
 }
 
+/// Pack successive picks from the same placement into one transfer. A world label for
+/// another placement needs both its definition name and the placement that was picked.
+fn new_component_moves(s: &Session, bodies: Vec<String>) -> Result<Vec<(String, Value)>, String> {
+    if bodies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = s.model.state();
+    let placements: HashMap<_, _> = if bodies.iter().any(|name| model.body(name).is_none()) {
+        s.doc
+            .body_frames_with_source(&model)
+            .into_iter()
+            .filter_map(|(world, source, _, path, _)| (world != source && !path.is_empty()).then_some((world, (source, path))))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut seen = HashSet::new();
+    let mut groups: Vec<(Option<Vec<u64>>, Vec<String>)> = Vec::new();
+    for picked in bodies {
+        let (body, path) = match placements.get(&picked) {
+            Some((name, path)) => (name.clone(), Some(path.clone())),
+            None => (picked, None),
+        };
+        if !seen.insert(body.clone()) {
+            return Err(tr!("ui.new_component_one_placement_per_body").into());
+        }
+        if let Some((from, names)) = groups.last_mut()
+            && *from == path
+        {
+            names.push(body);
+        } else {
+            groups.push((path, vec![body]));
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(path, names)| {
+            let mut params = json!({ "bodies": names, "component": s.doc.next_id.max(1) });
+            if let Some(path) = path {
+                params["from_path"] = json!(path);
+            }
+            ("component.move_bodies".into(), params)
+        })
+        .collect())
+}
+
 /// The commands the dialog's OK runs.
 pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
@@ -3287,11 +3345,8 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                 p["name"] = json!(name.trim());
             }
             let mut out = cmd("component.create", p);
-            // The picked bodies go into the component just made (#21840); `run_new_component`
-            // sends the move with the id the create returned.
-            if !bodies.is_empty() {
-                out.push(("component.move_bodies".into(), json!({ "bodies": bodies, "component": s.doc.next_id.max(1) })));
-            }
+            // `run_new_component` sends the moves with the id the create returned (#21840).
+            out.extend(new_component_moves(s, bodies)?);
             out
         }
         Asm::Joint(f) => {

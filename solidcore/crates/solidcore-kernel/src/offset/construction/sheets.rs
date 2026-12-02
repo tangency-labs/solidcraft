@@ -2654,7 +2654,7 @@ pub struct Singular {
 
 /// The face's net in the form its interval partials take ([`nurbs_partials_over_box`]):
 /// degrees, full knot vectors and homogeneous control points `(x w, y w, z w, w)`, u-major.
-pub(crate) fn witness_net(s: &Nurb) -> Result<Nurbs> {
+pub fn witness_net(s: &Nurb) -> Result<Nurbs> {
     let (p, q) = s.degrees();
     let (n, m) = (s.n(), s.m());
     let u = s.u_knots().to_vec();
@@ -3968,6 +3968,159 @@ mod tests {
                     "ext={ext_len} i={i}"
                 );
             }
+        }
+    }
+
+    /// The bilinear net with rows `[a, p]` and `[b, q]` (u from the first row to the second,
+    /// v from `a` to `p` and from `b` to `q`): its side `v = 1` runs from `p` to `q`.
+    fn bilinear(a: [f64; 3], p: [f64; 3], b: [f64; 3], q: [f64; 3]) -> Nurb {
+        let c = |x: [f64; 3]| CPoint::new(x[0], x[1], x[2], NOW);
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        Nurb::new(
+            vec![vec![c(a), c(p)], vec![c(b), c(q)]],
+            1,
+            1,
+            knots.clone(),
+            knots,
+        )
+        .unwrap()
+    }
+
+    /// A side that is short is still a side: the stored surface turns through a right angle
+    /// over it, and its offset is not the offset of the net with the side made one point.
+    ///
+    /// Two nets, each a triangle in the plane `z = 0` but for one corner stored twice, `h`
+    /// apart in `z`, where `z` is 0: at `x = 2^40` with `h = 2^-10` (four units in the last
+    /// place of `x`), and at the origin with a side of 100 and `h = 2^-45`. On the stored net,
+    /// at the first row's end of the side, `S_u = (0, 0, h)` and `S_v` runs along `-y`, so the
+    /// normal `S_u x S_v` is exactly `+x`, square to the plane's `z`: the offset by `d` there
+    /// is `d` along `x`, where the plane's is `d` along `z`, `sqrt(2) d` away. The stored
+    /// surface also folds there at `d = 1` (below). So the side is no pole and the offset is
+    /// not certified regular, however far inside the rounding of the net's largest coordinate
+    /// `h` is (`gamma(32)` of twice it is 7.8e-3 for the first net and 7.1e-13 for the
+    /// second): read as a pole (solidcraft#24714, a wider allowance tried and withdrawn), the
+    /// certified offset of both came out at `(.., .., -1)` there with bounds of 6.1e-4 and
+    /// 3.9e-14.
+    #[test]
+    fn a_side_inside_the_rounding_of_the_nets_size_is_still_a_side() {
+        let x = 1_099_511_627_776.0_f64; // 2^40
+        let far = (
+            bilinear(
+                [x, 1.0, 0.0],
+                [x, 0.0, 0.0],
+                [x + 1.0, 1.0, 0.0],
+                [x, 0.0, 1.0 / 1024.0],
+            ),
+            1.0 / 1024.0,
+            1.0,
+        );
+        let h = 1.0 / 35_184_372_088_832.0_f64; // 2^-45
+        let near = (
+            bilinear(
+                [0.0, 100.0, 0.0],
+                [0.0; 3],
+                [100.0, 100.0, 0.0],
+                [0.0, 0.0, h],
+            ),
+            h,
+            100.0,
+        );
+        let k = Kernel::default();
+        for (s, h, side) in [far, near] {
+            // the stored net at (u, v) = (0, 1): S_u = q - p, S_v = p - a
+            let at = |i: usize, j: usize| {
+                let c = s.cpt(i, j).unwrap();
+                Vec3::new(c.x, c.y, c.z)
+            };
+            let (su, sv) = (at(1, 1) - at(0, 1), at(0, 1) - at(0, 0));
+            assert_eq!((su.x, su.y, su.z), (0.0, 0.0, h));
+            assert_eq!((sv.x, sv.y, sv.z), (0.0, -side, 0.0));
+            let n = su.cross(sv);
+            assert_eq!((n.x, n.y, n.z), (h * side, 0.0, 0.0));
+            // a bilinear net has `S_uu = S_vv = 0`, so there `K = -(S_uv . n)^2 / |S_u x S_v|^2`
+            // with `n` the unit normal, and `H = 0` as `S_u . S_v = 0`: the principal
+            // curvatures are `+-sqrt(-K)`, and `det(I - d W) = 1 + d^2 K` is negative for
+            // `d = 1`: the stored surface's offset by 1 folds at the side
+            let suv = at(0, 0) - at(0, 1) - at(1, 0) + at(1, 1);
+            assert_eq!(su.dot(sv), 0.0);
+            let gauss = -(suv.x * suv.x) / (n.x * n.x);
+            assert!(1.0 + gauss < -1.0e6, "h={h}: 1 + K = {}", 1.0 + gauss);
+
+            let (_, _, ps) = patches(&s).unwrap();
+            for patch in ps.iter().flatten() {
+                assert_eq!(detect_pole(patch), None, "h={h}");
+            }
+            for d in [-1.0, 1.0] {
+                assert_ne!(
+                    certify_regular(&k, &s, d, None).unwrap(),
+                    Regularity::Regular,
+                    "h={h} d={d}"
+                );
+            }
+        }
+    }
+
+    /// The same for a net the pole proof applies to (quadratic towards the collapsed side): a
+    /// flat triangle with corners `(-90, -80, 140)`, `(90, -80, 140)` and `(0, -30, 0)`, the
+    /// last stored twice, `e = 2.8e-14` (one unit in the last place of 140) apart in each
+    /// coordinate, as two rows computed apart leave it. The stored side runs along
+    /// `(1, -1, 1)`, which has a part along the triangle's normal `(0, 25200, 9000)`
+    /// (`cos = (-25200 + 9000) / (sqrt(3) * 26758.9..) = -0.3495`), and the stored normal is
+    /// square to the side, so it is at least `asin 0.3495 = 20.4` degrees from the triangle's:
+    /// the stored surface's `S + d n` is at least `2 d sin 10.2 deg = 0.35 d` from the
+    /// plane's offset there. The side is no pole, and the offset is not certified regular
+    /// (it was `Regular` with the wider allowance, at d = -12, 12, -1, 1).
+    #[test]
+    fn a_flat_triangle_whose_corner_is_stored_twice_is_not_certified_as_its_plane() {
+        let big = 140.0_f64;
+        let e = big.next_up() - big;
+        assert!(e > 2.8e-14 && e < 2.9e-14, "{e}");
+        let net = vec![
+            vec![
+                CPoint::new(-90.0, -80.0, 140.0, NOW),
+                CPoint::new(90.0, -80.0, 140.0, NOW),
+            ],
+            vec![
+                CPoint::new(-45.0, -55.0, 70.0, NOW),
+                CPoint::new(45.0, -55.0, 70.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, -30.0, 0.0, NOW),
+                CPoint::new(e, -30.0 - e, e, NOW),
+            ],
+        ];
+        let s = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let at = |i: usize, j: usize| {
+            let c = s.cpt(i, j).unwrap();
+            Vec3::new(c.x, c.y, c.z)
+        };
+        // the stored net at (u, v) = (1, 0): S_u = 2 (P20 - P10), S_v = P21 - P20
+        let (su, sv) = ((at(2, 0) - at(1, 0)) * 2.0, at(2, 1) - at(2, 0));
+        let stored = su.cross(sv);
+        let plane = (at(0, 1) - at(0, 0)).cross(at(2, 0) - at(0, 0));
+        let cos = stored.dot(plane).abs() / (stored.length() * plane.length());
+        assert!(
+            cos < 0.94,
+            "the stored normal is {cos} (cosine) from the plane's"
+        );
+        let (_, _, ps) = patches(&s).unwrap();
+        for patch in ps.iter().flatten() {
+            assert_eq!(detect_pole(patch), None);
+        }
+        let k = Kernel::default();
+        for d in [-12.0, 12.0, -1.0, 1.0] {
+            assert_ne!(
+                certify_regular(&k, &s, d, None).unwrap(),
+                Regularity::Regular,
+                "d={d}"
+            );
         }
     }
 
