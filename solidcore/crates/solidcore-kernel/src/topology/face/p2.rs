@@ -5240,4 +5240,61 @@ mod tests {
         let mut cc: CurveClassification<H> = CurveClassification::new(&k);
         assert!(review_start_and_stop_on_seam_crv_classifies(&k, &NoGeometry, &mut cc).is_err());
     }
+
+    /// The ball face of a block joined to a ball (#19189): its internal point and samples
+    /// lie on the ball outside the block, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_ball_face_with_a_vertex_lies_on_the_ball() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 50.0, 50.0, 50.0).unwrap();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let ball = create_sphere(&mut k, centre, 15.0).unwrap();
+        let mut b = boolean_union(&mut k, block, ball).unwrap();
+        let f = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                b.face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_)))
+            })
+            .unwrap();
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6 && p.x > 50.0;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
+    }
+
+    /// A whole ball's first constant-V line is its pole row, one point, on which the
+    /// classification cannot drop the ball's vertex (#19189). Its internal point and samples
+    /// come from the later lines, in place and on the snapshot.
+    #[test]
+    fn an_internal_point_of_a_whole_ball_passes_over_the_pole_row() {
+        use crate::primitive::api_primitives::create_sphere;
+        let mut k = Kernel::default();
+        let centre = Point3::new(64.0, 25.0, 25.0);
+        let mut b = create_sphere(&mut k, centre, 15.0).unwrap();
+        let f = b.face_list()[0];
+        let on_ball = |p: Point3| (p.distance(centre) - 15.0).abs() < 1e-6;
+        let snap = calculate_an_internal_point_snapshot(&k, &b, f).unwrap();
+        assert!(on_ball(snap), "{snap:?}");
+        let p = calculate_an_internal_point(&k, &mut b, f).unwrap();
+        assert!(on_ball(p), "{p:?}");
+        let samples = interior_line_samples(&k, &mut b, f, 0.5).unwrap();
+        assert!(
+            !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
+            "{samples:?}"
+        );
+    }
 }
