@@ -120,7 +120,8 @@ pub fn read<'c>(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, conten
 /// component the sheet documents, in the design its source names ([`Session::drawn`]; one that
 /// can't be read has nothing to show), weighed in `tree`, the tree of `s`'s design, only when one of
 /// them reads its material or mass, and its sheet metal bodies read ([`sheet_metal`]) only when one
-/// reads a sheet metal field. [`read`] and a note's inspect read through this one rule.
+/// reads a sheet metal field. [`read`] and a note's inspect read through this one rule; a placed
+/// symbol's answers its prompts as well ([`Values::answers`]).
 pub fn with_values<'c, R>(
     s: &Session,
     tree: &mut Tree<'_>,
@@ -180,7 +181,7 @@ impl<'a> SheetValues<'a> {
             (Some(None), _) => Documented::Gone,
             _ => Documented::Nothing,
         };
-        answer(&Values { drawing: self.drawing, sheet: self.at, component })
+        answer(&Values { drawing: self.drawing, sheet: self.at, component, answers: None })
     }
 }
 
