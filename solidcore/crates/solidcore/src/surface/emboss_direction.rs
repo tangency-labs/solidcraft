@@ -9,6 +9,7 @@
 use std::f64::consts::TAU;
 
 use crate::geom::vector3d::Vec3;
+use crate::math::det;
 use crate::prism::profile::{Loop2, Seg2};
 
 /// How much Normal to face lets a length change on a face that does not unroll (a sphere, cone,
@@ -178,7 +179,7 @@ pub fn bounds_middle(points: &[[f64; 2]]) -> Option<[f64; 2]> {
 pub fn reach(points: &[[f64; 2]], from: [f64; 2]) -> f64 {
     points
         .iter()
-        .map(|p| (p[0] - from[0]).hypot(p[1] - from[1]))
+        .map(|p| det::hypot(p[0] - from[0], p[1] - from[1]))
         .fold(0.0, f64::max)
 }
 
@@ -299,7 +300,7 @@ pub fn scaled_loop(l: &Loop2, k: f64) -> Loop2 {
 /// slab `(lo, hi)` adds its own reach; `tol` pads it.
 #[must_use]
 pub fn sag_band(reach: f64, stretch: f64, (lo, hi): (f64, f64), tol: f64) -> f64 {
-    let lean = ((1.0 + stretch).powi(2) - 1.0).max(0.0).sqrt();
+    let lean = (det::powi(1.0 + stretch, 2) - 1.0).max(0.0).sqrt();
     reach * lean + lo.abs().max(hi.abs()) + tol * 1e3
 }
 
@@ -380,7 +381,7 @@ pub fn wall_point(
     turn: f64,
     height: f64,
 ) -> [f64; 3] {
-    let (sin, cos) = turn.sin_cos();
+    let (sin, cos) = det::sin_cos(turn);
     (v(along(o, axis, height)) + (v(radial) * cos + v(tangent) * sin) * radius).to_array()
 }
 
