@@ -2703,15 +2703,16 @@ fn cover_moved_edge(
             // within `covered`, a capped bisection and a gap past `T` are taken from the step
             // ([`pre_move_cutoff`]); a bound above `covered` and an unproved trim are asked
             // again at `covered`, so a raise is decided on the answer asking at `covered` gives.)
+            let at_covered = covered.max(bound_floor);
             let step = pre_move_cutoff(tol, covered).filter(|_| can_fast_cover);
-            let mut outcome = ask(step.unwrap_or(covered.max(bound_floor)))?;
+            let mut outcome = ask(step.unwrap_or(at_covered))?;
             let settled = |o: TrimBoundOutcome| match o {
                 TrimBoundOutcome::Proved(b0) => b0 <= covered,
                 TrimBoundOutcome::BudgetStopped | TrimBoundOutcome::ExceedsOver => true,
                 TrimBoundOutcome::Unproved => false,
             };
             if step.is_some() && !settled(outcome) {
-                outcome = ask(covered.max(bound_floor))?;
+                outcome = ask(at_covered)?;
             }
             let b0 = match outcome {
                 TrimBoundOutcome::Proved(b0) if b0.is_finite() => b0,
