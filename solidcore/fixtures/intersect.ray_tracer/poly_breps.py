@@ -22,7 +22,7 @@ B-reps (the first one tested keeps the hit), a big face over many small ones (ob
 inner tree nodes: the walk up the parents), a poly face against a surface, computed and
 given normals, a degenerate face, expansion tolerances, and a render with shadows.
 
-Run from the repo root: `python3 -I harness/fixturegen/ray_tracer_poly.py`.
+Run from the repo root: `python3 -I fixtures/intersect.ray_tracer/poly_breps.py`.
 """
 
 import json

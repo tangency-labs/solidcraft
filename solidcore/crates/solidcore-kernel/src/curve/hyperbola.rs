@@ -62,7 +62,7 @@
 //! - **Not ported here.** The constructor's out-of-range domain warning (a message
 //!   only). `CreateCanonical`, `GetCanonical`, `GetMemoryUsed`, `WriteToDB` and
 //!   `Dump` are unreachable from the in-scope entry points
-//!   (`harness/callgraph/unused_functions.txt`); the field accessors
+//!   (the port's unused-function list); the field accessors
 //!   ([`Hyperbola::position`], ...) give the canonical data.
 
 use crate::curve::curve::p1::GlobalPointSolveOptions;

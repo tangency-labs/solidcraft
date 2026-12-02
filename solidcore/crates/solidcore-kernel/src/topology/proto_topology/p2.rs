@@ -47,7 +47,7 @@
 //! - **Deleted curves.** Functions that delete curves (through `Destruct` or the
 //!   destructors) return the handles deleted, as in [`p1`](super::p1).
 //! - **Undefined behaviour upstream** is [`SolidError::InvalidInput`]: dereferencing a
-//!   null or deleted object (plan/upstream-issues.md UB-117, UB-118), and the reads of an
+//!   null or deleted object (UB-117, UB-118), and the reads of an
 //!   uninitialised position, gap or tangent after an ignored failure (of
 //!   `sm_FindPositionFromPCs` in `CreateVertexDefinition` and `CreateProtoVertex`, UB-115;
 //!   of the mid tangents in `AddEdgeDefinition`, UB-116).

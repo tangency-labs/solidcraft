@@ -28,7 +28,7 @@
 //! iteration order is insertion order (deterministic) and there is no shared
 //! ownership. This file is the **skeleton** shared by every unit: the record fields
 //! below are the minimum the scaffolding needs. The topology units in
-//! `plan/modules.toml` (regions, face/loop/edge/vertex uses, geometry binding,
+//! the port's unit plan (regions, face/loop/edge/vertex uses, geometry binding,
 //! tolerances, attributes) extend these records; keep the id/arena/accessor shape.
 //!
 //! The use records and the fields marked "CO-PORTED" were added by unit

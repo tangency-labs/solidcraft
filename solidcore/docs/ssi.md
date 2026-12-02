@@ -692,7 +692,7 @@ intersection and its topology, at approximation tolerance 1e-6 (`crates/goldens/
 
 | engine | pass (of 119) | not passing | source |
 |---|---|---|---|
-| C++ reference (the pinned SMLib) | 81 | 25 incomplete, 11 wrong topology, 2 error | `reports/ssi-corpus.json` (2026-10-22) |
+| C++ reference (the pinned SMLib) | 81 | 25 incomplete, 11 wrong topology, 2 error | the corpus run of 2026-10-22 (its report: tag `port-history`) |
 | the port, default flags | 78 | 21 incomplete, 10 wrong topology, 1 error, 9 deferred | same; parity with the C++ 110 of 110 compared |
 | `ssi`, points as marched | 118 | 1 refused (`y23_fig1d_two_quads`) | `crates/ssi/README.md` |
 | `solidcore-ssi`, B-spline curves | 118 | the same refusal | `crates/solidcore-ssi/README.md` |
@@ -706,7 +706,7 @@ order in places, below the 4.4e-13 their degree-9 form is exact to.
 `intersect.adv_surface_intersector`, `intersect.surface_tracer`, `intersect.surface_drop_lib_p1` to
 `_p3`, `intersect.surface_drop_curve`, `intersect.curve_class_p1` to `_p9`, `intersect.point_class`,
 `intersect.topology_solver_p1` and `_p2`, `intersect.api_intersectors`, `intersect.ray_tracer`,
-`intersect.surface_silhouette` (`plan/units/`), and `boolean.topology_intersector_p1` to `_p3` for the
+`intersect.surface_silhouette`, and `boolean.topology_intersector_p1` to `_p3` for the
 boolean's side.
 
 **Open issues.**

@@ -74,7 +74,7 @@
 //!   B-spline, so the intersector returns NURBS curves. A negative extension distance
 //!   (`dSurfaceExtensionFactor < 0`) is [`SolidError::InvalidInput`] before
 //!   `CreateExtendedSurface`, where upstream never returns
-//!   (`plan/upstream-issues.md` HANG-18).
+//!   (HANG-18).
 
 use std::collections::{BTreeMap, BTreeSet};
 

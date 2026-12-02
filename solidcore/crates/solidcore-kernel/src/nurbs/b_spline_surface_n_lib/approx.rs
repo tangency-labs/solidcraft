@@ -8,7 +8,7 @@
 //! | [`BSplineSurface::approximate_points`] | `SmBSplineSurface::ApproximatePoints`  |
 //!
 //! Owned by no plan unit (`SmBSplineSurface::ApproximatePoints` is outside
-//! `harness/callgraph/units.json`); completion for `SmApiCreateSurfaceFromOrderedPoints`
+//! the port's unit call graph); completion for `SmApiCreateSurfaceFromOrderedPoints`
 //! (`primitive.api_surface_ops`).
 //!
 //! Deviations:
@@ -20,7 +20,7 @@
 //!   (`N_FitSrfApproxTol`, `N_FitSrfLstSqKnots`, `N_FitSrfApproxRemoveKnots`,
 //!   `N_FitSrfRemovalBoundary`, `N_GetClosestPtOnSrf`, `N_CFuncFromKnots`,
 //!   `N_Pts2dGetMaxExtent`; reached upstream only from `SmBSplineSurface::RebuildSurface`,
-//!   in `harness/callgraph/unused_functions.txt`, and `prog_test`) is a follow-up.
+//!   in the port's unused-function list, and `prog_test`) is a follow-up.
 //! - **Short input.** Fewer points than `num_rows * num_columns`, or a size product that
 //!   overflows, is `InvalidInput` here. `SM_ASSERT(lUDegree < lNumRows && lVDegree <
 //!   lNumCols)` is debug-only upstream and is not ported: `N_FitSrfLstSqApprox` rejects

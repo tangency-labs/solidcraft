@@ -4,7 +4,7 @@
 //!
 //! Upstream: `source/SMLib/{inc,src}/SmVector2d`, `SmVector3d`, `SmExtent*`,
 //! `SmPseudoBox`, `SmTol`, `SmTransform`, `SmMatrix` and related `geom.*` units of
-//! `plan/modules.toml`.
+//! the port's unit plan.
 
 pub mod a_object;
 pub mod affine_fit;

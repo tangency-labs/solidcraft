@@ -15,6 +15,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 
+/// The operation a weld bead's failures name.
 pub const OP: &str = "blend::weld_bead";
 
 /// The parameters of `surface` (over `domain`) nearest `point`, from `near` when given;

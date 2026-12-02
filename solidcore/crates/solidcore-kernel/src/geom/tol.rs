@@ -97,7 +97,7 @@
 //! - `SmRelation`: upstream stores pairs in `std::unordered_map` / `std::unordered_set`
 //!   keyed by pointer, so `GetSeconds`, `GetAllFirsts` and `GetAllSeconds` come out in
 //!   an unspecified, address-dependent order. [`Relation`] keeps keys in `BTreeMap`s /
-//!   `BTreeSet`s and returns them sorted (see `plan/findings.md`). `RelatePair`'s null
+//!   `BTreeSet`s and returns them sorted. `RelatePair`'s null
 //!   checks have no Rust counterpart; its `SM_ERR` status is
 //!   [`GeomFailure`](crate::error::geom::GeomFailure) with code 1001. `GetSecond`'s `SE(SM_ERR)` for an
 //!   ambiguous key is a no-op in the release build; [`Relation::second`] returns
@@ -141,7 +141,7 @@ use crate::topology::{Brep, EdgeId, FaceId, VertexId};
 // GetApproxTol3d / GetXSectTol3d(const SmBrep*), CalcFaceZoneTol3d(SmBrep*),
 // CalcEdgeZoneTol3d / CalcVertexZoneTol3d(.., SmBrep*, ..) and GetScaledZero(const
 // SmBrep&)) are the `brep_*` functions below.
-// UNPORTED(geom.tol) (the owner in harness/callgraph/units.json; every call site of
+// UNPORTED(geom.tol) (the owner in the port's unit call graph; every call site of
 // these overloads carries this tag): SmTol::GetZoneTol3d(const
 // SmObject*), SmTol::GetZoneTol3d(const SmBrepData*), SmTol::GetApproxTol3d(const
 // SmObject*), SmTol::GetXSectTol3d(const SmObject*, const SmObject*, ..),

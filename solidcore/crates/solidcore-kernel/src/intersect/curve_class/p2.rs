@@ -44,7 +44,7 @@
 //!   interval indices outside the classification, a `NULL` curve where it is
 //!   dereferenced, a reset with a new curve but no interval, and `InsertAt(0, ..)` into a
 //!   non-empty classification (upstream's unsigned shift loop `ii >= 0` never ends and
-//!   reads before the array; see `plan/upstream-issues.md`).
+//!   reads before the array).
 //! - **`EditIntervalMin` reading past the end.** When collapsing the neighbour removes
 //!   the interval before the last one, upstream reads the target interval at its old
 //!   index, which is now the stale slot past `m_lSize` (a copy of the last interval, as

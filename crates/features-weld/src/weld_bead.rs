@@ -859,20 +859,12 @@ fn beads_together(
                 Err(refused) => {
                     let refused = blend.fit_over(k, legs, sagitta, params, refused)?;
                     let refused = no_leg_below_resolution(target, refused);
-                    let refused = smallest_sagitta_fit(
-                        k, target, edges, sizes, pairs, i, &spans, sagitta, refused,
-                    );
+                    let refused = smallest_sagitta_fit(k, target, edges, sizes, pairs, i, &spans, sagitta, refused);
                     return Err(ends_at_sagitta_fit(k, &joints, sagitta, ends, refused));
                 }
             }
         }
-        let weld = BeadWeld {
-            legs,
-            sagitta,
-            spans: params.clone(),
-            ends,
-            tol,
-        };
+        let weld = BeadWeld { legs, sagitta, spans: params.clone(), ends, tol };
         defined.push((made, weld));
     }
     close_bead_body(k, &mut body, tol)?;
@@ -884,7 +876,7 @@ fn beads_together(
 
 /// A joint as [`beads_together`] builds it: its legs, its foot blend and its spans as leader
 /// parameters.
-type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
+type JointBlend = ([f64; 2], solidcore::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
 
 /// `refused` as it is, unless it names a sagitta that fits and, at that sagitta, a span of
 /// one of `joints` (each its legs, foot blend and spans as leader parameters) is too short
@@ -892,20 +884,11 @@ type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>)
 /// its place (#23931). An end's zone is the bead's height (a taper) or reach (a rounded end),
 /// which the sagitta changes, so a fit that builds no span is not named. Every joint is
 /// checked: a retry builds them all at the fit.
-fn ends_at_sagitta_fit(
-    k: &Kernel,
-    joints: &[JointBlend],
-    sagitta: f64,
-    ends: [BeadEnd; 2],
-    refused: SolidError,
-) -> SolidError {
+fn ends_at_sagitta_fit(k: &Kernel, joints: &[JointBlend], sagitta: f64, ends: [BeadEnd; 2], refused: SolidError) -> SolidError {
     if ends == [BeadEnd::Square; 2] {
         return refused;
     }
-    let Some(fit) = refused
-        .fit()
-        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
-    else {
+    let Some(fit) = refused.fit().filter(|f| matches!(f.measure, FitMeasure::Sagitta)) else {
         return refused;
     };
     let at = fit.size.copysign(sagitta);

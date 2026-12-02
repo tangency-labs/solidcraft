@@ -3528,7 +3528,7 @@ mod issue_891_tests {
         assert!(surface_clears(&k, &offset, &domain, 1e-5, far, 1.0).unwrap());
     }
 
-    /// WR-446 (`plan/upstream-issues/WR-446--brepconstructor-endshell-validatepointers-makes-uv-trim-curves.md`):
+    /// WR-446 (`WR-446`):
     /// the public `validate_pointers` must not make UV trim curves. [`half_disc`]
     /// starts with only the arc's exact trim, so upstream's check evaluates the
     /// clockwise chord edge use in UV space and creates its trim. The port makes none,

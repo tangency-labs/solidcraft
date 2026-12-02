@@ -67,7 +67,7 @@
 //! - In `SmNewMarkAndLock(SmContext*, SmContext*)`, when `ctx1 != ctx2`, pinned v1.0.1
 //!   picks `mark_type2` from the second context but increments the first context's mark
 //!   twice and locks `mark_type1` in the second context, while the destructor unlocks
-//!   `mark_type2` there (`WR-1`, `plan/findings/geom.context--notes.md`).
+//!   `mark_type2` there (`WR-1`, finding `geom.context--notes`).
 //!   [`MarkLock::new_pair`] advances and locks `(ctx2, mark_type2)`, so releasing every
 //!   lock leaves no mark locked.
 //! - `SM_ASSERT*`, `SM_ASSERT_MSG_BREAK` and `SM_DBG_WARN` only print messages in the

@@ -30,7 +30,7 @@
 //! The other members of `SmPointSet.cpp` (`SetUpData`, `SetUpPointSetType`,
 //! `SetUpDeviation`, coincidence/monotonicity, `SmPointGrid`, copy/assignment/equality,
 //! the empty constructors, `Draw`, `Dump`) are not reached by in-scope code
-//! (`harness/callgraph`) and are not ported.
+//! (the port's call graph) and are not ported.
 //!
 //! Deviations:
 //! - `SmPointSequence` derives from `SmPointSet3d`; here [`PointSequence`] holds a

@@ -78,7 +78,7 @@
 //!   `Tessellate`, whose status upstream ignores, is returned.
 //! - **`IsIsoCurve(curve, side, low, tol)`** returns `SER(GetCanonical)`'s nonzero
 //!   status as an `SmBoolean` upstream, so a curve without NURB counts as an iso curve
-//!   (`plan/upstream-issues/` WR-97). Here a failing `GetCanonical` propagates as `Err`
+//!   (WR-97). Here a failing `GetCanonical` propagates as `Err`
 //!   ([`is_iso_curve_at`], and through it [`is_iso_curve`] and
 //!   [`fix_backwards_outer_loop_on_seam`]).
 //!   `MirrorCurve` keeps the Euclidean control points `GetCanonical` returns, where
@@ -101,7 +101,7 @@
 //!   `CheckLoopForMiniHourglass`, `CheckTessellation`, `CheckFaceUVSeamJumps`,
 //!   `RecreateUVTrimCurves`, `RedropUVTrimCurves`, the `SmBrep` overloads,
 //!   `TrimSurfaceWithParameterSpaceCurves`, `IsIsoCurve(curve, surface, ...)`) are not
-//!   reached by in-scope code (`harness/callgraph`) and are not ported.
+//!   reached by in-scope code (the port's call graph) and are not ported.
 
 pub mod curve_loops;
 

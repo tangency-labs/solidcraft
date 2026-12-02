@@ -75,7 +75,7 @@
 //!   untouched. Upstream mutates `sMin` in place before reading it in
 //!   `SM_BT_UNBOUNDED_MAX`, which is bit-identical to reading the original `min` on all
 //!   binary64 inputs (WR-4;
-//!   `plan/upstream-issues/WR-4--addendum-2026-10-31-approx-unbounded-original-min.md`).
+//!   `WR-4`).
 //! - Status codes: `SM_ERR_INVALID_INPUT` is [`SolidError::InvalidInput`]; the
 //!   `SM_ERR` of `ComputeConeBoundTo` is [`GeomFailure`](crate::error::geom::GeomFailure) with code 1001.
 //! - `SetUInterval`/`SetVInterval` only validate their argument under
@@ -85,12 +85,12 @@
 //!   value cannot be used); [`Extent3d::is_defined`] still checks for them.
 //! - `SM_ASSERT*` debug checks are not ported (they do not change results).
 //! - Upstream bug kept: `ContainsLineSeg3d` returns true when *either* end point is
-//!   inside (it ORs the two tests). See `plan/findings.md`.
+//!   inside (it ORs the two tests).
 //! - `Circumscribe` of an axis-aligned pseudo box reads the `IsAxisAligned` map by
 //!   basis (basis -> axis). Upstream reads it as if it were axis -> basis, so a basis
 //!   that is a non-involutive permutation of the axes (e.g. `y, z, x`) gets its
 //!   intervals on the wrong axes (WR-5;
-//!   `plan/upstream-issues/WR-5--addendum-2026-10-31-opt-in-axis-map-by-basis.md`).
+//!   `WR-5`).
 
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;

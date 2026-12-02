@@ -79,7 +79,7 @@
 //!   nestings are a handful).
 //! - `sm_RmAndDel_OldLoopVertices` deletes two vertex uses: the port unlinks them from
 //!   their vertex and removes their records (finding
-//!   `plan/findings/topology.brep--deleted-records-leave-their-arenas-follow-up.md`).
+//!   finding `topology.brep--deleted-records-leave-their-arenas-follow-up`).
 //! - `sm_SetObjectMap` / `sm_GetObjectMap` keep a slot per [`EntityRef`] by kind and arena
 //!   index ([`ObjectMap`]) instead of the pointer hash map (plan hazard `ptr-hash`: upstream
 //!   `SmMapPtrToPtr` iteration order is pointer order; only lookups are used here) and

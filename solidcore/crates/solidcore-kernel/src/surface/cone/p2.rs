@@ -44,7 +44,7 @@
 //!   classified against the domain, so the ellipse keeps its part inside the domain.
 //!   Seam lines over the cone's whole height (the retired opt-in) added crossings
 //!   outside the domain, which split off zero-length or outside intervals.
-//!   See `plan/upstream-issues/WR-490--ellipse-trim-seam-lines-on-trimmed-domain.md`.
+//!   See `WR-490`.
 //! - **Offset factory.** The apex-truncation branch dereferences the result of
 //!   `CreateCanonical` without checking its status (a `NULL` cone crashes, a
 //!   non-finite height recurses without bound); here that construction's error is

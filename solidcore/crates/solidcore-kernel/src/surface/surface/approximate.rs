@@ -20,8 +20,8 @@
 //! | [`BSplineSurface::insert_one_knot`]     | `SmBSplineSurface::InsertOneKnot`            |
 //! | [`BSplineSurface::remove_knots`]        | `SmBSplineSurface::RemoveKnots`              |
 //!
-//! None of these is in `harness/callgraph/units.json`: they are listed in
-//! `harness/callgraph/unused_functions.txt` (no upstream test or `SM_API` entry point
+//! None of these is in the port's unit call graph: they are listed in
+//! the port's unused-function list (no upstream test or `SM_API` entry point
 //! reaches them; `SmBrepData`'s `bWriteAsBSplines` writer and the graphics output call
 //! `ApproximateSurface`).
 //!

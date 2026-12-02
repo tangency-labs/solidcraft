@@ -51,7 +51,7 @@
 //! - **Upstream bug kept.** In `MakeFacesWithCurves` the curves of each outer loop group
 //!   are counted with `sThisPatchLoops.m_sLoopCounts[ll]` (the patch's loops from the
 //!   first) but read from the group's own curve list: for a patch's second group the
-//!   counts are those of the first group (`plan/upstream-issues.md` WR-210). Reads past
+//!   counts are those of the first group (WR-210). Reads past
 //!   the group's curves are [`SolidError::InvalidInput`].
 //! - **Ignored statuses** stay ignored (`EditParameterization` of the UV trim curves,
 //!   `SetTolerance`, `GlobalCurveIntersect`, `InsertIntoLoops`, `UpdateSolutionObjects`,

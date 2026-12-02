@@ -656,7 +656,7 @@ fn broken(why: &'static str) -> SolidError {
 /// itself, but the port names a surface by its owning face, and `faces[i]`'s offset face
 /// takes `surfaces[i]`, so the mark travels with it as upstream's does with the surface
 /// (tangency-labs/solidcore#1875; the one difference, a merge keeping an unpicked
-/// survivor, is `plan/findings/topology.brep_local_operation--1875-face-mark-for-surface-mark.md`).
+/// survivor, is finding `topology.brep_local_operation--1875-face-mark-for-surface-mark`).
 ///
 /// # Errors
 ///

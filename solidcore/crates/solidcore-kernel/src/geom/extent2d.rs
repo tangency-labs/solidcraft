@@ -57,7 +57,7 @@
 //! | [`SS_NONE`], [`SS_UMIN`], [`SS_VMIN`], [`SS_UMAX`], [`SS_VMAX`] | `SM_SS_*` (`SmTypes.h`) |
 //!
 //! Methods of `SmExtent2d` that no in-scope upstream code reaches
-//! (`harness/callgraph/unused_functions.txt`: `Set`, `SetUMin`..`SetVMax`, the
+//! (the port's unused-function list: `Set`, `SetUMin`..`SetVMax`, the
 //! distance methods, `IsPoint`, `IsLine`, `AnyBounds`, `ClassifyPointDir2d`, the
 //! periodic disjoint/intersect methods, `ApproximateUnbounded`, ...) are not ported.
 //! `Scale` is listed there too but is ported for callers outside the closure: an

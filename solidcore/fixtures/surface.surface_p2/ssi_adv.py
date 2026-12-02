@@ -12,7 +12,7 @@ Every face in these files is an `SmBSplineSurface` (type 15002), so each pair be
 `UMin UMax VMin VMax`; the fixture domain is `[umin, vmin, umax, vmax]`). The control net
 is copied as stored (`wx wy wz w` when rational), as `.sms` files are read.
 
-Run from the repo root: `python3 -I harness/fixturegen/ssi_adv.py`.
+Run from the repo root: `python3 -I fixtures/surface.surface_p2/ssi_adv.py`.
 """
 
 import json

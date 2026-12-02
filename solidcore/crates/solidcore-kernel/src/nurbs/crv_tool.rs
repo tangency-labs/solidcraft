@@ -3,7 +3,7 @@
 //! compatibility and removal of degenerate segments.
 //!
 //! Upstream: `source/SMLib/src/NL_CrvTool.cpp`, split into the plan units
-//! `nlib.crv_tool_p1`, `nlib.crv_tool_p2` (`plan/modules.toml`).
+//! `nlib.crv_tool_p1`, `nlib.crv_tool_p2` (the port's unit plan).
 
 pub mod p1;
 pub mod p2;

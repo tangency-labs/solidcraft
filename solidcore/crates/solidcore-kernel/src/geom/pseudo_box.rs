@@ -55,7 +55,7 @@
 //! `ExpandSweep`, `Invert`, `EvaluateAbsolute`, `ConvertAbsoluteToNormal`,
 //! `GetIntervalSizes`, `DistanceToPlane`, `GetPlanes`, `Get{U,V,W}Interval`, `IsInit`,
 //! `ApproximateUnbounded`, `operator==`, `Dump`, `Draw`, `AssertValid`) are not reached
-//! by in-scope code (`harness/callgraph`) and are not ported.
+//! by in-scope code (the port's call graph) and are not ported.
 //!
 //! Deviations:
 //! - Out-params become return values: `IsPointSized`/`IsLinear`/`IsPlanar` return a

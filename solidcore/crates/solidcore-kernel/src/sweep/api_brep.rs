@@ -730,7 +730,7 @@ pub fn create_curve_sweep_from_edges(
 /// As in the C++ code, only the sign of `draft_angle_deg` picks the side (positive
 /// inner, negative outer) and the in-plane offset is `|height * tan(|draft_angle_deg|)|`,
 /// so an angle over 90 does not give the outer draft the C++ header promises. The
-/// curves must form one chain (`DOC-5` in `plan/upstream-issues.md`).
+/// curves must form one chain (`DOC-5`).
 ///
 /// # Errors
 ///

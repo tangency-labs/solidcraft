@@ -165,12 +165,11 @@
 //!   [`crate::query::face::p2`]'s.
 //! - **Copy map.** `SetAt` takes two objects and `GetAt` of an object without an entry
 //!   is [`SolidError::InvalidInput`](crate::SolidError): upstream's release `SM_ASSERT`s
-//!   call `GetType()` on null objects there (plan/upstream-issues.md UB-98).
+//!   call `GetType()` on null objects there (UB-98).
 //! - **Manager destructor** leaves the objects it does not list in the store (upstream
 //!   allocates them from the context).
 //! - `RemoveCoincidentNoEdgeProtoVertex` returns `FALSE` when the point solve finds
-//!   nothing, where upstream returns `SM_SUCCESS`, read as `TRUE` (plan/upstream-issues.md
-//!   WR-73, tangency-labs/solidcore#848).
+//!   nothing, where upstream returns `SM_SUCCESS`, read as `TRUE` (WR-73, tangency-labs/solidcore#848).
 //! - `Dump`, `Draw` and the `SM_DEBUG_CODE` blocks are not ported.
 //! - **Recursion.** None.
 

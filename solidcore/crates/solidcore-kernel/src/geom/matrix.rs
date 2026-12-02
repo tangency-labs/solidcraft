@@ -33,7 +33,7 @@
 //! The other `SmMatrix` members (`Add`, `Multiply`, `Invert`, `SolveWithSVDMatrices`,
 //! `Rank`, `MakeRowEchelon`, `SwapRows`, 3x3 determinant / eigenvalues, ...) are not
 //! reached by any upstream test entry point and are not ported (see
-//! `harness/callgraph/units.json`).
+//! the port's unit call graph).
 //!
 //! Deviations:
 //! - Storage is one `Vec<f64>` (row-major, as upstream `m_pdM`); there are no row

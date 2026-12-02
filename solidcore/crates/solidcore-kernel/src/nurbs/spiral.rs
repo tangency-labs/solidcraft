@@ -31,8 +31,7 @@
 //!   allocated return [`SolidError::InvalidInput`].
 //! - When the span count reaches `NL_CCPLIM - 6` without meeting the tolerance,
 //!   upstream returns the *incremented* span count in `*NumPoints` (one more than the
-//!   curve was fitted with); the port returns the same value (see
-//!   `plan/findings.md`).
+//!   curve was fitted with); the port returns the same value.
 //! - `NL_MTOL` is the default [`MODEL_TOL`] (upstream's global can be reset by other
 //!   routines) and `NL_CCPLIM` the default [`CURVE_CPT_LIMIT`].
 //! - The volume memory helpers lay out one `calloc` block of C structs;

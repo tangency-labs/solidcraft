@@ -23,7 +23,7 @@
 //!   `sm_FixUVTrimCurves` notify ([`create_uv_trim_curves_notified`], through the
 //!   caller's [`NotifyEnv`]); `SmBSplineCurve::EditParameterization` of the curves
 //!   `SmSurface::DropIsoCurve` builds notifies nobody (no edge use owns them yet, so no
-//!   change tracker records it; `plan/findings.md`).
+//!   change tracker records it).
 //! - **Object model.** A face is a record in the [`Brep`]'s arenas; the methods are free
 //!   functions taking the B-rep and the face's id. Out-parameters are return values.
 //!   Where upstream dereferences null (a face without surface, an edge without curve, an

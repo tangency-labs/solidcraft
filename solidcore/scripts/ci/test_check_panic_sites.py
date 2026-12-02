@@ -291,9 +291,9 @@ class Paths(unittest.TestCase):
 
     def test_the_base_list_is_read_with_a_windows_path(self):
         with tempfile.TemporaryDirectory() as tmp:
-            commit(Path(tmp), {"plan/panic-sites.tsv": c.write_list([row()])})
+            commit(Path(tmp), {"scripts/ci/panic-sites.tsv": c.write_list([row()])})
             list_path = c.LIST
-            c.LIST = PureWindowsPath("plan/panic-sites.tsv")
+            c.LIST = PureWindowsPath("scripts/ci/panic-sites.tsv")
             try:
                 self.assertEqual(c.base_list(Path(tmp), "HEAD"), [row()])
             finally:
@@ -301,7 +301,7 @@ class Paths(unittest.TestCase):
 
     def test_the_base_list_is_read_in_a_folder_of_the_repository(self):
         with tempfile.TemporaryDirectory() as tmp:
-            commit(Path(tmp), {"solidcore/plan/panic-sites.tsv": c.write_list([row()])})
+            commit(Path(tmp), {"solidcore/scripts/ci/panic-sites.tsv": c.write_list([row()])})
             self.assertEqual(c.base_list(Path(tmp) / "solidcore", "HEAD"), [row()])
 
     def test_the_base_list_is_read_from_a_commit_of_the_folder_alone(self):
@@ -309,9 +309,9 @@ class Paths(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             outer, alone = Path(tmp, "outer"), Path(tmp, "alone")
             alone.mkdir()
-            commit(alone, {"plan/panic-sites.tsv": c.write_list([row()])})
+            commit(alone, {"scripts/ci/panic-sites.tsv": c.write_list([row()])})
             outer.mkdir()
-            commit(outer, {"solidcore/plan/panic-sites.tsv": c.write_list([row(n="2")])})
+            commit(outer, {"solidcore/scripts/ci/panic-sites.tsv": c.write_list([row(n="2")])})
             git = ["git", "-C", str(outer)]
             subprocess.run(git + ["fetch", "-q", str(alone), "HEAD:refs/alone"], check=True)
             self.assertEqual(c.base_list(outer / "solidcore", "refs/alone"), [row()])

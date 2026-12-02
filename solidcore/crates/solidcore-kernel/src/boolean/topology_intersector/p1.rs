@@ -89,7 +89,7 @@
 //!   `std::unordered_map` keyed by address) are `BTreeMap`s over the handles.
 //!   `GetMappedBrepObjects` lists the map's values in upstream's *hash order*
 //!   (plan hazard `ptr-hash`); the port lists them in the key order of the handles
-//!   (see `plan/findings.md`). `m_pSubset` is a `BTreeSet`.
+//!   `m_pSubset` is a `BTreeSet`.
 //! - **Context.** `m_crContext` is the [`Kernel`] passed to each method; `GetContext`
 //!   has no counterpart. `m_bEditingEnabled` of a B-rep and the context's
 //!   `GetDoingBooleanRef` are set through [`IntersectorBrep::set_editing_enabled`] and

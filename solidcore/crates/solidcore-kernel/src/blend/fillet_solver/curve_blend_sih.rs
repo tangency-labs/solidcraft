@@ -32,8 +32,7 @@
 //!   an empty `GlobalCurveSolve` result (`sSolutions[0]`), return
 //!   [`SolidError::InvalidInput`] here. The `NULL` centre line is what every traced
 //!   section's first `FlushCurve` meets, so upstream always crashes there once the
-//!   rail faces pass their `NER` checks (plan/upstream-issues/
-//!   `UB-260--smmakecurveblendsih-smoothoutintersection-null-centerline.md`).
+//!   rail faces pass their `NER` checks (`UB-260`).
 //! - Status-ignored calls upstream (`InsertKnots`, `DampenKnotSpacing`,
 //!   `SetFromGwNurb`, `SetMinMax`) ignore their result here too.
 

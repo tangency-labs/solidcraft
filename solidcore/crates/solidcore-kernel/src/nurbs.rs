@@ -3,7 +3,7 @@
 //!
 //! Upstream: `source/SMLib/{inc,src}/NL_*` (the "NLib" layer: `NL_BasisBasic`,
 //! `NL_BasisAdv`, `NL_CrvBasic`, `NL_SrfBasic`, `NL_CrvFit`, ...) and the
-//! `SmNurbs*` / `SmBSpline*` wrappers. Units are listed in `plan/modules.toml`.
+//! `SmNurbs*` / `SmBSpline*` wrappers. Units are listed in the port's unit plan.
 
 pub mod b_spline_curve;
 pub mod b_spline_curve_n_lib;

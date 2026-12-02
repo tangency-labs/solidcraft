@@ -72,6 +72,7 @@ mod bead;
 mod chart;
 mod contour;
 mod corner_tail;
+#[allow(clippy::module_inception, reason = "the kernel's `develop::flat`, moved with its parent, which is `flat` here")]
 mod flat;
 mod fold;
 pub mod hermite;

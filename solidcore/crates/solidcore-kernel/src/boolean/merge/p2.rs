@@ -65,7 +65,7 @@
 //!   `m_bEditingEnabled` are restored on every exit. The header declares
 //!   `bDoGluing` before the four flags but the definition takes it after them;
 //!   [`MergeAddedOptions::default`] is what the declared defaults pass to the
-//!   definition (`plan/upstream-issues.md`).
+//!   definition.
 //! - **Passed-on statuses.** `MergeAddedTopology` ignores the statuses of the bounding
 //!   boxes, the stitch and intersection calls, `RemoveRelationship` / `Relate`, and
 //!   the region and orientation fix-ups upstream; they are returned here, as the
@@ -1442,8 +1442,7 @@ pub trait MergeBrep<O>: IntersectorBrepP2<O> {
 /// The header declares `bDoGluing` (unused) *before* the four flags, but the
 /// definition takes it *after* them, so a caller relying on the declared defaults
 /// `(TRUE, FALSE, TRUE, TRUE, TRUE)` passes `bMakingManifoldSolid = TRUE` and
-/// `bFastEdgeCompare = FALSE`. [`Default`] is that effective result (see
-/// `plan/upstream-issues.md`); both upstream callers pass all four explicitly.
+/// `bFastEdgeCompare = FALSE`. [`Default`] is that effective result; both upstream callers pass all four explicitly.
 #[allow(clippy::struct_excessive_bools)] // upstream's SmBoolean arguments
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeAddedOptions {

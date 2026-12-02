@@ -9,7 +9,7 @@
 //! Graphics and Applications 4(9), 1984, as given in Patrikalakis, Maekawa and Cho, *Shape
 //! Interrogation for Computer Aided Design and Manufacturing*, §11.2.4: each piece offset,
 //! consecutive offsets met where they cross, loops removed as a later step (here the caller's).
-//! How an arc's ends move: `plan/findings/develop.contour--long-arc-cut-short-at-its-corners.md`.
+//! How an arc's ends move: finding `develop.contour--long-arc-cut-short-at-its-corners`.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 use solidcore::math::det;

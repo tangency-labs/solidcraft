@@ -116,7 +116,7 @@
 //!   context are unused upstream). An ASCII value whose extraction fails keeps the
 //!   empty object's value (`SM_UNDEF_DOUBLE`, `TRUE`); an unreadable type header is
 //!   [`SolidError::InvalidInput`]. Counts are bounded by the bytes left
-//!   (`plan/findings.md`, "header-declared sizes").
+//!   (finding "header-declared sizes").
 //! - **Not in this unit.** `EvaluateSurface`, `CreateMirrorCurve`,
 //!   `CreatePlaneProjection`, `FindContext`, `SetBaseSurface`, `SetUVDomain`,
 //!   `SetOwnerFlag`, `GetRootCurve`, `GetMemoryUsed`, `WriteToDB`, `Dump` and

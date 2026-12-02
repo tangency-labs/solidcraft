@@ -9,7 +9,7 @@ LABEL=probe:COMMAND, run as `COMMAND FILE` and printing one JSON object with `st
 ("opened"/"refused"), `bodies`, `solids`, `faces` and `volume` (a reader without SolidCraft's
 CLI, such as a probe over another library). A `.p21` file is passed as a `.step` copy.
 
-    bench/step/run.py --corpus bench/step/corpus --out /tmp/bake \\
+    crates/solidcore-step/bench/run.py --corpus crates/solidcore-step/bench/corpus --out /tmp/bake \\
         --reader base=/path/to/old/solidcraft-cli --reader new=/path/to/new/solidcraft-cli
 
 Writes OUT/per-file.tsv (one row per file, one column group per reader) and OUT/summary.md:

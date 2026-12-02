@@ -183,7 +183,7 @@
 //! - **Not in this unit.** `GetLoop`, `GetSurfaceObject`, `GetVolumeObject`,
 //!   `operator==`, `AssertValid`, `Dump`, `Draw` and the RTTI of
 //!   `SmPointClassification` are unreachable from the in-scope entry points
-//!   (`harness/callgraph`) and not ported.
+//!   (the port's call graph) and not ported.
 
 use crate::curve::curve::p2::Curve;
 use crate::error::intersect::IntersectFailure;

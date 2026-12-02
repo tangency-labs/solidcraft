@@ -12,7 +12,7 @@
 //! function always reports. A curve is transferred when its slot is consumed:
 //! planar face construction takes the curves it uses, and composite construction
 //! takes every curve of an open profile (upstream reports a lone curve that the
-//! composite builder leaves out as not transferred; see `plan/findings.md`).
+//! composite builder leaves out as not transferred).
 //! Profile counts past the curve list and missing curves (upstream out-of-range
 //! and null reads) are errors. No recursion. Not upstream (tangency-labs/solidcore#3139):
 //! [`PrimitiveCreation::create_skin_primitive_traced`] also traces each side face's

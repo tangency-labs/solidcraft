@@ -118,7 +118,7 @@
 //! - **Upstream defect kept.** `CalcBlendingRail`'s Hermite branch asks
 //!   `CreateCanonical` for degree 2 with the four Bezier points and end multiplicities
 //!   4, as upstream; the quadratic it makes drops the start-tangent point
-//!   (`plan/upstream-issues.md` WR-190).
+//!   (WR-190).
 //! - **Iteration.** No recursion; `JoinTwoFilletVertsByCurves` removes a side edge use
 //!   per step, so it runs at most once per side edge use.
 

@@ -1350,7 +1350,7 @@ pub fn grid_has_non_monotonic_points(
 /// of upstream's absolute `SM_EFF_ZERO`, and keeping the last step that had a direction
 /// as the one the next is compared against. This is what `AssertValid` test #5 asks, so
 /// it is solidcore's result for a B-spline surface; the difference from
-/// `SmPointGrid::SetUpMonotonic` is recorded in `plan/upstream-issues/WR-737`.
+/// `SmPointGrid::SetUpMonotonic` is recorded in `WR-737`.
 ///
 /// A direction is what the pass reads off a step, and a step shorter than the rounding of
 /// its own endpoints has none: the two points are one point as far as the numbers can
@@ -3552,7 +3552,7 @@ mod tests {
     /// A net that really doubles back is still refused: its steps are far longer than the
     /// rounding of their own endpoints, so none of them is passed over
     /// (#2560; the planar G2 Setback patches of
-    /// `plan/findings/blend.blend_corner--planar-g2-setback-patch-net-doubles-back.md`
+    /// finding `blend.blend_corner--planar-g2-setback-patch-net-doubles-back`
     /// turn back between steps of 3.3e-2 and 5.3e-1).
     #[test]
     fn issue_2560_a_real_reversal_is_still_refused() {

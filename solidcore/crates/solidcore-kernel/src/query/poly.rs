@@ -113,8 +113,7 @@
 //!   pointer would have to be cleared (upstream follows the pointer).
 //! - `SmPolyBrep::CalculateBoundingBox` asked for a pseudo box without a point array
 //!   dereferences the null `pOptPolyPoints` (it builds `sPolyPoints` and then reads the
-//!   caller's pointer); Rust returns [`SolidError::InvalidInput`] (see
-//!   `plan/upstream-issues.md`).
+//!   caller's pointer); Rust returns [`SolidError::InvalidInput`].
 //! - `SmCPolyFace::RemovePolyFace` of a face that is not a member does nothing;
 //!   upstream removes the first member (`FindElement` leaves the index at 0, WR-81).
 //! - A composite face cannot be a member of a composite face, nor the source of
@@ -128,7 +127,7 @@
 //!   `SM_ASSERT`; kept.
 //! - `SmPolyBrep::GetPolyEdges` with a common edge use walks each face's loop list as
 //!   if it held edges (reading loops as `SmPolyEdge` objects); the port refuses that
-//!   filter with [`SolidError::InvalidInput`] (see `plan/upstream-issues.md`).
+//!   filter with [`SolidError::InvalidInput`].
 //! - `SmPolyLoop::ContainsPoint` declares its basis vectors uninitialised; a loop always
 //!   has a face here, so the only read of the uninitialised `sZ` cannot happen; the
 //!   port starts it at `SM_UNDEF_DOUBLE`.
@@ -3145,7 +3144,7 @@ impl PolyBrep {
     ///
     /// [`SolidError::InvalidInput`] for a common edge use: upstream's filtered branch
     /// walks each face's loop list as if it held edges and reads the loops as
-    /// `SmPolyEdge` objects (see `plan/upstream-issues.md`); errors of
+    /// `SmPolyEdge` objects; errors of
     /// [`PolyBrep::face_poly_edges`].
     pub fn poly_edges(&self, common_edgeuse: Option<ObjectKey>) -> Result<Vec<PolyEdgeId>> {
         if common_edgeuse.is_some() {

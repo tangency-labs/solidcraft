@@ -46,7 +46,7 @@
 //!   flag and parameter become an `Option`.
 //! - **Uninitialised data.** `Evaluate`'s zero-tangent fix reads the
 //!   second-derivative slot of the caller's array *before* writing it (`WR-27`,
-//!   `plan/findings/curve.conic--notes.md`), so the fix never fires upstream; the
+//!   finding `curve.conic--notes`), so the fix never fires upstream; the
 //!   port uses the computed second derivative instead ([`Conic::evaluate`]).
 //!   `EvaluatePoint` of an
 //!   [`ConicType::Unknown`] conic leaves `x`, `y` of the caller's point unwritten;

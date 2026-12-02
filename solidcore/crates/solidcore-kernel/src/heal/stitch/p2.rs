@@ -27,7 +27,7 @@
 //!   gluing rescans a vertex at most `edges + 2` times (each successful glue removes an
 //!   edge); `StitchIntoSolid` / `StitchIntoShell` double the tolerance at most
 //!   [`MAX_TOL_DOUBLINGS`] times (upstream never terminates from a zero tolerance,
-//!   HANG-33/HANG-24 in `plan/upstream-issues.md`);
+//!   HANG-33/HANG-24);
 //!   `SplitEdgesWithVertices` splits at most as many edges per vertex as the edge list
 //!   held when that vertex started (a split puts the vertex at both new edge ends).
 //!   Past a bound the port returns [`SolidError::InvalidInput`].
@@ -1759,7 +1759,7 @@ fn glue_or_squeeze(
 /// The start of `StitchIntoSolid`: its first stitch tolerance (a tenth of the B-rep
 /// tolerance) and the bounding-box diagonal the doubling runs up to (`1/200` of it).
 /// The doubling never ends when the tolerance starts at or below zero under that
-/// bound (HANG-24 in `plan/upstream-issues.md`).
+/// bound (HANG-24).
 ///
 /// # Errors
 ///

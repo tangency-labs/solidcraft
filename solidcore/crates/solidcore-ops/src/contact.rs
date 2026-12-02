@@ -59,6 +59,10 @@ fn decided(contact: &Contact, other: usize) -> Result<bool> {
     }
 }
 
+/// Refuses when a panic interrupted an edit of one of `bodies`.
+///
+/// # Errors
+/// The refusal of a body left half-edited.
 pub fn poisoned(bodies: &[&Body]) -> Result<()> {
     if bodies.iter().any(|b| b.is_poisoned()) {
         return Err(Error::Internal(

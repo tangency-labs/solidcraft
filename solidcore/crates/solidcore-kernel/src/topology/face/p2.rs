@@ -118,7 +118,7 @@
 //! - **`GetPointsInFace`** draws its V dither from a generator each call makes from the
 //!   kernel's seed ([`Kernel::seeded_rng`]) instead of `srand(time(NULL))` / `rand()` (a
 //!   uniform integer in `[0, RAND_MAX]`, glibc's `RAND_MAX`), so results asked for more
-//!   than one point are not reproducible against upstream (`plan/findings.md`), and the
+//!   than one point are not reproducible against upstream, and the
 //!   same call on the same face gives the same points whatever the kernel ran before:
 //!   point `i` of a call takes draw `i` of the seed's sequence. Point counts above
 //!   [`MAX_POINTS_IN_FACE`] are [`SolidError::InvalidInput`] (upstream allocates
@@ -126,7 +126,7 @@
 //!   and sizes the columns by the domain's u length over the column count plus one,
 //!   where upstream samples from `dUInc` / `dVInc` as fractions of the domain's lengths
 //!   from zero, with a column increment left from the search count
-//!   (`plan/upstream-issues/WR-86--smface-getpointsinface-samples-a-rectangular-face-from-0-not.md`
+//!   (`WR-86`
 //!   and its `2026-10-31-domain-relative-grid` addendum). That corrects the origin and
 //!   the column spacing, not uniform coverage for every count: counts above 30 still
 //!   plan only `min(count, 30)` columns and stop once the requested count is reached, so

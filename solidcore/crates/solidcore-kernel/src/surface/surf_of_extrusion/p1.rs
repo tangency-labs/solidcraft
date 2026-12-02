@@ -92,7 +92,7 @@
 //!   of the STEP parameters and then evaluate the caller's; the port evaluates the
 //!   clamped copy in the analytic UV domain (both bodies ignore `SwapUV`), as their
 //!   comment says (WR-61; see
-//!   `plan/upstream-issues/WR-61--addendum-2026-10-31-step-evaluators-use-clamped-uv.md`).
+//!   `WR-61`).
 //!   `EvaluateSTEP`'s temporary generator out-of-bounds copy and `EvaluateSTEPPoint`'s
 //!   use of the generator's own flag are unchanged.
 //! - **Arguments.** Out-params become return values; `SmContext` arguments and the

@@ -93,8 +93,7 @@
 //!   `SM_ERR_NULL_POINTER`; such a UV curve counts as missing, as upstream, and is
 //!   rebuilt by `DropCurve`.
 //! - **Lazy plane NURBs.** `sm_SrfSrfIntersection` starts with `GetNaturalUVDomain` of
-//!   both surfaces, which upstream makes a plane's NURB in place (`plan/findings.md`,
-//!   "Lazy NURB through `const_cast`"); the port's query does not, so the routine works on
+//!   both surfaces, which upstream makes a plane's NURB in place (finding "Lazy NURB through `const_cast`"); the port's query does not, so the routine works on
 //!   copies of such planes with their NURB made (the caller's surfaces stay as they
 //!   were, where upstream's now hold a NURB).
 //! - **Tolerances.** `sm_SrfSrfIntersection`'s tolerance is an `SmApproxTol3d`
@@ -169,7 +168,7 @@
 //!   solver (offsets, surface extensions) stay in the table. When both solvers of
 //!   `RailRailIntersect` / `sm_CreateCubicRailRailInterpolant` are the same table entry
 //!   (one object upstream, which Rust cannot lend twice) the second runs on a copy and
-//!   its changes are dropped (`plan/findings.md`, "`blend.fillet_solver_p2`: back-edges
+//!   its changes are dropped (finding "`blend.fillet_solver_p2`: back-edges
 //!   into the solver from `blend.fillet_geom`").
 //! - **Unported callees.** `SmTemporaryRadiusChange` (`blend.fillet_executive_p2`)
 //!   for a solver (its set-up is a no-op for a `NULL` solver). Each stub replaces only
@@ -321,7 +320,7 @@ fn solver_at_mut<'s>(
 /// Runs `f` on solvers `i` and `j` of the table, the two `SmFilletSolver*` upstream
 /// passes (`this` and `pOtherFillet`). When both are the same table entry (one object
 /// upstream, which Rust cannot borrow twice) the second runs on a copy of it: its changes
-/// are dropped (`plan/findings.md`, "`blend.fillet_solver_p2`: back-edges into the
+/// are dropped (finding "`blend.fillet_solver_p2`: back-edges into the
 /// solver from `blend.fillet_geom`").
 fn with_solver_pair<R>(
     solvers: &mut [FilletSolver],

@@ -260,8 +260,8 @@ mod tests {
     }
 
     fn original_gen1839() -> (Curve, [Extent1d; 2]) {
-        // Exact original homogeneous controls; independent Fraction oracle in
-        // plan/findings/diagnostics/projected_pair_monotone_witness_3060.py.
+        // Exact original homogeneous controls, checked by an independent Fraction oracle
+        // (`projected_pair_monotone_witness_3060.py`, at the tag `port-history`).
         let a = quadratic([
             CPoint::new(11.842545634155265, 7.344713691606567, 5.46251826429733, 1.0),
             CPoint::new(

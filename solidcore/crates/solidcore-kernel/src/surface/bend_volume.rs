@@ -60,7 +60,7 @@
 //!   space. [`BendVolume::evaluate_bounding_box_simple`] computes tight containing
 //!   mid-angle pseudo-box intervals (propagating `±SM_INFINITE_PARAMETER` along
 //!   unbounded `u` rays) and uses sines for the unbounded-`u` `y` maximum (`WR-59`;
-//!   `plan/upstream-issues/WR-59--addendum-2026-11-01-bend-volume-pseudo-box-bounds.md`),
+//!   `WR-59`),
 //!   where upstream's pseudo box uses `sin(theta_end)` and compares the half-angle
 //!   against `SM_PI` instead of `SM_PI / 2`, and its unbounded-`u` branch takes the `y`
 //!   maximum from cosines. As upstream, the unbounded-`u` branch tests
@@ -72,7 +72,7 @@
 //!   periodic intervals into `[-pi * |d|, pi * |d|]` and expands seam-crossing or
 //!   full-period/unbounded intervals to `[-pi * |d|, pi * |d|]` (a bend of neutral
 //!   distance 0 trims `v` to 0, a non-finite period leaves `v` as it is) (`WR-60`;
-//!   `plan/upstream-issues/WR-60--addendum-2026-11-01-bend-volume-trim-across-period.md`),
+//!   `WR-60`),
 //!   where upstream's `TrimParamBoundingBoxSimple` clamps each end with
 //!   `SM_CLAMP_TO_PERIOD`, ignores the status of its final `SetMinMax`, and so leaves
 //!   `trim_box` unchanged when the clamped box is inverted (across `v = ±pi * d`).

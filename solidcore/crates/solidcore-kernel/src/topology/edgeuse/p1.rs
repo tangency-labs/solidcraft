@@ -87,7 +87,7 @@
 //!   `CalcMaxEdgeFaceGap`'s cross-section tolerance is the context one with no
 //!   context (`SmTol::GetXSectTol3d(NULL)`: the B-rep records carry no context).
 //! - **Co-ports.** The small accessors of other units this unit reaches are ported
-//!   here (table above) and recorded as CO-PORTED in `plan/modules.toml`.
+//!   here (table above) and recorded as CO-PORTED in the port's unit plan.
 //!   [`loopuse_edgeuses`] (no attribute or connection filter; callers here pass none)
 //!   and [`loopuse_shell`] call unit `topology.loopuse`.
 
@@ -833,7 +833,7 @@ pub fn set_uv_trim_curve(
 /// records no scheme included: upstream `SetUVTrimCurve` always owns the
 /// new curve by its holder (`pUVTrimCurve->SetOwner(eu)`), so leaving it without owner
 /// would differ from upstream for every B-rep made by `Brep::new`
-/// (`plan/findings/topology.edgeuse_p1--uv-trim-owner-under-unknown-naming.md`); the
+/// (finding `topology.edgeuse_p1--uv-trim-owner-under-unknown-naming`); the
 /// arena scheme names edge uses alike (`Brep::use_arena_naming` rebinds their trims).
 pub(crate) fn owner_ref_in(b: &Brep, eu: EdgeuseId) -> ObjectRef {
     b.owner_identity(EntityRef::Edgeuse(eu))

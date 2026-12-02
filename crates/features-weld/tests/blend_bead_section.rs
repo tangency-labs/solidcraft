@@ -22,8 +22,8 @@ use solidcore::EntityRef;
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
-use solidcore::error::blend::{BlendFailure, WeldGap};
 use solidcore::error::FitMeasure;
+use solidcore::error::blend::{BlendFailure, WeldGap};
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -2255,13 +2255,9 @@ fn a_sagitta_fit_is_named_only_where_the_span_holds_its_ends_at_it() {
     let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 20.0, &[], &long, ends)
         .err()
         .unwrap_or_else(|| panic!("a sagitta of 20 was built on a span 40 long"));
-    let fit = err
-        .fit()
-        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
-        .unwrap_or_else(|| panic!("a span 40 long: {err:?}"));
+    let fit = err.fit().filter(|f| matches!(f.measure, FitMeasure::Sagitta)).unwrap_or_else(|| panic!("a span 40 long: {err:?}"));
     assert!(fit.size < 20.0, "{fit:?}");
-    weld_bead_body(&mut k, &mut b, &[edge], &[size], fit.size, &[], &long, ends)
-        .unwrap_or_else(|e| panic!("the retry at {}: {e:?}", fit.size));
+    weld_bead_body(&mut k, &mut b, &[edge], &[size], fit.size, &[], &long, ends).unwrap_or_else(|e| panic!("the retry at {}: {e:?}", fit.size));
     assert!(smb(&k, &b) == before, "the plates changed");
 }
 

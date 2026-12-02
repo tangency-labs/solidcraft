@@ -92,7 +92,7 @@
 //!   edge tolerances, or reuse the one the surface already holds (made earlier, with or
 //!   without the face). The surface's cache slot keeps that history
 //!   ([`crate::query::face::p2::face_surface_cache`]), so the query does what upstream
-//!   does and the raised tolerances stay on the B-rep (`plan/findings.md`, "trimmed
+//!   does and the raised tolerances stay on the B-rep (finding "trimmed
 //!   surface cache history: tolerance-growth deferral removed").
 //! - **`SmFace::FindVertexSector`** runs on the mutable path only; the read-only
 //!   path returns [`SolidError::Unported`] (`topology.face_p4`).

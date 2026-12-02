@@ -44,7 +44,7 @@
 //! - **Out-of-range read.** `sm_CheckEdgeOnAxis` reads `sSolutions[1]` when there is
 //!   exactly one solution: past the array's size but inside its zero-filled
 //!   allocation (`SM_SOLUTION_ARRAY_MIN_SIZE` is 4), so the port reads a
-//!   zero-filled slot (`SM_ST_NODES_ONLY`). See `plan/findings.md`.
+//!   zero-filled slot (`SM_ST_NODES_ONLY`).
 //! - **Disabled code.** `SM_SWEEP_CHECKS` is not defined upstream, so
 //!   [`RotationalSweepGeometry::check_curve_sweep`] only runs the rotation-on-curve
 //!   test (its sweep amount is unused); `SM_DEBUG_CODE` blocks, `SM_ASSERT`s and

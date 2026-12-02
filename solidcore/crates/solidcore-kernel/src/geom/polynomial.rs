@@ -20,7 +20,7 @@
 //! - In [`solve_quartic`] the resolvent cubic `z^3 + ...` has leading coefficient
 //!   `1.0`, so it always yields a root unless `zero_tol > 1`; then upstream reads an
 //!   uninitialised `adCSol[0]` (undefined behaviour). The port uses `0.0` there
-//!   (see `plan/findings.md`, `geom.polynomial`).
+//!   (see finding `geom.polynomial`).
 //! - A negative cubic discriminant can be small even at three distinct crossings.
 //!   Keep all three when the two extrema straddle zero beyond the zero tolerance.
 //! - The `SM_DEBUG_CODE` self-checks (disabled upstream) are not ported.

@@ -1937,7 +1937,7 @@ impl<'s> SurfaceDropCurve<'s> {
                 // more than one solution - probably walking in/out of a boundary:
                 // the SmSurfaceTracer algorithm
                 //
-                // First suspect for a later disagreement (WR-182, plan/findings.md "The
+                // First suspect for a later disagreement (WR-182, finding "The
                 // start list after `DoTrace` shares nodes with the curve list"): upstream
                 // TraceCurve2 appends `start` to the intrusive curve ring without taking it
                 // off m_vStartPoints, and this base `TraceCurve` walks the start list too

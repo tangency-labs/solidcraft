@@ -6,6 +6,7 @@
 
 use crate::{blend::fillet_section::interval::Ivl, math::Vec3};
 
+/// The signed volume a closed set of triangles encloses, summed about one origin, with its enclosure.
 pub struct Volume {
     origin: Vec3,
     six: f64,
@@ -13,6 +14,7 @@ pub struct Volume {
 }
 
 impl Volume {
+    /// An empty sum about `origin`.
     pub fn new(origin: Vec3) -> Self {
         Self {
             origin,
@@ -28,6 +30,7 @@ impl Volume {
         }
     }
 
+    /// Adds the triangle `a`, `b`, `c`: six times the signed volume of its tetrahedron with the origin.
     pub fn add(&mut self, [a, b, c]: [Vec3; 3]) {
         self.six += (a - self.origin).dot((b - self.origin).cross(c - self.origin));
         if let Some(sum) = &mut self.enclosure {
@@ -48,6 +51,7 @@ impl Volume {
         }
     }
 
+    /// The signed volume summed so far.
     pub fn value(&self) -> f64 {
         self.six / 6.
     }

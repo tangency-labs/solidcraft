@@ -19,8 +19,8 @@ case, replacing the code they supersede. This page is the short version;
 - **Read the docs for the area.**
   - For fillets and chamfers, read [docs/generic-blend.md](docs/generic-blend.md): what the blend
     builds, its events, its exact classes, its open work, and how each step is ported (§9).
-  - For any unit, read its `plan/units/<id>.toml`, plus its `plan/findings/` and
-    `plan/upstream-issues/` entries.
+  - For any code you change, read its history (`git log` of its files): a defect's commit
+    message says what was wrong, and its test pins it.
 - **Check what's already open.** Look at open pull requests, the issues for the area, and its
   hub issue (fillets and chamfers: [#2243](https://github.com/tangency-labs/solidcore/issues/2243)).
   Claim an issue before you start, and build on others' work rather than next to it.
@@ -45,6 +45,9 @@ case, replacing the code they supersede. This page is the short version;
 - **Tests first.** Commit the failing test before the fix, in the area's existing test file. Gate on
   values a wrong result changes (exact volumes, distances to the exact surface, counts), never on
   time.
+- **Record a defect where you fix it.** The commit message says what was wrong, where, what
+  triggered it and how it was confirmed; the test pins the case. A defect too big for one change,
+  or found and not fixed, is a GitHub issue with its reproduction. There are no record files.
 
 ## The new construction replaces the old
 
@@ -114,5 +117,6 @@ the view from the case's geometry. A changed status without a new image is not a
 - **One topic per pull request,** with a closing keyword (`Fixes #n`) where it fixes an issue.
 - **Every commit builds,** and the tests it touches pass, or are listed known failing with their
   reason.
-- **Show the evidence:** the commands you ran and their results
-  ([the completion evidence checklist](docs/porting.md#completion-evidence-checklist)).
+- **Show the evidence:** the commands you ran and their results, and for each operation you
+  touched whether a successful result is checked, a refusal is expected, or a path is still
+  blocked.

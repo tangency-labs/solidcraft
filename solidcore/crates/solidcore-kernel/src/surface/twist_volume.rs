@@ -44,7 +44,7 @@
 //!   (nothing else owns it) but is ported as [`TwistVolume::create`] because it is
 //!   the only way upstream builds a usable twist. Its zero-vector repair compares
 //!   `Unitize`'s `SM_ERR_INVALID_INPUT` with `SM_ERR`, so the first two repair
-//!   branches never run; ported as it behaves (`plan/findings.md`). It also resets
+//!   branches never run; ported as it behaves. It also resets
 //!   a too-small period to `|dPeriodMinDist|` as given (not the clamped minimum).
 //!   Contexts and the `SE_MSG` reports are dropped.
 //! - **Default construction.** A default-constructed twist has period `0` and

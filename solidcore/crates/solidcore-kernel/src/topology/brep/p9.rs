@@ -45,7 +45,7 @@
 //! only if larger), as
 //! `UpdateVertexEdgeIntervals` sets it. The pinned C++ leaves gaps up to the full
 //! tolerance, which `AssertValid` refuses above half of it.
-//! See `plan/upstream-issues/WR-469--make-edge-in-face-vertex-tolerance-gap.md`.
+//! See `WR-469`.
 //! Not upstream (WR-527, #1527): on two planes, `MakeEdgeInFaceWithVU` leaves an inner loop whose
 //! test point lies outside the new face's outer loop box (at the retry tolerance)
 //! in place without classifying it, as the fork's tangency-labs/smlib@60b1c6a; on a

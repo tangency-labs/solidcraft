@@ -20,7 +20,7 @@ compared the pinned C++ with the default Rust kernel (parity) while the tracer w
 opt-in; the kernel's results, the tracer's included, are checked against the closed
 forms in `crates/solidcore/tests/issue_395_tangential_contact_corpus.rs`.
 
-Run from the repo root: `python3 -I harness/fixturegen/ssi_tangential_contact.py`.
+Run from the repo root: `python3 -I fixtures/surface.surface_p2/ssi_tangential_contact.py`.
 """
 
 import json

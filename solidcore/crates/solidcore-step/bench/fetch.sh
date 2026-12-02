@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Build the STEP reader bake-off corpus in DEST (default bench/step/corpus, gitignored): every
+# Build the STEP reader bake-off corpus in DEST (default crates/solidcore-step/bench/corpus, gitignored): every
 # STEP file of the sources below, folded by SHA-256, one directory per source. Downloads happen
 # here, at run time; nothing downloaded is ever committed (the STEP Tools files are "All Rights
 # Reserved", the others are someone else's data too).
@@ -20,14 +20,14 @@
 # stay apart; `.p21` files are kept as written. `manifest.tsv` lists sha256, section, file and
 # where it came from.
 #
-# Usage: bench/step/fetch.sh [DEST]
+# Usage: crates/solidcore-step/bench/fetch.sh [DEST]
 set -euo pipefail
 
 CONFORMANCE_REV=96f30bb
 CADMPEG_REV=bbf22db3c0e100e6c7f5309e6f33d17839ff13e5
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CORE="$(cd "$HERE/../.." && pwd)"
+CORE="$(cd "$HERE/../../.." && pwd)"
 DEST="${1:-$HERE/corpus}"
 # SolidCraft's tree holds solidcore at solidcore/; outside it there is no SolidCraft section.
 APP=""

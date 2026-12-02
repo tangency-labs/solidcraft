@@ -414,6 +414,7 @@ pub type H2 = [f64; 3];
 /// `gamma_k = k u / (1 - k u)` (Higham §3.1): the kernel's one copy.
 pub(crate) use crate::nurbs::math::gamma;
 
+/// The cross product of two plane vectors: `a.x b.y - a.y b.x`.
 pub fn cross2(a: Vec2, b: Vec2) -> f64 {
     a.x * b.y - a.y * b.x
 }

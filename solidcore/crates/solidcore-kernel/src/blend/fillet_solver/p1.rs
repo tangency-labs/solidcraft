@@ -97,7 +97,7 @@
 //! - **Rail trims.** `sm_TrimRail` trims curves of the rail edge and its edge uses,
 //!   whose `SmTol::GetZoneTol3d(this)` is the rail's tolerance; `Curve::trim` reads the
 //!   zone tolerance of an owner-less curve from its kernel, so the trims get a kernel
-//!   with the rail's tolerance as zone tolerance (`plan/findings.md`, probe notes).
+//!   with the rail's tolerance as zone tolerance.
 //! - **Arguments.** Out-params become return values; `SmContext` arguments become the
 //!   [`Kernel`]. `SmFindClippedRadiusEFO` takes the target distance its constructor
 //!   reads from the `SmConstantDistanceFS` (`GetDistance`, unit

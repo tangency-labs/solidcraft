@@ -807,7 +807,7 @@ impl DatabaseReader {
     /// Not an upstream function. Upstream `malloc`s whatever a file header asks for and
     /// fails later at end of data; Rust would abort on a failed huge allocation, so
     /// readers call this first. Any count this rejects cannot be read to completion
-    /// from the remaining bytes. See `plan/findings.md` ("header-declared sizes").
+    /// from the remaining bytes. See finding ("header-declared sizes").
     ///
     /// # Errors
     ///
@@ -832,7 +832,7 @@ impl DatabaseReader {
     /// like call this before dispatching, and [`Self::leave_nested`] after).
     ///
     /// Not an upstream function; bounds recursion on crafted input (see
-    /// [`MAX_READ_NESTING`] and `plan/findings.md`, "nested reads").
+    /// [`MAX_READ_NESTING`] and finding "nested reads").
     ///
     /// # Errors
     ///

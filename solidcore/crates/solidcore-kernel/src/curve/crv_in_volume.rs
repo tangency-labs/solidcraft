@@ -96,7 +96,7 @@
 //!   context are unused). A type header whose ASCII extraction was skipped (the
 //!   stream had already failed) leaves upstream's variable uninitialised; the port
 //!   returns [`SolidError::InvalidInput`]. Counts are bounded by the bytes left
-//!   (`plan/findings.md`, "header-declared sizes").
+//!   (finding "header-declared sizes").
 //! - **Exact B-spline.** `MakeExactBSplineIfPossible` and the volume functions it
 //!   needs (`MakeExactBSplineOutCurveFrom{Param,In}Space`, the
 //!   `MakeExactBSpline1stOutCurve` of `SmVolume`, `SmBSplineVolume` (both `NULL`) and

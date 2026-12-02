@@ -39,7 +39,7 @@
 //!   `SqueezeEdge` remove every record they delete (the face, its face uses, loops,
 //!   loop uses and vertex uses, the merged region; the squeezed edge, its edge uses and
 //!   vertex uses and the deleted vertex), each after its last read (finding
-//!   `plan/findings/topology.brep_p3--deleted-records-stay-in-arenas.md`). Arena ids
+//!   finding `topology.brep_p3--deleted-records-stay-in-arenas`). Arena ids
 //!   are never reused, so the other records keep theirs. The copy constructors build a
 //!   new [`Brep`] and return it;
 //!   `MergeBrep` copies from another [`Brep`] (a self-merge, `MergeBrep(*this)`, cannot
@@ -53,8 +53,7 @@
 //! - **Sliced curve copy.** `MakeWireEdge`/`MakeWireEdgeVertex` copy a curve that
 //!   already belongs to an edge with `new SmCurve(*pCurve)`, a base-class copy without
 //!   geometry; the port clones the curve with its geometry (`Curve`'s `Clone`, the
-//!   copy constructor of the curve kinds). Recorded as `WR-168` in
-//!   `plan/upstream-issues.md`; unreached today (the wire fixtures pass curves no
+//!   copy constructor of the curve kinds). Recorded as `WR-168`; unreached today (the wire fixtures pass curves no
 //!   edge owns).
 //! - **Offset surfaces.** `TurnToNURBS` approximates an `SmOffsetSurface` of a B-spline
 //!   kind base and extends it; upstream hands `CreateExtendedSurface` a placeholder

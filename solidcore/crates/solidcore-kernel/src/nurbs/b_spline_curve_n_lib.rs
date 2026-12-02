@@ -2218,7 +2218,7 @@ impl BSplineCurve {
     /// `SM_ERR` for [`InValueType::Specified`] without a tangent or without a NURB;
     /// `InvalidInput` where upstream would index outside its arrays (e.g. a curve over
     /// a zero-length knot interval, whose degree elevation fails; upstream ignores
-    /// that status, see `plan/findings.md`).
+    /// that status).
     pub fn deform_to_end_point_targets(
         &mut self,
         tgt_start: Option<Point3>,

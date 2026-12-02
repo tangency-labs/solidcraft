@@ -45,7 +45,7 @@
 //! its void flags follow the nesting): upstream's union that seals a void left the
 //! void's shell first and failed `SmBrep::AssertValid` test 12 (the fork's fix,
 //! tangency-labs/smlib `abastran/void-shell-check`; WR-265,
-//! `plan/upstream-issues/WR-265--manifold-boolean-void-shell-first.md`). Own design
+//! `WR-265`). Own design
 //! (WR-619): a union whose step 6 deletes a face between the infinite region and a solid
 //! region, and after which that solid's side (the uses of its faces that stay) no longer lies
 //! in a solid region (the solid merged into the outside), is refused with `SM_ERR` (the face

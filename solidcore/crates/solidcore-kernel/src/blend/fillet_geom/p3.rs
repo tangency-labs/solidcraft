@@ -77,8 +77,7 @@
 //!   and only when there are points.
 //! - **Unported callees.** `SmFilletEdge::CalcCrossSection` (`blend.fillet_geom_p5`)
 //!   after the intersection reads only the recalculated geometry's own solver; a
-//!   neighbour's is a port invariant (`SolidError::PortInvariant`; plan/findings
-//!   `blend.fillet_geom_p3--calc-cross-section-neighbour-unreachable`). After a failed
+//!   neighbour's is a port invariant (`SolidError::PortInvariant`; finding `blend.fillet_geom_p3--calc-cross-section-neighbour-unreachable`). After a failed
 //!   intersection in the edge's `CalcFilletIntFillet`,
 //!   `SmFilletCorner::RecordFilletError` (`blend.fillet_corner_p2`) records into the
 //!   caller's [`ErrorInfo`] (a scratch record when the caller has none; the
@@ -1601,7 +1600,7 @@ impl FilletBrep {
                     // (CreateEndCurve gives the primary use none; TopologySplit leaves the
                     // mate without one), so upstream's CalcCrossSection never reads a
                     // neighbouring geometry's solver here; see
-                    // plan/findings/blend.fillet_geom_p3--calc-cross-section-neighbour-unreachable.md
+                    // finding `blend.fillet_geom_p3--calc-cross-section-neighbour-unreachable`
                     Err(SolidError::port_invariant(
                         OP_RECALC,
                         "a cross-section edge never needs another geometry's solver here",

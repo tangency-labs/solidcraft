@@ -2114,7 +2114,7 @@ fn resolve_region<'a>(
     symbol: &'static str,
 ) -> Result<crate::topology::shell::RegionRef<'a>> {
     // UNPORTED(topology.shell): SmRegion::GetBrep / IsInfiniteRegion / IsVoid need a caller-supplied
-    // `RegionLookup`; see plan/findings/topology.shell--borrowed-region-context-for-attribute-backedges-pr-80-issue.md.
+    // `RegionLookup`; see finding `topology.shell--borrowed-region-context-for-attribute-backedges-pr-80-issue`.
     // Callers that pass no lookup (`a_object::notify` from change-owner / geometry edits in
     // brep p6/p9/p10, edge, face, fillet) never send a region Merge or RegPropagation
     // notification, so no region handler runs without one; the `None` deferral is covered by the unit tests of this file.

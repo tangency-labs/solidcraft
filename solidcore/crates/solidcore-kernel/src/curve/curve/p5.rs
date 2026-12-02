@@ -88,7 +88,7 @@
 //!   times it; here each step is held to half the accuracy relative to its share of the
 //!   estimated length plus its own increment (`OdeOptions::rate`), shares that add up to
 //!   at most twice the length ([`Curve::length`];
-//!   `plan/findings/curve.curve_p5--curve-length-global-error-moves-cases-2026-11-08.md`).
+//!   finding `curve.curve_p5--curve-length-global-error-moves-cases-2026-11-08`).
 //!   Not upstream either: a circle's arc is its radius times the angle its B-spline turns
 //!   through, not an integral ([`Curve::length`]).
 //! - **Out-params.** Flags with outputs are `Option`s (`IsLine`: point and vector;

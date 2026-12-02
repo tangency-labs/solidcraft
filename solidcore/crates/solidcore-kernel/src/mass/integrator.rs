@@ -23,7 +23,7 @@
 //! instead of allocated per step; they are zeroed or overwritten as the fresh ones
 //! were, so the values are the same. Not upstream: [`OdeOptions::rate`] holds each step to its
 //! share of the whole range, not to the integral so far, so the steps' errors together stay
-//! within the accuracy (the curve length; `plan/findings/curve.curve_p5--curve-length-global-error-moves-cases-2026-11-08.md`).
+//! within the accuracy (the curve length; finding `curve.curve_p5--curve-length-global-error-moves-cases-2026-11-08`).
 
 use crate::error::mass::MassFailure;
 use crate::geom::tol::are_same;

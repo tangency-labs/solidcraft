@@ -22,8 +22,7 @@
 //! | `write_ball_patch` (private) | the fork's `SmBallPatch::WriteToDB` (f8e6709, opt-in) |
 //!
 //! Deviations:
-//! - **Kinds without a writer.** The write side is not in the plan (see
-//!   `plan/findings.md`); the kinds B-rep files hold and the kinds a read body can hold
+//! - **Kinds without a writer.** The write side is not in the plan; the kinds B-rep files hold and the kinds a read body can hold
 //!   are ported: B-spline curves, lines, ellipses and circles, hyperbolas, composite
 //!   and offset curves, Hermite curves (the UV curves of tangent fields), curves on
 //!   surfaces and tangent fields; B-spline surfaces, planes, cones and cylinders,

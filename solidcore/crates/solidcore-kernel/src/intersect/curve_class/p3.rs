@@ -40,7 +40,7 @@
 //!   left the slot past the end (upstream writes a spare slot of the array that `SetSize`
 //!   resets before reuse), instead of failing on the index. This copies an upstream defect
 //!   on purpose (UB-256,
-//!   `plan/upstream-issues/UB-256--insert-point-class-stale-interval-reference.md`).
+//!   `UB-256`).
 //! - **3D-distinct snaps (solidcore-native).** `FindInterval` snaps a parameter within
 //!   `SM_EFF_ZERO_PARAM` of an interval end to that end only when it is not strictly
 //!   inside the interval at a 3D distance of at least the pair intersection tolerance
@@ -329,7 +329,7 @@ fn insert_at<O: ClassObject>(
 /// interval that moved down into it, or lies past the end (`None`: the write lands in a
 /// spare slot of the array that `SetSize` resets before it is used again). This copies an
 /// upstream defect on purpose, for parity (UB-256,
-/// `plan/upstream-issues/UB-256--insert-point-class-stale-interval-reference.md`): the
+/// `UB-256`): the
 /// write can land on the interval that moved into the slot.
 fn slot_mut<O: ClassObject>(
     cc: &mut CurveClassification<O>,

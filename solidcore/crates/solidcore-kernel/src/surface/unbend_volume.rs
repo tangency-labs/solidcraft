@@ -873,8 +873,7 @@ impl UnbendVolume {
     /// Whether the parameter point is in the domain (`IsPointInParamDomainSimple`):
     /// always. Upstream returns `!IsOnBoundarySimple(P, bB, bB, bB)` with one
     /// boolean for all three out-flags, so the final `rbOnW = FALSE` clears it and
-    /// `IsOnBoundarySimple` returns `FALSE` whatever the point
-    /// (`plan/findings.md`).
+    /// `IsOnBoundarySimple` returns `FALSE` whatever the point.
     #[must_use]
     pub const fn is_point_in_param_domain_simple(&self) -> bool {
         // !(rbOnU || rbOnV) read after the aliased rbOnW = FALSE

@@ -514,7 +514,7 @@ impl BrepIdentity<'static> {
     /// overrides are owned, so the result is a [`ProvenBrepIdentity`]; pass
     /// [`ProvenBrepIdentity::identity`] where a [`BrepIdentity`] is taken. A query
     /// under the wrong identities resolves no geometry owner and finds nothing
-    /// (`plan/findings.md`, "two owner-naming schemes"; #1440).
+    /// (finding "two owner-naming schemes"; #1440).
     #[must_use]
     pub fn of_brep_with_id(brep_id: BrepId, b: &Brep) -> ProvenBrepIdentity<'static> {
         ProvenBrepIdentity::new(Self::of_naming_with_id(brep_id, b), b)

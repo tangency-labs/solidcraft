@@ -136,8 +136,7 @@
 //!   section array of `CreateSurfaceFromCurves` are indexed with checks: an index
 //!   upstream would read or write out of bounds is [`SolidError::InvalidInput`]
 //!   (`SmCircularCrossSectionFSG::CreateSurfaceFromCurves` reads past its cross sections
-//!   when a ruled or revolved surface needs a second, knot-equalising pass,
-//!   `plan/upstream-issues.md`).
+//!   when a ruled or revolved surface needs a second, knot-equalising pass).
 //! - **Unported callees.** `SmFilletSolver::SetExtensionFlags`
 //!   ([`FilletSolver::set_extension_flags`]) takes the B-rep and stops at its corner
 //!   lookup (`blend.fillet_executive_p1`).

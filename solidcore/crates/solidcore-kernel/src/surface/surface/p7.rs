@@ -147,7 +147,7 @@
 //!   (the convergence tests, `sm_GoodDropResult`, `ApproxDerivativeLengths`,
 //!   `FindDegenParamForDirection`, `sm_CheckSeamDrop`, `sm_LoadGuesses`), as in the
 //!   other `surface::surface` files
-//!   (`plan/upstream-issues/WR-663--addendum-2026-10-31-surface-statuses.md`).
+//!   (`WR-663`).
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::surface::{SolveInput, SurfaceFailure};

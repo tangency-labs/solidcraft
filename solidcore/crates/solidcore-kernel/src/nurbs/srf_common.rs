@@ -26,8 +26,7 @@
 //!   compatible (also keeping the changes made before a failure), [`revolved_srf`]
 //!   makes the profile rational and 3D.
 //! - `N_CreateRevolvedSrf` stores the circle weights in `wi[9]`, which a quartic
-//!   revolution of 241 degrees or more (13 weights) overflows (see
-//!   `plan/findings.md`); [`revolved_srf`] keeps all weights.
+//!   revolution of 241 degrees or more (13 weights) overflows; [`revolved_srf`] keeps all weights.
 //! - `NL_MTOL` is [`MODEL_TOL`].
 
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};

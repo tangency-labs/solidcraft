@@ -58,11 +58,11 @@
 //!   as `Option<&mut _>` outputs (the unbounded branch only resets intervals, so the
 //!   outputs' previous state matters). A requested output without a parameter
 //!   pseudo box is [`SolidError::InvalidInput`] (upstream dereferences the null
-//!   pointer, `plan/findings.md`).
+//!   pointer).
 //! - **WR-8.** [`Transform::evaluate_bounding_box_simple`] maps the exact box image of
 //!   an aligned basis, where upstream's interval formula (`scale(1 / |axis|)`,
 //!   `translate(o · axis)`, and axis-to-basis permutation) does not
-//!   (`plan/upstream-issues/WR-8--addendum-2026-10-31-aligned-bbox-image.md`).
+//!   (`WR-8`).
 //! - Out-params become return values. `InvTransformPoint`, `InvTransformVector`
 //!   and `InvEvaluateGuessPointSimple` return `Err` (upstream `SM_ERR`, code 1001)
 //!   for a singular axes sub-matrix, where upstream leaves the output unset.
@@ -78,7 +78,7 @@
 //! - `GetMemoryUsed`, `Dump`, `DrawAxis`, `AssertValid`, `WriteToDB` and the members
 //!   upstream never reaches from the kernel (`TransformPoint`, `MirrorSimple`,
 //!   `RotateAboutAxis*`, `DecomposeToAngles`, ... listed in
-//!   `harness/callgraph/unused_functions.txt`) are not part of this unit.
+//!   the port's unused-function list) are not part of this unit.
 
 use crate::error::geom::GeomFailure;
 use crate::error::{Result, SolidError};

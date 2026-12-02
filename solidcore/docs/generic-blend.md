@@ -925,7 +925,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 The case gallery shows every fillet and chamfer case of the kernel corpus
 (`crates/solidcore/tests/kernel_cases/fillets/`) with its render and its status: passes, refused as
 the case expects, or known failing with its reason. It is the site's
-[Kernel cases page](https://tangency-labs.github.io/solidcore/cases.html), which `site/build.py`
+[Kernel cases page](https://tangency-labs.github.io/solidcore/cases.html), which `crates/solidcore/tests/kernel_cases_gallery/build.py`
 generates from the case entries, the renders beside them and `kernel_cases_known_failing/`; this page keeps
 nothing about any case.
 

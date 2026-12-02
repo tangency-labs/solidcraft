@@ -42,7 +42,7 @@
 //!   before the new curve is dereferenced (a degenerate natural domain makes it
 //!   `NULL`), and two curve `EvaluatePoint`s (the curve's scaled zero and the end gap
 //!   check) are read after an ignored failure (uninitialised points): here those
-//!   errors propagate (plan/upstream-issues.md UB-129).
+//!   errors propagate (UB-129).
 //! - **`bDegenSurfV`** tests the domain's `YLength`; upstream tests its `XLength`
 //!   again, so a domain degenerate only in V is not caught (WR-100).
 //! - **Exact UV curve on a cylinder.** A curve lying on a cylinder (a plane section)
@@ -93,7 +93,7 @@
 //! - **Bounded subdivision.** The span stack of the subdivision loop is at most
 //!   [`MAX_SPAN_DEPTH`] drop points deep (upstream fixtures reach about 15: a span
 //!   passes once shorter than `1/8000` of the interval; upstream is unbounded,
-//!   plan/upstream-issues.md HANG-38); deeper is
+//!   HANG-38); deeper is
 //!   [`SolidError::NotConverged`]. The depth alone does not end the loop: a failing
 //!   span whose midpoint rounds onto its start is split there, its empty half passes
 //!   without moving the start, and the span comes back at the same depth. Once, that

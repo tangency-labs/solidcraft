@@ -93,7 +93,7 @@
 //! - **Unported callees.** The gap evaluations reached through the vertex uses
 //!   (`heal.gap`, surface units) return [`SolidError::Unported`].
 //! - **Co-ports.** The small `SmEdge` and `SmLoopuse` accessors this unit reaches are
-//!   ported here (table above) and recorded as CO-PORTED in `plan/modules.toml`; the
+//!   ported here (table above) and recorded as CO-PORTED in the port's unit plan; the
 //!   loop use walk stops with [`SolidError::InvalidInput`] after visiting more edge uses
 //!   than the B-rep holds (upstream loops forever on a CCW chain that does not return to
 //!   its start). They have no attribute filter (callers here pass none).

@@ -6,8 +6,8 @@ Measures STEP readers on one corpus: how many files each opens and refuses, how 
 bodies come out closed, how many reference volumes they match, and how long a file takes.
 
 ```sh
-bench/step/fetch.sh /tmp/step-corpus             # build the corpus (downloads; never commit it)
-bench/step/run.py --corpus /tmp/step-corpus --out /tmp/bake \
+crates/solidcore-step/bench/fetch.sh /tmp/step-corpus             # build the corpus (downloads; never commit it)
+crates/solidcore-step/bench/run.py --corpus /tmp/step-corpus --out /tmp/bake \
     --reader base=/path/to/old/solidcraft-cli --reader new=/path/to/new/solidcraft-cli
 ```
 

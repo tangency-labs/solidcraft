@@ -35,7 +35,7 @@
 //!   `CheckAndSetUVTrimCurve` takes the curve by value (upstream deletes it on every
 //!   path except an error return before the restore: either it stays attached, or the
 //!   restoring `SetUVTrimCurve(old, 0.0, TRUE)` deletes it, although the header says
-//!   the caller keeps it; `plan/upstream-issues.md` WR-85) and returns
+//!   the caller keeps it; WR-85) and returns
 //!   `rdMaxDistToSurf` as an `Option` (upstream leaves the caller's value when the
 //!   curve is not good enough) with `rbTrimReplaced`. Its returned status (that of the
 //!   first sampled distance measurement) is the `Err` returned after the old curve is
@@ -49,7 +49,7 @@
 //!   `IsConvexRadialSector` likewise ignores its `Unitize` statuses, and by default
 //!   returns a failing `EvaluateBinormalStepOff` status through `SER` from an
 //!   `SmBoolean` function, i.e. as `TRUE` (`WR-84`,
-//!   `plan/upstream-issues/WR-84--smedgeuse-isconvexradialsector-reports-a-failed-binormal.md`
+//!   `WR-84`
 //!   and its 2026-11-01 addendum); the port returns `Ok(true)` for such an error unless
 //!   [`crate::kernel::UpstreamFixes::edgeuse_convexity_propagates_step_off_failure`] is
 //!   enabled, in which case the `Err` propagates.
@@ -157,7 +157,7 @@ fn edge_set_tolerance(b: &mut Brep, eu: EdgeuseId, tolerance: f64) -> Result<()>
 }
 
 /// Whether `SER` of a failing status in an `SmBoolean` function returns `TRUE`
-/// (`WR-52`, `WR-84` in `plan/upstream-issues/`): every upstream status does;
+/// (`WR-52`, `WR-84`): every upstream status does;
 /// [`SolidError::Unported`] and [`SolidError::InvalidInput`] (a null pointer
 /// upstream dereferences), [`SolidError::PortInvariant`] and [`SolidError::NotFound`]
 /// propagate.

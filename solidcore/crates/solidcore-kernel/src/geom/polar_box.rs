@@ -31,7 +31,7 @@
 //!
 //! `IsContainedBy`, `AreEqual`, `HasLargerSpan`, `Dump`, `Draw`, `AssertValid`,
 //! `TestTransform` and the type-name getters are not reached by in-scope code
-//! (`harness/callgraph`) and are not ported.
+//! (the port's call graph) and are not ported.
 //!
 //! Deviations:
 //! - `SmStatus` results that are always `SM_SUCCESS` (`AddVector3d`, `Cross`,
@@ -532,7 +532,7 @@ impl PolarBox {
                 // the reference build (GCC -O2) fuses each pair into glibc sincos, which
                 // can differ from sin by 1 ulp. black_box keeps both halves of each pair
                 // in one block so LLVM fuses them too instead of sinking sin past the
-                // early return below (plan/findings.md, issue #357)
+                // early return below (issue #357)
                 let (sa1, ca1) = core::hint::black_box(det::sin_cos(p.x));
                 let (sa2, ca2) = core::hint::black_box(det::sin_cos(p.y));
 

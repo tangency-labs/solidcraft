@@ -42,7 +42,7 @@
 //!   the status it returns there is non-zero, which its caller reads as `TRUE` (an
 //!   analytic surface was made, though none was added, and skips the Coons patch). The
 //!   port returns `Ok(false)` for those exits, so the caller builds the Coons patch
-//!   (`plan/upstream-issues/WR-254--smfilletcorner-makeanalyticcornersurface-reports-its-ser-ner--dup2.md`);
+//!   (`WR-254`);
 //!   an exit that carries no upstream status propagates. Its fits that fail softly upstream
 //!   (`if (SM_SUCCESS != fit(..)) return FALSE;`) are `false`; only
 //!   [`SolidError::Unported`] and [`SolidError::InvalidInput`] propagate from them.
@@ -62,7 +62,7 @@
 //! - **`RecordFilletError`** writes to the executive passed in (`GetFilletExecutive()`)
 //!   with the caller's identities of the filleted vertex, surfaces and fillet vertices.
 //!   Its callers in `blend.fillet_geom_p3` / `_p5` hold only a corner id, so they still
-//!   return [`SolidError::Unported`] (`plan/findings.md`).
+//!   return [`SolidError::Unported`].
 //! - **`UpdateSplitFace`** reads `m_vVertices` / `m_vEdges` directly (the inline
 //!   `GetFilletVertices` / `GetFilletEdges` of unit `blend.fillet_corner_p1` append
 //!   them). Its callees always return `SM_SUCCESS` upstream (ignored); their ports'

@@ -29,7 +29,7 @@
 //! point off the surface whose Hessian has a negative eigenvalue) goes on from the least
 //! distance along that eigenvalue's direction ([`SurfPtSolveStepper::leave_saddle`]), within
 //! the same 35 steps, and ends no farther than the nearest point such a move reached;
-//! upstream reports the saddle as the minimum (`plan/upstream-issues/WR-23428--*`). Not upstream
+//! upstream reports the saddle as the minimum (`WR-23428`). Not upstream
 //! (#23057): [`Surface::global_point_solve_1_answer`] also says why an empty answer is
 //! empty ([`EmptyAnswer`]): proved, when the tree solve answered with none and every
 //! leaf of its tree was excluded by its box's distance, or not. Not upstream (#24861):

@@ -34,7 +34,7 @@
 //! ## Modules
 //!
 //! Foundation: [`math`], [`error`], [`kernel`], [`limits`], [`topology`], [`geom`]. Algorithm layers (filled
-//! in as units are ported, see `plan/modules.toml`): [`nurbs`], [`curve`],
+//! in as units are ported, see the port's unit plan): [`nurbs`], [`curve`],
 //! [`surface`], [`intersect`], [`boolean`], [`blend`], [`offset`], [`heal`], [`mass`],
 //! [`query`], [`sweep`], [`primitive`]; [`dogbone`], the reliefs a router cuts into inside corners.
 #![forbid(unsafe_code)]

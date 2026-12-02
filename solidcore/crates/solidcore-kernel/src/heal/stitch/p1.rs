@@ -2747,7 +2747,7 @@ fn local_identity(type_code: i64, index: u32) -> ObjectRef {
 
 /// `SmBrep::Notify(SM_NO_PRE_EDIT, this, NULL, NULL)` ([`crate::topology::brep::p2::notify`]).
 /// No Rust caller holds the B-rep's `SM_OC_BREP` cache, and the stitcher, like the rest
-/// of the heal path, carries no attribute state (`plan/findings.md`, "heal: no attribute
+/// of the heal path, carries no attribute state (finding "heal: no attribute
 /// state on the heal path"), so the notification runs on an empty state; `PRE_EDIT` reads
 /// no topology record.
 pub(crate) fn brep_notify_pre_edit(b: &mut Brep) -> Result<()> {

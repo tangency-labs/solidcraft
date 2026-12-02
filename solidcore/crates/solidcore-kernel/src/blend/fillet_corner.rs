@@ -2,7 +2,7 @@
 //! (vertex blends, bevels, end caps).
 //!
 //! Upstream: `source/SMLib/inc/SmFilletCorner.h`, `source/SMLib/src/SmFilletCorner.cpp`.
-//! The file is split into parts (`plan/modules.toml`, units `blend.fillet_corner_p1` ..
+//! The file is split into parts (the port's unit plan, units `blend.fillet_corner_p1` ..
 //! `blend.fillet_corner_p3`); each part is a submodule.
 
 pub mod p1;

@@ -83,7 +83,7 @@ fn curve(k: &Kernel, v: &Value) -> Curve {
 fn original_affine_all_cases_have_complete_near_best_corner_sets() {
     let cases: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../plan/findings/diagnostics/projected_pair_all_cases_3060.json"
+        "/tests/data/projected_pair_all_cases_3060.json"
     )))
     .unwrap();
     for (name, expected, count) in [

@@ -4879,7 +4879,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             &opts,
         ))?;
         // upstream returns SM_SUCCESS here, which reads as TRUE (the proto vertex is
-        // not removed): plan/upstream-issues WR-73; the port answers FALSE
+        // not removed): WR-73; the port answers FALSE
         // (tangency-labs/solidcore#848)
         let Some(sols) = sols else {
             return Ok(false);

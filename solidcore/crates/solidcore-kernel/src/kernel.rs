@@ -27,8 +27,7 @@
 //! [`Rng`] each such call makes for itself from [`KernelOptions::seed`]
 //! ([`Kernel::seeded_rng`]), so a call's draws are the same whatever ran before it. Results
 //! that depend on random draws therefore cannot match the C++ bit for bit; difftests of such
-//! code must compare outcomes that are invariant to the draw (and say so in
-//! `plan/findings.md`).
+//! code must compare outcomes that are invariant to the draw.
 //!
 //! Upstream also keeps a few process-global function statics whose first use fixes
 //! their value for the rest of the process. The kernel keeps no such state: a value
@@ -1258,7 +1257,7 @@ macro_rules! upstream_fixes {
             /// Every flag on: all the opt-in fixes, none of upstream's behaviour where
             /// a fix exists. Unlike [`Default`] (every flag off, the pinned C++), this
             /// includes fixes that are known not to combine cleanly or to be
-            /// incomplete; each field's doc and its `plan/upstream-issues/` record say
+            /// incomplete; each field's doc says
             /// which.
             pub fn all() -> Self {
                 Self {
@@ -1283,7 +1282,7 @@ macro_rules! upstream_fixes {
 include!(concat!(env!("OUT_DIR"), "/upstream_fixes.rs"));
 
 upstream_fix_fields! {
-/// Opt-in fixes of upstream SMLib defects (`plan/upstream-issues/`), all off by default
+/// Opt-in fixes of upstream SMLib defects, all off by default
 /// (upstream behaviour). Set them on [`Kernel::fixes`] before running operations; each
 /// field names its record (`WR-…`) and the `tangency-labs/solidcore` issue.
 ///
@@ -1597,7 +1596,7 @@ pub struct Kernel {
     /// The session's modeling context (marks, Boolean flag, callbacks, its own
     /// model size estimate); created with the defaults, as `SmApiGetOrCreateContext`.
     pub context: Context,
-    /// The upstream undefined-behaviour conditions (their `plan/upstream-issues.md`
+    /// The upstream undefined-behaviour conditions (their record
     /// ids, e.g. `"UB-175"`) that operations on this kernel met and went past with the
     /// port's defined semantics, each listed once in the order first met. Upstream's
     /// result for such an input is undefined, so a comparison against the C++ (the

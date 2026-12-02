@@ -4,7 +4,7 @@
 //! derivative curves, scalar products) and reparametrisations.
 //!
 //! Upstream: `source/SMLib/src/NL_CrvAdv.cpp`, split into the plan units
-//! `nlib.crv_adv_p1`, `nlib.crv_adv_p2` (`plan/modules.toml`).
+//! `nlib.crv_adv_p1`, `nlib.crv_adv_p2` (the port's unit plan).
 
 pub mod p1;
 pub mod p2;

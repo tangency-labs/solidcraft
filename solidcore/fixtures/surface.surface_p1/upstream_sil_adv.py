@@ -21,7 +21,7 @@ plain surface cache where upstream's face surface gets a trimmed surface cache.
 surface is an `SmBSplineSurface` (type 15002); the control net is copied as stored
 (`wx wy wz w` when rational).
 
-Run from the repo root: `python3 -I harness/fixturegen/sil_adv.py`.
+Run from the repo root: `python3 -I fixtures/surface.surface_p1/upstream_sil_adv.py`.
 """
 
 import json

@@ -58,7 +58,7 @@
 //!   options as `query.face_p2`'s callers pass them; its status is ignored as
 //!   upstream ignores it ([`SolidError::Unported`], `InvalidInput` and `NotFound`
 //!   propagate). A range whose `sm_FaceClassifyUVLine` returns no interval reads
-//!   `sCC[0]` of an empty array upstream (`plan/upstream-issues.md` UB-180); the port
+//!   `sCC[0]` of an empty array upstream (UB-180); the port
 //!   returns `InvalidInput`.
 //! - **Zone tolerances.** `GlobalLineIntersect` and `FindVertexSector` take an
 //!   `SmZoneTol3d` by value; the `f64` here is converted as that constructor does
