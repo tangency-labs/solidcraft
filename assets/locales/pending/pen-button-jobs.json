@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.pen_button_as_reported": "As the system reports it",
+    "ui.pen_button_orbit": "Orbit while held",
+    "ui.pen_button_right_click": "Right-click",
+    "ui.pen_buttons_hint": "Press a button on your pen to find it here, then pick what it does."
+  }
+}

@@ -1,0 +1,163 @@
+use super::*;
+use crate::input_sources::PointerFrame;
+use crate::scenario::Harness;
+use egui::{Modifiers, pos2};
+
+const AT: Pos2 = pos2(400.0, 300.0);
+
+/// A pen event at `pos` with these buttons held.
+fn pen(phase: Phase, pos: Pos2, buttons: u16) -> PointerEvent {
+    PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, phase, pos, 0.0) }
+}
+
+fn stream(events: Vec<PointerEvent>) -> PointerFrame {
+    let mut frame = PointerFrame::default();
+    for e in events {
+        frame.push(e);
+    }
+    frame
+}
+
+fn button(button: PointerButton, pressed: bool) -> Event {
+    Event::PointerButton { pos: AT, button, pressed, modifiers: Modifiers::NONE }
+}
+
+/// Run the jobs on one frame: the platform's pen events and the egui events it made of them.
+/// Returns the egui events after the jobs.
+fn run(h: &mut Harness, pens: Vec<PointerEvent>, events: Vec<Event>) -> Vec<Event> {
+    let mut raw = RawInput { events, ..Default::default() };
+    h.app.pointers.begin_frame(stream(pens), &raw.events);
+    apply(&mut h.app, &mut raw);
+    raw.events
+}
+
+fn with_job(button: PenButton, job: PenJob) -> Harness {
+    let mut h = Harness::new();
+    h.app.preferences.pen_buttons.insert(button, job);
+    h
+}
+
+fn presses(events: &[Event], which: PointerButton) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::PointerButton { button, pressed, .. } if *button == which => Some(*pressed),
+            _ => None,
+        })
+        .collect()
+}
+
+/// With no job set, the frame is left exactly as the platform made it.
+#[test]
+fn no_job_leaves_the_frame_alone() {
+    let mut h = Harness::new();
+    let events = vec![Event::PointerMoved(AT), button(PointerButton::Secondary, true)];
+    assert_eq!(run(&mut h, vec![pen(Phase::Down, AT, 2)], events.clone()), events);
+}
+
+/// Right-click: the platform's middle press for the barrel (as some readers report it) becomes a
+/// right press where the pen is, and a right release when the barrel is let go.
+#[test]
+fn right_click_presses_and_releases_the_right_button() {
+    let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    let down = run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![button(PointerButton::Middle, true)]);
+    assert!(presses(&down, PointerButton::Middle).is_empty());
+    assert_eq!(presses(&down, PointerButton::Secondary), [true]);
+    let up = run(&mut h, vec![pen(Phase::Up, AT, 0)], vec![button(PointerButton::Middle, false)]);
+    assert!(presses(&up, PointerButton::Middle).is_empty());
+    assert_eq!(presses(&up, PointerButton::Secondary), [false]);
+}
+
+/// Nothing: the barrel's right-click is gone and nothing takes its place.
+#[test]
+fn nothing_drops_the_platforms_click() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Nothing);
+    let events = run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![button(PointerButton::Secondary, true)]);
+    assert!(events.iter().all(|e| !matches!(e, Event::PointerButton { .. })), "{events:?}");
+}
+
+/// A 3D mouse job runs once per press: the eraser set to Esc sends one Esc per touch, and its
+/// touch clicks nothing.
+#[test]
+fn eraser_runs_a_key_job_once_per_touch() {
+    let mut h = with_job(PenButton::Eraser, PenJob::Run(ButtonJob::Key(crate::space_mouse::ButtonKey::Esc)));
+    let eraser = |phase, buttons| PointerEvent { source: Source::Eraser, ..pen(phase, AT, buttons) };
+    let escapes = |events: &[Event]| events.iter().filter(|e| matches!(e, Event::Key { key: egui::Key::Escape, pressed: true, .. })).count();
+    for _ in 0..2 {
+        let down = run(&mut h, vec![eraser(Phase::Down, 32)], vec![button(PointerButton::Primary, true)]);
+        assert_eq!(escapes(&down), 1);
+        assert!(presses(&down, PointerButton::Primary).is_empty());
+        let moved = run(&mut h, vec![eraser(Phase::Move, 32)], vec![]);
+        assert_eq!(escapes(&moved), 0, "held is not pressed again");
+        run(&mut h, vec![eraser(Phase::Up, 0)], vec![button(PointerButton::Primary, false)]);
+    }
+}
+
+/// Orbit: the view turns by the pen's motion once it has moved past the slop, and a still press
+/// turns nothing.
+#[test]
+fn orbit_turns_by_the_pens_motion_past_the_slop() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    run(&mut h, vec![pen(Phase::Move, AT, 2)], vec![]);
+    run(&mut h, vec![pen(Phase::Move, AT + egui::vec2(2.0, 0.0), 2)], vec![]);
+    assert_eq!(h.app.pen_buttons.orbit, Vec2::ZERO, "a wobble is no drag");
+    run(&mut h, vec![pen(Phase::Move, AT + egui::vec2(30.0, 0.0), 2)], vec![]);
+    assert_eq!(h.app.pen_buttons.orbit, egui::vec2(28.0, 0.0));
+    run(&mut h, vec![pen(Phase::Move, AT + egui::vec2(40.0, 0.0), 0)], vec![]);
+    assert_eq!(h.app.pen_buttons.orbit, Vec2::ZERO, "let go");
+}
+
+/// The whole frame: a barrel held on Orbit and dragged across the view turns it.
+#[test]
+fn orbit_turns_the_view_in_the_app() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    h.frames(3);
+    let before = h.app.cam.back();
+    for x in [0.0, 30.0, 60.0, 90.0] {
+        let at = AT + egui::vec2(x, 0.0);
+        h.frame_with_input(vec![Event::PointerMoved(at)], stream(vec![pen(Phase::Move, at, 2)]));
+    }
+    assert_ne!(h.app.cam.back(), before, "the view turned");
+}
+
+/// A wild frame with every button on Orbit leaves the motion finite.
+#[test]
+fn hostile_positions_never_make_a_wild_orbit() {
+    let mut h = Harness::new();
+    for b in PenButton::ALL {
+        h.app.preferences.pen_buttons.insert(b, PenJob::Orbit);
+    }
+    run(&mut h, vec![pen(Phase::Move, AT, 2 | 4)], vec![]);
+    run(&mut h, vec![pen(Phase::Move, pos2(f32::MAX, -f32::MAX), 2 | 4)], vec![]);
+    assert!(h.app.pen_buttons.orbit.is_finite());
+}
+
+/// Saved jobs read leniently: a button or a job this version doesn't know is dropped.
+#[test]
+fn saved_jobs_read_leniently() {
+    let saved = serde_json::json!({"pen_buttons": {"barrel": "orbit", "eraser": {"run": {"key": "esc"}}, "squeeze": "orbit", "side": "fly"}});
+    let prefs: crate::prefs::Prefs = serde_json::from_value(saved).unwrap();
+    assert_eq!(
+        prefs.pen_buttons,
+        [(PenButton::Barrel, PenJob::Orbit), (PenButton::Eraser, PenJob::Run(ButtonJob::Key(crate::space_mouse::ButtonKey::Esc)))].into()
+    );
+}
+
+/// The Pen page lists a button only once the pen has shown it, or once it has a job.
+#[test]
+fn pen_page_lists_only_the_buttons_the_pen_has() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.prefs", serde_json::json!({"language": "en"}));
+    h.call("ui.resize", serde_json::json!({"width": 1600, "height": 2000}));
+    crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_PEN);
+    h.frames(5);
+    assert!(crate::scenario::rect_of("dialog:row:Barrel button").is_none());
+    h.app.pointers.begin_frame(stream(vec![pen(Phase::Move, AT, 2)]), &[]);
+    h.frames(5);
+    assert!(crate::scenario::rect_of("dialog:row:Barrel button").is_some());
+    assert!(crate::scenario::rect_of("dialog:row:Eraser").is_none());
+    h.app.preferences.pen_buttons.insert(PenButton::Eraser, PenJob::Nothing);
+    h.frames(5);
+    assert!(crate::scenario::rect_of("dialog:row:Eraser").is_some());
+}
