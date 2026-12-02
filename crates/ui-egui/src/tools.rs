@@ -613,7 +613,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             hits.retain(|h| !foreign(h));
             // The curve under that point is the other sketch's too: its id would be read here.
             if foreign_point.is_some() {
-                hits.retain(|h| !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
+                // An origin axis under it gives way too, as an axis does to a point.
+                hits.retain(|h| !matches!(h, Hit::Axis { .. }) && !matches!(h, Hit::SketchCurve { sketch, .. } if Some(*sketch) != active));
             }
             let entity = if app.ui.project_link_tools {
                 active_entity(app, &hits).map(|(id, _)| id).or_else(|| {
