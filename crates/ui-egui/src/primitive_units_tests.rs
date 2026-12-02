@@ -955,6 +955,14 @@ fn the_box_dialog_places_the_box_by_its_corner_or_its_centre() {
     type_into(&mut h, "Z", "2 * 5 mm");
     h.frames(2);
     assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["0 mm", "0 mm", "0 mm"]));
+    type_into(&mut h, "X", "50");
+    choose(&mut h, "Placement", "Corner");
+    assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["50", "0 mm", "0 mm"]));
+    choose(&mut h, "Placement", "Corner");
     ok(&mut h);
     let made = bounds(&mut h.app.session);
     assert_near(made[0].0, [10.0, -5.0, 10.0]);

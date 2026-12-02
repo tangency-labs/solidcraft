@@ -11,7 +11,7 @@
 //! angle starts over (`bake_turn`).
 
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::{choice_row, expr_row};
+use crate::tool_form::{Field, render};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
@@ -71,7 +71,7 @@ pub fn object_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     one_kind(app, d);
     let current = object(d);
     let mut o = current;
-    choice_row(ui, "Object", "move_object", &mut o, &OBJECTS);
+    render(ui, [Field::choice("move_object", "Object", &mut o, &OBJECTS)]);
     if o != current {
         switch_object(app, d, o);
     }
@@ -82,7 +82,7 @@ pub fn object_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 pub fn type_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     let Kind::Move { mode, .. } = d.kind else { return };
     let mut m = mode;
-    choice_row(ui, "Move Type", "move_type", &mut m, &TYPES);
+    render(ui, [Field::choice("move_type", "Move Type", &mut m, &TYPES)]);
     if m != mode {
         switch_type(app, d, m);
     }
@@ -691,20 +691,20 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Kind) -> bool {
     let mut enter = false;
     match *mode {
         FREE | TRANSLATE => {
-            enter |= expr_row(ui, "X Distance", x);
-            enter |= expr_row(ui, "Y Distance", y);
-            enter |= expr_row(ui, "Z Distance", z);
+            enter |= render(ui, [Field::expr("x_distance", "X Distance", x, "")]);
+            enter |= render(ui, [Field::expr("y_distance", "Y Distance", y, "")]);
+            enter |= render(ui, [Field::expr("z_distance", "Z Distance", z, "")]);
             if *mode == FREE {
-                enter |= expr_row(ui, "X Angle", rx);
-                enter |= expr_row(ui, "Y Angle", ry);
-                enter |= expr_row(ui, "Z Angle", rz);
+                enter |= render(ui, [Field::expr("x_angle", "X Angle", rx, "")]);
+                enter |= render(ui, [Field::expr("y_angle", "Y Angle", ry, "")]);
+                enter |= render(ui, [Field::expr("z_angle", "Z Angle", rz, "")]);
             }
         }
-        ROTATE => enter |= expr_row(ui, "Angle", angle),
+        ROTATE => enter |= render(ui, [Field::expr("angle", "Angle", angle, "")]),
         POINT_TO_POSITION => {
-            enter |= expr_row(ui, "X", x);
-            enter |= expr_row(ui, "Y", y);
-            enter |= expr_row(ui, "Z", z);
+            enter |= render(ui, [Field::expr("x", "X", x, "")]);
+            enter |= render(ui, [Field::expr("y", "Y", y, "")]);
+            enter |= render(ui, [Field::expr("z", "Z", z, "")]);
         }
         _ => {}
     }
@@ -1163,7 +1163,7 @@ pub fn kept_axis_note(ui: &mut egui::Ui, inputs: &[SelInput], extra: &serde_json
     if kept_axis(inputs, extra).is_some() {
         let key = if extra.contains_key("about") { "dialog.move_kept_edge" } else { "dialog.move_kept_axis" };
         let text = solidcraft_ui_text::tr_by_id(key);
-        ui.add(egui::Label::new(egui::RichText::new(text).color(solidcraft_theme::Tokens::get().text_dim)).wrap());
+        crate::tool_form::render(ui, [crate::tool_form::Field::hint("kept_axis", text)]);
     }
 }
 

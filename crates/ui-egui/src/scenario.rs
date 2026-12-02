@@ -476,7 +476,14 @@ impl Harness {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
             // A window with Apply calls its OK button Done: a step that says OK finds it too.
-            None => h.widget(text).or_else(|| if text == "OK" { h.widget("Done") } else { None }),
+            None => h
+                .app
+                .dialog
+                .as_ref()
+                .and_then(|_| rect_of(&format!("dialog:widget:{text}")))
+                .map(|r| [f64::from(r.center().x), f64::from(r.center().y)])
+                .or_else(|| h.widget(text))
+                .or_else(|| if text == "OK" { h.widget("Done") } else { None }),
         };
         for _ in 0..32 {
             let point = find(self).ok_or_else(|| format!("no widget `{text}` on screen"))?;

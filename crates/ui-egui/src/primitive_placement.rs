@@ -17,7 +17,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::selection::{EDGES, EXTERNAL_POINTS, FACES, ORIGIN, POINTS, SNAP_POINTS, SelInput, VERTICES};
-use crate::ui_kit::{self, choice_row, expr_row};
+use crate::tool_form::{Field, render};
 use solidcraft_engine::Sel;
 
 /// The placement keys a primitive's dialog offers, the choice's first option first.
@@ -82,21 +82,23 @@ fn store(cmd: &str, extra: &mut Map<String, Value>, index: usize, coords: &[Stri
 
 /// The placement rows (shown while no pre-selected face or vertex places the primitive). True
 /// when Enter was pressed in a field.
-pub(crate) fn rows(ui: &mut egui::Ui, s: &Session, cmd: &str, extra: &mut Map<String, Value>) -> bool {
+pub(crate) fn rows(ui: &mut egui::Ui, s: &Session, cmd: &str, extra: &mut Map<String, Value>, other_position: &mut Option<[String; 3]>) -> bool {
     let Some((index, mut coords)) = current(s, cmd, extra) else { return false };
     let mut choice = index;
     if keys(cmd).len() > 1 {
-        choice_row(ui, "Placement", "pr_place", &mut choice, &BOX_PLACEMENTS);
+        render(ui, [Field::choice("pr_place", "Placement", &mut choice, &BOX_PLACEMENTS)]);
     } else {
         let point = if keys(cmd) == ["center"] { tr!("ui.center") } else { tr!("Base Center") };
-        ui_kit::row(ui, "Placement", |ui| {
-            ui_kit::text(ui, point, ui_kit::Text::Cell);
-        });
+        render(ui, [Field::value("placement", "Placement", point)]);
     }
     let before = coords.clone();
+    if choice != index {
+        coords = other_position.replace(coords).unwrap_or_else(|| std::array::from_fn(|_| shown(s, None)));
+    }
     let mut enter = false;
     for (label, value) in ["X", "Y", "Z"].into_iter().zip(coords.iter_mut()) {
-        enter |= expr_row(ui, label, value);
+        let key = format!("{}_{}", keys(cmd).get(choice).copied().unwrap_or("point"), label);
+        enter |= render(ui, [Field::expr(&key, label, value, "")]);
     }
     if choice != index || coords != before {
         store(cmd, extra, choice, &coords);

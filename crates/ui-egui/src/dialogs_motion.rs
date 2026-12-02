@@ -3,20 +3,20 @@
 //! show while open (a study's pose, an explosion) is display only: pending occurrence moves,
 //! computed on a scratch copy of the design and put back when the dialog closes.
 
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::{choice_row, expr_row, text_row};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use egui::{Pos2, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
 use solidcraft_engine::{AutomaticExplode, Session};
+use solidcraft_panel_layout::form::CardDelete;
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, combo, form_row};
+use crate::dialogs::{Dialog, Kind};
 use crate::selection::{BODIES, SelInput};
+use crate::tool_form::{Control, Field, Numeric, render};
+#[cfg(test)]
 use solidcraft_theme::Tokens;
 
 #[path = "configurations_ui.rs"]
@@ -29,8 +29,9 @@ mod configuration_rules_ui;
 pub mod plot;
 
 /// One keyed value of a motion study: a joint's value (index) at steps.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Track {
+    card: crate::tool_form::draft_id::DraftId,
     /// Index into the design's joints.
     pub joint: usize,
     pub index: usize,
@@ -40,9 +41,54 @@ pub struct Track {
     pub easings: Vec<solidcraft_engine::doc::motion::StudyEasing>,
     /// Per-segment `step`/`t` formulas preserved across dialog edits.
     pub curves: Vec<Option<String>>,
+    /// Each target keeps its key values and timing rather than changing the units of existing keys.
+    drafts: BTreeMap<(usize, usize), KeyDraft>,
+}
+
+// Dialog identity is transient. Track comparisons concern only editable motion data.
+impl PartialEq for Track {
+    fn eq(&self, other: &Self) -> bool {
+        (self.joint, self.index, &self.points, &self.easings, &self.curves, &self.drafts)
+            == (other.joint, other.index, &other.points, &other.easings, &other.curves, &other.drafts)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct KeyDraft {
+    points: Vec<(u32, String)>,
+    easings: Vec<solidcraft_engine::doc::motion::StudyEasing>,
+    curves: Vec<Option<String>>,
 }
 
 impl Track {
+    pub(crate) fn length_fields(&mut self, doc: &solidcraft_engine::doc::Document) -> Vec<&mut String> {
+        let mut fields = Vec::new();
+        for ((joint, index), points) in std::iter::once(((self.joint, self.index), &mut self.points))
+            .chain(self.drafts.iter_mut().map(|(target, draft)| (*target, &mut draft.points)))
+        {
+            if doc.assembly.joints.get(joint).is_some_and(|j| !j.kind.is_angle(index)) {
+                fields.extend(points.iter_mut().map(|(_, value)| value));
+            }
+        }
+        fields
+    }
+
+    fn select_target(&mut self, joint: usize, index: usize) {
+        if (self.joint, self.index) == (joint, index) {
+            return;
+        }
+        self.drafts.insert(
+            (self.joint, self.index),
+            KeyDraft {
+                points: std::mem::take(&mut self.points),
+                easings: std::mem::take(&mut self.easings),
+                curves: std::mem::take(&mut self.curves),
+            },
+        );
+        let keys = self.drafts.remove(&(joint, index)).unwrap_or_default();
+        (self.joint, self.index, self.points, self.easings, self.curves) = (joint, index, keys.points, keys.easings, keys.curves);
+    }
+
     /// Insert a key at `step`, shifting `easings` and `curves` so subsequent segments keep their
     /// timing metadata. No-op when `step` already exists.
     pub fn insert_point(&mut self, step: u32, value: String) {
@@ -269,7 +315,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 // ---- pure mappings (tested) ----
 
 /// Playback speeds offered (times `STEPS_PER_S`).
-pub const SPEEDS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+const SPEEDS: [(f64, &str); 5] = [(0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1×"), (2.0, "2×"), (4.0, "4×")];
 /// Steps played per second at 1×.
 const STEPS_PER_S: f64 = 24.0;
 
@@ -287,54 +333,6 @@ pub fn advance(step: f64, by: f64, total: u32, looping: bool) -> (f64, bool) {
     } else {
         (last, false)
     }
-}
-
-#[derive(Clone, Copy)]
-enum Transport {
-    Start,
-    Back,
-    Play,
-    Stop,
-    Forward,
-    End,
-}
-
-/// A media button drawn in code: bars and triangles.
-fn transport(ui: &mut egui::Ui, what: Transport, tip: &str) -> egui::Response {
-    let t = Tokens::get();
-    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
-    let fill = if resp.hovered() { t.hover } else { t.field };
-    ui.painter().rect(r, t.radius_sm.saturating_sub(1), fill, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
-    let c = r.center();
-    let ink = if matches!(what, Transport::Play | Transport::Stop) { t.accent } else { t.icon };
-    let p = ui.painter();
-    let tri = |dir: f32, x: f32| {
-        egui::Shape::convex_polygon(vec![pos2(x - 4.0 * dir, c.y - 5.0), pos2(x + 4.0 * dir, c.y), pos2(x - 4.0 * dir, c.y + 5.0)], ink, Stroke::NONE)
-    };
-    let bar = |x: f32| egui::Shape::rect_filled(egui::Rect::from_center_size(pos2(x, c.y), vec2(2.0, 10.0)), 0.0, ink);
-    match what {
-        Transport::Play => drop(p.add(tri(1.0, c.x + 1.0))),
-        Transport::Stop => drop(p.rect_filled(egui::Rect::from_center_size(c, vec2(9.0, 9.0)), 1.0, ink)),
-        Transport::Back => {
-            p.add(bar(c.x + 4.0));
-            p.add(tri(-1.0, c.x - 1.0));
-        }
-        Transport::Forward => {
-            p.add(bar(c.x - 4.0));
-            p.add(tri(1.0, c.x + 1.0));
-        }
-        Transport::Start => {
-            p.add(bar(c.x - 6.0));
-            p.add(tri(-1.0, c.x - 0.5));
-            p.add(tri(-1.0, c.x + 5.0));
-        }
-        Transport::End => {
-            p.add(tri(1.0, c.x - 5.0));
-            p.add(tri(1.0, c.x + 0.5));
-            p.add(bar(c.x + 6.0));
-        }
-    }
-    resp.backing_on_hover_text(solidcraft_ui_text::tr_label(tip))
 }
 
 /// Study `key` as the Motion Study dialog edits it: (id, name, steps, keys as tracks with values
@@ -371,7 +369,15 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
                 .enumerate()
                 .map(|(i, (st, v))| (st.round().clamp(0.0, f64::from(m.steps)) as u32, k.expr(i).map(str::to_string).unwrap_or_else(|| value(*v))))
                 .collect();
-            Some(Track { joint, index: k.index, points, easings: k.easings.clone(), curves: k.curves.clone() })
+            Some(Track {
+                card: Default::default(),
+                drafts: BTreeMap::new(),
+                joint,
+                index: k.index,
+                points,
+                easings: k.easings.clone(),
+                curves: k.curves.clone(),
+            })
         })
         .collect();
     Ok((m.id, m.name.clone(), m.steps.to_string(), tracks))
@@ -768,94 +774,118 @@ fn preview_explode(
 
 // ---- rows ----
 
-fn joints_moving(app: &SolveApp) -> Vec<(usize, String, JointKind)> {
-    app.session.doc.assembly.joints.iter().enumerate().filter(|(_, j)| j.kind != JointKind::Rigid).map(|(i, j)| (i, j.name.clone(), j.kind)).collect()
+fn joints_moving(app: &SolveApp) -> Vec<(usize, &str, JointKind)> {
+    app.session
+        .doc
+        .assembly
+        .joints
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| j.kind != JointKind::Rigid)
+        .map(|(i, j)| (i, j.name.as_str(), j.kind))
+        .collect()
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
-    let t = Tokens::get();
     let mut enter = false;
     match k {
         Mo::ContactSet { name, check } => {
-            text_row(ui, "Name", name, "");
             let list = app.session.execute("contact.list", &json!({})).unwrap_or(Value::Null);
-            form_row(ui, "Contact", |ui| {
-                let mut on = list.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                if crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Enabled"), &mut on).changed() {
-                    let _ = app.run("contact.enable_sets", json!({ "enabled": on }));
-                }
-            });
-            for s in list.get("sets").and_then(Value::as_array).cloned().unwrap_or_default() {
-                let Some(id) = s.get("id").and_then(Value::as_u64) else { continue };
-                let n = s.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                let off = s.get("suppressed").and_then(Value::as_bool).unwrap_or(false);
-                crate::ui_kit::section(ui, format!("contact:{id}"), &n, true, |ui| {
-                    ui.horizontal(|ui| {
-                        let count = s.get("occurrences").and_then(Value::as_array).map_or(0, Vec::len);
-                        ui.label(RichText::new(tr!("contact.components_count", count = &count.to_string())).color(t.text_dim));
-                        let suppress = crate::ui_kit::button(
-                            ui,
-                            solidcraft_ui_text::tr_label(if off { "Unsuppress" } else { "Suppress" }),
-                            crate::ui_kit::Button::Small,
-                        );
-                        crate::scenario::publish_target(&format!("contact:{id}:suppress"), suppress.rect);
-                        if suppress.clicked() {
-                            let _ = app.run("contact.edit", json!({"set": id, "suppressed": !off}));
-                        }
-                        let delete = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("×"), crate::ui_kit::Button::Small)
-                            .backing_on_hover_text(solidcraft_ui_text::tr_label("Delete the set"));
-                        crate::scenario::publish_target(&format!("contact:{id}:delete"), delete.rect);
-                        if delete.clicked() {
-                            let _ = app.run("contact.edit", json!({"set": id, "delete": true}));
-                        }
-                    });
-                });
+            let was_enabled = list.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let mut enabled = was_enabled;
+            render(ui, [Field::text("contact_name", "Name", name)]);
+            render(ui, [Field::toggle("contact_enabled", "Contact", &mut enabled)]);
+            if enabled != was_enabled {
+                let _ = app.run("contact.enable_sets", json!({ "enabled": enabled }));
             }
-            ui.vertical(|ui| {
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Check collisions"), crate::ui_kit::Button::Normal).clicked() {
-                    *check = Some(app.session.execute("contact.check", &json!({})).unwrap_or_else(|e| json!({"error": e.to_string()})));
+            for s in list.get("sets").and_then(Value::as_array).into_iter().flatten() {
+                let Some(id) = s.get("id").and_then(Value::as_u64) else { continue };
+                let name = s
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| solidcraft_ui_text::tr_label("Contact sets"));
+                let off = s.get("suppressed").and_then(Value::as_bool).unwrap_or(false);
+                let count = s.get("occurrences").and_then(Value::as_array).map_or(0, Vec::len);
+                let count_label = tr!("contact.components_count", count = &count.to_string());
+                let section_id = format!("contact:{id}");
+                let suppress_id = format!("contact:{id}:suppress");
+                let delete_id = format!("contact:{id}:delete");
+                let delete_help = solidcraft_ui_text::tr_label("Delete the set");
+                let (mut suppress, mut delete, mut hovered) = (false, false, false);
+                let children = vec![
+                    Field::hint("components_count", &count_label),
+                    Field::action(&suppress_id, if off { "Unsuppress" } else { "Suppress" }, true, &mut suppress).target(&suppress_id),
+                ];
+                render(
+                    ui,
+                    [Field::reference_card(&section_id, name, "contact_sets", true, &mut hovered, children).with_card_delete(CardDelete {
+                        tooltip: delete_help,
+                        target: &delete_id,
+                        clicked: &mut delete,
+                    })],
+                );
+                if suppress {
+                    let _ = app.run("contact.edit", json!({"set": id, "suppressed": !off}));
                 }
-            });
-            if let Some(c) = check {
+                if delete {
+                    let _ = app.run("contact.edit", json!({"set": id, "delete": true}));
+                }
+            }
+            let mut check_collisions = false;
+            render(ui, [Field::action("contact_check", "Check collisions", true, &mut check_collisions)]);
+            if check_collisions {
+                *check = Some(app.session.execute("contact.check", &json!({})).unwrap_or_else(|e| json!({"error": e.to_string()})));
+            }
+            if let Some(c) = check
+                && crate::tool_form::expanded(ui, "contact_collisions", "Collisions", true)
+            {
                 let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-                crate::ui_kit::section(ui, "contact_collisions", "Collisions", true, |ui| {
-                    if let Some(e) = c.get("error").and_then(Value::as_str) {
-                        ui.label(RichText::new(solidcraft_ui_text::tr_label(e)).color(t.error));
-                    } else if hits.is_empty() {
-                        ui.label(RichText::new(solidcraft_ui_text::tr_label("none")).color(t.text_dim));
-                    } else {
-                        let columns =
-                            [crate::ui_kit::Column::new(tr!("ui.bodies"), 2.0).flex(), crate::ui_kit::Column::new(tr!("ui.depth"), 1.0).flex()];
-                        crate::ui_kit::report_list(ui, "contact_collisions", crate::ui_kit::table_row_height() * 8.0, &columns, "", |ui, table| {
-                            for (index, h) in hits.iter().enumerate() {
-                                table.row(ui, &index.to_string(), false, |row| {
-                                    row.cell(|ui| {
-                                        crate::ui_kit::text(ui, &format!("{} · {}", name_of(&h["a"]), name_of(&h["b"])), crate::ui_kit::Text::Cell)
-                                    });
-                                    row.cell(|ui| ui.label(RichText::new(format!("{:.3} mm", h["depth_mm"].as_f64().unwrap_or(0.0))).color(t.error)));
-                                });
-                            }
-                        });
-                    }
-                });
+                use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
+                let body = if let Some(e) = c.get("error").and_then(Value::as_str) {
+                    Field::control("error", Control::Error(solidcraft_ui_text::tr_label(e)))
+                } else if hits.is_empty() {
+                    Field::hint("empty", solidcraft_ui_text::tr_label("none"))
+                } else {
+                    let rows = hits
+                        .iter()
+                        .map(|h| {
+                            let label = format!("{} · {}", name_of(&h["a"]), name_of(&h["b"]));
+                            let value = format!("{:.3} mm", h["depth_mm"].as_f64().unwrap_or(0.0));
+                            ResultRow { label, help: value.clone(), value }
+                        })
+                        .collect();
+                    Field::control(
+                        "pairs",
+                        Control::Results {
+                            id: "contact_collisions",
+                            columns: [tr!("ui.bodies"), tr!("ui.depth")],
+                            groups: vec![ResultGroup {
+                                key: "hits".into(),
+                                label: solidcraft_ui_text::tr_label("Collisions").to_owned(),
+                                severity: ResultSeverity::Error,
+                                rows,
+                            }],
+                        },
+                    )
+                };
+                render(ui, [body]);
             }
         }
-        Mo::MotionStudy { .. } => enter = motion_study_rows(app, ui, k, inputs, t),
+        Mo::MotionStudy { .. } => enter = motion_study_rows(app, ui, k, inputs),
         Mo::Explode { name, scale, preview, saved, error } => {
-            text_row(ui, "Name", name, "");
-            form_row(ui, "Explode", |ui| {
-                crate::ui_kit::slider(ui, scale, 0.0..=2.0, Default::default());
-            });
+            render(
+                ui,
+                [Field::text("explode_name", "Name", name), Field::numeric("explode_scale", Numeric::Continuous("Explode", scale, 0.0..=2.0))],
+            );
             let revision = app.session.revision;
             preview_explode(app, *scale, preview, saved, error);
             if revision != app.session.revision {
                 ui.ctx().request_repaint();
             }
             if let Some(e) = error {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(solidcraft_ui_text::tr_label(e)).color(t.error));
-                });
+                render(ui, [Field::control("explode_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
             }
         }
         Mo::Configurations { new_row, error, rule_editor } => configurations_rows(app, ui, new_row, error, rule_editor),
@@ -865,7 +895,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [Sel
 }
 
 /// The Motion Study rows; true when Enter was pressed in a value.
-fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput], t: Tokens) -> bool {
+fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
     let Mo::MotionStudy {
         name,
         study,
@@ -894,7 +924,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         let labels: Vec<&str> = std::iter::once("New study").chain(studies.iter().map(|(_, n)| n.as_str())).collect();
         let was = study.as_ref().and_then(|id| studies.iter().position(|(x, _)| x == id)).map_or(0, |i| i + 1);
         let mut pick = was;
-        choice_row(ui, "Study", "ms_study", &mut pick, &labels);
+        render(ui, [Field::choice("ms_study", "Study", &mut pick, &labels)]);
         if pick != was {
             match pick.checked_sub(1).and_then(|i| studies.get(i)).map(|(id, _)| study_tracks(&app.session, id, true)) {
                 Some(Ok((id, n, st, t))) => {
@@ -915,161 +945,154 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
             }
         }
     }
-    text_row(ui, "Name", name, "");
-    enter |= expr_row(ui, "Steps", steps);
+    enter |= render(ui, [Field::text("ms_name", "Name", name), Field::expr("ms_steps", "Steps", steps, "")]);
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(solidcraft_ui_text::tr_label("no joint that moves yet")).color(t.text_dim));
-        });
+        render(ui, [Field::hint("ms_no_moving_joints", &solidcraft_ui_text::tr_label("no joint that moves yet"))]);
         return enter;
     }
     // Playback: to start, step back, play/stop, step on, to end; loop and speed.
-    crate::ui_kit::section(ui, "motion_playback", "Playback", true, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let last = f64::from(total);
-            if transport(ui, Transport::Start, "To the start").clicked() {
-                *step = 0.0;
-                *playing = false;
-            }
-            if transport(ui, Transport::Back, "Step back").clicked() {
-                *step = (step.round() - 1.0).max(0.0);
-                *playing = false;
-            }
-            let (what, tip) = if *playing { (Transport::Stop, "Stop") } else { (Transport::Play, "Play") };
-            if transport(ui, what, tip).clicked() {
-                // Play from the start again when at the end.
-                if !*playing && step.round() >= last {
-                    *step = 0.0;
-                }
-                *playing = !*playing;
-            }
-            if transport(ui, Transport::Forward, "Step on").clicked() {
-                *step = (step.round() + 1.0).min(last);
-                *playing = false;
-            }
-            if transport(ui, Transport::End, "To the end").clicked() {
-                *step = last;
-                *playing = false;
-            }
-            ui.add_space(t.space_6);
-            crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Loop"), looping);
-            let names: Vec<String> = SPEEDS.iter().map(|x| format!("{x}×")).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            ui.allocate_ui(vec2(t.form_label_width, t.control_height), |ui| combo(ui, "ms_speed", &refs, speed));
-        });
-    });
-    form_row(ui, "Step", |ui| {
-        ui.horizontal(|ui| {
-            // The slider shows whole steps. It gets a rounded copy: an integer slider rounds its
-            // value every frame, which would drop the part of a step that playback has gained.
-            let mut whole = step.round().min(f64::from(total));
-            let slid = crate::ui_kit::slider(
-                ui,
-                &mut whole,
-                0.0..=f64::from(total),
-                crate::ui_kit::Slider { show_value: false, integer: true, ..Default::default() },
-            );
-            if slid.changed() {
-                *step = whole;
-            }
-            if slid.dragged() {
-                *playing = false;
-            }
-        });
-    });
-    crate::ui_kit::caption(ui, "Step", &format!("{} / {total}", step.round() as u32));
+    use solidcraft_panel_layout::form::Transport;
+    let mut action = None;
+    let speeds = SPEEDS.map(|(_, label)| label);
+    render(
+        ui,
+        [Field::section(
+            "motion_playback",
+            "Playback",
+            true,
+            vec![
+                Field::control("transport", Control::Playback { playing: *playing, action: &mut action }),
+                Field::toggle("ms_loop", "Loop", looping),
+                Field::choice("ms_speed", "", speed, &speeds),
+            ],
+        )],
+    );
+    let last = f64::from(total);
+    if let Some(action) = action {
+        *step = match action {
+            Transport::Start => 0.0,
+            Transport::Back => (step.round() - 1.0).max(0.0),
+            Transport::Forward => (step.round() + 1.0).min(last),
+            Transport::End => last,
+            Transport::Play if step.round() >= last => 0.0,
+            Transport::Play | Transport::Stop => *step,
+        };
+        *playing = action == Transport::Play;
+    }
+    let mut whole = step.round().min(last);
+    let (mut changed, mut dragged) = (false, false);
+    render(
+        ui,
+        [Field::control(
+            "ms_step",
+            Control::TimeSlider { label: "Step", value: &mut whole, last: total, changed: &mut changed, dragged: &mut dragged },
+        )],
+    );
+    if changed {
+        *step = whole;
+    }
+    if dragged {
+        *playing = false;
+    }
+    render(ui, [Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
     if *playing {
         let dt = f64::from(ui.input(|i| i.stable_dt).min(0.1));
-        let fps = STEPS_PER_S * SPEEDS.get(*speed).copied().unwrap_or(1.0);
+        let fps = STEPS_PER_S * SPEEDS.get(*speed).map_or(1.0, |(rate, _)| *rate);
         (*step, *playing) = advance(*step, dt * fps, total, *looping);
         ui.ctx().request_repaint();
     }
     // The chart and the collision check, by the timeline.
     let study_now = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     plot::rows(app, ui, analysis, &study_now, step, playing, total, inputs);
-    // Tracks: a row per keyed joint value, its keys on a strip under the steps.
+    // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
     let mut remove: Option<usize> = None;
+    let joint_names: Vec<_> = moving.iter().map(|(_, name, _)| *name).collect();
     for (ti, tr) in tracks.iter_mut().enumerate() {
-        let labels: Vec<String> = moving.iter().map(|(_, n, _)| n.clone()).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let mut pos = moving.iter().position(|(i, _, _)| *i == tr.joint).unwrap_or(0);
-        form_row(ui, &tr!("motion.track_name", number = &(ti + 1).to_string()), |ui| {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - t.control_height - t.space_8).max(0.0);
-                ui.allocate_ui(vec2(width, t.control_height), |ui| combo(ui, &format!("ms_joint{ti}"), &refs, &mut pos));
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("×"), crate::ui_kit::Button::Small)
-                    .backing_on_hover_text(solidcraft_ui_text::tr_label("Remove the track"))
-                    .clicked()
-                {
-                    remove = Some(ti);
-                }
-            });
-        });
-        if let Some((ji, _, kind)) = moving.get(pos) {
-            tr.joint = *ji;
-            let dofs = kind.dofs();
-            if dofs.len() > 1 {
-                form_row(ui, "  Of", |ui| {
-                    let caps: Vec<&str> = dofs.to_vec();
-                    combo(ui, &format!("ms_idx{ti}"), &caps, &mut tr.index);
-                });
-            } else {
-                tr.index = 0;
-            }
+        let before = moving.iter().position(|(i, _, _)| *i == tr.joint).unwrap_or(0);
+        let mut pos = before;
+        let dofs = moving.get(before).map_or(&[][..], |(_, _, kind)| kind.dofs());
+        let mut index = tr.index.min(dofs.len().saturating_sub(1));
+        let (mut remove_track, mut add_key, mut delete_key, mut hovered) = (false, false, false, false);
+        let title = tr!("motion.track_name", number = &(ti + 1).to_string());
+        let card = tr.card.key("motion_track");
+        // Retargeting a track or scrubbing the timeline changes which key the value editor addresses.
+        let value_id = format!("value:{}:{}:{now}", tr.joint, tr.index);
+        let add_help = solidcraft_ui_text::tr_label("Add a key at this step with the joint's value now");
+        let remove_help = solidcraft_ui_text::tr_label("Remove the track");
+        let mut fields = vec![Field::choice("joint", "Joint", &mut pos, &joint_names)];
+        if dofs.len() > 1 {
+            fields.push(Field::choice("dof", "Of", &mut index, dofs));
         }
-        form_row(ui, "  Keys", |ui| {
-            key_strip(ui, tr, total, now, &t);
-        });
-        // The key at this step, if any: its value.
-        if let Some(p) = tr.points.iter_mut().find(|(s, _)| *s == now) {
-            // The key's value (Enter commits it; OK makes the study).
-            let _ = expr_row(ui, "Value", &mut p.1);
+        fields.push(Field::control(
+            "keys",
+            Control::Keyframes { label: "Keys", keys: tr.points.iter().map(|(step, _)| *step).collect(), last: total, now },
+        ));
+        if let Some((_, value)) = tr.points.iter_mut().find(|(s, _)| *s == now) {
+            fields.push(Field::expr(&value_id, "Value", value, ""));
         }
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Key here"), crate::ui_kit::Button::Small)
-                    .backing_on_hover_text(solidcraft_ui_text::tr_label("Add a key at this step with the joint's value now"))
-                    .clicked()
-                    && !tr.points.iter().any(|(s, _)| *s == now)
-                {
-                    let unit = app
-                        .session
-                        .doc
-                        .assembly
-                        .joints
-                        .get(tr.joint)
-                        .map(|j| if j.kind.is_angle(tr.index) { "deg" } else { crate::length_input::unit(&app.session.doc) })
-                        .unwrap_or(crate::length_input::unit(&app.session.doc));
-                    tr.insert_point(now, format!("0 {unit}"));
-                }
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Delete key"), crate::ui_kit::Button::Small).clicked() {
-                    tr.remove_point(now);
-                }
-            });
-        });
+        fields.extend([
+            Field::action("add_key", "Key here", true, &mut add_key).with_help(&add_help),
+            Field::action("delete_key", "Delete key", true, &mut delete_key),
+        ]);
+        enter |= render(
+            ui,
+            [Field::reference_card(&card, &title, "motion_link", true, &mut hovered, fields).with_card_delete(CardDelete {
+                tooltip: remove_help,
+                target: "dialog:widget:×",
+                clicked: &mut remove_track,
+            })],
+        );
+
+        if remove_track {
+            remove = Some(ti);
+        }
+        if let Some((joint, _, _)) = moving.get(pos) {
+            tr.select_target(*joint, if pos == before { index } else { 0 });
+        }
+        if add_key && !tr.points.iter().any(|(s, _)| *s == now) {
+            let unit = app
+                .session
+                .doc
+                .assembly
+                .joints
+                .get(tr.joint)
+                .map(|j| if j.kind.is_angle(tr.index) { "deg" } else { crate::length_input::unit(&app.session.doc) })
+                .unwrap_or(crate::length_input::unit(&app.session.doc));
+            tr.insert_point(now, format!("0 {unit}"));
+        }
+        if delete_key {
+            tr.remove_point(now);
+        }
     }
     if let Some(i) = remove {
         tracks.remove(i);
     }
+    let mut add_track = false;
     let mut export = false;
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Add Key"), crate::ui_kit::Button::Normal)
-                .backing_on_hover_text(solidcraft_ui_text::tr_label("Key a joint's value at this step"))
-                .clicked()
-                && let Some((ji, _, kind)) = moving.first()
-            {
-                let unit = if kind.is_angle(0) { "deg" } else { crate::length_input::unit(&app.session.doc) };
-                tracks.push(Track { joint: *ji, index: 0, points: vec![(now, format!("0 {unit}"))], easings: Vec::new(), curves: Vec::new() });
-            }
-            export = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Export Animation…"), crate::ui_kit::Button::Normal)
-                .backing_on_hover_text(solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it"))
-                .clicked();
+    render(
+        ui,
+        [
+            Field::action("ms_add_track", "Add Key", true, &mut add_track)
+                .with_help(&solidcraft_ui_text::tr_label("Key a joint's value at this step")),
+            Field::action("ms_export_animation", "Export Animation…", true, &mut export)
+                .with_help(&solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it")),
+        ],
+    );
+    if add_track && let Some((ji, _, kind)) = moving.first() {
+        let unit = if kind.is_angle(0) { "deg" } else { crate::length_input::unit(&app.session.doc) };
+        tracks.push(Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: *ji,
+            index: 0,
+            points: vec![(now, format!("0 {unit}"))],
+            easings: Vec::new(),
+            curves: Vec::new(),
         });
-    });
+    }
     // Show the pose at this step (again when the step, the keys, or the design change).
     let params = study_params(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     if export {
@@ -1119,9 +1142,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         *shown = Some((u64::from(now), key));
     }
     if let Some(e) = error {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(solidcraft_ui_text::tr_label(e)).color(t.text_dim));
-        });
+        render(ui, [Field::control("motion_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
     }
     enter
 }
@@ -1129,28 +1150,6 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
 /// A JSON name or id as text.
 fn name_of(v: &Value) -> String {
     v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())
-}
-
-/// A track's keys as diamonds over the steps, with the playhead.
-fn key_strip(ui: &mut egui::Ui, tr: &Track, total: u32, now: u32, t: &Tokens) {
-    let (r, _) = ui.allocate_exact_size(vec2(240.0, 16.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, t.radius_sm.saturating_sub(1), t.field);
-    let x = |s: u32| r.left() + 6.0 + (r.width() - 12.0) * s as f32 / total.max(1) as f32;
-    // Keys joined by a line (the motion between them).
-    let pts: Vec<Pos2> = tr.points.iter().map(|(s, _)| pos2(x(*s), r.center().y)).collect();
-    if pts.len() > 1 {
-        p.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, t.accent.gamma_multiply(0.6))));
-    }
-    for q in pts {
-        p.add(egui::Shape::convex_polygon(
-            vec![q + vec2(0.0, -5.0), q + vec2(5.0, 0.0), q + vec2(0.0, 5.0), q + vec2(-5.0, 0.0)],
-            t.accent,
-            Stroke::new(1.0, t.on_accent),
-        ));
-    }
-    let px = x(now);
-    p.line_segment([pos2(px, r.top()), pos2(px, r.bottom())], Stroke::new(1.5, t.warning));
 }
 
 /// The commands OK runs.
@@ -1213,6 +1212,10 @@ mod tests {
             expected.suppressed = suppressed;
             assert_eq!(sets[1], expected, "the clicked second row changes");
         }
+        h.step(&json!({"click":{"handle":format!("dialog:reference:contact:{second}")}})).unwrap();
+        h.frames(1);
+        assert!(crate::scenario::handle_at(&format!("contact:{second}:suppress")).is_none());
+        assert!(crate::scenario::handle_at(&format!("contact:{}:suppress", before[0].id)).is_some());
         h.step(&json!({"click": {"handle": format!("contact:{second}:delete")}})).unwrap();
         assert_eq!(h.app.session.doc.assembly.contact_sets, vec![before[0].clone()]);
     }
@@ -1241,7 +1244,7 @@ mod tests {
         h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
         h.app.start("motion.study");
         h.frames(3);
-        for (index, speed) in SPEEDS.iter().enumerate() {
+        for (index, (speed, _)) in SPEEDS.iter().enumerate() {
             let Some(Kind::Motion(Mo::MotionStudy { steps, tracks, step, playing, looping, speed: chosen, .. })) =
                 h.app.dialog.as_mut().map(|d| &mut d.kind)
             else {
@@ -1249,6 +1252,8 @@ mod tests {
             };
             *steps = "1000".into();
             *tracks = vec![Track {
+                card: Default::default(),
+                drafts: BTreeMap::new(),
                 joint: 0,
                 index: 0,
                 points: vec![(0, "0 deg".into()), (1000, "90 deg".into())],
@@ -1297,8 +1302,15 @@ mod tests {
     fn show_step(h: &mut crate::scenario::Harness, to: f64) {
         if let Some(Kind::Motion(Mo::MotionStudy { steps, tracks, step, playing, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
             *steps = "10".into();
-            *tracks =
-                vec![Track { joint: 0, index: 0, points: vec![(0, "90 deg".into()), (10, "0 deg".into())], easings: Vec::new(), curves: Vec::new() }];
+            *tracks = vec![Track {
+                card: Default::default(),
+                drafts: BTreeMap::new(),
+                joint: 0,
+                index: 0,
+                points: vec![(0, "90 deg".into()), (10, "0 deg".into())],
+                easings: Vec::new(),
+                curves: Vec::new(),
+            }];
             (*step, *playing) = (to, false);
         }
         h.frames(3);
@@ -1467,7 +1479,7 @@ mod tests {
         for _ in 0..24 {
             let header = crate::scenario::rect_of("dialog:header").unwrap();
             let footer = crate::scenario::rect_of("dialog:footer").unwrap();
-            let at = crate::scenario::handle_at(handle);
+            let at = crate::scenario::handle_at(handle).or_else(|| crate::scenario::rect_of(handle).map(|rect| rect.center()));
             if handle.starts_with("config:activate:") && at.is_none() {
                 h.call("ui.scroll", json!({"x":header.left()+Tokens::get().space_6,"y":(header.bottom()+footer.top())*0.5,"delta":160.0}));
                 h.frames(6);
@@ -1822,8 +1834,15 @@ mod tests {
         };
         *name = "Swing".into();
         *steps = "4".into();
-        *tracks =
-            vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (4, "90 deg".into())], easings: Vec::new(), curves: Vec::new() }];
+        *tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: 0,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (4, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
             assert_eq!((name, extensions), ("Swing.gif", &["gif", "apng"][..]));
@@ -1864,8 +1883,15 @@ mod tests {
             &json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
         )
         .unwrap();
-        let tracks =
-            vec![Track { joint: 0, index: 0, points: vec![(0, "0 deg".into()), (30, "90 deg".into())], easings: Vec::new(), curves: Vec::new() }];
+        let tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: 0,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (30, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
         let p = study_params(&s, "Study1", None, "60", &tracks, &[], &[]).unwrap();
         assert_eq!(p["steps"], 60);
         assert_eq!(p["keys"][0]["joint"], s.doc.assembly.joints[0].id);
@@ -1916,6 +1942,50 @@ mod tests {
     }
 
     #[test]
+    fn track_cards_keep_their_keys_and_disclosures_after_removal() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1900}));
+        h.app.home.open = false;
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+            h.app.run("component.create", json!({"name":name})).unwrap();
+            h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]})).unwrap();
+        }
+        h.app
+            .run(
+                "joint.create",
+                json!({"type":"cylindrical","name":"Spindle","a":{"occurrence":"A:1","face":[10,10,10]},"b":{"occurrence":"B:1","face":[40,10,0]}}),
+            )
+            .unwrap();
+        h.app.run("motion.study",json!({"name":"Feed stroke","steps":40,"keys":[{"joint":"Spindle","index":0,"points":[[0,0],[20,45],[40,90]]},{"joint":"Spindle","index":1,"points":[[0,0],[20,12],[40,24]]}]})).unwrap();
+        h.app.start("motion.study");
+        let Kind::Motion(mo) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        preset(&h.app.session, mo, &json!({"study":"Feed stroke"})).unwrap();
+        let Mo::MotionStudy { step, .. } = mo else { panic!() };
+        *step = 20.;
+        h.frames(3);
+        if let Some(path) = std::env::var_os("SOLIDCRAFT_MOTION_TRACK_CARDS_EVIDENCE") {
+            crate::test_support::capture_tool_panel(&mut h.app, path);
+            h.frames(2);
+        }
+        let Kind::Motion(Mo::MotionStudy { tracks, .. }) = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+        let first = tracks[0].card.key("motion_track");
+        // Close both cards. Header deletion must act on the first track while its editor is folded.
+        h.step(&json!({"click":{"handle":"dialog:card_header:Track 2"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:card_header:Track 1"}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:reference:{first}/delete")}})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!() };
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].index, 1);
+        assert_eq!(study_params(&h.app.session, "Test", None, "40", tracks, &[], &[]).unwrap()["keys"][0]["points"][1][1], "12 mm");
+        assert!(h.widget("Value").is_none(), "the remaining track stays collapsed");
+        h.step(&json!({"click":{"handle":"dialog:card_header:Track 1"}})).unwrap();
+        h.frames(1);
+        assert!(h.widget("Value").is_some());
+    }
+
+    #[test]
     fn motion_study_preview_refreshes_when_referenced_parameter_changes() {
         let mut h = crate::scenario::Harness::new();
         for (name, x) in [("A", 0), ("B", 20)] {
@@ -1959,9 +2029,32 @@ mod tests {
         assert_eq!(h.app.session.revision, rev_after);
     }
     #[test]
+    fn track_targets_keep_independent_keys_and_easing() {
+        let mut track = Track {
+            card: Default::default(),
+            joint: 0,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (10, "90 deg".into())],
+            easings: vec![solidcraft_engine::doc::motion::StudyEasing::EaseIn],
+            curves: vec![Some("t * 90 deg".into())],
+            drafts: BTreeMap::new(),
+        };
+        let angular = track.clone();
+        track.select_target(0, 1);
+        assert!(track.points.is_empty() && track.easings.is_empty() && track.curves.is_empty());
+        track.insert_point(10, "6 mm".into());
+        track.select_target(0, 0);
+        assert_eq!((&track.points, &track.easings, &track.curves), (&angular.points, &angular.easings, &angular.curves));
+        track.select_target(0, 1);
+        assert_eq!(track.points, [(10, "6 mm".into())]);
+    }
+
+    #[test]
     fn track_insert_and_remove_point_keep_segment_easings_and_curves_aligned() {
         use solidcraft_engine::doc::motion::StudyEasing;
         let mut tr = Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
             joint: 0,
             index: 0,
             points: vec![(0, "0 deg".into()), (10, "30 deg".into()), (20, "60 deg".into())],

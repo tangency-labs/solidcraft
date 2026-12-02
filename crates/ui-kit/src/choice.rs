@@ -414,8 +414,22 @@ pub fn options(ui: &mut Ui, id: &str, items: &mut [(&str, &mut bool)]) {
 /// Entire row is the checkbox hit target, including its label on the left.
 /// Full-row target with label left and box right; returns clicked. Tokens: `control_height, control_radius, hover, radius_sm, accent, control_fill/border, on_accent, font_label, text, space_2/3/6/14`.
 pub fn checkbox_row(ui: &mut egui::Ui, key: &str, label: &str, on: bool) -> bool {
+    let (rect, response) = checkbox_response(ui, label, on, None, ui.available_width());
+    solidcraft_ui_registry::publish_target(&format!("sketch_palette:toggle:{key}"), rect);
+    response.clicked()
+}
+
+/// A labeled boolean with one accessible click target spanning both columns.
+pub fn form_checkbox_with_help(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str>) -> egui::Response {
+    // A wide sibling may expand a scrolling body's content width beyond its visible panel.
+    // Keep both the indicator and the accessible hit target inside the visible row.
+    let width = ui.available_rect_before_wrap().intersect(ui.clip_rect()).width().max(0.0);
+    checkbox_response(ui, label, on, help, width).1
+}
+
+fn checkbox_response(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str>, width: f32) -> (egui::Rect, egui::Response) {
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, t.control_height), egui::Sense::click());
     let square = super::checks::box_at(ui, egui::pos2(rect.right() - t.space_14 / 2.0, rect.center().y));
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, t.control_radius, t.hover);
@@ -427,8 +441,7 @@ pub fn checkbox_row(ui: &mut egui::Ui, key: &str, label: &str, on: bool) -> bool
         .with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(rect.min, egui::pos2(square.left() - t.space_6, rect.bottom()))));
     painter.text(rect.left_center(), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(t.font_label), t.form_ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, label));
-    solidcraft_ui_registry::publish_target(&format!("sketch_palette:toggle:{key}"), rect);
-    response.backing_on_hover_text(label).clicked()
+    (rect, response.backing_on_hover_text(help.unwrap_or(label)))
 }
 
 /// The host's text for [`text_emphasis`]: the two style names, and why Bold is off.

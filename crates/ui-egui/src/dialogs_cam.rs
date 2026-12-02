@@ -4,8 +4,6 @@
 //! where it touches) or a flat face. Picking the profile on a part chooses the joint that part
 //! turns on. Play turns the cam a full turn so the follower shows its motion before OK.
 
-use crate::ui_kit::BackingTooltipExt as _;
-use egui::RichText;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
@@ -13,10 +11,9 @@ use solidcraft_engine::doc::joints::JointKind;
 
 use super::{ROUND, joint_row, occurrence, pick, picked_radius, trim, turn};
 use crate::SolveApp;
-use crate::dialogs::{combo, field, form_row};
 use crate::dialogs_assembly::Asm;
 use crate::selection::{EDGES, FACES, PROFILES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, point_value};
-use solidcraft_theme::Tokens;
+use crate::tool_form::{Field, render};
 
 /// The follower types, as `joint.cam` takes them, and their labels.
 const FOLLOWERS: [&str; 3] = ["knife", "roller", "flat"];
@@ -94,11 +91,10 @@ fn profile_occurrence(s: &Session, inputs: &[SelInput]) -> Option<(String, u64)>
 
 /// The dialog's rows; true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CamForm, inputs: &[SelInput]) -> bool {
-    let t = Tokens::get();
     let s = &app.session;
     let (cams, followers) = (joints_of(s, &[JointKind::Revolute]), joints_of(s, &[JointKind::Slider, JointKind::Revolute]));
     if cams.is_empty() || followers.len() < 2 && followers.iter().all(|j| cams.iter().any(|c| c.0 == j.0)) {
-        crate::ui_kit::status_line(ui, "needs a joint that turns and one that slides or swings", crate::ui_kit::StatusTone::Dim);
+        render(ui, [Field::hint("cam_missing_joints", solidcraft_ui_text::tr_label("needs a joint that turns and one that slides or swings"))]);
         return false;
     }
     // A profile picked on a part chooses the joint that part turns on, once.
@@ -115,34 +111,38 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CamForm, inputs: &[Se
         }
         f.picked = at.map(|x| x.0);
     }
-    let mut enter = false;
     joint_row(ui, "Cam", "cam_a", &cams, &mut f.a);
     joint_row(ui, "Follower", "cam_b", &followers, &mut f.b);
-    form_row(ui, "Type", |ui| {
-        let labels: Vec<&str> = FOLLOWER_LABELS.iter().map(|l| solidcraft_ui_text::tr_label(l)).collect();
-        combo(ui, "cam_follower", &labels, &mut f.follower);
-    });
+    let labels = FOLLOWER_LABELS.map(solidcraft_ui_text::tr_label);
+    render(ui, [Field::choice("cam_follower", "Type", &mut f.follower, &labels)]);
+
+    let mut fields = Vec::new();
+    let picked_radius_text;
     if FOLLOWERS.get(f.follower) == Some(&"roller") {
-        form_row(ui, "Radius", |ui| match (pick(inputs, ROLLER), picked_radius(s, inputs, ROLLER)) {
+        match (pick(inputs, ROLLER), picked_radius(s, inputs, ROLLER)) {
             (_, Some(r)) => {
-                ui.label(format!("{} mm  ({})", trim(r), solidcraft_ui_text::tr_label("picked")));
+                picked_radius_text = format!("{} mm  ({})", trim(r), solidcraft_ui_text::tr_label("picked"));
+                fields.push(Field::value("cam_radius", "Radius", &picked_radius_text));
             }
             (Some(_), None) => {
-                ui.label(RichText::new(solidcraft_ui_text::tr_label("not a round face")).color(t.warning));
+                fields.push(Field::value("cam_radius_error", "Radius", solidcraft_ui_text::tr_label("not a round face")));
             }
-            (None, None) => enter |= field(ui, &mut f.radius),
-        });
-    }
-    crate::ui_kit::options(ui, "cam_options", &mut [("Other side", &mut f.flip)]);
-    form_row(ui, "Animate", |ui| {
-        let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
-        let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal)
-            .backing_on_hover_text(solidcraft_ui_text::tr_label("Play the joint's motion in the view"));
-        crate::scenario::publish_handle("dialog:Animate", r.rect.center());
-        if r.clicked() {
-            f.animate = !f.animate;
+            (None, None) => fields.push(Field::expr("cam_radius", "Radius", &mut f.radius, "")),
         }
-    });
+    }
+    fields.push(Field::toggle("cam_options", "Other side", &mut f.flip));
+    let enter = render(ui, fields);
+    let mut toggle_animation = false;
+    let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
+    render(
+        ui,
+        [Field::labeled_action("animate", "Animate", label, true, &mut toggle_animation)
+            .target("dialog:Animate")
+            .with_help(solidcraft_ui_text::tr_label("Play the joint's motion in the view"))],
+    );
+    if toggle_animation {
+        f.animate = !f.animate;
+    }
     if f.animate {
         let now = ui.input(|i| i.time);
         // 72 steps over 6 s: each one a preview.

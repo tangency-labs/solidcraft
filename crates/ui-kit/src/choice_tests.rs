@@ -5,6 +5,19 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn form_checkbox_hit_target_fits_an_overwide_scroll_body() {
+    frame(&context(), vec![], |ui| {
+        ui.set_width(502.0);
+        let mut visible = ui.available_rect_before_wrap();
+        visible.set_width(305.0);
+        ui.set_clip_rect(visible);
+        let response = form_checkbox_with_help(ui, "Flip vertical", false, None);
+        assert!(visible.contains_rect(response.rect), "{visible:?} excludes {:?}", response.rect);
+        assert!((response.rect.width() - 305.0).abs() < 0.1);
+    });
+}
+
+#[test]
 fn swatch_picker_filters_titles_and_selects_original_option_indices() {
     let ctx = context();
     let texture = ctx.load_texture("synthetic", egui::ColorImage::filled([2, 2], egui::Color32::from_rgb(137, 61, 23)), Default::default());

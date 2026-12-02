@@ -1,9 +1,9 @@
 //! Edit dialog for captured occurrence positions and joints (`FeatureKind::CapturePosition`).
+use crate::tool_form::{Field, render};
 use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
     selection::SelInput,
-    ui_kit::{self, choice_row, expr_row},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::{CapturedJoint, CapturedOccurrenceMove, Document, Mat, MoveSpace, expr::Kind as ValueKind, joints::JointKind};
@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 /// Editable draft for one [`CapturedOccurrenceMove`] inside a `CapturePosition` timeline feature.
 #[derive(Clone, Debug)]
 pub struct CaptureMoveDraft {
+    card: String,
     pub occurrence: u64,
     pub label: String,
     /// `0` = Local, `1` = World.
@@ -35,10 +36,10 @@ pub struct CaptureMoveDraft {
 /// Editable draft for one [`CapturedJoint`] inside a `CapturePosition` timeline feature.
 #[derive(Clone, Debug)]
 pub struct CaptureJointDraft {
+    card: String,
     pub joint: u64,
     pub name: String,
     pub kind: JointKind,
-    pub label: String,
     pub is_angle: Vec<bool>,
     pub dof_labels: Vec<&'static str>,
     pub dofs: Vec<String>,
@@ -52,8 +53,6 @@ pub struct CaptureJointDraft {
 pub struct CapturePosition {
     pub moves: Vec<CaptureMoveDraft>,
     pub joints: Vec<CaptureJointDraft>,
-    pub selected_move: usize,
-    pub selected_joint: usize,
 }
 
 fn dof_label(name: &str) -> &'static str {
@@ -73,6 +72,14 @@ fn dof_label(name: &str) -> &'static str {
     }
 }
 
+/// A capture may contain successive moves of the same occurrence. Only repeated references
+/// need an occurrence number within their own identity, irrespective of other moves' positions.
+fn capture_card(base: String, seen: &mut BTreeMap<String, usize>) -> String {
+    let count = seen.entry(base.clone()).or_default();
+    *count += 1;
+    if *count == 1 { base } else { format!("{base}#{}", *count) }
+}
+
 /// Build the edit dialog state for a `CapturePosition` feature, or `None` if nothing is editable.
 pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[CapturedJoint]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let base_names: Vec<String> = moves
@@ -84,6 +91,7 @@ pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[C
         *name_counts.entry(name.as_str()).or_insert(0) += 1;
     }
     let mut name_seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut seen = BTreeMap::new();
     let mut move_drafts = Vec::with_capacity(moves.len());
     for (m, base_name) in moves.iter().zip(&base_names) {
         let label = if name_counts.get(base_name.as_str()).copied().unwrap_or(1) > 1 {
@@ -105,7 +113,12 @@ pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[C
             };
             (has_origin, ox, oy, oz, m.rotate_axis, m.angle.as_ref().map(|a| shown_expr(a, ValueKind::Angle)), None)
         };
+        let base = match &m.path {
+            Some(path) => format!("occurrence:{}:{path:?}", m.occurrence),
+            None => format!("occurrence:{}", m.occurrence),
+        };
         move_drafts.push(CaptureMoveDraft {
+            card: capture_card(base, &mut seen),
             occurrence: m.occurrence,
             label,
             space: usize::from(m.space == MoveSpace::World),
@@ -149,7 +162,7 @@ pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[C
             joint: cj.joint,
             name: dj.name.clone(),
             kind: dj.kind,
-            label: crate::dialogs_assembly::joint_choice(&dj.name, dj.kind),
+            card: capture_card(format!("joint:{}", cj.joint), &mut seen),
             is_angle,
             dof_labels,
             initial_dofs: dofs.clone(),
@@ -162,81 +175,70 @@ pub fn for_feature(doc: &Document, moves: &[CapturedOccurrenceMove], joints: &[C
     if move_drafts.is_empty() && joint_drafts.is_empty() {
         return None;
     }
-    Some((
-        Kind::CapturePosition(CapturePosition { moves: move_drafts, joints: joint_drafts, selected_move: 0, selected_joint: 0 }),
-        Vec::new(),
-        Map::new(),
-    ))
+    Some((Kind::CapturePosition(CapturePosition { moves: move_drafts, joints: joint_drafts }), Vec::new(), Map::new()))
 }
 
 /// Render the `CapturePosition` dialog form rows using `ui_kit`.
 pub fn rows(_app: &SolveApp, ui: &mut egui::Ui, c: &mut CapturePosition) -> bool {
     let mut enter = false;
-    let mut has_move_angle = false;
-    if !c.moves.is_empty() {
-        let comp_label = tr!("render.pick_component");
-        if c.moves.len() > 1 {
-            c.selected_move = c.selected_move.min(c.moves.len().saturating_sub(1));
-            let labels: Vec<&str> = c.moves.iter().map(|m| m.label.as_str()).collect();
-            choice_row(ui, comp_label, "capture_move_occ", &mut c.selected_move, &labels);
-        } else if let Some(m) = c.moves.first() {
-            ui_kit::value_row(ui, comp_label, &m.label);
-        }
-        if let Some(m) = c.moves.get_mut(c.selected_move) {
-            choice_row(
-                ui,
-                tr!("ui.capture_position.space"),
+    let has_move_angle = c.moves.iter().any(|m| m.angle.is_some() && m.rotation.is_none());
+    for (index, m) in c.moves.iter_mut().enumerate() {
+        let rotate_axis;
+        let mut fields = vec![
+            Field::choice(
                 "capture_move_space",
+                tr!("ui.capture_position.space"),
                 &mut m.space,
                 &["ui.capture_position.local", "ui.capture_position.world"],
-            );
-            enter |= expr_row(ui, tr!("ui.x_distance"), &mut m.x);
-            enter |= expr_row(ui, tr!("ui.y_distance"), &mut m.y);
-            enter |= expr_row(ui, tr_by_id("Z Distance"), &mut m.z);
-            if m.rotation.is_some() {
-                ui_kit::text(ui, tr!("ui.capture_position.rotation_preserved"), ui_kit::Text::Hint("capture_rot"));
-            } else {
-                if let Some(angle) = &mut m.angle {
-                    has_move_angle = true;
-                    enter |= expr_row(ui, tr!("ui.angle"), angle);
-                }
-                if m.has_origin {
-                    ui_kit::section(ui, "capture_origin", tr!("ui.origin"), false, |ui| {
-                        enter |= expr_row(ui, tr!("ui.capture_position.origin_x"), &mut m.ox);
-                        enter |= expr_row(ui, tr!("ui.capture_position.origin_y"), &mut m.oy);
-                        enter |= expr_row(ui, tr!("ui.capture_position.origin_z"), &mut m.oz);
-                    });
-                }
-                if let Some([ax, ay, az]) = m.rotate_axis {
-                    ui_kit::value_row(ui, tr!("ui.axis"), &format!("{ax:.4}, {ay:.4}, {az:.4}"));
-                }
+            ),
+            Field::expr("m_x", tr!("ui.x_distance"), &mut m.x, ""),
+            Field::expr("m_y", tr!("ui.y_distance"), &mut m.y, ""),
+            Field::expr("m_z", tr_by_id("Z Distance"), &mut m.z, ""),
+        ];
+        if m.rotation.is_some() {
+            fields.push(Field::hint("capture_rot", tr!("ui.capture_position.rotation_preserved")));
+        } else {
+            if let Some(angle) = &mut m.angle {
+                fields.push(Field::expr("angle", tr!("ui.angle"), angle, ""));
+            }
+            if m.has_origin {
+                fields.push(Field::section(
+                    "capture_origin",
+                    tr!("ui.origin"),
+                    false,
+                    vec![
+                        Field::expr("m_ox", tr!("ui.capture_position.origin_x"), &mut m.ox, ""),
+                        Field::expr("m_oy", tr!("ui.capture_position.origin_y"), &mut m.oy, ""),
+                        Field::expr("m_oz", tr!("ui.capture_position.origin_z"), &mut m.oz, ""),
+                    ],
+                ));
+            }
+            if let Some([ax, ay, az]) = m.rotate_axis {
+                rotate_axis = format!("{ax:.4}, {ay:.4}, {az:.4}");
+                fields.push(Field::value("axis", tr!("ui.axis"), &rotate_axis));
             }
         }
+        let mut hovered = false;
+        enter |= render(ui, [Field::reference_card(&m.card, &m.label, "component", index == 0, &mut hovered, fields)]);
     }
-    if !c.joints.is_empty() {
-        let default_open = c.moves.is_empty();
-        ui_kit::section(ui, "capture_joints", tr!("ui.joints"), default_open, |ui| {
-            let joint_label = tr!("cmd.joint_create");
-            if c.joints.len() > 1 {
-                c.selected_joint = c.selected_joint.min(c.joints.len().saturating_sub(1));
-                let labels: Vec<String> = c.joints.iter().map(|j| crate::dialogs_assembly::joint_choice(&j.name, j.kind)).collect();
-                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                choice_row(ui, joint_label, "capture_joint_sel", &mut c.selected_joint, &refs);
-            } else if let Some(j) = c.joints.first() {
-                ui_kit::value_row(ui, joint_label, &crate::dialogs_assembly::joint_choice(&j.name, j.kind));
-            }
-            if let Some(j) = c.joints.get_mut(c.selected_joint) {
-                for (i, val) in j.dofs.iter_mut().enumerate() {
+    if !c.joints.is_empty() && crate::tool_form::expanded(ui, "capture_joints", tr!("ui.joints"), c.moves.is_empty()) {
+        for (index, j) in c.joints.iter_mut().enumerate() {
+            let ids: Vec<_> = (0..j.dofs.len()).map(|i| format!("dof:{i}")).collect();
+            let fields = j
+                .dofs
+                .iter_mut()
+                .zip(&ids)
+                .enumerate()
+                .map(|(i, (value, id))| {
                     let key = j.dof_labels.get(i).copied().unwrap_or("Value");
-                    let label = tr_by_id(key);
-                    if key == "ui.angle" && has_move_angle {
-                        enter |= ui_kit::expr_row_as(ui, label, "joint:Angle", val);
-                    } else {
-                        enter |= expr_row(ui, label, val);
-                    }
-                }
-            }
-        });
+                    let field = Field::expr(id, tr_by_id(key), value, "");
+                    if has_move_angle && key == "ui.angle" { field.target("dialog:joint:Angle") } else { field }
+                })
+                .collect();
+            let title = crate::dialogs_assembly::joint_choice(&j.name, j.kind);
+            let mut hovered = false;
+            enter |= render(ui, [Field::reference_card(&j.card, &title, "joint", index == 0, &mut hovered, fields)]);
+        }
     }
     enter
 }
@@ -575,6 +577,27 @@ mod tests {
         assert!(crate::scenario::handle_at("dialog:Y Distance").is_some());
         assert!(crate::scenario::handle_at("dialog:Z Distance").is_some());
         assert!(crate::scenario::handle_at("dialog:Angle").is_some());
+        let Kind::CapturePosition(c) = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+        let [(first_id, first_label), (second_id, second_label)]: [(String, String); 2] =
+            c.moves.iter().map(|m| (m.card.clone(), m.label.clone())).collect::<Vec<_>>().try_into().unwrap();
+        h.call("ui.resize", json!({"width":1600,"height":1200}));
+        h.step(&json!({"click":{"handle":format!("dialog:card_header:{second_label}")}})).unwrap();
+        h.frames(2);
+        for (id, value) in [(&first_id, "11 mm"), (&second_id, "22 mm")] {
+            h.step(&json!({"click":{"handle":format!("dialog:reference:{id}/m_x")}})).unwrap();
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":value})).unwrap();
+        }
+        let Kind::CapturePosition(c) = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+        assert_eq!((c.moves[0].x.as_str(), c.moves[1].x.as_str()), ("11 mm", "22 mm"));
+        if let Some(path) = std::env::var_os("SOLIDCRAFT_CAPTURE_POSITION_CARDS_EVIDENCE") {
+            crate::test_support::capture_tool_panel_with_card(&mut h.app, path, Some(&second_label));
+            h.frames(2);
+        }
+        h.step(&json!({"click":{"handle":format!("dialog:card_header:{first_label}")}})).unwrap();
+        h.frames(1);
+        assert!(crate::scenario::handle_at(&format!("dialog:reference:{first_id}/m_x")).is_none());
+        assert!(crate::scenario::handle_at(&format!("dialog:reference:{second_id}/m_x")).is_some());
     }
 
     #[test]
@@ -721,10 +744,9 @@ mod tests {
         h.app.edit_feature(cp_id);
         h.frames(3);
         assert!(crate::scenario::handle_at("dialog:X Distance").is_some());
-        // Switch Component combo to Free:1 (which has Angle + Origin).
-        h.step(&json!({"click": {"handle": "dialog:Component"}})).unwrap();
-        h.frames(2);
-        h.step(&json!({"click": {"handle": "dialog:Component:Free:1"}})).unwrap();
+        h.call("ui.resize", json!({"width":1600,"height":3200}));
+        h.step(&json!({"click":{"handle":"dialog:card_header:Child:1"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:card_header:Free:1"}})).unwrap();
         h.frames(2);
         // Open Origin and Joints sections; verify disambiguated Angle vs joint:Angle handles and Cylindrical Distance handle.
         h.step(&json!({"click": {"handle": "dialog:section:Origin"}})).unwrap();
@@ -750,9 +772,8 @@ mod tests {
         h.step(&json!({"text": "ang_inline = 60 deg"})).unwrap();
 
         // Test error banner on invalid expression, then fix with autocomplete Tab on Child:1 X Distance.
-        h.step(&json!({"click": {"handle": "dialog:Component"}})).unwrap();
-        h.frames(2);
-        h.step(&json!({"click": {"handle": "dialog:Component:Child:1"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:card_header:Free:1"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:card_header:Child:1"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click": {"handle": "dialog:Space"}})).unwrap();
         h.frames(2);
@@ -807,11 +828,10 @@ mod tests {
         let ja_loc = solidcraft_ui_text::Locale::for_language("ja");
         let origin_section_ja = format!("dialog:section:{}", ja_loc.text("ui.origin"));
         let joints_section_ja = format!("dialog:section:{}", ja_loc.text("ui.joints"));
-        let comp_ja = format!("dialog:{}", ja_loc.text("render.pick_component"));
-        h.step(&json!({"click": {"handle": comp_ja}})).unwrap();
-        h.frames(2);
-        h.step(&json!({"click": {"handle": format!("dialog:{}:Free:1", ja_loc.text("render.pick_component"))}})).unwrap();
-        h.frames(2);
+        if crate::scenario::handle_at("dialog:Angle").is_none() {
+            h.step(&json!({"click":{"handle":"dialog:card_header:Free:1"}})).unwrap();
+            h.frames(2);
+        }
         if crate::scenario::handle_at(&format!("dialog:{}", ja_loc.text("ui.capture_position.origin_x"))).is_none()
             && crate::scenario::handle_at(&origin_section_ja).is_some()
         {
@@ -830,7 +850,6 @@ mod tests {
             "ui.origin",
             "ui.axis",
             "ui.joints",
-            "cmd.joint_create",
             "ui.angle",
             "ui.distance",
         ] {
@@ -847,6 +866,7 @@ mod tests {
     #[test]
     fn non_english_angle_ball_dof_and_joint_choice_labels() {
         let (mut h, o1, o2) = two_part_harness();
+        h.call("ui.resize", json!({"width":1600,"height":3200}));
         h.app.home.open = false;
         h.app.run("occurrence.ground", json!({"occurrence": o1, "grounded": true})).unwrap();
         h.app.run("occurrence.move", json!({"occurrence": o2, "translate": [20, 0, 0]})).unwrap();
@@ -865,7 +885,6 @@ mod tests {
             h.app.preferences.language = lang.into();
             h.frames(1);
             let loc = solidcraft_ui_text::Locale::for_language(lang);
-            let joints_label = loc.text("cmd.joint_create");
             let ang_choice = format!("AngJ ({})", loc.label("Angle"));
             let ball_choice = format!("BallJ ({})", loc.label("Ball"));
 
@@ -883,11 +902,10 @@ mod tests {
                 loc.text("navbar.spin")
             );
 
-            // Switch joint combo to BallJ and check pitch & localized Ball choice.
-            h.step(&json!({"click": {"handle": format!("dialog:{joints_label}")}})).unwrap();
-            h.frames(2);
-            h.step(&json!({"click": {"handle": format!("dialog:{joints_label}:{ball_choice}")}})).unwrap();
-            h.frames(2);
+            if !texts_ang.iter().any(|text| text == loc.text("ui.view_angles_pitch")) {
+                h.step(&json!({"click":{"handle":format!("dialog:card_header:{ball_choice}")}})).unwrap();
+                h.frames(2);
+            }
             let output_ball = egui::FullOutput { shapes: h.shapes.clone(), ..Default::default() };
             let texts_ball: Vec<String> = crate::test_support::text_shapes(&output_ball).map(|t| t.galley.text().to_string()).collect();
 

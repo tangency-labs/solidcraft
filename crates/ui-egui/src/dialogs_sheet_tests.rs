@@ -1255,6 +1255,117 @@ fn edge_flanges_can_have_an_angle_and_a_height_of_their_own() {
     }
 }
 
+#[test]
+fn unnamed_flange_edge_keeps_its_draft_across_another_hit_on_its_topology() {
+    // A reference without a sheet source name still has a topology edge in the evaluated body.
+    let app = SolveApp::new(Default::default(), Default::default());
+    let mut references = FlangeReferences::default();
+    let first = Vec3::new(1.0, 0.0, 0.0);
+    let next = Vec3::new(8.0, 0.0, 0.0);
+    let pick = |body: &str, index, point| Sel::Edge { body: body.into(), index, point };
+    let mut own = vec![(first, "65 deg".into(), "18 mm".into())];
+    let mut segments = vec![(first, Vec::new())];
+    add_segment(&mut segments[0].1);
+    references.refresh(&app, &[pick("Sheet", 7, first)], &mut own, &mut segments);
+    let original = references.keys[0].clone();
+    references.refresh(&app, &[pick("Other", 7, Vec3::ZERO), pick("Sheet", 7, next)], &mut own, &mut segments);
+    assert_eq!(references.keys[1], original);
+    assert_ne!(references.keys[0], original);
+    assert_eq!(own[0], (next, "65 deg".into(), "18 mm".into()));
+    assert_eq!(segments[0].0, next);
+    assert_eq!(segments[0].1.len(), 1);
+}
+
+/// Each edge owns both its override fields and split action. Reordering the picks or
+/// selecting a different point on the same rim preserves the edge's authored height.
+#[test]
+fn edge_reference_cards_keep_overrides_with_their_rims_and_corner_actions_in_one_row() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Flange blank"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sheet.flange", json!({"sketch":"Flange blank","name":"Sheet blank"})).unwrap();
+    let result = h
+        .app
+        .run(
+            "sheet.flange",
+            json!({
+                "edges":[{"point":[50,0,0],"height":"22 mm"},[100,30,0],[50,60,0]],"height":"20 mm","name":"Tray flanges"
+            }),
+        )
+        .unwrap();
+    let feature = result["feature"].as_u64().unwrap();
+    let state = h.app.session.model.state();
+    let sheet = state.surface_sheets.iter().find(|s| (0..s.sheet.joints.len()).any(|j| s.bend_feature(j) == Some(feature))).unwrap();
+    let (a, b) = {
+        let pairs = sheet.corner_join_sources(state.body(&sheet.body).unwrap());
+        (pairs[0].clone(), pairs[1].clone())
+    };
+    h.app.edit_feature(feature);
+    let dialog = h.app.dialog.as_mut().unwrap();
+    let Kind::Sheet(Sm::Flange { corners, .. }) = &mut dialog.kind else { panic!("expected edge flange") };
+    *corners = vec![
+        FlangeCorner { sources: a, kind: 0, overlap: String::new(), gap: "0.35 mm".into() },
+        FlangeCorner { sources: b, kind: 1, overlap: "0.8 mm".into(), gap: "0.5 mm".into() },
+    ];
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":2200}));
+    h.frames(5);
+    let split = crate::scenario::rect_of("dialog:action:split").expect("the edge with its own height is open");
+    let header = crate::scenario::rects("dialog:card_header:").into_iter().map(|(_, r)| r).collect::<Vec<_>>();
+    assert_eq!(header.len(), 5, "three selected edges and their two corner references");
+    assert!(header[0].bottom() < split.center().y && split.center().y < header[1].top(), "split belongs to the first edge");
+    let swap = crate::scenario::rect_of("dialog:corner_swap").unwrap();
+    let chooser = crate::scenario::rect_of("dialog:segments:ui.surface_corner_type").unwrap();
+    assert!(
+        swap.right() <= chooser.left() && (swap.center().y - chooser.center().y).abs() <= 1.0,
+        "direction precedes the corner type in the same row: {swap:?} {chooser:?}"
+    );
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_FLANGE_PANEL_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+    }
+    let other_pick = edge_sel(&h.app.session, Vec3::new(25., 0., 0.)).unwrap();
+    let next = h.app.dialog.as_mut().unwrap();
+    next.inputs[0].items.remove(0);
+    next.inputs[0].items.push(other_pick);
+    h.frames(5);
+    let d = h.app.dialog.as_ref().unwrap();
+    let cmd = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    let edges = cmd[0].1["params"]["edges"].as_array().unwrap();
+    assert_eq!(edges[2]["height"], "22 mm", "a different pick point on the same rim retains its override");
+    assert_eq!(edges[2]["point"], json!([25., 0., 0.]));
+    assert!(edges[0].is_array() && edges[1].is_array(), "the other two references retain the common height");
+    let source = edge_point_list(&d.inputs)[2];
+    let d = h.app.dialog.as_mut().unwrap();
+    // Split the same edge with the override, giving each half its own bend.
+    let Kind::Sheet(Sm::Flange { segments, .. }) = &mut d.kind else { panic!("expected edge flange") };
+    let slot = segments_slot(segments, source);
+    let list = &mut segments[slot].1;
+    add_segment(list);
+    add_segment(list);
+    list[0].angle = "55 deg".into();
+    list[0].height = "16 mm".into();
+    list[1].angle = "80 deg".into();
+    list[1].height = "22 mm".into();
+    h.frames(5);
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_FLANGE_SEGMENTS_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+    }
+    h.frames(2);
+    for segment in ["Segment 1", "Segment 2"] {
+        let rect = |name: String| crate::scenario::rect_of(&name).unwrap_or_else(|| panic!("missing {name}"));
+        let heading = rect(format!("dialog:heading:{segment}"));
+        let delete = rect(format!("dialog:button:{segment}:Delete"));
+        let from = rect(format!("dialog:widget:{segment} from"));
+        let to = rect(format!("dialog:widget:{segment} to"));
+        let angle = rect(format!("dialog:widget:{segment} angle"));
+        assert_eq!(heading.center().y, delete.center().y);
+        assert!(heading.right() <= delete.left() && heading.bottom() <= from.top());
+        assert_eq!(from.center().y, to.center().y);
+        assert!(from.right() < to.left() && to.bottom() <= angle.top());
+    }
+}
+
 /// The Flange dialog's Further Bends make the command's `then` (#4094): a flap with two bends is
 /// one flange command, one body and one undo step, and a bend with no height is refused.
 #[test]
@@ -2415,6 +2526,7 @@ fn deleting_a_segment_in_the_flange_dialog_keeps_the_partition_whole() {
 #[test]
 fn deleting_the_last_or_only_segment_leaves_the_whole_edge() {
     let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":3200}));
     let id = two_stretch_flange(&mut h);
     let count = h.app.session.doc.features.len();
     // The last stretch: the one before it reaches to the edge's end with its own values.
@@ -2490,6 +2602,7 @@ fn four_stretch_flange(h: &mut crate::scenario::Harness) -> u64 {
 #[test]
 fn deleting_a_segment_with_its_values_intact_keeps_every_other_boundary() {
     let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":3200}));
     let id = four_stretch_flange(&mut h);
     let count = h.app.session.doc.features.len();
     h.app.edit_feature(id);
@@ -2556,7 +2669,15 @@ fn deleting_a_mid_edit_segment_keeps_the_boundaries_it_did_not_touch() {
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
     h.step(&json!({"key": "Delete"})).unwrap();
     h.frames(3);
-    assert_eq!(restored_stretches(&h)[0][1], ("0.1".to_string(), String::new()), "the removed stretch's `to` is empty, as while editing");
+    assert_eq!(
+        restored_stretches(&h)[0][1],
+        ("0.1".to_string(), String::new()),
+        "the edited end should be empty; widget {:?}, editor {:?}, viewport {:?}, focus {:?}",
+        h.widget("Segment 2 to"),
+        crate::scenario::rect_of("dialog:widget:Segment 2 to"),
+        crate::scenario::rect_of("dialog:body:viewport"),
+        h.ctx.memory(|m| m.focused())
+    );
     // Delete that stretch: the gap is bridged from the neighbours.
     h.step(&json!({"click": {"handle": "dialog:button:Segment 2:Delete"}})).unwrap();
     h.frames(3);

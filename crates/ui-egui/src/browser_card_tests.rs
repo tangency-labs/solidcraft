@@ -315,7 +315,7 @@ fn save_mesh_add_all_and_add_visible_bodies_fill_the_bodies_input() {
     h.app.run("browser.visibility", json!({"items":["Two"],"visible":false})).unwrap();
     h.app.start("file.save_mesh");
     h.settle();
-    for (button, expected) in [("Add all bodies", vec!["One", "Two", "Three"]), ("Add visible bodies", vec!["One", "Three"])] {
+    for (button, expected) in [("Select all bodies", vec!["One", "Two", "Three"]), ("Select visible bodies", vec!["One", "Three"])] {
         let handle = crate::scenario::handles("dialog:button:").into_iter().find(|(n, _)| n.ends_with(&format!(":{button}")));
         let (handle, _) = handle.unwrap_or_else(|| panic!("{button} is shown"));
         h.step(&json!({"click":{"handle":handle}})).unwrap();

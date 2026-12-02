@@ -644,6 +644,22 @@ fn weld_symbol_strip_has_iso_a_identification_line_and_arrow() {
     assert!(filled >= 1, "the arrow head is a filled triangle");
 }
 #[test]
+fn weld_type_switching_keeps_independent_dimensions_and_processes() {
+    let mut state = WeldPanelState::default();
+    state.pick_type(WeldType::Plug);
+    state.size.h = "plug_depth".into();
+    state.process = "111".into();
+    state.pick_type(WeldType::Butt);
+    assert_eq!(state.size.h, SizeValues::default().h);
+    state.size.h = "plate_thickness".into();
+    state.pick_type(WeldType::Plug);
+    assert_eq!(state.size.h, "plug_depth");
+    assert_eq!(state.process, "111");
+    state.pick_type(WeldType::Butt);
+    assert_eq!(state.size.h, "plate_thickness");
+}
+
+#[test]
 fn weld_panel_type_defaults_and_filtered_process_tables() {
     crate::i18n::install();
     use sections::look::numbers;

@@ -3567,7 +3567,7 @@ fn drive_preset_refuses_a_rigid_joint() {
     let mut app = two_boxes();
     let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
     app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Glue"})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
     let e = preset(&app.session, &mut k, &json!({"joint": "Glue"})).unwrap_err();
     assert!(e.contains("rigid"), "{e}");
 }
@@ -3607,7 +3607,7 @@ fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
         Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(h.app.session.doc.assembly.joints[*joint].id, rail),
         k => panic!("{k:?}"),
     }
-    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true };
+    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true, drafts: Default::default() };
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("fully constrained"), "{err}");
 
@@ -3666,7 +3666,7 @@ fn drive_reports_all_constrained_and_suppressed_joints() {
     h.app.dialog = None;
     let hinge = h.app.session.doc.assembly.joints[0].id;
     h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true };
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("suppressed"), "{err}");
 
@@ -3802,7 +3802,7 @@ fn components_from_bodies_dialog_select_all_cancel_and_ok() {
     assert_eq!(commands, vec![("component.from_bodies".into(), json!({"bodies":names}))]);
     if let Ok(path) = std::env::var("SOLIDCRAFT_COMPONENTS_DIALOG_EVIDENCE") {
         let ctx = crate::fonts::test_context();
-        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let mut textures = Default::default();
         for frame in 0..6 {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
@@ -5053,4 +5053,24 @@ fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
     assert_eq!(frame_offsets(&m, ["4 mm", "0"], [4.0, 0.0])[0], json!(m[0][0] * 4.0));
     let up = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
+}
+
+#[test]
+fn joint_kind_changes_keep_limits_for_each_type() {
+    let app = two_boxes();
+    let doc = &app.session.doc;
+    let mut form = JointForm::new(false, doc);
+    let rotary = TYPES.iter().position(|name| *name == "revolute").unwrap();
+    let linear = TYPES.iter().position(|name| *name == "slider").unwrap();
+    form.select_kind(rotary);
+    form.fit_limits(doc);
+    form.limits[0] = (true, "25 deg".into(), "64 deg".into());
+    form.select_kind(linear);
+    form.fit_limits(doc);
+    assert_ne!(form.limits[0].1, "25 deg");
+    form.limits[0] = (true, "7 mm".into(), "45 mm".into());
+    form.select_kind(rotary);
+    assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()));
+    form.select_kind(linear);
+    assert_eq!(form.limits[0], (true, "7 mm".into(), "45 mm".into()));
 }

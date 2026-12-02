@@ -1,11 +1,11 @@
 //! Cell Grid (`solid.cell_grid`): the sketch's profiles to fill, the bodies to cut, the cell and
 //! the grid. The command checks the values. A row for an option the command gains later is one
 //! field here, one row in [`rows`] and one key in [`commands`] and [`for_feature`].
+use crate::tool_form::{Field, render};
 use crate::{
     SolveApp,
-    dialogs::{Kind, check, shown_expr},
+    dialogs::{Kind, shown_expr},
     selection::{BODIES, PROFILES, SelInput, SelectionExt as _},
-    ui_kit::{choice_row, expr_row, row},
 };
 use serde_json::{Map, Value, json};
 use solidcore_record::{
@@ -194,108 +194,138 @@ pub fn shown_picks(c: &CellGrid) -> std::ops::Range<usize> {
 }
 
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut CellGrid, _: &[SelInput]) -> bool {
-    // A sketched cell has no snapped cells; the choice moves to whole cells (see `settled`).
-    *c = c.settled();
-    choice_row(ui, tr!(app, "ui.cell_grid.mode"), "cell_grid_mode", &mut c.mode, &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")]);
-    choice_row(
+    render(
         ui,
-        tr!(app, "Shape"),
-        "cell_grid_shape",
-        &mut c.shape,
-        &[
-            tr!(app, "ui.cell_grid.hexagon"),
-            tr!(app, "ui.perforate_square"),
-            tr!(app, "ui.cell_grid.triangle"),
-            tr!(app, "ui.circle"),
-            tr!(app, "ui.polygon"),
-            tr!(app, "ui.cell_grid.sketch"),
-            tr!(app, "ui.cell_grid.voronoi"),
-        ],
+        [Field::choice(
+            "cell_grid_mode",
+            tr!(app, "ui.cell_grid.mode"),
+            &mut c.mode,
+            &[tr!(app, "ui.cell_grid.cut"), tr!(app, "ui.cell_grid.raised")],
+        )],
+    );
+    render(
+        ui,
+        [Field::choice(
+            "cell_grid_shape",
+            tr!(app, "Shape"),
+            &mut c.shape,
+            &[
+                tr!(app, "ui.cell_grid.hexagon"),
+                tr!(app, "ui.perforate_square"),
+                tr!(app, "ui.cell_grid.triangle"),
+                tr!(app, "ui.circle"),
+                tr!(app, "ui.polygon"),
+                tr!(app, "ui.cell_grid.sketch"),
+                tr!(app, "ui.cell_grid.voronoi"),
+            ],
+        )],
     );
     let mut enter = false;
     if SHAPES.get(c.shape) == Some(&"polygon") {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.sides"), &mut c.sides);
+        enter |= render(ui, [Field::expr("c_sides", tr!(app, "ui.cell_grid.sides"), &mut c.sides, "")]);
     }
     if c.on_dots() {
-        choice_row(
+        render(
             ui,
-            tr!(app, "ui.cell_grid.dot_grid"),
-            "cell_grid_dot_grid",
-            &mut c.dot_grid,
-            &[tr!(app, "ui.cell_grid.hexagonal"), tr!(app, "ui.perforate_square")],
+            [Field::choice(
+                "cell_grid_dot_grid",
+                tr!(app, "ui.cell_grid.dot_grid"),
+                &mut c.dot_grid,
+                &[tr!(app, "ui.cell_grid.hexagonal"), tr!(app, "ui.perforate_square")],
+            )],
         );
     }
     if c.is_voronoi() {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.seed"), &mut c.seed);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.irregularity"), &mut c.irregularity);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.corner_radius"), &mut c.corner_radius);
+        enter |= render(ui, [Field::expr("c_seed", tr!(app, "ui.cell_grid.seed"), &mut c.seed, "")]);
+        enter |= render(ui, [Field::expr("c_irregularity", tr!(app, "ui.cell_grid.irregularity"), &mut c.irregularity, "")]);
+        enter |= render(ui, [Field::expr("c_corner_radius", tr!(app, "ui.cell_grid.corner_radius"), &mut c.corner_radius, "")]);
     }
     if c.sketched() {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.pitch_x"), &mut c.pitch_x);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.pitch_y"), &mut c.pitch_y);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.stagger"), &mut c.stagger);
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.cell_angle"), &mut c.cell_angle);
-        row(ui, tr!(app, "ui.cell_grid.flip"), |ui| check(ui, &mut c.flip));
+        enter |= render(ui, [Field::expr("c_pitch_x", tr!(app, "ui.cell_grid.pitch_x"), &mut c.pitch_x, "")]);
+        enter |= render(ui, [Field::expr("c_pitch_y", tr!(app, "ui.cell_grid.pitch_y"), &mut c.pitch_y, "")]);
+        enter |= render(ui, [Field::expr("c_stagger", tr!(app, "ui.cell_grid.stagger"), &mut c.stagger, "")]);
+        enter |= render(ui, [Field::expr("c_cell_angle", tr!(app, "ui.cell_grid.cell_angle"), &mut c.cell_angle, "")]);
+        render(ui, [Field::toggle("c_flip", tr!(app, "ui.cell_grid.flip"), &mut c.flip)]);
     } else {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.size"), &mut c.size);
+        enter |= render(ui, [Field::expr("c_size", tr!(app, "ui.cell_grid.size"), &mut c.size, "")]);
     }
-    enter |= expr_row(ui, tr!(app, "ui.cell_grid.web"), &mut c.web);
-    if c.raised() {
-        c.through_all = false;
-    } else {
-        row(ui, tr!(app, "ui.cell_grid.through_all"), |ui| check(ui, &mut c.through_all));
+    enter |= render(ui, [Field::expr("c_web", tr!(app, "ui.cell_grid.web"), &mut c.web, "")]);
+    if !c.raised() {
+        render(ui, [Field::toggle("c_through_all", tr!(app, "ui.cell_grid.through_all"), &mut c.through_all)]);
     }
-    if !c.through_all {
-        enter |= expr_row(ui, tr!(app, "ui.depth"), &mut c.depth);
+    if c.raised() || !c.through_all {
+        enter |= render(ui, [Field::expr("c_depth", tr!(app, "ui.depth"), &mut c.depth, "")]);
     }
-    choice_row(
+    render(
         ui,
-        tr!(app, "ui.direction"),
-        "cell_grid_direction",
-        &mut c.direction,
-        &[tr!(app, "ui.cell_grid.positive"), tr!(app, "ui.cell_grid.negative"), tr!(app, "ui.symmetric")],
+        [Field::choice(
+            "cell_grid_direction",
+            tr!(app, "ui.direction"),
+            &mut c.direction,
+            &[tr!(app, "ui.cell_grid.positive"), tr!(app, "ui.cell_grid.negative"), tr!(app, "ui.symmetric")],
+        )],
     );
     if c.sketched() {
         // Snap is not offered: whole is 0 and free is 2 in [`CLIPS`], same, whole and free 0, 1
         // and 3 in [`KEEPOUT_CLIPS`].
-        let mut clip = usize::from(c.clip == 2);
-        choice_row(ui, tr!(app, "ui.cell_grid.clip"), "cell_grid_clip", &mut clip, &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")]);
-        c.clip = if clip == 1 { 2 } else { 0 };
-        let mut keepout = match c.keepout_clip {
+        let previous_clip = usize::from(c.clip == 2);
+        let mut clip = previous_clip;
+        render(
+            ui,
+            [Field::choice(
+                "cell_grid_clip",
+                tr!(app, "ui.cell_grid.clip"),
+                &mut clip,
+                &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")],
+            )],
+        );
+        if clip != previous_clip {
+            c.clip = if clip == 1 { 2 } else { 0 };
+        }
+        let previous_keepout = match c.settled().keepout_clip {
             3 => 2,
             n => n.min(1),
         };
-        choice_row(
+        let mut keepout = previous_keepout;
+        render(
             ui,
-            tr!(app, "ui.cell_grid.keepout_clip"),
-            "cell_grid_keepout_clip",
-            &mut keepout,
-            &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")],
+            [Field::choice(
+                "cell_grid_keepout_clip",
+                tr!(app, "ui.cell_grid.keepout_clip"),
+                &mut keepout,
+                &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.cell_grid.free")],
+            )],
         );
-        c.keepout_clip = if keepout == 2 { 3 } else { keepout };
+        if keepout != previous_keepout {
+            c.keepout_clip = if keepout == 2 { 3 } else { keepout };
+        }
     } else {
-        choice_row(
+        render(
             ui,
-            tr!(app, "ui.cell_grid.clip"),
-            "cell_grid_clip",
-            &mut c.clip,
-            &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+            [Field::choice(
+                "cell_grid_clip",
+                tr!(app, "ui.cell_grid.clip"),
+                &mut c.clip,
+                &[tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+            )],
         );
-        choice_row(
+        render(
             ui,
-            tr!(app, "ui.cell_grid.keepout_clip"),
-            "cell_grid_keepout_clip",
-            &mut c.keepout_clip,
-            &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+            [Field::choice(
+                "cell_grid_keepout_clip",
+                tr!(app, "ui.cell_grid.keepout_clip"),
+                &mut c.keepout_clip,
+                &[tr!(app, "ui.cell_grid.same_as_clip"), tr!(app, "ui.cell_grid.whole"), tr!(app, "ui.snap"), tr!(app, "ui.cell_grid.free")],
+            )],
         );
     }
     if c.takes_snap_inset() {
-        enter |= expr_row(ui, tr!(app, "ui.cell_grid.snap_inset"), &mut c.snap_inset);
+        enter |= render(ui, [Field::expr("c_snap_inset", tr!(app, "ui.cell_grid.snap_inset"), &mut c.snap_inset, "")]);
     }
-    if c.takes_margin() {
-        enter |= expr_row(ui, tr!(app, "Margin"), &mut c.margin);
+    if c.settled().takes_margin() {
+        enter |= render(ui, [Field::expr("c_margin", tr!(app, "Margin"), &mut c.margin, "")]);
     }
-    enter |= expr_row(ui, tr!(app, "ui.angle"), &mut c.angle);
+    enter |= render(ui, [Field::expr("c_angle", tr!(app, "ui.angle"), &mut c.angle, "")]);
     enter
 }
 

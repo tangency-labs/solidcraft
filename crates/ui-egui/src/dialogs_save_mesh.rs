@@ -16,19 +16,20 @@
 //! over a program the user added removes it.
 
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::choice_row;
+#[cfg(test)]
+use crate::tool_form::fitted;
+use crate::tool_form::{Accessory, CatalogItem, Field, register_image, render};
 use std::collections::{BTreeMap, HashMap};
 
-use egui::{Color32, Sense, vec2};
+#[cfg(test)]
+use egui::Color32;
 use serde_json::{Value, json};
 use solidcraft_engine::slicers::{self, Slicer};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, form_row};
+use crate::dialogs::Kind;
 use crate::selection::{BODIES, PLANAR_FACES, SelInput};
 use solidcraft_engine::Sel;
-use solidcraft_theme::Tokens;
 
 /// The formats, as shown and as `file.save_mesh` names them.
 /// (label, `format` parameter, file extension).
@@ -41,7 +42,6 @@ const EASYPRINT: &str = "easyprint";
 /// How closely the mesh follows curved faces (#4747): the label and `file.save_mesh`'s `quality`.
 const QUALITIES: [(&str, &str); 3] = [("Standard", "standard"), ("Fine", "fine"), ("Finest", "finest")];
 /// Edge of a slicer's icon in the list.
-const ICON: f32 = 16.0;
 /// Most programs the user can keep in the list.
 const MAX_CUSTOM: usize = 24;
 
@@ -338,35 +338,6 @@ fn decode(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([SIDE as usize, SIDE as usize], small.as_raw()))
 }
 
-/// `text` on one line, ending in … when it is wider than `width`.
-fn fitted(ui: &egui::Ui, text: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), egui::FontId::proportional(Tokens::get().font_button), color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
-    ui.painter().layout_job(job)
-}
-
-/// An icon, or the first letter of the name on a tile when there is none.
-fn paint_icon(ui: &egui::Ui, rect: egui::Rect, tex: Option<egui::TextureId>, name: &str) {
-    match tex {
-        Some(id) => {
-            ui.painter().image(id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-        }
-        None => {
-            let t = Tokens::get();
-            ui.painter().rect_filled(rect, t.radius_sm.saturating_sub(1), t.chip);
-            let letter = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-            crate::ui_kit::paint_anchored(
-                ui.painter(),
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                letter,
-                egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-                t.text,
-            );
-        }
-    }
-}
-
 /// Every body of the design, in model order; with `visible`, only the bodies the viewport shows.
 pub(crate) fn body_picks(app: &SolveApp, visible: bool) -> Vec<Sel> {
     let st = crate::open_meshing::session_world(&app.session);
@@ -454,7 +425,13 @@ fn send_format_row(app: &SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
     let labels: Vec<&str> = offered.iter().map(|f| f.0).collect();
     let mut i = offered.iter().position(|f| f.1 == k.send_format).unwrap_or(0);
     let policy = policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries());
-    crate::policy::row_below(ui, policy.is_some(), |ui| choice_row(ui, "Format", "sm_format", &mut i, &labels));
+    render(
+        ui,
+        [Field::accessory(
+            "format_policy",
+            Accessory::Managed { locked: policy.is_some(), children: vec![Field::choice("sm_format", "Format", &mut i, &labels)] },
+        )],
+    );
     if let Some(f) = policy.or_else(|| offered.get(i).map(|f| f.1)) {
         k.send_format = f.to_string();
     }
@@ -493,22 +470,43 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
         sync_print_face(app, k, inputs);
     }
     // One row each: the two side by side do not fit the dialog's width.
-    for (label, visible) in [("Add all bodies", false), ("Add visible bodies", true)] {
-        form_row(ui, "", |ui| {
-            if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label(label), crate::ui_kit::Button::Small).clicked()
-                && let Some(input) = inputs.first_mut()
-            {
-                input.items = body_picks(app, visible);
-            }
-        });
+    let (mut all, mut visible) = (false, false);
+    render(
+        ui,
+        [
+            Field::action("all_bodies", "ui.save_mesh.select_all_bodies", true, &mut all),
+            Field::action("visible_bodies", "ui.save_mesh.select_visible_bodies", true, &mut visible),
+        ],
+    );
+    if (all || visible)
+        && let Some(input) = inputs.first_mut()
+    {
+        input.items = body_picks(app, visible);
     }
     if !k.open {
         // An organization's MeshExportFormat and MeshExportQuality policies set these.
         // Greyed out and noted; a pick in a locked row changes nothing.
         let (format_locked, quality_locked) = (app.policy.locks("save_mesh_format"), app.policy.locks("save_mesh_quality"));
         let (mut format, mut quality) = (k.format, k.quality);
-        crate::policy::row_below(ui, format_locked, |ui| choice_row(ui, "Format", "sm_format", &mut format, &FORMATS.map(|f| f.0)));
-        crate::policy::row_below(ui, quality_locked, |ui| choice_row(ui, "Quality", "sm_quality", &mut quality, &QUALITIES.map(|q| q.0)));
+        render(
+            ui,
+            [
+                Field::accessory(
+                    "format_policy",
+                    Accessory::Managed {
+                        locked: format_locked,
+                        children: vec![Field::choice("sm_format", "Format", &mut format, &FORMATS.map(|f| f.0))],
+                    },
+                ),
+                Field::accessory(
+                    "quality_policy",
+                    Accessory::Managed {
+                        locked: quality_locked,
+                        children: vec![Field::choice("sm_quality", "Quality", &mut quality, &QUALITIES.map(|q| q.0))],
+                    },
+                ),
+            ],
+        );
         if !format_locked {
             k.format = format;
         }
@@ -548,21 +546,16 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
     // The note goes under the whole row, as Format's and Quality's do: beside it, the panel has no
     // room left for the combo.
     let locked = app.policy.locks("send_slicer");
-    crate::policy::row_below(ui, locked, |ui| {
-        form_row(ui, "Slicer", |ui| {
-            if let Some(path) = app.slicer_menu.picked.take() {
-                match add_custom(app, &path) {
-                    Ok(()) => {
-                        k.slicer = path;
-                        preselect(app, k);
-                    }
-                    Err(e) => app.set_status(e, true),
-                }
+    if let Some(path) = app.slicer_menu.picked.take() {
+        match add_custom(app, &path) {
+            Ok(()) => {
+                k.slicer = path;
+                preselect(app, k);
             }
-            let choosing = app.file_picker_busy();
-            ui.add_enabled_ui(!choosing, |ui| slicer_combo(app, ui, k));
-        })
-    });
+            Err(e) => app.set_status(e, true),
+        }
+    }
+    slicer_combo(app, ui, k, locked);
     if k.slicer != EASYPRINT {
         send_format_row(app, ui, k);
     }
@@ -576,123 +569,94 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, inputs: &mu
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send
 /// replaces the file or adds a version.
 fn copy_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
-    form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, tr!("ui.send_copy_keep"), &mut k.copy));
+    render(ui, [Field::toggle("copy", tr!("ui.send_copy_keep"), &mut k.copy)]);
     if !k.copy {
         return;
     }
     if let Some(folder) = app.slicer_menu.picked_folder.take() {
         k.copy_folder = folder;
     }
-    form_row(ui, tr!("ui.send_copy_folder"), |ui| {
-        let busy = app.file_picker_busy();
-        if crate::ui_kit::button(ui, tr!("ui.send_copy_choose"), crate::ui_kit::Button::Small).clicked() && !busy {
-            app.pick_folder(&k.copy_folder, |app, path| app.slicer_menu.picked_folder = path);
-        }
-        ui.add(egui::Label::new(k.copy_folder.as_str()).truncate());
-    });
-    form_row(ui, "", |ui| crate::ui_kit::checkbox(ui, tr!("ui.send_copy_replace"), &mut k.copy_overwrite));
+    let mut choose = false;
+    render(
+        ui,
+        [
+            Field::value("folder", tr!("ui.send_copy_folder"), &k.copy_folder).with_help(&k.copy_folder),
+            Field::action("choose_folder", tr!("ui.send_copy_choose"), !app.file_picker_busy(), &mut choose),
+            Field::toggle("replace", tr!("ui.send_copy_replace"), &mut k.copy_overwrite),
+        ],
+    );
+    if choose {
+        app.pick_folder(&k.copy_folder, |app, path| app.slicer_menu.picked_folder = path);
+    }
 }
 
-fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh) {
+fn slicer_combo(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut SaveMesh, locked: bool) {
+    const CUSTOM: &str = "action:choose_custom_slicer";
     let entries = app.slicer_menu.entries();
-    let ctx = ui.ctx().clone();
-    let current = entries.iter().find(|e| e.key == k.slicer);
-    let pad = "\u{2003}\u{2003}";
-    let easyprint = crate::easyprint_ui::available(app);
-    let easyprint_label = tr!("ui.easyprint_row");
-    let text = match current {
-        Some(e) => format!("{pad}{}", e.slicer.name),
-        None if easyprint && k.slicer == EASYPRINT => format!("{pad}{easyprint_label}"),
-        None => solidcraft_ui_text::tr_label("No slicer found").to_string(),
-    };
-    let mut pick_custom = false;
-    let mut delete: Option<String> = None;
-    let mut chosen: Option<String> = None;
-    let name = current.map(|e| e.slicer.name.clone());
-    // A long name ends in … instead of wrapping onto a second line; the full one is in the tooltip.
-    let wrap = ui.style().wrap_mode;
-    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-    let r = crate::ui_kit::dropdown_menu(ui, "sm_slicer", &text, |ui| {
-        let frame = ctx.cumulative_frame_nr();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_slicer_popup"), frame));
-        for e in &entries {
-            let tex = icon(&mut app.slicer_menu, &ctx, e);
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-            let selected = e.key == k.slicer;
-            if resp.hovered() || selected {
-                let fill = if resp.hovered() { Tokens::get().hover } else { Tokens::get().selected_bg };
-                ui.painter().rect_filled(rect, Tokens::get().radius_sm / 2, fill);
-            }
-            paint_icon(ui, egui::Rect::from_min_size(rect.left_center() + vec2(3.0, -ICON / 2.0), vec2(ICON, ICON)), tex, &e.slicer.name);
-            let text = fitted(ui, &e.slicer.name, rect.width() - (ICON + 9.0) - 6.0, Tokens::get().text);
-            let rise = egui::galley_cap_ink_rise(ui.painter(), &text);
-            let (elided, at) = (text.elided, rect.left_center() + vec2(ICON + 9.0, -text.size().y / 2.0 - rise));
-            ui.painter().galley(at, text, Tokens::get().text);
-            crate::scenario::publish_handle(&format!("dialog:Slicer:{}", e.slicer.name), rect.center());
-            if e.user {
-                let hint = tr!("ui.slicer_delete_tip", program = e.slicer.command.first().map_or("", String::as_str));
-                resp.clone().backing_on_hover_text(if elided { format!("{}\n{hint}", e.slicer.name) } else { hint });
-                if resp.hovered() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
-                    delete = Some(e.key.clone());
-                }
-            } else if elided {
-                resp.clone().backing_on_hover_text(&e.slicer.name);
-            }
-            if resp.clicked() {
-                chosen = Some(e.key.clone());
-                ui.close();
-            }
+    let mut items = Vec::new();
+    for entry in &entries {
+        let image_key = format!("slicer:{}", entry.key);
+        if let Some(texture) = icon(&mut app.slicer_menu, ui.ctx(), entry) {
+            register_image(ui.ctx(), &image_key, texture);
         }
-        if easyprint {
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-            if resp.hovered() || k.slicer == EASYPRINT {
-                let fill = if resp.hovered() { Tokens::get().hover } else { Tokens::get().selected_bg };
-                ui.painter().rect_filled(rect, 2.0, fill);
-            }
-            let text = fitted(ui, easyprint_label, rect.width() - (ICON + 9.0) - 6.0, Tokens::get().text);
-            let rise = egui::galley_cap_ink_rise(ui.painter(), &text);
-            ui.painter().galley(rect.left_center() + vec2(ICON + 9.0, -text.size().y / 2.0 - rise), text, Tokens::get().text);
-            crate::scenario::publish_handle("dialog:Slicer:EasyPrint", rect.center());
-            if resp.clicked() {
-                chosen = Some(EASYPRINT.to_string());
-                ui.close();
-            }
-        }
-        if !entries.is_empty() || easyprint {
-            ui.separator();
-        }
-        // A browser has no program to add.
-        if app.services.pick_program.is_none() {
-            return;
-        }
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, Tokens::get().radius_sm / 2, Tokens::get().hover);
-        }
-        crate::ui_kit::paint_anchored(
-            ui.painter(),
-            rect.left_center() + vec2(ICON + 9.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            solidcraft_ui_text::tr_label("Custom…"),
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_button),
-            Tokens::get().text,
-        );
-        crate::scenario::publish_handle("dialog:Slicer:Custom", rect.center());
-        if resp.backing_on_hover_text(tr!("ui.custom_program_tip")).clicked() {
-            pick_custom = true;
-            ui.close();
-        }
-    });
-    ui.style_mut().wrap_mode = wrap;
-    if let Some(name) = name {
-        r.clone().backing_on_hover_text(name);
+        let tip = if entry.user {
+            tr!("ui.slicer_delete_tip", program = entry.slicer.command.first().map_or("", String::as_str))
+        } else {
+            entry.slicer.name.clone()
+        };
+        items.push(CatalogItem {
+            key: entry.key.clone(),
+            label: entry.slicer.name.clone(),
+            tip,
+            removable: entry.user,
+            target: format!("dialog:Slicer:{}", entry.slicer.name),
+            color: None,
+            image: Some(image_key),
+        });
     }
-    if let Some(e) = current {
-        let tex = icon(&mut app.slicer_menu, &ctx, e);
-        let rect = r.rect;
-        let at = egui::Rect::from_min_size(rect.left_center() + vec2(ui.spacing().button_padding.x + 1.0, -ICON / 2.0), vec2(ICON, ICON));
-        paint_icon(ui, at, tex, &e.slicer.name);
+    if crate::easyprint_ui::available(app) {
+        items.push(CatalogItem {
+            key: EASYPRINT.into(),
+            label: tr!("ui.easyprint_row").into(),
+            tip: String::new(),
+            removable: false,
+            target: "dialog:Slicer:EasyPrint".into(),
+            color: None,
+            image: None,
+        });
     }
+    if app.services.pick_program.is_some() {
+        items.push(CatalogItem {
+            key: CUSTOM.into(),
+            label: solidcraft_ui_text::tr_label("Custom…").into(),
+            tip: tr!("ui.custom_program_tip").into(),
+            removable: false,
+            target: "dialog:Slicer:Custom".into(),
+            color: None,
+            image: None,
+        });
+    }
+    let (mut chosen, mut delete, mut open) = (None, None, false);
+    let picker = Field::accessory(
+        "sm_slicer",
+        Accessory::Catalog {
+            label: "Slicer",
+            current: &k.slicer,
+            placeholder: solidcraft_ui_text::tr_label("No slicer found"),
+            items,
+            selected: &mut chosen,
+            removed: &mut delete,
+            open: &mut open,
+        },
+    )
+    .enabled(!app.file_picker_busy());
+    render(ui, [Field::accessory("slicer_policy", Accessory::Managed { locked, children: vec![picker] })]);
+    if open {
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sc_slicer_popup"), frame));
+    }
+    let pick_custom = chosen.as_deref() == Some(CUSTOM);
+    let chosen = chosen.filter(|key| key != CUSTOM);
     if let Some(key) = chosen
         && k.slicer != key
     {

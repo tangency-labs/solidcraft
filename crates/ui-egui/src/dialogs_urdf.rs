@@ -2,6 +2,7 @@
 //! (docs/urdf.md), with the motion-link and mesh-placement choices remembered.
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
+use crate::tool_form::{Content, Control, Element, Field, Report, render};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,14 +29,58 @@ pub fn open(app: &mut SolveApp) {
 }
 
 pub fn rows(ui: &mut egui::Ui, f: &mut UrdfExport) -> bool {
-    let mut enter = crate::ui_kit::text_row(ui, "Mesh file prefix", &mut f.mesh_prefix, "package://robot/meshes/").0;
-    enter |= crate::ui_kit::text_row(ui, "Joint effort", &mut f.effort, "1000").0;
-    enter |= crate::ui_kit::text_row(ui, "Joint velocity", &mut f.velocity, "10").0;
-    crate::ui_kit::text(ui, solidcraft_ui_text::tr_label("urdf.fallback_help"), crate::ui_kit::Text::Note("urdf_fallback"));
-    let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Couple motion links"), &mut f.mimic);
-    crate::scenario::publish_handle("dialog:urdf:mimic", r.rect.center());
-    crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("urdf.place_meshes"), &mut f.place_meshes);
-    enter
+    let fallback = [Report::Note("urdf_fallback".into(), solidcraft_ui_text::tr_label("urdf.fallback_help").into())];
+    render(
+        ui,
+        [
+            Field {
+                id: "mesh_prefix",
+                element: Element::Content(Content::Text {
+                    label: "Mesh file prefix",
+                    value: &mut f.mesh_prefix,
+                    placeholder: "package://robot/meshes/",
+                }),
+                help: None,
+                target: None,
+                enabled: true,
+            },
+            Field {
+                id: "effort",
+                element: Element::Content(Content::Text { label: "Joint effort", value: &mut f.effort, placeholder: "1000" }),
+                help: None,
+                target: None,
+                enabled: true,
+            },
+            Field {
+                id: "velocity",
+                element: Element::Content(Content::Text { label: "Joint velocity", value: &mut f.velocity, placeholder: "10" }),
+                help: None,
+                target: None,
+                enabled: true,
+            },
+            Field { id: "fallback_help", element: Element::Content(Content::Report(&fallback)), help: None, target: None, enabled: true },
+            Field {
+                id: "mimic",
+                element: Element::Control(Control::Check {
+                    label: solidcraft_ui_text::tr_label("Couple motion links"),
+                    value: &mut f.mimic,
+                    enabled: true,
+                    tip: "",
+                    handle: "dialog:urdf:mimic",
+                }),
+                help: None,
+                target: None,
+                enabled: true,
+            },
+            Field {
+                id: "place_meshes",
+                element: Element::Toggle(solidcraft_ui_text::tr_label("urdf.place_meshes"), &mut f.place_meshes),
+                help: None,
+                target: None,
+                enabled: true,
+            },
+        ],
+    )
 }
 
 /// The parameters of `file.export`, or what is wrong with the form.

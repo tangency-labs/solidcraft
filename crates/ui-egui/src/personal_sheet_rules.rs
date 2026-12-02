@@ -313,8 +313,13 @@ impl<'de> Deserialize<'de> for Library {
 impl Library {
     /// Names are unique ignoring case.
     fn find(&self, name: &str) -> Option<usize> {
-        let name = name.to_lowercase();
-        self.0.iter().position(|rule| rule.name.to_lowercase() == name)
+        if name.is_empty() {
+            return None;
+        }
+        self.0.iter().position(|item| item.name == name).or_else(|| {
+            let folded = name.to_lowercase();
+            self.0.iter().position(|item| item.name.to_lowercase() == folded)
+        })
     }
 
     fn save(&mut self, sm: &Sm, name: &str, doc: &Document) -> Result<(), &'static str> {
@@ -428,106 +433,53 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
     let Some(sm) = rule_manager(d) else { return };
     let id = panel_id();
     let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
-    ui_kit::section(ui, "personal_sheet_rules", "sheet.personal_rules.title", false, |ui| {
-        ui.label(tr!("sheet.personal_rules.scope"));
-        crate::dialogs::form_row(ui, "sheet.personal_rules.rule", |ui| {
-            let before = library.find(&state.selected).map_or(0, |index| index + 1);
-            let mut selected = before;
-            let dirty = library.modified(&state.selected, sm, doc);
-            let display = library.find(&state.selected).and_then(|index| library.0.get(index)).map_or_else(
-                || tr!("sheet.personal_rules.select").to_string(),
-                |rule| {
-                    if dirty { format!("* {}", rule.name) } else { rule.name.clone() }
-                },
-            );
-            let height = ui_kit::row_height();
-            let width = (ui.available_width() - height - ui.spacing().item_spacing.x).max(1.0);
-            ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let response = ui_kit::dropdown_menu(ui, "personal_sheet_rule_choice", &display, |ui| {
-                    let placeholder = ui_kit::list_picker(ui, "personal_sheet_rules_select", tr!("sheet.personal_rules.select"), selected == 0);
-                    if placeholder.clicked() {
-                        selected = 0;
-                    }
-                    crate::scenario::publish_handle(
-                        &format!("dialog:sheet.personal_rules.rule:{}", tr!("sheet.personal_rules.select")),
-                        placeholder.rect.center(),
-                    );
-                    for (index, rule) in library.0.iter().enumerate() {
-                        let option = ui_kit::list_picker(ui, &format!("personal_sheet_rule_{index}"), &rule.name, selected == index + 1);
-                        if option.clicked() {
-                            selected = index + 1;
-                        }
-                        crate::scenario::publish_handle(&format!("dialog:sheet.personal_rules.rule:{}", rule.name), option.rect.center());
-                    }
-                });
-                response.widget_info(|| {
-                    let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr!("sheet.personal_rules.rule"));
-                    info.current_text_value = Some(display.clone());
-                    info
-                });
-            });
-            if selected != before {
-                let rule = selected.checked_sub(1).and_then(|index| library.0.get(index));
-                state.selected = rule.map_or_else(String::new, |rule| rule.name.clone());
-                state.error = rule.and_then(|rule| rule.recall(sm, doc).err());
-                state.prompt = None;
-                state.confirming_delete = false;
-            }
-            let modified = library.modified(&state.selected, sm, doc);
-            ui.add_enabled_ui(modified, |ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::hover());
-                let save = ui_kit::icon_button_at(ui, rect, "save", tr!("sheet.personal_rules.overwrite"));
-                crate::scenario::publish_target("dialog:sheet.personal_rules:overwrite", save.rect);
-                if save.clicked() {
-                    state.error = library.overwrite(&state.selected, sm, doc).err();
-                    state.confirming_delete = false;
-                }
-            });
-        });
-        let chosen = library.find(&state.selected);
-        // Each button is also a handle (`dialog:sheet.personal_rules:<action>`) for scenarios and the
-        // control channel.
-        let button = |ui: &mut egui::Ui, action: &str, label: &str, enabled: bool| {
-            let response = ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled));
-            crate::scenario::publish_handle(&format!("dialog:sheet.personal_rules:{action}"), response.rect.center());
-            response.clicked()
-        };
-        ui.horizontal_wrapped(|ui| {
-            if button(ui, "save", tr!("sheet.personal_rules.save"), true) {
-                state.prompt = Some(NamePrompt { name: shown_name(sm, doc), renaming: false });
-                state.error = None;
-                state.confirming_delete = false;
-            }
-            if button(ui, "rename", tr!("sheet.personal_rules.rename"), chosen.is_some()) {
-                state.prompt = Some(NamePrompt { name: state.selected.clone(), renaming: true });
-                state.error = None;
-                state.confirming_delete = false;
-            }
-            if button(ui, "delete", tr!("sheet.personal_rules.delete"), chosen.is_some()) {
-                state.confirming_delete = true;
-                state.error = None;
-            }
-        });
-        if state.confirming_delete {
-            ui.label(tr!("sheet.personal_rules.delete_prompt"));
-            ui.horizontal_wrapped(|ui| {
-                if button(ui, "confirm_delete", tr!("sheet.personal_rules.confirm_delete"), true) {
-                    if let Some(index) = library.find(&state.selected) {
-                        library.0.remove(index);
-                    }
-                    state = PanelState::default();
-                }
-                if ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked() {
-                    state.confirming_delete = false;
-                }
-            });
+    if !crate::tool_form::expanded(ui, "personal_sheet_rules", "sheet.personal_rules.title", false) {
+        ui.ctx().data_mut(|data| data.insert_temp(id, state));
+        return;
+    }
+    let intent = crate::tool_form::presets::personal(
+        ui,
+        crate::tool_form::presets::Personal {
+            prefix: "sheet.personal_rules",
+            label: "rule",
+            count: library.0.len(),
+            name: &|index| library.0.get(index).map(|item| item.name.as_str()),
+            active: library.find(&state.selected),
+            selected: &state.selected,
+            modified: library.modified(&state.selected, sm, doc),
+            confirming: state.confirming_delete,
+            error: state.error.filter(|_| state.prompt.is_none()),
+        },
+    );
+    if let Some(selected) = intent.select
+        && selected != state.selected
+    {
+        state.selected = selected;
+        state.error = library.find(&state.selected).and_then(|index| library.0.get(index)).and_then(|item| item.recall(sm, doc).err());
+        state.prompt = None;
+        state.confirming_delete = false;
+    }
+    if intent.overwrite {
+        state.error = library.overwrite(&state.selected, sm, doc).err();
+        state.confirming_delete = false;
+    }
+    if intent.save || intent.rename {
+        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { shown_name(sm, doc) }, renaming: intent.rename });
+        state.error = None;
+        state.confirming_delete = false;
+    }
+    if intent.delete {
+        state.confirming_delete = true;
+        state.error = None;
+    }
+    if intent.confirm {
+        if let Some(index) = library.find(&state.selected) {
+            library.0.remove(index);
         }
-        if state.prompt.is_none()
-            && let Some(error) = state.error
-        {
-            ui_kit::text(ui, tr_by_id(error), Text::Report("personal_sheet_rules_error", true));
-        }
-    });
+        state = PanelState::default();
+    } else if intent.cancel {
+        state.confirming_delete = false;
+    }
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
 }
 

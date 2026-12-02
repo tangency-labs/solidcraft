@@ -3,7 +3,7 @@
 //! reshape the profile. Loft and Surface Loft take the same guide rails (#201).
 
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::{choice_row, expr_row, expr_row_positive};
+use crate::tool_form::{Field, render};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Expr, Mat, PathEntry, RailFit, SweepOrientation, SweepRail};
@@ -215,20 +215,26 @@ pub fn rows(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str) -> bool {
 /// [`rows`] with extra rows between the orientation and the collapsed Advanced section, so the
 /// feature's own rows (such as its operation) stay above the section.
 pub fn rows_with(ui: &mut egui::Ui, o: &mut SweepOpts, id: &str, between: impl FnOnce(&mut egui::Ui)) -> bool {
-    let mut enter = false;
-    choice_row(ui, "Orientation", &format!("{id}_orient"), &mut o.orientation, &ORIENTATIONS);
+    render(ui, [Field::choice(&format!("{id}_orient"), "Orientation", &mut o.orientation, &ORIENTATIONS)]);
     between(ui);
-    crate::ui_kit::section(ui, id, "Advanced", false, |ui| {
-        enter |= expr_row(ui, "Twist", &mut o.twist);
-        enter |= expr_row_positive(ui, "End Scale", &mut o.scale);
-        rail_fit_row(ui, id, &mut o.rail_fit);
-    });
-    enter
+    render(
+        ui,
+        [Field::section(
+            id,
+            "Advanced",
+            false,
+            vec![
+                Field::expr("twist", "Twist", &mut o.twist, ""),
+                Field::positive("end_scale", "End Scale", &mut o.scale, ""),
+                Field::choice(&format!("{id}_rail_fit"), "Rail Fit", &mut o.rail_fit, &RAIL_FITS),
+            ],
+        )],
+    )
 }
 
 /// The Rail Fit row: `fit` an index into [`RAIL_FITS`].
 pub fn rail_fit_row(ui: &mut egui::Ui, id: &str, fit: &mut usize) {
-    choice_row(ui, "Rail Fit", &format!("{id}_rail_fit"), fit, &RAIL_FITS);
+    render(ui, [Field::choice(&format!("{id}_rail_fit"), "Rail Fit", fit, &RAIL_FITS)]);
 }
 
 /// A stored rail fit as an index into [`RAIL_FITS`].
@@ -242,7 +248,7 @@ const RAIL_TYPES: [&str; 2] = ["Guide", "Centerline"];
 
 /// The Rail Type row of the Loft dialog: `rail_type` an index into [`RAIL_TYPES`].
 pub fn rail_type_row(ui: &mut egui::Ui, id: &str, rail_type: &mut usize) {
-    choice_row(ui, "Rail Type", &format!("{id}_rail_type"), rail_type, &RAIL_TYPES);
+    render(ui, [Field::choice(&format!("{id}_rail_type"), "Rail Type", rail_type, &RAIL_TYPES)]);
 }
 
 /// The index into [`RAIL_TYPES`] of a loft that has a centerline, or has none.

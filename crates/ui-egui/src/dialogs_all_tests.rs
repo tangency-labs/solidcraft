@@ -672,7 +672,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     for _ in 0..3 {
         scenario::clear_handles();
         let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 1600.0))), ..Default::default() },
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
             |ui| {
                 ui.set_width(264.0);
                 ui_kit::scope(ui, |ui| {
@@ -732,9 +732,11 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         "joint.cam" => &["Other side"],
         "frame.member" => &["All Lines", "Mirror"],
         "solid.pattern.path" => &["Flip direction"],
-        "construct.plane.at_angle" => &["Through the axis", "Use axis direction only"],
         _ => &[],
     };
+    if command == "construct.plane.at_angle" {
+        assert!(scenario::handle_at("dialog:plane_axis_relation").is_some(), "the plane axis relationship is a single choice");
+    }
     for label in checks {
         assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(*label)), "{command}: option {label}");
     }
@@ -746,9 +748,18 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
     let rows = d.inputs.iter().enumerate().filter(|(i, _)| shown(*i)).map(|(_, i)| i.label);
     for label in rows.chain(labels.iter().copied()) {
         let row = scenario::rect_of(&format!("dialog:row:{label}")).unwrap_or_else(|| panic!("{command}: missing dense row {label}"));
-        let label_rect = scenario::rect_of(&format!("dialog:label:{label}")).unwrap();
-        let control = scenario::rect_of(&format!("dialog:control:{label}")).unwrap();
+        let control = scenario::rect_of(&format!("dialog:control:{label}")).unwrap_or_else(|| panic!("{command}: missing control {label}"));
         assert_eq!(row.height(), Tokens::get().control_height, "{command}: {label}");
+        if scenario::rect_of(&format!("dialog:checkbox:{label}")) == Some(row) {
+            assert_eq!(control, row, "{command}: the whole {label} checkbox row is interactive");
+            assert!(
+                nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == egui::accesskit::Role::CheckBox && node.label() == Some(solidcraft_ui_text::tr_label(label)))
+            );
+            continue;
+        }
+        let label_rect = scenario::rect_of(&format!("dialog:label:{label}")).unwrap_or_else(|| panic!("{command}: missing label {label}"));
         // The label column is the design's width, widened to the longest label, equally for every row.
         let t = Tokens::get();
         assert!(label_rect.width() >= t.form_label_width && label_rect.width() <= t.form_label_width * 1.6, "{command}: {label}");
@@ -836,7 +847,7 @@ fn motion_dialog_hints_are_translated() {
         let mut painted = Vec::new();
         for _ in 0..2 {
             let mut out = h.ctx.run_ui(
-                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 1600.0))), ..Default::default() },
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
                 |ui| {
                     ui.set_width(264.0);
                     ui_kit::scope(ui, |ui| {
@@ -1003,10 +1014,10 @@ fn scale_takes_a_factor_per_axis() {
     let body = h.app.session.model.state().bodies[0].name.clone();
     let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: body.clone() }];
-    let Kind::Scale { factor, per_axis, factor_y, factor_z } = &mut d.kind else { panic!("not the Scale dialog") };
+    let Kind::Scale { factor_x, per_axis, factor_y, factor_z, .. } = &mut d.kind else { panic!("not the Scale dialog") };
     assert!(!*per_axis, "Scale opens uniform");
     *per_axis = true;
-    (*factor, *factor_y, *factor_z) = ("2".into(), "1".into(), "0.5".into());
+    (*factor_x, *factor_y, *factor_z) = ("2".into(), "1".into(), "0.5".into());
     for (command, params) in apply_commands(&h.app, &d).unwrap() {
         assert!(params.get("factor").is_none(), "{params}");
         h.app.run(&command, params).unwrap();
@@ -1018,7 +1029,7 @@ fn scale_takes_a_factor_per_axis() {
     assert!((size(&h) - Vec3::new(20.0, 10.0, 5.0)).len() < 1e-6, "{:?}", size(&h));
     let mut d = crate::dialogs::for_feature(&h.app, scale, None).unwrap();
     assert!(
-        matches!(&d.kind, Kind::Scale { factor, per_axis: true, factor_y, factor_z } if [factor, factor_y, factor_z] == ["2", "1", "0.5"]),
+        matches!(&d.kind, Kind::Scale { factor_x, per_axis: true, factor_y, factor_z, .. } if [factor_x, factor_y, factor_z] == ["2", "1", "0.5"]),
         "{:?}",
         d.kind
     );
@@ -1633,73 +1644,29 @@ form_case!(remove, "solid.remove", []);
 form_case!(path_pattern, "solid.pattern.path", ["Type", "Object Type", "Quantity", "Spacing", "pattern.start_point", "Orientation"]);
 form_case!(pipe, "solid.pipe", ["Diameter", "Type", "Wall", "Operation"]);
 
-/// #18344: the Pipe window has a Type row, and the Wall row stays where it was: a thickness typed
-/// in it makes a tube, as it always did, and the Type row says which one the pipe is.
 #[test]
-fn the_pipe_window_keeps_its_wall_row_and_says_which_pipe_it_makes() {
+fn pipe_type_governs_the_command_and_keeps_the_inactive_wall_draft() {
     let mut h = fixture();
     h.app.home.open = false;
-    let d = representative(&h, "solid.pipe");
-    h.app.dialog = Some(d);
+    h.app.dialog = Some(representative(&h, "solid.pipe"));
     h.frames(2);
-    // The Wall row is there for a solid pipe, as it was before the Type row.
-    assert!(scenario::rect_of("dialog:row:Type").is_some(), "the pipe window has a type row");
-    assert!(scenario::rect_of("dialog:row:Wall").is_some(), "a solid pipe keeps the wall row");
-    {
-        let Kind::Pipe { hollow, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("no pipe") };
-        assert_eq!(*hollow, 0, "a pipe with no wall is a solid rod");
+    for mode in ["Hollow", "Solid", "Hollow"] {
+        h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Type:{mode}")}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::Pipe { hollow, wall, .. } = &d.kind else { panic!("no pipe") };
+        assert_eq!(*hollow == 1, mode == "Hollow");
+        if wall.is_empty() {
+            assert!(apply_commands(&h.app, d).is_err());
+            h.step(&json!({"click": {"handle": "dialog:Wall"}})).unwrap();
+            h.step(&json!({"text":"2 mm"})).unwrap();
+            h.frames(2);
+        }
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(&d.kind, Kind::Pipe { wall, .. } if wall == "2 mm"));
+        assert_eq!(apply_commands(&h.app, d).unwrap()[0].1.get("wall").and_then(Value::as_str), (mode == "Hollow").then_some("2 mm"));
     }
-    // A thickness typed in the wall row makes a tube, and the type row says so.
-    h.step(&json!({"click": {"handle": "dialog:Wall"}})).unwrap();
-    h.step(&json!({"text": "2 mm"})).unwrap();
-    h.frames(2);
-    {
-        let Kind::Pipe { hollow, wall, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("no pipe") };
-        assert_eq!(wall, "2 mm", "the wall row holds the thickness that was typed in it");
-        assert_eq!(*hollow, 1, "a thickness in the wall row makes a tube");
-    }
-    // An empty wall row is a rod again.
-    for _ in 0..4 {
-        h.step(&json!({"key": "Backspace"})).unwrap();
-    }
-    h.frames(2);
-    {
-        let Kind::Pipe { hollow, wall, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("no pipe") };
-        assert_eq!(wall, "", "the wall row is empty again");
-        assert_eq!(*hollow, 0, "an empty wall row is a solid rod");
-    }
-}
-
-/// #18344: a thickness typed in the Wall row is never dropped. Choosing Solid in the Type row
-/// leaves the thickness where the user typed it, and the command carries it.
-#[test]
-fn the_pipe_window_keeps_the_typed_wall_when_the_type_becomes_solid() {
-    let mut h = fixture();
-    h.app.home.open = false;
-    let d = representative(&h, "solid.pipe");
-    h.app.dialog = Some(d);
-    h.frames(2);
-    // A thickness typed in the wall row.
-    h.step(&json!({"click": {"handle": "dialog:Wall"}})).unwrap();
-    h.step(&json!({"text": "2 mm"})).unwrap();
-    h.frames(2);
-    {
-        let Kind::Pipe { hollow, wall, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("no pipe") };
-        assert_eq!(wall, "2 mm", "the wall row holds the thickness that was typed in it");
-        assert_eq!(*hollow, 1, "a thickness in the wall row makes a tube");
-    }
-    // Solid, in the Type row.
-    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
-    h.step(&json!({"click": {"handle": "dialog:Type:Solid"}})).unwrap();
-    h.frames(2);
-    {
-        let Kind::Pipe { hollow, wall, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("no pipe") };
-        assert_eq!(*hollow, 0, "the type row says solid");
-        assert_eq!(wall, "2 mm", "the thickness typed in the wall row is never dropped");
-    }
-    // The command carries the thickness the user typed: a wall in the window is the pipe's wall.
-    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["wall"], "2 mm", "{:?}", commands[0].1);
 }
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
@@ -1796,7 +1763,7 @@ fn hand_drawn_dialog_texts_are_translated() {
         let mut painted = Vec::new();
         for _ in 0..2 {
             let mut out = h.ctx.run_ui(
-                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 1600.0))), ..Default::default() },
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
                 |ui| {
                     ui.set_width(264.0);
                     ui_kit::scope(ui, |ui| {
@@ -2527,8 +2494,9 @@ fn path_pattern_dialog_sends_the_start_point_orientation_and_flip_and_reopens_wi
         if id == "timeline.redefine" { p["params"].clone() } else { p }
     }
     fn set(d: &mut Dialog, to: (&str, &str, &str, bool)) {
-        if let Kind::PathPattern { count, spacing, start, fraction } = &mut d.kind {
-            (*count, *spacing, *start, *fraction) = (to.0.into(), to.1.into(), to.2.into(), to.3);
+        if let Kind::PathPattern { count, spacing, start, start_fraction, fraction } = &mut d.kind {
+            (*count, *spacing, *fraction) = (to.0.into(), to.1.into(), to.3);
+            *(if *fraction { start_fraction } else { start }) = to.2.into();
         }
     }
     // By default none of them is sent: the command's defaults keep today's result.
@@ -2551,7 +2519,7 @@ fn path_pattern_dialog_sends_the_start_point_orientation_and_flip_and_reopens_wi
     let id = h.app.session.doc.features.last().map(|f| f.id).unwrap();
     let reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
     assert!(
-        matches!(&reopened.kind, Kind::PathPattern { count, spacing, start, fraction: true } if count == "2" && spacing == "5 mm" && start == "0.25"),
+        matches!(&reopened.kind, Kind::PathPattern { count, spacing, start_fraction, fraction: true, .. } if count == "2" && spacing == "5 mm" && start_fraction == "0.25"),
         "{:?}",
         reopened.kind
     );
@@ -2633,6 +2601,61 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
         }
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         h.settle();
+    }
+}
+
+#[test]
+fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
+    h.app.start("solid.pattern.rectangular");
+    h.frames(4);
+    let mut focus_ids = Vec::new();
+    for (label, text) in [("Spacing", "13 mm"), ("Spacing 2", "29 mm"), ("Spacing", "41 mm")] {
+        h.step(&json!({"click":{"handle":format!("dialog:{label}")}})).unwrap();
+        focus_ids.push(h.ctx.memory(|m| m.focused()).expect("spacing expression received focus"));
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+        h.frames(2);
+    }
+    assert_ne!(focus_ids[0], focus_ids[1]);
+    assert_eq!(focus_ids[0], focus_ids[2]);
+    let Kind::PatternRect { spacing, spacing2, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected a rectangular pattern") };
+    assert_eq!((spacing.as_str(), spacing2.as_str()), ("41 mm", "29 mm"));
+}
+
+#[test]
+fn picked_geometry_list_resolves_only_visible_labels() {
+    use solidcraft_panel_layout::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
+    let h = Harness::new();
+    let count = 50_000;
+    let calls = std::cell::Cell::new(0);
+    let label = |index: usize| {
+        calls.set(calls.get() + 1);
+        format!("Face {index}")
+    };
+    for expanded in [false, true] {
+        let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut outcome = PickOutcome::default();
+            let pick = GeometryPick {
+                label: "Faces",
+                prompt: "Selected",
+                help: "",
+                active: true,
+                filled: true,
+                available: true,
+                clearable: true,
+                expanded: Some(expanded),
+                chain: None,
+                listed: expanded.then_some(PickList { count, label: &label }),
+            };
+            crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
+        });
+        if expanded {
+            assert!((1..=16).contains(&calls.get()), "{} labels resolved for {count} picks", calls.get());
+        } else {
+            assert_eq!(calls.get(), 0);
+        }
     }
 }
 

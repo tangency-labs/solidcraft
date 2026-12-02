@@ -5,7 +5,7 @@ use crate::{
     SolveApp,
     dialogs::{Kind, shown_expr},
     selection::{AXES, CURVES, EDGES, PLANAR_FACES, SelInput, items},
-    ui_kit::expr_row,
+    tool_form::{Field, render},
 };
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
@@ -54,7 +54,7 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, c: &mut RotateMember, inputs: &mut [SelInput]) -> bool {
     sync(app, c, inputs);
-    expr_row(ui, tr!(app, "ui.rotate_member.angle"), &mut c.angle)
+    render(ui, [Field::expr("angle", tr!(app, "ui.rotate_member.angle"), &mut c.angle, "")])
 }
 
 /// Brings the Angle up to date with the picks: a newly picked member's current turn, and a newly

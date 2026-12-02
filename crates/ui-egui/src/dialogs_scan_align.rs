@@ -6,10 +6,11 @@
 //! alignment with 3D source/target axis triads and RMS/max absolute fit residuals before applying
 //! in one undo step.
 
+use crate::tool_form::{Accessory, Field, render};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use egui::{RichText, Stroke};
+use egui::Stroke;
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_engine::doc::Mat;
@@ -42,6 +43,8 @@ pub struct ScanAlignForm {
     pub flip_normal: bool,
     /// Reverse the projected in-plane direction (`X`) while keeping a right-handed frame.
     pub flip_direction: bool,
+    /// Occurrences selected in mesh mode, retained when a point cloud is active.
+    mesh_draft: Option<SelInput>,
     /// Cached non-mutating preview result keyed by `(doc_revision, input_hash)`.
     pub cached: Option<(u64, Result<ScanAlignResult, String>)>,
 }
@@ -51,11 +54,12 @@ fn plane_idx(form: &ScanAlignForm) -> usize {
 }
 
 fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
+    let Kind::ScanAlign(form) = &mut d.kind else { return };
     if has_cloud && d.inputs.len() == 4 {
-        d.inputs.remove(0);
+        form.mesh_draft = Some(d.inputs.remove(0));
         d.active = d.active.saturating_sub(1);
     } else if !has_cloud && d.inputs.len() == 3 {
-        d.inputs.insert(0, SelInput::new("Mesh occurrences", BODIES, true));
+        d.inputs.insert(0, form.mesh_draft.take().unwrap_or_else(|| SelInput::new("Mesh occurrences", BODIES, true)));
         d.active = 0;
     }
 }
@@ -90,7 +94,8 @@ pub(crate) fn start(s: &Session) -> Dialog {
 }
 
 fn build_dialog(target_cloud: Option<u64>) -> Dialog {
-    let form = ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, cached: None };
+    let form =
+        ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, mesh_draft: None, cached: None };
     let mut inputs = Vec::with_capacity(4);
     if target_cloud.is_none() {
         inputs.push(SelInput::new("Mesh occurrences", BODIES, true));
@@ -295,7 +300,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     let selected_idx = choices.iter().position(|(id, _)| *id == form_box.target_cloud).unwrap_or(choices.len().saturating_sub(1));
     let labels: Vec<&str> = choices.iter().map(|(_, s)| s.as_str()).collect();
     let mut picked = selected_idx;
-    ui_kit::choice_row(ui, tr!("scan_align.target_label"), "scan_align_target", &mut picked, &labels);
+    render(ui, [Field::choice("scan_align_target", tr!("scan_align.target_label"), &mut picked, &labels)]);
     if let Some((next_cloud, _)) = choices.get(picked)
         && *next_cloud != form_box.target_cloud
     {
@@ -315,7 +320,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     let frame_idx = frames.iter().position(|(k, _)| *k == form_box.target_frame).unwrap_or(0);
     let frame_labels: Vec<&str> = frames.iter().map(|(_, l)| l.as_str()).collect();
     let mut picked_frame = frame_idx;
-    ui_kit::choice_row(ui, tr!("scan_align.target_frame_label"), "scan_align_frame", &mut picked_frame, &frame_labels);
+    render(ui, [Field::choice("scan_align_frame", tr!("scan_align.target_frame_label"), &mut picked_frame, &frame_labels)]);
     if let Some((k, _)) = frames.get(picked_frame) {
         form_box.target_frame.clone_from(k);
     }
@@ -323,7 +328,13 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
     // 3. Axis reversal checkboxes (keep right-handed det = +1).
     let flip_n_lbl = tr!("scan_align.flip_normal");
     let flip_d_lbl = tr!("scan_align.flip_direction");
-    ui_kit::options(ui, "scan_align_options", &mut [(flip_n_lbl, &mut form_box.flip_normal), (flip_d_lbl, &mut form_box.flip_direction)]);
+    render(
+        ui,
+        [
+            Field::toggle("flip_normal", flip_n_lbl, &mut form_box.flip_normal),
+            Field::toggle("flip_direction", flip_d_lbl, &mut form_box.flip_direction),
+        ],
+    );
 
     // 4. Sync input rows if target kind changed, then evaluate cached non-mutating preview.
     let (form_snapshot, prev_key) = (form_box.clone(), form_box.cached.as_ref().map(|(k, _)| *k));
@@ -338,33 +349,36 @@ pub(crate) fn fields(ui: &mut egui::Ui, app: &SolveApp, d: &mut Dialog) {
         }
     }
 
-    let t = Tokens::get();
     let Kind::ScanAlign(form_box) = &d.kind else { return };
     if form_box.target_cloud.is_none() && crate::dialogs::align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-        ui.add(egui::Label::new(RichText::new(tr!("scan_align.shared_warning")).color(t.warning).size(t.font_small)).wrap());
+        render(ui, [Field::accessory("shared_warning", Accessory::Warning(tr!("scan_align.shared_warning")))]);
     }
 
     match form_box.cached.as_ref().map(|(_, r)| r) {
         Some(Ok(sol)) => {
             let moved = sol.moved_names.join(", ");
-            ui_kit::status_line(ui, &tr!("scan_align.will_move", names = &moved), ui_kit::StatusTone::Dim);
+            crate::tool_form::render(ui, [crate::tool_form::Field::hint("scan_align.will_move", &tr!("scan_align.will_move", names = &moved))]);
             if sol.plane.sample_count >= 3 {
                 let rms = crate::length_input::model_drag(&app.session.doc, sol.plane.rms_residual_mm, 0.001, 3);
                 let max = crate::length_input::model_drag(&app.session.doc, sol.plane.max_abs_residual_mm, 0.001, 3);
-                let tone = if sol.plane.is_planar { ui_kit::StatusTone::Dim } else { ui_kit::StatusTone::Warning };
-                ui_kit::status_line(
-                    ui,
-                    &tr!("scan_align.plane_residuals", count = &sol.plane.sample_count.to_string(), rms = &rms, max = &max),
-                    tone,
-                );
+                let residuals = tr!("scan_align.plane_residuals", count = &sol.plane.sample_count.to_string(), rms = &rms, max = &max);
+                let residual = if sol.plane.is_planar {
+                    Field::hint("residuals", &residuals)
+                } else {
+                    Field::accessory("residuals", Accessory::Warning(&residuals))
+                };
+                render(ui, [residual]);
             }
             if sol.origin.off_plane_distance_mm > 1e-4 {
                 let off = crate::length_input::model_drag(&app.session.doc, sol.origin.off_plane_distance_mm, 0.001, 3);
-                ui_kit::status_line(ui, &tr!("scan_align.origin_projected", offset = &off), ui_kit::StatusTone::Dim);
+                crate::tool_form::render(
+                    ui,
+                    [crate::tool_form::Field::hint("scan_align.origin_projected", &tr!("scan_align.origin_projected", offset = &off))],
+                );
             }
         }
         Some(Err(msg)) => {
-            ui_kit::status_line(ui, msg, ui_kit::StatusTone::Warning);
+            render(ui, [Field::accessory("preview_error", Accessory::Warning(msg))]);
         }
         None => {}
     }
@@ -572,6 +586,17 @@ end_header
         assert_eq!(h.app.session.doc.point_clouds[0].transform, initial_transform);
 
         let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn changing_alignment_target_preserves_mesh_occurrence_picks() {
+        let mut dialog = build_dialog(None);
+        let mesh = Sel::Occurrence { path: vec![12] };
+        dialog.inputs[0].items.push(mesh.clone());
+        sync_inputs(&mut dialog, true);
+        assert_eq!(dialog.inputs.first().unwrap().label, "Primary plane");
+        sync_inputs(&mut dialog, false);
+        assert_eq!(dialog.inputs[0].items, vec![mesh]);
     }
 
     #[test]

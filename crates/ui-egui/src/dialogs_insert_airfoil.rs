@@ -3,11 +3,11 @@
 //! the position, the angle, and whether it is mirrored) with a live preview, and OK adds it
 //! (#14202).
 
-use crate::ui_kit::BackingTooltipExt as _;
+use crate::tool_form::{Field, Numeric, render};
 use serde_json::{Value, json};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, form_row};
+use crate::dialogs::{Dialog, Kind};
 
 /// Largest chord the dialog takes, in mm.
 const MAX_CHORD: f64 = 1e6;
@@ -43,31 +43,21 @@ pub fn title() -> &'static str {
 
 pub fn rows(ui: &mut egui::Ui, a: &mut Airfoil) {
     let name = std::path::Path::new(&a.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| a.path.clone());
-    form_row(ui, tr!("ui.file"), |ui| {
-        ui.label(name).backing_on_hover_text(&a.path);
-    });
-    form_row(ui, tr!("insert_airfoil.chord"), |ui| {
-        let r = crate::ui_kit::number_field(ui, &mut a.chord, 0.001..=MAX_CHORD, 1.0, " mm");
-        crate::scenario::publish_handle("dialog:insert_airfoil:chord", r.rect.center());
-    });
-    form_row(ui, tr!("insert_airfoil.pivot"), |ui| {
-        let r = crate::ui_kit::number_field(ui, &mut a.pivot, -10.0..=10.0, 0.01, "").backing_on_hover_text(tr!("insert_airfoil.pivot_help"));
-        crate::scenario::publish_handle("dialog:insert_airfoil:pivot", r.rect.center());
-    });
-    for (label, v, handle) in [("X", &mut a.x, "dialog:insert_airfoil:x"), ("Y", &mut a.y, "dialog:insert_airfoil:y")] {
-        form_row(ui, label, |ui| {
-            let r = crate::ui_kit::number_field(ui, v, -1e9..=1e9, 0.5, " mm");
-            crate::scenario::publish_handle(handle, r.rect.center());
-        });
-    }
-    form_row(ui, tr!("ui.angle"), |ui| {
-        let r = crate::ui_kit::number_field(ui, &mut a.angle, -360.0..=360.0, 1.0, "\u{b0}");
-        crate::scenario::publish_handle("dialog:insert_airfoil:angle", r.rect.center());
-    });
-    form_row(ui, "", |ui| {
-        let r = crate::ui_kit::checkbox(ui, tr!("ui.flip"), &mut a.flip);
-        crate::scenario::publish_handle("dialog:insert_airfoil:flip", r.rect.center());
-    });
+    render(
+        ui,
+        [
+            Field::value("file", tr!("ui.file"), &name).with_help(&a.path),
+            Field::numeric("chord", Numeric::Number(tr!("insert_airfoil.chord"), &mut a.chord, 0.001..=MAX_CHORD, 1.0, " mm"))
+                .target("dialog:insert_airfoil:chord"),
+            Field::numeric("pivot", Numeric::Number(tr!("insert_airfoil.pivot"), &mut a.pivot, -10.0..=10.0, 0.01, ""))
+                .with_help(tr!("insert_airfoil.pivot_help"))
+                .target("dialog:insert_airfoil:pivot"),
+            Field::numeric("x", Numeric::Number("X", &mut a.x, -1e9..=1e9, 0.5, " mm")).target("dialog:insert_airfoil:x"),
+            Field::numeric("y", Numeric::Number("Y", &mut a.y, -1e9..=1e9, 0.5, " mm")).target("dialog:insert_airfoil:y"),
+            Field::numeric("angle", Numeric::Number(tr!("ui.angle"), &mut a.angle, -360.0..=360.0, 1.0, "°")).target("dialog:insert_airfoil:angle"),
+            Field::toggle("flip", tr!("ui.flip"), &mut a.flip).target("dialog:insert_airfoil:flip"),
+        ],
+    );
 }
 
 /// The command OK runs (and the preview shows).

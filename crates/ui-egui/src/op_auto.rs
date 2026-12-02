@@ -300,7 +300,8 @@ pub(crate) fn picked_id() -> egui::Id {
 /// The Operation row of a window that chooses by itself: any pick there, the shown option
 /// included, is the user's, and the window stops choosing. Returns whether there was one.
 pub fn op_row(ui: &mut egui::Ui, id: &str, operation: &mut usize) -> bool {
-    let picked = crate::dialogs::form_row(ui, "Operation", |ui| crate::ui_kit::dropdown_picked(ui, id, operation, &crate::dialogs::OP_LABELS));
+    let mut picked = false;
+    crate::tool_form::render(ui, [crate::tool_form::Field::pick_choice(id, "Operation", operation, &crate::dialogs::OP_LABELS, &mut picked)]);
     if picked {
         ui.ctx().data_mut(|d| d.insert_temp(picked_id(), true));
     }

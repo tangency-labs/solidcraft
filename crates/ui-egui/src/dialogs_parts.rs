@@ -4,14 +4,13 @@
 //! seats the same part in each; without one the part goes at the origin. The live preview shows it
 //! placed.
 
-use crate::ui_kit::{choice_row, text_row};
-use egui::vec2;
 use serde_json::{Value, json};
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, combo, form_row};
+use crate::dialogs::Kind;
 use crate::selection::{EDGES, FACES, SelInput};
+use crate::tool_form::{Field, render};
 
 /// One family of the library.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,11 +34,9 @@ pub(crate) fn thread_row(ui: &mut egui::Ui, f: &Family, modeled: &mut bool) {
         *modeled = false;
         return;
     }
-    form_row(ui, "Modeled thread", |ui| crate::dialogs::check(ui, modeled));
+    render(ui, [Field::toggle("pt_modeled", "Modeled thread", modeled)]);
     if *modeled {
-        ui.vertical(|ui| {
-            crate::ui_kit::text(ui, tr!("parts.thread.modeled_hint"), crate::ui_kit::Text::Note("parts_modeled"));
-        });
+        render(ui, [Field::hint("parts_modeled", tr!("parts.thread.modeled_hint"))]);
     }
 }
 
@@ -208,13 +205,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
         }
     };
     if lib.is_empty() {
-        ui.vertical(|ui| {
-            crate::ui_kit::text(
-                ui,
-                solidcraft_ui_text::tr_label("the parts library is not available"),
-                crate::ui_kit::Text::Note("parts_unavailable"),
-            );
-        });
+        render(ui, [Field::hint("parts_unavailable", solidcraft_ui_text::tr_label("the parts library is not available"))]);
         return false;
     }
     // The Unit system list picks metric or inch; Type lists that system's families. The system
@@ -222,7 +213,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
     let current = lib.get(k.family).map_or("metric", |f| f.system.as_str());
     let mut system = SYSTEMS.iter().position(|s| s.0 == current).unwrap_or(0);
     let was_system = system;
-    choice_row(ui, "Unit system", "pt_system", &mut system, &SYSTEMS.map(|s| s.1));
+    render(ui, [Field::choice("pt_system", "Unit system", &mut system, &SYSTEMS.map(|s| s.1))]);
     let system_id = SYSTEMS.get(system).map_or("metric", |s| s.0);
     if system != was_system
         && let Some(first) = lib.iter().position(|f| f.system == system_id)
@@ -240,7 +231,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut pick = shown.iter().position(|i| *i == k.family).unwrap_or(0);
     let before = pick;
-    choice_row(ui, "Type", "pt_family", &mut pick, &refs);
+    render(ui, [Field::choice("pt_family", "Type", &mut pick, &refs)]);
     if pick != before
         && let Some(i) = shown.get(pick)
     {
@@ -251,7 +242,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
     let Some(f) = lib.get(k.family) else { return false };
     let sizes: Vec<&str> = f.sizes.iter().map(|s| s.0.as_str()).collect();
     let was_size = k.size;
-    choice_row(ui, "Size", "pt_size", &mut k.size, &sizes);
+    render(ui, [Field::choice("pt_size", "Size", &mut k.size, &sizes)]);
     // Each size has a default length of its own, so a new size resolves the Length list again.
     if k.size != was_size {
         k.length = None;
@@ -260,41 +251,30 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
         let labels: Vec<String> = ls.iter().map(|l| length_label(app, &f.id, *l)).collect();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let mut i = k.length.unwrap_or_else(|| default_length(f, k.size, ls));
-        form_row(ui, "Length", |ui| {
-            combo(ui, "pt_len", &refs, &mut i);
-            k.length = Some(i);
-        });
+        render(ui, [Field::choice("pt_len", "Length", &mut i, &refs)]);
+        k.length = Some(i);
     }
     thread_row(ui, f, &mut k.modeled);
-    if crate::ui_kit::checkbox_row(ui, "pt_flip", "Flip", k.flip) {
-        k.flip = !k.flip;
-    }
-    text_row(ui, "Name", &mut k.name, tr!("parts.automatic_name"));
+    render(ui, [Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip")]);
+    render(
+        ui,
+        [Field::content("name", crate::tool_form::Content::Text { label: "Name", value: &mut k.name, placeholder: tr!("parts.automatic_name") })],
+    );
     // The part, and its table values.
     let key = (k.family, k.size, k.length);
-    let tex_id = egui::Id::unique("sc_part_picture");
     if k.picture != Some(key) {
-        let tex = insert_params(&lib, k, &[])
-            .ok()
-            .and_then(|p| picture(&p))
-            .map(|img| std::sync::Arc::new(crate::ui_kit::PreviewTextures::load(ui.ctx(), "sc_part_picture", img)));
-        ui.data_mut(|d| match tex {
-            Some(t) => {
-                d.insert_temp(tex_id, t);
-            }
-            None => d.remove::<std::sync::Arc<crate::ui_kit::PreviewTextures>>(tex_id),
-        });
+        let image = insert_params(&lib, k, &[]).ok().and_then(|p| picture(&p));
+        crate::tool_form::register_model_preview(ui.ctx(), "sc_part_picture", image);
         k.picture = Some(key);
     }
-    ui.vertical(|ui| match ui.data(|d| d.get_temp::<std::sync::Arc<crate::ui_kit::PreviewTextures>>(tex_id)) {
-        Some(textures) => {
-            let (rect, response) = ui.allocate_exact_size(vec2(180.0, 135.0), egui::Sense::hover());
-            crate::ui_kit::file_preview(ui, response.id.with("preview"), rect, Some(textures.art()), response.hovered(), 1.0);
-        }
-        None => {
-            crate::ui_kit::text(ui, solidcraft_ui_text::tr_label("no picture"), crate::ui_kit::Text::Note("parts_picture"));
-        }
-    });
+    render(
+        ui,
+        [Field::accessory(
+            "parts_picture",
+            crate::tool_form::Accessory::ModelPreview { resource: "sc_part_picture", fallback: solidcraft_ui_text::tr_label("no picture") },
+        )
+        .target("dialog:part_picture")],
+    );
     if let Some((_, row)) = f.sizes.get(k.size)
         && let Some(o) = row.as_object()
     {
@@ -303,25 +283,18 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pt, inputs: &[SelInpu
         // the table.
         for (key, v) in o.iter().filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard")) {
             let label = dimension_label(key).map_or_else(|| key.replace('_', " "), str::to_string);
-            form_row(ui, &label, |ui| {
-                crate::ui_kit::text(
-                    ui,
-                    &v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_else(|| v.to_string()),
-                    crate::ui_kit::Text::Cell,
-                );
-            });
+            let value = v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_else(|| v.to_string());
+            render(ui, [Field::value(key, &label, &value)]);
         }
     }
+    let mut hints = Vec::new();
     if f.sizes.get(k.size).is_some_and(|(_, row)| row.get("in_standard") == Some(&Value::Bool(false))) {
-        ui.vertical(|ui| {
-            crate::ui_kit::text(ui, tr!("parts.size_not_in_standard"), crate::ui_kit::Text::Note("parts_not_in_standard"));
-        });
+        hints.push(Field::hint("parts_not_in_standard", tr!("parts.size_not_in_standard")));
     }
     if inputs.first().is_some_and(|i| i.items.is_empty()) {
-        ui.vertical(|ui| {
-            crate::ui_kit::text(ui, tr!("parts.placement_hint"), crate::ui_kit::Text::Note("parts_placement"));
-        });
+        hints.push(Field::hint("parts_placement", tr!("parts.placement_hint")));
     }
+    render(ui, hints);
     false
 }
 
@@ -370,6 +343,79 @@ mod tests {
                        {"size": "M6", "head_diameter": 10, "default_length": 20}], "lengths": [10, 16, 20]},
             {"family": "bearing", "name": "Deep Groove Ball Bearing", "standard": "", "sizes": [{"size": "608", "bore": 8}], "lengths": null},
         ]}))
+    }
+
+    #[test]
+    fn insert_part_shows_its_object_on_the_grid_and_lifts_it_on_hover() {
+        use crate::{dialogs, ui_kit};
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.start("parts.insert");
+        let lib = families(&app.session.execute("parts.library", &json!({})).unwrap());
+        let Kind::Part(part) = &mut app.dialog.as_mut().unwrap().kind else { panic!("expected Insert Part") };
+        part.family = lib.iter().position(|family| family.id == "bearing").unwrap();
+        part.size = lib[part.family].sizes.iter().position(|(size, _)| size == "608").unwrap();
+        part.lib = Some(lib);
+        part.name = "Idler bearing".into();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 960.));
+        let mut textures = Default::default();
+        let mut rest = egui::Rect::NOTHING;
+        for index in 0..28 {
+            let events = if index == 12 {
+                vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("dialog:part_picture").unwrap().center())]
+            } else {
+                vec![]
+            };
+            solidcraft_ui_registry::clear_handles();
+            let frame = ctx
+                .run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(index as f64 / 60.), events, ..Default::default() }, |ui| {
+                    dialogs::show(&mut app, ui.ctx())
+                });
+            ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+            if index != 11 && index != 27 {
+                continue;
+            }
+            let slot = solidcraft_ui_registry::rect_of("dialog:part_picture").unwrap();
+            let area = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && slot.contains(mesh.calc_bounds().center()) => {
+                        Some(mesh.calc_bounds())
+                    }
+                    _ => None,
+                })
+                .next_back()
+                .unwrap();
+            let grid_drawn = frame.shapes.iter().any(|clipped| {
+                slot.intersects(clipped.clip_rect)
+                    && matches!(&clipped.shape, egui::Shape::Path(path) if matches!(path.stroke.color, egui::epaint::ColorMode::UV(_)))
+            });
+            assert!(grid_drawn, "the preview has the standard model-view grid");
+            if index == 11 {
+                rest = area;
+            } else {
+                assert!(area.center().y < rest.center().y - 3., "model must lift on hover: {rest:?} -> {area:?}");
+            }
+            if let Some(dir) = std::env::var_os("SOLIDCRAFT_PART_PREVIEW_EVIDENCE") {
+                let header = solidcraft_ui_registry::rect_of("dialog:header").unwrap();
+                let footer = solidcraft_ui_registry::rect_of("dialog:footer").unwrap();
+                let filename = if index == 11 { "insert-part-bearing.png" } else { "insert-part-bearing-hover.png" };
+                let bounds = header.union(footer).expand(5.);
+                let scale = frame.pixels_per_point;
+                let screen_image = ui_kit::test_raster(&ctx, frame.shapes, scale, screen, &textures);
+                image::imageops::crop_imm(
+                    &screen_image,
+                    (bounds.min.x * scale).round() as u32,
+                    (bounds.min.y * scale).round() as u32,
+                    (bounds.width() * scale).round() as u32,
+                    (bounds.height() * scale).round() as u32,
+                )
+                .to_image()
+                .save(std::path::Path::new(&dir).join(filename))
+                .unwrap();
+            }
+        }
     }
 
     #[test]

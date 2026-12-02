@@ -17,7 +17,7 @@ use solidcraft_engine::doc::{Document, FeatureKind};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::ui_kit::BackingTooltipExt as _;
+use crate::tool_form::{Field, render};
 
 /// A feature dialog that drew (or is drawing) its own sketch.
 pub struct InlineSketch {
@@ -68,11 +68,9 @@ pub fn offer_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
         return;
     }
     let label = solidcraft_ui_text::tr_label("New Sketch");
-    let button = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal).backing_on_hover_text(tr!("dialog.new_sketch_hint"));
-    crate::scenario::publish_handle("dialog:new_sketch", button.rect.center());
-    if button.clicked() {
-        d.new_sketch = true;
-    }
+    let mut create = false;
+    render(ui, [Field::action("new_sketch", label, true, &mut create).with_help(tr!("dialog.new_sketch_hint")).target("dialog:new_sketch")]);
+    d.new_sketch |= create;
 }
 
 /// Put `d` aside and open a sketch: on `plane` when one was clicked, otherwise through Create

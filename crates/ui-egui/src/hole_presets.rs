@@ -6,7 +6,7 @@ use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
 use crate::dialogs::{Dialog, Kind};
-use crate::ui_kit::{self, BackingTooltipExt as _, Button, Text};
+use crate::ui_kit::{self, Text};
 use solidcraft_ui_text::tr_by_id;
 
 const MAX_PRESETS: usize = 64;
@@ -350,6 +350,8 @@ impl Preset {
         opts.clearance = self.clearance.is_some();
         opts.head = 0;
         opts.head_filled = None;
+        opts.clearance_drafts.clear();
+        opts.recess_drafts = Default::default();
         if let Some(clearance) = &self.clearance {
             opts.clearance_size.clone_from(&clearance.size);
             opts.clearance_fit =
@@ -415,8 +417,13 @@ impl<'de> Deserialize<'de> for Library {
 
 impl Library {
     fn find(&self, name: &str) -> Option<usize> {
-        let name = name.to_lowercase();
-        self.0.iter().position(|preset| preset.name.to_lowercase() == name)
+        if name.is_empty() {
+            return None;
+        }
+        self.0.iter().position(|item| item.name == name).or_else(|| {
+            let folded = name.to_lowercase();
+            self.0.iter().position(|item| item.name.to_lowercase() == folded)
+        })
     }
 
     fn save(&mut self, d: &Dialog, name: &str, doc: &Document) -> Result<(), &'static str> {
@@ -504,9 +511,19 @@ pub(crate) fn options(app: &mut crate::SolveApp, ui: &mut egui::Ui, d: &Dialog) 
     if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
         return;
     }
-    ui_kit::section(ui, "hole_options", "Options", true, |ui| {
-        ui_kit::checkbox(ui, tr!("hole.remember_last"), &mut app.preferences.hole_remember).backing_on_hover_text(tr!("hole.remember_last_tip"));
-    });
+    use crate::tool_form::{Field, render};
+    render(
+        ui,
+        [Field::section(
+            "hole_options",
+            "Options",
+            true,
+            vec![
+                Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember)
+                    .with_help(tr!("hole.remember_last_tip")),
+            ],
+        )],
+    );
 }
 
 /// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks
@@ -550,96 +567,53 @@ pub(crate) fn rows(ui: &mut egui::Ui, d: &mut Dialog, library: &mut Library, doc
     }
     let id = egui::Id::unique("personal_hole_presets_panel");
     let mut state = if reset { PanelState::default() } else { ui.ctx().data_mut(|data| data.get_temp::<PanelState>(id)).unwrap_or_default() };
-    ui_kit::section(ui, "personal_hole_presets", "hole_presets.title", false, |ui| {
-        ui.label(tr!("hole_presets.scope"));
-        crate::dialogs::form_row(ui, "hole_presets.preset", |ui| {
-            let before = library.find(&state.selected).map_or(0, |index| index + 1);
-            let mut selected = before;
-            let dirty = library.modified(&state.selected, d, doc);
-            let display = library.find(&state.selected).and_then(|index| library.0.get(index)).map_or_else(
-                || tr!("hole_presets.select").to_string(),
-                |preset| {
-                    if dirty { format!("* {}", preset.name) } else { preset.name.clone() }
-                },
-            );
-            let height = ui_kit::row_height();
-            let width = (ui.available_width() - height - ui.spacing().item_spacing.x).max(1.0);
-            ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let response = ui_kit::dropdown_menu(ui, "personal_hole_preset_choice", &display, |ui| {
-                    let placeholder = ui_kit::list_picker(ui, "hole_presets_select", tr!("hole_presets.select"), selected == 0);
-                    if placeholder.clicked() {
-                        selected = 0;
-                    }
-                    crate::scenario::publish_handle(&format!("dialog:hole_presets.preset:{}", tr!("hole_presets.select")), placeholder.rect.center());
-                    for (index, preset) in library.0.iter().enumerate() {
-                        let option = ui_kit::list_picker(ui, &format!("hole_preset_{index}"), &preset.name, selected == index + 1);
-                        if option.clicked() {
-                            selected = index + 1;
-                        }
-                        crate::scenario::publish_handle(&format!("dialog:hole_presets.preset:{}", preset.name), option.rect.center());
-                    }
-                });
-                response.widget_info(|| {
-                    let mut info = egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), tr!("hole_presets.preset"));
-                    info.current_text_value = Some(display.clone());
-                    info
-                });
-            });
-            if selected != before {
-                let preset = selected.checked_sub(1).and_then(|index| library.0.get(index));
-                state.selected = preset.map_or_else(String::new, |preset| preset.name.clone());
-                state.error = preset.and_then(|preset| preset.recall(d).err());
-                state.prompt = None;
-                state.confirming_delete = false;
-            }
-            let modified = library.modified(&state.selected, d, doc);
-            ui.add_enabled_ui(modified, |ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(height, height), egui::Sense::hover());
-                let save = ui_kit::icon_button_at(ui, rect, "save", tr!("hole_presets.overwrite"));
-                crate::scenario::publish_target("dialog:hole_presets:overwrite", save.rect);
-                if save.clicked() {
-                    state.error = library.overwrite(&state.selected, d, doc).err();
-                    state.confirming_delete = false;
-                }
-            });
-        });
-        let chosen = library.find(&state.selected);
-        ui.horizontal_wrapped(|ui| {
-            if ui_kit::button(ui, tr!("hole_presets.save"), Button::Normal).clicked() {
-                state.prompt = Some(NamePrompt { name: String::new(), renaming: false });
-                state.error = None;
-                state.confirming_delete = false;
-            }
-            if ui_kit::button(ui, tr!("hole_presets.rename"), ui_kit::Button::Enabled(chosen.is_some())).clicked() {
-                state.prompt = Some(NamePrompt { name: state.selected.clone(), renaming: true });
-                state.error = None;
-                state.confirming_delete = false;
-            }
-            if ui_kit::button(ui, tr!("hole_presets.delete"), ui_kit::Button::Enabled(chosen.is_some())).clicked() {
-                state.confirming_delete = true;
-                state.error = None;
-            }
-        });
-        if state.confirming_delete {
-            ui.label(tr!("hole_presets.delete_prompt"));
-            ui.horizontal_wrapped(|ui| {
-                if ui_kit::button(ui, tr!("hole_presets.confirm_delete"), Button::Normal).clicked() {
-                    if let Some(index) = library.find(&state.selected) {
-                        library.0.remove(index);
-                    }
-                    state = PanelState::default();
-                }
-                if ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked() {
-                    state.confirming_delete = false;
-                }
-            });
+    if !crate::tool_form::expanded(ui, "personal_hole_presets", "hole_presets.title", false) {
+        ui.ctx().data_mut(|data| data.insert_temp(id, state));
+        return;
+    }
+    let intent = crate::tool_form::presets::personal(
+        ui,
+        crate::tool_form::presets::Personal {
+            prefix: "hole_presets",
+            label: "preset",
+            count: library.0.len(),
+            name: &|index| library.0.get(index).map(|item| item.name.as_str()),
+            active: library.find(&state.selected),
+            selected: &state.selected,
+            modified: library.modified(&state.selected, d, doc),
+            confirming: state.confirming_delete,
+            error: state.error.filter(|_| state.prompt.is_none()),
+        },
+    );
+    if let Some(selected) = intent.select
+        && selected != state.selected
+    {
+        state.selected = selected;
+        state.error = library.find(&state.selected).and_then(|index| library.0.get(index)).and_then(|item| item.recall(d).err());
+        state.prompt = None;
+        state.confirming_delete = false;
+    }
+    if intent.overwrite {
+        state.error = library.overwrite(&state.selected, d, doc).err();
+        state.confirming_delete = false;
+    }
+    if intent.save || intent.rename {
+        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename });
+        state.error = None;
+        state.confirming_delete = false;
+    }
+    if intent.delete {
+        state.confirming_delete = true;
+        state.error = None;
+    }
+    if intent.confirm {
+        if let Some(index) = library.find(&state.selected) {
+            library.0.remove(index);
         }
-        if state.prompt.is_none()
-            && let Some(error) = state.error
-        {
-            ui_kit::text(ui, tr_by_id(error), Text::Report("hole_presets_error", true));
-        }
-    });
+        state = PanelState::default();
+    } else if intent.cancel {
+        state.confirming_delete = false;
+    }
     ui.ctx().data_mut(|data| data.insert_temp(id, state));
 }
 

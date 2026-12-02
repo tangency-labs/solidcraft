@@ -2,6 +2,7 @@
 use serde_json::{Value, json};
 use solidcraft_engine::doc::physical_material::{Family, MaterialCard, PropertyData, admit_card};
 
+use crate::tool_form::{Content, Field, Report, render};
 use crate::{SolveApp, ui_kit};
 use solidcraft_ui_text::tr_by_id;
 
@@ -70,48 +71,47 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Panel::feature_frame(ctx, app.ui.layout, side),
     )
     .width((solidcraft_theme::Tokens::get().form_card_width * 3.0).min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
+    use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
+    let header = ToolHeader { icon: solidcraft_engine::find_command("material.properties.validate").map_or("", |c| c.icon), title: title };
+    let host = ToolHost::new(panel, header, ToolActions::confirm(true), "material_card_review", moved, docked);
     let mut close = false;
-    panel.window(ctx).show(ctx, |ui| {
-        let (closed, action) = panel.feature(
-            ui,
-            ui_kit::FeatureOptions {
-                icon: solidcraft_engine::find_command("material.properties.validate").map_or("", |c| c.icon),
-                title,
-                drag_key: "material_card_review",
-                moved,
-                docked,
-                apply_label: None,
-            },
-            false,
-            true,
-            |ui| {
-                ui_kit::text(ui, tr!("ui.material_review.scope"), ui_kit::Text::Hint("manage"));
-                ui_kit::text(ui, tr!("ui.material_review.input"), ui_kit::Text::Report("material_input_label", false));
-                let response = ui_kit::text_area(
-                    ui,
-                    tr!("ui.material_review.input"),
-                    egui::Id::unique("sc_material_card_input"),
-                    &mut window.input,
-                    5,
-                    MAX_BYTES,
-                );
-                crate::scenario::publish_handle("review:input", response.rect.center());
-                if response.changed() {
-                    window.reviewed = None;
-                    window.error = None;
-                }
-                if ui_kit::button(ui, tr!("ui.material_review.review"), ui_kit::Button::Normal).clicked() {
-                    window.review(app);
-                }
-                if let Some(error) = &window.error {
-                    ui_kit::text(ui, error, ui_kit::Text::Report("material_error", true));
-                }
-                if let Some((card, report)) = &window.reviewed {
-                    show_card(ui, card, report);
-                }
-                ui_kit::ComputeStatus { text: None, busy: false, applying: false }
-            },
-        );
+    host.panel.window(ctx).show(ctx, |ui| {
+        let (closed, action) = host.show(ui, None, |ui| {
+            let mut changed = false;
+            let mut review = false;
+            render(
+                ui,
+                [
+                    Field::hint("manage", tr!("ui.material_review.scope")),
+                    Field::content(
+                        "sc_material_card_input",
+                        Content::Multiline {
+                            label: tr!("ui.material_review.input"),
+                            value: &mut window.input,
+                            rows: 5,
+                            limit: MAX_BYTES,
+                            changed: &mut changed,
+                        },
+                    )
+                    .target("review:input"),
+                    Field::action("review_card", tr!("ui.material_review.review"), true, &mut review),
+                ],
+            );
+            if changed {
+                window.reviewed = None;
+                window.error = None;
+            }
+            if review {
+                window.review(app);
+            }
+            if let Some(error) = &window.error {
+                render(ui, [Field::content("material_error", Content::Report(&[Report::Error(error.clone())]))]);
+            }
+            if let Some((card, report)) = &window.reviewed {
+                render(ui, [Field::content("material_card", Content::Report(&card_report(card, report)))]);
+            }
+            ui_kit::ComputeStatus { text: None, busy: false, applying: false }
+        });
         close = closed || matches!(action, ui_kit::Action::Ok | ui_kit::Action::Cancel);
     });
     if !close {
@@ -119,112 +119,123 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-fn value(ui: &mut egui::Ui, field: &str, value: Option<String>, unit: &str) {
+fn value(rows: &mut Vec<Report>, field: &str, value: Option<String>, unit: &str) {
     let value = value.unwrap_or_else(|| tr!("ui.material_review.unknown").to_string());
-    ui_kit::text(ui, &format!("{field}: {value} {unit}"), ui_kit::Text::Report(field, false));
+    rows.push(Report::line(field, format!("{field}: {value} {unit}")));
 }
 
-fn numbers(ui: &mut egui::Ui, field: &str, values: &[f64], unit: &str) {
-    value(ui, field, Some(values.iter().map(|v| format!("{v:e}")).collect::<Vec<_>>().join(", ")), unit);
+fn numbers(rows: &mut Vec<Report>, field: &str, values: &[f64], unit: &str) {
+    value(rows, field, Some(values.iter().map(|v| format!("{v:e}")).collect::<Vec<_>>().join(", ")), unit);
 }
 
 /// Review a saved card inside the existing physical-material assignment panel.
 /// Reading properties never changes the assigned density or the candidate reviewer.
 pub(crate) fn show_saved_material(ui: &mut egui::Ui, doc: &solidcraft_engine::doc::Document, name: &str) {
-    value(ui, tr!("Density"), doc.material_density(name).map(|density| density.to_string()), "g/cm³");
+    let mut rows = Vec::new();
+    value(&mut rows, tr!("Density"), doc.material_density(name).map(|density| density.to_string()), "g/cm³");
     let Some(record) = doc.user_material(name).and_then(|material| material.physical_card.as_ref()) else {
-        value(ui, tr!("ui.material_review.properties"), None, "");
+        value(&mut rows, tr!("ui.material_review.properties"), None, "");
+        render(ui, [Field::content("material_values", Content::Report(&rows))]);
         return;
     };
+    render(ui, [Field::content("material_values", Content::Report(&rows))]);
     show_record(ui, record);
 }
 
 /// Read-only card preview shared by the saved-material panel and library picker.
 pub(crate) fn show_record(ui: &mut egui::Ui, record: &solidcraft_engine::doc::physical_material::ValidatedCard) {
-    ui_kit::section(ui, "saved_physical_card", tr!("ui.material_review.properties"), false, |ui| {
-        let card = record.card();
-        match card.validate() {
-            Ok(report) => show_card(ui, card, &json!({"validation":report})),
-            Err(error) => {
-                ui_kit::text(ui, &error.to_string(), ui_kit::Text::Report("material_error", true));
-            }
-        }
-    });
+    let make_rows = || record_rows(record);
+    render(ui, [Field::content("saved_physical_card", Content::ReportSection { label: tr!("ui.material_review.properties"), rows: &make_rows })]);
 }
 
-fn show_card(ui: &mut egui::Ui, card: &MaterialCard, report: &Value) {
-    ui_kit::divider(ui, "material_card");
-    ui_kit::text(ui, &card.designation, ui_kit::Text::Report("designation", false));
+pub(crate) fn record_rows(record: &solidcraft_engine::doc::physical_material::ValidatedCard) -> Vec<Report> {
+    let card = record.card();
+    match card.validate() {
+        Ok(report) => card_report(card, &json!({"validation":report})),
+        Err(error) => vec![Report::Error(error.to_string())],
+    }
+}
+
+fn card_report(card: &MaterialCard, report: &Value) -> Vec<Report> {
+    let mut rows = vec![Report::line("designation", &card.designation)];
     // Schema identifiers are inert metadata, not translated source claims or assigned body axes.
     let family = serde_json::to_value(card.family).unwrap_or(Value::Null);
-    value(ui, "family", family.as_str().map(str::to_string), "");
-    ui_kit::text(ui, tr!("ui.material_review.properties"), ui_kit::Text::Report("properties", false));
+    value(&mut rows, "family", family.as_str().map(str::to_string), "");
+    rows.push(Report::line("properties", tr!("ui.material_review.properties")));
     for &kind in KINDS {
         let label = format!("ui.material_review.{kind}");
         let Some(property) = card.properties.iter().find(|p| p.data.kind() == kind) else {
-            ui_kit::text(ui, &format!("{}: {}", tr_by_id(&label), tr!("ui.material_review.unknown")), ui_kit::Text::Report(kind, false));
+            rows.push(Report::line(kind, format!("{}: {}", tr_by_id(&label), tr!("ui.material_review.unknown"))));
             continue;
         };
-        ui_kit::section(ui, kind, tr_by_id(&label), true, |ui| {
-            show_data(ui, &property.data);
+        {
+            let mut properties = Vec::new();
+            data_rows(&mut properties, &property.data);
             if let Some(axes) = serde_json::to_value(&property.data)
                 .ok()
                 .and_then(|d| d.get("axes").or_else(|| d.get("model").and_then(|m| m.get("axes"))).and_then(Value::as_str).map(str::to_string))
             {
                 let axes = if axes == "wood_lrt" { "wood_lrt (1=L, 2=R, 3=T)".to_string() } else { axes };
-                value(ui, "axes", Some(axes), "");
-                ui_kit::text(ui, tr!("ui.material_review.axes"), ui_kit::Text::Report("axes", false));
+                value(&mut properties, "axes", Some(axes), "");
+                properties.push(Report::line("axes", tr!("ui.material_review.axes")));
             }
-            ui_kit::text(ui, tr!("ui.material_review.conditions"), ui_kit::Text::Report("conditions", false));
+            properties.push(Report::line("conditions", tr!("ui.material_review.conditions")));
             let c = &property.conditions;
-            value(ui, "temperature_k", c.temperature_k.map(|v| v.to_string()), "K");
-            value(ui, "state", c.state.clone(), "");
+            value(&mut properties, "temperature_k", c.temperature_k.map(|v| v.to_string()), "K");
+            value(&mut properties, "state", c.state.clone(), "");
             if card.family == Family::Wood || c.moisture_dry_basis_kg_kg.is_some() {
-                value(ui, "moisture_dry_basis_kg_kg", c.moisture_dry_basis_kg_kg.map(|v| v.to_string()), tr!("ui.material_review.moisture_unit"));
+                value(
+                    &mut properties,
+                    "moisture_dry_basis_kg_kg",
+                    c.moisture_dry_basis_kg_kg.map(|v| v.to_string()),
+                    tr!("ui.material_review.moisture_unit"),
+                );
             }
             if card.family == Family::Polymer || c.strain_rate_per_s.is_some() {
-                value(ui, "strain_rate_per_s", c.strain_rate_per_s.map(|v| v.to_string()), "s⁻¹");
+                value(&mut properties, "strain_rate_per_s", c.strain_rate_per_s.map(|v| v.to_string()), "s⁻¹");
             }
-            ui_kit::text(ui, tr!("ui.material_review.source"), ui_kit::Text::Report("source", false));
+            properties.push(Report::line("source", tr!("ui.material_review.source")));
             if let Some(source) = card.sources.iter().find(|s| s.id == property.source_id) {
-                ui_kit::text(ui, &source.title, ui_kit::Text::Report("source_title", false));
-                value(ui, "source_id", Some(source.id.clone()), "");
-                value(ui, "kind", serde_json::to_value(source.kind).ok().and_then(|v| v.as_str().map(str::to_string)), "");
-                value(ui, "license", source.license.clone(), "");
-                value(ui, "reference", source.reference.clone(), "");
+                properties.push(Report::line("source_title", &source.title));
+                value(&mut properties, "source_id", Some(source.id.clone()), "");
+                value(&mut properties, "kind", serde_json::to_value(source.kind).ok().and_then(|v| v.as_str().map(str::to_string)), "");
+                value(&mut properties, "license", source.license.clone(), "");
+                value(&mut properties, "reference", source.reference.clone(), "");
             }
-        });
-    }
-    if let Some(moduli) = report.get("validation").and_then(|v| v.get("isotropic_moduli")).filter(|v| v.is_object()) {
-        ui_kit::text(ui, tr!("ui.material_review.derived"), ui_kit::Text::Report("derived", false));
-        for field in ["shear_pa", "bulk_pa"] {
-            value(ui, field, moduli.get(field).and_then(Value::as_f64).map(|v| format!("{v:e}")), "Pa");
+            rows.push(Report::Section { id: kind.into(), label: tr_by_id(&label).into(), expanded: true, rows: properties });
         }
     }
-    ui_kit::text(ui, tr!("ui.material_review.claims"), ui_kit::Text::Note("claims"));
+    if let Some(moduli) = report.get("validation").and_then(|v| v.get("isotropic_moduli")).filter(|v| v.is_object()) {
+        rows.push(Report::line("derived", tr!("ui.material_review.derived")));
+        for field in ["shear_pa", "bulk_pa"] {
+            value(&mut rows, field, moduli.get(field).and_then(Value::as_f64).map(|v| format!("{v:e}")), "Pa");
+        }
+    }
+    rows.push(Report::Note("claims".into(), tr!("ui.material_review.claims").into()));
+    rows
 }
 
-fn show_data(ui: &mut egui::Ui, data: &PropertyData) {
+fn data_rows(rows: &mut Vec<Report>, data: &PropertyData) {
     match data {
-        PropertyData::Density { kg_m3 } => numbers(ui, "density", &[*kg_m3], "kg/m³"),
+        PropertyData::Density { kg_m3 } => numbers(rows, "density", &[*kg_m3], "kg/m³"),
         PropertyData::Elasticity { model } => match model {
             solidcraft_engine::doc::physical_material::Elasticity::Isotropic { young_modulus_pa, poisson_ratio } => {
-                numbers(ui, "E", &[*young_modulus_pa], "Pa");
-                numbers(ui, "ν", &[*poisson_ratio], "");
+                numbers(rows, "E", &[*young_modulus_pa], "Pa");
+                numbers(rows, "ν", &[*poisson_ratio], "");
             }
             solidcraft_engine::doc::physical_material::Elasticity::Orthotropic { young_moduli_pa, shear_moduli_pa, poisson_ratios, .. } => {
-                numbers(ui, "E1, E2, E3", young_moduli_pa, "Pa");
-                numbers(ui, "G12, G23, G31", shear_moduli_pa, "Pa");
-                numbers(ui, "ν12, ν23, ν31", poisson_ratios, "");
+                numbers(rows, "E1, E2, E3", young_moduli_pa, "Pa");
+                numbers(rows, "G12, G23, G31", shear_moduli_pa, "Pa");
+                numbers(rows, "ν12, ν23, ν31", poisson_ratios, "");
             }
         },
         PropertyData::TensileStrength { pa } | PropertyData::CompressiveStrength { pa } | PropertyData::YieldStrength { pa } => {
-            numbers(ui, "σ", &[*pa], "Pa");
+            numbers(rows, "σ", &[*pa], "Pa");
         }
-        PropertyData::ShearStrength { pa } => numbers(ui, "τ", &[*pa], "Pa"),
-        PropertyData::ThermalConductivity { w_m_k, .. } => numbers(ui, "k1, k2, k3", w_m_k, "W/(m·K)"),
-        PropertyData::ThermalExpansion { per_k, .. } => numbers(ui, "α1, α2, α3", per_k, "K⁻¹"),
-        PropertyData::SpecificHeat { j_kg_k } => numbers(ui, "c", &[*j_kg_k], "J/(kg·K)"),
+        PropertyData::ShearStrength { pa } => numbers(rows, "τ", &[*pa], "Pa"),
+        PropertyData::ThermalConductivity { w_m_k, .. } => numbers(rows, "k1, k2, k3", w_m_k, "W/(m·K)"),
+        PropertyData::ThermalExpansion { per_k, .. } => numbers(rows, "α1, α2, α3", per_k, "K⁻¹"),
+        PropertyData::SpecificHeat { j_kg_k } => numbers(rows, "c", &[*j_kg_k], "J/(kg·K)"),
     }
 }
 

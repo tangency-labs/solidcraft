@@ -1,7 +1,7 @@
 //! The curves of a Boundary Surface network as the dialog lists them (#24168). An open list of
 //! Curves or Cross curves shows one row per curve, not per pick, named as the command's messages
 //! name it (U1, U2, … and V1, V2, …). A curve on a body's edges has its own continuity and tangent
-//! strength on the line under its row, and while a list is open each curve shows its name as a tag
+//! strength inside its reference card. While a list is open each curve shows its name as a tag
 //! at its middle in the view.
 //!
 //! What a curve's row sets is kept for each of its picks (its input, its body and the pick's
@@ -21,8 +21,7 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::{Chain, Surf, Vec3};
 use crate::selection::{SelInput, items};
-use crate::ui_kit;
-use crate::ui_kit::BackingTooltipExt as _;
+use crate::tool_form::{Accessory, Field, render};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Continuity;
@@ -219,25 +218,92 @@ fn rows(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui, i: usize) -> bool {
     let picks: Vec<Sel> = items(&d.inputs, i).to_vec();
     let label = d.inputs.get(i).map_or("", |inp| inp.label);
     let Kind::Surface(Surf::Boundary { continuity: global, curves: settings, .. }) = &mut d.kind else { return false };
-    let t = Tokens::get();
-    let mut enter = false;
-    let mut hovered: Option<Sel> = None;
-    let mut remove: Option<Vec<Sel>> = None;
-    egui::ScrollArea::vertical().id_salt(("boundary_curves", i)).max_height(t.control_height * 9.5).show(ui, |ui| {
-        for c in &listed {
-            let sels: Vec<&Sel> = c.picks.iter().filter_map(|k| picks.get(*k)).collect();
-            let row = ui_kit::list_row(ui, &format!("{label}:{}", c.name), &format!("{}  {}", c.name, describe(s, &c.chain)));
-            if row.hovered() {
-                hovered = sels.first().map(|x| (*x).clone());
+    let orders = crate::dialogs_surface::boundary_orders();
+    let labels: Vec<_> = orders.iter().map(|g| g.label_id()).collect();
+    let tip = crate::dialogs_surface::continuity_tip(&orders);
+    let (min, max) = (solidcraft_engine::kernel::MIN_TANGENT_STRENGTH, solidcraft_engine::kernel::MAX_TANGENT_STRENGTH);
+    let strength_tip = tr!("ui.boundary_strength_tip", min = &min.to_string(), max = &max.to_string());
+    let mut drafts: Vec<_> = listed
+        .iter()
+        .map(|curve| {
+            let sels: Vec<_> = curve.picks.iter().filter_map(|k| picks.get(*k)).collect();
+            let own = setting(settings, i, &sels).cloned();
+            let before = own.as_ref().and_then(|own| own.continuity).unwrap_or(*global);
+            let strength = own.as_ref().map(|own| own.strength.clone()).unwrap_or_default();
+            let invalid = !strength.trim().is_empty() && !s.doc.eval(&strength, ValueKind::Unitless).is_ok_and(|v| (min..=max).contains(&v));
+            let name = &curve.name;
+            CurveDraft {
+                id: format!("{label}:{name}"),
+                key: format!("boundary:{i}:{:?}", sels.first()),
+                delete_target: format!("dialog:list:{label}:{name}:remove"),
+                summary: format!("{name}  {}", describe(s, &curve.chain)),
+                continuity_id: format!("bo_cont_{name}"),
+                continuity_label: tr!("ui.boundary_curve_continuity", curve = name),
+                strength_id: format!("bo_strength_{name}"),
+                strength_label: tr!("ui.boundary_curve_strength", curve = name),
+                warning: invalid.then(|| tr!("ui.boundary_strength_out_of_range", curve = name, min = &min.to_string(), max = &max.to_string())),
+                selected: orders.iter().position(|g| *g == before).unwrap_or_default(),
+                before,
+                own,
+                strength,
+                removed: false,
+                hovered: false,
+                focused: false,
             }
-            if row.clicked() {
-                remove = Some(sels.iter().map(|x| (*x).clone()).collect());
+        })
+        .collect();
+    let mut fields = Vec::new();
+    for (draft, curve) in drafts.iter_mut().zip(&listed) {
+        if matches!(curve.chain, Chain::Edges { .. }) {
+            let mut children = vec![Field::choice(&draft.continuity_id, &draft.continuity_label, &mut draft.selected, &labels).with_help(&tip)];
+            if draft.before != Continuity::G0 {
+                children.push(
+                    Field::accessory(
+                        &draft.strength_id,
+                        Accessory::ValidatedExpression {
+                            label: &draft.strength_label,
+                            value: &mut draft.strength,
+                            placeholder: "1",
+                            warning: draft.warning.as_deref(),
+                            focused: &mut draft.focused,
+                        },
+                    )
+                    .with_help(&strength_tip),
+                );
             }
-            if matches!(c.chain, Chain::Edges { .. }) {
-                enter |= controls(s, ui, settings, *global, i, &c.name, &sels);
-            }
+            fields.push(Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, &mut draft.hovered, children).with_card_delete(
+                solidcraft_panel_layout::form::CardDelete {
+                    tooltip: solidcraft_ui_text::tr_label("Remove"),
+                    target: &draft.delete_target,
+                    clicked: &mut draft.removed,
+                },
+            ));
+        } else {
+            fields.push(Field::accessory(
+                &draft.id,
+                Accessory::Removable { label: "", summary: &draft.summary, tip: "Remove", remove: &mut draft.removed },
+            ));
         }
-    });
+    }
+    let enter = render(ui, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields })]);
+    let mut hovered = None;
+    let mut remove = None;
+    for (draft, curve) in drafts.into_iter().zip(&listed) {
+        let sels: Vec<_> = curve.picks.iter().filter_map(|k| picks.get(*k)).collect();
+        if draft.hovered || solidcraft_ui_registry::count_of(&format!("dialog:list:{}:hovered", draft.id)) == Some(1.0) {
+            hovered = sels.first().map(|x| (*x).clone());
+        }
+        if draft.removed {
+            remove = Some(sels.iter().map(|x| (*x).clone()).collect::<Vec<_>>());
+        }
+        let g = orders.get(draft.selected).copied().unwrap_or(draft.before);
+        if matches!(curve.chain, Chain::Edges { .. })
+            && (g != draft.before || draft.own.as_ref().map_or("", |v| v.strength.as_str()) != draft.strength)
+        {
+            let continuity = if g == draft.before { draft.own.and_then(|v| v.continuity) } else { chosen(g, *global) };
+            set(settings, i, &sels, continuity, draft.strength);
+        }
+    }
     // The row under the pointer lights its curve's first pick in the view, as an item row does.
     if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| *j == i) {
         let hover = hovered.map(|x| (i, x));
@@ -265,56 +331,24 @@ fn describe(s: &Session, chain: &Chain) -> String {
     }
 }
 
-/// The line under a curve on a body's edges: its continuity, and its tangent strength while it is
-/// tangent or curvature. Whether Enter was pressed in the strength.
-fn controls(s: &Session, ui: &mut egui::Ui, settings: &mut Vec<CurveSetting>, global: Continuity, input: usize, name: &str, picks: &[&Sel]) -> bool {
-    let t = Tokens::get();
-    let own = setting(settings, input, picks).cloned();
-    let before = own.as_ref().and_then(|s| s.continuity).unwrap_or(global);
-    let typed = own.as_ref().map(|s| s.strength.clone()).unwrap_or_default();
-    let (mut g, mut strength) = (before, typed.clone());
-    let orders = crate::dialogs_surface::boundary_orders();
-    let tip = crate::dialogs_surface::continuity_tip(&orders);
-    let (min, max) = (solidcraft_engine::kernel::MIN_TANGENT_STRENGTH, solidcraft_engine::kernel::MAX_TANGENT_STRENGTH);
-    let strength_tip = tr!("ui.boundary_strength_tip", min = &min.to_string(), max = &max.to_string());
-    let continuity_name = tr!("ui.boundary_curve_continuity", curve = name);
-    let strength_name = tr!("ui.boundary_curve_strength", curve = name);
-    let mut enter = false;
-    // A strength the command would refuse: text that is not a value, or a value out of range
-    // (empty is 1).
-    let refused = |text: &str| !text.trim().is_empty() && !s.doc.eval(text, ValueKind::Unitless).is_ok_and(|v| (min..=max).contains(&v));
-    ui_kit::row(ui, "", |ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let width = ui.available_width();
-        let shows = g != Continuity::G0;
-        let gap = if shows { t.space_8 } else { 0.0 };
-        let field = if shows { (width * 0.4).max(0.0) } else { 0.0 };
-        ui.allocate_ui(egui::vec2((width - field - gap).max(0.0), t.control_height), |ui| {
-            ui_kit::named_control(ui, &continuity_name, |ui| {
-                crate::dialogs_surface::continuity_dropdown(ui, &format!("bo_cont_{name}"), &mut g, &orders, &tip)
-            });
-        });
-        if shows {
-            ui.add_space(gap);
-            ui.allocate_ui(egui::vec2(field, t.control_height), |ui| {
-                ui_kit::named_control(ui, &strength_name, |ui| {
-                    // Outlined while the command would refuse it; the caption under the row says why.
-                    let flagged = refused(&strength);
-                    let (pressed, response) = ui_kit::checked_field(ui, &mut strength, "1", flagged);
-                    response.backing_on_hover_text(strength_tip.as_str());
-                    enter |= pressed;
-                });
-            });
-        }
-    });
-    if g != Continuity::G0 && refused(&strength) {
-        ui_kit::warning_caption(ui, "", &tr!("ui.boundary_strength_out_of_range", curve = name, min = &min.to_string(), max = &max.to_string()));
-    }
-    if g != before || strength != typed {
-        let continuity = if g == before { own.and_then(|s| s.continuity) } else { chosen(g, global) };
-        set(settings, input, picks, continuity, strength);
-    }
-    enter
+/// Independently bound per-curve edits, assembled before the shared list is rendered.
+struct CurveDraft {
+    id: String,
+    key: String,
+    delete_target: String,
+    summary: String,
+    continuity_id: String,
+    continuity_label: String,
+    strength_id: String,
+    strength_label: String,
+    warning: Option<String>,
+    selected: usize,
+    before: Continuity,
+    own: Option<CurveSetting>,
+    strength: String,
+    removed: bool,
+    hovered: bool,
+    focused: bool,
 }
 
 /// While a list of a network's curves is open, each curve's name as a tag at its middle in the

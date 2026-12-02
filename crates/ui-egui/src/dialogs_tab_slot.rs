@@ -5,7 +5,7 @@ use crate::{
     SolveApp,
     dialogs::Kind,
     selection::{BODIES, SelInput, SelectionExt as _},
-    ui_kit::{BackingTooltipExt as _, action_row, choice_row, expr_row},
+    tool_form::{Content, Field, Report, render},
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{Sel, doc::FeatureKind};
@@ -50,31 +50,37 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 }
 
 pub fn rows(app: &SolveApp, ui: &mut egui::Ui, t: &mut TabSlot, _inputs: &mut [SelInput]) -> bool {
-    choice_row(ui, "ui.tab_slot.layout", "tab_slot_layout", &mut t.layout, &["ui.tab_slot.by_count", "ui.tab_slot.by_spacing"]);
-    let mut enter = false;
-    if t.layout == 0 {
-        enter |= tipped(ui, "ui.tab_slot.count_tip", |ui| expr_row(ui, "ui.tab_slot.count", &mut t.count));
+    let by_count = t.layout == 0;
+    let mut clicked = false;
+    let mut fields = vec![Field::choice("tab_slot_layout", "ui.tab_slot.layout", &mut t.layout, &["ui.tab_slot.by_count", "ui.tab_slot.by_spacing"])];
+    if by_count {
+        fields.push(Field::expr("count", "ui.tab_slot.count", &mut t.count, "").with_help(tr!("ui.tab_slot.count_tip")));
     } else {
-        enter |= tipped(ui, "ui.tab_slot.spacing_tip", |ui| expr_row(ui, "ui.tab_slot.spacing", &mut t.spacing));
+        fields.push(Field::expr("spacing", "ui.tab_slot.spacing", &mut t.spacing, "").with_help(tr!("ui.tab_slot.spacing_tip")));
     }
-    enter |= tipped(ui, "ui.tab_slot.tab_width_tip", |ui| expr_row(ui, "ui.tab_slot.tab_width", &mut t.tab_width));
-    enter |= tipped(ui, "ui.tab_slot.end_distance_tip", |ui| expr_row(ui, "ui.tab_slot.end_distance", &mut t.end_distance));
-    enter |= tipped(ui, "ui.tab_slot.clearance_tip", |ui| expr_row(ui, "ui.tab_slot.clearance", &mut t.clearance));
-    enter |= tipped(ui, "ui.tab_slot.thickness_clearance_tip", |ui| expr_row(ui, "ui.tab_slot.thickness_clearance", &mut t.thickness_clearance));
-    enter |= tipped(ui, "ui.tab_slot.protrusion_tip", |ui| expr_row(ui, "ui.tab_slot.protrusion", &mut t.protrusion));
-    enter |= tipped(ui, "ui.tab_slot.tip_chamfer_tip", |ui| expr_row(ui, "ui.tab_slot.tip_chamfer", &mut t.tip_chamfer));
-    enter |= tipped(ui, "ui.tab_slot.width_jitter_tip", |ui| expr_row(ui, "ui.tab_slot.width_jitter", &mut t.width_jitter));
-    enter |= tipped(ui, "ui.tab_slot.seed_tip", |ui| expr_row(ui, "ui.tab_slot.seed", &mut t.seed));
-    if tipped(ui, "ui.tab_slot.new_seed_tip", |ui| action_row(ui, "tab_slot_new_seed", "ui.tab_slot.new_seed")) {
+    fields.extend([
+        Field::expr("tab_width", "ui.tab_slot.tab_width", &mut t.tab_width, "").with_help(tr!("ui.tab_slot.tab_width_tip")),
+        Field::expr("end_distance", "ui.tab_slot.end_distance", &mut t.end_distance, "").with_help(tr!("ui.tab_slot.end_distance_tip")),
+        Field::expr("clearance", "ui.tab_slot.clearance", &mut t.clearance, "").with_help(tr!("ui.tab_slot.clearance_tip")),
+        Field::expr("thickness_clearance", "ui.tab_slot.thickness_clearance", &mut t.thickness_clearance, "")
+            .with_help(tr!("ui.tab_slot.thickness_clearance_tip")),
+        Field::expr("protrusion", "ui.tab_slot.protrusion", &mut t.protrusion, "").with_help(tr!("ui.tab_slot.protrusion_tip")),
+        Field::expr("tip_chamfer", "ui.tab_slot.tip_chamfer", &mut t.tip_chamfer, "").with_help(tr!("ui.tab_slot.tip_chamfer_tip")),
+        Field::expr("width_jitter", "ui.tab_slot.width_jitter", &mut t.width_jitter, "").with_help(tr!("ui.tab_slot.width_jitter_tip")),
+        Field::expr("seed", "ui.tab_slot.seed", &mut t.seed, "").with_help(tr!("ui.tab_slot.seed_tip")),
+        Field::action("tab_slot_new_seed", "ui.tab_slot.new_seed", true, &mut clicked).with_help(tr!("ui.tab_slot.new_seed_tip")),
+    ]);
+    let enter = render(ui, fields);
+    if clicked {
         t.seed = fresh_seed(&t.seed).to_string();
     }
     if let Some(reply) = &app.preview.report {
-        let l = solidcraft_ui_text::locale();
-        for (id, args) in summary_args(reply) {
-            // The skipped line names every pair: it wraps instead of running past the dialog.
-            let text = l.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
-            ui.add(egui::Label::new(text).wrap());
-        }
+        let locale = solidcraft_ui_text::locale();
+        let lines: Vec<_> = summary_args(reply)
+            .into_iter()
+            .map(|(id, args)| Report::line(id, locale.format(id, &args.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())))
+            .collect();
+        render(ui, [Field::content("summary", Content::Report(&lines))]);
     }
     enter
 }
@@ -113,13 +119,6 @@ fn summary_args(reply: &Value) -> Vec<(&'static str, Vec<(&'static str, String)>
         lines.push(("ui.tab_slot.summary_skipped", vec![("count", skipped.len().to_string()), ("list", skipped.join(", "))]));
     }
     lines
-}
-
-/// One row with a tooltip over the whole of it (label and field).
-fn tipped(ui: &mut egui::Ui, tip: &str, row: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
-    let row = ui.scope(row);
-    row.response.backing_on_hover_text(solidcraft_ui_text::tr_by_id(tip));
-    row.inner
 }
 
 pub fn commands(app: &SolveApp, t: &TabSlot, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {

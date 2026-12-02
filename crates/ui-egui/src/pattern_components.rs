@@ -4,7 +4,7 @@
 
 use crate::dialogs::{Dialog, pick_depth};
 use crate::selection::{BODIES, OCCURRENCES};
-use crate::ui_kit;
+use crate::tool_form::{Field, render};
 use solidcraft_engine::{Sel, Session};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -89,10 +89,9 @@ pub(crate) fn offer_row(d: &mut Dialog, ui: &mut egui::Ui, s: &Session) {
         1 => tr!("pattern.whole_component").to_string(),
         n => tr!("pattern.whole_components", count = &n.to_string()),
     };
-    ui.add(egui::Label::new(note).wrap());
-    if ui_kit::button(ui, tr!("pattern.use_components"), ui_kit::Button::Normal).clicked()
-        && let Some(inp) = d.inputs.first_mut()
-    {
+    let mut use_components = false;
+    render(ui, [Field::hint("component_note", &note), Field::action("use_components", tr!("pattern.use_components"), true, &mut use_components)]);
+    if use_components && let Some(inp) = d.inputs.first_mut() {
         let bodies = std::mem::replace(&mut inp.items, placements.into_iter().map(|path| Sel::Occurrence { path }).collect());
         inp.accept = OCCURRENCES;
         inp.label = "Components";

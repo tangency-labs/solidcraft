@@ -2110,11 +2110,7 @@ fn override_rows_offer_auto_and_flip_it() {
     assert_eq!(names(override_choices(corner_type("mitre"))), ["none", "mitre", "butt"]);
     let (mut h, _) = overrides_dialog("auto");
     assert!(h.widget_near("Auto", "Corner 1").is_some());
-    let [_, y] = h.widget("Corner 1").unwrap();
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let on_row = |n: &egui::accesskit::Node| n.bounds().is_some_and(|b| (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0);
-    let flip = tree.nodes.iter().find(|(_, n)| n.label() == Some("Flip") && on_row(n));
-    assert!(flip.is_some_and(|(_, n)| !n.is_disabled()), "Corner 1's Flip is enabled under Auto");
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip") && !node.is_disabled()));
     member(h.app.dialog.as_mut().unwrap()).overrides[0].flip = true;
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!((&c[0].1["corners"][0]["kind"], &c[0].1["corners"][0]["flip"]), (&json!("auto"), &json!(true)), "{}", c[0].1);
@@ -2292,8 +2288,9 @@ fn the_gap_field_is_sent() {
 fn an_override_row_sends_its_gap_and_kind() {
     let (mut h, _) = overrides_dialog("butt");
     for n in [1, 2] {
-        let [_, y] = h.widget(&format!("Corner {n}")).unwrap();
-        assert_eq!(gaps_under(&h, y), [false], "Corner {n} has a Gap");
+        assert!(
+            corner_nodes(&h, n).any(|node| node.label() == Some("Gap") && node.role() == egui::accesskit::Role::TextInput && !node.is_disabled())
+        );
     }
     let m = member(h.app.dialog.as_mut().unwrap());
     m.overrides[0].corner = corner_type("mitre");
@@ -2580,55 +2577,61 @@ fn a_corner_picked_again_starts_as_the_features_type() {
     assert_eq!((CORNER_TYPES[o.corner].0, o.flip), ("mitre", false), "{:?}", m.overrides);
 }
 
-/// Each override is one row: "Corner n" (in pick order), its type, its Flip (greyed for None and
-/// Mitre so the rows line up) and its bin, which removes that corner alone.
+/// The accessibility subtree of an individual selected corner, independent of the card's position.
+fn corner_nodes<'a>(h: &'a crate::scenario::Harness, n: usize) -> impl Iterator<Item = &'a egui::accesskit::Node> {
+    let rect = crate::scenario::rect_of(&format!("dialog:card:Corner {n}")).unwrap();
+    h.output.accesskit_update.as_ref().unwrap().nodes.iter().filter_map(move |(_, node)| {
+        let bounds = node.bounds()?;
+        let center = egui::pos2(f64::midpoint(bounds.x0, bounds.x1) as f32, f64::midpoint(bounds.y0, bounds.y1) as f32);
+        rect.contains(center).then_some(node)
+    })
+}
+
 #[test]
-fn each_corner_override_is_one_row() {
+fn each_corner_override_has_its_own_type_flip_gap_and_remove() {
     let (mut h, picks) = overrides_dialog("butt");
-    let d = h.app.dialog.as_mut().unwrap();
-    member(d).overrides[0].corner = corner_type("mitre");
+    h.call("ui.resize", json!({"width":1600,"height":3600}));
+    h.frames(5);
+    member(h.app.dialog.as_mut().unwrap()).overrides[0].corner = corner_type("mitre");
     h.frames(2);
-    let flips = h.widgets("Flip");
-    for n in [1, 2] {
-        let bin = crate::scenario::rect_of(&format!("dialog:button:Corner {n}:×")).unwrap_or_else(|| panic!("Corner {n} has a bin"));
-        let [_, y] = h.widget(&format!("Corner {n}")).unwrap_or_else(|| panic!("a row labelled Corner {n}"));
-        assert!((y - f64::from(bin.center().y)).abs() < 2.0, "Corner {n}: label at {y}, bin at {bin:?}");
-        assert!(flips.iter().any(|f| (f[1] - y).abs() < 2.0), "Corner {n}: a Flip on its row: {flips:?} vs {y}");
+    for (n, kind) in [(1, "Mitre"), (2, "Butt")] {
+        let header = crate::scenario::rect_of(&format!("dialog:card_header:Corner {n}")).unwrap();
+        let delete = crate::scenario::rect_of(&format!("dialog:button:Corner {n}:×")).unwrap();
+        assert_eq!(header.center().y, delete.center().y);
+        assert!(header.right() <= delete.left(), "delete is independent of the disclosure hit area");
+        assert!(corner_nodes(&h, n).any(|node| node.value() == Some(kind) || node.label() == Some(kind)));
+        assert!(corner_nodes(&h, n).any(|node| node.label() == Some("Flip") && node.is_disabled() == (n == 1)));
+        assert!(corner_nodes(&h, n).any(|node| node.label() == Some("Gap") && node.role() == egui::accesskit::Role::TextInput));
     }
-    assert!(h.widgets("Type").is_empty(), "no separate Type row");
-    // Corner 2's type reads as its own: the feature's Butt.
-    assert!(h.widget_near("Butt", "Corner 2").is_some());
-    let bin = "dialog:button:Corner 2:×";
-    h.step(&json!({"click": {"handle": bin}})).unwrap();
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_FRAME_CORNER_CARDS_EVIDENCE") {
+        let m = member(h.app.dialog.as_mut().unwrap());
+        m.overrides[0].gap = "1.5 mm".into();
+        m.overrides[1].gap = "2 mm".into();
+        m.overrides[1].flip = true;
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+        h.frames(2);
+    }
+    h.step(&json!({"click": {"handle": "dialog:button:Corner 2:×"}})).unwrap();
     h.frames(1);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, std::slice::from_ref(&picks[0]));
 }
 
-/// Flip shows in full on every override row (never "Fl…"), and the bin sits at the row's right edge.
+/// A collapsed card belongs to its corner when removing an earlier pick changes the display numbering.
 #[test]
-fn a_corner_override_row_shows_flip_in_full_with_the_bin_at_the_right() {
-    let (mut h, _) = overrides_dialog("butt");
+fn removing_an_earlier_corner_preserves_the_surviving_cards_disclosure() {
+    let (mut h, picks) = overrides_dialog("butt");
+    h.call("ui.resize", json!({"width":1600,"height":3600}));
+    h.frames(5);
+    h.step(&json!({"click":{"handle":"dialog:card_header:Corner 2"}})).unwrap();
+    h.frames(1);
+    assert!(!corner_nodes(&h, 2).any(|node| node.label() == Some("Flip")));
+    h.step(&json!({"click":{"handle":"dialog:button:Corner 1:×"}})).unwrap();
     h.frames(2);
-    let drawn: Vec<String> =
-        h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
-    assert!(!drawn.iter().any(|t| t.starts_with("Fl") && t != "Flip"), "an elided Flip: {drawn:?}");
-    assert_eq!(drawn.iter().filter(|t| *t == "Flip").count(), 3, "{drawn:?}");
-    let t = solidcraft_theme::Tokens::get();
-    let need = t.space_14
-        + t.space_6
-        + h.ctx.fonts_mut(|f| f.layout_no_wrap("Flip".to_owned(), egui::FontId::proportional(t.font_label), egui::Color32::WHITE).size().x);
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let flips: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.label() == Some("Flip")).filter_map(|(_, n)| n.bounds()).collect();
-    for n in [1, 2] {
-        let [_, y] = h.widget(&format!("Corner {n}")).unwrap();
-        let f = flips.iter().find(|b| (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0).unwrap_or_else(|| panic!("Corner {n}: a Flip on its row"));
-        assert!(f.x1 - f.x0 + 0.5 >= f64::from(need), "Corner {n}: Flip is {} wide, its text needs {need}", f.x1 - f.x0);
-    }
-    for n in [1, 2] {
-        let row = crate::scenario::rect_of(&format!("dialog:row:Corner {n}")).unwrap();
-        let bin = crate::scenario::rect_of(&format!("dialog:button:Corner {n}:×")).unwrap();
-        assert!((0.0..2.0).contains(&(row.right() - bin.right())), "Corner {n}: bin {bin:?} at the right of {row:?}");
-    }
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items, std::slice::from_ref(&picks[1]));
+    assert!(!corner_nodes(&h, 1).any(|node| node.label() == Some("Flip")));
+    h.step(&json!({"click":{"handle":"dialog:card_header:Corner 1"}})).unwrap();
+    h.frames(1);
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip")));
 }
 
 /// Corner Type offers Auto, None, Mitre and Butt, and an override row None, Mitre and Butt: Coped (#17854) is a tick
@@ -2758,16 +2761,8 @@ fn a_crossing_point_override_is_a_crossing_row_with_flip() {
     h.app.dialog = Some(d);
     h.frames(2);
     assert!(h.widget_near("Crossing", "Corner 1").is_some(), "the row reads Crossing");
-    let [_, y] = h.widget("Corner 1").unwrap();
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let on_row: Vec<_> = tree
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0))
-        .map(|(_, n)| n.clone())
-        .collect();
-    assert!(on_row.iter().any(|n| n.label() == Some("Flip") && !n.is_disabled()), "an enabled Flip on the row");
-    assert!(!on_row.iter().any(|n| n.label() == Some("Auto") || n.value() == Some("Auto")), "no Type list on the row");
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip") && !node.is_disabled()));
+    assert!(!corner_nodes(&h, 1).any(|node| node.role() == egui::accesskit::Role::ComboBox));
     member(h.app.dialog.as_mut().unwrap()).overrides[0].flip = true;
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["corners"], json!([{"members": ["d1", "d2"], "kind": "auto", "flip": true}]), "{}", c[0].1);
@@ -2814,15 +2809,8 @@ fn a_crossing_point_on_a_mitre_frame_is_a_crossing_override() {
     h.app.dialog = Some(d);
     h.frames(2);
     assert!(h.widget_near("Crossing", "Corner 1").is_some(), "the row reads Crossing");
-    let [_, y] = h.widget("Corner 1").unwrap();
-    let tree = h.output.accesskit_update.as_ref().unwrap();
-    let on_row: Vec<_> = tree
-        .nodes
-        .iter()
-        .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && (f64::midpoint(b.y0, b.y1) - y).abs() < 2.0))
-        .map(|(_, n)| n.clone())
-        .collect();
-    assert!(on_row.iter().any(|n| n.label() == Some("Flip") && !n.is_disabled()), "an enabled Flip on the row");
+    assert!(corner_nodes(&h, 1).any(|node| node.label() == Some("Flip") && !node.is_disabled()));
+    assert!(!corner_nodes(&h, 1).any(|node| node.role() == egui::accesskit::Role::ComboBox));
     member(h.app.dialog.as_mut().unwrap()).overrides[0].flip = true;
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["corners"], json!([{"members": ["d1", "d2"], "kind": "mitre", "flip": true}]), "{}", c[0].1);
@@ -2924,9 +2912,9 @@ fn switching_groups_keeps_picks_and_placement_through_an_edit() {
 }
 
 #[test]
-fn group_buttons_stay_visible_and_new_group_is_clickable_at_default_dialog_width() {
+fn path_group_picker_precedes_path_and_adds_or_switches_groups() {
     use crate::scenario::Harness;
-    use solidcraft_ui_registry::{handle_at, rect_of};
+    use solidcraft_ui_registry::rect_of;
 
     for (width, height) in [(1280, 720), (800, 600)] {
         for count in [1, 3] {
@@ -2945,24 +2933,24 @@ fn group_buttons_stay_visible_and_new_group_is_clickable_at_default_dialog_width
             h.frames(3);
 
             let visible = rect_of("dialog:card").unwrap().intersect(h.ctx.content_rect());
-            let row = rect_of("dialog:row:Groups").unwrap();
-            if count == 1 {
-                assert!(rect_of("dialog:row:All Lines").unwrap().bottom() <= row.top());
-            }
-            for label in (1..=count).map(|k| format!("Group {k}")).chain(["New Group".into()]) {
-                let key = format!("dialog:button:Groups:{label}");
-                let rect = rect_of(&key).unwrap();
-                assert!(
-                    visible.contains_rect(rect) && row.contains_rect(rect),
-                    "{width}x{height}, {count} groups: {key} {rect:?}, row {row:?}, visible {visible:?}"
-                );
-                assert!(visible.contains(handle_at(&key).unwrap()));
+            let picker = rect_of("dialog:frame_group:select").unwrap();
+            let add = rect_of("dialog:frame_group:add").unwrap();
+            let path = rect_of("dialog:row:Path").unwrap();
+            assert!(visible.contains_rect(picker) && visible.contains_rect(add));
+            assert!(picker.bottom() <= add.top() && add.bottom() <= path.top());
+            assert_eq!(rect_of("dialog:frame_group:remove").is_some(), count > 1);
+            if (width, count) == (1280, 3)
+                && let Some(path) = std::env::var_os("SOLIDCRAFT_FRAME_GROUPS_EVIDENCE")
+            {
+                crate::test_support::capture_tool_panel(&mut h.app, path);
+                h.frames(3);
             }
             for k in 1..=count {
-                crate::test_support::click(&mut h, &format!("dialog:button:Groups:Group {k}"));
+                crate::test_support::click(&mut h, "dialog:frame_group:select");
+                crate::test_support::click(&mut h, &format!("dialog:ui.frame_member.path_group:Group {k}"));
                 assert_eq!(member(h.app.dialog.as_mut().unwrap()).current, k - 1);
             }
-            crate::test_support::click(&mut h, "dialog:button:Groups:New Group");
+            crate::test_support::click(&mut h, "dialog:frame_group:add");
             let d = h.app.dialog.as_mut().unwrap();
             assert_eq!(member(d).groups.len(), count + 1, "{width}x{height}, {count} groups: New Group must respond to a click");
             assert_eq!(member(d).current, count);

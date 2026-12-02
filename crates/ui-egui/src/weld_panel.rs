@@ -62,13 +62,7 @@ impl WeldType {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Face {
-    Flat,
-    #[default]
-    Convex,
-    Concave,
-}
+pub use solidcraft_panel_layout::form::weld::Face;
 
 #[derive(Clone, Debug, Default)]
 pub struct Picks {
@@ -162,11 +156,22 @@ impl WeldNotice {
     }
 }
 
-/// All edits are local data; the future command adapter consumes the returned event.
+/// Dimensions with the same letter can mean different things for each weld type.
+#[derive(Clone, Debug)]
+pub struct WeldTypeDraft {
+    kind: WeldType,
+    size: SizeValues,
+    face: Face,
+    process: String,
+    overlap: String,
+}
+
+/// The command adapter consumes the active draft.
 #[derive(Clone, Debug)]
 pub struct WeldPanelState {
     pub number: String,
     pub weld_type: WeldType,
+    pub type_drafts: Vec<WeldTypeDraft>,
     pub symbol_standard: String,
     pub groove: usize,
     pub partial_penetration: bool,
@@ -175,6 +180,7 @@ pub struct WeldPanelState {
     pub add_fillet: bool,
     pub focus_dimension: Option<&'static str>,
     pub picks: Picks,
+    pub picks_expanded: bool,
     pub size: SizeValues,
     pub size_by_leg: bool,
     pub side: usize,
@@ -213,6 +219,7 @@ impl Default for WeldPanelState {
         Self {
             number: "W1".into(),
             weld_type: WeldType::Fillet,
+            type_drafts: Vec::new(),
             symbol_standard: "iso2553_2019_a".into(),
             groove: 1,
             partial_penetration: false,
@@ -221,6 +228,7 @@ impl Default for WeldPanelState {
             add_fillet: false,
             focus_dimension: None,
             picks: Picks::default(),
+            picks_expanded: false,
             size: SizeValues::default(),
             size_by_leg: false,
             side: 0,
@@ -261,8 +269,27 @@ impl WeldPanelState {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
     }
     pub fn pick_type(&mut self, weld_type: WeldType) {
+        if self.weld_type == weld_type {
+            return;
+        }
+        self.type_drafts.push(WeldTypeDraft {
+            kind: self.weld_type,
+            size: std::mem::take(&mut self.size),
+            face: self.face,
+            process: std::mem::take(&mut self.process),
+            overlap: std::mem::take(&mut self.overlap),
+        });
         self.weld_type = weld_type;
+        self.focus_dimension = None;
         self.process_search.clear();
+        if let Some(i) = self.type_drafts.iter().position(|draft| draft.kind == weld_type) {
+            let draft = self.type_drafts.swap_remove(i);
+            self.size = draft.size;
+            self.face = draft.face;
+            self.process = draft.process;
+            self.overlap = draft.overlap;
+            return;
+        }
         if weld_type == WeldType::Tack {
             if self.size.l.trim().is_empty() {
                 self.size.l = "5".into();
@@ -375,8 +402,8 @@ pub(super) struct Measurements {
 }
 
 /// Scrollable content only; the host supplies the shared tool-panel chrome.
-pub fn show_body(ui: &mut Ui, state: &mut WeldPanelState, tokens: &Tokens) -> WeldPanelEvent {
-    sections::show_body_measured(ui, state, tokens).0
+pub fn show_body(ui: &mut Ui, state: &mut WeldPanelState, _tokens: &Tokens) -> WeldPanelEvent {
+    sections::show_body_measured(ui, state, false).0
 }
 
 /// Bounded tool card, 344 points wide in the standard app metrics.
@@ -384,13 +411,11 @@ pub fn show(ui: &mut Ui, state: &mut WeldPanelState, tokens: &Tokens) -> WeldPan
     sections::show_measured(ui, state, tokens).0
 }
 
-/// Contents of a Panel already placed by the live dialog host.
-pub(crate) fn show_contents(
-    ui: &mut Ui,
-    state: &mut WeldPanelState,
-    tokens: &Tokens,
-    height: f32,
-    extra_body: impl FnOnce(&mut Ui),
-) -> WeldPanelEvent {
-    sections::show_contents_measured(ui, state, tokens, height, extra_body).0
+/// Height and renderer of the welding symbol shown by the feature panel's fixed diagram slot.
+pub(crate) fn diagram_height(t: &Tokens) -> f32 {
+    sections::chrome::symbol_band_height(t)
+}
+
+pub(crate) fn diagram(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) -> bool {
+    sections::chrome::symbol_band(ui, diagram_height(t), state, t, &mut Measurements::default())
 }

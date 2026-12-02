@@ -4,18 +4,17 @@
 //! are worked out on a scratch copy, again only when what they are for changes.
 
 use crate::dialogs_assembly::stop_text;
-use crate::ui_kit::choice_row;
+#[cfg(test)]
+use crate::tool_form::motion_controls::value_at;
 use std::hash::{Hash, Hasher};
 
-use egui::{Align2, FontId, Rect, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::joints::JointKind;
 
 use crate::SolveApp;
-use crate::dialogs::{combo, form_row};
 use crate::selection::SelInput;
-use solidcraft_theme::Tokens;
+use crate::tool_form::{Control, Field, render};
 
 /// Most samples the chart takes (each is a solve).
 const SAMPLES: u64 = 201;
@@ -127,69 +126,6 @@ pub fn line(v: &Value, what: Plotted, quantity: usize) -> Option<(Vec<f64>, Vec<
 }
 
 /// A short number for an axis or a readout.
-fn short(v: f64) -> String {
-    let a = v.abs();
-    if a >= 1000.0 {
-        format!("{v:.0}")
-    } else if a >= 10.0 {
-        format!("{v:.1}")
-    } else {
-        format!("{v:.3}")
-    }
-}
-
-/// The value of a line at step `at` (linear between samples; `None` outside it).
-pub fn value_at(xs: &[f64], ys: &[f64], at: f64) -> Option<f64> {
-    let k = xs.iter().position(|x| *x >= at)?;
-    let (x1, y1) = (*xs.get(k)?, *ys.get(k)?);
-    if k == 0 || x1 <= at {
-        return Some(y1);
-    }
-    let (x0, y0) = (*xs.get(k - 1)?, *ys.get(k - 1)?);
-    Some(y0 + (y1 - y0) * (at - x0) / (x1 - x0).max(1e-12))
-}
-
-/// A line chart of `ys` over study steps `xs` (0…`total`), with the step shown as a cursor and
-/// `bands` (step ranges where parts collide) shaded. Returns the step clicked or dragged to.
-fn chart(ui: &mut egui::Ui, xs: &[f64], ys: &[f64], unit: &str, total: u32, now: f64, bands: &[[f64; 2]], t: &Tokens) -> Option<f64> {
-    let (r, resp) = ui.allocate_exact_size(vec2(300.0, 120.0), Sense::click_and_drag());
-    crate::scenario::publish_rect("motion:chart", r);
-    let p = ui.painter_at(r);
-    p.rect(r, t.radius_sm.saturating_sub(1), t.field, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-    let plot = Rect::from_min_max(r.min + vec2(6.0, 16.0), r.max - vec2(6.0, 16.0));
-    let total = f64::from(total.max(1));
-    let x = |s: f64| plot.left() + plot.width() * (s / total).clamp(0.0, 1.0) as f32;
-    for [a, b] in bands {
-        let (a, b) = (x(*a), x(*b));
-        p.rect_filled(Rect::from_x_y_ranges((a - 1.0)..=(b + 1.0), r.y_range()), 0.0, t.interference.gamma_multiply(0.35));
-    }
-    let (lo, hi) = ys.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
-    if lo.is_finite() {
-        // A flat line sits in the middle.
-        let pad = if hi - lo < 1e-9 * hi.abs().max(1.0) { 1.0f64.max(hi.abs() * 0.1) } else { 0.0 };
-        let (lo, hi) = (lo - pad, hi + pad);
-        let y = |v: f64| plot.bottom() - plot.height() * ((v - lo) / (hi - lo)) as f32;
-        if lo < 0.0 && hi > 0.0 {
-            p.line_segment([pos2(plot.left(), y(0.0)), pos2(plot.right(), y(0.0))], Stroke::new(1.0, t.border));
-        }
-        let pts: Vec<egui::Pos2> = xs.iter().zip(ys).filter(|(_, v)| v.is_finite()).map(|(s, v)| pos2(x(*s), y(*v))).collect();
-        p.add(egui::Shape::line(pts, Stroke::new(1.5, t.accent)));
-        let font = FontId::proportional(solidcraft_theme::Tokens::get().font_micro);
-        p.text(r.left_top() + vec2(4.0, 2.0), Align2::LEFT_TOP, format!("{} {unit}", short(hi)), font.clone(), t.text_dim);
-        p.text(r.left_bottom() + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, format!("{} {unit}", short(lo)), font.clone(), t.text_dim);
-        if let Some(v) = value_at(xs, ys, now) {
-            p.text(r.right_top() + vec2(-4.0, 2.0), Align2::RIGHT_TOP, format!("{} {unit}", short(v)), font, t.text);
-        }
-    }
-    // Where steps 0 and `total` fall, for a scenario or an agent to click between.
-    crate::scenario::publish_handle("motion:chart_start", pos2(x(0.0), plot.center().y));
-    crate::scenario::publish_handle("motion:chart_end", pos2(x(total), plot.center().y));
-    let cx = x(now);
-    p.line_segment([pos2(cx, r.top()), pos2(cx, r.bottom())], Stroke::new(1.5, t.warning));
-    let pos = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged())?;
-    Some((f64::from((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0) * total).round())
-}
-
 fn key_of(x: impl std::fmt::Debug) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{x:?}").hash(&mut h);
@@ -232,10 +168,9 @@ pub fn rows(
     total: u32,
     inputs: &[SelInput],
 ) {
-    let t = Tokens::get();
     // The collision check first: the chart below it shades what it finds.
-    collision_rows(app, ui, a, study, step, playing, inputs, &t);
-    plot_rows(app, ui, a, study, step, playing, total, inputs, &t);
+    collision_rows(app, ui, a, study, step, playing, inputs);
+    plot_rows(app, ui, a, study, step, playing, total, inputs);
 }
 
 /// The Collisions rows: Check collisions and what it found (a click on a pair shows its first step).
@@ -248,7 +183,6 @@ fn collision_rows(
     step: &mut f64,
     playing: &mut bool,
     inputs: &[SelInput],
-    t: &Tokens,
 ) {
     // Collisions over the whole study: of the picked components (against the other picks, if
     // any), else among all components or in the contact sets.
@@ -292,79 +226,61 @@ fn collision_rows(
             Err(()) => {}
         }
     }
-    crate::ui_kit::section(ui, "motion_collisions", "Collisions", true, |ui| {
-        ui.horizontal(|ui| {
-            if sets && parts.is_empty() {
-                ui.allocate_ui(vec2(t.form_label_width * 1.6, t.control_height), |ui| {
-                    combo(ui, "ms_among", &["All components", "Contact sets"], &mut a.among)
-                });
-            }
-            if a.check.is_some() {
-                // The check runs off the window thread: Cancel where the button was.
-                if crate::ui_kit::button(ui, tr!("ui.cancel"), crate::ui_kit::Button::Normal).clicked() {
-                    // Its thread finishes the check; the reply is left unread.
-                    a.check = None;
-                }
-            } else {
-                let button = crate::ui_kit::button(ui, "Check collisions", crate::ui_kit::Button::Enabled(check.is_some()));
-                crate::scenario::publish_handle("motion:check", button.rect.center());
-                if button.clicked()
-                    && let Some((st, p)) = check
-                {
-                    a.collisions = None;
-                    a.check = Some(start_check(app, &st, p, key));
-                }
-            }
-        });
-        // While it checks: the seconds so far.
-        if let Some(c) = a.check.as_ref() {
-            let seconds = ((crate::now_ms() - c.started) / 1000.0).floor().max(0.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(t.font_small));
-                ui.label(RichText::new(tr!("dialog.computing", seconds = &format!("{seconds:.0}"))).color(t.text_dim));
-            });
-        }
-    });
+    let checking = a.check.is_some();
+    let (mut cancelled, mut run) = (false, false);
+    let mut fields = Vec::new();
+    if sets && parts.is_empty() {
+        fields.push(Field::choice("ms_among", "", &mut a.among, &["All components", "Contact sets"]));
+    }
+    let progress;
+    if let Some(c) = a.check.as_ref() {
+        fields.push(Field::action("motion_cancel_check", tr!("ui.cancel"), true, &mut cancelled));
+        let seconds = ((crate::now_ms() - c.started) / 1000.0).floor().max(0.0);
+        progress = tr!("dialog.computing", seconds = &format!("{seconds:.0}"));
+        fields.push(Field::hint("collision_progress", &progress));
+    } else {
+        fields.push(Field::action("check_collisions", "Check collisions", check.is_some(), &mut run).target("motion:check"));
+    }
+    render(ui, [Field::section("motion_collisions", "Collisions", true, fields)]);
+    if checking && cancelled {
+        a.check = None;
+    }
+    if run && let Some((st, p)) = check {
+        a.collisions = None;
+        a.check = Some(start_check(app, &st, p, key));
+    }
     match a.collisions.as_ref().map(|(_, r)| r) {
         Some(Ok(v)) => {
             let hits = v["collisions"].as_array().cloned().unwrap_or_default();
-            ui.vertical(|ui| {
-                ui.vertical(|ui| {
-                    if hits.is_empty() {
-                        ui.label(RichText::new(tr!("motion.no_collisions")).color(t.text_dim));
-                    }
-                    for (i, c) in hits.iter().enumerate() {
-                        let steps: Vec<String> = c["steps"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|r| {
-                                let (from, to) = (r[0].as_f64().unwrap_or(0.0).round(), r[1].as_f64().unwrap_or(0.0).round());
-                                if from == to { format!("{from}") } else { format!("{from}-{to}") }
-                            })
-                            .collect();
-                        let name = |k: &str| c[k].as_str().unwrap_or_default().to_string();
-                        let text = tr!("motion.collision", a = &name("a"), b = &name("b"), steps = &steps.join(", "));
-                        // A click shows where they first collide.
-                        let link = ui.link(RichText::new(text).color(t.error));
-                        crate::scenario::publish_handle(&format!("motion:collision:{i}"), link.rect.center());
-                        if link.clicked()
-                            && let Some(first) = c["first_step"].as_f64()
-                        {
-                            (*step, *playing) = (first, false);
-                        }
-                    }
-                    if v["truncated"] == true {
-                        let to = v["checked_to"].as_f64().map(|x| x.round().to_string()).unwrap_or_default();
-                        ui.label(RichText::new(tr!("motion.checked_to", step = &to)).color(t.warning));
-                    }
-                });
-            });
+            if hits.is_empty() {
+                render(ui, [Field::hint("motion_no_collisions", tr!("motion.no_collisions"))]);
+            }
+            for (i, c) in hits.iter().enumerate() {
+                let steps: Vec<String> = c["steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|r| {
+                        let (from, to) = (r[0].as_f64().unwrap_or(0.0).round(), r[1].as_f64().unwrap_or(0.0).round());
+                        if from == to { format!("{from}") } else { format!("{from}-{to}") }
+                    })
+                    .collect();
+                let name = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+                let text = tr!("motion.collision", a = &name("a"), b = &name("b"), steps = &steps.join(", "));
+                // A click shows where they first collide.
+                let mut seek = false;
+                render(ui, [Field::action(&format!("collision_{i}"), &text, true, &mut seek).target(&format!("motion:collision:{i}"))]);
+                if seek && let Some(first) = c["first_step"].as_f64() {
+                    (*step, *playing) = (first, false);
+                }
+            }
+            if v["truncated"] == true {
+                let to = v["checked_to"].as_f64().map(|x| x.round().to_string()).unwrap_or_default();
+                render(ui, [Field::hint("collision_truncated", &tr!("motion.checked_to", step = &to))]);
+            }
         }
         Some(Err(e)) => {
-            ui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(solidcraft_ui_text::tr_label(e)).color(t.error)).wrap());
-            });
+            render(ui, [Field::control("collision_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
         }
         None => {}
     }
@@ -424,7 +340,6 @@ fn plot_rows(
     playing: &mut bool,
     total: u32,
     inputs: &[SelInput],
-    t: &Tokens,
 ) {
     let s = &app.session;
     let picked = inputs.first().is_some_and(|i| !i.items.is_empty());
@@ -438,18 +353,18 @@ fn plot_rows(
             a.what = i;
         }
     }
-    form_row(ui, "Plot", |ui| {
-        let labels: Vec<&str> = list.iter().map(|(l, _)| l.as_str()).collect();
-        combo(ui, "ms_plot", &labels, &mut a.what);
-    });
+    let labels: Vec<_> = list.iter().map(|(l, _)| l.as_str()).collect();
+    render(ui, [Field::choice("ms_plot", "Plot", &mut a.what, &labels)]);
     let what = list.get(a.what).map_or(Plotted::Nothing, |(_, w)| *w);
     let bands = a.collisions.as_ref().and_then(|(_, r)| r.as_ref().ok()).map(collision_bands).unwrap_or_default();
     if what != Plotted::Nothing {
-        choice_row(ui, "motion.plot_quantity", "ms_quantity", &mut a.quantity, &QUANTITIES);
-        form_row(ui, "Duration", |ui| {
-            let r = crate::ui_kit::cell_editor(ui, ui.scope_id().with("duration"), &mut a.duration, "motion.duration_hint", false);
-            crate::scenario::publish_handle("dialog:Duration", r.rect.center());
-        });
+        render(
+            ui,
+            [
+                Field::choice("ms_quantity", "motion.plot_quantity", &mut a.quantity, &QUANTITIES),
+                Field::expr("duration", "Duration", &mut a.duration, "motion.duration_hint"),
+            ],
+        );
         let token = s.design_token();
         let params = study.clone().and_then(|st| plot_params(s, what, &st, &a.duration, inputs).map(|p| (st, p)));
         let key = key_of((&params, &token.document_id, &token.revision));
@@ -461,24 +376,30 @@ fn plot_rows(
             });
             a.plot = Some((key, r));
         }
-        ui.vertical(|ui| match a.plot.as_ref().map(|(_, r)| r) {
+        match a.plot.as_ref().map(|(_, result)| result) {
             Some(Ok(v)) => {
-                ui.vertical(|ui| {
-                    if let Some((xs, ys, unit)) = line(v, what, a.quantity)
-                        && let Some(to) = chart(ui, &xs, &ys, &unit, total, *step, &bands, t)
-                    {
+                if let Some((xs, ys, unit)) = line(v, what, a.quantity) {
+                    let mut seek = None;
+                    render(
+                        ui,
+                        [Field::control(
+                            "plot",
+                            Control::Plot { xs: &xs, ys: &ys, unit: &unit, last: total, now: *step, bands: &bands, seek: &mut seek },
+                        )],
+                    );
+                    if let Some(to) = seek {
                         (*step, *playing) = (to, false);
                     }
-                    if let Some(why) = stop_text(v) {
-                        ui.add(egui::Label::new(RichText::new(why).color(t.warning)).wrap());
-                    }
-                });
+                }
+                if let Some(why) = stop_text(v) {
+                    render(ui, [Field::hint("plot_stopped", &why)]);
+                }
             }
             Some(Err(e)) => {
-                ui.add(egui::Label::new(RichText::new(solidcraft_ui_text::tr_label(e)).color(t.text_dim)).wrap());
+                render(ui, [Field::control("plot_error", Control::Error(solidcraft_ui_text::tr_label(e)))]);
             }
             None => {}
-        });
+        }
     }
 }
 
@@ -565,6 +486,8 @@ mod tests {
             assert_eq!(
                 *tracks,
                 vec![crate::dialogs_motion::Track {
+                    card: Default::default(),
+                    drafts: Default::default(),
                     joint: 0,
                     index: 0,
                     points: vec![(0, "10 mm".into()), (15, "-5 mm".into())],
@@ -579,6 +502,17 @@ mod tests {
         let plot = a.plot.as_ref().and_then(|(_, r)| r.as_ref().ok()).cloned().unwrap_or_default();
         let (_, ys, unit) = line(&plot, Plotted::Joint(0, 0), 1).unwrap();
         assert!(unit == "mm/step" && ys.len() == 16 && ys.iter().all(|v| (v + 1.0).abs() < 1e-9), "{plot}");
+        // Reveal the graph before clicking its plot area, just as a user would in the scrollable tool.
+        for _ in 0..24 {
+            let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+            let chart = crate::scenario::rect_of("motion:chart").unwrap();
+            if viewport.contains(chart.center()) {
+                break;
+            }
+            let delta = if chart.center().y > viewport.center().y { -120. } else { 120. };
+            h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":delta}));
+            h.frames(6);
+        }
         let chart = crate::scenario::rect_of("motion:chart").unwrap();
         // The plot area starts 6 points in: two thirds of the way along is step 10.
         let x = chart.left() + 6.0 + (chart.width() - 12.0) * 2.0 / 3.0;
