@@ -26,7 +26,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::bound::{Bend, atan_over, exact, half_width, magnitude, neg, off, pi, rotated_ivl, sqr, taylor, taylor_from_end};
 use crate::mesh::Material;
-use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, curve_tolerance, on_circle, sampled};
+use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, curve_tolerance, on_circle, rotated, sampled};
 use crate::pair::{Motion, Pair, Part};
 use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
 use solidcore::SolidError;
@@ -61,9 +61,21 @@ fn base(module: f64, teeth: u32, pressure_angle: f64) -> Result<Base, TeethFailu
     if !(3..=MAX_TEETH).contains(&teeth) {
         return Err(TeethFailure::OutOfRange { what: "teeth", value: f64::from(teeth), above: 2.0, up_to: f64::from(MAX_TEETH) });
     }
+    base_of(m, f64::from(teeth), pressure_angle)
+}
+
+/// [`base`] for a count of teeth that need not be whole (a virtual spur gear's), above 2 and at
+/// most [`MAX_TEETH`]; the module is checked first, as [`base`] checks it.
+fn base_of_count(module: f64, teeth: f64, pressure_angle: f64) -> Result<Base, TeethFailure> {
+    let m = in_range("module", module, 0.0, 1000.0)?;
+    let z = in_range("teeth", teeth, 2.0, f64::from(MAX_TEETH))?;
+    base_of(m, z, pressure_angle)
+}
+
+/// The rest of [`base`], for a module `m` and a count of teeth `z` already checked.
+fn base_of(m: f64, z: f64, pressure_angle: f64) -> Result<Base, TeethFailure> {
     let alpha = in_range("pressure angle", pressure_angle, 1.0, 50.0)?.to_radians();
     let (sin, cos) = det::sin_cos(alpha);
-    let z = f64::from(teeth);
     let r = m * z / 2.0;
     Ok(Base { m, z, sin, cos, r, rb: r * cos, pitch: PI * m, inv: inv(alpha) })
 }
@@ -507,13 +519,351 @@ impl Cut {
         }
         Ok((outside_at, v))
     }
+
+    /// The upper side of the tooth as points: the root fillet from the root circle to the flank,
+    /// then the flank from there to the tip circle, every chord proved within `within` of its curve
+    /// (`outline::sampled`).
+    fn upper_side(&self, within: f64) -> Result<(Vec<Point>, Vec<Point>), TeethFailure> {
+        let upper_fillet = self.upper_fillet();
+        let upper_flank = self.upper_flank();
+        let fillet = sampled(
+            &|phi| upper_fillet.point(phi),
+            &|phi, p| upper_fillet.off(phi, p),
+            &|lo, hi| upper_fillet.bend(lo, hi),
+            upper_fillet.phi_root,
+            upper_fillet.phi_join,
+            within,
+        )?;
+        let flank = sampled(
+            &|v| upper_flank.point(v),
+            &|v, p| upper_flank.off(v, p),
+            &|lo, hi| upper_flank.bend(lo, hi),
+            upper_flank.from,
+            upper_flank.to,
+            within,
+        )?;
+        Ok((fillet, flank))
+    }
+
+    /// The radius at which the flank starts (where the fillet meets it).
+    fn form_radius(&self) -> f64 {
+        let [x, y] = self.flank(self.v_join);
+        det::hypot(x, y)
+    }
+
+    /// Half the angle the tooth spans at `radius`, anywhere from the root circle to the tip
+    /// circle: on the flank by the involute, on the root fillet by the point of the fillet at that
+    /// radius.
+    ///
+    /// The fillet's point is found by halving the stretch of rolling between the root circle and
+    /// the flank until it stops shrinking, keeping its distance from the axis below `radius` at
+    /// the root end and not below it at the flank end (refused where the flank end is below it).
+    /// Measured with the platform's functions, not proved.
+    fn half_angle_on_profile(&self, radius: f64) -> Result<f64, TeethFailure> {
+        let form = self.form_radius();
+        let r = in_range("radius", radius, self.rf * (1.0 - 1e-12), self.ra * (1.0 + 1e-12))?;
+        if r >= form {
+            return self.half_angle(r.max(self.base.rb)).ok_or(NO_JOIN);
+        }
+        let fillet = self.upper_fillet();
+        let reach = |phi: f64| {
+            let [x, y] = fillet.point(phi);
+            det::hypot(x, y)
+        };
+        let (mut below, mut above) = (fillet.phi_root, fillet.phi_join);
+        if reach(below) >= r {
+            // On the root circle, or within its rounding.
+            let [x, y] = fillet.point(below);
+            return Ok(det::atan2(y, x));
+        }
+        if !(reach(above) >= r) {
+            return Err(NO_JOIN);
+        }
+        // Halving a stretch of doubles ends long before 200 steps.
+        for _ in 0..200 {
+            let mid = 0.5 * (below + above);
+            if !(mid > below.min(above) && mid < below.max(above)) {
+                break;
+            }
+            if reach(mid) < r {
+                below = mid;
+            } else {
+                above = mid;
+            }
+        }
+        let [x, y] = fillet.point(above);
+        Ok(det::atan2(y, x))
+    }
+}
+
+/// An external tooth worked out once, for the crate's callers that measure it or take its pieces
+/// one by one, such as the gear planner (`solidcraft-gear`), which describes a tooth by its radii and half angles.
+///
+/// Made by [`External::tooth_typed`], on a count of teeth that need not be whole.
+#[derive(Clone, Copy, Debug)]
+pub struct Tooth {
+    cut: Cut,
+}
+
+impl Tooth {
+    /// The radius of the pitch circle: the hook of the tests of a tooth's circles.
+    #[cfg(test)]
+    pub fn pitch_radius(&self) -> f64 {
+        self.cut.base.r
+    }
+
+    /// The radius of the base circle: the hook of the tests of a tooth's circles.
+    #[cfg(test)]
+    pub fn base_radius(&self) -> f64 {
+        self.cut.base.rb
+    }
+
+    /// The radius of the root circle.
+    pub fn root_radius(&self) -> f64 {
+        self.cut.rf
+    }
+
+    /// The radius of the tip circle.
+    pub fn tip_radius(&self) -> f64 {
+        self.cut.ra
+    }
+
+    /// The radius at which the involute flank starts ([`External::form_radius`]): the hook of
+    /// the tests of a tooth's circles.
+    #[cfg(test)]
+    pub fn form_radius(&self) -> f64 {
+        self.cut.form_radius()
+    }
+
+    /// Half the angle the tooth spans on the root circle, where its root fillets start.
+    pub fn root_half_angle(&self) -> f64 {
+        self.cut.phi_root
+    }
+
+    /// Half the angle the top of the tooth spans on the tip circle.
+    pub fn tip_half_angle(&self) -> f64 {
+        self.cut.tip_half_angle
+    }
+
+    /// Whether the rack cuts into the flank near the base circle ([`External::is_undercut`]).
+    pub fn is_undercut(&self) -> bool {
+        self.cut.undercut
+    }
+
+    /// Half the angle (radians) the tooth spans at `radius`, anywhere from the root circle to the
+    /// tip circle, on the fillet as on the flank. Refused outside those circles.
+    pub fn half_angle_at(&self, radius: f64) -> Result<f64, TeethFailure> {
+        self.cut.half_angle_on_profile(radius)
+    }
+
+    /// The upper side of the tooth (the one at positive angles, the tooth centred on the x axis)
+    /// as points, from the root circle up: the root fillet to where it meets the flank, and the
+    /// flank from there to the tip circle. Every chord is proved within `tolerance` (millimetres)
+    /// of its curve, and the fillet's last point is where the flank starts. The lower side is
+    /// this one mirrored in the x axis.
+    pub fn upper_side(&self, tolerance: f64) -> Result<(Vec<Point>, Vec<Point>), TeethFailure> {
+        self.cut.upper_side(checked_tolerance(tolerance)?)
+    }
+
+    /// The tip relief of `tips` as the turn it takes off the flank: `relief / rb` radians at the
+    /// tip circle (a turn about the axis moves an involute along its normal by the base radius
+    /// times the angle), in proportion to the radius from `relief_height` below the tip circle,
+    /// or from the form radius where that is higher. None for no relief. Refused where the relief
+    /// would leave no land on the tip circle.
+    fn relief_of(&self, tips: &Tips) -> Result<Option<Relief>, TeethFailure> {
+        let relief = zero_up_to("tip relief", tips.relief, MAX_LENGTH)?;
+        let height = zero_up_to("tip relief height", tips.relief_height, MAX_LENGTH)?;
+        let (ra, rb) = (self.cut.ra, self.cut.base.rb);
+        let from_radius = (ra - height).max(self.cut.form_radius());
+        if !(relief > 0.0 && ra > from_radius) {
+            return Ok(None);
+        }
+        let relief = Relief { per_radius: relief / rb / (ra - from_radius), from_radius };
+        if !(self.cut.tip_half_angle - relief.per_radius * (ra - from_radius) > 0.0) {
+            return Err(TeethFailure::Invalid(Why::PointedBelowTip));
+        }
+        Ok(Some(relief))
+    }
+
+    /// The top of the upper flank as an involute by its unwound length, relieved by `relief`.
+    fn top(&self, relief: Option<Relief>) -> HubFlank {
+        let b = &self.cut.base;
+        HubFlank { rb: b.rb, half_at_base: self.cut.s / (2.0 * b.r) + b.inv, from: 0.0, to: 0.0, relief }
+    }
+
+    /// The length unwound from the base circle where the involute reaches `radius`.
+    fn roll_at(&self, radius: f64) -> f64 {
+        let rb = self.cut.base.rb;
+        (radius * radius - rb * rb).max(0.0).sqrt()
+    }
+
+    /// The round of radius `round` at the upper tip corner, tangent to the flank (relieved by
+    /// `relief` above its start) and to the tip circle: its centre and the unwound length of the
+    /// flank where it touches, the touching point no lower than `lowest`. None where no such
+    /// round touches the flank there.
+    ///
+    /// The centre lies the round's radius from the flank along its inward normal, and the round's
+    /// radius inside the tip circle: the unwound length where the first of those points lies at
+    /// `ra - round` from the axis is found by halving, from `lowest` (where it must lie nearer) to
+    /// the tip circle (where it always lies farther, as the flank leans from the radial).
+    fn round_at(&self, relief: Option<Relief>, round: f64, lowest: f64) -> Option<(Point, f64)> {
+        let ra = self.cut.ra;
+        let (plain, relieved) = (self.top(None), self.top(relief));
+        let start = relief.map_or(ra, |r| r.from_radius);
+        let curve = |roll: f64| {
+            if det::hypot(self.cut.base.rb, roll) >= start { relieved } else { plain }
+        };
+        let centre = |roll: f64| {
+            let flank = curve(roll);
+            let ([x, y], [nx, ny]) = (flank.point(roll), flank.inward(roll));
+            [x + round * nx, y + round * ny]
+        };
+        let short = |roll: f64| {
+            let [x, y] = centre(roll);
+            det::hypot(x, y) < ra - round
+        };
+        let (mut near, mut far) = (self.roll_at(lowest.max(self.cut.form_radius())), self.roll_at(ra));
+        if !(round > 0.0 && round < ra && near < far && short(near) && !short(far)) {
+            return None;
+        }
+        // Halving a stretch of doubles ends long before 200 steps.
+        for _ in 0..200 {
+            let mid = 0.5 * (near + far);
+            if !(mid > near && mid < far) {
+                break;
+            }
+            if short(mid) {
+                near = mid;
+            } else {
+                far = mid;
+            }
+        }
+        Some((centre(far), far))
+    }
+
+    /// The largest round, at most `most` millimetres, that [`Self::shaped_side`] can put at the
+    /// tip corners of this tooth with the tip relief of `tips` (its `round` is not used): touching
+    /// the flank no lower than `lowest`, its centre at least `least_land` radians above the
+    /// middle of the tooth, so that a land of twice that angle is left between the two rounds. A
+    /// round is the smaller the more it must keep clear, so the largest is found by halving; 0
+    /// where none fits. Refused as [`Self::shaped_side`] refuses the relief.
+    pub fn largest_tip_round(&self, tips: &Tips, most: f64, lowest: f64, least_land: f64) -> Result<f64, TeethFailure> {
+        let relief = self.relief_of(tips)?;
+        let most = zero_up_to("tip round", most, MAX_LENGTH)?;
+        let fits = |round: f64| self.round_at(relief, round, lowest).is_some_and(|([x, y], _)| det::atan2(y, x) >= least_land);
+        if fits(most) {
+            return Ok(most);
+        }
+        let (mut fitting, mut not) = (0.0, most);
+        for _ in 0..60 {
+            let mid = 0.5 * (fitting + not);
+            if fits(mid) {
+                fitting = mid;
+            } else {
+                not = mid;
+            }
+        }
+        Ok(fitting)
+    }
+
+    /// The upper side of the tooth with its tips finished by `tips` (see [`Self::upper_side`]):
+    /// the root fillet; the flank, up to where the relief starts the involute, above it the
+    /// involute turned back by the relief, to the tip circle or to where the round touches it;
+    /// the round; and half the angle the land on the tip circle spans. Every chord of the fillet
+    /// and the flank is proved within `tolerance`. Refused where the relief leaves no land
+    /// ([`Why::PointedBelowTip`]), and where the round does not touch the flank above its start
+    /// or its centre is not above the middle of the tooth ([`Why::TipCornersMeet`]).
+    pub fn shaped_side(&self, tips: &Tips, tolerance: f64) -> Result<ShapedSide, TeethFailure> {
+        let within = checked_tolerance(tolerance)?;
+        let relief = self.relief_of(tips)?;
+        let round = zero_up_to("tip round", tips.round, MAX_LENGTH)?;
+        let cut = &self.cut;
+        let (fillet, plain) = cut.upper_side(within)?;
+        let rounded = if round > 0.0 {
+            let (centre, roll) = self.round_at(relief, round, cut.form_radius()).ok_or(TeethFailure::Invalid(Why::TipCornersMeet))?;
+            let [x, y] = centre;
+            if !(det::atan2(y, x) > 0.0) {
+                return Err(TeethFailure::Invalid(Why::TipCornersMeet));
+            }
+            Some((centre, roll))
+        } else {
+            None
+        };
+        if relief.is_none() && rounded.is_none() {
+            return Ok(ShapedSide { fillet, flank: plain, round_centre: None, tip_half_angle: cut.tip_half_angle });
+        }
+        // Where the plain involute ends: where the relief starts or the round touches.
+        let end_roll = rounded.map_or_else(|| self.roll_at(cut.ra), |(_, roll)| roll);
+        let end_radius = det::hypot(cut.base.rb, end_roll);
+        let split = relief.map_or(end_radius, |r| r.from_radius.min(end_radius));
+        let mut flank = if split > cut.form_radius() * (1.0 + 1e-12) {
+            let upper_flank = cut.upper_flank();
+            sampled(
+                &|v| upper_flank.point(v),
+                &|v, p| upper_flank.off(v, p),
+                &|lo, hi| upper_flank.bend(lo, hi),
+                upper_flank.from,
+                cut.flank_height(split),
+                within,
+            )?
+        } else {
+            Vec::new()
+        };
+        if let Some(relief) = relief.filter(|r| r.from_radius < end_radius) {
+            let top = HubFlank { from: self.roll_at(relief.from_radius), to: end_roll, ..self.top(Some(relief)) };
+            let relieved = sampled(&|roll| top.point(roll), &|roll, p| top.off(roll, p), &|lo, hi| top.bend(lo, hi), top.from, top.to, within)?;
+            // The relieved part starts where the plain one ends.
+            let skip = usize::from(!flank.is_empty());
+            flank.extend(relieved.into_iter().skip(skip));
+        }
+        let tip_half_angle = match rounded {
+            Some(([x, y], _)) => det::atan2(y, x),
+            None => flank.last().map_or(cut.tip_half_angle, |&[x, y]| det::atan2(y, x)),
+        };
+        Ok(ShapedSide { fillet, flank, round_centre: rounded.map(|(centre, _)| centre), tip_half_angle })
+    }
+}
+
+/// How the tips of an external tooth are finished ([`Tooth::shaped_side`]): tip relief and
+/// rounded tip corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tips {
+    /// How far the flank falls away from the involute on the tip circle, normal to the flank, in
+    /// millimetres (0 for none).
+    pub relief: f64,
+    /// Over how much of the radius below the tip circle the relief grows from nothing, in
+    /// millimetres.
+    pub relief_height: f64,
+    /// The radius of the round at each tip corner, tangent to the flank and to the tip circle, in
+    /// millimetres (0 for none).
+    pub round: f64,
+}
+
+/// The upper side of a tooth with its tips finished ([`Tooth::shaped_side`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapedSide {
+    /// The root fillet from the root circle to the flank.
+    pub fillet: Vec<Point>,
+    /// The flank from the fillet to the tip circle, or to where the round touches it.
+    pub flank: Vec<Point>,
+    /// The centre of the round at the tip corner (of the radius asked for), if any.
+    pub round_centre: Option<Point>,
+    /// Half the angle the land on the tip circle spans: where the round meets the tip circle, or
+    /// the flank's end.
+    pub tip_half_angle: f64,
 }
 
 impl External {
-    /// The tooth worked out up to where its root fillet meets the flank: the numbers checked, the
-    /// rack placed and the fillet's stretch of rolling found, before the fillets are proved apart.
+    /// [`Self::joined_on`] on the shaft's own module, count of teeth and pressure angle.
+    #[cfg(test)]
     fn joined(&self) -> Result<Cut, TeethFailure> {
-        let b = base(self.module, self.teeth, self.pressure_angle)?;
+        self.joined_on(base(self.module, self.teeth, self.pressure_angle)?)
+    }
+
+    /// The tooth worked out up to where its root fillet meets the flank, on the module, count of
+    /// teeth and pressure angle `b` fixes: the other numbers checked, the rack placed and the
+    /// fillet's stretch of rolling found, before the fillets are proved apart.
+    fn joined_on(&self, b: Base) -> Result<Cut, TeethFailure> {
         let addendum = in_range("addendum", self.addendum, 0.0, 5.0)?;
         let dedendum = in_range("dedendum", self.dedendum, 0.0, 5.0)?;
         let shift = in_range("profile shift", self.shift, -5.0, 5.0)?;
@@ -555,7 +905,12 @@ impl External {
     }
 
     fn cut(&self) -> Result<Cut, TeethFailure> {
-        let mut cut = self.joined()?;
+        self.cut_on(base(self.module, self.teeth, self.pressure_angle)?)
+    }
+
+    /// [`Self::cut`] on the module, count of teeth and pressure angle `b` fixes.
+    fn cut_on(&self, b: Base) -> Result<Cut, TeethFailure> {
+        let mut cut = self.joined_on(b)?;
         cut.upper_fillet().separation()?;
 
         let (ra, rb) = (cut.ra, cut.base.rb);
@@ -650,9 +1005,7 @@ impl External {
     /// [`Self::form_radius`] with its failure as a [`TeethFailure`], for the tooth module's own
     /// callers.
     pub(crate) fn form_radius_typed(&self) -> Result<f64, TeethFailure> {
-        let cut = self.cut()?;
-        let [x, y] = cut.flank(cut.v_join);
-        Ok(det::hypot(x, y))
+        Ok(self.cut()?.form_radius())
     }
 
     /// Whether the rack cuts into the flank near the base circle, as it does when the teeth are
@@ -676,9 +1029,40 @@ impl External {
     /// callers.
     pub(crate) fn half_angle_at_typed(&self, radius: f64) -> Result<f64, TeethFailure> {
         let cut = self.cut()?;
-        let [x, y] = cut.flank(cut.v_join);
-        let r = in_range("radius", radius, det::hypot(x, y) * (1.0 - 1e-12), cut.ra * (1.0 + 1e-12))?;
+        let r = in_range("radius", radius, cut.form_radius() * (1.0 - 1e-12), cut.ra * (1.0 + 1e-12))?;
         cut.half_angle(r.max(cut.base.rb)).ok_or(NO_JOIN)
+    }
+
+    /// The tooth of this shaft as the same rack cuts it on a part of `teeth` teeth, a count that
+    /// need not be whole: a gear's virtual spur gear has such a count (a helical gear's in its
+    /// normal section, a bevel gear's on its back cone). [`Self::teeth`] is not used; every other
+    /// number is checked as [`Self::outline`] checks it, `teeth` above 2 and at most
+    /// [`MAX_TEETH`], and the tooth is refused as [`Self::outline`] refuses it.
+    pub fn tooth_typed(&self, teeth: f64) -> Result<Tooth, TeethFailure> {
+        let b = base_of_count(self.module, teeth, self.pressure_angle)?;
+        Ok(Tooth { cut: self.cut_on(b)? })
+    }
+
+    /// The largest radius of the round at the corners of the rack's teeth, in modules, at which
+    /// the two rounds of one tooth of the rack still do not overlap: then they meet in the middle
+    /// of its tip (a full round root). [`Self::tool_tip_radius`] and [`Self::shift`] are not used.
+    ///
+    /// Along the line of rolling, the round's centre lies `s / 2 + (rho - vc sin a) / cos a` from
+    /// the middle of the part's tooth (`a` the pressure angle, `s` the tooth's thickness on that
+    /// line, `vc = rho - depth` the centre's height, `depth` the rack tip's depth below the line),
+    /// and must not pass the middle of the rack's tooth, half a pitch from there. The profile
+    /// shift moves the line of rolling and the tooth's thickness on it together and drops out:
+    /// `rho (1 - sin a) / cos a <= pitch / 4 + thinning / 2 - dedendum m tan a`. Refused where the
+    /// rack's tip has no width left even with sharp corners.
+    pub fn largest_tool_tip_radius_typed(&self) -> Result<f64, TeethFailure> {
+        let b = base(self.module, self.teeth, self.pressure_angle)?;
+        let dedendum = in_range("dedendum", self.dedendum, 0.0, 5.0)?;
+        let thinning = in_range("thinning", self.thinning, -MAX_LENGTH, MAX_LENGTH)?;
+        let room = b.pitch / 4.0 + thinning / 2.0 - dedendum * b.m * b.sin / b.cos;
+        if !(room > 0.0) {
+            return Err(TeethFailure::Invalid(Why::TipRoundsOverlap));
+        }
+        Ok(room * b.cos / (1.0 - b.sin) / b.m)
     }
 
     /// The outline of the part, a tooth centred on the x axis. Flanks and fillets are given as
@@ -694,28 +1078,9 @@ impl External {
     pub(crate) fn outline_typed(&self, tolerance: f64) -> Result<Outline, TeethFailure> {
         let tolerance = checked_tolerance(tolerance)?;
         let cut = self.cut()?;
-        // The upper side, each from the lower end upward, each chord proved within the share of
-        // the tolerance a curve given as points has: the rest is for the gap where it joins the
-        // next piece, which the outline checks.
-        let within = curve_tolerance(tolerance);
-        let upper_fillet = cut.upper_fillet();
-        let upper_flank = cut.upper_flank();
-        let fillet = sampled(
-            &|phi| upper_fillet.point(phi),
-            &|phi, p| upper_fillet.off(phi, p),
-            &|lo, hi| upper_fillet.bend(lo, hi),
-            upper_fillet.phi_root,
-            upper_fillet.phi_join,
-            within,
-        )?;
-        let flank = sampled(
-            &|v| upper_flank.point(v),
-            &|v, p| upper_flank.off(v, p),
-            &|lo, hi| upper_flank.bend(lo, hi),
-            upper_flank.from,
-            upper_flank.to,
-            within,
-        )?;
+        // The share of the tolerance a curve given as points has: the rest is for the gap where it
+        // joins the next piece, which the outline checks.
+        let (fillet, flank) = cut.upper_side(curve_tolerance(tolerance))?;
         let mirrored = |points: &[Point]| points.iter().map(|&[x, y]| [x, -y]).collect::<Vec<Point>>();
         let reversed = |points: &[Point]| points.iter().rev().copied().collect::<Vec<Point>>();
 
@@ -778,26 +1143,43 @@ struct Formed {
     centre_angle: f64,
 }
 
-/// The upper flank of a hub's tooth space: the involute of the base circle, by the length `roll`
-/// unwound from it.
+/// The upper flank of a hub's tooth space, or the top of the upper flank of a shaft's tooth with
+/// its tip relieved: the involute of the base circle, by the length `roll` unwound from it, turned
+/// back by its relief.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HubFlank {
     /// The radius of the base circle.
     pub(super) rb: f64,
-    /// Half the angle a space would span on the base circle.
+    /// Half the angle a space (a tooth, on a shaft) would span on the base circle.
     pub(super) half_at_base: f64,
     /// The length unwound where the flank begins (at the tips of the hub's teeth).
     pub(super) from: f64,
     /// The length unwound where the flank ends (where the root round begins).
     pub(super) to: f64,
+    /// The tip relief, on a shaft's tooth; none on a hub's flank.
+    pub(super) relief: Option<Relief>,
+}
+
+/// Tip relief: the flank turned back towards the middle of its tooth by an angle that grows in
+/// proportion to the distance from the axis, from nothing at `from_radius`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Relief {
+    /// The angle turned back per millimetre of radius, in radians.
+    pub(super) per_radius: f64,
+    /// The radius where the relief starts.
+    pub(super) from_radius: f64,
 }
 
 impl HubFlank {
     /// The point of the upper flank at which a length `roll` is unwound from the base circle.
     pub(super) fn point(&self, roll: f64) -> Point {
         let rb = self.rb;
-        let angle = self.half_at_base - (roll / rb - det::atan(roll / rb));
-        on_circle([0.0, 0.0], det::hypot(rb, roll), angle)
+        let radius = det::hypot(rb, roll);
+        let mut angle = self.half_at_base - (roll / rb - det::atan(roll / rb));
+        if let Some(relief) = self.relief {
+            angle -= relief.per_radius * (radius - relief.from_radius);
+        }
+        on_circle([0.0, 0.0], radius, angle)
     }
 
     /// What the flank does over the unwound lengths `[lo, hi]`, for `outline::sampled`.
@@ -809,7 +1191,9 @@ impl HubFlank {
     /// `P'' = (rho'' - rho psi'^2, 2 rho' psi' + rho psi'')`, each enclosed in rounded intervals
     /// over the lengths and turned by the enclosure of `psi` (with `atan` over an interval,
     /// `teeth::bound::atan_over`); the size of `P''` is that of the unturned vector. At the cusp on
-    /// the base circle `P'` is 0 and `P''` stays finite.
+    /// the base circle `P'` is 0 and `P''` stays finite. A relief of `k` per millimetre from the
+    /// radius `rs` takes `k (rho - rs)` from `psi`, `k rho'` from `psi'` and `k rho''` from
+    /// `psi''`.
     pub(super) fn bend(&self, lo: f64, hi: f64) -> Bend {
         let (rb, two) = (exact(self.rb), exact(2.0));
         let l = Ivl::new(lo, hi);
@@ -818,10 +1202,16 @@ impl HubFlank {
         let rho = rho2.sqrt();
         let rho1 = l / rho;
         let rho_second = rb2 / (rho2 * rho);
-        let psi1 = neg(sqr(l) / (rb * rho2));
-        let psi2 = neg(two * l * rb / sqr(rho2));
+        let mut psi1 = neg(sqr(l) / (rb * rho2));
+        let mut psi2 = neg(two * l * rb / sqr(rho2));
         let ratio = l / rb;
-        let psi = exact(self.half_at_base) - ratio + atan_over(ratio);
+        let mut psi = exact(self.half_at_base) - ratio + atan_over(ratio);
+        if let Some(relief) = self.relief {
+            let k = exact(relief.per_radius);
+            psi = psi - k * (rho - exact(relief.from_radius));
+            psi1 = psi1 - k * rho1;
+            psi2 = psi2 - k * rho_second;
+        }
         let first = [rho1, rho * psi1];
         let second = [rho_second - rho * sqr(psi1), two * rho1 * psi1 + rho * psi2];
         Bend { first: rotated_ivl(psi, first), second: rotated_ivl(psi, second), second_size: magnitude(second) }
@@ -829,12 +1219,16 @@ impl HubFlank {
 
     /// The true point of the flank at the unwound length `roll`, enclosed:
     /// `rho (cos psi, sin psi)` in rounded intervals, `rho` by a square root and the arc tangent,
-    /// the sine and the cosine from their series (`teeth::bound`).
+    /// the sine and the cosine from their series (`teeth::bound`), the relief in rounded
+    /// intervals.
     fn held(&self, roll: f64) -> [Ivl; 2] {
         let (rb, l) = (exact(self.rb), exact(roll));
         let ratio = l / rb;
-        let psi = exact(self.half_at_base) - ratio + atan_over(ratio);
         let rho = (sqr(rb) + sqr(l)).sqrt();
+        let mut psi = exact(self.half_at_base) - ratio + atan_over(ratio);
+        if let Some(relief) = self.relief {
+            psi = psi - exact(relief.per_radius) * (rho - exact(relief.from_radius));
+        }
         rotated_ivl(psi, [rho, exact(0.0)])
     }
 
@@ -844,12 +1238,30 @@ impl HubFlank {
     pub(super) fn off(&self, roll: f64, p: Point) -> f64 {
         off(p, self.held(roll))
     }
+
+    /// The unit normal of the flank at `roll` that points into the material of a shaft's tooth
+    /// (towards smaller angles), computed with the platform's functions: the flank's direction
+    /// `(rho', rho psi')` in the turning frame of `psi`, turned a quarter clockwise.
+    fn inward(&self, roll: f64) -> Point {
+        let rb = self.rb;
+        let rho = det::hypot(rb, roll);
+        let rho1 = roll / rho;
+        let mut psi1 = -roll * roll / (rb * rho * rho);
+        let mut angle = self.half_at_base - (roll / rb - det::atan(roll / rb));
+        if let Some(relief) = self.relief {
+            psi1 -= relief.per_radius * rho1;
+            angle -= relief.per_radius * (rho - relief.from_radius);
+        }
+        let (along, across) = (rho * psi1, -rho1);
+        let size = det::hypot(along, across);
+        rotated([along / size, across / size], angle)
+    }
 }
 
 impl Formed {
     /// The upper flank, from the tips of the hub's teeth to the root round.
     fn upper_flank(&self) -> HubFlank {
-        HubFlank { rb: self.base.rb, half_at_base: self.half_at_base, from: self.roll_minor, to: self.roll_round }
+        HubFlank { rb: self.base.rb, half_at_base: self.half_at_base, from: self.roll_minor, to: self.roll_round, relief: None }
     }
 }
 

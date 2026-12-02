@@ -3,10 +3,8 @@
 #![allow(dead_code)]
 
 use crate::outline::rotated;
-use crate::{Gaps, Outline, Pair, Piece, Point};
-use solidcore::SolidError;
-use solidcore::error::teeth::{TeethFailure, Why};
-use solidcore::math::det;
+use crate::{Gaps, Outline, Pair, Piece, Point, SolidError, TeethFailure, Why};
+pub use solidcore::math::det;
 
 /// The distance between two points.
 pub fn dist(a: Point, b: Point) -> f64 {

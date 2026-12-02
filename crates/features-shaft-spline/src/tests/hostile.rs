@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
 use super::common::{Dice, HOSTILE, HOSTILE_COUNTS, failure, operation};
-use crate::involute::{External, Fit, Internal};
+use crate::involute::{External, Fit, Internal, Tips, Tooth};
 use crate::master_spline::{self, Circle, Form as MasterForm};
 use crate::mesh::{Body, Material};
 use crate::shaft_spline::{
@@ -37,6 +37,18 @@ const PUBLIC: &[&str] = &[
     "fit::one_piece",
     "fit::cubic_beziers",
     "involute::inv",
+    "involute::Tooth::pitch_radius",
+    "involute::Tooth::base_radius",
+    "involute::Tooth::root_radius",
+    "involute::Tooth::tip_radius",
+    "involute::Tooth::form_radius",
+    "involute::Tooth::root_half_angle",
+    "involute::Tooth::tip_half_angle",
+    "involute::Tooth::is_undercut",
+    "involute::Tooth::half_angle_at",
+    "involute::Tooth::upper_side",
+    "involute::Tooth::largest_tip_round",
+    "involute::Tooth::shaped_side",
     "involute::External::pitch_radius",
     "involute::External::base_radius",
     "involute::External::tip_radius",
@@ -45,6 +57,8 @@ const PUBLIC: &[&str] = &[
     "involute::External::form_radius",
     "involute::External::is_undercut",
     "involute::External::half_angle_at",
+    "involute::External::tooth_typed",
+    "involute::External::largest_tool_tip_radius_typed",
     "involute::External::outline",
     "involute::Internal::pitch_radius",
     "involute::Internal::base_radius",
@@ -136,6 +150,8 @@ const PUBLIC: &[&str] = &[
     "straight::serration_hub_for",
     "straight::serration_pair",
     "straight::serration_play",
+    "lib::in_range",
+    "lib::zero_up_to",
 ];
 
 /// The public functions the sources hold, found as the list names them: a line `pub fn name` at the
@@ -212,6 +228,24 @@ impl Sweep {
             self.not_finite.push(format!("{name} gave {v}"));
         }
         out
+    }
+
+    /// A call that gives a number or refuses with a bare tooth failure: an accepted number must be
+    /// finite.
+    fn typed_number(&mut self, name: &'static str, f: impl FnOnce() -> Result<f64, TeethFailure>) -> Result<f64, TeethFailure> {
+        let out = self.call(name, f);
+        if let Ok(v) = out
+            && !v.is_finite()
+            && !KNOWN_NOT_FINITE.contains(&name)
+        {
+            self.not_finite.push(format!("{name} gave {v}"));
+        }
+        out
+    }
+
+    /// A call that always gives a number, which must be finite.
+    fn finite(&mut self, name: &'static str, f: impl FnOnce() -> f64) {
+        let _ = self.typed_number(name, || Ok(f()));
     }
 
     /// A call that gives an outline: an accepted one must be sound.
@@ -346,6 +380,12 @@ fn sweep_involute(s: &mut Sweep, dice: &mut Dice) {
         let _ = s.number("involute::External::half_angle_at", || g.half_angle_at(arg(k)));
         let _ = s.number("involute::External::half_angle_at", || g.half_angle_at(18.0));
         let _ = s.outline("involute::External::outline", || g.outline(TOL));
+        let _ = s.typed_number("involute::External::largest_tool_tip_radius_typed", || g.largest_tool_tip_radius_typed());
+        for count in [f64::from(g.teeth), arg(k), 7.5] {
+            if let Ok(tooth) = s.call("involute::External::tooth_typed", || g.tooth_typed(count)) {
+                sweep_tooth(s, &tooth, k);
+            }
+        }
         let hub = s.checked("involute::hub_for", || involute::hub_for(&g, &spline_fit()));
         if let Ok(hub) = hub {
             let _ = s.outline("involute::Internal::outline", || hub.outline(TOL));
@@ -372,6 +412,8 @@ fn sweep_involute(s: &mut Sweep, dice: &mut Dice) {
     }
     for &v in &HOSTILE {
         let _ = s.call("involute::inv", || involute::inv(v));
+        let _ = s.typed_number("lib::in_range", || crate::in_range("module", v, 0.0, 1.0));
+        let _ = s.typed_number("lib::zero_up_to", || crate::zero_up_to("profile shift", v, 1.0));
     }
     let numbers: [fn(&mut Internal, f64); 6] = [
         |g, v| g.module = v,
@@ -387,6 +429,30 @@ fn sweep_involute(s: &mut Sweep, dice: &mut Dice) {
         let _ = s.number("involute::Internal::base_radius", || i.base_radius());
         let _ = s.number("involute::Internal::form_radius", || i.form_radius());
         let _ = s.outline("involute::Internal::outline", || i.outline(TOL));
+    }
+}
+
+/// The reads of a tooth worked out at a count (`External::tooth_typed`), with hostile radii,
+/// tolerances and tip finishes.
+fn sweep_tooth(s: &mut Sweep, t: &Tooth, k: usize) {
+    s.finite("involute::Tooth::pitch_radius", || t.pitch_radius());
+    s.finite("involute::Tooth::base_radius", || t.base_radius());
+    s.finite("involute::Tooth::root_radius", || t.root_radius());
+    s.finite("involute::Tooth::tip_radius", || t.tip_radius());
+    s.finite("involute::Tooth::form_radius", || t.form_radius());
+    s.finite("involute::Tooth::root_half_angle", || t.root_half_angle());
+    s.finite("involute::Tooth::tip_half_angle", || t.tip_half_angle());
+    let _ = s.call("involute::Tooth::is_undercut", || t.is_undercut());
+    let _ = s.typed_number("involute::Tooth::half_angle_at", || t.half_angle_at(arg(k)));
+    let _ = s.typed_number("involute::Tooth::half_angle_at", || t.half_angle_at(t.pitch_radius()));
+    let _ = s.call("involute::Tooth::upper_side", || t.upper_side(TOL));
+    let _ = s.call("involute::Tooth::upper_side", || t.upper_side(arg(k)));
+    let plain = Tips { relief: 0.01, relief_height: 0.5, round: 0.2 };
+    let hostile = Tips { relief: arg(k), relief_height: arg(k + 1), round: arg(k + 2) };
+    for tips in [plain, hostile] {
+        let _ = s.typed_number("involute::Tooth::largest_tip_round", || t.largest_tip_round(&tips, 1.0, 0.0, 0.1));
+        let _ = s.typed_number("involute::Tooth::largest_tip_round", || t.largest_tip_round(&tips, arg(k), arg(k + 1), arg(k + 2)));
+        let _ = s.call("involute::Tooth::shaped_side", || t.shaped_side(&tips, TOL));
     }
 }
 
