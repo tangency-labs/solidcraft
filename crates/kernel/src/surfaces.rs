@@ -1073,7 +1073,7 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// within `tolerance` (neighbours meeting smoothly stay joined; across a sharp edge they come
 /// apart): see [`crate::offset_surface`]. A distance of zero copies the faces. Each face is the
 /// offset of the one it came from.
-pub(crate) fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     let r = body.record();
     if distance == 0.0 {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
