@@ -1208,6 +1208,11 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
             let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
             b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             b.tapered = features().find_map(|id| p.after.tapered(id)).map(<[_]>::to_vec).unwrap_or_default();
+            b.report = cmds
+                .iter()
+                .zip(&p.replies)
+                .find(|((c, p), _)| c == "solid.living_hinge" || p.get("command").and_then(Value::as_str) == Some("solid.living_hinge"))
+                .map(|(_, r)| r.clone());
             b.centrelines = crate::dialogs_frame::centrelines(&p);
             b.placed = combine_freedom(cmds, &p);
             if let Some((command, params)) = cmds.first() {

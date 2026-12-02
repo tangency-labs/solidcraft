@@ -63,6 +63,7 @@ pub mod heal;
 pub mod hlr;
 pub mod intersect;
 pub mod line_split;
+pub mod living_hinge;
 pub mod mass;
 pub mod mesh_reduce;
 pub mod nurbs;

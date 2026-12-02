@@ -141,6 +141,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
         "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
+        "solid.living_hinge" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
         "solid.tab_slot" => &[("tab_plates", Body), ("slot_plates", Body), ("participants", Body)],
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.

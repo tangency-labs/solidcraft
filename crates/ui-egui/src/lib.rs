@@ -85,6 +85,7 @@ pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
+pub mod dialogs_living_hinge;
 pub mod dialogs_motion;
 pub mod dialogs_move;
 pub mod dialogs_package;

@@ -98,6 +98,7 @@ mod issue_871_tests;
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
 mod lip;
+pub mod living_hinge;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]

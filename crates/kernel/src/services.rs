@@ -26,6 +26,7 @@ pub use solidcore_ops::faceted_exchange;
 pub use solidcore_ops::finger_joint;
 pub use solidcore_ops::form_guide_curves;
 pub use solidcore_ops::form_transform;
+pub use solidcore_ops::living_hinge;
 pub use solidcore_ops::mesh_edit;
 pub use solidcore_ops::mid_joint;
 pub use solidcore_ops::mid_sheet;
