@@ -389,7 +389,7 @@ fn closed_mitres_side_vertex_is_where_the_rail_crosses_the_seam() {
 /// true round (`off_the_ends`), to the mitre edge's own tolerance. The teardrop is
 /// symmetric about the plane y = 0, so the mitre also lies on that plane.
 ///
-/// Known failing (plan/findings/blend.fillet_corner_p3--issue-2349-closed-round-start-span.md):
+/// Known failing (finding `blend.fillet_corner_p3--issue-2349-closed-round-start-span`):
 /// the round's first span from the tip is off the true round by up to 7.9e-4 at r 0.5
 /// (its start derivative is tilted away from the profile's tangent between the rails),
 /// so the mitre, on the other end, is that far off this one.
