@@ -563,6 +563,10 @@ mod tests {
             (GeomFailure::Failed("x"), ErrorKind::Failed),
             (GeomFailure::Missing("x"), ErrorKind::Missing),
             (GeomFailure::NearlySingular, ErrorKind::Failed),
+            (
+                GeomFailure::NoNodeToSubdivide { trees: 2 },
+                ErrorKind::Failed,
+            ),
         ]);
     }
 

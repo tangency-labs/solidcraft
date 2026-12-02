@@ -798,8 +798,8 @@ impl CurveFailure {
     /// Its stable [`ErrorKind`]: [`ErrorKind::NotWithinTolerance`] for a length bracket's
     /// refusal (the accuracy asked is finer than the computation resolves); for a routine's
     /// failure, the kind the status it replaced had ([`ErrorKind::Failed`],
-    /// [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`]), named per variant; [`ErrorKind::StageFailed`] for a stage that failed, reviewed
-    /// or not, a defect;
+    /// [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`]), named per variant;
+    /// [`ErrorKind::StageFailed`] for a stage that failed, reviewed or not, a defect;
     /// [`ErrorKind::PortInvariant`] for a piece outside its span, a port invariant broken;
     /// [`ErrorKind::InvalidInput`] for a check of the caller's argument or curve,
     /// [`ErrorKind::Unsupported`] for what the routine does not do,

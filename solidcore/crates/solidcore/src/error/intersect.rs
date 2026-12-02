@@ -536,8 +536,9 @@ impl IntersectFailure {
 
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::StageFailed`] for
     /// [`IntersectFailure::StageFailed`] and [`IntersectFailure::Defect`], a defect;
-    /// [`ErrorKind::Missing`] for
-    /// [`IntersectFailure::Missing`], [`ErrorKind::OutsideDomain`] for
+    /// [`ErrorKind::Missing`] for [`IntersectFailure::Missing`],
+    /// [`IntersectFailure::NoEndSector`], [`IntersectFailure::NoSectorEdgeuse`] and
+    /// [`IntersectFailure::SurfaceCacheNotBuilt`], [`ErrorKind::OutsideDomain`] for
     /// [`IntersectFailure::OutsideDomain`], [`IntersectFailure::SeamJumpNotSnapped`] and
     /// [`IntersectFailure::ParameterOffClassifiedCurve`],
     /// [`ErrorKind::NotWithinTolerance`] for [`IntersectFailure::PointsWhereAPlaneCrosses`]

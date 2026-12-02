@@ -1056,12 +1056,28 @@ mod tests {
     #[test]
     fn b_spline_causes_have_their_class_whatever_their_status() {
         let cases = [
+            (
+                BSplineFailure::DegreeOutside {
+                    given: 9,
+                    min: 1,
+                    max: 3,
+                },
+                ErrorKind::Failed,
+            ),
             (BSplineFailure::EndsCoincide, ErrorKind::Failed),
             (BSplineFailure::ExpansionChangesCounts, ErrorKind::Failed),
             (BSplineFailure::Failed("x"), ErrorKind::Failed),
             (BSplineFailure::JoinNotBuilt, ErrorKind::Failed),
             (BSplineFailure::Missing("x"), ErrorKind::Missing),
             (BSplineFailure::NoNurbsForm, ErrorKind::Failed),
+            (
+                BSplineFailure::ParameterOutside {
+                    parameter: 2.0,
+                    lo: 0.0,
+                    hi: 1.0,
+                },
+                ErrorKind::Failed,
+            ),
             (BSplineFailure::RoutineFailed, ErrorKind::Failed),
             (BSplineFailure::ZeroAxis, ErrorKind::InvalidInput),
         ]

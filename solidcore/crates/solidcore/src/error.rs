@@ -1210,7 +1210,7 @@ impl Reason {
     /// The reason's stable [`ErrorKind`]: [`Failure::kind`] of every failure with this
     /// cause, whatever status it is recorded with. A [`Reason::Failed`] is
     /// [`ErrorKind::Failed`], the kind of the `SM_ERR` its one library constructor
-    /// ([`SolidError::failed_after`]) records.
+    /// (`SolidError::failed_after`) records.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -2335,12 +2335,21 @@ mod tests {
 
     /// Each `(cause, kind)`: the cause's error is of class `kind` whatever status it is
     /// recorded with, so its class is a function of the typed cause alone (#21871), and the
-    /// status it is recorded with is kept for the goldens.
+    /// status it is recorded with is kept for the goldens. `kind` is also the kind of the
+    /// status the cause's sites record (`ErrorKind::of_status` of its comparison status),
+    /// the kind it had while the kind was read from the status, so no listed cause changes
+    /// kind (#25045).
     pub(in crate::error) fn assert_kind_of_cause<R>(cases: &[(R, ErrorKind)])
     where
         R: Into<Reason> + Clone + core::fmt::Debug,
     {
         for (cause, kind) in cases {
+            let reason: Reason = cause.clone().into();
+            assert_eq!(
+                ErrorKind::of_status(reason.comparison_status()),
+                *kind,
+                "{cause:?}: the kind of the status its sites record"
+            );
             for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
                 let e = Failure::new("op", cause.clone())
                     .with_status(status)

@@ -26,7 +26,8 @@
 //!
 //! **The phrase causes** (the nine causes `phrase_causes!` lists, [`BlendFailure::Failed`] first) are the
 //! shape the blend sites were converted to before the record, some of them refusals not yet
-//! moved onto it. Each keeps the kind of its status, as before the record, and reads as
+//! moved onto it. Each keeps the kind its status had before the record, named per variant
+//! ([`BlendFailure::PassedOn`] takes the kind of the status it carries), and reads as
 //! neither a defect nor a refusal ([`BlendFailure::is_phrase`]); its phrase stays in its
 //! message. They go class by class: a site that has a finer cause moves to it, and one that
 //! is the kernel's fault to [`BlendFailure::Defect`], with its reason. A test counts the
@@ -1598,8 +1599,9 @@ impl BlendFailure {
     }
 
     /// The failure's class, its stable [`ErrorKind`], derived from the cause: see each
-    /// variant. A phrase cause keeps the kind of its status ([`ErrorKind::Failed`],
-    /// [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`], ...), as before the record
+    /// variant. A phrase cause keeps the kind its status had before the record
+    /// ([`ErrorKind::Failed`], [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`], ...),
+    /// named per variant; [`BlendFailure::PassedOn`] takes the kind of the status it carries
     /// ([`BlendFailure::is_phrase`]).
     #[must_use]
     #[allow(
@@ -1776,7 +1778,7 @@ impl BlendFailure {
     }
 
     /// True for a phrase cause ([`BlendFailure::Failed`] to [`BlendFailure::PassedOn`]): a
-    /// site not yet converted to the record. Its class is its status's kind, as before the
+    /// site not yet converted to the record. Its class is the kind its status had before the
     /// record, and it reads as neither a defect nor a refusal
     /// ([`crate::SolidError::is_defect`], [`crate::SolidError::is_refusal`]) until it moves to
     /// a typed cause.
