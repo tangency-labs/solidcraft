@@ -1656,24 +1656,33 @@ fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[R
                 chat.quote_anchor.pos = hit_pos;
             }
         }
-    } else if primary_down
-        && chat.quote_anchor.selecting
-        && !chat.quote_anchor.pressing_button
-        && let Some(p) = latest_pos
-    {
-        chat.quote_anchor.pos = Some(p);
-    }
-    if primary_released && chat.quote_anchor.selecting && !chat.quote_anchor.pressing_button {
+    } else if primary_down && !chat.quote_anchor.pressing_button {
         if let Some(p) = latest_pos {
-            chat.quote_anchor.pos = Some(p);
+            if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || in_reply(p)) {
+                chat.quote_anchor.selecting = true;
+            }
+            if chat.quote_anchor.selecting {
+                chat.quote_anchor.pos = Some(p);
+            }
         }
-        chat.quote_anchor.just_released = true;
-        ctx.request_repaint();
+    }
+    if primary_released && !chat.quote_anchor.pressing_button {
+        if !chat.quote_anchor.selecting && (press_origin.is_some_and(in_reply) || latest_pos.is_some_and(in_reply)) {
+            chat.quote_anchor.selecting = true;
+        }
+        if chat.quote_anchor.selecting {
+            if let Some(p) = latest_pos {
+                chat.quote_anchor.pos = Some(p);
+            }
+            chat.quote_anchor.just_released = true;
+            ctx.request_repaint();
+        }
     }
     if ui_kit::Menu::any_open(ctx) {
         chat.quote_anchor.button_rect = None;
         return;
     }
+    let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
     let quote_text = if chat.quote_anchor.pressing_button {
         chat.quote_anchor.latched_text.clone()
     } else if !primary_down && chat.quote_anchor.selecting {
@@ -1681,12 +1690,23 @@ fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[R
             chat.quote_anchor.just_released = false;
             chat.quote_anchor.latched_text = Some(selected.clone());
             Some(selected)
-        } else if chat.quote_anchor.just_released {
+        } else if chat.quote_anchor.just_released || has_selection {
             chat.quote_anchor.just_released = false;
             ctx.request_repaint();
             None
         } else {
             chat.quote_anchor.clear();
+            None
+        }
+    } else if !primary_down && has_selection && (press_origin.is_some_and(in_reply) || latest_pos.is_some_and(in_reply)) {
+        if let Some(selected) = ui_kit::selected_label_text(ctx).filter(|s| !s.trim().is_empty()) {
+            chat.quote_anchor.selecting = true;
+            chat.quote_anchor.latched_text = Some(selected.clone());
+            if chat.quote_anchor.pos.is_none() {
+                chat.quote_anchor.pos = latest_pos.or(press_origin);
+            }
+            Some(selected)
+        } else {
             None
         }
     } else {
@@ -1700,16 +1720,18 @@ fn quote_selection_overlay(chat: &mut AgentChat, ui: &egui::Ui, prose_rects: &[R
     };
     let t = Tokens::get();
     let bounds = chat.panel_rect.unwrap_or_else(|| ctx.content_rect()).shrink(4.0);
-    let size = chat.quote_anchor.button_size.unwrap_or(vec2(72.0, t.control_height));
+    let size = chat.quote_anchor.button_size.unwrap_or(vec2(104.0, 32.0));
     let anchor = chat.quote_anchor.pos.unwrap_or(bounds.center());
     let x = (anchor.x - size.x * 0.5).clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left()));
     let above = anchor.y - size.y - 8.0;
     let y = if above >= bounds.top() { above } else { (anchor.y + 8.0).clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top())) };
     let pos = pos2(x, y);
-    let area = egui::Area::new(Id::unique("sc_agent_chat_quote_popup"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .show(ctx, |ui| ui_kit::scope(ui, |ui| ui_kit::button(ui, format!("“ {}", tr!("ui.agent_chat_quote")), ui_kit::Button::Small)));
+    let area = egui::Area::new(Id::unique("sc_agent_chat_quote_popup")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        ui_kit::scope(ui, |ui| {
+            ui.spacing_mut().button_padding = vec2(14.0, 7.0);
+            ui_kit::button(ui, RichText::new(format!("“ {}", tr!("ui.agent_chat_quote"))).size(t.font_heading).semibold(), ui_kit::Button::Normal)
+        })
+    });
     let resp = area.inner;
     chat.quote_anchor.button_rect = Some(resp.rect);
     chat.quote_anchor.button_size = Some(resp.rect.size());
@@ -2747,7 +2769,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                 } else {
                     let before = ui.cursor();
                     ui_kit::assistant_prose(ui, |ui| super::markdown_view::show(ui, n, text, all_selected));
-                    let prose_rect = egui::Rect::from_x_y_ranges(before.x_range(), before.min.y..=ui.cursor().min.y);
+                    let prose_rect = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), (before.min.y - 6.0)..=(ui.cursor().min.y + 6.0));
                     if !text.is_empty() {
                         let visible_prose = prose_rect.intersect(ui.clip_rect());
                         if visible_prose.is_positive() {
