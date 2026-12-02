@@ -2641,7 +2641,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     let mut open = true;
                     if tool_count >= 2 || run.len() >= 2 {
                         let id = Id::unique(("agent_chat_tools", n));
-                        open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(true);
+                        open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
                         if tool_group_header(ui, n, id, open, run, units) {
                             open = !open;
                             ui.data_mut(|d| d.insert_temp(id, open));

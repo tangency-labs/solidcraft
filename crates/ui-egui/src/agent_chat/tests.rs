@@ -7003,9 +7003,9 @@ fn a_single_tool_call_stays_flat_without_a_group_header() {
     assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
 }
 
-/// A run of two or more consecutive `Item::Tool` calls starts expanded with a group header,
-/// collapses on a single click to show the live count, failure badge, and active command hint,
-/// keeps its collapsed state as more streamed tools arrive, and re-expands on click.
+/// A run of two or more consecutive `Item::Tool` calls starts collapsed by default with a group
+/// header showing the live count, failure badge, and active command hint, keeps its collapsed state
+/// as more streamed tools arrive, expands on a single click, and re-collapses on click.
 #[test]
 fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command() {
     use solidcraft_ui_registry::handle_at;
@@ -7040,21 +7040,9 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     });
     h.frames(3);
 
-    // Default expanded: header, failure badge, and all cards are visible.
+    // Default collapsed: header shows total count, failure badge, and active command hint while cards stay hidden.
     let toggle = handle_at(&format!("agent_chat:tools:{n}")).expect("tool group toggle handle");
-    assert!(h.widget("3 commands").is_some(), "header shows total command count");
-    assert!(h.widget("1 failed").is_some(), "header shows failure badge");
-    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_some());
-    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_some());
-    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_some());
-    assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
-    assert!(h.widget("Save block.solidcraft").is_some());
-    assert!(h.widget("mcp__github__create_issue").is_some());
-
-    // Single click on the disclosure toggle collapses the card list while keeping count, failure badge, and active command hint.
-    h.call("ui.click", json!({"x": toggle.x, "y": toggle.y}));
-    h.frames(3);
-    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "cards hide when collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "cards start collapsed by default");
     assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_none());
     assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_none());
     assert!(h.widget("Extrude Sketch1 by 10 mm").is_none());
@@ -7082,7 +7070,7 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     assert!(h.widget("1 failed").is_some(), "failure count remains");
     assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some(), "new active tool summary appears in collapsed header");
 
-    // Clicking the header summary text re-expands all tool cards.
+    // Clicking the header summary text expands all tool cards.
     let header_label = h.widget("4 commands").expect("clickable header count label");
     h.call("ui.click", json!({"x": header_label[0], "y": header_label[1]}));
     h.frames(3);
@@ -7093,6 +7081,17 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
     assert!(h.widget("Extrude Sketch1 by 10 mm").is_some());
     assert!(h.widget("Save block.solidcraft").is_some());
     assert!(h.widget("mcp__github__create_issue").is_some());
+    assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
+
+    // Single click on the disclosure toggle re-collapses the card list while preserving header hints.
+    h.call("ui.click", json!({"x": toggle.x, "y": toggle.y}));
+    h.frames(3);
+    assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "cards hide when re-collapsed");
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 1)).is_none());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 2)).is_none());
+    assert!(handle_at(&format!("agent_chat:tool:{}", n + 3)).is_none());
+    assert!(h.widget("4 commands").is_some());
+    assert!(h.widget("1 failed").is_some());
     assert!(h.widget("Fillet 1 edge (r 2 mm)").is_some());
 }
 
@@ -7124,34 +7123,35 @@ fn interleaved_auto_allowed_notices_fold_inside_tool_group_without_inflating_cou
     h.app.agent_chat.items.push(Item::Notice { text: "Trailing non-auto notice stays outside".into(), error: false, auto_allowed: false });
     h.frames(3);
 
-    // Single group header counting only the 3 actual tool calls (not the 3 notices).
+    // Single group header counting only the 3 actual tool calls (not the 3 notices); collapsed by default.
     let toggle = handle_at(&format!("agent_chat:tools:{n}")).expect("single tool group toggle");
     assert!(h.widget("3 commands").is_some(), "count excludes auto-allowed notices");
     assert!(h.widget("6 commands").is_none());
-    for i in 1..=3 {
-        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_some());
-        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_some());
-    }
-    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
-
-    // Collapsing hides both tool cards and auto-allowed notices, while keeping header and outer notice.
-    h.call("ui.click", json!({"x": toggle[0], "y": toggle[1]}));
-    h.frames(3);
-    assert!(h.widget("3 commands").is_some());
     for i in 1..=3 {
         assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_none());
         assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_none());
     }
     assert!(h.widget("Trailing non-auto notice stays outside").is_some());
 
-    // Re-expanding brings both back.
-    let header_label = h.widget("3 commands").expect("re-expand header");
-    h.call("ui.click", json!({"x": header_label[0], "y": header_label[1]}));
+    // Expanding shows both tool cards and auto-allowed notices inside the group.
+    h.call("ui.click", json!({"x": toggle[0], "y": toggle[1]}));
     h.frames(3);
+    assert!(h.widget("3 commands").is_some());
     for i in 1..=3 {
         assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_some());
         assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_some());
     }
+    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
+
+    // Clicking header label re-collapses both while keeping the outer notice visible.
+    let header_label = h.widget("3 commands").expect("re-collapse header");
+    h.call("ui.click", json!({"x": header_label[0], "y": header_label[1]}));
+    h.frames(3);
+    for i in 1..=3 {
+        assert!(h.widget(&format!("Extrude Sketch{i} by 10 mm")).is_none());
+        assert!(h.widget(&format!("Auto-allowed #{i}: inspect_design (your permission setting)")).is_none());
+    }
+    assert!(h.widget("Trailing non-auto notice stays outside").is_some());
 }
 
 /// The composer's input box fills its parent composer area on all four sides, in every layout:
