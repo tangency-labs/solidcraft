@@ -2212,6 +2212,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         volume,
         healed: report.healed.as_ref().map(solidcraft_kernel::ToleranceHeal::summary),
         gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
+        seam_healed: report.seam_healed.as_ref().map(solidcraft_kernel::SeamHeal::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };

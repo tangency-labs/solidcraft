@@ -145,6 +145,9 @@ pub struct RepairReport {
     /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
     /// repaired within `gap`.
     pub gap_repaired: Option<crate::GapRepair>,
+    /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
+    /// healed without growing tolerances.
+    pub seam_healed: Option<crate::SeamHeal>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -159,6 +162,7 @@ impl RepairReport {
         self.reoriented
             || self.healed.is_some()
             || self.gap_repaired.is_some()
+            || self.seam_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
             || self.holes.iter().any(|h| h.patched)
@@ -256,6 +260,40 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             std::borrow::Cow::Owned(repaired)
         }
         None => std::borrow::Cow::Borrowed(body_step0),
+    };
+    let body_step0b: &Body = &body;
+
+    // 0c. A part SMLib takes whose check still fails: heal near-miss, crossed, or missing
+    // periodic surface seams (`SmFace::Test #36/#29/#31` and `SmVertexuse::Test #5`) without
+    // growing tolerances.
+    let still_failing = report.gap_repaired.as_ref().map_or_else(|| report.healed.as_ref().is_none_or(|h| h.check.is_some()), |g| g.check.is_some());
+    let seam_repaired = if opts.heal_first && body_step0b.smlib().is_ok() && still_failing {
+        let own = report.gap_repaired.as_ref().and_then(|g| g.check.as_ref()).or_else(|| report.healed.as_ref().and_then(|h| h.check.as_ref()));
+        match crate::tolerance_heal::heal_periodic_seams(body_step0b, own) {
+            Ok(crate::tolerance_heal::SeamHealOutcome::Healed(repaired, seam_report)) => Some((*repaired, seam_report)),
+            Ok(crate::tolerance_heal::SeamHealOutcome::Unchanged) => None,
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the periodic-seam heal failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+                None
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the periodic-seam heal could not run: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let body = match seam_repaired {
+        Some((repaired, seam_report)) => {
+            report.seam_healed = Some(seam_report);
+            std::borrow::Cow::Owned(repaired)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0b),
     };
     let body: &Body = &body;
 
@@ -909,5 +947,89 @@ mod tests {
         assert!(matches!(err, KernelError::Repair(RepairRefusal::GapRepairRefused { .. })), "expected typed GapRepairRefused, got {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("could not be certified within repair limit"), "expected gap refusal reason in error: {msg}");
+    }
+
+    #[test]
+    fn repairs_near_miss_periodic_seams_to_zero_check_failures() {
+        use solidcore_record::brep::{Curve2, Loop, Surface};
+
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let cyl_rec = cyl.record().clone();
+        let cyl_side = cyl_rec.faces.iter().find(|f| matches!(f.surface, Surface::Cylinder { .. })).expect("cylinder side face").clone();
+
+        let cutter = box_solid(Vec3::new(-15.0, -15.0, -1.0), Vec3::new(15.0, 0.0, 21.0)).unwrap();
+        let half = crate::boolean(&cyl, &cutter, crate::BoolOp::Cut).unwrap().unwrap();
+        let mut record = half.record().clone();
+        record.tolerance = record.tolerance.max(0.02);
+        for e in &mut record.edges {
+            e.tolerance = e.tolerance.max(0.02);
+        }
+        for v in &mut record.vertices {
+            v.tolerance = v.tolerance.max(0.02);
+        }
+
+        let shift_rad = -0.0005_f64;
+        let (s, c) = shift_rad.sin_cos();
+        for f in &mut record.faces {
+            if !matches!(f.surface, Surface::Cylinder { .. }) {
+                continue;
+            }
+            let mut surf = cyl_side.surface.clone();
+            if let Surface::Cylinder { frame, .. } = &mut surf {
+                let rot = |p: [f64; 3]| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+                frame.x_axis = rot(frame.x_axis);
+                frame.y_axis = rot(frame.y_axis);
+            }
+            let mut nurbs = cyl_side.nurbs.clone();
+            let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = &mut nurbs {
+                for row in homogeneous.iter_mut() {
+                    for h in row.iter_mut() {
+                        let nx = h[0] * c - h[1] * s;
+                        let ny = h[0] * s + h[1] * c;
+                        h[0] = nx;
+                        h[1] = ny;
+                    }
+                }
+                let du = u_knots.len().saturating_sub(homogeneous.len() + 1);
+                let dv = v_knots.len().saturating_sub(homogeneous.first().map_or(0, Vec::len) + 1);
+                let n_v = homogeneous.first().map_or(0, Vec::len);
+                (u_knots[du], u_knots[homogeneous.len()] - u_knots[du], v_knots[dv], v_knots[n_v] - v_knots[dv])
+            } else {
+                (0.0, std::f64::consts::TAU, 0.0, 20.0)
+            };
+            let uv_of = |p: [f64; 3]| -> [f64; 2] {
+                let a = (p[1].atan2(p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+                [u_min + a * (u_period / std::f64::consts::TAU), v_min + (p[2] / 20.0) * v_period]
+            };
+            f.surface = surf;
+            f.nurbs = nurbs;
+            f.domain = [
+                [u_min + 0.0005 * (u_period / std::f64::consts::TAU), u_min + (std::f64::consts::PI + 0.0005) * (u_period / std::f64::consts::TAU)],
+                [v_min, v_min + v_period],
+            ];
+            for lp in &mut f.loops {
+                let Loop::Edges { edges } = lp else { continue };
+                for oe in edges {
+                    let ed = &record.edges[oe.edge as usize];
+                    let p0 = record.vertices[ed.vertices[0] as usize].point;
+                    let p1 = record.vertices[ed.vertices[1] as usize].point;
+                    let [t0, t1] = ed.interval;
+                    oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![uv_of(p0), uv_of(p1)] };
+                }
+            }
+        }
+
+        let bad = Body::from_record(record).unwrap();
+        assert!(crate::validation::failing_check(&bad).unwrap().is_some(), "expected check failure before seam repair");
+        let before_vol = measure(&bad).unwrap().volume;
+
+        let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let seam_rep = report.seam_healed.as_ref().expect("seam_healed report populated");
+        assert!(seam_rep.moved_seams >= 1, "{seam_rep:?}");
+        assert_eq!(seam_rep.failed[1], 0, "{seam_rep:?}");
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert!(report.largest_edge_tolerance[1] <= report.largest_edge_tolerance[0] + 1e-12);
+        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after seam repair");
+        assert!((measure(&repaired).unwrap().volume - before_vol).abs() < 1e-3);
     }
 }
