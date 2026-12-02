@@ -1136,15 +1136,24 @@ fn straight_nurb_direction(cur: &crate::nurbs::crv_basic::Curve) -> Option<Vec3>
     Some(dir)
 }
 
-/// Exact algebraic check that a degree-2 clamped rational Bezier-span NURB `cur` (interior
-/// knots all multiplicity 2, as built by `BSplineCurve::create_circle_segment` and
-/// `Ellipse::make_nurb`) is a circular arc coaxial with `(center, axis)` in a plane orthogonal
-/// to unit `axis`.
+/// Bernstein-enclosed check that a degree-2 clamped rational Bezier-span NURB `cur`
+/// (interior knots all multiplicity 2, as built by `BSplineCurve::create_circle_segment`
+/// and `Ellipse::make_nurb`) is a circular arc coaxial with `(center, axis)` in a plane
+/// orthogonal to unit `axis`.
+///
+/// Because every control weight is positive, the rational Bezier span lies in the convex
+/// hull of its control points, so the maximum axial deviation over the full span is
+/// enclosed by `max_i |(P_i - plane_center) · axis|`. Likewise, the squared radial error
+/// `|C_perp(t)|^2 - R^2 = Q(t) / D(t)^2` is enclosed over the full span by the five
+/// degree-4 Bernstein coefficients of `Q(t)` divided by `min_i(w_i)^2`. Both enclosed
+/// deviations (including outward Higham rounding) must stay within `EFF_ZERO * (1 + R)`.
 fn nurb_is_coaxial_circle(
     cur: &crate::nurbs::crv_basic::Curve,
     center: Point3,
     axis: Vec3,
 ) -> bool {
+    use crate::geom::certified::{gamma, next_down, next_up};
+
     if cur.degree() != 2 {
         return false;
     }
@@ -1173,13 +1182,17 @@ fn nurb_is_coaxial_circle(
     {
         return false;
     }
-    let point = |i: usize| -> Option<(Point3, f64)> {
+    let point = |i: usize| -> Option<(Point3, f64, f64)> {
         let (p, w) = cpts.get(i)?.to_euclid_and_w();
         let w = if w == crate::nurbs::math::NOW { 1.0 } else { w };
-        (w.is_finite() && w > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-            .then_some((p, w))
+        if !(w.is_finite() && w > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            return None;
+        }
+        // Coordinate rounding from `to_euclid_and_w` (`1/w` multiply per coordinate).
+        let p_err = next_up(gamma(4) * p.length());
+        p_err.is_finite().then_some((p, w, p_err))
     };
-    let Some((first_p, _)) = point(0) else {
+    let Some((first_p, _, _)) = point(0) else {
         return false;
     };
     let plane_h = (first_p - center).dot(axis);
@@ -1189,35 +1202,104 @@ fn nurb_is_coaxial_circle(
         return false;
     }
     let r2 = radius * radius;
-    let tol = 1.0e-9;
+    let limit = EFF_ZERO * (1.0 + radius);
+    if !(r2.is_finite() && limit.is_finite()) {
+        return false;
+    }
     for s in 0..last {
-        let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+        let (Some((p0, w0, e0)), Some((p1, w1, e1)), Some((p2, w2, e2))) =
             (point(2 * s), point(2 * s + 1), point(2 * s + 2))
         else {
             return false;
         };
-        for p in [p0, p1, p2] {
-            if ((p - plane_center).dot(axis)).abs() > tol * (1.0 + radius) {
+        // Full-span axial enclosure via positive-weight convex hull property.
+        let mut r_perp = [Vec3::ZERO; 3];
+        let mut r_hi = [0.0_f64; 3];
+        let mut r_err = [0.0_f64; 3];
+        for (idx, (p, pe)) in [(p0, e0), (p1, e1), (p2, e2)].into_iter().enumerate() {
+            let diff = p - plane_center;
+            let diff_len = diff.length();
+            let h = diff.dot(axis);
+            let axial_hi = next_up(next_up(h.abs() + next_up(gamma(8) * diff_len)) + pe);
+            if !(axial_hi.is_finite() && axial_hi <= limit) {
                 return false;
             }
+            let rp = diff - axis * h;
+            let rp_err = next_up(next_up(gamma(8) * diff_len) + pe);
+            let rp_hi = next_up(rp.length() + rp_err);
+            if !(rp_err.is_finite() && rp_hi.is_finite()) {
+                return false;
+            }
+            if let Some(slot) = r_perp.get_mut(idx) {
+                *slot = rp;
+            }
+            if let Some(slot) = r_hi.get_mut(idx) {
+                *slot = rp_hi;
+            }
+            if let Some(slot) = r_err.get_mut(idx) {
+                *slot = rp_err;
+            }
         }
-        let r0 = p0 - plane_center;
-        let r1 = p1 - plane_center;
-        let r2v = p2 - plane_center;
-        if (r0.length() - radius).abs() > tol * (1.0 + radius)
-            || (r2v.length() - radius).abs() > tol * (1.0 + radius)
-        {
+        // Require positive-arc orientation (middle control on the same half-space as both ends).
+        if !(r_perp[0].dot(r_perp[1]) > 0.0 && r_perp[2].dot(r_perp[1]) > 0.0) {
             return false;
         }
-        // Tangent-intersection condition for a circular Bezier arc: r0·r1 == R^2 and r2·r1 == R^2.
-        if (r0.dot(r1) - r2).abs() > tol * (1.0 + r2) || (r2v.dot(r1) - r2).abs() > tol * (1.0 + r2)
-        {
+        let ws = [w0, w1, w2];
+        // Outward error bound on `w_i * w_j * (r_i · r_j - R^2)`.
+        let term = |i: usize, j: usize| -> Option<(f64, f64)> {
+            let wi = *ws.get(i)?;
+            let wj = *ws.get(j)?;
+            let ri = *r_perp.get(i)?;
+            let rj = *r_perp.get(j)?;
+            let hi_i = *r_hi.get(i)?;
+            let hi_j = *r_hi.get(j)?;
+            let er_i = *r_err.get(i)?;
+            let er_j = *r_err.get(j)?;
+            let ww = wi * wj;
+            let val = ww * (ri.dot(rj) - r2);
+            let mag = next_up(next_up(ww) * next_up(next_up(hi_i * hi_j) + r2));
+            let pert = next_up(next_up(ww) * next_up(next_up(er_i * hi_j) + next_up(er_j * hi_i)));
+            let err = next_up(next_up(gamma(24) * mag) + pert);
+            (val.is_finite() && err.is_finite()).then_some((val, err))
+        };
+        let (
+            Some((a00, e00)),
+            Some((a01, e01)),
+            Some((a02, e02)),
+            Some((a11, e11)),
+            Some((a12, e12)),
+            Some((a22, e22)),
+        ) = (
+            term(0, 0),
+            term(0, 1),
+            term(0, 2),
+            term(1, 1),
+            term(1, 2),
+            term(2, 2),
+        )
+        else {
+            return false;
+        };
+        // Degree-4 Bernstein coefficients of Q(t) = |N_perp(t)|^2 - R^2 D(t)^2:
+        // q0 = a00, q1 = a01, q2 = (1/3) a02 + (2/3) a11, q3 = a12, q4 = a22.
+        let q0_hi = next_up(a00.abs() + e00);
+        let q1_hi = next_up(a01.abs() + e01);
+        let q2_val = (a02 + 2.0 * a11) / 3.0;
+        let q2_err = next_up(
+            next_up(next_up(e02 + next_up(2.0 * e11)) / 3.0) + next_up(gamma(4) * q2_val.abs()),
+        );
+        let q2_hi = next_up(q2_val.abs() + q2_err);
+        let q3_hi = next_up(a12.abs() + e12);
+        let q4_hi = next_up(a22.abs() + e22);
+        let q_max_hi = q0_hi.max(q1_hi).max(q2_hi).max(q3_hi).max(q4_hi);
+        let w_min = w0.min(w1).min(w2);
+        let w_min_sq = next_down(w_min * w_min);
+        if !(q_max_hi.is_finite() && w_min_sq > 0.0) {
             return false;
         }
-        // Exact conic weight identity: w1^2 / (w0 w2) == cos^2(theta/2) = (1 + (r0·r2)/R^2) / 2.
-        let cos_half_sq = 0.5 * (1.0 + (r0.dot(r2v) / r2).clamp(-1.0, 1.0));
-        let w_ratio = (w1 * w1) / (w0 * w2);
-        if (w_ratio - cos_half_sq).abs() > tol {
+        // | |C_perp(t)| - R | <= | |C_perp(t)|^2 - R^2 | / R <= q_max_hi / (w_min^2 * R).
+        let radial_err = next_up(next_up(q_max_hi / w_min_sq) / radius);
+        if !(radial_err.is_finite() && radial_err <= limit) {
             return false;
         }
     }
@@ -1422,12 +1504,21 @@ impl SymmetryDomains {
                     });
                 }
                 SurfaceKind::Cone(_) => {
+                    if !domain.contains_point(uv_mid, 0.0) {
+                        return Ok(None);
+                    }
                     let SectionSymmetry::Rotational { center, axis } = sym else {
                         return Ok(None);
                     };
                     let rp = (p_mid - center) - axis * (p_mid - center).dot(axis);
                     let rr = (rail_mid - center) - axis * (rail_mid - center).dot(axis);
-                    if !(rp.dot(rr) > EFF_ZERO * rp.length() * rr.length()) {
+                    let rp_len = rp.length();
+                    let rr_len = rr.length();
+                    if !(rp_len > EFF_ZERO
+                        && rr_len > EFF_ZERO
+                        && rp.dot(rr) > EFF_ZERO * rp_len * rr_len
+                        && rp.cross(rr).length() <= 1.0e-9 * rp_len * rr_len)
+                    {
                         return Ok(None);
                     }
                     *slot = Some(FaceDomainCheck::CoaxialCone);
@@ -1474,6 +1565,222 @@ impl SymmetryDomains {
                 }
                 FaceDomainCheck::CoaxialCone => true,
             })
+    }
+
+    /// Certifies over the ENTIRE edge interval `ivl` (with zero sampling) that both
+    /// rigidly transformed rail contacts stay inside their extended UV domains.
+    ///
+    /// Uses `curve.piece_hull_points(ivl)` (certified convex-hull enclosure of `E(t)` over
+    /// all `t in ivl`) together with the fact that for both `Translational` and `Rotational`
+    /// symmetry, the map from edge point `p` to the planar rail contact `r(p)` is affine,
+    /// and a plane's `(u, v)` coordinates are affine functions of `r(p)`. By convexity of
+    /// the UV rectangle `domain`, proving every hull vertex (widened outward by its hull
+    /// slack, circle radial tolerance, and Higham rounding) lies inside `domain` proves
+    /// containment for every `t in ivl`.
+    ///
+    /// Returns `false` whenever the hull cannot be obtained or any widened vertex exits
+    /// `domain`, so the caller falls through to the existing full validation loop.
+    pub(super) fn contains_curve_enclosure(
+        &self,
+        sym: SectionSymmetry,
+        curve: &Curve,
+        ivl: &Extent1d,
+        p_mid: Point3,
+        rails_mid: [Point3; 2],
+    ) -> bool {
+        use crate::geom::certified::{gamma, next_up};
+
+        let Some(hull) = curve.piece_hull_points(ivl) else {
+            return false;
+        };
+        if hull.is_empty() {
+            return false;
+        }
+        for (check, rail_mid) in self.checks.iter().zip(rails_mid) {
+            let FaceDomainCheck::Plane {
+                p_mid: eval_p,
+                uv_mid,
+                du,
+                dv,
+                e,
+                f,
+                g,
+                inv_det,
+                domain,
+            } = *check
+            else {
+                continue;
+            };
+            let au = (du * g - dv * f) * inv_det;
+            let av = (dv * e - du * f) * inv_det;
+            let au_l1 = au.x.abs() + au.y.abs() + au.z.abs();
+            let av_l1 = av.x.abs() + av.y.abs() + av.z.abs();
+            let au_l2 = au.length();
+            let av_l2 = av.length();
+            let eval_err = eval_p.distance(rail_mid);
+            if !(au_l1.is_finite()
+                && av_l1.is_finite()
+                && au_l2.is_finite()
+                && av_l2.is_finite()
+                && eval_err.is_finite())
+            {
+                return false;
+            }
+            let dom_min = domain.min();
+            let dom_max = domain.max();
+            match sym {
+                SectionSymmetry::Translational => {
+                    for &(h_pt, slack) in &hull {
+                        if !(h_pt.x.is_finite()
+                            && h_pt.y.is_finite()
+                            && h_pt.z.is_finite()
+                            && slack.is_finite()
+                            && slack >= 0.0)
+                        {
+                            return false;
+                        }
+                        let q = rail_mid + (h_pt - p_mid);
+                        let w = q - eval_p;
+                        let uv = Point2::new(uv_mid.x + w.dot(au), uv_mid.y + w.dot(av));
+                        if !(uv.x.is_finite() && uv.y.is_finite()) {
+                            return false;
+                        }
+                        let w_len = w.length();
+                        let pos_scale = next_up(
+                            1.0 + p_mid
+                                .length()
+                                .max(h_pt.length())
+                                .max(rail_mid.length())
+                                .max(w_len),
+                        );
+                        let mu = next_up(
+                            next_up(au_l1 * slack)
+                                + next_up(
+                                    next_up(au_l2 * eval_err)
+                                        + next_up(
+                                            gamma(32)
+                                                * next_up(
+                                                    1.0 + uv.x.abs() + next_up(au_l2 * pos_scale),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        let mv = next_up(
+                            next_up(av_l1 * slack)
+                                + next_up(
+                                    next_up(av_l2 * eval_err)
+                                        + next_up(
+                                            gamma(32)
+                                                * next_up(
+                                                    1.0 + uv.y.abs() + next_up(av_l2 * pos_scale),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        if !(mu.is_finite()
+                            && mv.is_finite()
+                            && uv.x - mu >= dom_min.x
+                            && uv.x + mu <= dom_max.x
+                            && uv.y - mv >= dom_min.y
+                            && uv.y + mv <= dom_max.y)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                SectionSymmetry::Rotational { center, axis } => {
+                    let u0 = (p_mid - center) - axis * (p_mid - center).dot(axis);
+                    let Some((r_edge, e0)) = u0.length_and_unit() else {
+                        return false;
+                    };
+                    if !(r_edge.is_finite() && r_edge > EFF_ZERO) {
+                        return false;
+                    }
+                    let e1 = axis.cross(e0);
+                    let v0 = (rail_mid - center) - axis * (rail_mid - center).dot(axis);
+                    let h_rail = (rail_mid - center).dot(axis);
+                    let c_rail = center + axis * h_rail;
+                    let lam = v0.dot(e0) / r_edge;
+                    let mu_rot = v0.dot(e1) / r_edge;
+                    let scale_ratio = next_up(v0.length() / r_edge);
+                    // Bounds `|r_true(p) - T_aff(p)|` from the circle's enclosed radial error.
+                    let radial_slack = next_up(scale_ratio * next_up(EFF_ZERO * (1.0 + r_edge)));
+                    if !(lam.is_finite()
+                        && mu_rot.is_finite()
+                        && scale_ratio.is_finite()
+                        && radial_slack.is_finite())
+                    {
+                        return false;
+                    }
+                    for &(h_pt, slack) in &hull {
+                        if !(h_pt.x.is_finite()
+                            && h_pt.y.is_finite()
+                            && h_pt.z.is_finite()
+                            && slack.is_finite()
+                            && slack >= 0.0)
+                        {
+                            return false;
+                        }
+                        let up = (h_pt - center) - axis * (h_pt - center).dot(axis);
+                        let q = c_rail + up * lam + axis.cross(up) * mu_rot;
+                        let w = q - eval_p;
+                        let uv = Point2::new(uv_mid.x + w.dot(au), uv_mid.y + w.dot(av));
+                        if !(uv.x.is_finite() && uv.y.is_finite()) {
+                            return false;
+                        }
+                        // `|delta_i|_2 <= sqrt(3) * slack < 1.75 * slack`, mapped by linear part
+                        // with operator norm `<= scale_ratio`.
+                        let pos_slack = next_up(
+                            next_up(next_up(1.75 * scale_ratio) * slack)
+                                + next_up(radial_slack + eval_err),
+                        );
+                        let pos_scale = next_up(
+                            1.0 + h_pt
+                                .length()
+                                .max(center.length())
+                                .max(q.length())
+                                .max(w.length()),
+                        );
+                        let mu = next_up(
+                            next_up(au_l2 * pos_slack)
+                                + next_up(
+                                    gamma(48)
+                                        * next_up(
+                                            1.0 + uv.x.abs()
+                                                + next_up(
+                                                    au_l2
+                                                        * next_up(pos_scale * (1.0 + scale_ratio)),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        let mv = next_up(
+                            next_up(av_l2 * pos_slack)
+                                + next_up(
+                                    gamma(48)
+                                        * next_up(
+                                            1.0 + uv.y.abs()
+                                                + next_up(
+                                                    av_l2
+                                                        * next_up(pos_scale * (1.0 + scale_ratio)),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        if !(mu.is_finite()
+                            && mv.is_finite()
+                            && uv.x - mu >= dom_min.x
+                            && uv.x + mu <= dom_max.x
+                            && uv.y - mv >= dom_min.y
+                            && uv.y + mv <= dom_max.y)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1525,8 +1832,11 @@ pub fn ball_is_regular(
     let (rolls, _) = rolls_a_ball(solver);
     // Exact translational or rotational symmetry: every station along the edge has the same
     // principal curvatures and progressiveness up to a rigid isometry, so one regular midpoint
-    // station (verified to stay inside both extended UV domains across all stations and ends)
-    // certifies the entire edge without 32 samples + 84 golden-section solves.
+    // station whose transformed rail contacts are certified over the entire edge interval via
+    // `contains_curve_enclosure` (convex-hull enclosure, zero sampling) to stay inside both
+    // extended UV domains establishes regularity along the whole edge without 32 samples + 84
+    // golden-section solves. If full-interval containment cannot be established, we fall
+    // through to the full solver loop below.
     if let Some(sym) = section_symmetry(solver, &curve, &ivl)? {
         let t_mid = ivl.evaluate(0.5);
         let mut mid_near = Near::default();
@@ -1550,23 +1860,7 @@ pub fn ball_is_regular(
                 if let Some(domains) =
                     SymmetryDomains::try_new(k, solver, sym, p_mid, uvs_mid, rails_mid)?
                 {
-                    let mut all_in_domain = true;
-                    let denom = f64::from(u32::try_from(STEPS).unwrap_or(1));
-                    for j in 0..=STEPS {
-                        let t = ivl.evaluate(f64::from(u32::try_from(j).unwrap_or(0)) / denom);
-                        let pt = curve.evaluate_point(k, t)?;
-                        let Some([_, r1, r2]) =
-                            sym.transform_section(p_mid, pt, [p_mid, rails_mid[0], rails_mid[1]])
-                        else {
-                            all_in_domain = false;
-                            break;
-                        };
-                        if !domains.contains([r1, r2]) {
-                            all_in_domain = false;
-                            break;
-                        }
-                    }
-                    if all_in_domain {
+                    if domains.contains_curve_enclosure(sym, &curve, &ivl, p_mid, rails_mid) {
                         return Ok(first);
                     }
                 }
@@ -2381,6 +2675,143 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "straight span against cylinder has no rotational symmetry"
+        );
+    }
+
+    #[test]
+    fn nurb_is_coaxial_circle_accepts_exact_quarter_circle_and_rejects_axial_rise() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::Z;
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+        // Exact unit quarter circle in z = 0 with standard weights (1, 1/sqrt(2), 1).
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let exact_std = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(w, w, 0.0, w),
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(nurb_is_coaxial_circle(
+            exact_std.nurb_ref().unwrap(),
+            center,
+            axis
+        ));
+
+        // Exact unit quarter circle in z = 0 with Mobius-reparameterized weights (1, 1, 2).
+        let exact_reparam = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 1.0, 0.0, 1.0),
+                CPoint::new(0.0, 2.0, 0.0, 2.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(nurb_is_coaxial_circle(
+            exact_reparam.nurb_ref().unwrap(),
+            center,
+            axis
+        ));
+
+        // Weighted span with controls (1,0,0), (1,1,1e-9), (0,1,0) and weights (1, 1, 2):
+        // rises to z = 4e-10 at its midpoint (400x EFF_ZERO) and must be rejected.
+        let lifted = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 1.0, 1.0e-9, 1.0),
+                CPoint::new(0.0, 2.0, 0.0, 2.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(
+            !nurb_is_coaxial_circle(lifted.nurb_ref().unwrap(), center, axis),
+            "span rising 4e-10 off the section plane must not pass coaxial circle check"
+        );
+    }
+
+    #[test]
+    fn symmetry_domains_enclosure_catches_mid_span_circular_peak_outside_plane_domain() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        // Quarter-circle arc of radius 10 centered at origin in z = 0 spanning [-45 deg, +45 deg],
+        // so its x coordinate peaks at x = 10 at the midpoint and its middle Bezier control sits
+        // at (10 * sqrt(2), 0, 0).
+        let s = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                2,
+                5,
+                2,
+                &[
+                    CPoint::new(s, -s, 0.0, 1.0),
+                    CPoint::new(10.0, 0.0, 0.0, w), // Euclidean (10 * sqrt(2), 0, 0)
+                    CPoint::new(s, s, 0.0, 1.0),
+                ],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let sym = SectionSymmetry::Rotational {
+            center: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+        };
+        let p_mid = Point3::new(10.0, 0.0, 0.0);
+        let rail_mid = Point3::new(12.0, 0.0, 0.0);
+
+        let make_domains = |u_max: f64| SymmetryDomains {
+            checks: [
+                FaceDomainCheck::Plane {
+                    p_mid: rail_mid,
+                    uv_mid: Point2::new(12.0, 0.0),
+                    du: Vec3::X,
+                    dv: Vec3::Y,
+                    e: 1.0,
+                    f: 0.0,
+                    g: 1.0,
+                    inv_det: 1.0,
+                    domain: Extent2d::from_bounds(-20.0, -20.0, u_max, 20.0),
+                },
+                FaceDomainCheck::CoaxialCone,
+            ],
+        };
+
+        // Tight domain cutting off the peak just below x = 12 (or below the hull control at
+        // 12 * sqrt(2) ~ 16.97) must NOT certify full-interval containment.
+        let cropped = make_domains(11.999);
+        assert!(
+            !cropped.contains_curve_enclosure(sym, &arc, &ivl, p_mid, [rail_mid, p_mid]),
+            "cropped plane domain must fail full-interval enclosure"
+        );
+
+        // Domain enclosing the transformed control polygon certifies containment for all t.
+        let enclosing = make_domains(17.5);
+        assert!(
+            enclosing.contains_curve_enclosure(sym, &arc, &ivl, p_mid, [rail_mid, p_mid]),
+            "enclosing plane domain should certify full-interval containment"
         );
     }
 }

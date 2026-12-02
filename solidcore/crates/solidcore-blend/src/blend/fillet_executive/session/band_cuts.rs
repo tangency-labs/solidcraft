@@ -2159,7 +2159,7 @@ pub(crate) fn band_sections(
         let normal = tangent.unitize()?;
         let mut crossings = PlaneCrossings::new(point, normal);
         if let Some([centre, rail1, rail2]) = sym_sec.as_ref().and_then(|s| s.at(point)) {
-            if keeps_material_behind(
+            let keeps_mat = keeps_material_behind(
                 k,
                 target,
                 cache,
@@ -2167,12 +2167,11 @@ pub(crate) fn band_sections(
                 [rail1, rail2],
                 chord,
                 &mut crossings,
-            )? {
-                all_crossings.push(crossings);
-                nears.push(None);
-                states.push(0);
-                continue;
-            }
+            )?;
+            all_crossings.push(crossings);
+            nears.push(None);
+            states.push(u8::from(!keeps_mat));
+            continue;
         }
         let judged = keeps(
             k,
@@ -2459,28 +2458,30 @@ pub(crate) fn band_breaks_through_the_part_cached(
             }
         }
         faces.usable.resize(faces.fills.len(), false);
-        if let (Some(sym), Some(pt)) = (&sym_sec, at_pt) {
-            if let Some([centre, rail1, rail2]) = sym.at(pt) {
-                if !section_breaks_through(k, target, cache, centre, [rail1, rail2], chord, &faces)?
-                {
-                    continue;
-                }
-            }
-        }
-        let judged = keeps(
-            k,
-            target,
-            cache,
-            solver,
-            &curve,
-            chord,
-            own,
-            t,
-            0.0,
-            Judge::StaysInside(&faces),
-            &mut near,
-        )?;
-        if !judged.found || judged.keeps {
+        // Judge each station at requested radius `own` at most once: when symmetry yields the
+        // exact section inside the solver domains, run `section_breaks_through` directly and
+        // proceed straight to bisection on breakthrough rather than falling through to `keeps`.
+        let breaks_through = if let Some([centre, rail1, rail2]) =
+            sym_sec.as_ref().zip(at_pt).and_then(|(sym, pt)| sym.at(pt))
+        {
+            section_breaks_through(k, target, cache, centre, [rail1, rail2], chord, &faces)?
+        } else {
+            let judged = keeps(
+                k,
+                target,
+                cache,
+                solver,
+                &curve,
+                chord,
+                own,
+                t,
+                0.0,
+                Judge::StaysInside(&faces),
+                &mut near,
+            )?;
+            judged.found && !judged.keeps
+        };
+        if !breaks_through {
             continue;
         }
         // the largest radius whose section here stays inside the part
