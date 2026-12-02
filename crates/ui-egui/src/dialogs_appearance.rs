@@ -110,6 +110,22 @@ fn matches_library_filter(look: &Look, category: Option<&str>, query: &str, only
         && (!only_available || preset_available(look))
 }
 
+/// The Library choice that shows the looks marked as favorites; after it, the categories.
+pub(crate) const FAVORITES: usize = 1;
+
+/// The id a favorite look is kept under in `Prefs::render_library_favorites`, as the Render
+/// library and `appearance.favorite` key it (`render_workspace_library::appearance_id`): a preset's
+/// id, else the look's name, colour, opacity and surface response.
+pub(crate) fn favorite_id(look: &Look) -> String {
+    look.preset.as_ref().map_or_else(|| json!([look.name, hex(look.color), look.opacity, look.pbr]).to_string(), |preset| preset.id.clone())
+}
+
+/// The looks of `lib` and of the loaded local library that are marked as favorites.
+pub(crate) fn favorites(app: &SolveApp, lib: Vec<Look>, k: &Ap) -> Vec<Look> {
+    let marked = |look: &Look| app.preferences.render_library_favorites.contains(&("appearances".to_owned(), favorite_id(look)));
+    lib.into_iter().chain(crate::dialogs_library::local_looks(k)).filter(marked).collect()
+}
+
 /// Built-in looks, used until the engine offers a library (`appearance.library`).
 pub(crate) fn builtin() -> Vec<Look> {
     let l =
@@ -178,7 +194,7 @@ pub struct Ap {
     pub pbr: Option<PbrParameters>,
     /// The look picked last (its name), if the colour came from one.
     pub look: Option<String>,
-    /// Library category shown (0: all).
+    /// Library category shown (0: all, [`FAVORITES`]: the favorites, then the categories).
     pub category: usize,
     /// Library names can be searched without changing the selected look.
     pub search: String,
@@ -187,6 +203,9 @@ pub struct Ap {
     pub remove_override: bool,
     /// The last successful immediate Apply/drop, so OK does not duplicate its undo step.
     pub applied: Option<Value>,
+    /// `applied` came from a live preview (a swatch or colour change): the next change replaces it
+    /// and Cancel takes it back, so OK leaves one undo step.
+    pub live: bool,
     /// What the last drop or Apply did.
     pub note: Option<String>,
 }
@@ -228,6 +247,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 component: None,
                 remove_override: false,
                 applied: None,
+                live: false,
                 note: None,
             }),
             vec![SelInput::new("Objects", if faces { FACES } else { BODIES }, true)],
@@ -376,8 +396,53 @@ fn c32(c: [u8; 3], opacity: f64) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (opacity.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// The dialog's rows (after the Objects input); applies drops and Apply at once.
+/// What the user sets in the dialog: a change of it is previewed on the picked objects.
+type LookState = (String, f64, Option<PbrParameters>, Option<String>, Option<String>);
+
+fn look_state(k: &Ap) -> LookState {
+    (hex(k.color), k.opacity, k.pbr, k.look.clone(), k.preset_id.clone())
+}
+
+/// Shows the look on the picked objects now (as Fusion does): the earlier preview is taken back
+/// first, so the whole dialog is one undo step.
+fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
+    let Some(p) = selected_params(k, picked) else { return };
+    if k.live {
+        let _ = app.run("edit.undo", json!({}));
+        k.live = false;
+        k.applied = None;
+    }
+    k.note = Some(match app.run("appearance.assign", p.clone()) {
+        Ok(_) => {
+            k.applied = Some(p);
+            k.live = true;
+            "Appearance applied".into()
+        }
+        Err(e) => e,
+    });
+}
+
+/// Cancel: takes back the live preview.
+pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
+    if std::mem::take(&mut k.live) {
+        let _ = app.run("edit.undo", json!({}));
+    }
+}
+
+/// Previews the look on the picked objects if the user changed it since `before`.
+fn live_if_changed(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: &LookState) {
+    if look_state(k) != *before && !k.remove_override && !k.local.materials {
+        let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+        if !picked.is_empty() || k.component.is_some() {
+            live_apply(app, k, &picked);
+        }
+    }
+}
+
+/// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
+/// changed look on the picked objects.
 pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [SelInput]) -> bool {
+    let before = look_state(k);
     // Apply To: bodies or faces (the input follows).
     if let Some(component) = &k.component {
         ui_kit::row(ui, "Apply To", |ui| ui_kit::text(ui, &format!("Component: {component}"), ui_kit::Text::Cell));
@@ -413,8 +478,8 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
         }
     });
     let mut enabled = k.pbr.is_some();
-    let toggle = ui_kit::row(ui, app.tr("appearance.surface_response"), |ui| ui_kit::checkbox(ui, app.tr("appearance.pbr_opaque"), &mut enabled))
-        .backing_on_hover_text(app.tr("appearance.pbr_help"));
+    let toggle = ui_kit::row(ui, tr!(app, "appearance.surface_response"), |ui| ui_kit::checkbox(ui, tr!(app, "appearance.pbr_opaque"), &mut enabled))
+        .backing_on_hover_text(tr!(app, "appearance.pbr_help"));
     crate::scenario::publish_handle("appearance:pbr", toggle.rect.center());
     if toggle.changed() {
         detach_preset(k);
@@ -433,7 +498,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
             ("appearance.roughness", "appearance:roughness", &mut roughness, 0.045..=1.0),
             ("appearance.dielectric_ior", "appearance:ior", &mut ior, 1.0..=3.0),
         ] {
-            let response = ui_kit::row(ui, app.tr(label), |ui| ui_kit::scalar_field(ui, value, range));
+            let response = ui_kit::row(ui, app.tr_by_id(label), |ui| ui_kit::scalar_field(ui, value, range));
             crate::scenario::publish_handle(handle, response.rect.center());
             if response.changed() {
                 detach_preset(k);
@@ -451,9 +516,15 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
             && let Some(p) = selected_params(k, &picked)
         {
             k.remove_override = false;
+            if k.applied.as_ref() == Some(&p) {
+                k.live = false;
+                k.note = Some("Appearance applied".into());
+                return;
+            }
             k.note = Some(match app.run("appearance.assign", p.clone()) {
                 Ok(_) => {
                     k.applied = Some(p);
+                    k.live = false;
                     "Appearance applied".into()
                 }
                 Err(e) => e,
@@ -468,13 +539,16 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
                 Ok(_) => {
                     k.remove_override = true;
                     k.applied = None;
+                    k.live = false;
                     "Inherited appearance restored".into()
                 }
                 Err(e) => e,
             });
         }
     });
+    live_if_changed(app, k, inputs, &before);
     crate::dialogs_library::rows(app, ui, k, inputs);
+    let before = look_state(k);
     // In this design.
     let used = in_design(app);
     if !used.is_empty() {
@@ -497,9 +571,9 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
             });
         });
     }
-    // The library, by category.
+    // The library, by category; after All, the looks marked as favorites (#20361).
     let lib = library(app);
-    let mut cats: Vec<String> = vec!["All".into()];
+    let mut cats: Vec<String> = vec!["All".into(), tr!(app, "appearance.favorites").to_owned()];
     for l in &lib {
         if !cats.contains(&l.category) {
             cats.push(l.category.clone());
@@ -507,18 +581,19 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
     }
     let refs: Vec<&str> = cats.iter().map(String::as_str).collect();
     ui_kit::row(ui, "Library", |ui| combo(ui, "ap_cat", &refs, &mut k.category));
+    let lib = if k.category == FAVORITES { favorites(app, lib, k) } else { lib };
     let search = ui_kit::row(ui, "Search", |ui| {
         let id = ui.make_persistent_id("ap_search");
         ui_kit::search_field(ui, id, &mut k.search, "Appearance name")
     });
     crate::scenario::publish_handle("appearance:search", search.rect.center());
-    ui_kit::row(ui, "", |ui| ui_kit::checkbox(ui, app.tr("appearance.only_available"), &mut k.only_available));
+    ui_kit::row(ui, "", |ui| ui_kit::checkbox(ui, tr!(app, "appearance.only_available"), &mut k.only_available));
     let want = cats.get(k.category).cloned().unwrap_or_default();
     let query = k.search.trim().to_lowercase();
     let shown: Vec<(usize, &Look)> = lib
         .iter()
         .enumerate()
-        .filter(|(_, l)| matches_library_filter(l, (k.category != 0).then_some(want.as_str()), &query, k.only_available))
+        .filter(|(_, l)| matches_library_filter(l, (k.category > FAVORITES).then_some(want.as_str()), &query, k.only_available))
         .collect();
     if shown.is_empty() {
         ui_kit::text(ui, solidcraft_ui_text::tr_label("No matching appearances"), ui_kit::Text::Note("appearances_empty"));
@@ -565,12 +640,14 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Ap, inputs: &mut [Sel
             k.note = Some(match app.run("appearance.assign", p.clone()) {
                 Ok(_) => {
                     k.applied = Some(p);
+                    k.live = false;
                     format!("{} on {}", look.name, target_names(&targets))
                 }
                 Err(e) => e,
             });
         }
     }
+    live_if_changed(app, k, inputs, &before);
     if let Some(n) = &k.note {
         ui_kit::text(ui, n, ui_kit::Text::Report("appearance_status", false));
     }
@@ -1107,6 +1184,52 @@ mod tests {
             }
         }
     }
+    /// MEJ-48: a colour touched in the dialog shows on the picked bodies or faces at once, without
+    /// the selection's blue over it; Cancel takes it back and OK leaves one undo step.
+    #[test]
+    fn a_colour_touched_shows_on_the_picked_objects_and_cancel_or_ok_is_one_step() {
+        let point = Vec3::new(5.0, 5.0, 10.0);
+        for faces in [false, true] {
+            for how in ["Escape", "dialog:cancel", "dialog:ok"] {
+                let cancel = how != "dialog:ok";
+                let mut h = crate::scenario::Harness::new();
+                h.call("ui.resize", json!({"width":1600,"height":1400}));
+                h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+                h.app.session.selection =
+                    vec![if faces { Sel::Face { body: "Body1".into(), index: 0, point } } else { Sel::Body { name: "Body1".into() } }];
+                let before = h.app.session.undo.len();
+                h.app.start("appearance.assign");
+                h.frames(3);
+                let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+                k.search = "starter.metal.gold-warm".into();
+                h.frames(3);
+                h.step(&json!({"click":{"handle":"appearance:preset:starter.metal.gold-warm"}})).unwrap();
+                let doc = &h.app.session.doc;
+                let pbr = |d: &solidcraft_engine::doc::Document| {
+                    if faces { d.appearances.faces.last().map(|f| f.look.pbr) } else { d.appearances.bodies.get("Body1").map(|l| l.pbr) }
+                };
+                assert!(pbr(doc).flatten().is_some(), "faces={faces}: the swatch shows on the object before OK");
+                // A second change replaces the first one.
+                h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+                assert_eq!(pbr(&h.app.session.doc), Some(None), "faces={faces}: the second change shows too");
+                assert_eq!(h.app.session.undo.len(), before + 1, "two changes, one undo step");
+                assert!(h.app.highlighted().is_empty(), "no blue over the previewed colour");
+                if how == "Escape" {
+                    h.step(&json!({"key":"Escape"})).unwrap();
+                } else {
+                    h.step(&json!({"click":{"handle":how}})).unwrap();
+                }
+                assert!(h.app.dialog.is_none());
+                if cancel {
+                    assert_eq!(h.app.session.undo.len(), before, "Cancel takes it back");
+                    assert!(h.app.session.doc.appearances.bodies.is_empty() && h.app.session.doc.appearances.faces.is_empty());
+                } else {
+                    assert_eq!(h.app.session.undo.len(), before + 1, "OK adds no second step");
+                }
+            }
+        }
+    }
+
     #[test]
     fn clicked_starter_swatch_applies_once_and_disabled_glass_cannot_replace_it() {
         let mut h = crate::scenario::Harness::new();

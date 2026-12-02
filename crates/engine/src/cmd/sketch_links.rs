@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{LinkGeom, LinkKind, Sketch};
+use solidcraft_sketch::{Link, LinkGeom, LinkKind, LinkSource, Sketch};
 
 use super::sketch::edit;
 use super::sketch_store;
@@ -42,7 +42,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         "sketch?: id|name (default: the active sketch, else every sketch with links). Each link: its source, the occurrence placement it \
          reads (path and name) and the placement of the sketch's component it was made in, its curves and points, hidden, frozen and \
          status: current; stale (shown where the source is now, but stored where it was: editing the sketch or Update References stores it); pending (a placement it \
-         reads has an uncaptured move, which it follows once captured); frozen; lost (with the reason; it keeps its last geometry)",
+         reads has an uncaptured move, which it follows once captured); frozen; lost (with the reason; it keeps its last geometry). \
+         Also: stale (what it stores differs from what its source gives now, a frozen projection too); lost; missing_edges (the \
+         source edges, by persistent name, its curves were projected from that are gone); stale_curves (its curves whose edge is \
+         gone or whose geometry differs from the source now: Update References with reproject brings them up to date)",
     ),
     CommandSpec::new("sketch.update_references", "Update References", crate::checked!("sketch.update_references", update_references))
         .icon("update")
@@ -51,8 +54,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "sketch?: id|name (default: every sketch with links); capture?: bool (first capture the uncaptured moves of the placements \
          the links read); files?: bool (first update linked designs, one component at a time: a component whose file cannot be read \
-         keeps its bodies and is reported unavailable). Reads each link where its source is now, solves and stores the sketch, \
-         rebuilds what follows. Reports each link changed, unchanged, frozen or lost, and the features that failed (ok: false)",
+         keeps its bodies and is reported unavailable); reproject?: bool (also read the frozen projections once, where their sources \
+         are now: a stale or partly orphaned one gets its missing and moved edges back, its healthy curves keep their ids and the \
+         constraints on them; they report changed, unchanged or lost (the source is gone: ok is false) and stay frozen). \
+         Reads each link where its source is now, solves and stores the sketch, rebuilds what follows. Reports each link changed, unchanged, frozen or lost, and the features that failed (ok: false)",
     ),
     CommandSpec::new("sketch.freeze_link", "Freeze Link", crate::checked!("sketch.freeze_link", freeze_link))
         .icon("ground")
@@ -199,7 +204,7 @@ pub(super) fn touched_links(sk: &Sketch, ids: &[String]) -> Vec<String> {
 
 /// Distance from `p` to the segment `a`–`b`.
 fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    solidcraft_kernel::services::measure::polyline_2d_closest_point([p.x, p.y], &[[a.x, a.y], [b.x, b.y]])
+    solidcraft_kernel::points::polyline_2d_closest_point([p.x, p.y], &[[a.x, a.y], [b.x, b.y]])
         .ok()
         .flatten()
         .map_or(f64::INFINITY, |(distance, _)| distance)
@@ -305,6 +310,12 @@ fn covers_turn(spans: &[(f64, f64)], slack: f64) -> bool {
     reach >= tau - slack
 }
 
+/// A persistent name as it is written now (the older nested spelling of a blend's name read as the
+/// current one), to compare names however they were saved.
+fn spelled(name: &str) -> std::borrow::Cow<'_, str> {
+    solidcraft_doc::persistent_name::written_now(name)
+}
+
 /// Before curves and points of a sketch are deleted: each link that keeps some of its members
 /// records the source edges of the members going ([`solidcraft_sketch::Link::omit_edges`], by
 /// their persistent names), so exactly those stay deleted when it is next updated, however
@@ -358,7 +369,7 @@ pub(super) fn omit_removed(
             // The deleted curves on each piece of each source edge, and whether they are all of
             // it: the one deleted curve it lies on; for a circle, the circle or the arcs on it
             // that close the turn ([`circle_parts`]). Empty: no deleted curve touches it.
-            let on: Vec<Vec<(Vec<usize>, bool)>> = edges
+            let mut on: Vec<Vec<(Vec<usize>, bool)>> = edges
                 .iter()
                 .map(|e| {
                     e.geom
@@ -373,12 +384,107 @@ pub(super) fn omit_removed(
                         .collect()
                 })
                 .collect();
-            let covered = |i: usize| on.get(i).is_some_and(|pieces| !pieces.is_empty() && pieces.iter().all(|(_, whole)| *whole));
-            if on.iter().enumerate().any(|(i, pieces)| pieces.iter().any(|(cs, _)| !cs.is_empty()) && !covered(i)) {
+            // The persistent name recorded for a curve of the link ([`solidcraft_sketch::Link::curve_edges`]:
+            // one name per curve in `link_curves` order, only while they stand one for one; empty
+            // for a curve no edge names exactly).
+            // Only a Project link keeps them current: an Include link is given them when it is made
+            // and its refresh never updates them, so they go stale and are not trusted.
+            let recorded = |c: usize| -> Option<&String> {
+                if l.kind != LinkKind::Project || l.curve_edges.len() != link_curves.len() {
+                    return None;
+                }
+                link_curves.iter().position(|x| *x == c).and_then(|k| l.curve_edges.get(k)).filter(|n| !n.is_empty())
+            };
+            // A match by place is only as good as the curve is current: a stale deleted curve may lie
+            // along another live edge's piece. A curve found on an edge of another family than the
+            // one recorded for it is not that edge's when the recorded family is on the face and the
+            // curve is on none of its edges: that edge is not taken by place at all, and its curves
+            // go by name below. A recorded family that is not on the face (an edge renamed upstream)
+            // says nothing against the place.
+            let family = |name: &str| solidcraft_doc::project::omit_name(name);
+            let mut other_edges = Vec::new();
+            for (i, e) in edges.iter().enumerate() {
+                let here = family(&e.name);
+                let other = on.get(i).is_some_and(|pieces| {
+                    pieces.iter().flat_map(|(cs, _)| cs.iter()).any(|c| {
+                        recorded(*c).is_some_and(|n| {
+                            let want = family(n);
+                            want != here
+                                && edges.iter().any(|x| family(&x.name) == want)
+                                && !edges
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(j, x)| family(&x.name) == want && on.get(j).is_some_and(|ps| ps.iter().any(|(cs, _)| cs.contains(c))))
+                        })
+                    })
+                });
+                if other {
+                    other_edges.push(i);
+                }
+            }
+            for i in other_edges {
+                if let Some(pieces) = on.get_mut(i) {
+                    pieces.iter_mut().for_each(|piece| *piece = (Vec::new(), false));
+                }
+            }
+            let covered_by_place = |i: usize| on.get(i).is_some_and(|pieces| !pieces.is_empty() && pieces.iter().all(|(_, whole)| *whole));
+            if on.iter().enumerate().any(|(i, pieces)| pieces.iter().any(|(cs, _)| !cs.is_empty()) && !covered_by_place(i)) {
                 return Err("one source edge gives more curves than the ones deleted".into());
             }
-            if deleted.iter().any(|c| !on.iter().enumerate().any(|(i, pieces)| covered(i) && pieces.iter().any(|(cs, _)| cs.contains(c)))) {
-                return Err("a deleted curve is not one of its face's source edges".into());
+            // A deleted curve no source edge is found under by place: a curve that is out of date
+            // (its source edge moved or was resized since the sketch last read it, #24125). It is
+            // told by the persistent name recorded for it. No geometry is compared here.
+            let unplaced: Vec<usize> = deleted
+                .iter()
+                .copied()
+                .filter(|c| !on.iter().enumerate().any(|(i, pieces)| covered_by_place(i) && pieces.iter().any(|(cs, _)| cs.contains(c))))
+                .collect();
+            let mut covered_by_name = std::collections::BTreeSet::new();
+            let mut vanished = false;
+            for c in &unplaced {
+                let name = recorded(*c).ok_or("a deleted curve is not one of its face's source edges")?;
+                // The edge gives more curves than the ones deleted: it is not all of it that goes.
+                if link_curves.iter().any(|x| !deleted.contains(x) && recorded(*x).is_some_and(|n| spelled(n) == spelled(name))) {
+                    return Err("one source edge gives more curves than the ones deleted".into());
+                }
+                let hits: Vec<usize> = edges.iter().enumerate().filter(|(_, e)| spelled(&e.name) == spelled(name)).map(|(i, _)| i).collect();
+                match hits.as_slice() {
+                    // The face has no edge of that name now: the source edge may be gone. Nothing is
+                    // recorded for it then, on purpose: a name in `omit_edges` that no edge has makes
+                    // the link lost when it is next updated (`omitted_edges` in
+                    // `solidcraft_doc::project` fails on it), where leaving it out lets the update
+                    // simply not make the curve, as the face has no such edge to make it from. But
+                    // an edge of the same family is the edge renumbered, not gone: it is not told
+                    // apart from its family; and it is only gone when every edge the face has
+                    // now is accounted for below.
+                    [] => {
+                        let family = solidcraft_doc::project::omit_name(name);
+                        if edges.iter().any(|e| solidcraft_doc::project::omit_name(&e.name) == family) {
+                            return Err("its source edge is one of several told apart only by number or piece".into());
+                        }
+                        vanished = true;
+                    }
+                    [only] => {
+                        covered_by_name.insert(*only);
+                    }
+                    _ => return Err("its source edge is one of several told apart only by number or piece".into()),
+                }
+            }
+            let covered = |i: usize| covered_by_place(i) || covered_by_name.contains(&i);
+            // The edge a deleted curve came from is gone only when every other edge of the face is
+            // its own: deleted with it, or the edge of a curve that stays (found under it by place,
+            // or by its recorded name). An edge nothing accounts for may be the one renamed.
+            if vanished {
+                let kept_curves: Vec<usize> = link_curves.iter().copied().filter(|x| !deleted.contains(x)).collect();
+                let accounted = |i: usize, e: &solidcraft_doc::project::EdgePieces| {
+                    covered(i)
+                        || kept_curves
+                            .iter()
+                            .any(|k| e.geom.iter().any(|g| piece_on(sk, *k, g, tol)) || recorded(*k).is_some_and(|n| spelled(n) == spelled(&e.name)))
+                };
+                if edges.iter().enumerate().any(|(i, e)| !accounted(i, e)) {
+                    return Err("a deleted curve's source edge cannot be told apart from the face's edges now".into());
+                }
             }
             let mut out = Vec::new();
             for (i, e) in edges.iter().enumerate().filter(|(i, _)| covered(*i)) {
@@ -418,6 +524,81 @@ pub(super) fn omit_removed(
     Ok((kept, broken))
 }
 
+/// Reads the links of `sk` (sketch `id`) where their sources are now, the `held` frozen ones too
+/// (they are left frozen for the caller to decide). Returns the warnings, and the held links whose
+/// named face, edge or vertex is gone: the sketch fails for those, so they are frozen again and
+/// the rest is read as if they had not been held, with the solve that follows.
+fn read_holding(s: &Session, id: u64, sk: &mut Sketch, held: &[String]) -> Result<(Vec<String>, Vec<solidcraft_doc::LostProjection>)> {
+    for l in held {
+        sk.set_link_frozen(l, false)?;
+    }
+    let mut lost = Vec::new();
+    let warnings = super::sketch_project::refresh_detail(s, &s.doc, id, sk, &mut lost);
+    let gone: Vec<solidcraft_doc::LostProjection> = lost.into_iter().filter(|p| held.contains(&p.link)).collect();
+    if gone.is_empty() {
+        return Ok((warnings, gone));
+    }
+    for p in &gone {
+        sk.set_link_frozen(&p.link, true)?;
+    }
+    Ok((super::sketch_project::refresh(s, &s.doc, id, sk), gone))
+}
+
+/// Sketch `id` (stored as `stored`) with its frozen projections read where their sources are now,
+/// as Update References with `reproject` would store them, and the frozen projections whose source
+/// is gone; `None` when none is frozen. A live link is read by every evaluation, a frozen one by
+/// nothing until it is resumed.
+fn frozen_reread(s: &Session, id: u64, stored: &Sketch) -> Option<(Sketch, Vec<solidcraft_doc::LostProjection>)> {
+    let frozen: Vec<String> = stored.links.iter().filter(|l| l.frozen && l.kind == LinkKind::Project).map(|l| l.id.clone()).collect();
+    if frozen.is_empty() {
+        return None;
+    }
+    let mut probe = stored.clone();
+    let (_, gone) = read_holding(s, id, &mut probe, &frozen).ok()?;
+    Some((probe, gone))
+}
+
+/// What projection `link` of `stored` holds that its source no longer gives: the persistent names
+/// of the source edges its curves were projected from that are gone, and the ids of its curves
+/// that stand for those edges, or that read differently in `fresh` (the sketch with the
+/// link read where its source is now) or are not in it. `edges` are the source edges of a projected
+/// face now, when they could be read. A lost edge link names its edge. Nothing for a link that is
+/// not a projection.
+fn link_drift(
+    stored: &Sketch,
+    fresh: Option<&Sketch>,
+    link: &Link,
+    edges: Option<&[solidcraft_doc::project::EdgePieces]>,
+    lost: bool,
+) -> (Vec<String>, Vec<String>) {
+    if link.kind != LinkKind::Project {
+        return (Vec::new(), Vec::new());
+    }
+    let mut missing: Vec<String> = Vec::new();
+    let mut curves: Vec<String> = fresh.map(|f| stored.link_curves_differing(f, &link.id)).unwrap_or_default();
+    let held = stored.link_curves(&link.id);
+    // `curve_edges` names the edge of each curve, in the order of the link's curves; it is only
+    // trusted when it names them all (as a link read again does).
+    if let Some(edges) = edges.filter(|_| link.curve_edges.len() == held.len()) {
+        for (name, ci) in link.curve_edges.iter().zip(held) {
+            if name.is_empty() || edges.iter().any(|e| e.name == *name) {
+                continue;
+            }
+            if !missing.contains(name) {
+                missing.push(name.clone());
+            }
+            if let Some(curve) = stored.curves.get(ci)
+                && !curves.contains(&curve.id)
+            {
+                curves.push(curve.id.clone());
+            }
+        }
+    } else if edges.is_none() && lost && matches!(link.source, LinkSource::Edge { .. }) {
+        missing.extend(link.edge_name.clone());
+    }
+    (missing, curves)
+}
+
 fn references(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.references";
     let mut out = Vec::new();
@@ -428,19 +609,40 @@ fn references(s: &mut Session, p: &Value) -> Result<Value> {
         let result = s.model.result(id);
         let evaluated = result.and_then(|r| r.state.sketch(id)).map(|ss| &ss.sketch);
         let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+        // What the frozen projections would read now, and the source edges of the projected faces.
+        let reread = frozen_reread(s, id, stored);
+        let gone_frozen: &[solidcraft_doc::LostProjection] = reread.as_ref().map_or(&[], |(_, gone)| gone.as_slice());
+        let face_links: Vec<String> = stored
+            .links
+            .iter()
+            .filter(|l| l.kind == LinkKind::Project && matches!(l.source, LinkSource::Face { .. }))
+            .map(|l| l.id.clone())
+            .collect();
+        let source_edges = if face_links.is_empty() { Default::default() } else { super::sketch_project::link_pieces(s, &s.doc, id, &face_links) };
         for l in stored.links.iter().filter(|l| l.kind != LinkKind::Text) {
             let shown = evaluated.and_then(|sk| sk.link(&l.id));
             let lost = shown.map_or(l.lost, |x| x.lost);
             let paths = l.placement.iter().flat_map(|p| p.source.iter().chain(&p.author));
             let pending = paths.clone().any(|o| moves.contains_key(o));
-            let stale = evaluated.is_some_and(|sk| moved(&link_spots(stored, &l.id), &link_spots(sk, &l.id)));
+            let moved_now = evaluated.is_some_and(|sk| moved(&link_spots(stored, &l.id), &link_spots(sk, &l.id)));
+            // A live link is read in the evaluation; a frozen one is not, so it is read again here.
+            let edges = source_edges.get(&l.id).and_then(|e| e.as_ref().ok()).map(Vec::as_slice);
+            let (mut missing_edges, mut stale_curves) =
+                link_drift(stored, if l.frozen { reread.as_ref().map(|(sk, _)| sk) } else { evaluated }, l, edges, lost);
+            // A frozen projection whose named source is gone: all of it is orphaned.
+            let gone = gone_frozen.iter().find(|p| p.link == l.id);
+            if let Some(p) = gone {
+                missing_edges = vec![p.name.clone()];
+                stale_curves = p.curves.clone();
+            }
+            let drifted = moved_now || gone.is_some() || !missing_edges.is_empty() || !stale_curves.is_empty();
             let status = if l.frozen {
                 "frozen"
             } else if lost {
                 "lost"
             } else if pending {
                 "pending"
-            } else if stale {
+            } else if moved_now {
                 "stale"
             } else {
                 "current"
@@ -460,6 +662,13 @@ fn references(s: &mut Session, p: &Value) -> Result<Value> {
             } else if status == "stale" {
                 // What the model shows already follows the source; only the saved copy is behind.
                 Some("the model shows where the source is now; the sketch stores it when it is next edited or Update References runs".into())
+            } else if l.frozen && gone.is_some() {
+                Some("its source no longer exists (Update References with reproject reports it lost): repair or remove the projection".into())
+            } else if l.frozen && drifted {
+                Some(
+                    "its source has changed since it was frozen: Update References with reproject reads it once, resume_link makes it follow again"
+                        .into(),
+                )
             } else {
                 None
             };
@@ -480,6 +689,10 @@ fn references(s: &mut Session, p: &Value) -> Result<Value> {
                 curves,
                 points,
                 reason,
+                stale: drifted,
+                lost: lost || gone.is_some(),
+                missing_edges,
+                stale_curves,
             });
         }
     }
@@ -511,6 +724,7 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
         }
         files = Some(FilesUpdate { updated, unchanged, unavailable });
     }
+    let reproject = bool_(p, "reproject").unwrap_or(false);
     let mut captured: Vec<u64> = Vec::new();
     if bool_(p, "capture").unwrap_or(false) {
         let read: std::collections::BTreeSet<u64> = targets
@@ -522,7 +736,7 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
         // The exploded view is shown, never captured (as component.capture_position does).
         let moves: Vec<(u64, solidcraft_doc::Mat)> = s.uncaptured_moves().iter().filter(|(o, _)| read.contains(o)).map(|(o, m)| (*o, *m)).collect();
         for (o, _) in &moves {
-            s.pending_moves.remove(o);
+            s.clear_pending_move(*o);
         }
         let doc = s.doc_mut();
         for (o, m) in &moves {
@@ -539,19 +753,43 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
         let mut doc = (*s.doc).clone();
         let before = sketch_store::read(&doc, *id)?.clone();
         let mut sk = before.clone();
-        let warnings = super::sketch_project::refresh(s, &doc, *id, &mut sk);
+        // With `reproject`, the frozen projections are read once like the others, then frozen again.
+        let held: Vec<String> = if reproject {
+            before.links.iter().filter(|l| l.frozen && l.kind == LinkKind::Project).map(|l| l.id.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        // A held link whose named source is gone is lost (and left as it was); the rest of the
+        // sketch is read as it is without `reproject`.
+        let (read, gone) = read_holding(s, *id, &mut sk, &held)?;
+        let mut warnings: Vec<String> = gone.iter().map(solidcraft_doc::LostProjection::warning).collect();
+        warnings.extend(read);
         for l in sk.links.iter().filter(|l| l.kind != LinkKind::Text) {
-            let status = if l.frozen {
+            let status = if gone.iter().any(|p| p.link == l.id) {
+                lost = true;
+                "lost"
+            } else if l.frozen {
                 "frozen"
             } else if l.lost {
                 lost = true;
                 "lost"
-            } else if moved(&link_spots(&before, &l.id), &link_spots(&sk, &l.id)) || before.link(&l.id).map(|b| &b.source) != Some(&l.source) {
+            } else if moved(&link_spots(&before, &l.id), &link_spots(&sk, &l.id))
+                || before.link(&l.id).map(|b| &b.source) != Some(&l.source)
+                || (held.contains(&l.id) && !before.link_curves_differing(&sk, &l.id).is_empty())
+            {
                 "changed"
             } else {
                 "unchanged"
             };
             links.push(LinkUpdate::Link { sketch: *id, link: l.id.clone(), source: l.source.describe(), status: status.into() });
+        }
+        // A frozen projection is not read, so it is never lost: one whose source could not be read
+        // keeps its geometry and stays as it was (it was reported lost above).
+        for l in &held {
+            sk.set_link_frozen(l, true)?;
+            if sk.link(l).is_some_and(|x| x.lost) {
+                sk.set_link_lost(l, before.link(l).is_some_and(|b| b.lost));
+            }
         }
         if sk != before {
             sketch_store::write(&mut doc, *id, sk)?;

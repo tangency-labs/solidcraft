@@ -3,14 +3,16 @@
 //! They are reference geometry: drawn and usable as paths, not part of profiles or the solver.
 
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
 
 /// Most points one wire may have.
 pub const MAX_WIRE_POINTS: usize = 100_000;
+/// The default brush diameter in millimetres.
+pub const DEFAULT_INK_DIAMETER: f64 = 1.0;
 
 /// Coordinate meaning of a stored wire and its editable fit points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +30,9 @@ impl WireSpace {
     pub fn from_legacy_link(link: &Link) -> Self {
         match (&link.kind, &link.source) {
             (LinkKind::Include, LinkSource::Edge { .. } | LinkSource::SketchCurve { .. })
-            | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. }) => Self::Component,
+            | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. } | LinkSource::FaceOffset { .. }) => {
+                Self::Component
+            }
             _ => Self::World,
         }
     }
@@ -69,6 +73,12 @@ pub struct Wire {
     /// line; more: a smooth spline). `pts` is made from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fit: Vec<Vec3>,
+    /// Brush stroke diameter in millimetres. Absent on ordinary sketch curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_diameter: Option<f64>,
+    /// Custom brush stroke sRGB color. The theme supplies the color when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_color: Option<[u8; 3]>,
     /// Drawn in a 3D sketch as an exact circular arc: the analytic curve, whose `fit` points
     /// are its three defining points (start, through, end) and whose `pts` are its samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,7 +98,7 @@ pub struct Wire {
 /// One exact piece of a 3D sketch curve ([`Wire::exact`]): a record curve on its interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireCurve {
-    pub curve: solidcore_record::brep::Curve,
+    pub curve: solidcraft_kernel::api::record::brep::Curve,
     pub interval: [f64; 2],
 }
 
@@ -96,7 +106,7 @@ impl WireCurve {
     /// The piece carried by the rigid motion `point` of points and `vector` of directions (a
     /// placement). `None` for an intersection curve, whose surfaces are not carried here.
     pub fn mapped(&self, point: &impl Fn(Vec3) -> Vec3, vector: &impl Fn(Vec3) -> Vec3) -> Option<WireCurve> {
-        use solidcore_record::brep::{Curve, Frame};
+        use solidcraft_kernel::api::record::brep::{Curve, Frame};
         let a = |q: [f64; 3]| Vec3::new(q[0], q[1], q[2]);
         let b = |v: Vec3| [v.x, v.y, v.z];
         let p = |q: [f64; 3]| b(point(a(q)));
@@ -196,7 +206,7 @@ pub fn control_curve(ctrl: &[Vec3], degree: u8) -> Option<WireCurve> {
     }
     let knots = control_knots(ctrl.len(), control_degree(ctrl.len(), degree));
     let points = ctrl.iter().map(|p| [p.x, p.y, p.z]).collect();
-    Some(WireCurve { curve: solidcore_record::brep::Curve::Spline { knots, points }, interval: [0.0, 1.0] })
+    Some(WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Spline { knots, points }, interval: [0.0, 1.0] })
 }
 
 /// The polyline of the control point spline of `degree` over `ctrl`: each knot span as its
@@ -353,7 +363,7 @@ pub(crate) fn drawn_polyline(fit: &[Vec3]) -> Result<Vec<Vec3>> {
 
 /// Whether a 3D control point spline may have this degree.
 fn control_degree_ok(degree: u8) -> bool {
-    (1..=solidcore_record::MAX_BEZIER_DEGREE).contains(&usize::from(degree))
+    (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(degree))
 }
 
 /// The samples of a 3D control point spline of `degree` over `ctrl`, the control points checked
@@ -363,7 +373,7 @@ pub(crate) fn drawn_control(ctrl: &[Vec3], degree: u8) -> Result<Vec<Vec3>> {
         return Err(SketchError::Invalid(format!("a 3D control point spline needs {MIN_CONTROL_POINTS} to {MAX_FIT_POINTS} control points")));
     }
     if !control_degree_ok(degree) {
-        return Err(SketchError::Invalid(format!("a 3D control point spline has degree 1 to {}", solidcore_record::MAX_BEZIER_DEGREE)));
+        return Err(SketchError::Invalid(format!("a 3D control point spline has degree 1 to {}", solidcraft_kernel::api::record::MAX_BEZIER_DEGREE)));
     }
     if ctrl.iter().any(|p| !in_range3(*p)) {
         return Err(SketchError::Invalid("3D point out of range".into()));
@@ -427,6 +437,7 @@ impl Sketch {
                 || w.pts.is_empty()
                 || w.pts.len() > MAX_WIRE_POINTS
                 || w.fit.len() > MAX_FIT_POINTS
+                || w.ink_diameter.is_some_and(|w| !(1e-9..=1e9).contains(&w))
                 || (w.pts.len() == 1 && w.fit.len() != 1)
                 || w.pts.iter().chain(&w.fit).any(|p| !in_range3(*p))
                 || w.arc.as_ref().is_some_and(|a| !arc_ok(a, &w.fit))
@@ -498,6 +509,8 @@ impl Sketch {
                 space: WireSpace::Component,
                 link: Some(id.to_string()),
                 fit: Vec::new(),
+                ink_diameter: None,
+                ink_color: None,
                 arc: None,
                 control: None,
                 exact: Vec::new(),
@@ -531,7 +544,18 @@ impl Sketch {
         let pts = drawn_polyline(fit)?;
         self.wire_budget(None, 1, pts.len() + fit.len())?;
         let id = self.fresh(if fit.len() == 1 { "q" } else { "w" })?;
-        self.wires.push(Wire { id: id.clone(), pts, space, link: None, fit: fit.to_vec(), arc: None, control: None, exact: Vec::new() });
+        self.wires.push(Wire {
+            id: id.clone(),
+            pts,
+            space,
+            link: None,
+            fit: fit.to_vec(),
+            ink_diameter: None,
+            ink_color: None,
+            arc: None,
+            control: None,
+            exact: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -551,7 +575,18 @@ impl Sketch {
         let pts = arc_polyline(&arc, ARC_TOL);
         self.wire_budget(None, 1, pts.len() + fit.len())?;
         let id = self.fresh("w")?;
-        self.wires.push(Wire { id: id.clone(), pts, space, link: None, fit: fit.to_vec(), arc: Some(arc), control: None, exact: Vec::new() });
+        self.wires.push(Wire {
+            id: id.clone(),
+            pts,
+            space,
+            link: None,
+            fit: fit.to_vec(),
+            ink_diameter: None,
+            ink_color: None,
+            arc: Some(arc),
+            control: None,
+            exact: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -567,6 +602,8 @@ impl Sketch {
             space,
             link: None,
             fit: ctrl.to_vec(),
+            ink_diameter: None,
+            ink_color: None,
             arc: None,
             control: Some(WireControl { degree }),
             exact: Vec::new(),
@@ -652,7 +689,7 @@ impl Sketch {
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::Vec2;
+    use solidcraft_kernel::api::record::Vec2;
 
     use super::*;
 
@@ -826,7 +863,7 @@ mod tests {
         assert_eq!((pts.first(), pts.last()), (c.first(), c.last()));
         let joint = (c[1] + c[2] * 2.0 + c[3]) * 0.25;
         assert!(pts[CONTROL_SPAN_SAMPLES].dist(joint) < 1e-12, "{:?} is not {joint:?}", pts[CONTROL_SPAN_SAMPLES]);
-        let Some(WireCurve { curve: solidcore_record::brep::Curve::Spline { knots, points }, interval }) = control_curve(&c, 3) else {
+        let Some(WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Spline { knots, points }, interval }) = control_curve(&c, 3) else {
             panic!("a control spline is a record spline")
         };
         assert_eq!(knots, vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);

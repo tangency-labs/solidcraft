@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel::services::prism::tapered_flange_ends;
 
 use crate::expr::Kind;
 use crate::{DocError, Expr, Result};
@@ -46,7 +45,7 @@ pub fn within_profile_size(v: f64) -> bool {
 pub const MIN_PROFILE_DIMENSION: f64 = 0.01;
 /// How far from vertical (radians) a member's line may lean and still count as vertical for its
 /// orientation ([`member_axes`]).
-pub const VERTICAL_TOLERANCE: f64 = solidcraft_kernel::services::frame_member::VERTICAL_TOLERANCE;
+pub const VERTICAL_TOLERANCE: f64 = solidcraft_kernel::FRAME_VERTICAL_TOLERANCE;
 
 /// A built-in profile and its dimensions (mm). `Option` dimensions take a default worked out from
 /// the profile's size ([`Profile::filled`] says which).
@@ -434,6 +433,20 @@ pub enum TrimTarget {
     },
     /// A plane: an origin or construction plane, or a planar face of a body.
     Plane { plane: crate::PlaneRef },
+    /// A point (a vertex, a sketch point, a construction point, the origin): the end is cut
+    /// square to the member's line, through the point, found again on each evaluation.
+    Point { point: crate::ObjectRef },
+    /// A straight line (a model edge, a sketch line, an axis): the end is cut in the plane
+    /// through the line that comes nearest square to the member's line, found again on each
+    /// evaluation. A line square to the member gives a square end; a slanted line, a slanted end
+    /// through it. A line along the member gives no end.
+    Line { line: crate::ObjectRef },
+    /// A face of a body, flat or curved: the end is run on past it and cut by the face's
+    /// surface, extended; the piece holding the member's middle is kept.
+    Surface { surface: crate::ObjectRef },
+    /// A body, a member's too: the end is run on past it and coped to it (a solid cut out
+    /// of the member, a surface body cutting it); the piece holding the member's middle is kept.
+    Body { body: crate::BodyName },
 }
 
 /// Which end of a member a trim moves.
@@ -510,6 +523,56 @@ pub enum Anchor {
     BottomLeft,
     Bottom,
     BottomRight,
+}
+
+/// The world direction a frame member's profile takes as up ([`member_axes`]): world +Z by default,
+/// or another world axis for a part drawn with that axis up (a part with Y up takes `Y`). Lines
+/// along it are the vertical members.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpAxis {
+    #[serde(rename = "X")]
+    X,
+    #[serde(rename = "-X")]
+    NegX,
+    #[serde(rename = "Y")]
+    Y,
+    #[serde(rename = "-Y")]
+    NegY,
+    #[default]
+    #[serde(rename = "Z")]
+    Z,
+    #[serde(rename = "-Z")]
+    NegZ,
+}
+
+/// Every [`UpAxis`] as JSON spells it.
+pub const UP_AXES: [&str; 6] = ["X", "-X", "Y", "-Y", "Z", "-Z"];
+
+impl UpAxis {
+    pub fn is_z(&self) -> bool {
+        *self == UpAxis::Z
+    }
+
+    /// The up direction, a world unit vector.
+    pub fn up(self) -> Vec3 {
+        match self {
+            UpAxis::X => Vec3::X,
+            UpAxis::NegX => -Vec3::X,
+            UpAxis::Y => Vec3::Y,
+            UpAxis::NegY => -Vec3::Y,
+            UpAxis::Z => Vec3::Z,
+            UpAxis::NegZ => -Vec3::Z,
+        }
+    }
+
+    /// The world direction a vertical member's profile x takes: world +X, or world +Y when X is
+    /// up.
+    pub fn across(self) -> Vec3 {
+        match self {
+            UpAxis::X | UpAxis::NegX => Vec3::Y,
+            _ => Vec3::X,
+        }
+    }
 }
 
 impl Anchor {
@@ -997,13 +1060,22 @@ pub fn mirrored(region: &Region2) -> Region2 {
 }
 
 /// The directions a member's profile x and y take in the world, for a member running along `d`
-/// (any length): the profile's y points up (world +Z) as far as the line allows and x = y × d, so
-/// x × y runs along the line; a vertical member's x is world +X (a line leaning less than
-/// [`VERTICAL_TOLERANCE`] counts as vertical, so rounding never turns a post). `angle` (radians) then turns the
-/// profile counter-clockwise about the line, seen looking back from its end. `None` for a
-/// direction of no length.
-pub fn member_axes(d: Vec3, angle: f64) -> Option<(Vec3, Vec3)> {
-    solidcraft_kernel::services::frame_member::member_axes(d, angle).ok().flatten()
+/// (any length): the profile's y points up (`up`, world +Z by default) as far as the line allows
+/// and x = y × d, so x × y runs along the line; a vertical member's x is [`UpAxis::across`] (a
+/// line leaning less than [`VERTICAL_TOLERANCE`] from `up` counts as vertical, so rounding never
+/// turns a post). `angle` (radians) then turns the profile counter-clockwise about the line, seen
+/// looking back from its end. `None` for a direction of no length. The kernel's member axes take
+/// world +Z as up; another up axis turns the world so that it is +Z and `across` is +X, and back.
+pub fn member_axes(d: Vec3, angle: f64, up: UpAxis) -> Option<(Vec3, Vec3)> {
+    let axes = |d| solidcraft_kernel::member_axes(d, angle).ok().flatten();
+    if up.is_z() {
+        return axes(d);
+    }
+    let (z, x) = (up.up(), up.across());
+    let y = z.cross(x);
+    let world = |v: Vec3| x * v.x + y * v.y + z * v.z;
+    let (ax, ay) = axes(Vec3::new(d.dot(x), d.dot(y), d.dot(z)))?;
+    Some((world(ax), world(ay)))
 }
 
 /// [`member_axes`] for a member running along `dir` with its `up` given (#4003 Auto's lined-up sections): the
@@ -1094,9 +1166,18 @@ pub fn member_groups(kind: &crate::FeatureKind) -> Vec<MemberGroup> {
     }
 }
 
-/// Check the combinations this first grouped placement model can represent. Flat Frame Members
-/// retain every Auto/corner/pair option; a grouped frame is independent straight sketch lines.
-/// Refuse an unsupported combination rather than dropping a saved finishing or path setting.
+/// Whether grouped frame member `kind` is built as one frame, its corners finished across its
+/// groups: it has groups and a corner type or corner overrides. A grouped frame with neither builds
+/// each group on its own ([`group_features`]), as it always has.
+pub fn groups_joined(kind: &crate::FeatureKind) -> bool {
+    matches!(kind, crate::FeatureKind::FrameMember { groups, corner, corners, .. } if !groups.is_empty() && (!corner.is_none() || !corners.is_empty()))
+}
+
+/// Check the combinations grouped placement can represent. Flat Frame Members retain every
+/// Auto/corner/pair option; a grouped frame is straight sketch lines, its corners finished across
+/// its groups when it has a corner type or overrides ([`groups_joined`]): then its groups share one
+/// section, so they must agree on Mirror (turn a group instead). Refuse an unsupported combination
+/// rather than dropping a saved finishing or path setting.
 pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
     let crate::FeatureKind::FrameMember {
         groups,
@@ -1129,11 +1210,14 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
     if !pairs.is_empty() {
         return Err(invalid("not supported yet: frame member groups with point pairs; use a separate Frame Member for pairs"));
     }
-    if !corner.is_none() || !corners.is_empty() {
-        return Err(invalid("not supported yet: frame member groups with joined corners; use corner none without corner overrides"));
+    let joined = !corner.is_none() || !corners.is_empty();
+    if joined && groups.iter().any(|g| g.mirror != groups.first().is_some_and(|f| f.mirror)) {
+        return Err(invalid(
+            "not supported yet: corners between mirrored and unmirrored frame member groups; turn the group with `angle` instead of mirroring it",
+        ));
     }
-    if *flip || *fit_ends || *coped || gap.is_some() {
-        return Err(invalid("not supported yet: frame member groups with flip, fit_ends, coped or gap; use separate Frame Members for finishing"));
+    if !joined && (*flip || *fit_ends || *coped || gap.is_some()) {
+        return Err(invalid("frame member groups take flip, fit_ends, coped and gap only with a corner type or corner overrides"));
     }
     if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || angle.is_some() || *mirror || body_name.is_some() {
         return Err(invalid("frame member groups keep lines and placement inside each group, not beside groups"));
@@ -1152,6 +1236,17 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A tapered flange's thickness at its two ends: `(at the toe, at the root)`. The flange is
+/// `thickness` thick at the middle of its inside length `inside` (a channel's width less its web)
+/// and its inside face slopes by `slope` degrees across that length, so each end differs from the
+/// middle by half the length times the slope's tangent. No slope: `thickness` at both ends.
+/// Inputs are not checked: a caller refuses a slope or a length out of its range first; a
+/// non-finite input gives a non-finite answer, never a panic.
+fn tapered_flange_ends(inside: f64, thickness: f64, slope: f64) -> (f64, f64) {
+    let change = inside / 2.0 * slope.to_radians().tan();
+    (thickness - change, thickness + change)
 }
 
 /// Group placements as flat views of the same feature: same id, component, profile, pinned
