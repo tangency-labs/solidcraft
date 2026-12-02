@@ -294,7 +294,8 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|b| b.thinnest.as_ref().map(|t| (b, t)))
         .min_by(|(_, a), (_, b)| a.thickness.total_cmp(&b.thickness))
         .map(|(b, t)| contract::BodyPlace { body: b.body.clone(), thickness: t.thickness, point: t.point, face: t.face });
-    serde_json::to_value(contract::ThicknessResult { analysis, bodies, left_out, thinnest, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    serde_json::to_value(contract::ThicknessResult { analysis, bodies, left_out, thinnest, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The thinnest wall a Thickness analysis looks for when none is given (mm).
@@ -1739,11 +1740,13 @@ mod tests {
 
     /// The command measures the bodies where the view shows them: a plate made a component and
     /// moved 100 mm along X reads its thinnest place where it now stands, not where its part is.
+    /// (The first part made, a thicker base, is grounded and stays.)
     #[test]
     fn a_moved_occurrence_is_measured_where_it_stands() {
         let mut s = Session::default();
-        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 2, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
-        s.execute("component.from_bodies", &json!({"bodies": ["Plate"]})).unwrap();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 2, "corner": [0, 0, 20], "body_name": "Plate"})).unwrap();
+        s.execute("component.from_bodies", &json!({"bodies": ["Base", "Plate"]})).unwrap();
         let plate = s.doc.occurrences.iter().find(|o| o.name.starts_with("Plate")).unwrap().name.clone();
         s.execute("occurrence.move", &json!({"occurrence": plate, "translate": [100, 0, 0], "capture": false})).unwrap();
         let out = s.execute("inspect.thickness", &json!({"min": 1})).unwrap();
