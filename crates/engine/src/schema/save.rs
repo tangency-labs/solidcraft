@@ -187,7 +187,6 @@ pub struct SaveResult {
     pub signature: Option<SignedSave>,
 }
 
-<<<<<<< HEAD
 /// File → Package: save a copy of the design and everything it links as one plain design file
 /// for sending. Every linked design, and every design those link, all the way down, comes in as
 /// a component with its own history, as Break Link brings it; the links are cut and the rebuild
