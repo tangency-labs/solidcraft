@@ -54,7 +54,8 @@ impl EndpointIncidence2 {
                 let key = (x.saturating_add(dx), y.saturating_add(dy));
                 if let Some(candidates) = self.stations.get(&key) {
                     for &(edge, endpoint) in candidates {
-                        if (endpoint.x - point.x).hypot(endpoint.y - point.y) <= self.tolerance
+                        if crate::math::det::hypot(endpoint.x - point.x, endpoint.y - point.y)
+                            <= self.tolerance
                             && !incidence.contains(&edge)
                         {
                             incidence.push(edge);
