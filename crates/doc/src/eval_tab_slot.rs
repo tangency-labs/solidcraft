@@ -506,7 +506,7 @@ pub(crate) fn apply(vals: &BTreeMap<String, Value>, k: &FeatureKind, st: &mut Mo
         return Err(no_plate_joint(&unusable));
     }
     let refs: Vec<&Body> = plates.iter().collect();
-    let (skips, tool_faces) = kernel_ts::joints_each(&refs, &list, &specs, JOINT_TOL)?;
+    let (skips, tool_faces) = kernel_ts::joints_each(&refs, &names, &list, &specs, JOINT_TOL)?;
     let pair_names: Vec<String> = list.iter().map(|(ti, si, _)| format!("{} → {}", names[*ti], names[*si])).collect();
     check_tool_faces(&tool_faces, &names, kernel_ts::MAX_TOOL_FACES, kernel_ts::SLOW_TOOL_FACES, warning)?;
     let mut report = TabSlotReport { joints: unusable, tool_faces: names.iter().cloned().zip(tool_faces).collect() };
@@ -516,7 +516,7 @@ pub(crate) fn apply(vals: &BTreeMap<String, Value>, k: &FeatureKind, st: &mut Mo
         let skipped = if let Some(Some(skip)) = skips.get(j) {
             Some((skip.reason_id().to_string(), joint_skip_text(skip, &pair_names)))
         } else if let Some((tab, slot)) = plates.get(*ti).zip(plates.get(*si)) {
-            match kernel_ts::cut(tab, slot, *p, *spec, JOINT_TOL)? {
+            match kernel_ts::cut_named(tab, slot, Some((tab_name.as_str(), slot_name.as_str())), *p, *spec, JOINT_TOL)? {
                 Ok(c) => {
                     (tabs, left_out) = left_out_of(&c.plan);
                     plates[*ti] = c.tab_plate;

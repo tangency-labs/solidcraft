@@ -35,6 +35,11 @@ pub const SQUARE_SLACK: f64 = 1.0e-6;
 
 const OP: &str = "plate_contact";
 
+/// What [`footprint_across`] refuses a section with whose curves do not join into closed loops:
+/// the [`crate::error::Reason::Failed`] phrase of its [`crate::error::Failure`], whose site is
+/// the point where the loop stays open (#25109).
+pub const OPEN_SECTION: &str = "a section that does not close";
+
 /// An oriented plane: the points `x` with `normal · x = offset`, `normal` a unit vector pointing
 /// out of the material of the face it was read from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -563,8 +568,10 @@ pub fn footprint_on(
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite; `Unsupported` for a section
-/// curve not read exactly in the frame, a section that does not close, or a loop whose turning or
-/// place is not decided; those of the section.
+/// curve not read exactly in the frame, or a loop whose turning or place is not decided;
+/// [`SolidError::Failed`] for a section that does not close ([`OPEN_SECTION`]), at the point in
+/// model space where its loop stays open (the [`crate::error::Site`]'s `at`), caused by the
+/// `Unsupported` it was refused with before; those of the section.
 pub fn footprint_across(
     k: &crate::kernel::Kernel,
     t: &crate::topology::Brep,
@@ -677,11 +684,11 @@ pub fn footprint_across(
                 if near(at, begin) {
                     break;
                 }
-                return Err(refused("a section that does not close"));
+                return Err(open_section(frame, at));
             };
             // `swap_remove(i)` without a panic path: the last run takes the place of run i
             let Some(last) = runs.pop() else {
-                return Err(refused("a section that does not close"));
+                return Err(open_section(frame, at));
             };
             let run = match runs.get_mut(i) {
                 Some(slot) => std::mem::replace(slot, last),
@@ -1766,6 +1773,23 @@ fn leads(v: Vec3) -> bool {
         .into_iter()
         .find(|c| c.abs() > SQUARE_SLACK)
         .is_some_and(|c| c > 0.0)
+}
+
+/// [`footprint_across`]'s refusal of a section whose loop stays open at `at` (in `frame`'s
+/// plane): [`OPEN_SECTION`], sited at `at` in model space, caused by the `Unsupported` it was.
+fn open_section(frame: &crate::eval::Frame, at: crate::math::Point2) -> SolidError {
+    crate::error::Failure::new(
+        "plate_contact::footprint_across",
+        crate::error::Reason::Failed(OPEN_SECTION),
+    )
+    .or_at(crate::error::Site::point(crate::prism::profile::to_world(
+        frame, at, 0.0,
+    )))
+    .caused_by(SolidError::Unsupported {
+        operation: OP,
+        reason: OPEN_SECTION,
+    })
+    .into_error()
 }
 
 fn invalid(reason: &'static str) -> SolidError {

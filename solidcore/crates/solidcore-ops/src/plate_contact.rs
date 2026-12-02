@@ -662,6 +662,15 @@ fn boxes_gap(a: &Body, b: &Body, tol: f64) -> Result<Option<f64>> {
 
 /// [`tab_slot_joints`] with each made joint's plan (empty for a skipped joint), joint `j` laid
 /// out by `specs[j]`.
+/// `e` with the joint `j` it was read for, where it is a section left open
+/// ([`Error::SectionOpen`]) that names no joint yet; any other error unchanged.
+fn in_joint(e: Error, j: usize) -> Error {
+    match e {
+        Error::SectionOpen { at, joint: None } => Error::SectionOpen { at, joint: Some(j) },
+        e => e,
+    }
+}
+
 fn plan_joints(
     plates: &[Body],
     joints: &[(usize, usize, Plane)],
@@ -687,7 +696,7 @@ fn plan_joints(
             out.push((Some(JointSkip::Pair(skip)), Vec::new()));
             continue;
         }
-        let joint = match tab.plate_pair(slot, p, tol)? {
+        let joint = match tab.plate_pair(slot, p, tol).map_err(|e| in_joint(e, j))? {
             Ok(joint) => joint,
             Err(skip) => {
                 out.push((Some(JointSkip::Pair(skip)), Vec::new()));
@@ -695,7 +704,9 @@ fn plan_joints(
             }
         };
         let m = joint.faces.b.normal;
-        let (_, plan) = tab.tab_slot_plan_for(slot, p, &joint, spec, tol)?;
+        let (_, plan) = tab
+            .tab_slot_plan_for(slot, p, &joint, spec, tol)
+            .map_err(|e| in_joint(e, j))?;
         let mut other_direction = None;
         for (plate, dir) in [(s, p.normal), (t, m)] {
             if let Some(Some((had, by))) = dirs.get(plate) {
@@ -870,6 +881,31 @@ mod tests {
     use solidcore::Vec3;
 
     const TOL: f64 = 1.0e-3;
+
+    /// #25109: the kernel's section left open, sited at a point, comes out as
+    /// [`Error::SectionOpen`] at that point; a joint index is added to it, never to another
+    /// error.
+    #[test]
+    fn a_section_left_open_names_where_and_its_joint() {
+        use solidcore::error::{Failure, Reason, Site};
+        let at = solidcore::math::Point3::new(111.0, 171.826, 137.0);
+        let e = Failure::new("plate_contact::footprint_across", Reason::Failed(pc::OPEN_SECTION))
+            .or_at(Site::point(at))
+            .into_error();
+        let got = in_joint(status(e), 1);
+        assert_eq!(
+            got,
+            Error::SectionOpen {
+                at: [111.0, 171.826, 137.0],
+                joint: Some(1)
+            }
+        );
+        assert_eq!(
+            got.to_string(),
+            "not supported yet: a section that does not close near (111.00, 171.83, 137.00)"
+        );
+        assert_eq!(in_joint(Error::Argument, 1), Error::Argument);
+    }
 
     /// F's Bottom (0,0,0)-(160,100,6) and P its top (z = 6, n = +z).
     fn bottom() -> (Body, Plane) {
