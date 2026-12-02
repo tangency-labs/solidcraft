@@ -4785,9 +4785,7 @@ fn saved_before_scale_dropped_threads(s: &Session) -> String {
     for f in v["features"].as_array_mut().unwrap() {
         f.as_object_mut().unwrap().remove("keeps_thread_records");
     }
-    if let Some(pending) = v.get_mut("format_pending").and_then(Value::as_array_mut) {
-        pending.retain(|name| name != "scale-drops-thread-records");
-    }
+    crate::format_test_util::saved_without(&mut v, "scale-drops-thread-records");
     v.to_string()
 }
 
