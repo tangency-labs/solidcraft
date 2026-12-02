@@ -436,6 +436,7 @@ static SUMMARY_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static ACTIVE_SUMMARIES: std::sync::Mutex<Vec<(u64, Vec<Value>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Active, waiting, and queued file-load operations across windows for `control.running`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn running_summary() -> Vec<Value> {
     ACTIVE_SUMMARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().flat_map(|(_, rows)| rows.iter().cloned()).collect()
 }
