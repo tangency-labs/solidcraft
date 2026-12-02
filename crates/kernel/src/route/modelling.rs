@@ -742,6 +742,29 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
     crate::build::loft_with_rails_joined(sections, joins, rails, fit)
 }
 
+/// [`loft_regions_joined`] with its shape control (#16528): connectors on the outlines (refused
+/// on sections with holes) and how it leaves its first section and arrives at its last. A plain
+/// [`crate::LoftShape`] is [`loft_regions_joined`].
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &crate::LoftShape) -> Result<Body> {
+    crate::build::loft_regions_shaped(sections, joins, shape)
+}
+
+/// [`loft_with_rails_joined`] with its shape control, as [`loft_regions_shaped`]; with rails the
+/// rails also turn the sections' pairing (each rail's point on a section pairs with its point on
+/// the next), and an end angle or strength is refused.
+pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &crate::LoftShape) -> Result<Body> {
+    crate::build::loft_with_rails_shaped(sections, joins, rails, fit, shape)
+}
+
+/// The connectors a loft through `sections` (all closed loops, or all open chains, in the order
+/// given) shows with `shape`'s connectors and `rails`: every connector given and every pair of
+/// vertices its matching finds by itself, each with its point on every section as given. What
+/// the app draws as the loft's connector dots. `joins[s]` says which segments of section `s`
+/// come from the drawn curve of the segment before them.
+pub fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], shape: &crate::LoftShape) -> Result<Vec<crate::LoftShown>> {
+    crate::surfaces::loft_shown(sections, joins, rails, shape)
+}
+
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
 pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)

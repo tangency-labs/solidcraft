@@ -634,6 +634,47 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
     }
 }
 
+/// Where each of `rails` meets each of `sections` (planar sections as given, each its plane and
+/// segments, in loft order): the section's piece and the fraction of that piece's own parameter
+/// there. Found as a railed loft finds the points its rails guide ([`rail`]: where the rail
+/// crosses the section's plane, and the section's point nearest that), on the segments as given,
+/// so a loft's matching can take them before it cuts anything (#16528). A rail that does not meet
+/// a section is [`rail`]'s error.
+pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Result<Vec<Vec<crate::LoftPoint>>> {
+    let fail = |m: &str| KernelError::Failed(format!("loft rails: {m}"));
+    let secs = sections.iter().map(|(plane, segs)| Section::of(plane, segs, (0..segs.len()).map(|i| vec![i]).collect())).collect::<Result<Vec<_>>>()?;
+    let ctrl: Vec<Vec<Vec<Vec3>>> = secs.iter().map(|s| s.curves.iter().map(|c| points(c).0).collect()).collect();
+    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+    for p in ctrl.iter().flatten().flatten() {
+        if !p.is_finite() {
+            return Err(fail("sections"));
+        }
+        bounds.add(*p);
+    }
+    // The tolerance and the planes the railed loft meets its sections with.
+    let tol = (bounds.diagonal() * 1e-4).max(1e-6);
+    let planed = section_planes(&secs, &ctrl, tol);
+    rails
+        .iter()
+        .map(|r| {
+            let found = rail(r, &planed, tol)?;
+            found
+                .anchors
+                .iter()
+                .zip(sections)
+                .map(|(a, (plane, segs))| {
+                    // The anchor's curve is the segment of the same index; its parameter on the
+                    // record curve is not the segment's own, so the point is read back onto it.
+                    let piece = (a.g.floor().max(0.0) as usize).min(segs.len().saturating_sub(1));
+                    let seg = segs.get(piece).ok_or_else(|| fail("sections"))?;
+                    let fraction = seg.closest_param(plane.to_local(a.on)).clamp(0.0, 1.0);
+                    Ok(crate::LoftPoint { piece, fraction })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect()
+}
+
 /// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:
 /// the refined point on the rail, its `(segment, fraction)` cursor, the section wire parameter
 /// `g`, and the closest point on the section.
