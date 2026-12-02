@@ -19810,6 +19810,51 @@ fn replayed_face_owners(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<
     copies
 }
 
+/// Each copy's own targets, for a copied join, cut or intersect that names bodies: a target that
+/// a feature this pattern or mirror also copies made is, for each instance, that body's copy of
+/// the same instance. So the copy of a boss joined onto a new plate joins the copied plate, not
+/// the original plate where the copy does not touch it. `None` when no target was copied by
+/// `pattern`, and the copies change `targets` as the source does.
+fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], first: usize, count: usize) -> Option<Vec<Vec<String>>> {
+    let copied: Vec<(&String, Vec<(usize, usize)>)> = targets
+        .iter()
+        .map(|t| (t, st.bodies.iter().find(|b| &b.name == t).map(|b| replayed_face_owners(st, pattern, b)).unwrap_or_default()))
+        .collect();
+    if copied.iter().all(|(_, owners)| owners.is_empty()) {
+        return None;
+    }
+    let per_instance = (0..count)
+        .map(|k| {
+            let instance = first + k + 1;
+            let mut names: Vec<String> = Vec::with_capacity(targets.len());
+            for (t, owners) in &copied {
+                let mine: Vec<String> =
+                    owners.iter().filter(|(n, _)| *n == instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect();
+                // A target whose maker made no copy for this instance stays the source's target.
+                let chosen = if mine.is_empty() { vec![(*t).clone()] } else { mine };
+                for name in chosen {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            names
+        })
+        .collect();
+    Some(per_instance)
+}
+
+/// `targets` and every instance's own targets, each name once, in that order.
+fn union_targets(targets: &[String], per_instance: &[Vec<String>]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::with_capacity(targets.len() * 2);
+    for name in targets.iter().chain(per_instance.iter().flatten()) {
+        if !all.contains(name) {
+            all.push(name.clone());
+        }
+    }
+    all
+}
+
 /// The native edit checks the face on a single output. For a multi-body constructor, check
 /// which of this instance's outputs contains the picked point before applying the edit.
 fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> Result<usize> {
@@ -20383,18 +20428,38 @@ fn replay_planned(
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
         let ReplayBuilt { copies, instances, axes, reaches, .. } = built;
+        // A target copied by this pattern too is, for each copy, its copy of the same instance.
+        let per_instance = if op == Operation::NewBody { None } else { instance_targets(st, f.id, &targets, first, instances.len()) };
+        let scope_targets = match &per_instance {
+            Some(per) => union_targets(&targets, per),
+            None => targets.clone(),
+        };
         // Checked against the bodies the copies cut, in the frames they cut them in, as they were
         // before the cut.
         let miss_check = match op {
             Operation::Cut => {
-                let into: Vec<String> = miss_scope(st, f, &targets).map(|b| b.name.clone()).collect();
+                let into: Vec<String> = miss_scope(st, f, &scope_targets).map(|b| b.name.clone()).collect();
                 let before: Vec<ModelBody> = st.bodies.iter().filter(|b| into.contains(&b.name)).cloned().collect();
                 Some((targets_as_shown(st, f, &into)?.into_owned(), before, st.bodies.len(), copies.clone()))
             }
             _ => None,
         };
         // New bodies from a pattern join their source when they touch it (as one feature would).
-        if f.body_names.is_empty() {
+        if let Some(per) = &per_instance {
+            // Each copy changes its own instance's targets, in instance order.
+            let mut tools: Vec<Option<Traced>> = copies.iter().cloned().map(Some).collect();
+            for (range, own_targets) in instances.iter().zip(per) {
+                let mine: Vec<Traced> = tools.get_mut(range.clone()).into_iter().flatten().filter_map(Option::take).collect();
+                if !mine.is_empty() {
+                    apply_traced(doc, st, f, mine, op, own_targets)?;
+                }
+            }
+            // Any copy no instance claims changes every target, as before.
+            let rest: Vec<Traced> = tools.into_iter().flatten().collect();
+            if !rest.is_empty() {
+                apply_traced(doc, st, f, rest, op, &scope_targets)?;
+            }
+        } else if f.body_names.is_empty() {
             apply_traced(doc, st, f, copies, op, &targets)?;
         } else {
             let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
@@ -20411,7 +20476,7 @@ fn replay_planned(
             let some_instances: Vec<std::ops::Range<usize>> = unsure.iter().filter_map(|k| instances.get(*k).cloned()).collect();
             let some_axes: Vec<Vec<(Vec3, Vec3)>> =
                 if axes.is_empty() { Vec::new() } else { unsure.iter().map(|k| axes.get(*k).cloned().unwrap_or_default()).collect() };
-            let (m, t) = count_copy_misses(&shown, f, &targets, &copies, &some_instances, &some_axes);
+            let (m, t) = count_copy_misses(&shown, f, &scope_targets, &copies, &some_instances, &some_axes);
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
         }
@@ -20881,7 +20946,16 @@ fn replay_planned(
         }
         let tools_comp = tools_component(doc, src);
         let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
-        let mut can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+        // Copies that change copies of their targets (see `instance_targets`) are applied one
+        // instance at a time, never batched, and built against the copies too.
+        let retarget = |st: &ModelState, op: Operation, targets: &[String]| {
+            (op != Operation::NewBody)
+                .then(|| instance_targets(st, f.id, targets, *first, mats.len()))
+                .flatten()
+                .map(|per| union_targets(targets, &per))
+        };
+        let mut retargeted = retarget(st, op, &targets);
+        let mut can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         let matches_pending = pending.as_ref().is_some_and(|b| {
             can_batch && b.copies.len() < batch_limit && b.tools_comp == tools_comp && b.scoped.component == scoped.component && b.targets == targets
         });
@@ -20890,7 +20964,8 @@ fn replay_planned(
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
             (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
-            can_batch = plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+            retargeted = retarget(st, op, &targets);
+            can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
             2.0 * miss_scope(st, scoped, targets).map(|b| b.body.tolerance()).fold(0.0, f64::max)
@@ -20906,7 +20981,7 @@ fn replay_planned(
             src,
             mats,
             *first,
-            &targets,
+            retargeted.as_deref().unwrap_or(&targets),
             extra_tol,
             can_batch && pending.is_some(),
             sources,
