@@ -11670,11 +11670,11 @@ fn hole_dir_into_face(st: &ModelState, p: Vec3, dir: Vec3, scope: &[String], mir
 /// position): saved before an explicit direction was kept, a direction that leaves the face behind
 /// the start was mirrored into it, so the hole goes in at the same angle. The face is the first one
 /// the axis meets looking back from the start; any other hole keeps its direction as given.
-fn hole_dir_from_behind(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> Result<Vec3> {
+fn hole_dir_from_behind(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> Vec3 {
     if !hole_mirrors_outward(f) {
-        return Ok(dir);
+        return dir;
     }
-    let Some(unit) = crate::unit_direction(dir) else { return Ok(dir) };
+    let Some(unit) = crate::unit_direction(dir) else { return dir };
     let scope = hole_drill_scope(f);
     let mut nearest: Option<Vec3> = None;
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && in_hole_scope(scope, b)) {
@@ -11684,10 +11684,9 @@ fn hole_dir_from_behind(st: &ModelState, f: &Feature, p: Vec3, dir: Vec3) -> Res
             nearest = Some(hit.point);
         }
     }
-    match nearest {
-        Some(on_face) => hole_dir_into_face(st, on_face, dir, scope, true),
-        None => Ok(dir),
-    }
+    // A face the kernel can't give a normal for keeps the direction as saved: a hole that was
+    // built before this change is never refused by it.
+    nearest.and_then(|on_face| hole_dir_into_face(st, on_face, dir, scope, true).ok()).unwrap_or(dir)
 }
 
 /// Exact outward normals of the faces within `tol` of `p` on the bodies in `scope` (every
@@ -13333,8 +13332,14 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
 }
 
 /// How far above a face a start in the air still counts as lying on it when its axis points away
-/// from the face, in mm: fixed, never scaled by the body.
-const BEHIND_BAND: f64 = CURVED_FACE_BAND;
+/// from the face, in mm: fixed, never scaled by the body, so a start 0.1 mm over a 10 mm part and
+/// over a 5 m one alike is in the air. A start of this kind is one nobody meant to place off the
+/// face: a pick on a display facet lies up to the mesh's sag (0.02345 mm for a Ø40 cylinder, see
+/// [`CURVED_FACE_BAND`]) off the exact face, and a position typed to two decimals of a millimetre
+/// is 0.01 mm off it at most, as the face's plane is. 0.025 mm covers both, and is far under any
+/// wall or feature a hole is placed against. It is its own constant, not [`CURVED_FACE_BAND`]: the
+/// two are the same length for different reasons and move apart if either reason does.
+const BEHIND_BAND: f64 = 0.025;
 
 /// Where the axis, looked at backwards from the air start `p`, meets the nearest face of the
 /// bodies in `scope` within [`BEHIND_BAND`]: the face a hole pointing away from it leaves. Exact
@@ -13624,7 +13629,7 @@ pub(crate) fn hole_spots<'a>(
             }
             // A hole saved before a direction was kept mirrors an away-pointing one into the face
             // behind its start: decided from the start as placed, before the start moves onto it.
-            let dir = if *position_in_component { hole_dir_from_behind(st, f, p, dir)? } else { dir };
+            let dir = if *position_in_component { hole_dir_from_behind(st, f, p, dir) } else { dir };
             // Why a free start stays off the faces, said by every path that evaluates the hole.
             let problem = (*position_in_component && points.is_none()).then(|| hole_free_start(st, f, p, dir).problem()).flatten().map(str::to_owned);
             let (at, ahead) = hole_surface_start(st, f, p, dir);

@@ -3566,3 +3566,88 @@ fn opposite_bore_wall_sharing_entry_region_stays_uncut() {
     assert!(!solid_at(&s, 7.0, 0.0, 300.0), "hole bore must be drilled into entry wall");
     assert!(solid_at(&s, -5.5, 0.0, 300.0), "opposite bore wall must stay uncut");
 }
+
+// A start in the air within a hair of the face behind an axis that points away from it starts on
+// that face (the part is 20 x 20 x 10, top at z = 10; a Ø4 hole, radius 2, depth 5, at (10, 10)).
+
+fn plate_with_cap() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part", "body_name": "Part"}));
+    // The cap spans z = 12 to 17 over x, y = 5 to 15: a face 2 above the plate, in the axis's way.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [10, 10, 14.5], "operation": "new", "body_name": "Cap"}));
+    s
+}
+
+/// 0.02 above the top face, the axis pointing up: the start moves down onto the face, 0.02 mm, and
+/// says so; the hole keeps its direction and removes nothing from the plate. Tilted 0.3 from the
+/// axis it removes only the wedge under its start, 2/3 r^3 tan = 2/3 * 8 * 0.3 = 1.6 mm³, which is
+/// the value of a start exactly on the face, so the start did move onto it.
+#[test]
+fn an_air_start_within_the_band_behind_a_face_snaps_onto_it_and_says_so() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
+    let hole = |dir: [f64; 3], name: &str| json!({"position": [10, 10, 10.02], "direction": dir, "diameter": 4, "depth": 5, "name": name});
+    let reply = run(&mut s, "solid.hole", hole([0.0, 0.0, 1.0], "Up"));
+    assert!(reply["note"].as_str().unwrap_or_default().contains("Start moved 0.02 mm"), "{reply}");
+    assert!(said(&s, "Up").contains("no material"), "{}", said(&s, "Up"));
+    assert!((volume(&mut s) - BOX_VOLUME).abs() < 1e-6, "removed {}", BOX_VOLUME - volume(&mut s));
+    run(&mut s, "timeline.suppress", json!({"feature": "Up"}));
+    run(&mut s, "solid.hole", hole([0.3, 0.0, 1.0], "Tilted"));
+    let wedge = 2.0 / 3.0 * 8.0 * 0.3;
+    assert!((BOX_VOLUME - volume(&mut s) - wedge).abs() < 0.02, "removed {}", BOX_VOLUME - volume(&mut s));
+}
+
+/// The face behind the start, within the band, is the one the hole starts on, not a nearer-looking
+/// face further ahead: with a cap 2 above the plate, the bore starts on the plate at z = 10, runs
+/// through the air to the cap's underside at z = 12 and cuts it 3 deep (z = 12 to 15):
+/// pi * 2^2 * 3 = 37.70 mm³, the plate keeps all of its volume. Past the band (0.1 above, so the
+/// start is in the air by intent) it starts on the first face its axis enters, the cap's underside
+/// 1.9 further, and cuts it the full 5: pi * 2^2 * 5 = 62.83 mm³.
+#[test]
+fn a_face_behind_within_the_band_wins_over_a_face_ahead_and_past_it_does_not() {
+    let whole = 4000.0 + 500.0;
+    let mut near = plate_with_cap();
+    run(&mut near, "solid.hole", json!({"position": [10, 10, 10.02], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"}));
+    let taken = whole - volume(&mut near);
+    assert!((taken - pi() * 4.0 * 3.0).abs() < 0.05, "within the band removed {taken}");
+    assert!(solid_at(&near, 10.0, 10.0, 9.0), "the plate is not drilled");
+    let mut far = plate_with_cap();
+    let reply = run(&mut far, "solid.hole", json!({"position": [10, 10, 10.1], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"}));
+    let taken = whole - volume(&mut far);
+    assert!((taken - pi() * 4.0 * 5.0).abs() < 0.05, "past the band removed {taken}");
+    assert!(reply["note"].as_str().unwrap_or_default().contains("Start moved 1.9 mm"), "{reply}");
+}
+
+/// A hole saved before a direction was kept (`mirror_outward`) whose start is in the air mirrors
+/// the direction into the face behind it, and builds without an error or a warning, as it did:
+/// down from the plate's top, pi * 2^2 * 5 = 62.83 mm³ out of the plate, the cap above untouched.
+#[test]
+fn a_saved_hole_with_an_air_start_mirrors_into_the_face_behind_it_and_builds_silently() {
+    let mut now = plate_with_cap();
+    run(&mut now, "solid.hole", json!({"position": [10, 10, 10.01], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"}));
+    let made_now: Value = serde_json::from_str(&now.doc.to_json()).unwrap();
+    let mut old = saved_as(&made_now, LAST_FORMAT_WITHOUT_THE_CHANGE);
+    assert_eq!(said(&old, "Hole"), "");
+    let taken = 4000.0 + 500.0 - volume(&mut old);
+    assert!((taken - pi() * 4.0 * 5.0).abs() < 0.05, "removed {taken}");
+    assert!(!solid_at(&old, 10.0, 10.0, 7.5), "the bore is in the plate");
+    assert!(solid_at(&old, 10.0, 10.0, 14.5), "the cap above is whole");
+}
+
+/// An edit that names no direction keeps the one a saved (`mirror_outward`) hole stores: it stays
+/// as drilled, pi * 3^2 * 5 = 141.37 mm³ at the new Ø6, flag kept. A hole made now has no such
+/// flag and no old drilling to keep: an edit that names no direction is a new hole with the
+/// default direction, which from a start in the air is refused as creating it is, and the hole
+/// stays as it was.
+#[test]
+fn an_edit_naming_no_direction_keeps_the_stored_one_only_for_a_saved_hole() {
+    let params = json!({"position": [10, 10, 10.01], "diameter": 6, "depth": 5, "name": "Hole"});
+    let mut saved = saved_away_hole();
+    run(&mut saved, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": params.clone()}));
+    assert!((BOX_VOLUME - volume(&mut saved) - pi() * 9.0 * 5.0).abs() < 0.05, "removed {}", BOX_VOLUME - volume(&mut saved));
+    assert!(saved.doc.to_json().contains("mirror_outward"));
+    let mut now = box_with_hole_going([0.0, 0.0, 1.0]);
+    let e = now.execute("timeline.redefine", &json!({"feature": "Hole", "command": "solid.hole", "params": params})).unwrap_err().to_string();
+    assert!(e.contains("is not on a face of a body"), "{e}");
+    assert!((volume(&mut now) - BOX_VOLUME).abs() < 1e-6, "the refused edit changed the hole");
+}
