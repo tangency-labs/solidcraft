@@ -19,7 +19,8 @@ use crate::ui_kit;
 
 const VALUE_TYPES: &[&str] = &["string", "int", "float", "bool", "timestamp", "json"];
 const VALUE_TYPE_LABELS: &[&str] = &["String", "Integer", "Float", "Boolean", "Timestamp", "JSON"];
-const FIND_KINDS: &[&str] = &["all", "body", "occurrence", "component", "feature", "design"];
+const FIND_KINDS: &[&str] = &["all", "design", "component", "occurrence", "body", "feature", "sketch", "datum"];
+const FIND_KIND_LABELS: &[&str] = &["All", "Design", "Component", "Occurrence", "Body", "Feature", "Sketch", "Construction Datum"];
 const JSON_PREVIEW_CHARS: usize = 64;
 
 /// Format the current UTC wall-clock time as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) without extra deps.
@@ -643,16 +644,87 @@ pub fn show_attributes_window(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-fn sel_for_match(app: &SolveApp, target_type: &str, target: &Value) -> Option<Sel> {
+fn sel_for_match(app: &SolveApp, target_type: &str, target: &Value) -> Vec<Sel> {
     match target_type {
-        "body" => target.as_str().map(|name| Sel::Body { name: name.to_string() }),
-        "occurrence" => target.as_u64().map(|id| Sel::Occurrence { path: app.session.doc.first_path(id) }),
-        "feature" => target.as_u64().map(|id| Sel::Feature { id }),
+        "body" => target.as_str().map(|name| Sel::Body { name: name.to_string() }).into_iter().collect(),
+        "occurrence" => target.as_u64().map(|id| Sel::Occurrence { path: app.session.doc.first_path(id) }).into_iter().collect(),
+        "component" => target
+            .as_u64()
+            .map(|comp_id| {
+                app.session
+                    .doc
+                    .body_components
+                    .iter()
+                    .filter(|(_, owner)| **owner == comp_id)
+                    .map(|(name, _)| Sel::Body { name: name.clone() })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "feature" => target.as_u64().map(|id| Sel::Feature { id }).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn context_target_for_match(app: &SolveApp, target_type: &str, target: &Value) -> Option<crate::context_menu::Target> {
+    use crate::context_menu::Target;
+    match target_type {
+        "body" => target.as_str().map(|name| Target::Body { name: name.to_string() }),
+        "occurrence" => target.as_u64().map(|id| Target::Occurrence { path: app.session.doc.first_path(id) }),
+        "component" => target.as_u64().map(|id| Target::Component { id }),
+        "design" => Some(Target::Component { id: 0 }),
+        "feature" => target.as_u64().map(|id| match app.session.doc.feature(id).map(|f| &f.kind) {
+            Some(solidcraft_engine::doc::FeatureKind::Sketch { .. }) => Target::Sketch { id },
+            Some(
+                solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }
+                | solidcraft_engine::doc::FeatureKind::ConstructionAxis { .. }
+                | solidcraft_engine::doc::FeatureKind::ConstructionPoint { .. },
+            ) => Target::Plane { id },
+            _ => Target::Feature { id },
+        }),
         _ => None,
     }
 }
 
-/// Draw the Find by Attributes window when open, allowing filtering and viewport selection.
+fn apply_hover_for_match(app: &mut SolveApp, target_type: &str, target: &Value) {
+    match target_type {
+        "body" => {
+            if let Some(name) = target.as_str() {
+                app.viewport.hover_bodies = vec![name.to_string()];
+            }
+        }
+        "occurrence" => {
+            if let Some(id) = target.as_u64() {
+                let path = app.session.doc.first_path(id);
+                if let Ok(bodies) = app.session.occurrence_bodies(&path, true) {
+                    app.viewport.hover_bodies = bodies;
+                }
+            }
+        }
+        "component" => {
+            if let Some(comp_id) = target.as_u64() {
+                let bodies: Vec<String> =
+                    app.session.doc.body_components.iter().filter(|(_, owner)| **owner == comp_id).map(|(name, _)| name.clone()).collect();
+                if !bodies.is_empty() {
+                    app.viewport.hover_bodies = bodies;
+                }
+            }
+        }
+        "feature" => {
+            if let Some(id) = target.as_u64() {
+                app.viewport.hover_feature = Some(id);
+                if let Some(f) = app.session.doc.feature(id)
+                    && matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. })
+                {
+                    app.viewport.hover_plane = Some(f.name.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Draw the Find by Attributes window when open, allowing filtering, viewport hover/selection,
+/// and the same right-click context menu as the Browser and 3D viewport.
 pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.object_metadata.find_open {
         return;
@@ -692,9 +764,11 @@ pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
     let matches: Vec<Value> = reply.as_ref().and_then(|v| v.get("matches")).and_then(Value::as_array).cloned().unwrap_or_default();
 
     let mut select_items: Option<Vec<Sel>> = None;
+    let mut hovered_match: Option<(String, Value)> = None;
+    let mut pending_menu: Option<(ui_kit::Item, egui::Pos2)> = None;
 
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_find_object_metadata"), "search", &title)
-        .cards(2.2)
+        .cards(2.5)
         .fields()
         .actions("", "ui.close", None)
         .show(ctx, true, |ui| {
@@ -707,7 +781,7 @@ pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
             ui_kit::row(ui, &cat_label, |ui| {
                 ui_kit::scrollable_text_field(ui, &mut app.object_metadata.find_category, "");
             });
-            ui_kit::choice_row(ui, &kind_label, "sc_meta_find_kind", &mut app.object_metadata.find_kind_idx, FIND_KINDS);
+            ui_kit::choice_row(ui, &kind_label, "sc_meta_find_kind", &mut app.object_metadata.find_kind_idx, FIND_KIND_LABELS);
             ui_kit::row(ui, "", |ui| {
                 ui_kit::checkbox(ui, &inherited_label, &mut app.object_metadata.find_effective);
             });
@@ -719,9 +793,13 @@ pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
                     if ui_kit::button(ui, format!("{select_all_label} ({})", matches.len()), ui_kit::Button::Small).clicked() {
                         let sels: Vec<Sel> = matches
                             .iter()
-                            .filter_map(|m| {
-                                let tt = m.get("target_type").and_then(Value::as_str)?;
-                                let tv = m.get("target")?;
+                            .flat_map(|m| {
+                                let Some(tt) = m.get("target_type").and_then(Value::as_str) else {
+                                    return Vec::new();
+                                };
+                                let Some(tv) = m.get("target") else {
+                                    return Vec::new();
+                                };
                                 sel_for_match(app, tt, tv)
                             })
                             .collect();
@@ -730,7 +808,7 @@ pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     }
                 });
-                egui::ScrollArea::vertical().id_salt("sc_meta_find_results").max_height(ui_kit::row_height() * 8.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("sc_meta_find_results").max_height(ui_kit::row_height() * 10.0).show(ui, |ui| {
                     for m in &matches {
                         let tt = m.get("target_type").and_then(Value::as_str).unwrap_or("");
                         let name = m.get("name").and_then(Value::as_str).unwrap_or("");
@@ -739,11 +817,28 @@ pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
                         let row_label = format!("{tt}: {name}");
                         let detail = format!("{entry_key} = {val_preview}");
                         ui_kit::row(ui, &row_label, |ui| {
-                            if ui_kit::button(ui, &detail, ui_kit::Button::Small).clicked()
+                            let resp = ui_kit::button(ui, &detail, ui_kit::Button::Small);
+                            if resp.hovered()
                                 && let Some(tv) = m.get("target")
-                                && let Some(sel) = sel_for_match(app, tt, tv)
                             {
-                                select_items = Some(vec![sel]);
+                                hovered_match = Some((tt.to_string(), tv.clone()));
+                            }
+                            if resp.clicked()
+                                && let Some(tv) = m.get("target")
+                            {
+                                let sels = sel_for_match(app, tt, tv);
+                                if !sels.is_empty() {
+                                    select_items = Some(sels);
+                                }
+                            }
+                            if ui_kit::Menu::context_active(&resp)
+                                && let Some(tv) = m.get("target")
+                                && let Some(ctx_target) = context_target_for_match(app, tt, tv)
+                            {
+                                let menu = crate::context_menu::items(app, &ctx_target);
+                                if let Some(picked) = ui_kit::Menu::context_items(&resp, &menu) {
+                                    pending_menu = Some((picked, resp.rect.left_top()));
+                                }
                             }
                         });
                     }
@@ -751,8 +846,14 @@ pub fn show_find_window(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
 
+    if let Some((tt, tv)) = hovered_match {
+        apply_hover_for_match(app, &tt, &tv);
+    }
     if let Some(sels) = select_items {
         app.session.selection = sels;
+    }
+    if let Some((picked, at)) = pending_menu {
+        crate::context_menu::run_item(app, &picked, at);
     }
     if closed || action == ui_kit::Action::Cancel {
         app.object_metadata.find_open = false;
