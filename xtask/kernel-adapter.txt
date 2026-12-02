@@ -13,8 +13,6 @@ crates/viewport-gpu -> solidcore-tess  shared display crate, kept on solidcore-t
 crates/features-cam -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-cell-grid -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-cell-grid -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-drawing -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
-crates/features-drawing -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-fabrication -> solidcore  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-fabrication -> solidcore-convert  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api
 crates/features-fabrication -> solidcore-ops  stage A of the feature-maths move: the crate holds maths that left solidcore and calls it directly until stage B ports it onto kernel-api

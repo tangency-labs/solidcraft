@@ -6432,10 +6432,8 @@ dependencies = [
 name = "solidcraft-features-drawing"
 version = "0.54.0"
 dependencies = [
- "solidcore",
- "solidcore-ops",
- "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 
