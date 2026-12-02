@@ -173,6 +173,14 @@ pub trait Affine: Backend {
     /// Whether `lp` holds `p` by the even-odd rule, decided exactly: `None` when `p` is on the
     /// loop or within rounding of it.
     fn loop_holds(&self, lp: &Loop2, p: Vec2) -> Option<bool>;
+    /// The parameters `(t, s)` of the points where the line through `p1` along `d1` and the line
+    /// through `p2` along `d2` come closest (`p1 + t d1`, `p2 + s d2`). `None` for a direction of
+    /// no length or lines the kernel takes as parallel.
+    fn line_line_closest(&self, p1: [f64; 3], d1: [f64; 3], p2: [f64; 3], d2: [f64; 3]) -> Option<(f64, f64)>;
+    /// The parameter `t` where the line through `p` along `d` meets the plane through `origin`
+    /// with normal `normal` (`p + t d`). `None` for a direction or normal of no length, or a line
+    /// the kernel takes as parallel to the plane.
+    fn line_plane_parameter(&self, p: [f64; 3], d: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> Option<f64>;
     /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.

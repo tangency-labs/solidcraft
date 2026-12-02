@@ -181,6 +181,14 @@ impl Affine for Solidcore {
         prism::loop_holds(lp, p)
     }
 
+    fn line_line_closest(&self, p1: [f64; 3], d1: [f64; 3], p2: [f64; 3], d2: [f64; 3]) -> Option<(f64, f64)> {
+        ops::line_line_closest(p1, d1, p2, d2)
+    }
+
+    fn line_plane_parameter(&self, p: [f64; 3], d: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> Option<f64> {
+        ops::line_plane_parameter(p, d, origin, normal)
+    }
+
     fn segment_distance(&self, seg: &Seg2, p: Vec2) -> Option<f64> {
         prism::segment_distance(seg, p)
     }

@@ -386,6 +386,11 @@ mod tests {
         assert_eq!(rotation([0.0; 3], [0.0; 3], 1.0), Err(AffineRefused(words)));
         let words = ops::chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0).unwrap_err().to_string();
         assert_eq!(chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0), Err(AffineRefused(words)));
+        // two lines' closest points and a line's plane crossing are solidcore's
+        assert_eq!(Solidcore.line_line_closest([0.0; 3], [1.0, 0.0, 0.0], [2.0, 1.0, 3.0], [0.0, 1.0, 0.0]), Some((2.0, -1.0)));
+        assert_eq!(Solidcore.line_line_closest([0.0; 3], [0.0; 3], [2.0, 1.0, 3.0], [0.0, 1.0, 0.0]), None);
+        assert_eq!(Solidcore.line_plane_parameter([0.0; 3], [0.0, 0.0, 2.0], [0.0, 0.0, 3.0], [0.0, 0.0, 1.0]), Some(1.5));
+        assert_eq!(Solidcore.line_plane_parameter([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 3.0], [0.0, 0.0, 1.0]), None);
         // the axis queries' refusals keep their kinds
         let id = ops::translation([0.0; 3]).unwrap();
         let flat = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];

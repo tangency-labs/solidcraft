@@ -415,6 +415,24 @@ pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) ->
     Vec3::from(point).distance_along(Vec3::from(origin), Vec3::from(direction))
 }
 
+/// The parameters `(t, s)` of the points where the line through `p1` along `d1` and the line
+/// through `p2` along `d2` come closest (`p1 + t d1`, `p2 + s d2`), as the kernel solves them
+/// (`geom_utility::p1::line_line_closest_point`). `None` for a direction of no length or lines
+/// the kernel finds parallel.
+#[must_use]
+pub fn line_line_closest(p1: [f64; 3], d1: [f64; 3], p2: [f64; 3], d2: [f64; 3]) -> Option<(f64, f64)> {
+    solidcore::geom::geom_utility::p1::line_line_closest_point(vec3(p1), vec3(d1), vec3(p2), vec3(d2)).ok()
+}
+
+/// The parameter `t` where the line through `p` along `d` meets the plane through `origin` with
+/// normal `normal` (`p + t d`), as the kernel solves it (`geom_utility::p1::line_plane_intersect`).
+/// `None` for a direction or normal of no length, or a line the kernel finds parallel to the
+/// plane.
+#[must_use]
+pub fn line_plane_parameter(p: [f64; 3], d: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> Option<f64> {
+    solidcore::geom::geom_utility::p1::line_plane_intersect(vec3(p), vec3(d), vec3(origin), vec3(normal)).ok()
+}
+
 /// `point` under `matrix` (the row-vector convention above: `p·A + t`), through
 /// [`Transform::transform_points`].
 pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
