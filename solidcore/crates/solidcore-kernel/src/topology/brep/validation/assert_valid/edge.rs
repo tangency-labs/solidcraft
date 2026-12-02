@@ -420,7 +420,7 @@ pub(super) fn edge(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, e: EdgeId) -> 
         let xsect_tol = edge_tol + edge_tol;
         let mut max_gap = 0.0;
         let ok = !cx.rep.need(2) || {
-            if k.memoize_curve_caches && certified_edge13_passes(k, b, e, &mut cx.certified_gaps)? {
+            if k.memoize_curve_caches && sampled_edge13_passes_on_net(k, b, e, &mut cx.net_gaps)? {
                 true
             } else {
                 let (passed, gap) = seams::assert_test_edge13(k, b, e)?;
@@ -793,15 +793,16 @@ fn radial_order(
     Ok(rtn)
 }
 
-/// Checks Edge test 13 (`IsOnFaceEdgeForm`) using already-cached gaps and certified-net
-/// upper bounds for procedural faces. Returns `Ok(true)` only when every incident face of
-/// `e` is proven within `xsect_tol_3d`; returns `Ok(false)` on any uncertified/exceeding
-/// face so the caller runs exact `seams::assert_test_edge13`.
-fn certified_edge13_passes(
+/// Checks Edge test 13 (`IsOnFaceEdgeForm`) using already-cached gaps and per-sample net
+/// upper bounds for procedural faces (matching the 20-sample gap measurement of
+/// `seams::assert_test_edge13`, not a full-span curve enclosure). Returns `Ok(true)` only
+/// when every incident face of `e` is bounded within `xsect_tol_3d` at all sample
+/// parameters; returns `Ok(false)` otherwise so the caller runs exact `seams::assert_test_edge13`.
+fn sampled_edge13_passes_on_net(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
-    certified: &mut super::CertifiedGaps,
+    net_gaps: &mut super::NetGapCache,
 ) -> Result<bool> {
     use crate::geom::tol::{self, SmallTopoType};
     use crate::topology::face::p2 as face2;
@@ -829,9 +830,17 @@ fn certified_edge13_passes(
             continue;
         }
         let mate = eu1::mate(b, eu)?;
-        let passed =
-            super::brep::try_certify_edge_face_gap(k, b, f, e, eu, mate, xsect_tol_3d, certified)?
-                .is_some();
+        let passed = super::brep::try_bound_sampled_edge_face_gap_on_net(
+            k,
+            b,
+            f,
+            e,
+            eu,
+            mate,
+            xsect_tol_3d,
+            net_gaps,
+        )?
+        .is_some();
         if !passed {
             return Ok(false);
         }
@@ -967,7 +976,7 @@ fn uv_trim_checks(
         // 5-segment polyline length on S is >= tol_3d directly on N without cloning the
         // procedural supports or evaluating S.
         let certified_ok = if k.memoize_curve_caches {
-            if let Some(bound) = super::net_certified_bound(k, s) {
+            if let Some(bound) = crate::heal::gap::certified_net_bound(k, s) {
                 let dom = s.natural_uv_domain_with_nurb(k)?;
                 let mut pts = [Point3::UNDEF; 6];
                 let mut valid = true;
@@ -997,6 +1006,10 @@ fn uv_trim_checks(
                         valid = false;
                         break;
                     };
+                    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                        valid = false;
+                        break;
+                    }
                     *slot = p;
                 }
                 if valid {
@@ -1004,7 +1017,8 @@ fn uv_trim_checks(
                         distance, gamma, next_down, next_up, UNDERFLOW_ROOT,
                     };
                     let mut lower = 0.0_f64;
-                    let two_bound = 2.0 * bound;
+                    let mut sound = true;
+                    let two_bound = next_up(2.0 * bound);
                     for pair in pts.windows(2) {
                         let &[a, b] = pair else {
                             continue;
@@ -1012,10 +1026,14 @@ fn uv_trim_checks(
                         let d = distance(a, b);
                         let d_err = next_up(next_up(gamma(6) * d.value) + UNDERFLOW_ROOT);
                         let d_lo = next_down(d.value - d_err);
-                        let seg_lo = next_down(d_lo - two_bound).max(0.0);
-                        lower = next_down(lower + seg_lo).max(0.0);
+                        let seg_lo = next_down(d_lo - two_bound);
+                        if !seg_lo.is_finite() {
+                            sound = false;
+                            break;
+                        }
+                        lower = next_down(lower + seg_lo.max(0.0)).max(0.0);
                     }
-                    lower.is_finite() && lower >= tol_3d
+                    sound && lower.is_finite() && lower >= tol_3d
                 } else {
                     false
                 }

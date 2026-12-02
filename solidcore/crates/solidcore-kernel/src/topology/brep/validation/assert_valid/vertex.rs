@@ -35,7 +35,7 @@ pub(super) fn vertex(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, v: VertexId)
     // 1: Vertex location must meet its faces within its local tolerance;
     // the check runs at every level, its report is level 2
     let (located, max_gap) = if geo {
-        seams::assert_test_vertex1_certified(k, b, v, &mut cx.certified_gaps)?
+        seams::assert_test_vertex1_certified(k, b, v, &mut cx.net_gaps)?
     } else {
         (true, 0.0)
     };

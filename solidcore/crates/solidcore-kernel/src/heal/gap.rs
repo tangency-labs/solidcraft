@@ -2751,16 +2751,19 @@ impl<'a> GapFunction<'a> {
         Ok(())
     }
 
-    /// Certified-net upper bound for a `CrvSrf` gap function against `limit` (not upstream):
-    /// evaluates the exact sample parameters `sample_normalized_values` would use, checks each
-    /// sample against `other`'s certified B-spline net `N` (whose uniform distance from the
-    /// exact definition `S` is at most `bound`, `|S(u, v) - N(u, v)| <= bound`) using `uv_trim`
-    /// as a zero-drop candidate witness first and falling back to a drop on `N`. By the
-    /// triangle inequality, any in-domain witness `(u, v)` gives
+    /// Net-accelerated sampled upper bound for a `CrvSrf` gap function against `limit`
+    /// (not upstream): evaluates the exact same sample parameters `sample_normalized_values`
+    /// that [`Self::crv_srf_gap`] samples, bounding each sample against `other`'s certified
+    /// B-spline net `N` (`|S(u, v) - N(u, v)| <= bound`) using `uv_trim` as a zero-drop
+    /// candidate witness first and falling back to a drop on `N`. By the triangle inequality,
+    /// any in-domain witness `(u, v)` proves at that sample parameter that
     /// `min_{uv} |P - S(uv)| <= |P - S(u, v)| <= |P - N(u, v)| + bound`.
-    /// Returns `Ok(Some(max_upper))` only when every sample is proven `<= limit`; returns
-    /// `Ok(None)` as soon as any sample cannot be proven, so the caller falls back to exact `S`.
-    pub(crate) fn certified_crv_srf_upper_bound(
+    ///
+    /// This is a **sampled measurement** matching `crv_srf_gap`'s sample set, NOT a full-span
+    /// curve-to-surface enclosure (`docs/validity-and-tolerances.md` §10). Returns
+    /// `Ok(Some(max_upper))` only when every sampled parameter is bounded `<= limit`; returns
+    /// `Ok(None)` as soon as any sample cannot be bounded, so the caller falls back to `S`.
+    pub(crate) fn sampled_crv_srf_upper_bound_on_net(
         &mut self,
         k: &Kernel,
         uv_trim: Option<&Curve>,
@@ -2843,6 +2846,28 @@ impl<'a> GapFunction<'a> {
 
         Ok(Some(max_upper))
     }
+}
+
+/// For a procedural surface whose exact definition `S` is proved to stay within a finite
+/// uniform bound `B` of its B-spline net `N` (`|S(u, v) - N(u, v)| <= B` over the domain)
+/// and whose evaluations on `k` currently use `S` rather than `N`, returns `Some(B)`.
+///
+/// Uncertified blends (`ProceduralBlend::is_uncertified`, whose stored bound is only a
+/// sampled estimate) return `None` so callers fall through to exact `S`.
+pub(crate) fn certified_net_bound(k: &Kernel, surface: &Surface) -> Option<f64> {
+    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+        let b = pb.bound();
+        if !pb.is_uncertified() && !pb.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return Some(b);
+        }
+    }
+    if let Some(sweep) = surface.procedural_sweep() {
+        let b = sweep.bound();
+        if !sweep.sweep.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return Some(b);
+        }
+    }
+    None
 }
 
 /// Outward-rounded upper bound on `|a - b| + bound` using [`crate::geom::certified::distance`],

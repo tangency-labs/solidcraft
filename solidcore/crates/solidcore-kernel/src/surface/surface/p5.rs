@@ -116,22 +116,6 @@ const OP_DROP: &str = "surface::surface::p5::Surface::drop_point";
 const OP_SP_LOCAL: &str = "surface::surface::p5::sp_local_solve";
 const OP_FILTER: &str = "surface::surface::p5::filter_solution";
 
-/// Whether `surface` currently evaluates an exact procedural definition (`S`) that has a
-/// certified B-spline net (`N`) with finite error bound.
-fn has_certified_exact_net(k: &Kernel, surface: &Surface) -> bool {
-    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
-        if !pb.net_answers(k) && pb.bound().is_finite() {
-            return true;
-        }
-    }
-    if let Some(sweep) = surface.procedural_sweep() {
-        if !sweep.sweep.net_answers(k) && sweep.bound().is_finite() {
-            return true;
-        }
-    }
-    false
-}
-
 /// `SM_SS_NONE` (`SmTypes.h`): no singular sides.
 pub const SS_NONE: u64 = 0;
 /// `SM_SS_UMIN`.
@@ -1245,7 +1229,7 @@ impl Surface {
                 // On a procedural surface with a certified B-spline net, converge the
                 // initial guess cheaply on the net first so exact local_point_solve on S
                 // needs only 1-2 Newton steps. Keep original `g` for `drop_result_verdict`.
-                let start_g = if has_certified_exact_net(k, self) {
+                let start_g = if crate::heal::gap::certified_net_bound(k, self).is_some() {
                     match ignored(NetScope::with_net(k, || {
                         self.local_point_solve::<O>(k, domain, op, pt_to_drop, g)
                     }))? {
@@ -2173,7 +2157,7 @@ pub fn sp_local_solve<O: SolutionObject>(
         // Find a guess point for LocalPointSolve (a guess: a procedural surface's certified
         // net answers it cheaply before exact Newton on S).
         let mut guess = NetScope::with_net(k, || load_guesses(k, surface, uv_domain, point, op))?;
-        if has_certified_exact_net(k, surface) {
+        if crate::heal::gap::certified_net_bound(k, surface).is_some() {
             if let Some(nr) = ignored(NetScope::with_net(k, || {
                 surface.local_point_solve::<O>(k, uv_domain, op, point, guess)
             }))? {

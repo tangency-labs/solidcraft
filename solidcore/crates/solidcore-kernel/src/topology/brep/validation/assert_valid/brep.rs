@@ -254,9 +254,9 @@ pub(super) fn brep(
 /// edge use and its mate are checked once. Returns false for an end without vertex
 /// (upstream's `SM_ERR`), true otherwise.
 fn tolerances(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
-    let certified = k.memoize_curve_caches.then_some(&mut cx.certified_gaps);
+    let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, None, None, certified)
+        validate_and_update_body(k, b, &mut cx.rep, true, None, None, net_gaps)
     })
     .map(|(ok, _)| ok)
 }
@@ -274,9 +274,9 @@ pub(super) fn edge_tolerances(
     edges: &[EdgeId],
 ) -> Result<bool> {
     let only: BTreeSet<EdgeId> = edges.iter().copied().collect();
-    let certified = k.memoize_curve_caches.then_some(&mut cx.certified_gaps);
+    let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), certified)
+        validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), net_gaps)
     })
     .map(|(ok, _)| ok)
 }
@@ -341,8 +341,8 @@ pub(super) fn validate_and_update_remembering(
 
 use super::super::pointers::{edge_tube_reaches, vertex_ball_reaches, GROWTH_PAST_RATIO};
 
-/// Attempts to certify a vertex-face gap `<= limit` on a procedural surface via its certified
-/// B-spline net (triangle inequality) without evaluating the exact definition `S`.
+/// Attempts to certify a single-point vertex-face gap `<= limit` on a procedural surface via
+/// its certified B-spline net (triangle inequality) without evaluating the exact definition `S`.
 pub(super) fn try_certify_vertex_face_gap(
     k: &Kernel,
     b: &Brep,
@@ -351,9 +351,9 @@ pub(super) fn try_certify_vertex_face_gap(
     vu: VertexuseId,
     eu_hint: Option<EdgeuseId>,
     limit: f64,
-    certified: &mut super::CertifiedGaps,
+    net_gaps: &mut super::NetGapCache,
 ) -> Result<Option<f64>> {
-    if let Some(&upper) = certified.vertex_face.get(&(v, f)) {
+    if let Some(&upper) = net_gaps.certified_vertex_face.get(&(v, f)) {
         if upper <= limit {
             return Ok(Some(upper));
         }
@@ -361,7 +361,7 @@ pub(super) fn try_certify_vertex_face_gap(
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
-    let Some(bound) = super::net_certified_bound(k, surface) else {
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
         return Ok(None);
     };
     if bound > limit {
@@ -397,17 +397,21 @@ pub(super) fn try_certify_vertex_face_gap(
     else {
         return Ok(None);
     };
-    certified
-        .vertex_face
+    net_gaps
+        .certified_vertex_face
         .entry((v, f))
         .and_modify(|u| *u = u.min(upper))
         .or_insert(upper);
     Ok(Some(upper))
 }
 
-/// Attempts to certify an edge-face gap `<= limit` on a procedural surface via its certified
-/// B-spline net (triangle inequality) without evaluating the exact definition `S`.
-pub(super) fn try_certify_edge_face_gap(
+/// Net-accelerated sampled upper bound for an edge-face gap check against `limit`: bounds
+/// each of the 20 sample parameters of `GapFunction::crv_srf` via the face's certified
+/// B-spline net `N` (`|C(u_i) - N(uv_i)| + bound <= limit`) without evaluating exact `S`.
+///
+/// This is a sampled measurement matching `max_edge_face_gap`'s sample set, NOT a full-span
+/// edge-to-face certificate (`docs/validity-and-tolerances.md` §10).
+pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     k: &Kernel,
     b: &Brep,
     f: crate::topology::FaceId,
@@ -415,9 +419,9 @@ pub(super) fn try_certify_edge_face_gap(
     eu: EdgeuseId,
     mate: Option<EdgeuseId>,
     limit: f64,
-    certified: &mut super::CertifiedGaps,
+    net_gaps: &mut super::NetGapCache,
 ) -> Result<Option<f64>> {
-    if let Some(&upper) = certified.edge_face.get(&eu) {
+    if let Some(&upper) = net_gaps.sampled_edge_face.get(&eu) {
         if upper <= limit {
             return Ok(Some(upper));
         }
@@ -425,7 +429,7 @@ pub(super) fn try_certify_edge_face_gap(
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
-    let Some(bound) = super::net_certified_bound(k, surface) else {
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
         return Ok(None);
     };
     if bound > limit {
@@ -448,17 +452,17 @@ pub(super) fn try_certify_edge_face_gap(
     };
     let xsect_tol = tol::context_xsect_tol_3d(k, None, tol::SmallTopoType::NormalSize);
     let mut gf = crate::heal::gap::GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
-    let Some(upper) = gf.certified_crv_srf_upper_bound(k, uv_trim, bound, limit)? else {
+    let Some(upper) = gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, limit)? else {
         return Ok(None);
     };
-    certified
-        .edge_face
+    net_gaps
+        .sampled_edge_face
         .entry(eu)
         .and_modify(|u| *u = u.min(upper))
         .or_insert(upper);
     if let Some(m) = mate {
-        certified
-            .edge_face
+        net_gaps
+            .sampled_edge_face
             .entry(m)
             .and_modify(|u| *u = u.min(upper))
             .or_insert(upper);
@@ -474,7 +478,7 @@ fn validate_and_update_body(
     validate_only: bool,
     memo: Option<crate::geom::content::ContentId>,
     only: Option<&BTreeSet<EdgeId>>,
-    mut certified: Option<&mut super::CertifiedGaps>,
+    mut net_gaps: Option<&mut super::NetGapCache>,
 ) -> Result<(bool, ToleranceGaps)> {
     // init outputs
     let mut out = ToleranceGaps::default();
@@ -589,7 +593,7 @@ fn validate_and_update_body(
             // vertex-face gaps <= tol / 2 directly against the net before invoking S.
             let mut cert_start_face: Option<f64> = None;
             let mut cert_end_face: Option<f64> = None;
-            if let Some(cert) = certified.as_deref_mut() {
+            if let Some(gaps) = net_gaps.as_deref_mut() {
                 if !b.vertexuse(start_vu)?.vertex_face_gap.is_init()
                     && tvu::has_vertex_face_gap(b, start_vu)?
                 {
@@ -602,7 +606,7 @@ fn validate_and_update_body(
                         start_vu,
                         Some(eu),
                         lim,
-                        cert,
+                        gaps,
                     )?;
                 }
                 if !b.vertexuse(end_vu)?.vertex_face_gap.is_init()
@@ -610,7 +614,7 @@ fn validate_and_update_body(
                 {
                     let lim = b.vertex(end_v)?.tolerance / 2.0;
                     cert_end_face =
-                        try_certify_vertex_face_gap(k, b, f, end_v, end_vu, Some(mate), lim, cert)?;
+                        try_certify_vertex_face_gap(k, b, f, end_v, end_vu, Some(mate), lim, gaps)?;
                 }
             }
             // On a closed edge (`start_v == end_v`), `end_vu`'s calculation below clears
@@ -728,16 +732,25 @@ fn validate_and_update_body(
             // get edgeuse Edge/Surface Max gaps
             let e = super::super::required(eu1::edge(b, eu)?)?;
             let eu_tol_initial = tedge::tolerance(b, e)?;
-            let cert_max_gap = if let Some(cert) = certified.as_deref_mut() {
+            let sampled_net_max_gap = if let Some(gaps) = net_gaps.as_deref_mut() {
                 if !b.edgeuse(eu)?.max_edge_face_gap.is_init() && eu1::has_edge_face_gap(b, eu)? {
-                    try_certify_edge_face_gap(k, b, f, e, eu, Some(mate), eu_tol_initial, cert)?
+                    try_bound_sampled_edge_face_gap_on_net(
+                        k,
+                        b,
+                        f,
+                        e,
+                        eu,
+                        Some(mate),
+                        eu_tol_initial,
+                        gaps,
+                    )?
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let max_gap = match cert_max_gap {
+            let max_gap = match sampled_net_max_gap {
                 Some(upper) => upper,
                 None => eu1::max_edge_face_gap(k, b, eu, false)?.map_or(0.0, |g| g.gap_3d),
             };

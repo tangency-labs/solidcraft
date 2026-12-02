@@ -1217,7 +1217,7 @@ pub(crate) fn polynomial_bspline_bounds(
             return None;
         }
     }
-    // Non-rational or uniform positive weight so `C` is a polynomial B-spline.
+    // Non-rational or uniform positive normal weight so `C` is a polynomial B-spline.
     let w0 = {
         let w = cpts.first()?.w;
         if w == crate::nurbs::math::NOW {
@@ -1226,17 +1226,31 @@ pub(crate) fn polynomial_bspline_bounds(
             w
         }
     };
-    if !w0.is_finite() || w0 <= 0.0 {
+    if !w0.is_finite() || w0 < f64::MIN_POSITIVE {
         return None;
     }
-    let point = |i: usize| -> Option<Vec3> {
-        let (p, w) = cpts.get(i)?.to_euclid_and_w();
-        let w = if w == crate::nurbs::math::NOW { 1.0 } else { w };
-        (w == w0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some(p)
+    // Keep raw homogeneous `(x, y, z)` coordinates (with `NOZ` mapped to `0.0`) so
+    // consecutive controls are subtracted BEFORE dividing by the common weight `w0`.
+    // That cancels any large translation exactly in IEEE-754 before division, keeping all
+    // rounding error in the curve's velocity frame rather than its coordinate frame.
+    let hom_point = |i: usize| -> Option<Vec3> {
+        let c = cpts.get(i)?;
+        let w = if c.w == crate::nurbs::math::NOW {
+            1.0
+        } else {
+            c.w
+        };
+        let z = if c.z == crate::nurbs::math::NOZ {
+            0.0
+        } else {
+            c.z
+        };
+        (w == w0 && c.x.is_finite() && c.y.is_finite() && z.is_finite())
+            .then_some(Vec3::new(c.x, c.y, z))
     };
     // Verify all control points are uniform-weight and finite before scanning spans.
     for i in 0..n_cpts {
-        point(i)?;
+        hom_point(i)?;
     }
 
     let mut bounds = SpanBounds {
@@ -1245,6 +1259,38 @@ pub(crate) fn polynomial_bspline_bounds(
     };
     let mut any_span = false;
     let vec_finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    // Guard against subnormal underflow so Higham's pure relative error model (`gamma`) holds
+    // for every rounded operation in `((h_b - h_a) / w0 / d) * p`.
+    let normal_or_zero = |v: f64| v.is_finite() && (v == 0.0 || v.abs() >= f64::MIN_POSITIVE);
+    let velocity_control = |h_a: Vec3, h_b: Vec3, p: f64, d: f64| -> Option<Vec3> {
+        if !(d.is_finite() && d >= f64::MIN_POSITIVE) {
+            return None;
+        }
+        let comp = |a: f64, b: f64| -> Option<f64> {
+            let dh = b - a;
+            if !normal_or_zero(dh) {
+                return None;
+            }
+            if dh == 0.0 {
+                return Some(0.0);
+            }
+            let t1 = dh / w0;
+            if !(t1.is_finite() && t1.abs() >= f64::MIN_POSITIVE) {
+                return None;
+            }
+            let t2 = t1 / d;
+            if !(t2.is_finite() && t2.abs() >= f64::MIN_POSITIVE) {
+                return None;
+            }
+            let t3 = t2 * p;
+            (t3.is_finite() && t3.abs() >= f64::MIN_POSITIVE).then_some(t3)
+        };
+        Some(Vec3::new(
+            comp(h_a.x, h_b.x)?,
+            comp(h_a.y, h_b.y)?,
+            comp(h_a.z, h_b.z)?,
+        ))
+    };
 
     for j in degree..n_cpts {
         let uj = *knots.get(j)?;
@@ -1254,50 +1300,64 @@ pub(crate) fn polynomial_bspline_bounds(
         }
         any_span = true;
         let (h_lo, a_hi, c_hi) = if degree == 2 {
-            let p0 = point(j - 2)?;
-            let p1 = point(j - 1)?;
-            let p2 = point(j)?;
+            let h0 = hom_point(j - 2)?;
+            let h1 = hom_point(j - 1)?;
+            let h2 = hom_point(j)?;
             let d0 = *knots.get(j + 1)? - *knots.get(j - 1)?;
             let d1 = *knots.get(j + 2)? - *knots.get(j)?;
             let d2 = uj1 - uj;
-            if !(d0 > 0.0 && d1 > 0.0 && d2 > 0.0) {
+            if !(d2.is_finite() && d2 >= f64::MIN_POSITIVE) {
                 return None;
             }
-            let q0 = (p1 - p0) * (2.0 / d0);
-            let q1 = (p2 - p1) * (2.0 / d1);
+            let q0 = velocity_control(h0, h1, 2.0, d0)?;
+            let q1 = velocity_control(h1, h2, 2.0, d1)?;
             let r0 = (q1 - q0) * (1.0 / d2);
             if !(vec_finite(q0) && vec_finite(q1) && vec_finite(r0)) {
                 return None;
             }
             let q_max = q0.length().max(q1.length());
-            let h = origin_distance_to_triangle(q0, q1, q1);
-            // Each Q_i rounds within gamma(4) per component (`<= 2 gamma(4) q_max` in norm);
-            // `origin_distance_to_triangle` adds ~20 operations, all in the velocity frame.
-            let h_lo = next_down(h - next_up(gamma(28) * q_max)).max(0.0);
+            if !q_max.is_finite() {
+                return None;
+            }
+            let q_hi = next_up(q_max * next_up(1.0 + gamma(6)));
+            // Each `Q_i` has componentwise error `<= gamma(5)` from `(h_b - h_a), d, /w0, /d, *p`,
+            // so `|Q_hat_i - Q_i| <= gamma(6) * q_hi`. Distance to conv(Q_0, Q_1) is 1-Lipschitz.
+            let q_err = next_up(gamma(6) * q_hi);
+            let h = origin_distance_to_segment_lower(q0, q1)?;
+            let h_raw = next_down(h - q_err);
+            if !h_raw.is_finite() {
+                return None;
+            }
+            let h_lo = h_raw.max(0.0);
             let a = r0.length();
-            let a_err = next_up(next_up(gamma(12) * next_up(q_max / d2)) + next_up(gamma(8) * a));
+            let inv_d2 = next_up(1.0 / d2);
+            let a_err =
+                next_up(next_up(gamma(16) * next_up(q_hi * inv_d2)) + next_up(gamma(8) * a));
             let a_hi = next_up(a + a_err);
             let c = q0.cross(r0).length().max(q1.cross(r0).length());
-            let q_hi = next_up(q_max * next_up(1.0 + gamma(6)));
             let c_err = next_up(next_up(gamma(16) * next_up(q_hi * a_hi)) + next_up(q_hi * a_err));
             let c_hi = next_up(c + c_err);
             (h_lo, a_hi, c_hi)
         } else {
-            let p0 = point(j - 3)?;
-            let p1 = point(j - 2)?;
-            let p2 = point(j - 1)?;
-            let p3 = point(j)?;
+            let h0 = hom_point(j - 3)?;
+            let h1 = hom_point(j - 2)?;
+            let h2 = hom_point(j - 1)?;
+            let h3 = hom_point(j)?;
             let d0 = *knots.get(j + 1)? - *knots.get(j - 2)?;
             let d1 = *knots.get(j + 2)? - *knots.get(j - 1)?;
             let d2 = *knots.get(j + 3)? - *knots.get(j)?;
             let e0 = *knots.get(j + 1)? - *knots.get(j - 1)?;
             let e1 = *knots.get(j + 2)? - *knots.get(j)?;
-            if !(d0 > 0.0 && d1 > 0.0 && d2 > 0.0 && e0 > 0.0 && e1 > 0.0) {
+            if !(e0.is_finite()
+                && e0 >= f64::MIN_POSITIVE
+                && e1.is_finite()
+                && e1 >= f64::MIN_POSITIVE)
+            {
                 return None;
             }
-            let q0 = (p1 - p0) * (3.0 / d0);
-            let q1 = (p2 - p1) * (3.0 / d1);
-            let q2 = (p3 - p2) * (3.0 / d2);
+            let q0 = velocity_control(h0, h1, 3.0, d0)?;
+            let q1 = velocity_control(h1, h2, 3.0, d1)?;
+            let q2 = velocity_control(h2, h3, 3.0, d2)?;
             let r0 = (q1 - q0) * (2.0 / e0);
             let r1 = (q2 - q1) * (2.0 / e1);
             if !(vec_finite(q0)
@@ -1309,12 +1369,20 @@ pub(crate) fn polynomial_bspline_bounds(
                 return None;
             }
             let q_max = q0.length().max(q1.length()).max(q2.length());
-            let h = origin_distance_to_triangle(q0, q1, q2);
-            let h_lo = next_down(h - next_up(gamma(28) * q_max)).max(0.0);
+            if !q_max.is_finite() {
+                return None;
+            }
+            let q_hi = next_up(q_max * next_up(1.0 + gamma(6)));
+            let q_err = next_up(gamma(6) * q_hi);
+            let h = origin_distance_to_triangle_lower(q0, q1, q2)?;
+            let h_raw = next_down(h - q_err);
+            if !h_raw.is_finite() {
+                return None;
+            }
+            let h_lo = h_raw.max(0.0);
             let a = r0.length().max(r1.length());
-            let inv_e = (2.0 / e0).max(2.0 / e1);
-            let a_err =
-                next_up(next_up(gamma(12) * next_up(q_max * inv_e)) + next_up(gamma(8) * a));
+            let inv_e = next_up(2.0 / e0).max(next_up(2.0 / e1));
+            let a_err = next_up(next_up(gamma(16) * next_up(q_hi * inv_e)) + next_up(gamma(8) * a));
             let a_hi = next_up(a + a_err);
             let mut c = 0.0_f64;
             for q in [q0, q1, q2] {
@@ -1326,7 +1394,6 @@ pub(crate) fn polynomial_bspline_bounds(
                     c = c.max(cross_len);
                 }
             }
-            let q_hi = next_up(q_max * next_up(1.0 + gamma(6)));
             let c_err = next_up(next_up(gamma(16) * next_up(q_hi * a_hi)) + next_up(q_hi * a_err));
             let c_hi = next_up(c + c_err);
             (h_lo, a_hi, c_hi)
@@ -1349,12 +1416,12 @@ pub(crate) fn polynomial_bspline_bounds(
         } else {
             let h2 = next_down(h_lo * h_lo);
             let h3 = next_down(h2 * h_lo);
-            let r_a = next_down(h2 / a_hi).max(0.0);
-            let r_c = next_down(h3 / c_hi).max(0.0);
-            if !(r_a.is_finite() && r_c.is_finite()) {
+            let r_a_raw = next_down(h2 / a_hi);
+            let r_c_raw = next_down(h3 / c_hi);
+            if !(r_a_raw.is_finite() && r_c_raw.is_finite()) {
                 return None;
             }
-            r_a.max(r_c)
+            r_a_raw.max(0.0).max(r_c_raw.max(0.0))
         };
         if radius.is_nan() || radius < 0.0 {
             return None;
@@ -1363,6 +1430,201 @@ pub(crate) fn polynomial_bspline_bounds(
         bounds.radius = bounds.radius.min(radius);
     }
     any_span.then_some(bounds)
+}
+
+/// Exact power-of-two scale pair `(2^-e, 2^e)` mapping a finite normal `m > 0` into `[1, 4)`,
+/// so both factors are normal powers of two and exponent scaling introduces zero mantissa
+/// rounding on normal coordinates.
+fn pow2_scale(m: f64) -> Option<(f64, f64)> {
+    if !(m.is_finite() && m >= f64::MIN_POSITIVE) {
+        return None;
+    }
+    let biased_exp = ((m.to_bits() >> 52) & 0x7ff) as i32;
+    let exp = (biased_exp - 1023).clamp(-1022, 1022);
+    let pos_bits = u64::try_from(exp + 1023).ok()? << 52;
+    let neg_bits = u64::try_from(-exp + 1023).ok()? << 52;
+    Some((f64::from_bits(neg_bits), f64::from_bits(pos_bits)))
+}
+
+/// Certified lower bound on the distance from the origin to the closed line segment `[p, q]`
+/// in scaled coordinates (all coordinates in `[-4, 4]`, so no dot/cross/norm can overflow).
+fn segment_distance_lower_scaled(p: Vec3, q: Vec3) -> Option<f64> {
+    use crate::geom::certified::{gamma, next_down, next_up};
+    let lp = next_down(p.length() * next_down(1.0 - gamma(4)));
+    let lq = next_down(q.length() * next_down(1.0 - gamma(4)));
+    if !(lp.is_finite() && lq.is_finite()) {
+        return None;
+    }
+    if p == q {
+        return Some(lp.max(0.0));
+    }
+    let pu = next_up(p.length() * next_up(1.0 + gamma(4)));
+    let qu = next_up(q.length() * next_up(1.0 + gamma(4)));
+    let eu = next_up(next_up((q - p).length() * next_up(1.0 + gamma(6))) + f64::MIN_POSITIVE);
+    let pq = next_up(pu * qu);
+    if !(pu.is_finite() && qu.is_finite() && eu.is_finite() && pq.is_finite()) {
+        return None;
+    }
+    if p.dot(q) - p.dot(p) > next_up(gamma(6) * next_up(pq + next_up(pu * pu))) {
+        return Some(lp.max(0.0));
+    }
+    if q.dot(q) - p.dot(q) < -next_up(gamma(6) * next_up(pq + next_up(qu * qu))) {
+        return Some(lq.max(0.0));
+    }
+    let cross_lo = next_down(
+        next_down(p.cross(q).length() * next_down(1.0 - gamma(4)))
+            - next_up(next_up(1.5 * gamma(4)) * pq),
+    );
+    let cand1 = next_down(lp - eu);
+    let cand2 = next_down(lq - eu);
+    let cand3 = next_down(cross_lo / eu);
+    if !(cand1.is_finite() && cand2.is_finite() && cand3.is_finite()) {
+        return None;
+    }
+    Some(cand1.max(cand2).max(cand3).max(0.0))
+}
+
+/// Certified lower bound on the distance from the origin to the closed segment `[a, b]`,
+/// rescaled by an exact power of two so extreme velocity magnitudes cannot overflow.
+fn origin_distance_to_segment_lower(a: Vec3, b: Vec3) -> Option<f64> {
+    use crate::geom::certified::{next_down, next_up};
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite(a) && finite(b)) {
+        return None;
+    }
+    let m =
+        a.x.abs()
+            .max(a.y.abs())
+            .max(a.z.abs())
+            .max(b.x.abs())
+            .max(b.y.abs())
+            .max(b.z.abs());
+    if m == 0.0 {
+        return Some(0.0);
+    }
+    let (inv_s, s) = pow2_scale(m)?;
+    let (sa, sb) = (a * inv_s, b * inv_s);
+    let d_sc = segment_distance_lower_scaled(sa, sb)?;
+    // Subtract `2 * MIN_POSITIVE` in scaled space to cover any tiny coordinate that flushed to
+    // subnormal/zero during `inv_s` scaling, then rescale by exact power of two `s`.
+    let res = next_down(d_sc - next_up(2.0 * f64::MIN_POSITIVE)).max(0.0) * s;
+    res.is_finite().then_some(res)
+}
+
+/// Certified lower bound on the distance from the origin to the closed triangle `conv(a, b, c)`,
+/// rescaled by an exact power of two so intermediate cross/dot products never overflow.
+///
+/// Combines three unconditionally sound lower bounds in scaled coordinates:
+/// 1. Inradius bound: `dist(O, ∂T) - r_in(T) <= dist(O, T)`, where `r_in(T) = |ab x ac| / perim`.
+/// 2. Plane bound: `dist(O, plane(T)) <= dist(O, T)` (with outward normal-tilt rounding).
+/// 3. Certified exterior Voronoi bound: when barycentric signs prove `O`'s projection lies
+///    strictly outside `T`, `dist(O, T) == dist(O, ∂T)`.
+fn origin_distance_to_triangle_lower(a: Vec3, b: Vec3, c: Vec3) -> Option<f64> {
+    use crate::geom::certified::{gamma, next_down, next_up};
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite(a) && finite(b) && finite(c)) {
+        return None;
+    }
+    let m =
+        a.x.abs()
+            .max(a.y.abs())
+            .max(a.z.abs())
+            .max(b.x.abs())
+            .max(b.y.abs())
+            .max(b.z.abs())
+            .max(c.x.abs())
+            .max(c.y.abs())
+            .max(c.z.abs());
+    if m == 0.0 {
+        return Some(0.0);
+    }
+    let (inv_s, s) = pow2_scale(m)?;
+    let (sa, sb, sc) = (a * inv_s, b * inv_s, c * inv_s);
+    let sides_lo = segment_distance_lower_scaled(sa, sb)?
+        .min(segment_distance_lower_scaled(sb, sc)?)
+        .min(segment_distance_lower_scaled(sc, sa)?);
+
+    let ab = sb - sa;
+    let ac = sc - sa;
+    let bc = sc - sb;
+    let ab_len = ab.length();
+    let ac_len = ac.length();
+    let bc_len = bc.length();
+    let normal = ab.cross(ac);
+    let n_len = normal.length();
+    if !(ab_len.is_finite() && ac_len.is_finite() && bc_len.is_finite() && n_len.is_finite()) {
+        return None;
+    }
+
+    let ab_hi = next_up(ab_len * next_up(1.0 + gamma(6)));
+    let ac_hi = next_up(ac_len * next_up(1.0 + gamma(6)));
+    let ab_lo = next_down(ab_len * next_down(1.0 - gamma(6)));
+    let ac_lo = next_down(ac_len * next_down(1.0 - gamma(6)));
+    let bc_lo = next_down(bc_len * next_down(1.0 - gamma(6)));
+    // Each component of `ab x ac` rounds within `gamma(6) * ab_hi * ac_hi`; `sqrt(3) < 1.75`.
+    let n_err = next_up(next_up(1.75 * gamma(6)) * next_up(ab_hi * ac_hi));
+    let n_hi = next_up(next_up(n_len * next_up(1.0 + gamma(4))) + n_err);
+    let n_lo = next_down(next_down(n_len * next_down(1.0 - gamma(4))) - n_err);
+    let perim_lo = next_down(next_down(ab_lo + ac_lo) + bc_lo);
+
+    let bound_inradius = if ab == Vec3::ZERO && ac == Vec3::ZERO {
+        sides_lo
+    } else if perim_lo > 0.0 {
+        let r_in_hi = next_up(n_hi / perim_lo);
+        next_down(sides_lo - r_in_hi)
+    } else {
+        0.0
+    };
+
+    let mut bound_plane = 0.0_f64;
+    let mut bound_exterior = 0.0_f64;
+    if n_lo > 0.0 {
+        let sa_hi = next_up(sa.length() * next_up(1.0 + gamma(4)));
+        let num = sa.dot(normal).abs();
+        let num_err = next_up(next_up(gamma(4) * next_up(sa_hi * n_hi)) + next_up(sa_hi * n_err));
+        let num_lo = next_down(num - num_err);
+        if num_lo > 0.0 {
+            bound_plane = next_down(num_lo / n_hi);
+        }
+
+        // Barycentric coordinates of the origin's plane projection have numerators
+        // `nv = (-sa x ac) · n` and `nw = (ab x -sa) · n`, denominator `n^2 > 0`.
+        let ap = -sa;
+        let c1 = ap.cross(ac);
+        let c2 = ab.cross(ap);
+        let nv = c1.dot(normal);
+        let nw = c2.dot(normal);
+        let c1_err = next_up(next_up(1.75 * gamma(6)) * next_up(sa_hi * ac_hi));
+        let c1_hi = next_up(next_up(sa_hi * ac_hi) + c1_err);
+        let err_nv = next_up(
+            next_up(next_up(gamma(4) * next_up(c1_hi * n_hi)) + next_up(c1_err * n_hi))
+                + next_up(c1_hi * n_err),
+        );
+        let c2_err = next_up(next_up(1.75 * gamma(6)) * next_up(ab_hi * sa_hi));
+        let c2_hi = next_up(next_up(ab_hi * sa_hi) + c2_err);
+        let err_nw = next_up(
+            next_up(next_up(gamma(4) * next_up(c2_hi * n_hi)) + next_up(c2_err * n_hi))
+                + next_up(c2_hi * n_err),
+        );
+        let n2_hi = next_up(n_hi * n_hi);
+        let sum_lo = next_down(next_down(nv - err_nv) + next_down(nw - err_nw));
+        if nv.is_finite()
+            && nw.is_finite()
+            && err_nv.is_finite()
+            && err_nw.is_finite()
+            && n2_hi.is_finite()
+            && (nv < -err_nv || nw < -err_nw || sum_lo > n2_hi)
+        {
+            bound_exterior = sides_lo;
+        }
+    }
+
+    if !(bound_inradius.is_finite() && bound_plane.is_finite() && bound_exterior.is_finite()) {
+        return None;
+    }
+    let best_sc = bound_inradius.max(bound_plane).max(bound_exterior).max(0.0);
+    let res = next_down(best_sc - next_up(2.0 * f64::MIN_POSITIVE)).max(0.0) * s;
+    res.is_finite().then_some(res)
 }
 
 /// Whether a lower bound of a curve property clears the tolerance a test reads: by a
@@ -5254,5 +5516,68 @@ mod tests {
         let c = issue_22184_cubic([18.0, 12.0]);
         assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::Nowhere);
         assert!(c.split_sharp_ends(&k).unwrap().is_none());
+    }
+
+    #[test]
+    fn polynomial_bspline_bounds_subtracts_homogeneous_controls_before_weight_division() {
+        // Clamped cubic on [0, 1] with common weight w = 3 and homogeneous x coordinates
+        // 2^52 + [1, 2, 5, 8]: exact Euclidean differences are [1/3, 1, 1], so the true
+        // initial speed at t = 0 is 3 * (1/3) = 1. Dividing before subtracting would round
+        // each translated coordinate separately and inflate the speed bound above 1.
+        let base = f64::from_bits((1023 + 52) << 52); // 2^52
+        let w = 3.0;
+        let cpts = [
+            CPoint::new(base + 1.0, 0.0, 0.0, w),
+            CPoint::new(base + 2.0, 0.0, 0.0, w),
+            CPoint::new(base + 5.0, 0.0, 0.0, w),
+            CPoint::new(base + 8.0, 0.0, 0.0, w),
+        ];
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let c = BSplineCurve::from_data(3, 3, 7, 3, &cpts, &knots).unwrap();
+        let b = polynomial_bspline_bounds(c.nurb.as_ref().unwrap()).expect("uniform-weight cubic");
+        assert!(
+            b.speed <= 1.0 && b.speed > 1.0 - 1.0e-12,
+            "speed lower bound must be <= 1.0 and tight, got {}",
+            b.speed
+        );
+    }
+
+    #[test]
+    fn polynomial_bspline_bounds_does_not_certify_large_scale_zero_speed_midpoint() {
+        // Clamped cubic over [0, 3 * 2^128] with controls (0, 0), (M, M), (M, 0), (0, M),
+        // M = 2^398: exact velocity at the midpoint t = 1.5 * 2^128 is zero. Unscaled
+        // triangle projection overflows |ab x ac|^2 and would fall back to positive sides.
+        let m = f64::from_bits((1023 + 398) << 52); // 2^398
+        let u_end = 3.0 * f64::from_bits((1023 + 128) << 52); // 3 * 2^128
+        let cpts = [
+            CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+            CPoint::from_point(Vec3::new(m, m, 0.0)),
+            CPoint::from_point(Vec3::new(m, 0.0, 0.0)),
+            CPoint::from_point(Vec3::new(0.0, m, 0.0)),
+        ];
+        let knots = [0.0, 0.0, 0.0, 0.0, u_end, u_end, u_end, u_end];
+        let c = BSplineCurve::from_data(3, 3, 7, 3, &cpts, &knots).unwrap();
+        if let Some(b) = polynomial_bspline_bounds(c.nurb.as_ref().unwrap()) {
+            assert_eq!(
+                b.speed, 0.0,
+                "zero-speed midpoint must not receive a positive speed lower bound"
+            );
+            assert_eq!(b.radius, 0.0);
+        }
+    }
+
+    #[test]
+    fn origin_distance_to_triangle_lower_rejects_rotated_thin_triangle_around_origin() {
+        // An arbitrarily oriented needle-thin triangle containing the origin: normal tilt
+        // from cancellation in `ab x ac` must not produce a positive lower bound.
+        let u_raw = Vec3::new(1.0, 2.0, 3.0);
+        let u = u_raw * (1.0 / u_raw.length());
+        let v_raw = Vec3::new(-3.0, 1.0, 0.5).cross(u);
+        let v = v_raw * (1.0 / v_raw.length());
+        let a = -u;
+        let b = u;
+        let c = v * 1.0e-15;
+        let d = origin_distance_to_triangle_lower(a, b, c).unwrap();
+        assert_eq!(d, 0.0, "origin inside thin rotated triangle got {d}");
     }
 }

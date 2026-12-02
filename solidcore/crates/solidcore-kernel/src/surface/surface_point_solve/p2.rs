@@ -1129,7 +1129,7 @@ impl SurfPtGlobalSolver<'_> {
             // On a procedural surface whose certified B-spline net closely tracks the exact
             // definition S, converge the guess cheaply on the net first so exact Newton on S
             // starts within ~bound of the foot and finishes in 1-2 steps.
-            let use_net_pre_refine = has_certified_exact_net(k, surface);
+            let use_net_pre_refine = crate::heal::gap::certified_net_bound(k, surface).is_some();
             if use_net_pre_refine {
                 uv_guess = pre_refine_uv_on_net(
                     k,
@@ -1337,23 +1337,6 @@ impl SurfPtGlobalSolver<'_> {
     }
 }
 
-/// Whether `surface` currently evaluates an exact procedural definition (`S`) that has a
-/// certified B-spline net (`N`) with finite error bound, so pre-refining a solver guess on
-/// `N` is safe and fast before polishing on `S`.
-fn has_certified_exact_net(k: &Kernel, surface: &Surface) -> bool {
-    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
-        if !pb.net_answers(k) && pb.bound().is_finite() {
-            return true;
-        }
-    }
-    if let Some(sweep) = surface.procedural_sweep() {
-        if !sweep.sweep.net_answers(k) && sweep.bound().is_finite() {
-            return true;
-        }
-    }
-    false
-}
-
 /// Converges `uv_guess` cheaply on `surface`'s certified B-spline net before exact local
 /// solve on `S`. Falls back to `uv_guess` if the net solve does not converge in `domain`.
 #[allow(clippy::too_many_arguments)]
@@ -1387,8 +1370,8 @@ fn pre_refine_uv_on_net<O: SolutionObject>(
                 Ok(uv_guess)
             }
         }
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Ok((false, _)) | Err(_) => Ok(uv_guess),
+        Ok((false, _)) => Ok(uv_guess),
+        Err(e) => Err(e),
     }
 }
 

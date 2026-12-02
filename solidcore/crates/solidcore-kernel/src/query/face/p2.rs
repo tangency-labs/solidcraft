@@ -1764,27 +1764,9 @@ impl<G: ClassGeometryMut<O>, O: ClassObject> ClassGeometryMut<O> for WithVertexF
     }
 }
 
-/// Resolve stored edge data and its optional gap on this face, on the face's B-rep
-/// (whose gap cache `GetMaxEdgeFaceGap` fills).
-fn certified_net_bound(k: &Kernel, surface: &Surface) -> Option<f64> {
-    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
-        let b = pb.bound();
-        if !pb.net_answers(k) && b.is_finite() && b >= 0.0 {
-            return Some(b);
-        }
-    }
-    if let Some(sweep) = surface.procedural_sweep() {
-        let b = sweep.bound();
-        if !sweep.sweep.net_answers(k) && b.is_finite() && b >= 0.0 {
-            return Some(b);
-        }
-    }
-    None
-}
-
-/// Attempts to certify `vertex_face_gap <= tol_floor` on a procedural surface via its
-/// certified B-spline net so `vertex_big_gap_tolerance` (`gap > tolerance`) is proven false
-/// without solving exact `S`.
+/// Attempts to certify `vertex_face_gap <= tol_floor` (exact single-point bound) on a
+/// procedural surface via its certified B-spline net so `vertex_big_gap_tolerance`
+/// (`gap > tolerance`) is proven false without solving exact `S`.
 fn certified_vertex_face_gap_below(
     k: &Kernel,
     b: &Brep,
@@ -1806,7 +1788,7 @@ fn certified_vertex_face_gap_below(
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
-    let Some(bound) = certified_net_bound(k, surface) else {
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
         return Ok(None);
     };
     if bound > tol_floor {
@@ -1833,10 +1815,14 @@ fn certified_vertex_face_gap_below(
     crate::heal::gap::certified_pt_srf_upper_bound(k, surface, v_pt, &witnesses, bound, tol_floor)
 }
 
-/// Attempts to certify `max_edge_face_gap <= tol_floor` on a procedural surface via its
-/// certified B-spline net so `IntersectEdges` (`gap > tolerance`) is proven false without
-/// solving exact `S`.
-fn certified_edge_face_gap_below(
+/// Net-accelerated sampled upper bound for `max_edge_face_gap <= tol_floor` on a
+/// procedural surface: bounds the same 20 sample parameters that `max_edge_face_gap`
+/// measures via the face's certified B-spline net so `IntersectEdges` (`gap > tolerance`)
+/// avoids solving exact `S` when every sample is already bounded `<= tol_floor`.
+///
+/// This is a sampled measurement matching `max_edge_face_gap`, NOT a full-span curve
+/// enclosure (`docs/validity-and-tolerances.md` §10).
+fn sampled_edge_face_gap_below_on_net(
     k: &Kernel,
     b: &Brep,
     face: FaceId,
@@ -1853,7 +1839,7 @@ fn certified_edge_face_gap_below(
     let Some(surface) = b.face(face)?.surface.as_ref() else {
         return Ok(None);
     };
-    let Some(bound) = certified_net_bound(k, surface) else {
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
         return Ok(None);
     };
     if bound > tol_floor {
@@ -1880,9 +1866,11 @@ fn certified_edge_face_gap_below(
         crate::geom::tol::SmallTopoType::NormalSize,
     );
     let mut gf = crate::heal::gap::GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
-    gf.certified_crv_srf_upper_bound(k, uv_trim, bound, tol_floor)
+    gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, tol_floor)
 }
 
+/// Resolve stored edge data and its optional gap on this face, on the face's B-rep
+/// (whose gap cache `GetMaxEdgeFaceGap` fills).
 fn boundary_edge<O: ClassObject>(
     k: &Kernel,
     objects: &mut impl CurveOnClassifyBrep<O>,
@@ -1900,7 +1888,7 @@ fn boundary_edge<O: ClassObject>(
     let face_gap = if has_big_gaps {
         match crate::topology::edge::edgeuse_of_face(objects.brep(), edge, Some(face))? {
             Some(eu) => {
-                let certified = if let Some(source_zone) = big_gap_source_zone {
+                let sampled_net_gap = if let Some(source_zone) = big_gap_source_zone {
                     let edge_zone = objects.brep().edge(edge)?.tolerance;
                     let summed =
                         crate::geom::tol::xsect_tol_3d_from_zones(k, edge_zone, source_zone);
@@ -1909,11 +1897,18 @@ fn boundary_edge<O: ClassObject>(
                     } else {
                         source_zone.min(summed)
                     };
-                    certified_edge_face_gap_below(k, objects.brep(), face, edge, eu, tol_floor)?
+                    sampled_edge_face_gap_below_on_net(
+                        k,
+                        objects.brep(),
+                        face,
+                        edge,
+                        eu,
+                        tol_floor,
+                    )?
                 } else {
                     None
                 };
-                match certified {
+                match sampled_net_gap {
                     Some(upper) => Some(upper),
                     None => {
                         eu1::max_edge_face_gap(k, objects.brep_mut(), eu, false)?.map(|g| g.gap_3d)

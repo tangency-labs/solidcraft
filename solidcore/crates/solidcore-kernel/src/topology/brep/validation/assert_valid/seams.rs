@@ -196,7 +196,7 @@ pub(super) fn assert_test_vertex1_certified(
     k: &mut Kernel,
     b: &mut Brep,
     v: VertexId,
-    certified: &mut super::CertifiedGaps,
+    net_gaps: &mut super::NetGapCache,
 ) -> Result<(bool, f64)> {
     if k.memoize_curve_caches {
         let tolerance = vertex1_tolerance(k, b, v)?;
@@ -221,7 +221,7 @@ pub(super) fn assert_test_vertex1_certified(
                 all_proven = false;
                 break;
             };
-            if super::brep::try_certify_vertex_face_gap(k, b, f, v, vu, None, tolerance, certified)?
+            if super::brep::try_certify_vertex_face_gap(k, b, f, v, vu, None, tolerance, net_gaps)?
                 .is_none()
             {
                 all_proven = false;
