@@ -4,5 +4,47 @@
     "ui.pen_button_orbit": "Orbit while held",
     "ui.pen_button_right_click": "Right-click",
     "ui.pen_buttons_hint": "Press a button on your pen to find it here, then pick what it does."
+  },
+  "ar": {
+    "ui.pen_button_as_reported": "كما يبلغ عنه النظام",
+    "ui.pen_button_orbit": "تدوير العرض أثناء الضغط",
+    "ui.pen_button_right_click": "نقرة يمنى",
+    "ui.pen_buttons_hint": "اضغط زرًا على قلمك ليظهر هنا، ثم اختر ما يفعله."
+  },
+  "he": {
+    "ui.pen_button_as_reported": "כפי שהמערכת מדווחת",
+    "ui.pen_button_orbit": "סיבוב מבט בזמן לחיצה",
+    "ui.pen_button_right_click": "לחיצה ימנית",
+    "ui.pen_buttons_hint": "לחץ על לחצן בעט כדי למצוא אותו כאן, ואז בחר מה הוא עושה."
+  },
+  "ja": {
+    "ui.pen_button_as_reported": "システムの報告どおり",
+    "ui.pen_button_orbit": "押している間オービット",
+    "ui.pen_button_right_click": "右クリック",
+    "ui.pen_buttons_hint": "ペンのボタンを押すとここに表示されます。次に動作を選んでください。"
+  },
+  "vi": {
+    "ui.pen_button_as_reported": "Theo hệ thống báo",
+    "ui.pen_button_orbit": "Xoay góc nhìn khi giữ",
+    "ui.pen_button_right_click": "Nhấp chuột phải",
+    "ui.pen_buttons_hint": "Nhấn một nút trên bút để nút hiện ở đây, rồi chọn việc nút đó làm."
+  },
+  "zh": {
+    "ui.pen_button_as_reported": "按系统报告",
+    "ui.pen_button_orbit": "按住时环绕",
+    "ui.pen_button_right_click": "右键单击",
+    "ui.pen_buttons_hint": "按下笔上的按钮即可在此找到它，然后选择它的功能。"
+  },
+  "de": {
+    "ui.pen_button_as_reported": "Wie vom System gemeldet",
+    "ui.pen_button_orbit": "Drehen, solange gedrückt",
+    "ui.pen_button_right_click": "Rechtsklick",
+    "ui.pen_buttons_hint": "Drücken Sie eine Taste an Ihrem Stift, um sie hier zu finden, und wählen Sie dann, was sie tut."
+  },
+  "ko": {
+    "ui.pen_button_as_reported": "시스템이 보고하는 대로",
+    "ui.pen_button_orbit": "누르는 동안 회전",
+    "ui.pen_button_right_click": "오른쪽 클릭",
+    "ui.pen_buttons_hint": "펜의 버튼을 누르면 여기에 표시됩니다. 그런 다음 버튼이 할 일을 선택하세요."
   }
 }
