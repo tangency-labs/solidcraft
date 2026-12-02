@@ -5260,6 +5260,100 @@ mod drafts {
         }
     }
 
+    /// The block 60 x 40 x 25 (x -30 to 30, y -20 to 20), its four sides drafted 3 degrees
+    /// about its bottom, leaning in, and its top edges rounded r 2 after (#24990). With
+    /// t = tan 3 degrees: the drafted block is 60 40 25 - 100 t 25^2 + 4 t^2 25^3 / 3. Each
+    /// top edge's round, between the top and a side 93 degrees apart inside, has tangent
+    /// length L = r tan(45 - 1.5 degrees) and takes off the kite r L less the sector
+    /// r^2 (87 degrees) / 2: A = 0.758985368, its centroid d = 0.398728596 in from the
+    /// edge. The rounds meet mitred on the corners' diagonal planes, so the four take off A
+    /// times the centroid's path, 4 (a + b) - 8 d with a = 30 - 25 t and b = 20 - 25 t
+    /// (Pappus): 56781.734114172 - 141.420692781. The double nearest it.
+    const ROUNDED_DRAFTED_BLOCK: f64 = 56_640.313_421_391_32;
+
+    /// #24990: a boss r 2.4, 4.8 high, standing on a rounded top across the round's
+    /// contact line (on the block 60 x 40 x 25, round r 2, its contact line at x 28: the boss
+    /// at x 26, 27 or 27.6; on the cylinder r 20 x 60, contact circle at rho 18: at rho 17 or
+    /// 17.6 on the x axis, and at rho 17 a quarter turn round), its underside on the top's
+    /// plane overhanging the round, and the sides under the round drafted 3 degrees about the
+    /// bottom. The round's contact line was in pieces (the top's, the boss underside's), so
+    /// the draft refused it. The boss now comes off, the sides draft with the round following
+    /// them, and the boss goes back on where it was: the body as drafted first, rounded after
+    /// and the boss joined on, its underside still on the top's plane. The boss stands wholly
+    /// above the top's plane and the body wholly below it, so the volumes add:
+    /// [`ROUNDED_DRAFTED_BLOCK`] or [`ROUNDED_RIM_IN`], and pi 2.4^2 4.8. Valid at every
+    /// check level.
+    #[test]
+    fn a_boss_on_a_rounded_top_edge_stays_on_the_top_while_the_sides_under_it_draft() {
+        all_fixes();
+        let boss = PI * 2.4 * 2.4 * 4.8;
+        let block_sides = [[30.0, 0.0], [-30.0, 0.0], [0.0, 20.0], [0.0, -20.0]];
+        for (cylinder, at) in [
+            (false, [26.0, 0.0]),
+            (false, [27.0, 0.0]),
+            (false, [27.6, 0.0]),
+            (true, [17.0, 0.0]),
+            (true, [17.6, 0.0]),
+            (true, [0.0, 17.0]),
+        ] {
+            let (b, top) = if cylinder {
+                (make_cylinder([0.0; 3], 20.0, 60.0).unwrap(), 60.0)
+            } else {
+                (
+                    make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap(),
+                    25.0,
+                )
+            };
+            let rims: Vec<usize> = if cylinder {
+                vec![super::edge_at(&b, [0.0, -20.0, 60.0])]
+            } else {
+                block_sides
+                    .iter()
+                    .map(|&[x, y]| super::edge_at(&b, [x, y, 25.0]))
+                    .collect()
+            };
+            crate::blend::blend(
+                &b,
+                crate::blend::Blend::Round,
+                &rims,
+                &[2.0],
+                &[],
+                crate::blend::Corners::Filled,
+            )
+            .unwrap();
+            let post = make_cylinder([at[0], at[1], top], 2.4, 4.8).unwrap();
+            let b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let sides: Vec<usize> = if cylinder {
+                vec![face(&b, &o, |bx| {
+                    bx.min().z.abs() < 1e-9 && bx.max().z < 60.0 - 1e-6 && bx.max().z > 50.0
+                })]
+            } else {
+                block_sides
+                    .iter()
+                    .map(|&[x, y]| {
+                        let (axis, at) = if x == 0.0 { (1, y) } else { (0, x) };
+                        side(&b, &o, axis, at)
+                    })
+                    .collect()
+            };
+            draft(&b, &o, &sides, [0.0; 3], Z, Z, THREE).unwrap();
+            let want = boss
+                + if cylinder {
+                    ROUNDED_RIM_IN
+                } else {
+                    ROUNDED_DRAFTED_BLOCK
+                };
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{cylinder} {at:?}: {got} {want}");
+            assert!(b.is_manifold_solid().unwrap(), "{cylinder} {at:?}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{cylinder} {at:?}: {}", report.text);
+        }
+    }
+
     /// A boss r 10 about (20, 20), z 10 to 20, drawn as two faces: a circle extruded as two
     /// half arcs, so its wall is split along the rulings through (10, 20) and (30, 20) and its
     /// top has a vertex on each, where the two wall faces and the top meet.
@@ -7232,4 +7326,95 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
             .fold(f64::INFINITY, f64::min);
         assert!(d < 1e-6, "{p:?} at {d} from the shell's faces");
     }
+}
+
+/// A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75, united,
+/// the junction chord-rounded 3, shelled 2 in open at both pipe ends and the branch's top
+/// (#20446). The round's skin was interpolated as an open strip, so its ring kinked across its
+/// own seam (6.9e-5 rad) and the offset opened there by the wall times the kink: the check
+/// refused a UV gap of a whole period.
+///
+/// The volume lies between closed forms. The sharp tee shelled: the pipe's and the branch's
+/// walls, the branch above the pipe `75 pi r^2 - integral of 2 sqrt(r^2 - y^2) sqrt(R^2 - y^2)`.
+/// The round adds at most its section times the junction's length to the outside and takes the
+/// cavity's round, of radius r + 2, away: a section of chord c between faces opening at 90° or
+/// more is at most the 90° one, `r^2 (tan(a/2) - a/2)` with `r = c / (2 sin(a/2))` at a = 90°
+/// outside, and the cavity's with r + 2 at its largest over a <= 90°. Its points lie within the
+/// tangent length (`c / sqrt 2` outside, plus the wall inside) of the junction, so the length is
+/// the junction curve's grown in that ratio about the branch's axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
+    crate::test_corpus::rig_fixes();
+    let (pipe, branch, chord, wall) = (20.0_f64, 8.0_f64, 3.0_f64, 2.0_f64);
+    let body = make_cylinder([0.0; 3], pipe, 240.0).unwrap();
+    body.transform(&[
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-120.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let up = make_cylinder([0.0; 3], branch, 75.0).unwrap();
+    let body = crate::boolean::boolean(body, up, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let junction = edge_at(&body, [branch, 0.0, pipe]);
+    blend(
+        &body,
+        Blend::Chord,
+        &[junction],
+        &[chord],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let o = order(&body);
+    let flat_x =
+        |bx: &Extent3d, at: f64| (bx.min().x - at).abs() < 1e-9 && (bx.max().x - at).abs() < 1e-9;
+    let open = [
+        face(&body, &o, |bx| flat_x(bx, -120.0)),
+        face(&body, &o, |bx| flat_x(bx, 120.0)),
+        face(&body, &o, |bx| {
+            (bx.min().z - 75.0).abs() < 1e-9 && (bx.max().z - 75.0).abs() < 1e-9
+        }),
+    ];
+    shell(&body, &o, &open, -wall).unwrap();
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+
+    let above = |big: f64, r: f64| {
+        75.0 * PI * r * r
+            - integral(-r, r, |y| {
+                2.0 * (r * r - y * y).sqrt() * (big * big - y * y).sqrt()
+            })
+    };
+    let tee = |big: f64, r: f64| PI * big * big * 240.0 + above(big, r);
+    let sharp = tee(pipe, branch) - tee(pipe - wall, branch - wall);
+    let junction_length = |big: f64, r: f64| {
+        integral(0.0, 2.0 * PI, |t| {
+            let (s, c) = det::sin_cos(t);
+            let dz = -r * r * s * c / (big * big - r * r * s * s).sqrt();
+            (r * r + dz * dz).sqrt()
+        })
+    };
+    let section = |radius: f64, a: f64| radius * radius * (det::tan(0.5 * a) - 0.5 * a);
+    let quarter = 0.5 * PI;
+    let outside = section(chord / (2.0 * det::sin(0.5 * quarter)), quarter);
+    let inside = (1..=1000)
+        .map(|i| {
+            let a = quarter * f64::from(i) / 1000.0;
+            section(chord / (2.0 * det::sin(0.5 * a)) + wall, a)
+        })
+        .fold(0.0_f64, f64::max);
+    let reach = chord / 2.0_f64.sqrt();
+    let lo = sharp
+        - inside * junction_length(pipe - wall, branch - wall) * (branch + reach) / (branch - wall);
+    let hi = sharp + outside * junction_length(pipe, branch) * (branch + reach) / branch;
+    let got = volume(&body);
+    assert!(
+        lo < got && got < hi,
+        "volume {got:.4} outside [{lo:.4}, {hi:.4}] (sharp tee shelled {sharp:.4})"
+    );
 }

@@ -55,8 +55,12 @@
 //!   overhanging the round, comes off first (the defeature, its footprint capped with the
 //!   plane on both sides), the faces move with their blends as without it, and it is joined
 //!   back on, its underside moved with the plane: the body as modelled with the round before
-//!   the feature ([`OffsetFacesExecutive::offset_faces`] only; a draft's move still refuses
-//!   it as a contact line in pieces).
+//!   the feature ([`OffsetFacesExecutive::offset_faces`]). A move onto given surfaces
+//!   ([`OffsetFacesExecutive::move_onto`], #24990) takes off the same way a boss or pad
+//!   standing on a plane that stays, across the contact line of a round between it and a
+//!   moved face (a boss on a block's rounded top edge, the sides drafted), and joins it back
+//!   on where it was. A feature standing on a plane the move turns is still refused, as a
+//!   contact line in pieces.
 //! - **Cached topology.** After each removal and before [`OffsetFacesExecutive::offset_faces`]
 //!   returns, the port's cached topology fields are refreshed (upstream has none).
 //! - **"Moved no face".** The fork marks the new surfaces and, after the local operation,
@@ -212,6 +216,10 @@ pub const MARK_END: i64 = 3;
 /// Not in the fork: `- i`, a moved face that goes onto the caller's surface `i`
 /// ([`OffsetFacesExecutive::move_onto`]).
 pub const MARK_ONTO: i64 = -16;
+/// Not in the fork (#24990): a face that stays where it is with a feature standing on it,
+/// across a blend that follows a moved face, while the feature is off
+/// ([`OffsetFacesExecutive::move_onto`]).
+const MARK_STANDS: i64 = -4;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
@@ -1912,13 +1920,17 @@ impl OffsetFacesExecutive {
     /// blend to follow, the move is the local operation alone. Each surface is that of the
     /// face as it stands, extended or trimmed by the local operation, so it is the same
     /// surface for the face once its blends are off (their removal extends the face on its
-    /// own surface). On failure the B-rep is left in an unspecified state: work on a copy.
+    /// own surface). A boss or pad standing on a plane that stays, across the contact line of
+    /// a round between that plane and a moved face (#24990), comes off first and goes back on
+    /// where it was after (`standing_features` with `StandsOn::Stays`): the body as
+    /// modelled with the round before the feature. On failure the B-rep is left in an
+    /// unspecified state: work on a copy.
     ///
     /// # Errors
     ///
     /// `SM_ERR_INVALID_INPUT` for no faces, or not one surface for each; the refusals of
-    /// the steps ([`Self::refusal`], [`Self::reason`]); those of the steps and of the
-    /// local operation.
+    /// the steps ([`Self::refusal`], [`Self::reason`]) and of a feature that cannot come off
+    /// or go back on; those of the steps and of the local operation.
     pub fn move_onto(
         &mut self,
         k: &mut Kernel,
@@ -1940,8 +1952,24 @@ impl OffsetFacesExecutive {
             .with_status(SM_ERR_INVALID_INPUT)
             .into_error());
         }
+        // (not in the fork, #24990) features standing on a plane that stays, across a blend
+        // that follows: off first, and back on after where they were
+        let tol = b.tolerance();
+        let features = self.standing_features(k, b, faces, tol, StandsOn::Stays)?;
+        if !features.is_empty() {
+            for (i, &f) in faces.iter().enumerate() {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_MOVED)?;
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), onto_code(i))?;
+            }
+            let editing = b.editing_enabled();
+            b.set_editing_enabled(true);
+            let r = self.move_without_features(k, b, &features, Move::Onto(&surfaces), tol);
+            b.set_editing_enabled(editing);
+            b.refresh_cached_topology();
+            return r;
+        }
         // 1. The blends that follow.
-        let blends = self.collect(k, b, faces, b.tolerance())?;
+        let blends = self.collect(k, b, faces, tol)?;
         if blends.is_empty() {
             return local_operation_simple(k, b, faces, surfaces);
         }
@@ -2001,9 +2029,9 @@ impl OffsetFacesExecutive {
 
         // (not in the fork, #22810) features standing on the blends come off first, and
         // back on after
-        let features = self.standing_features(k, b, faces, tol)?;
+        let features = self.standing_features(k, b, faces, tol, StandsOn::Moved)?;
         if !features.is_empty() {
-            return self.offset_faces_without_features(k, b, &features, distance, tol);
+            return self.move_without_features(k, b, &features, Move::By { distance, tol }, tol);
         }
 
         // 1. The blends that follow.
@@ -2043,10 +2071,23 @@ impl OffsetFacesExecutive {
 // ---- features standing on a followed blend ----------------------------------------------
 
 /// (not in the fork, #22810) What a feature standing on a followed blend needs to come off
-/// and go back on: the plane of the moved face it stands on (with its outward normal).
+/// and go back on: the plane of the face it stands on (with its outward normal).
 #[derive(Clone, Copy)]
 struct Standing {
     plane: consumed::Plane,
+    /// The face it stands on, when that face stays where it is (#24990): the feature goes
+    /// back on where it was. `None` for a moved face: its underside moves with the face.
+    stays: Option<FaceId>,
+}
+
+/// (not in the fork) Which features [`OffsetFacesExecutive::standing_features`] looks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StandsOn {
+    /// Those standing on a moved plane past the contact line of a round on it (#22810).
+    Moved,
+    /// Those standing on a plane that stays past the contact line of a round between it and
+    /// a moved face (#24990).
+    Stays,
 }
 
 /// Whether edge `e`'s vertices and middle lie on `p`, each to the B-rep's tolerance or its own
@@ -2094,20 +2135,23 @@ fn is_underside(k: &Kernel, b: &mut Brep, f: FaceId, p: consumed::Plane, tol: f6
 }
 
 impl OffsetFacesExecutive {
-    /// (not in the fork, #22810) The features standing on the followed blends of the planes
-    /// among `faces`: a boss or pad whose underside lies on a moved plane past the contact
-    /// line of a round on it, so the round's contact line there runs between the round and
-    /// that underside ([`is_underside`]) and not the moved face. Each feature is the faces
-    /// reached from such an underside without crossing a moved face or the blend, with the
-    /// plane it stands on.
+    /// (not in the fork, #22810) The features standing on the followed blends of `faces`.
+    /// With [`StandsOn::Moved`]: a boss or pad whose underside lies on a moved plane past the
+    /// contact line of a round on it, so the round's contact line there runs between the round
+    /// and that underside ([`is_underside`]) and not the moved face. With [`StandsOn::Stays`]
+    /// (#24990): one whose underside lies on the plane of a face that stays, across a round
+    /// from a moved face, past the round's contact line with that face (the face meeting the
+    /// round at a tangent edge, the underside at a cusp). Each feature is the faces reached
+    /// from such an underside without crossing the face it stands on (a moved face, for
+    /// [`StandsOn::Moved`]) or the blend, with the plane it stands on.
     ///
     /// # Errors
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that reaches the blend
     /// other than by its underside (it stands across the blend onto the face beyond, or on
-    /// another blend), that meets a moved face at a tangent edge (a round at its foot), or
-    /// that holds every face but the moved faces and the blend; those of `IdentifyFillet`
-    /// and the topology queries.
+    /// another blend), that meets the face it stands on at a tangent edge (a round at its
+    /// foot), that reaches a moved face it does not stand on, or that holds every face but
+    /// the faces it is bounded by; those of `IdentifyFillet` and the topology queries.
     #[allow(clippy::too_many_lines)] // one walk: blends, their contact lines, the features
     fn standing_features(
         &mut self,
@@ -2115,14 +2159,16 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         faces: &[FaceId],
         tol: f64,
+        on: StandsOn,
     ) -> Result<Vec<(Vec<FaceId>, Standing)>> {
         let mut features: Vec<(Vec<FaceId>, Standing)> = Vec::new();
         let mut seen: Vec<FaceId> = Vec::new();
         let all = crate::topology::brep::p1::faces(b, None)?;
         for &moved in faces {
-            let Some(plane) = consumed::plane(b, moved)? else {
+            let moved_plane = consumed::plane(b, moved)?;
+            if on == StandsOn::Moved && moved_plane.is_none() {
                 continue;
-            };
+            }
             for e in face_edges(b, moved)? {
                 if !edge::is_manifold(b, e)?
                     || !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?
@@ -2154,93 +2200,155 @@ impl OffsetFacesExecutive {
                 if !(id.rail_edges_min.contains(&e) || id.rail_edges_max.contains(&e)) {
                     continue;
                 }
-                // the blend's edges on the moved plane: its contact line there, in pieces
-                // where an underside meets it (as a rail, or as an end where the underside
-                // cuts the line apart)
-                for piece in face_edges(b, blend)? {
-                    let Some(foot) = face_across(b, piece, blend)? else {
-                        continue;
-                    };
-                    if faces.contains(&foot)
-                        || !edge_lies_on(k, b, piece, plane, tol)?
-                        || features.iter().any(|(f, _)| f.contains(&foot))
-                        || !is_underside(k, b, foot, plane, tol)?
-                    {
-                        continue;
+                // the faces a feature may stand on, each with its plane: the moved plane, or
+                // the planes that stay that the blend meets at a tangent edge
+                let mut stands: Vec<(FaceId, consumed::Plane)> = Vec::new();
+                match on {
+                    StandsOn::Moved => {
+                        if let Some(plane) = moved_plane {
+                            stands.push((moved, plane));
+                        }
                     }
-                    // the feature: the faces reached from its underside, never crossing a
-                    // moved face or the blend
-                    let mut feature = vec![foot];
-                    let mut at = 0;
-                    while let Some(&f) = feature.get(at) {
-                        for fe in face_edges(b, f)? {
-                            let Some(across) = face_across(b, fe, f)? else {
+                    StandsOn::Stays => {
+                        for piece in face_edges(b, blend)? {
+                            let Some(face) = face_across(b, piece, blend)? else {
                                 continue;
                             };
-                            if across == blend {
-                                // the feature meets the blend only along its contact line
-                                if !edge_lies_on(k, b, fe, plane, tol)? {
-                                    return Err(self.refuse(
-                                        OffsetFacesRefusal::Unsupported,
-                                        "a feature standing on a blend on a moved face reaches across the blend: it cannot be taken off and put back",
-                                        None,
-                                    ));
-                                }
+                            if faces.contains(&face) || stands.iter().any(|(s, _)| *s == face) {
                                 continue;
                             }
-                            if faces.contains(&across) {
-                                if edge::is_tangent_edge(k, b, fe, TANGENCY_TOL_DEG, false)? {
-                                    return Err(self.refuse(
-                                        OffsetFacesRefusal::Unsupported,
-                                        "a feature standing on a blend on a moved face meets the moved face at a tangent edge: it cannot be taken off and put back",
-                                        None,
-                                    ));
-                                }
+                            let Some(plane) = consumed::plane(b, face)? else {
                                 continue;
+                            };
+                            if edge::is_tangent_edge(k, b, piece, TANGENCY_TOL_DEG, false)? {
+                                stands.push((face, plane));
                             }
-                            if !feature.contains(&across) {
-                                feature.push(across);
-                            }
-                        }
-                        at += 1;
-                        if feature.len().saturating_add(faces.len()).saturating_add(1) >= all.len()
-                        {
-                            return Err(self.refuse(
-                                OffsetFacesRefusal::Unsupported,
-                                "a feature standing on a blend on a moved face is no feature: it reaches every face of the body but the moved faces and the blend",
-                                None,
-                            ));
                         }
                     }
-                    features.push((feature, Standing { plane }));
+                }
+                for (stand, plane) in stands {
+                    // the blend's edges on the plane: its contact line there, in pieces
+                    // where an underside meets it (as a rail, or as an end where the
+                    // underside cuts the line apart)
+                    for piece in face_edges(b, blend)? {
+                        let Some(foot) = face_across(b, piece, blend)? else {
+                            continue;
+                        };
+                        if foot == stand
+                            || faces.contains(&foot)
+                            || !edge_lies_on(k, b, piece, plane, tol)?
+                            || features.iter().any(|(f, _)| f.contains(&foot))
+                            || !is_underside(k, b, foot, plane, tol)?
+                        {
+                            continue;
+                        }
+                        // the feature: the faces reached from its underside, never crossing
+                        // the face it stands on or the blend
+                        let mut feature = vec![foot];
+                        let mut at = 0;
+                        while let Some(&f) = feature.get(at) {
+                            for fe in face_edges(b, f)? {
+                                let Some(across) = face_across(b, fe, f)? else {
+                                    continue;
+                                };
+                                if across == blend {
+                                    // the feature meets the blend only along its contact line
+                                    if !edge_lies_on(k, b, fe, plane, tol)? {
+                                        return Err(self.refuse(
+                                            OffsetFacesRefusal::Unsupported,
+                                            "a feature standing on a blend on a moved face reaches across the blend: it cannot be taken off and put back",
+                                            None,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                if on == StandsOn::Stays && across == stand {
+                                    if edge::is_tangent_edge(k, b, fe, TANGENCY_TOL_DEG, false)? {
+                                        return Err(self.refuse(
+                                            OffsetFacesRefusal::Unsupported,
+                                            "a feature standing on a blend on a moved face meets the face it stands on at a tangent edge: it cannot be taken off and put back",
+                                            None,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                if faces.contains(&across) {
+                                    // (a moved face: the one it stands on for a moved plane)
+                                    if on == StandsOn::Stays {
+                                        return Err(self.refuse(
+                                            OffsetFacesRefusal::Unsupported,
+                                            "a feature standing on a blend beside a moved face reaches the moved face: it cannot be taken off and put back",
+                                            None,
+                                        ));
+                                    }
+                                    if edge::is_tangent_edge(k, b, fe, TANGENCY_TOL_DEG, false)? {
+                                        return Err(self.refuse(
+                                            OffsetFacesRefusal::Unsupported,
+                                            "a feature standing on a blend on a moved face meets the moved face at a tangent edge: it cannot be taken off and put back",
+                                            None,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                if !feature.contains(&across) {
+                                    feature.push(across);
+                                }
+                            }
+                            at += 1;
+                            // (the faces it is bounded by: the moved faces, the blend and, on
+                            // a plane that stays, that face)
+                            let bounds = faces
+                                .len()
+                                .saturating_add(1)
+                                .saturating_add(usize::from(on == StandsOn::Stays));
+                            if feature.len().saturating_add(bounds) >= all.len() {
+                                return Err(self.refuse(
+                                    OffsetFacesRefusal::Unsupported,
+                                    "a feature standing on a blend on a moved face is no feature: it reaches every face of the body but the faces it is bounded by",
+                                    None,
+                                ));
+                            }
+                        }
+                        let stays = (on == StandsOn::Stays).then_some(stand);
+                        features.push((feature, Standing { plane, stays }));
+                    }
                 }
             }
         }
         Ok(features)
     }
 
-    /// (not in the fork, #22810) [`Self::offset_faces`] where features stand on the moved
-    /// faces' blends ([`Self::standing_features`]): each feature taken off, its footprint
-    /// capped with the plane it stands on on both sides ([`defeature_and_rebuild`]), the cap
-    /// of the body run into the moved face ([`remove_patch_rims`]); the faces moved with
-    /// their blends as without the features; and each feature, its underside moved with the
-    /// face it stands on, joined back on. That is the body as modelled with the blends
-    /// before the features: a blend put back by the fillet with a feature standing in its
-    /// band would have the feature's wall cut it, where the feature overhangs it.
+    /// (not in the fork, #22810) [`Self::offset_faces`] or [`Self::move_onto`] (step 4 the
+    /// move `how`) where features stand on the moved faces' blends
+    /// ([`Self::standing_features`]): each feature taken off, its footprint capped with the
+    /// plane it stands on on both sides ([`defeature_and_rebuild`]), the cap of the body run
+    /// into the face it stands on ([`remove_patch_rims`]); the faces moved with their blends
+    /// as without the features; and each feature joined back on, its underside moved with the
+    /// face it stands on when that face moved, where it was when the face stays (#24990). That
+    /// is the body as modelled with the blends before the features: a blend put back by the
+    /// fillet with a feature standing in its band would have the feature's wall cut it, where
+    /// the feature overhangs it.
     ///
     /// # Errors
     ///
     /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature that does not come
-    /// off, whose cap does not run into the moved face, whose underside does not move or
-    /// that does not join back on; the refusals and errors of the move.
-    fn offset_faces_without_features(
+    /// off, whose cap does not run into the face it stands on, whose underside does not move
+    /// or that does not join back on; the refusals and errors of the move.
+    fn move_without_features(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         features: &[(Vec<FaceId>, Standing)],
-        distance: f64,
+        how: Move<'_>,
         tol: f64,
     ) -> Result<()> {
+        // the faces that stay with a feature on them, marked: taking a feature off can
+        // replace the face by another piece of it
+        for (_, standing) in features {
+            if let Some(stays) = standing.stays {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(stays)), MARK_STANDS)?;
+            }
+        }
         let mut taken: Vec<(Brep, Standing)> = Vec::new();
         for (feature, standing) in features {
             let before = crate::topology::brep::p1::faces(b, None)?;
@@ -2263,20 +2371,25 @@ impl OffsetFacesExecutive {
                 }
             };
             b.refresh_cached_topology();
-            // the moved face run on across the footprint: the cap's rim taken out
+            // the face it stands on run on across the footprint: the cap's rim taken out
             let (caps, supports): (Vec<FaceId>, Vec<FaceId>) =
                 crate::topology::brep::p1::faces(b, None)?
                     .into_iter()
                     .partition(|f| !before.contains(f) || feature.contains(f));
             remove_patch_rims(k, b, &supports, &caps)?;
             b.refresh_cached_topology();
+            let stands_on = if standing.stays.is_some() {
+                MARK_STANDS
+            } else {
+                MARK_MOVED
+            };
             for f in crate::topology::brep::p1::faces(b, None)? {
                 if caps.contains(&f)
-                    && !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED)
+                    && !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), stands_on)
                 {
                     return Err(self.refuse(
                         OffsetFacesRefusal::Unsupported,
-                        "a feature standing on a blend on a moved face came off leaving its footprint apart from the moved face",
+                        "a feature standing on a blend on a moved face came off leaving its footprint apart from the face it stands on",
                         None,
                     ));
                 }
@@ -2287,49 +2400,36 @@ impl OffsetFacesExecutive {
         // the faces moved, their blends following, as without the features
         let moved = marked_moved(b)?;
         let blends = self.collect(k, b, &moved, tol)?;
-        self.follow(k, b, blends, Move::By { distance, tol })?;
+        self.follow(k, b, blends, how)?;
 
         for (mut made, standing) in taken {
             FollowedBlendMark::remove_from_topology(&mut made)?;
             made.refresh_cached_topology();
-            // its underside, one face on the plane it stands on, moved with that plane
-            let mut undersides = 0usize;
-            let bottom = loop {
-                let mut on: Vec<FaceId> = Vec::new();
-                for f in crate::topology::brep::p1::faces(&made, None)? {
-                    if is_underside(k, &mut made, f, standing.plane, tol)? {
-                        on.push(f);
+            // its underside, one face on the plane it stands on
+            let bottom = self.underside(k, &mut made, standing.plane, tol)?;
+            if standing.stays.is_none() {
+                // moved with that plane
+                let Move::By { distance, .. } = how else {
+                    // (a move onto given surfaces looks only for features on faces that stay)
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a feature standing on a blend on a moved face cannot move onto the face's new surface",
+                        None,
+                    ));
+                };
+                // (its underside faces the other way: moved by the opposite distance)
+                let mut under = OffsetFacesExecutive::new();
+                if let Err(e) = under.offset_faces(k, &mut made, &[bottom], -distance) {
+                    if e.is_unported_or_cancelled() {
+                        return Err(e);
                     }
+                    return Err(self.refuse_after(
+                        OffsetFacesRefusal::Unsupported,
+                        "a feature standing on a blend on a moved face could not move with the face",
+                        None,
+                        Some(e),
+                    ));
                 }
-                match on.split_first() {
-                    Some((&one, [])) => break Some(one),
-                    Some((first, rest)) if on.len() != undersides => {
-                        undersides = on.len();
-                        remove_patch_rims(k, &mut made, rest, std::slice::from_ref(first))?;
-                        made.refresh_cached_topology();
-                    }
-                    _ => break None,
-                }
-            };
-            let Some(bottom) = bottom else {
-                return Err(self.refuse(
-                    OffsetFacesRefusal::Unsupported,
-                    "a feature standing on a blend on a moved face came off without one underside on the face's plane",
-                    None,
-                ));
-            };
-            // (its underside faces the other way: moved by the opposite distance)
-            let mut under = OffsetFacesExecutive::new();
-            if let Err(e) = under.offset_faces(k, &mut made, &[bottom], -distance) {
-                if e.is_unported_or_cancelled() {
-                    return Err(e);
-                }
-                return Err(self.refuse_after(
-                    OffsetFacesRefusal::Unsupported,
-                    "a feature standing on a blend on a moved face could not move with the face",
-                    None,
-                    Some(e),
-                ));
             }
             let body = std::mem::take(b);
             *b = match boolean_union(k, body, made) {
@@ -2354,6 +2454,47 @@ impl OffsetFacesExecutive {
             }
         }
         Ok(())
+    }
+
+    /// (not in the fork, #22810) The underside of `made`, a feature taken off the plane
+    /// `plane`: its faces on the plane (the cap of its footprint, and its underside past the
+    /// blend's contact line) merged into one.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` with [`OffsetFacesRefusal::Unsupported`] for a feature without one underside
+    /// on the plane; those of the topology queries.
+    fn underside(
+        &mut self,
+        k: &mut Kernel,
+        made: &mut Brep,
+        plane: consumed::Plane,
+        tol: f64,
+    ) -> Result<FaceId> {
+        let mut undersides = 0usize;
+        loop {
+            let mut on: Vec<FaceId> = Vec::new();
+            for f in crate::topology::brep::p1::faces(made, None)? {
+                if is_underside(k, made, f, plane, tol)? {
+                    on.push(f);
+                }
+            }
+            match on.split_first() {
+                Some((&one, [])) => return Ok(one),
+                Some((first, rest)) if on.len() != undersides => {
+                    undersides = on.len();
+                    remove_patch_rims(k, made, rest, std::slice::from_ref(first))?;
+                    made.refresh_cached_topology();
+                }
+                _ => {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a feature standing on a blend on a moved face came off without one underside on the face's plane",
+                        None,
+                    ));
+                }
+            }
+        }
     }
 }
 

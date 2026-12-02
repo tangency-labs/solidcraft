@@ -138,6 +138,11 @@ pub enum EngineError {
     Disabled(String, String),
     #[error("invalid parameters for `{cmd}`: {msg}")]
     BadParams { cmd: String, msg: String },
+    /// Saving this design would overwrite another program's changes.
+    #[error(
+        "{0}: the file was changed by another program or computer since it was opened or last saved; save to another file with file.save_as, or pass `overwrite: true` to replace it"
+    )]
+    FileChangedOnDisk(String),
     /// A component link would depend on itself, directly or through other files.
     #[error("component link cycle (a design can't be linked into itself): {}", .paths.join(" → "))]
     LinkCycle { paths: Vec<String> },
@@ -994,8 +999,7 @@ pub struct Session {
     /// `Session::new` (so for each New, Open and Recover), the same for the life of the document.
     /// Not saved.
     pub uid: u64,
-    /// `path`'s size and modification time when it was opened or last saved: a Save to it
-    /// finding them changed would replace another program's or computer's work (#5467).
+    /// The file as it was opened or last saved, for detecting another writer's changes.
     pub disk: Option<solidcraft_io::design_lock::FileStamp>,
     /// Opened read-only (`doc.open {read_only}`, the "open elsewhere" notice): saving to its own
     /// file is refused; Save As to another file is how its changes are kept.
@@ -5348,6 +5352,8 @@ mod exact_tool_tests;
 mod extent_tests;
 #[cfg(test)]
 mod face_name_tests;
+#[cfg(test)]
+mod format_test_util;
 #[cfg(test)]
 mod hole_face_tests;
 #[cfg(test)]

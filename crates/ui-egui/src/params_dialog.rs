@@ -1429,6 +1429,11 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     let mut left = false;
     let mut discard = false;
     let mut comment_rect = egui::Rect::NOTHING;
+    let mut unit_picker = None;
+    let pick_unit = |ui: &mut egui::Ui, selected: &mut usize| {
+        let units: Vec<_> = UNITS.iter().map(|u| unit_label(u)).collect();
+        ui_kit::dropdown(ui, "pnew_unit", selected, &units)
+    };
     let reveal = d.focus_new;
     let order = redesign::column_order(d);
     let response = table.row(ui, "new", false, |row| {
@@ -1444,11 +1449,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                     left |= response.lost_focus();
                 }
                 UNIT => {
-                    let units: Vec<_> = UNITS.iter().map(|u| unit_label(u)).collect();
-                    let response = ui_kit::dropdown(ui, "pnew_unit", &mut d.new_unit, &units);
-                    row_ids.push(response.id);
-                    left |= response.lost_focus();
-                    crate::scenario::publish_handle("param:new:unit", response.rect.center());
+                    unit_picker = Some(pick_unit(ui, &mut d.new_unit));
                 }
                 EXPRESSION | VALUE => {
                     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
@@ -1485,14 +1486,20 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
             });
         }
     });
-    crate::scenario::publish_rect("dialog:table:user:new", response.rect);
+    // The narrow table has no Unit column. Keep the same picker just below the draft.
+    let unit_picker = unit_picker.unwrap_or_else(|| ui_kit::row(ui, "Unit", |ui| pick_unit(ui, &mut d.new_unit)));
+    row_ids.push(unit_picker.id);
+    left |= unit_picker.lost_focus();
+    crate::scenario::publish_handle("param:new:unit", unit_picker.rect.center());
+    let draft_rect = response.rect.union(unit_picker.rect);
+    crate::scenario::publish_rect("dialog:table:user:new", draft_rect);
     for label in ["", "Name", "Unit", "Expression", "Value", "Comment", "Actions"] {
         if let Some(rect) = crate::scenario::rect_of(&format!("dialog:table:parameters:new:cell:{label}")) {
             crate::scenario::publish_rect(&format!("dialog:table:user:new:cell:{label}"), rect);
         }
     }
     if reveal {
-        table.reveal_row(response.rect);
+        table.reveal_row(draft_rect);
     }
     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
     let blank = d.new_expr.trim().is_empty();
@@ -1500,7 +1507,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     let valid = !d.new_name.trim().is_empty() && live.is_ok();
     crate::scenario::publish_count("param:new:valid", f64::from(valid));
     let clicked = ui.input(|i| i.pointer.any_click().then(|| i.pointer.interact_pos()).flatten());
-    let inside_row = |p| response.rect.contains(p) || comment_rect.contains(p);
+    let inside_row = |p| draft_rect.contains(p) || comment_rect.contains(p);
     let clicked_outside = !menu_was_open && clicked.is_some_and(|p| !inside_row(p));
     // Losing a cell's focus is not leaving the draft: a click or Tab into another cell
     // must keep its values and geometry (#4461). The unit menu and comment overlay belong to the draft too.
