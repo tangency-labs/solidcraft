@@ -4,7 +4,8 @@
 pub use crate::mesh_reconstruction::{FACE_ORDER_VERSION, ReconstructionKind};
 use crate::mesh_reconstruction::{MAX_TRIANGLES, reconstruct};
 use solidcore_convert::vec3;
-use solidcore_record::{Vec3, brep::Brep};
+use cad_values::Vec3;
+use solidcore_record::brep::Brep;
 
 use solidcore::SolidError;
 use solidcore_ops::body::Body;

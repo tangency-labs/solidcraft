@@ -89,6 +89,28 @@ pub struct CellGridSpec {
     pub corner_radius: f64,
 }
 
+impl Default for CellGridSpec {
+    /// The grid a new cell grid starts from.
+    fn default() -> Self {
+        CellGridSpec {
+            shape: CellShape::Hexagon,
+            sides: 8,
+            dot_grid: DotGrid::Hexagonal,
+            size: 5.0,
+            web: 1.2,
+            angle: 0.0,
+            anchor: Vec2::ZERO,
+            clip: Clip::Snap,
+            keepout_clip: None,
+            snap_inset: 0,
+            seed: 0,
+            irregularity: 0.7,
+            corner_radius: 0.0,
+            margin: 0.0,
+        }
+    }
+}
+
 /// The irregularity of a voronoi grid whose record leaves it out.
 fn default_irregularity() -> f64 {
     0.7

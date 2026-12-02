@@ -21,7 +21,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore::kernel::Kernel;
-use solidcore::math::{Vec2, Vec3, det};
+use solidcore::math::{Vec2, Vec3};
 use solidcore::prism::profile::{Loop2, Region2, Seg2};
 use solidcore::{Brep, Result, SolidError};
 
@@ -179,7 +179,7 @@ fn candidate(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Br
     let Some(volume) = native::volume(k, &mut body)? else {
         return Ok(None);
     };
-    if !original.is_finite() || original <= 0. || (volume - original).abs() > area * tolerance + epsilon * det::powi(size, 2) {
+    if !original.is_finite() || original <= 0. || (volume - original).abs() > area * tolerance + epsilon * size.powi(2) {
         return Ok(None);
     }
     Ok(Some(body))
@@ -218,7 +218,7 @@ pub(super) fn circle(hole: &Loop2) -> Option<(Vec2, f64)> {
 /// it holds. A turn back on itself (half a turn at a corner) or a second time round is not.
 pub(super) fn convex(outline: &Loop2, straight: f64) -> bool {
     // A segment's direction where it starts and ends, and which way it turns between.
-    let tangent = |angle: f64, sweep: f64| Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum();
+    let tangent = |angle: f64, sweep: f64| Vec2::new(-angle.sin(), angle.cos()) * sweep.signum();
     let mut ends = Vec::new();
     for seg in &outline.segs {
         match *seg {
@@ -236,7 +236,7 @@ pub(super) fn convex(outline: &Loop2, straight: f64) -> bool {
     }
     let mut turns = ends.iter().map(|end| end.2).collect::<Vec<_>>();
     for (before, after) in ends.iter().zip(ends.iter().cycle().skip(1)) {
-        let turn = det::atan2(before.1.cross(after.0), before.1.dot(after.0));
+        let turn = before.1.cross(after.0).atan2(before.1.dot(after.0));
         if turn.abs() >= PI - straight {
             return false;
         }

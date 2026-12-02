@@ -1,43 +1,48 @@
-//! The router's cell grids ([`solidcraft_kernel_api::CellGrid`]).
+//! The cell grid as the rest of SolidCraft calls it: the crate's planner, a refusal as
+//! [`solidcraft_kernel::KernelError::Invalid`] with the planner's words.
 
+use crate::api::CellGridLimits;
 use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
-use solidcore_record::{Loop2, Region2};
-use crate::api::{CellGrid, CellGridLimits};
+use crate::{CellGridError, MAX_SIDES, MAX_SNAP_INSET, MIN_SIZE};
+use cad_values::{Loop2, Region2};
 
-use solidcraft_kernel::Result;
-use solidcraft_kernel::backend::Solidcore;
+use solidcraft_kernel::{KernelError, Result};
 
-/// The ranges a cell grid's spec is taken in: the kernel's. This build holds solidcore only, so
-/// they are solidcore's, known when it is compiled.
-pub const CELL_GRID_LIMITS: CellGridLimits = <Solidcore as CellGrid>::LIMITS;
+/// The ranges a cell grid's spec is taken in.
+pub const CELL_GRID_LIMITS: CellGridLimits = CellGridLimits { min_size: MIN_SIZE, max_sides: MAX_SIDES, max_snap_inset: MAX_SNAP_INSET };
+
+/// The planner's refusal, its words whole.
+fn refused(e: CellGridError) -> KernelError {
+    KernelError::Invalid(e.to_string())
+}
 
 /// The grid a new cell grid starts from.
 pub fn default_cell_grid() -> CellGridSpec {
-    Solidcore.default_cell_grid()
+    CellGridSpec::default()
 }
 
 /// The cells of the grid `spec` over `field` (nested closed loops: a field, a keep-out inside it,
-/// and so on). A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the kernel's words.
+/// and so on). A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the planner's words.
 pub fn plan_cell_grid(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan> {
-    Solidcore.plan_cell_grid(field, spec)
+    crate::plan(field, spec).map_err(refused)
 }
 
 /// The cells of a grid of the sketched cell `cell` over `field`, nested as for [`plan_cell_grid`].
-/// A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the kernel's words.
+/// A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the planner's words.
 pub fn plan_sketch_cell_grid(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan> {
-    Solidcore.plan_sketch_cell_grid(field, cell, spec)
+    crate::plan_sketch(field, cell, spec).map_err(refused)
 }
 
 /// The opening of `cell` as regions. A refusal is [`solidcraft_kernel::KernelError::Invalid`] with the
-/// kernel's words.
+/// planner's words.
 pub fn cell_regions(cell: &GridCell) -> Result<Vec<Region2>> {
-    Solidcore.cell_regions(cell)
+    cell.regions().map_err(refused)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
 
     fn square(side: f64) -> Loop2 {
         let p = |x, y| Vec2::new(x, y);

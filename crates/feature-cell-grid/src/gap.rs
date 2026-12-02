@@ -8,16 +8,15 @@
 //! worked out in closed form, and the least distance between them and the ends is the answer. No
 //! sampling, no flattening.
 
-use solidcore::math::Vec2;
-use solidcore::math::det;
+use cad_values::Vec2;
+use solidcraft_math::prelude::*;
 
 use super::free;
 use super::region::Prim;
-use super::vec::Vec2Ext;
 
 /// The direction of `v` as an angle.
 fn angle_of(v: Vec2) -> f64 {
-    det::atan2(v.y, v.x)
+    v.y.atan2(v.x)
 }
 
 /// The point of `arc` (an arc piece) nearest the line `ab`, where that point is interior to the

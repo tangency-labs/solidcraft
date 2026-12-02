@@ -1,8 +1,8 @@
-//! solidcore's cell grids ([`CellGrid`]): each the solidcore-ops call this crate made before the
-//! interface existed, its refusal's words kept whole.
+//! The cell grid interface ([`CellGrid`]) answered by the crate's own planner, its refusal's words
+//! kept whole.
 
 use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
-use solidcore_record::{Loop2, Region2};
+use cad_values::{Loop2, Region2};
 use crate::ops::cell_grid as ops;
 use crate::api::{CellGrid, CellGridLimits};
 

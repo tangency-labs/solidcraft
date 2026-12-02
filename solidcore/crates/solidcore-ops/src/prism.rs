@@ -755,10 +755,22 @@ pub fn planar_edges(
     })
 }
 
-/// The signed area of `region` (its loops' signed areas summed), with a proved bound on its
-/// rounding ([`kp::Region2::signed_area`]).
+/// The signed area of the closed loop `lp`, positive running counter-clockwise, with a proved
+/// bound on its rounding ([`kp::Loop2::signed_area`]). A loop left open at a join within its
+/// tolerance counts the straight chord across the gap.
 ///
 /// # Errors
+///
+/// The kernel's words for a malformed segment.
+pub fn loop_area(lp: &Loop2) -> std::result::Result<kp::Area, String> {
+    convert::loop2(lp).signed_area().map_err(|e| e.to_string())
+}
+
+/// The signed area of `region`, its loops' summed, with a proved bound on its rounding
+/// ([`kp::Region2::signed_area`]).
+///
+/// # Errors
+///
 /// [`Error::Profile`] for a malformed segment.
 pub fn region_area(region: &Region2) -> Result<kp::Area> {
     convert::region2(region)

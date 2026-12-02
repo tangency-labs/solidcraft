@@ -29,6 +29,30 @@ pub enum LoopPlacement {
     Crossing,
 }
 
+/// A planar loop's signed area with the bound the kernel proves on its rounding
+/// ([`Affine::loop_signed_area`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoopArea {
+    /// The area as computed: positive for a loop running counter-clockwise.
+    pub value: f64,
+    /// The bound on its error.
+    pub bound: f64,
+}
+
+impl LoopArea {
+    /// Its sign where the bound decides it: `Some(true)` positive, `Some(false)` negative.
+    #[must_use]
+    pub fn sign(&self) -> Option<bool> {
+        if self.value > self.bound {
+            Some(true)
+        } else if self.value < -self.bound {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 /// Numbers a placement call refuses, in the kernel's words: a number not finite, an axis of no
 /// length, a map that is not regular.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -191,6 +215,16 @@ pub trait Affine: Backend {
     /// or an arc, an empty loop, a `tol` that is not positive and finite, or a placement the
     /// kernel cannot decide.
     fn loop_placement(&self, a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement>;
+    /// The signed area of the closed loop `lp` with a proved bound on its rounding. A malformed
+    /// segment is refused, in the kernel's words.
+    fn loop_signed_area(&self, lp: &Loop2) -> Result<LoopArea, AffineRefused>;
+    /// Whether the closed loop `lp` of lines and arcs crosses or touches itself anywhere but
+    /// where its neighbouring pieces join, pieces within `tol` counting as meeting. `None` for a
+    /// loop with another kind of segment or a `tol` that is not positive and finite.
+    fn loop_crosses_itself(&self, lp: &Loop2, tol: f64) -> Option<bool>;
+    /// The parameters along the segment from `a` to `b` (0 at `a`, 1 at `b`) of those of
+    /// `points` that lie on it within `tol`, in order along it.
+    fn points_along_segment(&self, a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> Vec<f64>;
     /// How far `region` reaches along the unit `d`: its least and greatest coordinates along
     /// it, each within `eps`. `None` for a `d` that is not of unit length, an `eps` that is
     /// not positive and finite, or a malformed region.

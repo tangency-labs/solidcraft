@@ -3,12 +3,12 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
-use solidcore::math::det;
 use std::f64::consts::{FRAC_PI_3, FRAC_PI_4};
 
 use crate::weld_symbol::*;
-use solidcore::math::{Point2, Vec2};
-use solidcore::prism::profile::Seg2;
+use cad_values::{Seg2, Vec2};
+
+type Point2 = Vec2;
 
 const G: f64 = 4.0;
 
@@ -27,7 +27,7 @@ fn arc(face: Point2, tangent: Vec2, outward: Vec2, contour: WeldContour) -> (Poi
 }
 
 fn point_at(center: Point2, radius: f64, angle: f64) -> Point2 {
-    center + Vec2::new(det::cos(angle), det::sin(angle)) * radius
+    center + Vec2::new(angle.cos(), angle.sin()) * radius
 }
 
 /// A butt face on the x axis facing up, and a fillet face tilted a quarter of a right angle.
@@ -45,11 +45,11 @@ fn faces() -> Vec<(Point2, Vec2, Vec2)> {
 fn flush_mark_is_the_chord_centred_off_the_face() {
     for (face, tangent, outward) in faces() {
         let (a, b) = flush(face, tangent, outward);
-        assert!(((b - a).length() - 1.5 * G).abs() < 1e-12);
+        assert!(((b - a).len2().sqrt() - 1.5 * G).abs() < 1e-12);
         let middle = (a + b) * 0.5;
         let expected = face + outward * (0.5 * G + 1.5 * G - 1.5 * G * 3.0_f64.sqrt() / 2.0);
-        assert!((middle - expected).length() < 1e-12);
-        assert!(((b - a) / (b - a).length() - tangent).length() < 1e-12);
+        assert!((middle - expected).len2().sqrt() < 1e-12);
+        assert!(((b - a) / (b - a).len2().sqrt() - tangent).len2().sqrt() < 1e-12);
     }
 }
 
@@ -61,9 +61,9 @@ fn arcs_end_where_the_flush_line_ends() {
             let (center, radius, start, sweep) = arc(face, tangent, outward, contour);
             let first = point_at(center, radius, start);
             let last = point_at(center, radius, start + sweep);
-            let (near, far) = if (first - a).length() < (first - b).length() { (a, b) } else { (b, a) };
-            assert!((first - near).length() < 1e-9, "{contour:?}");
-            assert!((last - far).length() < 1e-9, "{contour:?}");
+            let (near, far) = if (first - a).len2().sqrt() < (first - b).len2().sqrt() { (a, b) } else { (b, a) };
+            assert!((first - near).len2().sqrt() < 1e-9, "{contour:?}");
+            assert!((last - far).len2().sqrt() < 1e-9, "{contour:?}");
         }
     }
 }
@@ -75,7 +75,7 @@ fn arc_radius_is_one_and_a_half_times_the_size_and_sweep_sixty_degrees() {
             let (center, radius, start, sweep) = arc(face, tangent, outward, contour);
             assert_eq!(radius, 1.5 * G);
             assert!((sweep.abs() - FRAC_PI_3).abs() < 1e-15);
-            let chord = (point_at(center, radius, start + sweep) - point_at(center, radius, start)).length();
+            let chord = (point_at(center, radius, start + sweep) - point_at(center, radius, start)).len2().sqrt();
             assert!((chord - 1.5 * G).abs() < 1e-9, "sixty degrees: the chord equals the radius");
             assert!((chord - radius).abs() < 1e-9);
         }
@@ -93,7 +93,7 @@ fn convex_bulges_outward_and_concave_inward() {
             let bulge = (crown - chord_middle).dot(outward);
             assert!(side * bulge > 0.0, "{contour:?} bulge {bulge}");
             // The sagitta of a sixty-degree arc is r (1 - cos 30 degrees).
-            assert!((bulge.abs() - radius * (1.0 - det::cos(FRAC_PI_3 / 2.0))).abs() < 1e-9);
+            assert!((bulge.abs() - radius * (1.0 - (FRAC_PI_3 / 2.0).cos())).abs() < 1e-9);
         }
     }
 }
@@ -143,7 +143,7 @@ fn v_groove_height_of_an_equilateral_groove() {
     for width in [1e-6, 1.0, 5.0, 123.4] {
         let height = v_groove_height(width).unwrap();
         // Two sides of length `w` and an opening `w` make an equilateral triangle.
-        let side = (height * height + det::powi(width / 2.0, 2)).sqrt();
+        let side = (height * height + (width / 2.0).powi(2)).sqrt();
         assert!((side - width).abs() < 1e-9 * width.max(1.0));
     }
 }

@@ -15,7 +15,6 @@ use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::{brep_volume_default, no_unsure_region};
-use solidcore::math::det;
 use solidcore::math::{Vec2, Vec3};
 use solidcore::primitive::api_trim_ops::create_planar_faces;
 use solidcore::primitive::primitive_creation::Boolean2d;
@@ -118,7 +117,7 @@ fn extrude_one(k: &mut Kernel, frame: &Frame, region: &Region2, height: f64) -> 
             Seg2::Arc { center, radius, start, sweep } => {
                 // The analytic support and its form share the first increasing-angle meridian.
                 let first = start + sweep.min(0.);
-                let radial = x * det::cos(first) + y * det::sin(first);
+                let radial = x * first.cos() + y * first.sin();
                 let mut placement = Axis2Placement::IDENTITY;
                 placement.set_step_canonical(to_world(frame, center, 0.), normal, radial)?;
                 let mut cylinder = Cone::new_cylinder_bounded(

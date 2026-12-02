@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use super::flat::Flat;
 use super::strip::{Crossing, Cut, Run, cut_loop, runs_in, trace};
 use super::{Wrap, arr, fail, meets, refusal};
+use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 use solidcore_record::brep::{Curve, Curve2, Frame, Surface};
-use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
 use solidcraft_kernel::body::Body;
@@ -307,7 +307,7 @@ impl<'a> Chain<'a> {
                     let face = match zone {
                         Zone::Wall => {
                             let (nurbs, domain) = if fitted {
-                                let region = solidcore_record::Region2 {
+                                let region = cad_values::Region2 {
                                     outer: Loop2 { segs: outer.iter().map(|(_, s, _)| *s).collect() },
                                     holes: holes.iter().map(|h| Loop2 { segs: h.iter().map(|(_, s, _)| *s).collect() }).collect(),
                                 };
