@@ -1,8 +1,9 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::FRAC_PI_2;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcore_record::Vec3;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -30,6 +31,23 @@ fn coderabbit_review_saved_x(s: &Session, side: &str) -> Option<solidcraft_doc::
     match if side == "a" { &j.a.snap } else { &j.b.snap } {
         Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } => x.clone(),
         _ => None,
+    }
+}
+
+#[test]
+fn joint_edit_refuses_nested_set_without_changing_the_joint() {
+    for mode in crate::schema::ParamCheck::ALL {
+        let (mut s, p) = coderabbit_review_plane_joint();
+        run(&mut s, "joint.create", p);
+        s.param_check = mode;
+        let before = s.doc.clone();
+        let undo = s.undo.len();
+        let error = s.execute("joint.edit", &json!({"joint":"ReviewJoint", "set":{"offset":25}})).unwrap_err();
+        assert!(error.to_string().contains("`set`"), "{error}");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo.len(), undo);
+        run(&mut s, "joint.edit", json!({"joint":"ReviewJoint", "offset":25}));
+        assert_ne!(s.doc, before);
     }
 }
 

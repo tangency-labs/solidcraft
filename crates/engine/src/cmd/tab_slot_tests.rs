@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -147,6 +148,31 @@ fn a_tab_slot_with_every_pair_skipped_fails_no_plate_joint() {
     assert!(e.contains("no_plate_joint"), "{e}");
     assert_eq!(s.doc.features.len(), n, "a failed tab and slot was added: {e}");
     assert!((volume(&s, "Wall") - wall).abs() < 1e-6 && (volume(&s, "Bottom") - bottom).abs() < 1e-6, "{e}");
+}
+
+#[test]
+fn editing_optional_tab_inputs_keeps_each_parameter_on_its_dimension() {
+    let mut s = fixture_f();
+    run(&mut s, "solid.tab_slot", json!({"tab_plates": ["Wall"], "slot_plates": ["Bottom"], "tip_chamfer": 1, "name": "Joints"}));
+    let names = |s: &Session| s.doc.find_feature("Joints").unwrap().param_names.clone();
+    let original = names(&s);
+    let [clearance, chamfer] = original.as_slice() else { panic!("expected clearance and tip chamfer, got {original:?}") };
+    run(&mut s, "parameters.add", json!({"name": "slot_room", "expression": format!("{clearance} * 2")}));
+
+    run(&mut s, "timeline.edit", json!({"feature": "Joints", "set": {"count": 2}}));
+    let with_count = names(&s);
+    assert_eq!(with_count.get(1..), Some(original.as_slice()));
+    let count = &with_count[0];
+    assert!(!count.is_empty() && !original.contains(count));
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "slot_room"}))["value"], 0.2);
+
+    // Replace Count in the same edit. Its name must not move to the new input either.
+    run(&mut s, "timeline.edit", json!({"feature": "Joints", "set": {"count": null, "thickness_clearance": 0.2}}));
+    let replaced = names(&s);
+    assert_eq!((&replaced[0], &replaced[2]), (clearance, chamfer));
+    assert!(!replaced[1].is_empty() && !with_count.contains(&replaced[1]));
+    run(&mut s, "parameters.change", json!({"name": clearance, "expression": "0.3 mm"}));
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "slot_room"}))["value"], 0.6);
 }
 
 #[test]

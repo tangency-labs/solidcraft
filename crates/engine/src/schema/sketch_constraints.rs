@@ -110,7 +110,7 @@ impl JsonSchema for DimensionId {
 /// The point of `sketch.snap`'s `at`: `[x, y]` or `{x, y}` of numbers (below 1e9), with
 /// `params::req_vec2`'s message.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ClickPoint(pub solidcore_record::Vec2);
+pub struct ClickPoint(pub solidcraft_kernel::api::record::Vec2);
 
 impl<'de> Deserialize<'de> for ClickPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
