@@ -29,7 +29,7 @@ const REMOVE_CONTRACT: TypedContract<ObjectMetadataRemoveParams> = TypedContract
 const FIND_CONTRACT: TypedContract<ObjectMetadataFindParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("object.metadata.get", "Get Object Metadata", crate::checked!("object.metadata.get", get))
+    CommandSpec::new("object.metadata.get", "Get Object Attribute", crate::checked!("object.metadata.get", get))
         .icon("settings")
         .noundo()
         .doc_only()
@@ -39,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "target_type: design|component|occurrence|body|feature|sketch|datum, target?: id|name, key: text, effective?: bool → entry|null",
         ),
-    CommandSpec::new("object.metadata.list", "List Object Metadata", crate::checked!("object.metadata.list", list))
+    CommandSpec::new("object.metadata.list", "List Object Attributes", crate::checked!("object.metadata.list", list))
         .icon("settings")
         .noundo()
         .doc_only()
@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "target_type: design|component|occurrence|body|feature|sketch|datum, target?: id|name, category?: text, effective?: bool → entries, count",
         ),
-    CommandSpec::new("object.metadata.set", "Set Object Metadata", crate::checked!("object.metadata.set", set))
+    CommandSpec::new("object.metadata.set", "Set Object Attribute", crate::checked!("object.metadata.set", set))
         .icon("settings")
         .doc_only()
         .contract(&SET_CONTRACT)
@@ -57,13 +57,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "target_type: design|component|occurrence|body|feature|sketch|datum, target?: id|name, key: text, value, value_type?: string|int|float|bool|timestamp|json, unit?: text, category?: text, read_only?: bool, force?: bool → entry, changed",
         ),
-    CommandSpec::new("object.metadata.remove", "Remove Object Metadata", crate::checked!("object.metadata.remove", remove))
+    CommandSpec::new("object.metadata.remove", "Remove Object Attribute", crate::checked!("object.metadata.remove", remove))
         .icon("delete")
         .doc_only()
         .contract(&REMOVE_CONTRACT)
         .output(output_schema_for::<ObjectMetadataRemoveResult>)
         .params("target_type: design|component|occurrence|body|feature|sketch|datum, target?: id|name, key: text, force?: bool → removed"),
-    CommandSpec::new("object.metadata.find", "Find Objects by Metadata", crate::checked!("object.metadata.find", find))
+    CommandSpec::new("object.metadata.find", "Find Objects by Attributes", crate::checked!("object.metadata.find", find))
         .icon("search")
         .noundo()
         .doc_only()
@@ -553,7 +553,9 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
                     "component" => "component",
                     "occurrence" => "occurrence",
                     "body" => "body",
-                    "feature" | "sketch" | "datum" => "feature",
+                    "feature" => "feature",
+                    "sketch" => "sketch",
+                    "datum" => "datum",
                     other => return Err(bad(cmd, format!("unknown target type `{other}` in `target_types`"))),
                 };
                 set.insert(canon);
@@ -639,13 +641,26 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    if want("feature") {
+    if want("feature") || want("sketch") || want("datum") {
         for feat in &s.doc.features {
             if scope_comp.is_some_and(|sc| sc != feat.component) {
                 continue;
             }
             if feat.metadata.is_empty() {
                 continue;
+            }
+            if let Some(set) = &allowed_types {
+                let is_sketch = matches!(feat.kind, solidcraft_doc::FeatureKind::Sketch { .. });
+                let is_datum = matches!(
+                    feat.kind,
+                    solidcraft_doc::FeatureKind::ConstructionPlane { .. }
+                        | solidcraft_doc::FeatureKind::ConstructionAxis { .. }
+                        | solidcraft_doc::FeatureKind::ConstructionPoint { .. }
+                );
+                let matched = set.contains("feature") || (is_sketch && set.contains("sketch")) || (is_datum && set.contains("datum"));
+                if !matched {
+                    continue;
+                }
             }
             let entries: Vec<_> = feat.metadata.entries().map(|e| (e.clone(), false)).collect();
             push_from(MetadataTarget::Feature(feat.id), feat.name.clone(), entries)?;
