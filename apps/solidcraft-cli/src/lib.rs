@@ -105,7 +105,7 @@ const USAGE_RECIPE: &str = "  solidcraft-cli recipe <recipe.json>\n";
 /// `oracle`'s lines in the usage.
 const USAGE_ORACLE: &str = "  solidcraft-cli oracle <case-dir>... [--json]\n";
 /// `kernel-cases`'s lines in the usage.
-const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [--json] [--dumps=DIR] [--export=DIR] [--validation=each_step|each_feature|off]\n      (the kernel regression rig, tests/kernel-cases, on SMLib; --dumps: each case's\n       failing SMLib calls leave their inputs for replay in DIR/<area>-<case>; --export: each case's\n       kernel operations, input records and expected values for solidcore's rig, in DIR/<area>/<case>.json; --validation: when SMLib's\n       full check runs (diagnostics.validation), default each_feature)\n";
+const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [--json] [--dumps=DIR] [--export=DIR] [--validation=each_step|each_feature|off] [--certify=on|off]\n      (the kernel regression rig, tests/kernel-cases, on SMLib; --dumps: each case's\n       failing SMLib calls leave their inputs for replay in DIR/<area>-<case>; --export: each case's\n       kernel operations, input records and expected values for solidcore's rig, in DIR/<area>/<case>.json; --validation: when SMLib's\n       full check runs (diagnostics.validation), default each_feature;\n       --certify=off: the cases built as designs with Certify Geometry off are, for comparison; default on)\n";
 /// `fuzz`'s lines in the usage.
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
@@ -247,6 +247,19 @@ pub fn install_kernel() -> Option<&'static str> {
     solidcraft_engine::kernel::held_kernel::install(compiled_kernels())
 }
 
+/// After a run with another kernel registered: every fallback to solidcore it made, and the
+/// records of held bodies read, so no operation ran on solidcore unseen.
+fn report_kernel(kernel: &str) {
+    let fallbacks = solidcraft_engine::kernel::held_kernel::fallbacks();
+    let total: u64 = fallbacks.iter().map(|(_, n)| n).sum();
+    solidcraft_engine::note!("kernel {kernel}: {total} fallback(s) to solidcore");
+    for (what, n) in &fallbacks {
+        solidcraft_engine::note!("  {n:>6}  {what}");
+    }
+    let reads = solidcraft_engine::kernel::record_reads();
+    solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
+}
+
 pub fn run() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
@@ -257,7 +270,12 @@ pub fn run() -> ExitCode {
     logger::init(&mut args);
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
-    install_kernel();
+    // Each design's work runs with its own "Certify geometry", as in the app; the kernel rig's
+    // cases always certify unless `--certify=off` asks (`kernel_cases::run`).
+    if args.first().map(String::as_str) != Some("kernel-cases") {
+        solidcraft_engine::kernel::rigor::follow_designs();
+    }
+    let kernel = install_kernel();
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):
     // record from here, and print the table when the command ends.
     let profiling = match args.first().map(String::as_str) {
@@ -321,6 +339,9 @@ pub fn run() -> ExitCode {
                 solidcraft_engine::note!("warning: SOLIDCRAFT_KERNEL_PROFILE {path}: not written: {e}");
             }
         }
+    }
+    if let Some(kernel) = kernel {
+        report_kernel(kernel);
     }
     // The device that drew this run's pictures closes before the process exits: with it open, a
     // driver's exit handler can crash after the work is done (#19431).

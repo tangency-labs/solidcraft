@@ -30,6 +30,7 @@ use solidcore::blend::weld_bead::{
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::blend::{BlendFailure, WeldGap};
+use solidcore::error::FitMeasure;
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -2896,6 +2897,40 @@ fn assert_span_too_short(err: &SolidError, what: &str) {
         format!("{err:?}").contains("a span shorter than its two ends need"),
         "{what}: {err:?}"
     );
+}
+
+/// A sagitta too large on a span with shaped ends names a fit only where the span is long
+/// enough for its ends at that fit (#23931): a taper's zone is the bead's height, which the
+/// sagitta sets. Between the plates (square corner, legs 5: the chord 3.54 from the root, the
+/// convex bound 3.54 tan 67.5 deg = 8.54, so the bead 12.07 high at its fit and two tapers
+/// 24.1 long): on a span 15 long a convex sagitta of 20 is refused for the span's length,
+/// not for a sagitta whose retry the span would refuse; on a span 40 long it is refused for
+/// its sagitta, with the fit, and the retry at the fit builds. The plates do not change.
+#[test]
+fn a_sagitta_fit_is_named_only_where_the_span_holds_its_ends_at_it() {
+    let mut k = kernel();
+    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let before = smb(&k, &b);
+    let edge = pick(&k, &b, at);
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    let ends = [BeadEnd::Taper; 2];
+    let short = BeadSpan::along(&[(0.4, 0.55)]).unwrap();
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 20.0, &[], &short, ends)
+        .err()
+        .unwrap_or_else(|| panic!("a sagitta of 20 was built on a span 15 long"));
+    assert_span_too_short(&err, "a span 15 long, a sagitta of 20");
+    let long = BeadSpan::along(&[(0.3, 0.7)]).unwrap();
+    let err = weld_bead_body(&mut k, &mut b, &[edge], &[size], 20.0, &[], &long, ends)
+        .err()
+        .unwrap_or_else(|| panic!("a sagitta of 20 was built on a span 40 long"));
+    let fit = err
+        .fit()
+        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+        .unwrap_or_else(|| panic!("a span 40 long: {err:?}"));
+    assert!(fit.size < 20.0, "{fit:?}");
+    weld_bead_body(&mut k, &mut b, &[edge], &[size], fit.size, &[], &long, ends)
+        .unwrap_or_else(|e| panic!("the retry at {}: {e:?}", fit.size));
+    assert!(smb(&k, &b) == before, "the plates changed");
 }
 
 /// Shaped ends on any joint, one entry point: round the T-joint, two spans each with a taper

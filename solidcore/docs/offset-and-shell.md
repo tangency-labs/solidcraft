@@ -311,11 +311,22 @@ up to rounding, is decided the same way (#22784). The branch contributes no cavi
 attachment loop are removed, and the walls meeting across it are not refused as meeting. The attachment is an artificial cut, not an exposed face: it
 supplies no additional offset halfspace. Thus a short, wide boss can still contain cavity.
 
+A branch that is not convex qualifies the same way when it is made of columns along one direction
+n: every face of it, and the support, either faces along ±n or runs along n (its normal square to
+n), within the angular tolerance, and it stands on the support's outward side (every vertex on or
+above the support's plane), so it is a protrusion and not a recess, whose faces bound void. A
+stepped pad (two pads side by side, one taller) is such a branch. The line along n through any of
+its points leaves it through a face facing +n and one facing −n, each at the point's distance from
+that face's plane, and the mitred inset lies inside the ball erosion, so a point of the inset lies
+in both those faces' material halfspaces. Every pair of a face facing +n and one facing −n must pass
+the same Farkas test, on the convex hull of the branch's stored vertices; only those pairs are
+taken, since other opposite pairs (a step against a front face) do not bound every column.
+
 This is an empty-cell certificate within the mitred construction, using exact expansion
 inequalities on the cell's vertices, without a distance tolerance or an alternate
-construction. The source body remains intact for the shell difference. Curved or nonconvex
-branches, multiple attachments, cavity-shell branches, and infeasibility without an opposite
-plane pair still require the general arrangement and cavity rule. This event does not complete
+construction. The source body remains intact for the shell difference. Curved branches, nonconvex
+branches that are not columns along one direction, multiple attachments, cavity-shell
+branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
 
 The executive also takes out a face whose offset is empty because its neighbours' offsets
@@ -380,6 +391,23 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   [booleans.md](booleans.md) §6). A boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
+- **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
+  bridged: a cap from the edge to its offset, one wall away, so the wall ends square
+  (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never
+  continued past its tangent line, whether its offset turns away from the open face or curls
+  back through it. A wall that is straight across the edge is: where its offset is a plane,
+  cone or cylinder whose lines across the edge (the plane's trace in the normal section, a
+  ruling) are certified to cross the open face's quadric on that face's side, for every point
+  of the edge and by more than the body's tolerance (`reach/opening.rs`, `opening_crossing`:
+  interval arithmetic over pieces of the edge, never samples), the edge is mated as one whose
+  faces meet at an angle, on the open face's side of the old edge, and the open face keeps the
+  zone up to the crossing (a capsule open at its dome,
+  `a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall`,
+  `solidcore-ops/src/offset/tests.rs`). The open face must hold the strip up to the crossing
+  (`holds`): its other edges stay farther from the tangent edge than the crossing does, an
+  edge that starts on the tangent edge counting as a side of the strip by its other end.
+  A dome cut off or split below the crossing is bridged. The case is decided before any
+  edge is built.
 - **The merge** joins the offset faces into one body. When it leaves two or more finite regions,
   an inset solid offset keeps those `cavity::is_cavity_region` finds cavity: a region with a face
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
@@ -444,6 +472,20 @@ within the body's tolerance, not the offset's approximation tolerance; and where
 crosses the meeting inside the other wall, the cut in that wall runs to a vertex made at the
 joint and on from it. Walls tangent to each other through the vertex (a cylinder touching a block's side along a
 line) keep the one vertex: their offsets meet in one point.
+
+**A wall the moved face passes** (solidcraft#18252). A notch through a side's rim, the side
+drafted: leaning in, the drafted side passes inside the notch's wall near the top (a cone or
+cylinder inside its 8.8 from the axis there), leaning out it passes outside it; the vertex where
+the side, the top and the wall met has no image, and the right body drops the notch's edges on the
+top and cuts the wall back to a curve that closes where the wall touches the drafted side (or
+deletes it, or closes it inside the top). That is a change of topology at a vertex that vanishes,
+not a crossing of the moved face's loops, so `cut_passing_walls` does not reach it, and the local
+operation refuses it before anything changes, naming the moved face and the wall
+(`OffsetFailure::SideMissesFace`): from the edge where two parallel cones or cylinders are proved
+apart near its end (`quadric::apart_near`), and from the corner where the line of a moved plane
+and a kept plane misses a kept cone or cylinder that crossed the old plane there, the moved plane
+proved apart from it near the vertex (`quadric::plane_apart_near`, `reach.rs`
+`corner_passes_wall`). Building these bodies is open.
 
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's
