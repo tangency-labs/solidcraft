@@ -2184,17 +2184,10 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
     };
     let scale = geom.iter().filter_map(&ends).flat_map(|(a, b)| [a.len(), b.len()]).fold(1., f64::max);
     let tol = scale * f64::EPSILON * 512.;
-    // The grid only selects candidates: keep the original distance test, including
-    // endpoints on opposite sides of a cell boundary. Index all curve kinds so an
-    // arc or spline at a station still prevents merging through a branch.
-    let cell = |point: Vec2| ((point.x / tol).floor() as i64, (point.y / tol).floor() as i64);
-    let mut stations: std::collections::HashMap<(i64, i64), Vec<(usize, Vec2)>> = std::collections::HashMap::new();
-    for (index, curve) in geom.iter().enumerate() {
-        if let Some((a, b)) = ends(curve) {
-            stations.entry(cell(a)).or_default().push((index, a));
-            stations.entry(cell(b)).or_default().push((index, b));
-        }
-    }
+    let stations = solidcraft_kernel::endpoint_incidence::EndpointIncidence2::new(
+        geom.iter().enumerate().filter_map(|(index, curve)| ends(curve).map(|(a, b)| (index, [a, b]))),
+        tol,
+    );
     let mut used = vec![false; geom.len()];
     let mut result = Vec::new();
     for (index, curve) in geom.iter().enumerate() {
@@ -2213,25 +2206,7 @@ fn merge_family_lines(geom: Vec<LinkGeom>) -> Result<Vec<LinkGeom>> {
             let mut current = index;
             for _ in 0..geom.len() {
                 let Some(point) = endpoints.get(side).copied() else { break };
-                let (x, y) = cell(point);
-                let mut incidence = Vec::with_capacity(3);
-                'neighbors: for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        let key = (x.saturating_add(dx), y.saturating_add(dy));
-                        if let Some(candidates) = stations.get(&key) {
-                            for &(other, endpoint) in candidates {
-                                if endpoint.dist(point) <= tol && !incidence.contains(&other) {
-                                    incidence.push(other);
-                                    if incidence.len() == 3 {
-                                        break 'neighbors;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                let [one, two] = incidence.as_slice() else { break };
-                let (one, two) = (*one, *two);
+                let Some([one, two]) = stations.degree_two(point) else { break };
                 let other = if one == current {
                     two
                 } else if two == current {

@@ -41,6 +41,7 @@ mod distance;
 pub mod dogbone;
 mod draft_corners;
 pub mod entry_rise;
+pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
 mod face_flux;

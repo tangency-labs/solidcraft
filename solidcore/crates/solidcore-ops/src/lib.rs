@@ -60,6 +60,7 @@ pub mod cylinder_wall;
 pub mod datum;
 pub mod dxf;
 pub mod edge_contacts;
+pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;
 pub mod extend;
