@@ -1,7 +1,7 @@
 {
   "en": {
     "prefs.pen.reports": "What your pen reports",
-    "prefs.pen.reports_hint": "Exactly as the platform reports it. Buttons are bits: 1 tip, 2 barrel (right), 4 middle, 32 eraser.",
+    "prefs.pen.reports_hint": "As the app reads it. Buttons are bits: 1 tip, 2 barrel button, 4 second barrel button, 32 eraser.",
     "prefs.pen.touch": "Touch",
     "prefs.structure.pen": "Pen & Touch",
     "prefs.structure.pen_note": "Pens, styluses and touchscreens.",
@@ -28,7 +28,7 @@
   },
   "ar": {
     "prefs.pen.reports": "ما يبلّغ عنه قلمك",
-    "prefs.pen.reports_hint": "تمامًا كما تبلّغ عنه المنصة. الأزرار بتات: 1 الرأس، 2 زر الجسم (الأيمن)، 4 الأوسط، 32 الممحاة.",
+    "prefs.pen.reports_hint": "كما يقرؤه التطبيق. الأزرار بتات: 1 الرأس، 2 زر الجسم، 4 زر الجسم الثاني، 32 الممحاة.",
     "prefs.pen.touch": "اللمس",
     "prefs.structure.pen": "القلم واللمس",
     "prefs.structure.pen_note": "الأقلام وأقلام الشاشة وشاشات اللمس.",
@@ -55,7 +55,7 @@
   },
   "he": {
     "prefs.pen.reports": "מה העט שלך מדווח",
-    "prefs.pen.reports_hint": "בדיוק כפי שהפלטפורמה מדווחת. לחצנים הם ביטים: 1 חוד, 2 לחצן גוף (ימני), 4 אמצעי, 32 מחק.",
+    "prefs.pen.reports_hint": "כפי שהאפליקציה קוראת זאת. לחצנים הם ביטים: 1 חוד, 2 לחצן גוף, 4 לחצן גוף שני, 32 מחק.",
     "prefs.pen.touch": "מגע",
     "prefs.structure.pen": "עט ומגע",
     "prefs.structure.pen_note": "עטים, סטיילוסים ומסכי מגע.",
@@ -82,7 +82,7 @@
   },
   "ja": {
     "prefs.pen.reports": "ペンが報告する内容",
-    "prefs.pen.reports_hint": "プラットフォームの報告そのままです。ボタンはビットです: 1 先端、2 バレル (右)、4 中央、32 消しゴム。",
+    "prefs.pen.reports_hint": "アプリが読み取ったままです。ボタンはビットです: 1 先端、2 バレルボタン、4 2 つ目のバレルボタン、32 消しゴム。",
     "prefs.pen.touch": "タッチ",
     "prefs.structure.pen": "ペンとタッチ",
     "prefs.structure.pen_note": "ペン、スタイラス、タッチスクリーン。",
@@ -109,7 +109,7 @@
   },
   "vi": {
     "prefs.pen.reports": "Những gì bút của bạn báo cáo",
-    "prefs.pen.reports_hint": "Đúng như nền tảng báo cáo. Các nút là bit: 1 đầu bút, 2 nút thân (phải), 4 giữa, 32 tẩy.",
+    "prefs.pen.reports_hint": "Như ứng dụng đọc được. Các nút là bit: 1 đầu bút, 2 nút thân, 4 nút thân thứ hai, 32 tẩy.",
     "prefs.pen.touch": "Cảm ứng",
     "prefs.structure.pen": "Bút và cảm ứng",
     "prefs.structure.pen_note": "Bút, bút cảm ứng và màn hình cảm ứng.",
@@ -136,7 +136,7 @@
   },
   "zh": {
     "prefs.pen.reports": "你的笔报告的内容",
-    "prefs.pen.reports_hint": "与平台报告的完全一致。按钮是位：1 笔尖，2 笔身按钮（右键），4 中键，32 橡皮擦。",
+    "prefs.pen.reports_hint": "即应用读取到的内容。按钮是位：1 笔尖，2 笔身按钮，4 第二个笔身按钮，32 橡皮擦。",
     "prefs.pen.touch": "触摸",
     "prefs.structure.pen": "触控笔和触摸",
     "prefs.structure.pen_note": "笔、触控笔和触摸屏。",
@@ -163,7 +163,7 @@
   },
   "de": {
     "prefs.pen.reports": "Was Ihr Stift meldet",
-    "prefs.pen.reports_hint": "Genau so, wie die Plattform es meldet. Tasten sind Bits: 1 Spitze, 2 Schafttaste (rechts), 4 Mitte, 32 Radierer.",
+    "prefs.pen.reports_hint": "So, wie die App es liest. Tasten sind Bits: 1 Spitze, 2 Schafttaste, 4 zweite Schafttaste, 32 Radierer.",
     "prefs.pen.touch": "Touch",
     "prefs.structure.pen": "Stift & Touch",
     "prefs.structure.pen_note": "Stifte, Eingabestifte und Touchscreens.",
@@ -190,7 +190,7 @@
   },
   "ko": {
     "prefs.pen.reports": "펜이 보고하는 내용",
-    "prefs.pen.reports_hint": "플랫폼이 보고하는 그대로입니다. 버튼은 비트입니다: 1 펜촉, 2 배럴(오른쪽), 4 가운데, 32 지우개.",
+    "prefs.pen.reports_hint": "앱이 읽은 그대로입니다. 버튼은 비트입니다: 1 펜촉, 2 배럴 버튼, 4 두 번째 배럴 버튼, 32 지우개.",
     "prefs.pen.touch": "터치",
     "prefs.structure.pen": "펜 및 터치",
     "prefs.structure.pen_note": "펜, 스타일러스 및 터치스크린.",
