@@ -1,6 +1,6 @@
 //! `route.check`: what a motion asks of a cable, hose or wire route, on a copy (the design is
-//! not changed). The route is its anchors, points on parts as Motion Trace's; each is sampled
-//! over the motion as a trace is, and the check reads the samples together: the length between
+//! not changed). The route is its anchors, points on parts as Motion Trace's; the motion is
+//! walked once, as a trace walks it, and every anchor is read at each pose: the length between
 //! the anchors at every pose (the cut length a cable must cover, and the swing, which is what
 //! every cycle flexes it by), and the turn at each anchor the route bends through, with the
 //! bend's arc length and reach at the radius the anchor allows (part of #24253).
@@ -18,9 +18,6 @@ pub(crate) const DOC: &str = "anchors: [{occurrence: id|name or occurrence path,
      samples? (2…500, default the study's steps + 1, or 100) → anchors, samples, lengths_mm, length {min_mm, max_mm, swing_mm}, \
      worst {sample, length_mm}, turns [{anchor, max_deg, at_sample, radius_mm?, arc_mm?, bulge_mm?}], stopped_at, stopped_by_loop, \
      stopped_by_contact (the design is not changed)";
-
-/// The motion keys Route Check passes to each anchor's trace, as Motion Trace reads them.
-const MOTION_KEYS: [&str; 6] = ["study", "joint", "from", "to", "index", "samples"];
 
 /// A bend radius, in mm: above 0, finite and smaller than 1e7, or the message. `None` stays
 /// `None`.
@@ -58,36 +55,42 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let default_radius = radius(params.radius, cmd, "`radius`")?;
     let radii = params.anchors.iter().map(|a| radius(a.radius, cmd, "an anchor's `radius`")).collect::<Result<Vec<_>>>()?;
 
-    // Each anchor is sampled over the same motion as a trace is, so the samples align; a motion
-    // that stops short stops every anchor's trace at the same sample.
-    let mut sampled: Vec<Vec<[f64; 3]>> = Vec::with_capacity(params.anchors.len());
-    let mut stopped_at: Option<usize> = None;
-    let mut stopped_by_loop: Option<LoopStop> = None;
-    let mut stopped_by_contact: Option<ContactStop> = None;
+    // Every anchor's point, as Motion Trace reads it; the motion is then walked once, as a trace
+    // walks it, and every anchor read at each pose. One walk, not one per anchor: 64 anchors
+    // over 500 samples solve the joints 500 times, not 32,000, and the samples line up by
+    // construction, stopping together where the motion stops short.
+    let mut anchored = Vec::with_capacity(params.anchors.len());
     for anchor in &params.anchors {
-        let mut call = json!({});
-        for key in MOTION_KEYS {
-            if let Some(v) = p.get(key) {
-                call[key] = v.clone();
-            }
-        }
-        call["occurrence"] = anchor.occurrence.clone().unwrap_or(Value::Null);
-        call["point"] = anchor.point.clone().unwrap_or(Value::Null);
-        let (points, run) = super::sample_trace(s, &call, cmd)?;
-        if stopped_by_loop.is_none() {
-            stopped_by_loop = run.stopped_by_loop;
-        }
-        if stopped_by_contact.is_none() {
-            stopped_by_contact = run.stopped_by_contact;
-        }
-        stopped_at = match (stopped_at, run.stopped_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, b) => b,
-        };
-        sampled.push(points.iter().map(|v| [v.x, v.y, v.z]).collect());
+        let call = json!({
+            "occurrence": anchor.occurrence.clone().unwrap_or(Value::Null),
+            "point": anchor.point.clone().unwrap_or(Value::Null),
+        });
+        anchored.push(super::traced_point(s, &call, cmd)?);
     }
-    let n = sampled.iter().map(Vec::len).min().unwrap_or(0);
+    let mut t = s.scratch();
+    // Checked from where the parts are placed: moves only shown (an exploded view, a move not
+    // captured yet) are not where the joints are solved.
+    t.clear_pending_moves();
+    let (default, given, mut plan) = super::motion_plan(s, p, cmd)?;
+    let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
+    let mut sampled: Vec<Vec<[f64; 3]>> = vec![Vec::new(); anchored.len()];
+    let mut stop = (None, Value::Null, Value::Null);
+    for k in 0..n {
+        let want = plan(&mut t, k, n)?;
+        let (r, _) = super::drive_with_contact(&mut t, &want, &given)?;
+        for (i, (path, local)) in anchored.iter().enumerate() {
+            let at = solidcraft_doc::apply_point(&super::path_world(&t, path, cmd)?, *local);
+            sampled[i].push([at.x, at.y, at.z]);
+        }
+        if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
+            stop = (Some(k), r["stopped_by_loop"].clone(), r["stopped_by_contact"].clone());
+            break;
+        }
+    }
+    let stopped_at = stop.0;
+    let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
+    let stopped_by_contact: Option<ContactStop> = serde_json::from_value(stop.2).map_err(|e| bad(cmd, e.to_string()))?;
+    let n = sampled.first().map_or(0, Vec::len);
     if n == 0 {
         return Err(bad(cmd, "the motion took no samples"));
     }
