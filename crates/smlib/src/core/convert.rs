@@ -2130,6 +2130,25 @@ fn torus_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface, fou
     Torus::from_label_unless_found_stands(k, p, major, minor, nurbs, found).map_err(sc("Torus::from_label_unless_found_stands"))
 }
 
+/// Keep the cylinder's written axis and radius when its NURBS proves both the support and
+/// the parametrisation. Refitting the same circle from its control points can move the axis
+/// by rounding, even when all faces were trimmed from the same exact cylinder.
+fn cylinder_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface) -> Result<Option<Surface>> {
+    let numbers = || -> Result<(Axis2Placement, f64)> {
+        let origin = get3(f.r(FACE_CYLINDER_ORIGIN), j)?;
+        let axis = get3(f.r(FACE_CYLINDER_AXIS), j)?;
+        let x = get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?;
+        let p = Axis2Placement::from_stored(origin, x, axis.cross(x));
+        Ok((p, get(f.r(FACE_CYLINDER_RADIUS), j)?))
+    };
+    let Ok((placement, radius)) = numbers() else { return Ok(None) };
+    match solidcore_ops::face_surface::cylinder_on_written_form(k, placement, radius, nurbs.copy()) {
+        Ok(surface) => Ok(Some(surface)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
@@ -2408,12 +2427,17 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         let mut surface: Surface = if form {
             // an analytic face with its NURBS form: that NURBS as the class the arrays name
             i_sphere += usize::from(ty == SURFACE_SPHERE_I);
+            let j_cyl = i_cyl;
             i_cyl += usize::from(ty == SURFACE_CYLINDER_I);
             i_cone += usize::from(ty == SURFACE_CONE_I);
             let j_torus = i_torus;
             i_torus += usize::from(ty == SURFACE_TORUS_I);
             let nurbs = bspline_surface_3d(f, &mut nurbs_cursor)?;
-            let found = analytic_of_nurbs(k, &nurbs, ty, xsect)?;
+            let written_cylinder = if ty == SURFACE_CYLINDER_I { cylinder_of_arrays(k, f, j_cyl, &nurbs)? } else { None };
+            let found = match written_cylinder {
+                Some(cylinder) => Some(cylinder),
+                None => analytic_of_nurbs(k, &nurbs, ty, xsect)?,
+            };
             // a torus the form does not prove, or that was not found: the arrays' own, where
             // the kernel proves the form on it
             let found = if ty == SURFACE_TORUS_I {
