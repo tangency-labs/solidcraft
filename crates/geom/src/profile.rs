@@ -72,6 +72,12 @@ impl Similarity2 {
     pub fn apply(&self, p: Vec2) -> Vec2 {
         Vec2::new(self.cos * p.x - self.sin * p.y, self.sin * p.x + self.cos * p.y) + self.shift
     }
+
+    /// The point [`Self::apply`] takes to `p`: moved back, turned back and scaled back.
+    pub fn unapply(&self, p: Vec2) -> Vec2 {
+        let q = p - self.shift;
+        Vec2::new(self.cos * q.x + self.sin * q.y, self.cos * q.y - self.sin * q.x) * (1.0 / (self.scale * self.scale))
+    }
 }
 
 /// A Bézier segment over `pts` (2…[`MAX_BEZIER_CTRL`] points): a line, a cubic or a higher-degree
@@ -1060,6 +1066,18 @@ mod tests {
 
     fn solid(l: Loop2) -> Region2 {
         Region2 { outer: l, holes: Vec::new() }
+    }
+
+    /// A similarity undone takes each point back where it came from, turned or not.
+    #[test]
+    fn a_similarity_undone_gives_each_point_back() {
+        for (scale, angle) in [(0.5, 0.0), (2.0, 1.0), (1e-3, -2.5)] {
+            let map = Similarity2::new(scale, angle, Vec2::new(185.0, -143.5)).unwrap();
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(-40.0, 10.0), Vec2::new(1e6, -3.0)] {
+                let back = map.unapply(map.apply(p));
+                assert!((back - p).len() <= 1e-9 * p.len().max(1.0), "{scale} {angle}: {p:?} -> {back:?}");
+            }
+        }
     }
 
     /// #1602: the largest circle inside a region, which bounds how far a taper can go.

@@ -1335,7 +1335,16 @@ pub enum DetailBoundaryParam {
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
     pub parent: ViewIdParam,
-    pub line: CuttingLineParam,
+    /// The cutting line on the parent's plane, in model millimetres from its origin (give this or
+    /// `line_mm`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line: Option<CuttingLineParam>,
+    /// The same line as drawn across the parent on its sheet, its points in paper millimetres (give
+    /// this or `line`).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CuttingLineParam")]
+    pub line_mm: Option<CuttingLineParam>,
     /// Where it sits: a point (when not given, where the projected view looking its way would sit,
     /// lined up with its parent, a gap past the parent's boundary).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

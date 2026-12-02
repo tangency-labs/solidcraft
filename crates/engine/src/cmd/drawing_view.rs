@@ -66,7 +66,7 @@ use solidcraft_doc::drawing_view::{
     ViewConfiguration, ViewDirection, ViewOverrides,
 };
 use solidcraft_doc::ids;
-use solidcraft_geom::Aabb2;
+use solidcraft_geom::{Aabb2, Similarity2};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Sheet};
 use solidcraft_geom::drawing_view::{Invalid, NamedView, PRESETS, ProjectedSide, Scale};
@@ -317,7 +317,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<CreateResult>)
         .params(concat!(
             "parent: a saved view's id; ",
-            "line: {kind: full|half|offset|aligned, points: 2 to 32 [x, y] on the parent's plane in model mm (full 2, half and aligned 3, offset an even number from 4), arrows: left|right, the side of the line walked from its first point that is kept and seen}; ",
+            "line: {kind: full|half|offset|aligned, points: 2 to 32 [x, y] on the parent's plane in model mm (full 2, half and aligned 3, offset an even number from 4), arrows: left|right, the side of the line walked from its first point that is kept and seen}, ",
+            "or line_mm: the same line drawn across the parent on its sheet, its points in paper mm (give one); ",
             "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first) → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
             "its scale and display settings follow its parent. Only full sections are supported so far; ",
             "half, offset, aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
@@ -2029,10 +2030,9 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     let on = crate::drawing_view::on_sheet(s, &record, parent, DETAIL)?;
     let parent_centre = record.view_centre(parent).map_err(|e| bad(DETAIL, e.to_string()))?;
     let frame = crate::drawing_view::view_frame(&resolved, &on.extents.model, parent_centre, DETAIL)?;
-    // A region drawn on the sheet goes onto the parent's plane: views never turn, so it is the map's
-    // scale and offset undone.
+    // A region drawn on the sheet goes onto the parent's plane through its paper map undone.
     let map = frame.paper_map();
-    let to_plane = |p: Vec2| (p - map.apply(Vec2::ZERO)) * (1.0 / map.scale());
+    let to_plane = |p: Vec2| map.unapply(p);
     let boundary = match (request.boundary, request.boundary_mm) {
         (Some(_), Some(_)) => return Err(bad(DETAIL, "give `boundary` or `boundary_mm`, not both")),
         (None, None) => return Err(bad(DETAIL, "`boundary` or `boundary_mm` is needed: the region of the parent it shows")),
@@ -2073,12 +2073,31 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     created(s, DETAIL, id, request.scale.is_none())
 }
 
+/// View `view` of `d`'s map from its plane to its sheet, as `s` measures it.
+fn paper_map_of(s: &mut Session, d: &Drawing, view: u64, cmd: &str) -> Result<Similarity2> {
+    let resolved = d.resolve_view(view).map_err(|e| bad(cmd, e.to_string()))?;
+    let on = crate::drawing_view::on_sheet(s, d, view, cmd)?;
+    let centre = d.view_centre(view).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(crate::drawing_view::view_frame(&resolved, &on.extents.model, centre, cmd)?.paper_map())
+}
+
 fn section(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SectionParams = crate::schema::read(SECTION, p)?;
     let record = s.drawing(SECTION)?.clone();
     let (parent, sheet) = find(&record, request.parent.0, SECTION).map(|v| (v.id, v.sheet))?;
     record.can_project_from(parent).map_err(|e| bad(SECTION, e.to_string()))?;
-    let line = request.line.line().map_err(|e| bad(SECTION, e))?;
+    let line = match (request.line, request.line_mm) {
+        (Some(_), Some(_)) => return Err(bad(SECTION, "give `line` or `line_mm`, not both")),
+        (None, None) => return Err(bad(SECTION, "`line` or `line_mm` is needed: the cutting line across the parent")),
+        (Some(line), None) => line,
+        (None, Some(mut line)) => {
+            // Drawn on the sheet: each point goes onto the parent's plane, as a detail's region does.
+            let map = paper_map_of(s, &record, parent, SECTION)?;
+            line.points.iter_mut().for_each(|point| point.0 = map.unapply(point.0));
+            line
+        }
+    };
+    let line = line.line().map_err(|e| bad(SECTION, e))?;
     let side = line.side(record.projection);
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(SECTION, e.to_string()))?;
     let parent_centre = record.view_centre(parent).map_err(|e| bad(SECTION, e.to_string()))?;
