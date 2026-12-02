@@ -119,6 +119,10 @@ pub fn vertex_at(b: &Body, p: [f64; 3]) -> usize {
 /// # Panics
 ///
 /// When `e` has not two faces, as a test helper does.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test measures the result it checks"
+)]
 pub fn wall_angle(k: &Kernel, b: &Brep, e: EdgeId, p: Vec3) -> f64 {
     use solidcore::math::det;
     use solidcore::nurbs::knots::Side;

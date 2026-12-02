@@ -18,13 +18,13 @@
   {"expect": {"shown_handles": ["loft.connector.0.0", "loft.connector.0.1", "loft.strength.0", "loft.angle.0"]}},
   {"drag": [{"handle": "loft.strength.0"}, {"handle": "loft.angle.0"}], "steps": 8},
   {"frames": 5},
-  {"drag": [{"handle": "loft.angle.0"}, {"handle": "loft.strength.0"}], "steps": 8},
+  {"drag": [{"handle": "loft.angle.0"}, {"world": [0, -13.2, 3.9]}], "steps": 8},
   {"frames": 5},
   {"expect": {"dialog": "(\"0.1\", Some(0.1))"}},
-  {"expect": {"dialog": "(\"-85 deg\", Some(-85.0))"}},
+  {"expect": {"dialog": "(\"-35 deg\", Some(-35.0))"}},
   {"widget": "OK"},
   {"until": {"dialog": null}},
   {"expect": {"errors": 0, "bodies": 1}},
   {"expect": {"query": {"command": "solid.loft.handles", "params": {"feature": "Loft1"}, "path": ["ends", 0, "strength"], "value": 0.1}}},
-  {"expect": {"query": {"command": "solid.loft.handles", "params": {"feature": "Loft1"}, "path": ["ends", 0, "angle"], "value": -85}}}
+  {"expect": {"query": {"command": "solid.loft.handles", "params": {"feature": "Loft1"}, "path": ["ends", 0, "angle"], "value": -35}}}
 ]

@@ -3847,7 +3847,7 @@ fn matched_sections_on_turned_planes_keep_their_starts_through_the_skin() {
 /// `L_s = 0`: no crease. At the square the corner's 90 degrees. Ruled across (degree 1), `L_s`
 /// is 0 on the whole span between the circle and the spline: no crease there at all. Quadratic
 /// across, `L_s` is the square's Lagrange quadratic, about -1/8 half way between the circle and
-/// the spline, and the crease there is about atan(|L_s E| / |S_v|) (some degrees): the profile
+/// the spline, and the crease there is about `atan(|L_s E| / |S_v|)` (some degrees): the profile
 /// is printed, not asserted, as no construction of the global skin removes it.
 #[test]
 fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {

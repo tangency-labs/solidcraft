@@ -687,11 +687,11 @@ pub(crate) fn skin_leaving(
 /// [`SweepFailure::LoftEndFolds`] naming the ends whose leave is not the default where
 /// regularity is not proved; `PortInvariant` for a skin with no NURB; those of the proof.
 pub(crate) fn leave_regular(k: &Kernel, skin: &BSplineSurface, leaves: [Leave; 2]) -> Result<()> {
+    use crate::offset::construction::sheets::{certify_regular, Regularity};
     let nurb = skin.gw_nurb().ok_or(SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "a skin made from its NURB has one",
     })?;
-    use crate::offset::construction::sheets::{certify_regular, Regularity};
     if certify_regular(k, nurb, 0.0, None)? == Regularity::Regular {
         return Ok(());
     }
