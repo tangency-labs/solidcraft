@@ -35,6 +35,8 @@ mod blend_room;
 mod blend_seam_band;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
+#[path = "../centerline.rs"]
+mod centerline;
 #[path = "../check_cost.rs"]
 mod check_cost;
 #[path = "../classify_point_grazing_ray.rs"]

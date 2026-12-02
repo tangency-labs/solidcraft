@@ -22,3 +22,7 @@ solidcore/crates/solidcore/src/kernel/fixes/*.md text eol=lf
 # The kernel is vendored with git subtree, keeping its own history and licence: it must not look
 # like SolidCraft source in GitHub's language statistics.
 solidcore/** linguist-vendored
+# The thread tests check every file of their oracle data byte for byte (length and hash), and the
+# database writes them with CRLF line ends: git stores and checks them out unchanged, on every
+# platform.
+solidcore/crates/solidcore/tests/data/threads/** -text
