@@ -1950,7 +1950,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     continue;
                 }
                 let (gi, gj) = (carrier.get(i).copied().unwrap_or(i), carrier.get(j).copied().unwrap_or(j));
-                let (Some((ci, x)), Some((cj, y)), Some((_, gx)), Some((_, gy))) = (shapes.get(i), shapes.get(j), shapes.get(gi), shapes.get(gj))
+                let (Some((_, x)), Some((_, y)), Some((ci, gx)), Some((cj, gy))) = (shapes.get(i), shapes.get(j), shapes.get(gi), shapes.get(gj))
                 else {
                     continue;
                 };
@@ -1984,14 +1984,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 }
                 // A drawn chord cuts the circle at two points. A second chord can cross it
                 // close to either point and still close a strip with the first chord.
+                // Coincident copies use the same cut kind as their carrier.
                 let circle_chord = pts.len() == 2
-                    && (gi, gj) == (i, j)
                     && analytic(*ci)
                     && analytic(*cj)
-                    && ((x.is_full() && matches!(y, Shape::Line { .. })) || (y.is_full() && matches!(x, Shape::Line { .. })))
+                    && ((gx.is_full() && matches!(gy, Shape::Line { .. })) || (gy.is_full() && matches!(gx, Shape::Line { .. })))
                     && pts.iter().all(|p| {
-                        (x.param_on(*p, tol).is_some() || end_param(x, *p, tol).is_some())
-                            && (y.param_on(*p, tol).is_some() || end_param(y, *p, tol).is_some())
+                        (gx.param_on(*p, tol).is_some() || end_param(gx, *p, tol).is_some())
+                            && (gy.param_on(*p, tol).is_some() || end_param(gy, *p, tol).is_some())
                     });
                 for p in pts {
                     let on_x = x.param_on(p, tol).or_else(|| end_param(x, p, tol));

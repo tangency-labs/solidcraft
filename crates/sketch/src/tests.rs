@@ -967,17 +967,19 @@ fn close_parallel_chords_split_a_circle_into_three_profiles() {
         let across = along.perp();
         let on_circle = (radius * radius - half_width * half_width).sqrt();
         for ends in [[13.0, 13.0], [on_circle, 13.0], [on_circle, on_circle]] {
-            let mut sk = Sketch::new();
-            sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
-            for side in [-half_width, half_width] {
-                let midpoint = across * side;
-                sk.add_line(midpoint - along * ends[0], midpoint + along * ends[1], None, None, None).unwrap();
-            }
-            let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|profile| profile.area).collect();
-            areas.sort_by(f64::total_cmp);
-            assert_eq!(areas.len(), 3, "angle {angle}, ends {ends:?}: {areas:?}");
-            for (actual, expected) in areas.into_iter().zip([strip, cap, cap]) {
-                assert!((actual - expected).abs() < 1e-8, "angle {angle}, ends {ends:?}: {actual} vs {expected}");
+            for duplicate in [false, true] {
+                let mut sk = Sketch::new();
+                sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
+                for side in [-half_width, half_width].into_iter().chain(duplicate.then_some(-half_width)) {
+                    let midpoint = across * side;
+                    sk.add_line(midpoint - along * ends[0], midpoint + along * ends[1], None, None, None).unwrap();
+                }
+                let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|profile| profile.area).collect();
+                areas.sort_by(f64::total_cmp);
+                assert_eq!(areas.len(), 3, "angle {angle}, ends {ends:?}, duplicate {duplicate}: {areas:?}");
+                for (actual, expected) in areas.into_iter().zip([strip, cap, cap]) {
+                    assert!((actual - expected).abs() < 1e-8, "angle {angle}, ends {ends:?}, duplicate {duplicate}: {actual} vs {expected}");
+                }
             }
         }
     }
