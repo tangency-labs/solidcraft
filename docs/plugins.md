@@ -1449,7 +1449,8 @@ workspaces' placements and does not cancel a command already running.
 
 A panel with nothing to show until one of the plugin's commands runs can declare
 `"initially_visible": false`. It then stays out of the dock until the plugin calls
-`show-panel(id, true)`. Without the key a panel is docked as soon as the plugin loads.
+`show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
+keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
