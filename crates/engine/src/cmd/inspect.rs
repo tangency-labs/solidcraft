@@ -12,7 +12,8 @@ use solidcraft_sketch::CurveKind;
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::inspect::{
-    BodiesDetail, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DocumentBodies, GeometryDefect, TimelineDetail, TimelineRow,
+    BodiesDetail, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DocumentBodies, GeometryDefect, TimelineDetail, TimelineFolder,
+    TimelineRow,
 };
 use crate::schema::inspect::{
     BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -812,6 +813,19 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect()
     });
+    let timeline_folders = timeline.as_ref().map(|_| {
+        s.doc
+            .timeline_groups
+            .iter()
+            .map(|folder| TimelineFolder {
+                id: folder.id,
+                name: folder.name.clone(),
+                parent: folder.parent,
+                features: folder.features.clone(),
+                joints: folder.joints.clone(),
+            })
+            .collect()
+    });
     let with_counts = bool_(p, "sketch_counts").unwrap_or(false);
     let bodies = if bodies_detail == BodiesDetail::Left {
         None
@@ -885,6 +899,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             marker,
             params,
             timeline,
+            timeline_folders,
             bodies,
             sketches,
             defects: geometry_defects(s),

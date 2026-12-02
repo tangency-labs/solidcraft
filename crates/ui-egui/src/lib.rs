@@ -87,6 +87,7 @@ pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
 pub mod dialogs_plastic;
@@ -169,6 +170,8 @@ mod length_input;
 pub mod link_folders_prompt;
 mod linked_source;
 pub mod links;
+#[cfg(test)]
+mod loft_centerline_dialog_tests;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
 pub mod log_file;
@@ -1207,6 +1210,11 @@ pub struct SolveApp {
     pub pointers: input_sources::Pointers,
     /// Pen-tip release positions from the platform, for this frame and for a held click.
     pen_release: Option<egui::Pos2>,
+    /// Touchscreen navigation as the last frame left it (`pencil::pen_turns_on_touch`).
+    touch_nav_seen: Option<bool>,
+    /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
+    /// the view during a tool or a dialog too (`navigation::handle`).
+    pub(crate) pen_seen: bool,
     held_pen_release: Option<egui::Pos2>,
     /// A synthetic press is held: its drag never moves the real cursor (`navigation::wrap_cursor`).
     pub(crate) synthetic_press: bool,
@@ -1534,6 +1542,8 @@ impl SolveApp {
             control_click: control_click::ControlClick::default(),
             pointers: input_sources::Pointers::default(),
             pen_release: None,
+            touch_nav_seen: None,
+            pen_seen: false,
             held_pen_release: None,
             synthetic_press: false,
             control_rx: None,
@@ -2004,6 +2014,10 @@ impl SolveApp {
         } else {
             policy::enforce(self);
         }
+        // Loaded settings (another tab's, or an older build's that never saw a pen) are where the
+        // pen's check starts from, not a change the user made here: a choice made in another tab
+        // comes with its own `touchscreen_navigation_set_by_user`. A change after this is the user's.
+        self.touch_nav_seen = Some(self.preferences.touchscreen_navigation);
     }
 
     /// Keep approved plugin grants in the plugins folder's grant store, which the command line and
@@ -2587,6 +2601,20 @@ impl SolveApp {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // The view navigator is the app's too.
             Ok(v) if id == "view.navigator" => view_gizmo::command(self, &v),
+            // The History timeline bar is a panel of the layout: closing it from its host menu
+            // left no way back, so this command opens or closes it (#25216). If the layout refuses
+            // the reopen (e.g. dock full or panel unavailable), propagate the error so the caller
+            // and status bar see the failure instead of reporting success.
+            Ok(v) if id == "view.timeline" => {
+                let visible = v.get("visible").and_then(Value::as_bool).unwrap_or(!timeline::panel_open(self));
+                if visible {
+                    panel_runtime::reopen_history_panel(self).map(|()| v).map_err(solidcraft_engine::panels::commands::error_text)
+                } else {
+                    self.ui.show_timeline = false;
+                    browser::close_shared_panel(self, "history");
+                    Ok(v)
+                }
+            }
             r => r,
         };
         let r = r.and_then(|value| {
@@ -3228,6 +3256,7 @@ impl SolveApp {
                 | "view.ground_shadow"
                 | "view.navigation_bar"
                 | "view.browser"
+                | "view.timeline"
                 | "view.parts_library"
                 | "view.next_tab"
                 | "view.previous_tab"
@@ -5374,6 +5403,9 @@ impl SolveApp {
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
     /// for navigation and tools. The web app calls this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
+        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let taps = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook_with_taps(ctx, raw, taps);
     }
@@ -5381,6 +5413,9 @@ impl SolveApp {
     /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
     /// web app only; then the usual hook. The desktop app calls this before each frame.
     pub fn raw_input_hook_with_pointers(&mut self, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
+        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
+        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
+        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
         let _ = self.pointers.begin_frame(input, &raw.events);
         self.raw_input_hook(raw);
     }
@@ -5838,7 +5873,7 @@ impl SolveApp {
             // Held requests go first, in order, once nothing makes them wait.
             let held = if waits || shot_waits { None } else { self.control_held.pop_front() };
             let Some(mut req) = held.or_else(|| rx.as_ref().and_then(|rx| rx.try_recv().ok())) else { break };
-            if req.refuse_cancelled_chat() {
+            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
             // A Plugins-menu run is for the design its dialog was opened on (`plugin_menu`).
@@ -5915,7 +5950,7 @@ impl SolveApp {
                 break;
             }
             let Some(mut req) = self.chat_jobs.held.pop_front() else { break };
-            if req.refuse_cancelled_chat() {
+            if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
             if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
@@ -5953,7 +5988,7 @@ impl SolveApp {
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
     pub(crate) fn run_control(&mut self, ctx: &egui::Context, req: ControlRequest) {
-        if req.refuse_cancelled_chat() {
+        if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
             return;
         }
         if req.method == control_joint_drive::METHOD {
@@ -6004,11 +6039,21 @@ impl SolveApp {
 
 /// Drop pointer, wheel and gesture events that carry a non-finite number: egui 0.37 asserts on them.
 fn finite_input(raw: &mut egui::RawInput) {
+    // A touch's force is only extra: one that isn't a number goes, and the touch stays. A browser
+    // can report NaN for a touchscreen that measures no force (Chrome on Linux does), and dropping
+    // the whole touch for it left every finger out of the app there.
+    for event in &mut raw.events {
+        if let egui::Event::Touch { force, .. } = event
+            && force.is_some_and(|f| !f.is_finite())
+        {
+            *force = None;
+        }
+    }
     raw.events.retain(|event| match event {
         egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } | egui::Event::MiddleClickPaste { pos, .. } => pos.is_finite(),
         egui::Event::MouseMoved(delta) | egui::Event::MouseWheel { delta, .. } => delta.is_finite(),
         egui::Event::Zoom(amount) | egui::Event::Rotate(amount) => amount.is_finite(),
-        egui::Event::Touch { pos, force, .. } => pos.is_finite() && force.is_none_or(f32::is_finite),
+        egui::Event::Touch { pos, .. } => pos.is_finite(),
         _ => true,
     });
 }

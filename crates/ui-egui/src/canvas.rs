@@ -1311,6 +1311,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         _ => None,
     };
     let mut second = second_before.clone();
+    let one_size = one_size_blend(d);
+    let blend_cap = blend_drag_cap(app, d);
+    // What the arrow last wrote into this window's value: a drag let go past the largest size
+    // that fits, before a preview could name it, ends there once one does (#18722).
+    let left_by_drag = arrow_id.with(("left by drag", d.opened));
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1348,7 +1353,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             ui,
             painter,
             proj,
-            ArrowLine { base, bs, n, l: half + baseline, signed, clear_px: clear, look: look1 },
+            ArrowLine { base, bs, n, l: half + baseline, signed, clear_px: clear, look: look1, max: blend_cap },
             arrow_id,
             half_height,
             &stops,
@@ -1384,6 +1389,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 past_tip = Some((bs, ts));
             }
         }
+    }
+    if one_size {
+        settle_dragged_blend(ui.ctx(), &app.session.doc, left_by_drag, arrow_id, blend_cap, value);
     }
     // Drag ownership also matters within a snap interval, where the text stays identical.
     let dragged1 = two_distances && ui.ctx().is_being_dragged(arrow_id);
@@ -2128,7 +2136,7 @@ fn extent_arrow(
 ) -> Option<Pos2> {
     let l = crate::length_input::eval(doc, value, ValueKind::Length).ok().filter(|v| v.is_finite())?;
     let scale = if ahead > 0.0 { ahead } else { 1.0 };
-    let line = ArrowLine { base, bs, n, l: l * scale, signed: false, clear_px: 0.0, look: ArrowLook::Plain };
+    let line = ArrowLine { base, bs, n, l: l * scale, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
         let original = shown.clone();
@@ -2164,7 +2172,7 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -2180,6 +2188,47 @@ struct ArrowLine {
     signed: bool,
     clear_px: f32,
     look: ArrowLook,
+    /// The most a drag may reach: a blend's largest size that fits ([`blend_drag_cap`]).
+    max: Option<f64>,
+}
+
+/// Whether the window is a Fillet or Chamfer of one size, which its main arrow drags (a variable
+/// or spline fillet has several radii).
+fn one_size_blend(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Fillet { .. }) && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline"))
+}
+
+/// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
+/// that fits, once a preview of the same picks and options was refused with it (#18722). A typed
+/// size is not limited: the window then names the size that fits and offers it.
+fn blend_drag_cap(app: &SolveApp, d: &Dialog) -> Option<f64> {
+    one_size_blend(d).then(|| app.preview.largest_fit()).flatten().and_then(solidcraft_engine::kernel::BlendFit::length_mm)
+}
+
+/// While the arrow `arrow` is dragged, notes the value it writes (under `left`). Afterwards, a
+/// value the drag left past `cap` comes back to `cap`: a fling off the window ends before the
+/// preview can name the largest size that fits, and the drag stops there once it does (#18722).
+/// A value typed since differs from the noted one and is not limited.
+fn settle_dragged_blend(
+    ctx: &egui::Context,
+    doc: &solidcraft_engine::doc::Document,
+    left: egui::Id,
+    arrow: egui::Id,
+    cap: Option<f64>,
+    value: &mut String,
+) {
+    if ctx.is_being_dragged(arrow) {
+        ctx.data_mut(|d| d.insert_temp(left, value.clone()));
+        return;
+    }
+    let Some(cap) = cap.filter(|c| c.is_finite() && *c > 0.0) else { return };
+    if ctx.data(|d| d.get_temp::<String>(left)).as_deref() != Some(value.as_str()) {
+        return;
+    }
+    if crate::length_input::eval(doc, value, ValueKind::Length).is_ok_and(|v| v > cap) {
+        *value = format_len(doc, cap);
+        ctx.data_mut(|d| d.insert_temp(left, value.clone()));
+    }
 }
 
 /// [`drag_arrow`] that also stops at `stops` (#2398): a drag whose tip comes near a stop's
@@ -2199,7 +2248,7 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, look, max } = line;
     let mut stopped = None;
     let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
     let tip = |length: f64| {
@@ -2251,8 +2300,14 @@ fn drag_arrow_to(
         if !signed {
             v = v.max(if free { 1e-3 } else { step });
         }
+        // A blend's size stops at the largest that fits, exactly: a pointer far past it (off the
+        // window) would otherwise ask for a radius of metres (#18722).
+        let capped = max.filter(|m| m.is_finite() && *m > 0.0 && v > *m);
+        if let Some(m) = capped {
+            v = m;
+        }
         // A stop on a face keeps its exact depth, not a rounded one.
-        *value = if free || stopped.is_some() { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
+        *value = if free || stopped.is_some() || capped.is_some() { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
         ts = tip(v)?;
     }
     // Paint the value just read from this frame's pointer, including the value box anchor.

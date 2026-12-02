@@ -22,7 +22,7 @@
 //! | `ignored`, `ignore_status` (crate) | a call whose `SmStatus` upstream ignores    |
 //! | `native_failure` (crate)  | a call whose failing `SmStatus` upstream handles (internal errors propagate) |
 //! | `?` operator                | `SER(...)` / `NER(...)` (return on error)        |
-//! | [`SolidError::Failed`], [`Failure`], [`Reason`] | none: a failure in solidcore's own terms (#2615) |
+//! | [`SolidError::Failed`], [`SolidError::new`], [`Failure`], [`Reason`] | none: a failure in solidcore's own terms (#2615) |
 //! | [`ErrorKind`], [`SolidError::kind`] | none: solidcore's stable error codes (#2615) |
 //! | [`offset::OffsetFailure`]   | none: the offset subsystem's refusals (#2615)    |
 //! | [`boolean::BooleanFailure`] | none: the Boolean operation's failures           |
@@ -30,6 +30,7 @@
 //! | [`defeature::DefeatureFailure`] | none: why a defeature keeps a feature (#3218) |
 //! | [`sweep::SweepFailure`]     | none: why a sweep or loft refuses, and the sweep routines' failures |
 //! | [`teeth::TeethFailure`], [`teeth::Why`], [`teeth::PlanRefusal`], [`teeth::ProfileWhy`], [`teeth::SplineQuantity`], [`teeth::RequiredUnit`] | none: why numbers give no teeth, and the shaft-spline planner's refusals with the number each is about |
+//! | [`threads::ThreadFailure`]  | none: why numbers give no screw thread (`crate::threads`) |
 //! | [`curve::CurveFailure`]     | none: why a curve query refuses, and the curve routines' failures |
 //! | [`datum::DatumFailure`]     | none: why a datum construction (a plane, line or point) refuses |
 //! | [`query::QueryFailure`]     | none: the query routines' failures               |
@@ -116,6 +117,7 @@ mod stage_sites;
 pub mod surface;
 pub mod sweep;
 pub mod teeth;
+pub mod threads;
 pub mod topology;
 
 use crate::math::Point3;
@@ -1002,10 +1004,11 @@ impl Failure {
         self
     }
 
-    /// The failure's stable [`ErrorKind`]: its class.
+    /// The failure's stable [`ErrorKind`]: its class, a function of the cause alone. The
+    /// status it is recorded with ([`SolidError::sm_status`]) does not change it.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
-        self.reason.kind_given(self.status)
+        self.reason.kind()
     }
 
     /// The entity a site not yet moved onto [`Failure::site`] names (see
@@ -1121,6 +1124,8 @@ pub enum Reason {
     Fill(fill::FillFailure),
     /// A tooth outline, fit or shaft-spline plan refused (`crate::teeth`).
     Teeth(teeth::TeethFailure),
+    /// A screw thread, its size, class or tap drill refused (`crate::threads`).
+    Threads(threads::ThreadFailure),
     /// A blend certificate's feet box runs past a support's net in a direction the
     /// support's kind does not continue (not upstream, tangency-labs/solidcraft#14284):
     /// support `support` (0 or 1) over the leader's piece `s`, the box `uv` against the net's
@@ -1170,6 +1175,7 @@ impl Reason {
             | Self::Topology(_)
             | Self::Surface(_)
             | Self::Teeth(_)
+            | Self::Threads(_)
             | Self::FootPastDomainEnd { .. }
             | Self::EdgeOffItsFaces { .. } => None,
             Self::Blend(b) => b.entity(),
@@ -1203,14 +1209,18 @@ impl Reason {
             Self::Blend(b) => b.comparison_status(),
             Self::Fill(w) => w.comparison_status(),
             Self::Teeth(t) => t.comparison_status(),
+            Self::Threads(t) => t.comparison_status(),
         }
     }
 
-    /// The reason's stable [`ErrorKind`]; `status` (the failure's comparison status)
-    /// gives the kind of a [`Reason::Failed`].
-    pub(crate) fn kind_given(&self, status: i32) -> ErrorKind {
+    /// The reason's stable [`ErrorKind`]: [`Failure::kind`] of every failure with this
+    /// cause, whatever status it is recorded with. A [`Reason::Failed`] is
+    /// [`ErrorKind::Failed`], the kind of the `SM_ERR` its one library constructor
+    /// (`SolidError::failed_after`) records.
+    #[must_use]
+    pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Failed(_) => ErrorKind::of_status(status),
+            Self::Failed(_) => ErrorKind::Failed,
             Self::FootPastDomainEnd { .. } => ErrorKind::OutsideDomain,
             Self::EdgeOffItsFaces { .. } => ErrorKind::NotWithinTolerance,
             Self::Offset(o) => o.kind(),
@@ -1231,6 +1241,7 @@ impl Reason {
             Self::Blend(b) => b.class(),
             Self::Fill(w) => w.kind(),
             Self::Teeth(t) => t.kind(),
+            Self::Threads(t) => t.kind(),
         }
     }
 }
@@ -1265,6 +1276,7 @@ impl core::fmt::Display for Reason {
             Self::Blend(b) => b.fmt(f),
             Self::Fill(w) => w.fmt(f),
             Self::Teeth(t) => t.fmt(f),
+            Self::Threads(t) => t.fmt(f),
             Self::FootPastDomainEnd {
                 support,
                 s,
@@ -1384,6 +1396,12 @@ impl From<blend::BlendFailure> for Reason {
 impl From<teeth::TeethFailure> for Reason {
     fn from(t: teeth::TeethFailure) -> Self {
         Self::Teeth(t)
+    }
+}
+
+impl From<threads::ThreadFailure> for Reason {
+    fn from(t: threads::ThreadFailure) -> Self {
+        Self::Threads(t)
     }
 }
 
@@ -1777,6 +1795,15 @@ fn fmt_size(size: Option<f64>) -> String {
 }
 
 impl SolidError {
+    /// [`SolidError::Failed`] of `operation` for `reason`: the reason's entity and status, an
+    /// empty site, no fit and no cause, built at the caller ([`Failure::origin`]). Shorthand
+    /// for [`Failure::new`] followed by [`Failure::into_error`].
+    #[must_use]
+    #[track_caller]
+    pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
+        Failure::new(operation, reason).into_error()
+    }
+
     /// [`SolidError::Upstream`] with code [`SM_ERR`] and no entity (upstream
     /// `return SE(SM_ERR)`).
     #[must_use]
@@ -1998,15 +2025,18 @@ impl SolidError {
                 ErrorKind::Unsupported
             }
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
-            Self::Upstream { code, .. } => ErrorKind::of_status(*code),
+            // an error that carries only a status, and a blend refusal, whose status varies
+            // with the site for one refusal (#21871)
+            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => {
+                ErrorKind::of_status(*code)
+            }
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
             Self::OutOfFuel { .. } => ErrorKind::OutOfFuel,
             Self::FilletRefused { .. } => ErrorKind::FilletTooLarge,
-            Self::BlendRefused { code, .. } | Self::RoundRefused { code, .. } => {
-                ErrorKind::of_status(*code)
-            }
+            // built only by `round_room::refused`, with `SM_ERR`
+            Self::RoundRefused { .. } => ErrorKind::Failed,
             Self::Failed(f) => f.kind(),
             Self::Unported { .. } => ErrorKind::Unported,
         }
@@ -2181,7 +2211,7 @@ impl SolidError {
 
     /// [`SolidError::Failed`] for an entity a stage needs that is not there, as the phrase
     /// says, with status [`SM_ERR_NULL_POINTER`] (upstream `NER(ptr)` on a `NULL`
-    /// pointer); its kind is [`ErrorKind::Missing`].
+    /// pointer); its kind is [`ErrorKind::Failed`], as every [`Reason::Failed`]'s.
     ///
     /// No library site builds it any more (the last ones went in #19856); the tests
     /// keep it to check the phrase causes still on the wire.
@@ -2327,6 +2357,45 @@ mod tests {
         assert_eq!(e.is_status_answer(), twin.is_status_answer(), "{e:?}");
         assert!(!e.is_port_failure(), "{e:?}");
         assert_eq!(e.to_string(), text);
+    }
+
+    /// Each `(cause, kind)`: the cause's error is of class `kind` whatever status it is
+    /// recorded with, so its class is a function of the typed cause alone (#21871), and the
+    /// status it is recorded with is kept for the goldens. `kind` is also the kind of the
+    /// status the cause's sites record (`ErrorKind::of_status` of its comparison status),
+    /// the kind it had while the kind was read from the status, so no listed cause changes
+    /// kind (#25045).
+    pub(in crate::error) fn assert_kind_of_cause<R>(cases: &[(R, ErrorKind)])
+    where
+        R: Into<Reason> + Clone + core::fmt::Debug,
+    {
+        for (cause, kind) in cases {
+            let reason: Reason = cause.clone().into();
+            assert_eq!(
+                ErrorKind::of_status(reason.comparison_status()),
+                *kind,
+                "{cause:?}: the kind of the status its sites record"
+            );
+            for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
+                let e = Failure::new("op", cause.clone())
+                    .with_status(status)
+                    .into_error();
+                assert_eq!(e.kind(), *kind, "{cause:?} recorded with {status}");
+                assert_eq!(e.sm_status(), Some(status), "{cause:?}");
+            }
+        }
+    }
+
+    /// A stage failure described by a phrase ([`Reason::Failed`]) is of kind `Failed`
+    /// whatever status it is recorded with, as every other cause: a failure's kind is a
+    /// function of its cause alone. Its one library constructor,
+    /// [`SolidError::failed_after`], records `SM_ERR`, whose kind is `Failed`.
+    #[test]
+    fn a_stage_failure_has_its_kind_whatever_its_status() {
+        assert_kind_of_cause(&[(Reason::Failed("a stage failed"), ErrorKind::Failed)]);
+        let after = SolidError::failed_after("op", "a stage failed", SolidError::sm_err("in"));
+        assert_eq!(after.kind(), ErrorKind::Failed);
+        assert_eq!(after.sm_status(), Some(SM_ERR));
     }
 
     #[test]
@@ -2535,7 +2604,8 @@ mod tests {
         at.status = SM_ERR_NOT_CONVERGING;
         let at = at.into_error();
         assert_eq!(at.to_string(), "op: the section has no points (edge 12)");
-        assert_eq!(at.kind(), ErrorKind::NotConverged);
+        // the kind is the cause's, whatever status the failure is recorded with
+        assert_eq!(at.kind(), ErrorKind::Failed);
         assert_eq!(at.sm_status(), Some(SM_ERR_NOT_CONVERGING));
         assert_eq!(at.entity(), Some(EntityRef::Edge(EdgeId::from_index(12))));
     }
@@ -2738,7 +2808,7 @@ mod tests {
             (
                 SolidError::entity_missing("boolean::merge::p1", "the shell lies in no region"),
                 "boolean::merge::p1: the shell lies in no region",
-                ErrorKind::Missing,
+                ErrorKind::Failed,
                 SM_ERR_NULL_POINTER,
             ),
         ];
@@ -3565,6 +3635,32 @@ mod tests {
             "mass/integrator.rs",
         ] {
             assert!(!library(rel).contains("nl_ser("), "nl_ser in {rel}");
+        }
+    }
+
+    /// A round's refusal is of class `Failed` whatever status it carries (it is built with
+    /// `SM_ERR` only), and the status is kept; a blend refusal still takes its status's
+    /// class, which varies with the site for one refusal (#21871).
+    #[test]
+    fn a_round_refusal_has_its_class_whatever_its_status() {
+        use crate::blend::round_room::RoundRefusal;
+
+        let refusal = RoundRefusal::LawRadiusUnusable {
+            at: 2.0,
+            radius: f64::INFINITY,
+        };
+        assert_eq!(
+            crate::blend::round_room::refused("op", refusal.clone()).kind(),
+            ErrorKind::Failed
+        );
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
+            let e = SolidError::RoundRefused {
+                operation: "op",
+                code,
+                refusal: refusal.clone(),
+            };
+            assert_eq!(e.kind(), ErrorKind::Failed, "{code}");
+            assert_eq!(e.sm_status(), Some(code));
         }
     }
 
