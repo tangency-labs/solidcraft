@@ -35,7 +35,7 @@
 //! leaves the view as it is, and it draws what is left ([`crate::drawing_view::measured`]).
 //!
 //! The view's settings are `doc::drawing_view::ViewSettings`; its basis, scale and map onto
-//! paper are `geom::drawing_view`'s. Without a scale it takes the largest ISO 5455 scale at
+//! paper are `geom::drawing_view`'s. Without a scale it takes the largest preset scale at
 //! which the view, centred where it goes, lies inside the sheet's drawing border.
 
 use std::collections::BTreeSet;
@@ -142,7 +142,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
     .output(output_schema_for::<SnapshotResult>)
     .params(concat!(
         "view?: front (default), back, top, bottom, left, right, iso (= iso_front_right), iso_front_left, iso_back_right, iso_back_left, or {direction, up, origin?}; ",
-        "scale?: \"paper:model\" such as \"1:2\" (default: the largest ISO 5455 scale at which it keeps the room two rows of dimensions take to the sheet's drawing border); ",
+        "scale?: \"paper:model\" such as \"1:2\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border); ",
         "position_mm?: [x, y] for the view's centre on the sheet (default the sheet's centre); ",
         "sheet?: {size: {standard: a3} or {custom: {sides_mm: [w, h]}}, orientation?: landscape|portrait, dpi?: 25..2400} (default A3 landscape, 300 dpi); ",
         "visual_style?, reference_style?: visible (default), visible_hidden or shaded (drawn as a picture, without its own lines, and not with scene; shaded_visible and shaded_visible_hidden aren't supported yet); ",
@@ -227,7 +227,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "view?: as drawing.view.snapshot's (front by default); ",
-            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
+            "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre); ",
             "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]] (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, configuration?: \"active\" (default) or a row of the design's configuration table by its name or id: settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
@@ -284,7 +284,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "body?: a sheet-metal body's name (default the last one made); ",
-            "scale?: \"paper:model\" (default: the largest ISO 5455 preset at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block; saved either way); ",
+            "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block; saved either way); ",
             "position_mm?: [x, y] for its centre (default the sheet's centre); ",
             "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines and cut-outs as visible lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
             "no model is evaluated.",
@@ -328,7 +328,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .params(concat!(
             "sheet: id or name; ",
             "view?: the main view's direction, as drawing.view.base takes it (front by default); ",
-            "scale?: \"paper:model\" for all of them (default: the largest ISO 5455 preset at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
+            "scale?: \"paper:model\" for all of them (default: the largest preset scale at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
             "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room two rows of dimensions take, else one row's, else 20 mm between the views and none to the border, as before views kept that room); views keep twice it between them, and spare room is shared out evenly; ",
             "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric base view in the corner between them, laid out together. One undo step; ",
             "no model is evaluated.",
