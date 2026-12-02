@@ -1646,8 +1646,9 @@ fn interior_line_points<B: QueryBrep>(
             };
 
             // classify the target UVLine (status ignored upstream; passed on as the fork,
-            // tangency-labs/smlib 6997962)
-            B::classify_uv_line(
+            // tangency-labs/smlib 6997962, except for a line whose image is one point, such
+            // as a sphere's pole row: dropping the face's vertices on it fails (#19189))
+            if let Err(e) = B::classify_uv_line(
                 k,
                 f,
                 &mut uv_objects,
@@ -1655,7 +1656,14 @@ fn interior_line_points<B: QueryBrep>(
                 end,
                 src_zone_tol_3d,
                 &mut classification,
-            )?;
+            ) {
+                if e.is_unported_or_cancelled()
+                    || !uv_line_collapses(k, uv_objects.brep(), f, start, end, src_zone_tol_3d)
+                {
+                    return Err(e);
+                }
+                continue;
+            }
 
             // when intervals were found in the face
             for ivl in classification.intervals() {
@@ -1699,6 +1707,37 @@ fn interior_line_points<B: QueryBrep>(
 
     // arrive here when no curve classify to face: none
     Ok(points)
+}
+
+/// Whether the UV line from `start` to `end` maps to one point of face `f`'s surface
+/// within `tol`, at least `base_is_degenerate_point`'s rounding floor; `false` when the
+/// surface or an evaluation is missing.
+fn uv_line_collapses(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    start: Point2,
+    end: Point2,
+    tol: f64,
+) -> bool {
+    use crate::geom::tol::ScaledZero;
+    let Some(surf) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    let Ok(p0) = surf.evaluate_point(k, start) else {
+        return false;
+    };
+    let tol = tol
+        .max(1000.0 * EFF_ZERO)
+        .max(p0.max_dimension().scaled_zero());
+    [1.0 / 3.0, 2.0 / 3.0, 1.0].into_iter().all(|t| {
+        let uv = Point2::new(
+            start.x + t * (end.x - start.x),
+            start.y + t * (end.y - start.y),
+        );
+        surf.evaluate_point(k, uv)
+            .is_ok_and(|p| p.distance(p0) <= tol)
+    })
 }
 
 /// The result of [`points_in_face`].
