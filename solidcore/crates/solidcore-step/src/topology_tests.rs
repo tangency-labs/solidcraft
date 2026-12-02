@@ -1027,74 +1027,132 @@ fn a_band_whose_vertices_line_up_across_a_hole_gets_its_seam_clear_of_it() {
 }
 
 /// A cylinder's wall, radius 5 from z = 0 to 10, between its two rims (each one circle with its
-/// vertex at angle 0) with two windows through it (#25089): one from −100° to 100° at z 2 to 4,
-/// one from 80° to 280° at z 6 to 8, each bounded by two arcs and two rulings. The windows overlap
-/// in angle, so no ruling from rim to rim misses both, and the face was refused ("a band whose
-/// other loops leave its seam no angle"). Its seam runs along one ruling through a window: from
-/// the foot up to the window, on from the window's top to the rim. That splits the foot, the top
-/// and the window's two arcs, each in two, and adds two seam edges, so 2 + 2 + 6 + 4 + 2 edges and
-/// 2 + 2 + 8 + 2 vertices; the foot, the crossed window and the top are one loop, the other
-/// window its own. (A ruling where the windows overlap would cross both: the widest ranges between
-/// their pieces' ends are each within one window.)
-#[test]
-fn a_band_whose_windows_together_cover_every_angle_gets_its_seam_through_one() {
+/// vertex at angle 0), with windows through it, read as a sheet. Each window is its corners
+/// (angle in degrees, height) clockwise seen from outside, its angles unwrapped so that an arc runs
+/// from the lower angle to the higher; corners at one angle are joined by a ruling, at one height
+/// by an arc about the axis.
+fn wall_with_windows(windows: &[&[(f64, f64)]]) -> Solid {
     let (radius, deg) = (5.0, PI / 180.0);
-    let at = |angle: f64, z: f64| [radius * det::cos(angle), radius * det::sin(angle), z];
+    let at = |angle: f64, z: f64| [radius * det::cos(angle * deg), radius * det::sin(angle * deg), z];
     let ring = |w: &mut W, z: f64| {
         let v = w.vertex(at(0.0, z));
         let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
         w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
     };
-    // A window from angle `west` east to `east`, between heights `south` and `north`; its loop
-    // clockwise seen from outside: up its west side, east along its top, down, back west.
-    let window = |w: &mut W, west: f64, east: f64, south: f64, north: f64| {
-        let (sw, se, ne, nw) = (at(west, south), at(east, south), at(east, north), at(west, north));
-        let (vsw, vse, vne, vnw) = (w.vertex(sw), w.vertex(se), w.vertex(ne), w.vertex(nw));
-        let s_edge = arc_about_z(w, (vsw, vse), radius, south);
-        let n_edge = arc_about_z(w, (vnw, vne), radius, north);
-        let w_edge = w.line_edge((vsw, sw), (vnw, nw), true, north - south);
-        let e_edge = w.line_edge((vse, se), (vne, ne), true, north - south);
-        let oes = [(w_edge, true), (n_edge, true), (e_edge, false), (s_edge, false)].map(|(e, o)| w.oe(e, o));
-        w.bound(&oes, false, true)
-    };
     let mut w = W::default();
     let (foot, top) = (ring(&mut w, 0.0), ring(&mut w, 10.0));
-    let low = window(&mut w, -100.0 * deg, 100.0 * deg, 2.0, 4.0);
-    let high = window(&mut w, 80.0 * deg, 280.0 * deg, 6.0, 8.0);
-    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let surface = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(radius)));
     // Outward: the foot runs +u, the top -u.
     let (f, t) = (w.oe(foot, true), w.oe(top, false));
-    let bounds = [w.bound(&[f], true, true), w.bound(&[t], false, true), low, high];
+    let mut bounds = vec![w.bound(&[f], true, true), w.bound(&[t], false, true)];
+    for corners in windows {
+        let vs: Vec<u64> = corners.iter().map(|&(a, z)| w.vertex(at(a, z))).collect();
+        let mut oes = Vec::new();
+        for i in 0..corners.len() {
+            let j = (i + 1) % corners.len();
+            let ((a0, z0), (a1, z1)) = (corners[i], corners[j]);
+            let oe = if a0 == a1 {
+                let e = w.line_edge((vs[i], at(a0, z0)), (vs[j], at(a1, z1)), true, (z1 - z0).abs());
+                w.oe(e, true)
+            } else if a0 < a1 {
+                let e = arc_about_z(&mut w, (vs[i], vs[j]), radius, z0);
+                w.oe(e, true)
+            } else {
+                let e = arc_about_z(&mut w, (vs[j], vs[i]), radius, z0);
+                w.oe(e, false)
+            };
+            oes.push(oe);
+        }
+        bounds.push(w.bound(&oes, false, true));
+    }
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let surface = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(radius)));
     let face = w.face(&bounds, surface, true);
     let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
     let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('windows',(#{open}))"));
     let s = one_solid(&w.file(&[model]));
     assert!(s.sheet);
     assert!(s.notes.iter().any(|n| n.contains("1 seam edges added")), "{:?}", s.notes);
+    s
+}
+
+/// The seam of [`wall_with_windows`]'s wall: its angle in degrees from 0 to 360, and the height
+/// ranges of its edges from the foot up, each a ruling at that angle.
+fn wall_seam(s: &Solid) -> (f64, Vec<[f64; 2]>) {
+    let mut rulings: Vec<[V; 2]> = Vec::new();
+    for e in &s.brep.edges {
+        let [a, b] = e.vertices.map(|v| s.brep.vertices[v as usize].point);
+        if (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 && (a[2] - b[2]).abs() > 1e-9 {
+            rulings.push(if a[2] < b[2] { [a, b] } else { [b, a] });
+        }
+    }
+    let at = |p: V| det::atan2(p[1], p[0]);
+    let foot = rulings.iter().find(|[a, _]| a[2].abs() < 1e-9).unwrap_or_else(|| panic!("no seam from the foot: {rulings:?}"))[0];
+    let angle = at(foot);
+    let mut on: Vec<[f64; 2]> = rulings.iter().filter(|[a, _]| (at(*a) - angle).abs() < 1e-9).map(|[a, b]| [a[2], b[2]]).collect();
+    on.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    ((angle / (PI / 180.0)).rem_euclid(360.0), on)
+}
+
+/// [`wall_seam`]'s edges at `angle` are from the foot to the first window the ruling there
+/// crosses, from each window to the next, and from the last to the top; `windows` gives each
+/// window's range of angles (degrees, unwrapped) and its heights there.
+fn assert_seam_between(angle: f64, on: &[[f64; 2]], windows: &[([f64; 2], [f64; 2])]) {
+    let mut gaps: Vec<[f64; 2]> =
+        windows.iter().filter(|([a0, a1], _)| [-360.0, 0.0, 360.0].iter().any(|k| *a0 < angle + k && angle + k < *a1)).map(|(_, z)| *z).collect();
+    gaps.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    let mut want = Vec::new();
+    let mut from = 0.0;
+    for [lo, hi] in gaps {
+        want.push([from, lo]);
+        from = hi;
+    }
+    want.push([from, 10.0]);
+    assert_eq!(on.len(), want.len(), "seam at {angle}°: {on:?}, want {want:?}");
+    for (g, w) in on.iter().zip(&want) {
+        assert!((g[0] - w[0]).abs() < 1e-9 && (g[1] - w[1]).abs() < 1e-9, "seam at {angle}°: {on:?}, want {want:?}");
+    }
+}
+
+/// The wall of [`wall_with_windows`] with two windows through it (#25089): one from −100° to 100°
+/// at z 2 to 4, one from 80° to 280° at z 6 to 8, each bounded by two arcs and two rulings. The
+/// windows overlap in angle, so no ruling from rim to rim misses both, and the face was refused
+/// ("a band whose other loops leave its seam no angle"). Its seam runs along one ruling through a
+/// window: from the foot up to the window, on from the window's top to the rim. That splits the
+/// foot, the top and the window's two arcs, each in two, and adds two seam edges, so
+/// 2 + 2 + 6 + 4 + 2 edges and 2 + 2 + 8 + 2 vertices; the foot, the crossed window and the top
+/// are one loop, the other window its own. (A ruling where the windows overlap would cross both:
+/// the widest ranges between their pieces' ends are each within one window.)
+#[test]
+fn a_band_whose_windows_together_cover_every_angle_gets_its_seam_through_one() {
+    let low: &[(f64, f64)] = &[(-100.0, 2.0), (-100.0, 4.0), (100.0, 4.0), (100.0, 2.0)];
+    let high: &[(f64, f64)] = &[(80.0, 6.0), (80.0, 8.0), (280.0, 8.0), (280.0, 6.0)];
+    let s = wall_with_windows(&[low, high]);
     assert_eq!(counts(&s.brep), [1, 1, 1, 2 + 2 + 6 + 4 + 2, 2 + 2 + 8 + 2]);
     assert_eq!(s.brep.faces[0].loops.len(), 2);
-    // The seam: two edges on one ruling, from the foot to a window and from it to the top.
-    let ends = |e: &solidcore_record::brep::Edge| e.vertices.map(|v| s.brep.vertices[v as usize].point);
-    let seams: Vec<[V; 2]> = s
-        .brep
-        .edges
-        .iter()
-        .map(ends)
-        .filter(|[a, b]| {
-            let rim = |z: f64| z.abs() < 1e-9 || (z - 10.0).abs() < 1e-9;
-            (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 && (a[2] - b[2]).abs() > 1e-9 && (rim(a[2]) || rim(b[2]))
-        })
-        .collect();
-    let [lower, upper] = seams.as_slice() else { panic!("seams {seams:?}") };
-    let angle = det::atan2(lower[0][1], lower[0][0]);
-    assert!((det::atan2(upper[0][1], upper[0][0]) - angle).abs() < 1e-9, "{seams:?}");
-    let (lo, hi) = ([lower[0][2], lower[1][2]], [upper[0][2], upper[1][2]]);
-    let crossed = if angle.abs() < 100.0 * deg { [2.0, 4.0] } else { [6.0, 8.0] };
-    let got = [lo[0].min(lo[1]), lo[0].max(lo[1]), hi[0].min(hi[1]), hi[0].max(hi[1])];
-    for (g, want) in got.into_iter().zip([0.0, crossed[0], crossed[1], 10.0]) {
-        assert!((g - want).abs() < 1e-9, "{seams:?}");
-    }
+    let (angle, on) = wall_seam(&s);
+    assert_seam_between(angle, &on, &[([-100.0, 100.0], [2.0, 4.0]), ([80.0, 280.0], [6.0, 8.0])]);
+}
+
+/// The wall of [`wall_with_windows`] with a window shaped like a C opening east: two bars from
+/// 210° round to 510° (150°), at z 2 to 3 and 6 to 7, joined by its back from 210° to 240°; and a
+/// small window from 140° to 220° at z 8 to 9 over the gap the C leaves. Together they reach every
+/// angle. A ruling between 240° and 510° crosses the C four times, through both bars, and its
+/// stretch between them would join the C to itself, cutting the face in two: no seam there. Those
+/// are the widest ranges between the loops' pieces' ends (the bars' arcs, 270° and 300° long, in
+/// pieces of at most a quarter turn), tried first; the seam goes through the C's back or the small
+/// window instead, each loop it crosses split at both crossings. Crossing k windows it leaves
+/// 4 + 8 + 4 + 2k + (k + 1) edges, 4 + 12 + 2k vertices and 3 − k loops.
+#[test]
+fn a_band_seam_never_crosses_one_window_twice() {
+    let c: &[(f64, f64)] = &[(210.0, 2.0), (210.0, 7.0), (510.0, 7.0), (510.0, 6.0), (240.0, 6.0), (240.0, 3.0), (510.0, 3.0), (510.0, 2.0)];
+    let small: &[(f64, f64)] = &[(140.0, 8.0), (140.0, 9.0), (220.0, 9.0), (220.0, 8.0)];
+    let s = wall_with_windows(&[c, small]);
+    let (angle, on) = wall_seam(&s);
+    assert!((150.0..240.0).contains(&angle), "seam at {angle}°");
+    assert_seam_between(angle, &on, &[([210.0, 240.0], [2.0, 7.0]), ([140.0, 220.0], [8.0, 9.0])]);
+    let k = on.len() - 1;
+    assert_eq!(counts(&s.brep), [1, 1, 1, 4 + 8 + 4 + 2 * k + k + 1, 4 + 12 + 2 * k]);
+    assert_eq!(s.brep.faces[0].loops.len(), 3 - k);
 }
 
 /// A drill point's cone to its tip whose edge turns back partway round (a second drill point and
