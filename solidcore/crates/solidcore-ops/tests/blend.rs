@@ -61,10 +61,14 @@ fn an_unequal_chamfer_of_a_sharp_lip_cuts_the_triangle_of_its_feet() {
 
     for (along_cone, second) in [
         (0.5, ChamferSecond::Angle(60_f64.to_radians())),
+        (0.5, ChamferSecond::Angle(55_f64.to_radians())),
         (0.5, ChamferSecond::Angle(45_f64.to_radians())),
         (0.5, ChamferSecond::Angle(30_f64.to_radians())),
         (0.5, ChamferSecond::Angle(15_f64.to_radians())),
         (0.5, ChamferSecond::Distance(0.5)),
+        // At this ratio the centre is on one support, while the two feet stay distinct.
+        (0.5, ChamferSecond::Distance(0.5 * det::cos(wedge))),
+        (0.5 * det::cos(wedge), ChamferSecond::Distance(0.5)),
         (0.5, ChamferSecond::Distance(0.2)),
         (0.2, ChamferSecond::Distance(0.5)),
     ] {
