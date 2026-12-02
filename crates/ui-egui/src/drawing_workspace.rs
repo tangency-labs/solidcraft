@@ -1520,6 +1520,38 @@ mod tests {
         h.app.session.open_drawing
     }
 
+    /// A placed dimension that reads the view's foreshortened length can be switched to the
+    /// model's true length, and back, from its options (#23014).
+    #[test]
+    fn a_placed_dimension_switches_between_projected_and_true_readings() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let view =
+            h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","view":"iso","scale":"1:1","position_mm":[300,150]})).unwrap()["view"].clone();
+        h.app.run("drawing.dimension.add", json!({"view":view,"kind":{"length":{"edge":[20,0,3]}}})).unwrap();
+        let id = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        let value = |h: &mut Harness| {
+            let dimension = solidcraft_engine::doc::ids::encode(id);
+            h.app.run("drawing.dimension.inspect", json!({"dimension": dimension})).unwrap()["value"].as_f64().unwrap()
+        };
+        let projected = value(&mut h);
+        assert!(projected < 39.0, "the isometric view foreshortens the 40 mm edge: {projected}");
+        edit_object(&mut h.app, "dimension", id);
+        h.frames(4);
+        for (option, expected) in [("True model", 40.0), ("Projected", projected)] {
+            crate::test_support::click(&mut h, "dialog:Value");
+            crate::test_support::click(&mut h, &format!("dialog:Value:{option}"));
+            crate::test_support::click(&mut h, "dialog:button::Apply");
+            assert!((value(&mut h) - expected).abs() < 1e-6, "{option}: {}", value(&mut h));
+        }
+        // Each Apply is one undo step.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!((value(&mut h) - 40.0).abs() < 1e-6, "undone: {}", value(&mut h));
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert!((value(&mut h) - projected).abs() < 1e-6, "redone: {}", value(&mut h));
+    }
+
     /// A design saved with a drawing and opened again shows that drawing when Drawing is entered,
     /// on its first sheet, not the page that starts a new drawing.
     #[test]
@@ -1812,6 +1844,65 @@ mod tests {
         let style = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().visual_style.value;
         assert_eq!(style, VisualStyle::ShadedVisible);
         assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+    }
+
+    /// A view of an assembly with an exploded view offers it in the view's panel: picking it and OK
+    /// saves the view drawing that exploded view, and picking Assembled puts it back. A projected
+    /// view also offers Same as parent, which it shows until it picks its own. A design with no
+    /// exploded views has no such row.
+    #[test]
+    fn a_views_panel_picks_an_exploded_view() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing_view::Exploded;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1"})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        edit(&mut h.app, view, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(crate::scenario::handle_at("drawing:edit:exploded").is_none(), "no exploded views, no choice");
+        close_panel(&mut h.app);
+
+        h.app.run("explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm:1", "translate": [0, 0, 30]}]})).unwrap();
+        let apart = h.app.session.doc.assembly.exploded.iter().find(|v| v.name == "Apart").unwrap().id;
+        h.frames(4);
+        let made = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        let drawn = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            (drawing.resolve_view(id).unwrap().exploded.value, drawing.view(id).unwrap().settings.exploded)
+        };
+        // The base view picks Apart, then Assembled; the projected view follows it, then sets its
+        // own and goes back to following.
+        for (id, pick, expected, own) in [
+            (view, "Apart", Exploded::View(apart), Some(Exploded::View(apart))),
+            (right, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+            (right, "Same as parent", Exploded::View(apart), None),
+            (view, "Assembled", Exploded::Assembled, Some(Exploded::Assembled)),
+        ] {
+            edit(&mut h.app, id, egui::pos2(400.0, 300.0));
+            h.frames(4);
+            h.step(&json!({"click": {"handle": "drawing:edit:exploded"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": pick})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(2);
+            assert_eq!(drawn(&h, id), (expected, own), "{pick}");
+            assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
+        }
+        assert_eq!(drawn(&h, right), (Exploded::Assembled, None), "the projected view follows its parent");
     }
 
     /// A blank sheet's ribbon offers every tool that has a working panel: a click opens it.

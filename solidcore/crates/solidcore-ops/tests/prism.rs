@@ -16,8 +16,8 @@ use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
-    FillOptions, FillSide, PrismSection,
+    planar_regions_boolean, prism_equivalent, prism_section, region_area, region_place, Contour,
+    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -609,6 +609,60 @@ fn ellipse(c: Vec2, a: f64, b: f64) -> Loop2 {
             })
             .collect(),
     }
+}
+
+/// #19690: a 20 x 10 plate at (1, 1) with a half-disc notch of radius 2 in its bottom edge, and
+/// a cubic `d` = 1.76207e-5 long between the notch's end and a vertex of the edge, as a notch
+/// whose wall passes a hair from a spline outline's seam leaves. At the sheet body's own
+/// tolerance, 7.888224e-5 (ten times it is 45 times `d`), the region crossed with a larger
+/// rectangle is the plate less the notch, 200 - 2 pi; the cubic's own bulge, `d^2 / 20`, is
+/// finer than that tolerance. Before, the cubic was split off the outline as a loop of its own
+/// and the boolean refused it.
+#[test]
+fn an_outline_with_a_segment_shorter_than_the_tolerance_crosses_a_region() {
+    all_fixes();
+    let d = 1.762_07e-5;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let (x, y) = (12.0, 1.0);
+    let notched = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(v(1.0, 1.0), v(8.0, 1.0)),
+                Seg2::Arc {
+                    center: v(10.0, 1.0),
+                    radius: 2.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Cubic {
+                    p0: v(x, y),
+                    p1: v(x + d / 3.0, y + d / 10.0),
+                    p2: v(x + d * 2.0 / 3.0, y + d / 10.0),
+                    p3: v(x + d, y),
+                },
+                line(v(x + d, y), v(21.0, 1.0)),
+                line(v(21.0, 1.0), v(21.0, 11.0)),
+                line(v(21.0, 11.0), v(1.0, 11.0)),
+                line(v(1.0, 11.0), v(1.0, 1.0)),
+            ],
+        },
+        holes: vec![],
+    };
+    let panel = rectangle(Vec2::ZERO, v(22.0, 12.0));
+    let exact = 200.0 - 2.0 * PI;
+    let out = planar_regions_boolean(
+        std::slice::from_ref(&notched),
+        std::slice::from_ref(&panel),
+        BooleanOp::Intersect,
+        7.888_224e-5,
+    )
+    .unwrap();
+    assert!(out.len() == 1 && out[0].holes.is_empty(), "{out:?}");
+    assert!(
+        (area(&out[0]) - exact).abs() < 1e-9,
+        "{} vs {exact}",
+        area(&out[0])
+    );
 }
 
 #[test]
@@ -3101,4 +3155,124 @@ fn circular_readback_pieces_never_claim_the_other_authored_half() {
             }] if *original == segment));
         }
     }
+}
+
+/// A plate of 16 slots, each 6 by 4, in a 4 by 4 grid, `width` wide and 60 high.
+#[cfg(feature = "profile")]
+fn slotted_plate(width: f64) -> Region2 {
+    let slot = |x: f64, y: f64| {
+        Loop2::polygon(&[v(x, y), v(x, y + 4.0), v(x + 6.0, y + 4.0), v(x + 6.0, y)])
+    };
+    Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(width, 0.0), v(width, 60.0), v(0.0, 60.0)]),
+        holes: (0..4)
+            .flat_map(|i| {
+                (0..4).map(move |j| slot(10.0 + 20.0 * f64::from(i), 10.0 + 12.0 * f64::from(j)))
+            })
+            .collect(),
+    }
+}
+
+/// How many times the kernel ran a scope named `name` in `calls`.
+#[cfg(feature = "profile")]
+fn scope_runs(calls: &[session::CallProfile], name: &str) -> u64 {
+    calls
+        .iter()
+        .flat_map(|c| &c.profile.scopes)
+        .filter(|s| s.name == name)
+        .map(|s| s.calls)
+        .sum()
+}
+
+/// Two slotted plates, one a millimetre wider, meet in the narrower plate with all its slots
+/// (the area is the plate's less the slots'). Each plate's slots lie apart from each other and
+/// from its outline, so each plate is made as one face with its slots as holes: the planar
+/// boolean runs one 2D boolean, of the two plates. Uniting each plate's slots and cutting them
+/// out took a 2D boolean a slot, 16 a plate, and the call 33 (a pattern of slots in sheet
+/// metal, tangency-labs/solidcraft: hundreds of slots, each read back with booleans as large).
+#[cfg(feature = "profile")]
+#[test]
+fn a_plates_slots_apart_are_one_face_not_a_boolean_each() {
+    all_fixes();
+    let (narrow, wide) = (slotted_plate(100.0), slotted_plate(101.0));
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            std::slice::from_ref(&narrow),
+            std::slice::from_ref(&wide),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].holes.len(), 16);
+    assert!((area(&out[0]) - (100.0 * 60.0 - 16.0 * 24.0)).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// The slots of a plate as regions of their own, apart, are made at once (their union, as
+/// the panel's holes are read): one 2D boolean against the plate's outline, where uniting
+/// them took one a slot.
+#[cfg(feature = "profile")]
+#[test]
+fn regions_apart_are_made_at_once_not_united_one_by_one() {
+    all_fixes();
+    let plate = slotted_plate(100.0);
+    let slots: Vec<Region2> = plate
+        .holes
+        .iter()
+        .map(|h| Region2 {
+            outer: h.clone(),
+            holes: vec![],
+        })
+        .collect();
+    let outline = Region2 {
+        outer: plate.outer.clone(),
+        holes: vec![],
+    };
+    let (out, calls) = session::profiled(|| {
+        planar_regions_boolean(
+            &slots,
+            std::slice::from_ref(&outline),
+            BooleanOp::Intersect,
+            1e-7,
+        )
+        .unwrap()
+    });
+    assert_eq!(out.len(), 16, "{out:?}");
+    assert!((out.iter().map(area).sum::<f64>() - 16.0 * 24.0).abs() < 1e-6);
+    assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// A square with a round hole: a point in the material is inside, one in the hole or past the
+/// square outside, one on the square's side or on the hole's rim on the boundary, whichever loop
+/// it lies on; a point that is no number is refused.
+#[test]
+fn region_place_tells_material_hole_outside_and_boundary() {
+    let r = Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
+        holes: vec![Loop2::circle(v(5.0, 5.0), 2.0)],
+    };
+    assert_eq!(region_place(&r, v(1.0, 1.0)).unwrap(), RegionPlace::Inside);
+    assert_eq!(region_place(&r, v(5.0, 5.0)).unwrap(), RegionPlace::Outside);
+    assert_eq!(
+        region_place(&r, v(11.0, 5.0)).unwrap(),
+        RegionPlace::Outside
+    );
+    assert_eq!(
+        region_place(&r, v(10.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(0.0, 0.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(7.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert!(matches!(
+        region_place(&r, v(f64::NAN, 1.0)),
+        Err(Error::Argument)
+    ));
 }

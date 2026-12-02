@@ -2,10 +2,10 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
-use solidcore_record::{Loop2, MAX_BEZIER_CTRL, Seg2, Vec2};
 use solidcraft_geom::bezier;
 use solidcraft_geom::prelude::*;
 use solidcraft_io::{DxfFile, DxfPath, DxfPathStyle, DxfShape, DxfVertex, Geom2, IoError, path_shapes, read_dxf, write_dxf_file};
+use solidcraft_kernel::api::record::{Loop2, MAX_BEZIER_CTRL, Seg2, Vec2};
 
 // Accepted fixtures span at most 40 mm. Lengths are written on a 1e-9 grid and other values
 // with twelve decimals. These bounds allow that and roundoff in the independent inverse-bulge

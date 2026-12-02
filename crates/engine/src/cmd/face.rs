@@ -344,6 +344,16 @@ fn face_at_in(s: &Session, p: Vec3, only: Option<&str>) -> std::result::Result<O
     }
 }
 
+/// The body under the running command's `nth` pick seen at `p` (counting from 0), by the name the
+/// model gives it: two picks on parts placed apart can be one point in their own frames, and
+/// [`face_at_in`] alone finds the first one's body for both. `None` when the command did not
+/// pick it on a placed model, or bodies meet there (the face lookup then says so).
+pub(super) fn body_under_pick(s: &Session, p: Vec3, nth: usize) -> Option<String> {
+    let names = crate::frames::picked_nth(p, nth)?;
+    let [name] = names.as_slice() else { return None };
+    s.model.state().bodies.iter().find(|b| b.definition_name() == name.as_str()).map(|b| b.name.clone())
+}
+
 /// The names the model gives the bodies a pick met.
 fn model_names(st: &solidcraft_doc::ModelState, names: &[String]) -> Vec<String> {
     names.iter().map(|n| st.bodies.iter().find(|b| b.definition_name() == n.as_str()).map(|b| b.name.clone()).unwrap_or_else(|| n.clone())).collect()
@@ -537,7 +547,8 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
     if tris.iter().any(|[a, b, c]| (*b - *a).cross(*c - *a).normalized().is_some_and(|n| n.dot(normal) < 1.0 - 1e-6)) {
         // Offset Face is the way to move a curved face, so an extrude says so.
         let hint = if cmd == "solid.extrude" { "; to move a curved face, use Offset Face" } else { "" };
-        return Err(bad(cmd, format!("only planar faces can be extruded{hint}")));
+        let what = if cmd == "solid.loft" { "be loft sections" } else { "be extruded" };
+        return Err(bad(cmd, format!("only planar faces can {what}{hint}")));
     }
     // A point well inside the face: the centroid of its largest triangle.
     let inside = tris

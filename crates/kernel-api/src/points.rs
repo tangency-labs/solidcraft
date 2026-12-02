@@ -25,6 +25,20 @@ pub struct PointSetSummary {
     pub mean_distance: f64,
 }
 
+/// What a pick for the end of an extrusion stands for, made on or near an edge between faces
+/// ([`Points::edge_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeEnd {
+    /// Not an edge pick: the face the pick lies on stands.
+    NotEdge,
+    /// The one face at the edge that can end the extrusion, by its index in the record.
+    Face(usize),
+    /// An edge between faces that can all end it but do not meet smoothly there (a ridge, a
+    /// valley or two cones of different slope): no face to choose, so the pick's own level
+    /// stands.
+    Both,
+}
+
 /// A point query the kernel refuses, in its words: a coordinate not finite, an empty set, a
 /// distance that overflows, a record it cannot read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -126,14 +140,9 @@ pub trait Points: Backend {
     /// The centre of the tight 3D box around the finite input points.
     fn point_bounds_center(&self, points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]>;
     /// The finite point where the line meets a plane.
-    fn line_plane_point(
-        &self,
-        plane: &solidcore_record::Plane,
-        origin: solidcore_record::Vec3,
-        direction: solidcore_record::Vec3,
-    ) -> Option<solidcore_record::Vec3>;
+    fn line_plane_point(&self, plane: &cad_values::Plane, origin: cad_values::Vec3, direction: cad_values::Vec3) -> Option<cad_values::Vec3>;
     /// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
-    fn simplify_polyline(&self, points: &[solidcore_record::Vec3], tolerance: f64, min_step: f64) -> Vec<solidcore_record::Vec3>;
+    fn simplify_polyline(&self, points: &[cad_values::Vec3], tolerance: f64, min_step: f64) -> Vec<cad_values::Vec3>;
     /// Whether `a` and `b` meet: their rounded distance is not more than `tol`.
     fn points_meet(&self, a: [f64; 3], b: [f64; 3], tol: f64) -> Result<bool, PointsRefused>;
     /// The vector from `from` to `to`.
@@ -151,6 +160,10 @@ pub trait Points: Backend {
     /// Whether `point` still lies on edge `edge` of `record`, its closest-point distance within a
     /// thousandth of the body's box diagonal.
     fn stored_edge(&self, record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused>;
+    /// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
+    /// within `tolerance` of an edge of `record`: the one face at the edge that can end the
+    /// extrusion, several that can and do not meet smoothly there, or no edge pick.
+    fn edge_end(&self, record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused>;
     /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
     /// where either record doesn't convert or the kernel fails.
     fn flush_contact_points(&self, target: &Brep, tool: &Brep) -> Option<Vec<[f64; 3]>>;

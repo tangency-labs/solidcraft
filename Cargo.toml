@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.53.0"
+version = "0.54.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -23,11 +23,23 @@ craft-script = { path = "crates/script" }
 solidcraft-geom = { path = "crates/geom" }
 solidcraft-profile = { path = "crates/profile" }
 solidcraft-develop = { path = "crates/develop" }
+solidcraft-features-drawing = { path = "crates/features-drawing" }
+solidcraft-features-holes = { path = "crates/features-holes" }
+solidcraft-features-frames = { path = "crates/features-frames" }
+solidcraft-features-cell-grid = { path = "crates/features-cell-grid" }
+solidcraft-mesh-fit = { path = "crates/mesh-fit" }
+solidcraft-features-fabrication = { path = "crates/features-fabrication" }
+solidcraft-features-shaft-spline = { path = "crates/features-shaft-spline" }
+solidcraft-features-weld = { path = "crates/features-weld" }
+solidcraft-features-plastic = { path = "crates/features-plastic" }
+solidcraft-features-cam = { path = "crates/features-cam" }
 solidcraft-sketch = { path = "crates/sketch" }
 solidcraft-kernel = { path = "crates/kernel" }
 solidcraft-kernel-services = { path = "crates/kernel/services" }
 # The kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md)
 solidcraft-kernel-api = { path = "crates/kernel-api" }
+# A kernel of its own built against the kernel interface alone (tests of the seam)
+solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-render = { path = "crates/render" }
 solidcraft-dynamics = { path = "crates/dynamics" }
@@ -36,6 +48,8 @@ solidcraft-doc = { path = "crates/doc" }
 # Versioned file formats: the format tag, the version registry and its upgrade, a newer file told
 solidcraft-format = { path = "crates/format" }
 solidcraft-io = { path = "crates/io" }
+# FreeCAD, Rhino, OpenUSD and IGES read through cadmpeg (RFC 0021)
+solidcraft-cadmpeg = { path = "crates/cadmpeg" }
 solidcraft-exchange = { path = "crates/exchange" }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }
@@ -70,12 +84,19 @@ solidcraft-3dx-client = { path = "crates/threedx-client" }
 # `git subtree` at solidcore: that tree is the source of truth, and
 # .github/workflows/solidcore-mirror.yml pushes changes in it back to its own repository (#13153).
 solidcore = { path = "solidcore/crates/solidcore" }
+# The kernel crates behind the facade (solidcore/layers.toml); only solidcore names them.
+solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
+# Plain CAD values no kernel owns (points, planes, profiles): kernel-neutral, kept in the solidcore
+# subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
+cad-values = { path = "solidcore/crates/cad-values" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
 # and the native body file. Vendored with solidcore, in the same subtree.
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
 # The modelling layer (solidcore's layers §1, "Ops"): the record-level calls SolidCraft makes into the
 # kernel, converting through solidcore-convert.
 solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+# Records to kernel bodies and back (solidcore's layers §1, "Convert"): stage A, the feature crates' converters name it.
+solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
 # STEP import and export (vendored with solidcore): the Part 21 parser is solidcore-record's.
 solidcore-step = { path = "solidcore/crates/solidcore-step" }
 # CADIR (cadmpeg's neutral CAD model) read into B-rep records, as the STEP reader assembles them.
@@ -265,8 +286,14 @@ incremental = true
 [profile.web-release]
 inherits = "release"
 opt-level = "s"
+# No line tables: wasm-bindgen and wasm-opt drop them, so the shipped files never had them, and
+# the web build installs no crash hook that would read them. Without them the wasm the linker
+# writes is 304 MB instead of 1.08 GB, and the link needs about 5 GB less memory.
+debug = false
 
 [profile.web-release.package.solidcore]
+opt-level = 3
+[profile.web-release.package.solidcore-kernel]
 opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3
@@ -281,6 +308,29 @@ opt-level = 3
 [profile.web-release.package.solidcore-tess]
 opt-level = 3
 [profile.web-release.package.solidcraft-kernel]
+opt-level = 3
+# The feature crates that hold geometry maths.
+[profile.web-release.package.solidcraft-develop]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-cam]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-cell-grid]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-drawing]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-fabrication]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-frames]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-holes]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-plastic]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-shaft-spline]
+opt-level = 3
+[profile.web-release.package.solidcraft-features-weld]
+opt-level = 3
+[profile.web-release.package.solidcraft-mesh-fit]
 opt-level = 3
 [profile.web-release.package.solidcraft-geom]
 opt-level = 3

@@ -4,8 +4,7 @@
   "format": "solidcraft-theme/1",
   "name": "Gruvbox Light",
   "base": "light",
-  "accepts_accent": true,
-  "colors": {
+    "colors": {
     "app_bar": "#3c3836",
     "toolbar": "#fbf1c7",
     "panel": "#fbf1c7",

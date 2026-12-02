@@ -25,7 +25,7 @@ use syn::visit::{self, Visit};
 pub const LIST: &str = "xtask/mesh-decisions";
 
 /// The crates whose code decides geometry: the document, the engine and the kernel.
-pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/kernel"];
+pub const CRATES: &[&str] = &["crates/doc", "crates/engine", "crates/features-drawing", "crates/features-plastic", "crates/kernel"];
 
 /// The crates where `ModelBody::mesh()` (no argument) is a display mesh. In the kernel, the
 /// one argument-less `mesh()` is a T-spline's control net (`geom::tspline::TSpline::mesh`),
@@ -105,11 +105,16 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ("crates/engine/src/cmd/file.rs:mesh_data", "mesh bodies: copies a linked mesh body's data"),
     ("crates/engine/src/cmd/file.rs:saved_preview", "the preview picture saved in a design"),
     ("crates/engine/src/cmd/forms_prototype/blend/surface.rs:bodies", "Blender surface export's triangle meshes of evaluated CAD bodies"),
+    (
+        "crates/engine/src/cmd/package_flatten.rs:mesh_base",
+        "mesh bodies: File > Package without history keeps a body the user chose as a mesh, as the mesh exports write it",
+    ),
     ("crates/engine/src/cmd/plugin.rs:mesh", "a plugin's model.mesh export: a bounded copy of a body's display tessellation"),
     ("crates/kernel/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
     ("crates/kernel/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
     ("crates/kernel/src/body.rs:Body::retained_bytes", "the evaluation cache's memory estimate"),
     ("crates/kernel/src/body.rs:Body::unmeshed_faces", "the mesher's report of faces it left out"),
+    ("crates/kernel/src/loopback.rs:Loopback::tessellate", "the loopback kernel's display tessellation of a body it holds"),
     ("crates/kernel/src/step_in/records.rs:mesh_part", "mesh bodies: an imported part given as triangles, checked and made a mesh body"),
 ];
 
@@ -612,6 +617,10 @@ mod tests {
         std::fs::write(src.join("eval/nested.rs"), "fn hit(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(src.join("tests.rs"), "fn fixture(b: &Body) { b.mesh(&t); }").unwrap();
         std::fs::write(root.join("crates/engine/src/lib.rs"), "").unwrap();
+        for feature in ["crates/features-drawing", "crates/features-plastic"] {
+            std::fs::create_dir_all(root.join(feature).join("src")).unwrap();
+            std::fs::write(root.join(feature).join("src/lib.rs"), "").unwrap();
+        }
         std::fs::write(root.join("crates/kernel/src/lib.rs"), "mod tess;").unwrap();
         std::fs::write(root.join("crates/kernel/src/tess/mod.rs"), "fn mesher(b: &Body) { b.mesh_plan(&t); }").unwrap();
         let found = scan_skipping(&root, &[("crates/kernel/src/tess", "the mesher")], &[]).unwrap();
