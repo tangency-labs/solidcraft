@@ -1320,7 +1320,7 @@ fn point_classify_with_topology(
     // For every loop: check containment
     for l in loops {
         let is_outer = Some(l) == outer_loop;
-        if !is_outer && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
+        if !is_outer && exclusion.as_ref().is_some_and(|x| x.excludes(k, b, l)) {
             continue; // neither in nor on this InnerLoop
         }
 

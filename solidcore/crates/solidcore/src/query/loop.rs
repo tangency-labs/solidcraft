@@ -54,7 +54,9 @@
 //!   inner loop against every other). `WalkExclusion` adds what rules out an answer on
 //!   the loop too (the point off the hull by the walk's UV tolerance, its surface point
 //!   off every edge curve's box by the edge's), so a face's point classification, which
-//!   stops only on those answers, can leave out its inner loops' walks.
+//!   stops only on those answers, can leave out its inner loops' walks. A kernel keeps
+//!   the hulls it reads for each B-rep state (`WindingHullMemo`, keyed by the B-rep's
+//!   write stamps), so a face with many holes works each hole's hull out once.
 //! - **Loops.** Both walk loops keep upstream's bounds (1000 steps per edge use and
 //!   1000 re-evaluations per step, then `SM_POC_UNKNOWN`); the `goto Got_dThisParam`
 //!   re-evaluations are an inner loop. No recursion.
@@ -75,7 +77,8 @@ use crate::surface::surface::p1::map_to_2d;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, WriteStamps};
+use std::collections::HashMap;
 
 /// Upper bound of the steps along one edge use and of the re-evaluations of one step
 /// (upstream's infinite-loop guards).
@@ -998,6 +1001,18 @@ impl WindingHull {
         (lo.x <= hi.x && lo.y <= hi.y).then_some(Self { lo, hi, face: f })
     }
 
+    /// [`Self::of`], read from the kernel's [`WindingHullMemo`] when `stamps` are `b`'s
+    /// write stamps now and [`Kernel::memoize_curve_caches`] is on, else worked out.
+    pub(crate) fn memoized(k: &Kernel, b: &Brep, l: LoopId, stamps: &WriteStamps) -> Option<Self> {
+        if !k.memoize_curve_caches || *stamps != b.write_stamps() {
+            return Self::of(k, b, l);
+        }
+        match k.caches.winding_hulls.try_borrow_mut() {
+            Ok(mut memo) => memo.hull(stamps, l, || Self::of(k, b, l)),
+            Err(_) => Self::of(k, b, l),
+        }
+    }
+
     /// Whether `uv` lies outside the hull in `u` or `v` by more than an evaluation's
     /// rounding (`1e-6` of the hull's size and of the coordinates), so that the walk of
     /// [`contains_uv_point`] from it cannot answer [`PointContainment::Inside`], given
@@ -1316,6 +1331,60 @@ fn evaluates_everywhere(knots: &[f64], p: usize) -> bool {
             .all(|w| matches!(w, [a, b] if b == a || b - a >= shortest))
 }
 
+/// Not upstream: the [`WindingHull`]s of loops of B-reps, each B-rep keyed by its write
+/// stamps ([`Brep::write_stamps`]). A hull is worked out from the B-rep's records alone (and
+/// the kernel's evaluation of a line trim, the same each time), and two equal stamps mean
+/// nothing was written to the B-rep between them (a copy has stamps of its own), so a hull
+/// kept under them is the hull [`WindingHull::of`] gives now. A face's point classification
+/// reads every hole's hull for every point (a tube cut by `n` pockets: `n` holes on its
+/// outer face, read for each of the points its cuts classify); kept here, each is worked out
+/// once for each B-rep state. Clearing it changes no result, only speed.
+#[derive(Debug, Default)]
+pub(crate) struct WindingHullMemo {
+    breps: Vec<(WriteStamps, HashMap<LoopId, Option<WindingHull>>)>,
+}
+
+/// The most B-rep states [`WindingHullMemo`] keeps; the oldest goes first. A boolean reads
+/// its two operands and its result.
+const MOST_HULL_BREPS: usize = 8;
+
+/// The most hulls [`WindingHullMemo`] keeps for one B-rep state; cleared past it, so memory
+/// stays bounded.
+const MOST_HULLS: usize = 1 << 16;
+
+impl WindingHullMemo {
+    /// The hull of loop `l` of the B-rep whose write stamps are `stamps`, `make` working it
+    /// out when it is not kept.
+    fn hull(
+        &mut self,
+        stamps: &WriteStamps,
+        l: LoopId,
+        make: impl FnOnce() -> Option<WindingHull>,
+    ) -> Option<WindingHull> {
+        let at = if let Some(at) = self.breps.iter().position(|(s, _)| s == stamps) {
+            at
+        } else {
+            if self.breps.len() >= MOST_HULL_BREPS {
+                self.breps.remove(0);
+            }
+            self.breps.push((stamps.clone(), HashMap::new()));
+            self.breps.len() - 1
+        };
+        let Some((_, hulls)) = self.breps.get_mut(at) else {
+            return make();
+        };
+        if let Some(hull) = hulls.get(&l) {
+            return *hull;
+        }
+        let hull = make();
+        if hulls.len() >= MOST_HULLS {
+            hulls.clear();
+        }
+        hulls.insert(l, hull);
+        hull
+    }
+}
+
 /// Not upstream: what a point classification of face `f` at `uv` needs to leave out an
 /// inner loop's walk ([`contains_uv_point`]) that cannot answer
 /// [`PointContainment::Inside`] or [`PointContainment::OnBoundary`]: the face's surface
@@ -1323,9 +1392,12 @@ fn evaluates_everywhere(knots: &[f64], p: usize) -> bool {
 /// surface's natural domain (where the walk reads the loop's corners and the surface's
 /// poles). Each is computed as the walk computes it, on the same copy of the surface, so a
 /// walk left out would have computed the same values without failing.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WalkExclusion {
     face: FaceId,
+    /// The B-rep's write stamps when the values were read: the key of its loops' hulls in
+    /// the kernel's [`WindingHullMemo`].
+    stamps: WriteStamps,
     uv: Point2,
     point: Point3,
     /// The walk's UV tolerance (the face's zone tolerance mapped to UV at `uv`, at least
@@ -1357,6 +1429,7 @@ impl WalkExclusion {
         }
         Some(Self {
             face: f,
+            stamps: b.write_stamps(),
             uv,
             point,
             tol_uv: tol_uv.max(EFF_ZERO * 100.0),
@@ -1385,7 +1458,7 @@ impl WalkExclusion {
     ///   parameters ([`drop_cannot_reach`]) and from the undefined point. Edge curves of
     ///   other kinds (whose drops may answer from an analytic replacement) keep the walk.
     pub(crate) fn excludes(&self, k: &Kernel, b: &Brep, l: LoopId) -> bool {
-        let Some(hull) = WindingHull::of(k, b, l) else {
+        let Some(hull) = WindingHull::memoized(k, b, l, &self.stamps) else {
             return false;
         };
         if hull.face != self.face || !hull.excludes_by(self.uv, self.tol_uv) {
@@ -1772,6 +1845,30 @@ mod tests {
         }
         assert!(hull.excludes(Point2::new(8.0, 1.0), false));
         assert!(!hull.excludes(Point2::new(0.0, 0.0), false));
+    }
+
+    /// The kept hull is the hull worked out now: read twice from one B-rep state it is
+    /// [`WindingHull::of`]'s, and after a write (an edit that takes the hull away) the old
+    /// stamps no longer reach it.
+    #[test]
+    fn a_kept_winding_hull_is_the_hull_of_the_brep_as_it_is() {
+        let k = Kernel::default();
+        assert!(k.memoize_curve_caches);
+        let l = LoopId::from_index(0);
+        let mut b = square(plane(), true, &[]);
+        let stamps = b.write_stamps();
+        let hull = WindingHull::of(&k, &b, l);
+        assert!(hull.is_some());
+        assert_eq!(WindingHull::memoized(&k, &b, l, &stamps), hull);
+        assert_eq!(WindingHull::memoized(&k, &b, l, &stamps), hull);
+        b.edge_mut(EdgeId::from_index(2)).unwrap().interval = Extent1d::from_min_max(0.0, 1.5);
+        assert_eq!(WindingHull::of(&k, &b, l), None);
+        assert_eq!(
+            WindingHull::memoized(&k, &b, l, &stamps),
+            None,
+            "old stamps"
+        );
+        assert_eq!(WindingHull::memoized(&k, &b, l, &b.write_stamps()), None);
     }
 
     /// No hull where the walk could fail, build a trim or read past what the box holds.

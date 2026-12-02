@@ -163,6 +163,12 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: the winding hulls of the loops a face's point classification reads
+    /// (`query::r#loop::WindingHullMemo`), for each B-rep as it stood at its write stamps, so
+    /// a face with many holes reads each hole's hull once, not once for every point it
+    /// classifies. Not shared: kernels classify their own B-reps. Read only with
+    /// [`Kernel::memoize_curve_caches`]; clearing it changes no result, only speed.
+    pub(crate) winding_hulls: RefCell<crate::query::r#loop::WindingHullMemo>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -210,6 +216,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            winding_hulls: RefCell::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),

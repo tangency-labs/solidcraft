@@ -3845,6 +3845,7 @@ fn plate_cut_by_cylinders(centres: &[(f64, f64)], limit: Option<usize>) -> (f64,
         height: "4".into(),
         operation: Operation::NewBody,
         centred: false,
+        turn: None,
     };
     let plate = doc.add_feature(plate, Some("Plate")).unwrap();
     let mut made = Vec::new();
@@ -3896,19 +3897,20 @@ fn lens_area(r: f64, d: f64) -> f64 {
     2.0 * r * r * (d / (2.0 * r)).acos() - 0.5 * d * (4.0 * r * r - d * d).sqrt()
 }
 
-/// A cut by many tools of which only a pair meets: the tools that meet no other are one tool of
-/// many pieces, one cut, and the pair is cut one tool at a time, so 12 + 2 tools are 3 cuts and
-/// not 14. The plate comes out as 14 cuts one at a time leave it (1e-9), and as the closed form:
-/// the plate less 12 cylinders and the union of two of them, a lens of area `lens_area` shared.
+/// A cut by many tools of which only a pair meets: the pair is one tool, its exact union, and it
+/// and the 12 tools that meet no other are one tool of 13 pieces, so 12 + 2 tools are one cut
+/// and not 14. The plate comes out as 14 cuts one at a time leave it (1e-9, the same faces and
+/// names), and as the closed form: the plate less 12 cylinders and the union of two of them, a
+/// lens of area `lens_area` shared.
 #[test]
-fn a_cut_by_many_tools_joins_those_apart_and_cuts_the_overlapping_pair_one_by_one() {
+fn a_cut_by_many_tools_joins_those_apart_and_the_overlapping_pair_by_its_union() {
     let mut centres = diagonal_tools();
     // Two tools 3 mm apart (2 mm radius) overlap in a lens, far from the others.
     centres.extend([(100.0, 100.0), (103.0, 100.0)]);
     let (volume, faces, names, tools) = plate_cut_by_cylinders(&centres, None);
     // With at most one tool joined, each is cut on its own (and none is counted as joined).
     let (one_volume, one_faces, one_names, _) = plate_cut_by_cylinders(&centres, Some(1));
-    assert_eq!(tools, 3);
+    assert_eq!(tools, 1);
     assert!((volume - one_volume).abs() <= 1e-9 * volume, "{volume} vs {one_volume}");
     assert_eq!((faces, &names), (one_faces, &one_names));
     let disc = std::f64::consts::PI * 4.0;
@@ -3917,9 +3919,9 @@ fn a_cut_by_many_tools_joins_those_apart_and_cuts_the_overlapping_pair_one_by_on
     assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} vs {expected}");
 }
 
-/// 138 tools: 134 on a grid 15 mm apart, and two pairs that overlap. The pairs are cut one tool at
-/// a time and the 134 others are joined, so the plate loses the volume the closed form says
-/// and the cut is a handful of booleans, not 138 (the time of each is printed).
+/// 138 tools: 134 on a grid 15 mm apart, and two pairs that overlap. Each pair is joined by its
+/// union and the others as they are, so the plate loses the volume the closed form says and the
+/// cut is a handful of booleans, not 138 (the time of each is printed).
 #[test]
 fn a_cut_by_138_tools_with_two_overlapping_pairs_is_a_handful_of_cuts() {
     let mut centres: Vec<(f64, f64)> = (0..134).map(|i| (10.0 + 15.0 * (i % 12) as f64, 10.0 + 15.0 * (i / 12) as f64)).collect();
@@ -3928,9 +3930,9 @@ fn a_cut_by_138_tools_with_two_overlapping_pairs_is_a_handful_of_cuts() {
     let started = std::time::Instant::now();
     let (volume, _, _, tools) = plate_cut_by_cylinders(&centres, None);
     println!("138 tools: {tools} cuts, {:.2} s", started.elapsed().as_secs_f64());
-    // 134 tools of 4 mm across and two overlapping pairs; the groups of at most 32 tools are cut in
-    // turn: 5 groups of the 134, and the 4 tools of the pairs one by one.
-    assert_eq!(tools, 5 + 4);
+    // 138 tools in groups of at most 32 (5 groups of 28 or fewer), each cut as one tool: the
+    // pairs, in the last group, are each their union there.
+    assert_eq!(tools, 5);
     let disc = std::f64::consts::PI * 4.0;
     let removed = (134.0 * disc + 4.0 * disc - 2.0 * lens_area(2.0, 3.0)) * 4.0;
     let expected = 200.0 * 200.0 * 4.0 - removed;
@@ -3938,11 +3940,12 @@ fn a_cut_by_138_tools_with_two_overlapping_pairs_is_a_handful_of_cuts() {
 }
 
 /// Tools that all meet a neighbour are not joined: a chain of 10 tools each 3 mm from the next
-/// overlaps pair by pair, and is cut one tool at a time. Two tools that only touch (4 mm apart,
-/// 2 mm radius: tangent) are told from the tools apart too, and are cut one at a time. The
-/// volumes are the closed forms.
+/// overlaps pair by pair, one cluster, and is cut one tool at a time. Two tools that only touch
+/// (4 mm apart, 2 mm radius: tangent) are told from the tools apart too: they are one tool, their
+/// union, joined with the 12 apart. The volumes are the closed forms, and the touching pair's
+/// cut leaves what cuts one at a time leave.
 #[test]
-fn tools_that_overlap_or_touch_are_cut_one_by_one() {
+fn a_chain_of_tools_is_cut_one_by_one_and_a_touching_pair_joins_by_its_union() {
     let chain: Vec<(f64, f64)> = (0..10).map(|i| (20.0 + 3.0 * i as f64, 20.0)).collect();
     let (volume, _, _, tools) = plate_cut_by_cylinders(&chain, None);
     assert_eq!(tools, 10);
@@ -3957,7 +3960,7 @@ fn tools_that_overlap_or_touch_are_cut_one_by_one() {
     let (volume, faces, names, tools) = plate_cut_by_cylinders(&centres, None);
     // With at most one tool joined, each is cut on its own (and none is counted as joined).
     let (one_volume, one_faces, one_names, _) = plate_cut_by_cylinders(&centres, Some(1));
-    assert_eq!(tools, 3);
+    assert_eq!(tools, 1);
     let expected = 200.0 * 200.0 * 4.0 - 14.0 * disc * 4.0;
     assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} vs {expected}");
     assert!((volume - one_volume).abs() <= 1e-9 * volume, "{volume} vs {one_volume}");
@@ -11099,7 +11102,7 @@ fn tube_volume(n: usize, touching: bool) -> f64 {
 
 /// A tube cut by many small pocket bodies in one Combine comes out with exactly the tube's
 /// volume less a pocket's for each of them ([`pocket_volume`], closed form), for pockets apart
-/// and pockets in touching pairs. Apart, each pocket adds five faces (its floor, two sides and
+/// and pockets in touching pairs, each group of them cut as one tool. Apart, each pocket adds five faces (its floor, two sides and
 /// two ends; the outer wall is only pierced).
 #[test]
 fn a_tube_cut_by_many_pocket_bodies_loses_exactly_their_volume() {
@@ -11110,8 +11113,11 @@ fn a_tube_cut_by_many_pocket_bodies_loses_exactly_their_volume() {
         model.evaluate(&doc);
         let before = model.state().body(&tube).unwrap().body.face_count();
         doc.feature_mut(combine).unwrap().suppressed = false;
-        model.evaluate(&doc);
+        let work = counted(|| model.evaluate(&doc));
         assert!(model.result(combine).is_some_and(|r| r.error.is_none()), "{n} pockets: {:?}", model.result(combine));
+        // Touching or not, each group of tools is one cut tool: the touching pairs are joined by
+        // their union, and the pairs, apart from each other, as one tool of many pieces.
+        assert!(work.cut_tools <= n.div_ceil(super::MAX_JOINED_TOOLS), "{n} pockets (touching {touching}): {} cut tools", work.cut_tools);
         let st = model.state();
         assert_eq!(st.bodies.len(), 1, "{n} pockets: the tools are consumed, the tube stays one body");
         let body = &st.body(&tube).unwrap().body;
@@ -11133,6 +11139,9 @@ fn bench_tube_cut_by_many_pocket_bodies() {
     let counts: Vec<usize> =
         std::env::var("SOLIDCRAFT_BENCH_POCKETS").unwrap_or_else(|_| "50,200,800".into()).split(',').filter_map(|s| s.trim().parse().ok()).collect();
     let touching = std::env::var("SOLIDCRAFT_BENCH_TOUCHING").is_ok_and(|v| v == "1");
+    // `SOLIDCRAFT_BENCH_JOINED`: the most tools joined as one cut tool (`MAX_JOINED_TOOLS`).
+    let joined = std::env::var("SOLIDCRAFT_BENCH_JOINED").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(super::MAX_JOINED_TOOLS);
+    super::JOINED_TOOLS_LIMIT.with(|l| l.set(joined));
     for n in counts {
         let (mut doc, tube, combine) = tube_with_pockets(n, touching);
         let mut model = Model::new();
@@ -11147,7 +11156,7 @@ fn bench_tube_cut_by_many_pocket_bodies() {
         let v = kernel::measure(body).unwrap().volume;
         let expected = tube_volume(n, touching) - n as f64 * pocket_volume(touching);
         println!(
-            "pockets {n} touching {touching}: {secs:.2} s, cuts {} tool pieces {} apart unions {}, faces {}, volume error {:.2e}",
+            "pockets {n} touching {touching} joined {joined}: {secs:.2} s, cuts {} tool pieces {} apart unions {}, faces {}, volume error {:.2e}",
             work.cut,
             work.cut_tools,
             work.apart_unions,

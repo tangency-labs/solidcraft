@@ -10159,10 +10159,11 @@ fn clear_group_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
         None if tools.len() >= 8 => {
             if tools_clearly_apart(&bodies) {
                 kernel::join_apart(&bodies).ok().flatten()
-            } else if let Some((apart, meeting)) = split_apart(&bodies) {
-                // Some tools meet or touch another, most do not: those that meet none are one
-                // tool of many pieces, and the few that meet are cut one at a time, as before.
-                return join_those_apart(tools, &apart, &meeting);
+            } else if let Some(clusters) = meeting_clusters(&bodies) {
+                // Some tools meet or touch another: the tools of each cluster that meet are
+                // joined by their exact union, and the clusters, apart from each other, are
+                // one tool of many pieces.
+                return join_clusters(tools, &clusters);
             } else {
                 None
             }
@@ -10181,13 +10182,14 @@ fn clear_group_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     })
 }
 
-/// The tools `bodies` as indices: those that meet no other tool, and those that meet or touch at
-/// least one. Found from the pairs whose boxes meet: each such pair's exact union says whether
-/// the two meet ([`apart_by_union`], two small tools, far cheaper than one union of all of them).
-/// `None` when that cannot be shown (a mesh, no exact box), when fewer than two tools meet none
-/// (nothing to gain), or when so many pairs have close boxes that the union of all of them is
-/// the cheaper test.
-fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
+/// The tools `bodies` as clusters of indices: the connected parts of the graph of the pairs that
+/// meet or touch, each pair decided on the exact shapes. Only pairs whose exact boxes meet are
+/// tested, each by its exact union ([`apart_by_union`], two small tools, far cheaper than one
+/// union of all of them); tools whose boxes are apart are apart. So no two clusters meet or
+/// touch. `None` when that cannot be shown (a mesh, no exact box), when every tool is in one
+/// cluster (nothing to gain), or when so many pairs have close boxes that the union of all of
+/// them is the cheaper test.
+fn meeting_clusters(bodies: &[Body]) -> Option<Vec<Vec<usize>>> {
     if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
         return None;
     }
@@ -10195,7 +10197,8 @@ fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&i, &j| boxes.get(i).map_or(0.0, |b| b.min.x).total_cmp(&boxes.get(j).map_or(0.0, |b| b.min.x)));
     let limit = bodies.len() * MAX_CLOSE_PAIRS_PER_TOOL;
-    let mut meets = vec![false; bodies.len()];
+    // Each tool's cluster, as a parent link to a tool of the same cluster (union-find).
+    let mut parent: Vec<usize> = (0..bodies.len()).collect();
     let mut close = 0usize;
     for (k, &i) in order.iter().enumerate() {
         let a = boxes.get(i)?;
@@ -10207,41 +10210,83 @@ fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
             if more::boxes_apart(&Some(*a), &Some(*b)) {
                 continue;
             }
+            let (ri, rj) = (cluster_root(&mut parent, i)?, cluster_root(&mut parent, j)?);
+            if ri == rj {
+                // Already one cluster: whether these two meet changes nothing.
+                continue;
+            }
             close += 1;
             if close > limit {
                 return None;
             }
             if !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
-                *meets.get_mut(i)? = true;
-                *meets.get_mut(j)? = true;
+                *parent.get_mut(ri.max(rj))? = ri.min(rj);
             }
         }
     }
-    let (meeting, apart): (Vec<usize>, Vec<usize>) = (0..bodies.len()).partition(|&i| meets.get(i).copied().unwrap_or(true));
-    (apart.len() >= 2).then_some((apart, meeting))
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    let mut slot: Vec<Option<usize>> = vec![None; bodies.len()];
+    for i in 0..bodies.len() {
+        let r = cluster_root(&mut parent, i)?;
+        match *slot.get(r)? {
+            Some(c) => clusters.get_mut(c)?.push(i),
+            None => {
+                *slot.get_mut(r)? = Some(clusters.len());
+                clusters.push(vec![i]);
+            }
+        }
+    }
+    (clusters.len() >= 2).then_some(clusters)
 }
 
-/// Close box pairs for each tool [`split_apart`] tests exactly, at most.
+/// The cluster `i` is in: the end of its parent links, each link on the way shortened.
+fn cluster_root(parent: &mut [usize], i: usize) -> Option<usize> {
+    let mut r = i;
+    while *parent.get(r)? != r {
+        r = *parent.get(r)?;
+    }
+    let mut j = i;
+    while j != r {
+        let next = *parent.get(j)?;
+        *parent.get_mut(j)? = r;
+        j = next;
+    }
+    Some(r)
+}
+
+/// Close box pairs for each tool [`meeting_clusters`] tests exactly, at most.
 const MAX_CLOSE_PAIRS_PER_TOOL: usize = 8;
 
-/// `tools` with those at `apart` (meeting no other tool, [`split_apart`]) joined as one tool of
-/// that many pieces, and those at `meeting` left as they are, after it.
-fn join_those_apart(tools: Vec<Traced>, apart: &[usize], meeting: &[usize]) -> Result<Vec<Traced>> {
+/// `tools` with each of `clusters` ([`meeting_clusters`]: no two meet or touch) as one tool, the
+/// exact union of its tools, and those tools joined as one tool of that many pieces. Cutting by
+/// the union of tools cuts what cutting by each in turn does. A cluster whose union fails keeps
+/// its tools, cut one at a time after the joined tool, as before.
+fn join_clusters(tools: Vec<Traced>, clusters: &[Vec<usize>]) -> Result<Vec<Traced>> {
     let mut tools: Vec<Option<Traced>> = tools.into_iter().map(Some).collect();
-    let mut take = |ids: &[usize]| -> Vec<Traced> { ids.iter().filter_map(|&i| tools.get_mut(i).and_then(Option::take)).collect() };
-    let group = take(apart);
-    let rest = take(meeting);
-    let bodies: Vec<Body> = group.iter().map(|t| t.body.clone()).collect();
+    let mut pieces: Vec<Traced> = Vec::with_capacity(clusters.len());
+    let mut rest: Vec<Traced> = Vec::new();
+    for cluster in clusters {
+        let mut group: Vec<Traced> = cluster.iter().filter_map(|&i| tools.get_mut(i).and_then(Option::take)).collect();
+        if group.len() < 2 {
+            pieces.append(&mut group);
+            continue;
+        }
+        match union_all(&group.iter().collect::<Vec<_>>()) {
+            Ok(one) => pieces.push(one.with_recipe(recipe_of(&group))),
+            Err(_) => rest.append(&mut group),
+        }
+    }
+    let bodies: Vec<Body> = pieces.iter().map(|t| t.body.clone()).collect();
     let one = kernel::join_apart(&bodies).ok().flatten();
     #[cfg(test)]
-    cost_tests::count(|c| c.cut_tools += one.as_ref().map_or(group.len(), |_| 1) + rest.len());
+    cost_tests::count(|c| c.cut_tools += one.as_ref().map_or(pieces.len(), |_| 1) + rest.len());
     let mut out = Vec::with_capacity(rest.len() + 1);
     match one {
         Some(one) => {
-            let recipe = recipe_of(&group);
-            out.push(Traced::step(one, &group.iter().collect::<Vec<_>>()).with_recipe(recipe));
+            let recipe = recipe_of(&pieces);
+            out.push(Traced::step(one, &pieces.iter().collect::<Vec<_>>()).with_recipe(recipe));
         }
-        None => out.extend(group),
+        None => out.extend(pieces),
     }
     out.extend(rest);
     Ok(out)
