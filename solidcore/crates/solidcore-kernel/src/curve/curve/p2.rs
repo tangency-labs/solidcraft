@@ -1074,7 +1074,7 @@ impl Curve {
     /// evaluates ([`BSplineCurve::piece_hull_points`]). `None` for the other kinds and when
     /// no such piece is certain.
     #[must_use]
-    pub(crate) fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
+    pub fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
         match &self.kind {
             CurveKind::Line(l) => l.segment_over(interval).map(Vec::from),
             CurveKind::BSpline(b) => b.piece_hull_points(interval),

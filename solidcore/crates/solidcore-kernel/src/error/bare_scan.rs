@@ -307,12 +307,42 @@ pub(in crate::error) fn bare_sites(code: &str) -> usize {
 /// path. Test files (`tests.rs`, `*_tests.rs`, anything under a `tests/` directory) and
 /// the files of modules declared `#[cfg(test)] mod x;` are skipped. At least `least`
 /// `.rs` files must be found.
+///
+/// An area cut into a layer crate of its own ([`LAYER_CRATES`]) is read there too, under the
+/// same paths: the kernel keeps what the layers below name, the layer crate the rest.
 pub(in crate::error) fn library_files(area: &str, least: usize) -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths: Vec<PathBuf> = vec![root.join(format!("{area}.rs"))];
-    rust_files_under(&root.join(area), &mut paths);
-    library_files_at(&root, &paths, least)
+    let kernel = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut roots = vec![kernel];
+    roots.extend(LAYER_CRATES.iter().map(|c| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(c)
+            .join("src")
+    }));
+    let mut found = 0;
+    let mut files = Vec::new();
+    for root in roots {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let top = root.join(format!("{area}.rs"));
+        if top.is_file() {
+            paths.push(top);
+        }
+        if root.join(area).is_dir() {
+            rust_files_under(&root.join(area), &mut paths);
+        }
+        found += paths.len();
+        files.extend(library_files_at(&root, &paths, 0));
+    }
+    assert!(
+        found >= least,
+        "{found} files of {area}, at least {least} expected"
+    );
+    files.sort();
+    files
 }
+
+/// The kernel's layer crates, which hold the areas cut out of `solidcore-kernel`.
+const LAYER_CRATES: [&str; 1] = ["solidcore-offset"];
 
 /// The library files of a whole crate, everything under `<crate_dir>/src`, as
 /// (path relative to `src` with `/` separators, text with LF line ends), sorted by path,

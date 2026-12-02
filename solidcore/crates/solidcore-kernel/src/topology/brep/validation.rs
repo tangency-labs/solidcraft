@@ -40,7 +40,7 @@ pub use pointers::{
     PointerCheck,
 };
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
-pub(crate) use soundness::lost_manifold;
+pub use soundness::lost_manifold;
 pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};
 pub use wide_vertices::update_tolerances_after_boolean;
 

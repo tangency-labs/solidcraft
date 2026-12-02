@@ -6,3 +6,4 @@
 #![forbid(unsafe_code)]
 
 pub use solidcore_kernel::*;
+pub use solidcore_offset::{offset, topology};

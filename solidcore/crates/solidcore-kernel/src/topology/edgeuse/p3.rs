@@ -2306,7 +2306,7 @@ fn refit_raising_trim(
 /// # Errors
 ///
 /// Those of [`trim_deviation_bound`].
-pub(crate) fn trim_raise_distance(
+pub fn trim_raise_distance(
     k: &Kernel,
     b: &mut Brep,
     eu: EdgeuseId,

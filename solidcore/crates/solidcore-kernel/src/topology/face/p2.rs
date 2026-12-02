@@ -973,7 +973,7 @@ pub(crate) fn classify_interval_on_face(
 /// One interval of [`classify_free_curve_on_face`]: its parameter interval, the class of
 /// its interior, and the class of each end with the edge it lies on (`None` off an edge).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FaceCurveRun {
+pub struct FaceCurveRun {
     /// `m_vInterval`.
     pub interval: Extent1d,
     /// `m_vStart`'s class and edge.
@@ -1001,7 +1001,7 @@ pub(crate) struct FaceCurveRun {
 /// # Errors
 ///
 /// Those of [`curve_on_classify_mut`].
-pub(crate) fn classify_free_curve_on_face(
+pub fn classify_free_curve_on_face(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,

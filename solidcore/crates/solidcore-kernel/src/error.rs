@@ -124,8 +124,8 @@ pub mod topology;
 
 use crate::math::Point3;
 use crate::topology::{
-    Brep, BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopId, LoopuseId, RegionId, ShellId,
-    VertexId, VertexuseId,
+    BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopId, LoopuseId, RegionId, ShellId, VertexId,
+    VertexuseId,
 };
 
 /// Shorthand for `core::result::Result<T, SolidError>`.
@@ -134,7 +134,7 @@ pub type Result<T, E = SolidError> = core::result::Result<T, E>;
 /// The value of a call whose failing status upstream ignores: `Some` on success,
 /// `None` on failure; unported dependencies, cooperative cancellations, and preparation
 /// requests still propagate.
-pub(crate) fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
+pub fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
         Err(e)
@@ -174,7 +174,7 @@ pub fn native_failure<T>(r: Result<T>) -> Result<Option<T>> {
 /// The status of a call upstream ignores: `Ok` for any result but
 /// [`SolidError::Unported`], [`SolidError::Cancelled`], or
 /// [`SolidError::PreparationRequired`].
-pub(crate) fn ignore_status<T>(r: Result<T>) -> Result<()> {
+pub fn ignore_status<T>(r: Result<T>) -> Result<()> {
     ignored(r).map(|_| ())
 }
 
@@ -573,8 +573,7 @@ fn fmt_entity(entity: Option<EntityRef>) -> String {
 /// An edge of the caller's body (the target an operation edits), as a failure's [`Site`]
 /// names it. Built only by the mapping from an operation's own objects to the caller's
 /// body (for the blend, [`TargetEdge::of_fillet_object`], the mapping the fillet session's
-/// `fit_size` uses; for offsets, [`TargetEdge::of_offset_edgeuse`], the executive's
-/// provenance), so an id of an intermediate body cannot be named.
+/// `fit_size` uses; for offsets, the executive's provenance, `OffsetExecutive::original_edge`), so an id of an intermediate body cannot be named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetEdge(EdgeId);
 
@@ -600,22 +599,6 @@ fn target_entity(
 }
 
 impl TargetEdge {
-    /// The caller's edge the executive made an offset edge use from, also consulting
-    /// its mate's provenance. Missing or ambiguous provenance names no caller edge.
-    #[must_use]
-    pub(crate) fn of_offset_edgeuse(
-        executive: &crate::offset::offset_executive::p1::OffsetExecutive,
-        original: &Brep,
-        offset: &Brep,
-        edgeuse: EdgeuseId,
-    ) -> Option<Self> {
-        executive
-            .original_edge(original, offset, edgeuse)
-            .ok()
-            .flatten()
-            .map(Self)
-    }
-
     /// The edge of the caller's body a blend object is: `Some` only for an edge of the fillet
     /// session's target body.
     #[must_use]
@@ -643,17 +626,6 @@ impl TargetEdge {
 }
 
 impl TargetFace {
-    /// The caller's face the executive made an offset face from. Missing or
-    /// ambiguous provenance names no caller face.
-    #[must_use]
-    pub(crate) fn of_offset_face(
-        executive: &crate::offset::offset_executive::p1::OffsetExecutive,
-        original: &Brep,
-        face: FaceId,
-    ) -> Option<Self> {
-        executive.original_face(original, face).map(Self)
-    }
-
     /// The face of the caller's body a blend object is: `Some` only for a face of the fillet
     /// session's target body.
     #[must_use]
@@ -946,7 +918,7 @@ pub struct Failure {
     /// decisions that read it before the record existed. [`SolidError::or_at`] never
     /// writes it, so no outcome depends on filling a site. It goes as the sites move onto
     /// [`Failure::site`].
-    pub(crate) entity: Option<EntityRef>,
+    pub entity: Option<EntityRef>,
     /// The status the pinned C++ reports for this failure: a comparison detail, read
     /// only through [`SolidError::sm_status`]. It is recorded where the failure is made
     /// because it depends on the call path, not only on the reason (a refusal the C++
@@ -1001,7 +973,7 @@ impl Failure {
     /// The same failure, with `status` as the one the pinned C++ reports for it (a
     /// comparison detail, for a failure whose phrase is not a typed reason).
     #[must_use]
-    pub(crate) fn with_status(mut self, status: i32) -> Self {
+    pub fn with_status(mut self, status: i32) -> Self {
         self.status = status;
         self
     }
@@ -1913,7 +1885,7 @@ impl SolidError {
     /// upstream status use it so that they treat both alike; it goes with `Upstream` in
     /// the last PR of the typed-errors work.
     #[must_use]
-    pub(crate) fn upstream_status(&self) -> Option<i32> {
+    pub fn upstream_status(&self) -> Option<i32> {
         match self {
             Self::Upstream { code, .. } => Some(*code),
             Self::Failed(f) => match &f.reason {
@@ -2190,11 +2162,7 @@ impl SolidError {
 
     /// [`SolidError::Failed`] for a stage whose failure upstream reports as a generic
     /// `SER(SM_ERR)`: status [`SM_ERR`], keeping `cause`, the stage's error (#2511).
-    pub(crate) fn failed_after(
-        operation: &'static str,
-        what: &'static str,
-        cause: SolidError,
-    ) -> Self {
+    pub fn failed_after(operation: &'static str, what: &'static str, cause: SolidError) -> Self {
         Failure::new(operation, Reason::Failed(what))
             .caused_by(cause)
             .into_error()
@@ -3598,8 +3566,16 @@ mod tests {
     #[test]
     fn the_b_spline_methods_build_no_bare_statuses() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // a file of an area cut into its layer crate is read there, under the same path
+        let offset = src.join("../../solidcore-offset/src");
         let library = |rel: &str| {
-            let text = std::fs::read_to_string(src.join(rel))
+            let here = src.join(rel);
+            let path = if here.is_file() {
+                here
+            } else {
+                offset.join(rel)
+            };
+            let text = std::fs::read_to_string(path)
                 .expect("read")
                 .replace("\r\n", "\n");
             bare_scan::library_code(&text)
@@ -3853,7 +3829,7 @@ pub(crate) mod replaced_upstream_samples {
         };
         #[rustfmt::skip] // one file per line, so conversions in parallel merge cleanly
         const PINNED: &[(&str, usize)] = &[
-            ("solidcore/src/offset/offset_executive/p2.rs", 1),
+            ("solidcore-offset/src/offset/offset_executive/p2.rs", 1),
         ];
         assert_pinned("generic phrase-cause sites", &crate_sites(&PHRASES), PINNED);
     }

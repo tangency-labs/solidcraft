@@ -1054,7 +1054,8 @@ pub fn make_vertex_split_edge_with_kernel_context(
     )
 }
 
-pub(crate) fn make_vertex_split_edge_with_state(
+/// `make_vertex_split_edge` reporting to the notification state the caller holds.
+pub fn make_vertex_split_edge_with_state(
     k: &mut Kernel,
     b: &mut Brep,
     edge_id: EdgeId,

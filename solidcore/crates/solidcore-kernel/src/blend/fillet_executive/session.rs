@@ -2406,7 +2406,7 @@ impl<'target> FilletSession<'target> {
     /// Native invalid input for an empty edge list or mismatched list sizes; real
     /// parameter/constructor/loader errors.
     #[allow(clippy::too_many_arguments)] // the native overload's parameters
-    pub(crate) fn prepare_per_edge_solvers(
+    pub fn prepare_per_edge_solvers(
         &mut self,
         k: &mut Kernel,
         edges: &[EdgeId],

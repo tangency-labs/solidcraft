@@ -48,10 +48,11 @@ path = "tests/panic_fuzz.rs"
 [features]
 # The profiler (`solidcore::profile`): scopes and counters recorded in `Kernel::profiler`,
 # written as JSON Lines. Off, every scope compiles to nothing. Results never depend on it.
-profile = ["solidcore-kernel/profile"]
+profile = ["solidcore-kernel/profile", "solidcore-offset/profile"]
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+solidcore-offset = { version = "1.0.1", path = "../solidcore-offset" }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

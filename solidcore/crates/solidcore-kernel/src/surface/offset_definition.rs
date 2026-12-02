@@ -686,7 +686,7 @@ fn proved_net_bound(
 /// # Errors
 ///
 /// Those of [`proved_net_bound`].
-pub(crate) fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> Result<f64> {
+pub fn sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64) -> Result<f64> {
     proved_net_bound(k, base, net, &OffsetMap::default(), d)
 }
 

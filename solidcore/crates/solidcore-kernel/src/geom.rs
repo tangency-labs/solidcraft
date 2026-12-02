@@ -18,7 +18,7 @@ pub mod content;
 pub mod context;
 pub mod curve_sweep;
 pub mod datum;
-pub(crate) mod expansion;
+pub mod expansion;
 pub mod extended_levels;
 pub mod extent1d;
 pub mod extent2d;

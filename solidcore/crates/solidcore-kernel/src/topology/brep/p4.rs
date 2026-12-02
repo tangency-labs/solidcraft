@@ -2016,7 +2016,7 @@ pub(crate) fn stitch_one_solid_with_identity(
 }
 
 /// Stitch with the actual caller's notification state; no call-local edit stores.
-pub(crate) fn stitch_faces_with_context<'a>(
+pub fn stitch_faces_with_context<'a>(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,

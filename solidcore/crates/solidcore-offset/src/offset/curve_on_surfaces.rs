@@ -987,7 +987,7 @@ mod tests {
     fn tilt_cyl_old_offset_edge_is_off_its_plane_and_the_intersection_is_on_both() {
         let data: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/data/issue_15282_tilt_cyl_mate_pair.json"
+            "/../solidcore-kernel/tests/data/issue_15282_tilt_cyl_mate_pair.json"
         )))
         .expect("fixture");
         let tol = data["tol"].as_f64().expect("tol");

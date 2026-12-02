@@ -830,7 +830,7 @@ impl Context {
     ///
     /// `InvalidInput`, before anything moves, when they are already lent (a nested
     /// lend would notify nobody, in another domain).
-    pub(crate) fn with_notification_context<T>(
+    pub fn with_notification_context<T>(
         k: &mut Kernel,
         action: impl FnOnce(&mut Kernel, &mut Context) -> T,
     ) -> Result<T> {
@@ -857,7 +857,7 @@ impl Context {
     /// unwinds: upstream has one context, so an edit nested in the lend notifies
     /// and names through it like any other. With no stand-in, or a kernel context
     /// that is not lent, `action` runs as is.
-    pub(crate) fn with_lease_returned<T>(
+    pub fn with_lease_returned<T>(
         k: &mut Kernel,
         lent: Option<&mut Self>,
         action: impl FnOnce(&mut Kernel) -> T,

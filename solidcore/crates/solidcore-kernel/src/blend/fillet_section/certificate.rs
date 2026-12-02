@@ -189,7 +189,7 @@ use super::taylor_model::Tm;
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
-pub(crate) use crate::geom::nurbs_enclosure::{
+pub use crate::geom::nurbs_enclosure::{
     at1, below_continuity, knot_cuts, partials_hull, partials_over_piece, pw_at, Shift, IZ,
 };
 pub use crate::geom::nurbs_enclosure::{

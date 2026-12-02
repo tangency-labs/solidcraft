@@ -877,15 +877,15 @@ crates/solidcore-kernel/src/offset/construction/sheets.rs	least_radius	f64::clam
 crates/solidcore-kernel/src/offset/construction/sheets.rs	local	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/offset/construction/sheets.rs	local	f64::clamp	2	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/offset/construction/sheets.rs	span_of	windows	1	proven	windows(2)	constant non-zero size
-crates/solidcore-kernel/src/offset/offset_executive/consumed.rs	hull	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
-crates/solidcore-kernel/src/offset/offset_executive/p1.rs	sort_edgeuses	swap	1	open	swap(i - 1, i)	
-crates/solidcore-kernel/src/offset/offset_executive/p2.rs	api_shell_brep_full	with_capacity	1	open	Vec::with_capacity(faces.len())	
-crates/solidcore-kernel/src/offset/offset_executive/step_gaps.rs	OffsetExecutive::split_corner_vertices	int-rem	1	open	(kk + 1) % num	
-crates/solidcore-kernel/src/offset/offset_faces.rs	OffsetFacesExecutive::join_across_closed_walls	Vec::remove	1	proven	remove(at)	at comes from position() over the same Vec just above
-crates/solidcore-kernel/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::create_step_wall	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	1	open	(j + 1) % curves.len()	
-crates/solidcore-kernel/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	2	proven	(kk + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	3	proven	(other + 1) % 3	constant non-zero divisor
+crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
+crates/solidcore-offset/src/offset/offset_executive/p1.rs	sort_edgeuses	swap	1	open	swap(i - 1, i)	
+crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full	with_capacity	1	open	Vec::with_capacity(faces.len())	
+crates/solidcore-offset/src/offset/offset_executive/step_gaps.rs	OffsetExecutive::split_corner_vertices	int-rem	1	open	(kk + 1) % num	
+crates/solidcore-offset/src/offset/offset_faces.rs	OffsetFacesExecutive::join_across_closed_walls	Vec::remove	1	proven	remove(at)	at comes from position() over the same Vec just above
+crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::create_step_wall	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	1	open	(j + 1) % curves.len()	
+crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	2	proven	(kk + 1) % 3	constant non-zero divisor
+crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	3	proven	(other + 1) % 3	constant non-zero divisor
 crates/solidcore-kernel/src/plate_contact.rs	footprint_across	int-rem	1	proven	held_by.len() % 2	constant non-zero divisor
 crates/solidcore-kernel/src/plate_contact.rs	footprint_across	int-rem	2	proven	held_by.len() % 2	constant non-zero divisor
 crates/solidcore-kernel/src/plate_contact.rs	seg_distance	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
@@ -1116,7 +1116,7 @@ crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	body_pair_mut	split_at
 crates/solidcore-kernel/src/tab_slot.rs	vary	with_capacity	1	proven	Vec::with_capacity(starts.len())	starts.len() of a slice already in memory
 crates/solidcore-kernel/src/topology.rs	Brep::add_loop	with_capacity	1	open	Vec::with_capacity(edges.len())	
 crates/solidcore-kernel/src/topology.rs	Brep::end_surface_owner_cleared	Vec::remove	1	open	remove(i)	
-crates/solidcore-kernel/src/topology/brep/local_operation.rs	local_operation	with_capacity	1	open	Vec::with_capacity(all_faces.len())	
+crates/solidcore-offset/src/topology/brep/local_operation.rs	local_operation	with_capacity	1	open	Vec::with_capacity(all_faces.len())	
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::fix_region_order	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::set_region_list_head	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
 crates/solidcore-kernel/src/topology/brep/p1.rs	create_corner_blend	Vec::insert	1	proven	insert(2 - ii, Curve::from(top_curve))	ii is in 0..2 and all four parallel Vecs have at least two entries

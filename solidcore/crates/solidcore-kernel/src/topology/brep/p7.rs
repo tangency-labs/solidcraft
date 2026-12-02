@@ -1274,7 +1274,7 @@ pub fn make_face_with_curve_owners(
 /// # Errors
 /// As [`make_face_with_curves`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn make_face_with_curve_owners_at_vertices(
+pub fn make_face_with_curve_owners_at_vertices(
     k: &mut Kernel,
     b: &mut Brep,
     region: Option<RegionId>,
@@ -1343,7 +1343,8 @@ pub fn make_face_with_curves_with_kernel_context(
     )
 }
 
-pub(crate) fn make_face_with_curves_with_state(
+/// `make_face_with_curves` reporting to the notification state the caller holds.
+pub fn make_face_with_curves_with_state(
     k: &mut Kernel,
     b: &mut Brep,
     region: Option<RegionId>,

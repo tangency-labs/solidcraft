@@ -5028,7 +5028,7 @@ mod tests {
     /// spine continued 15 past each end.
     #[test]
     fn a_rounds_margin_is_its_net_continued_past_its_supports() {
-        let (kernel, pb) = crate::surface::extend::tests::round_blend(1, true);
+        let (kernel, pb) = crate::surface::extend::test_support::round_blend(1, true);
         let round = Surface::from(pb);
         let margin = 15.0;
         assert!(round

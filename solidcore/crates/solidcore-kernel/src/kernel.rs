@@ -912,7 +912,7 @@ impl WorkCounters {
     }
 
     /// Counts one shell of a whole body.
-    pub(crate) fn add_shell(&self) {
+    pub fn add_shell(&self) {
         self.shells.set(self.shells.get().saturating_add(1));
     }
 
