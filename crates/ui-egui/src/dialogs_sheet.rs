@@ -699,19 +699,17 @@ pub(crate) fn recognize_inputs() -> Vec<SelInput> {
     ]
 }
 
-/// The definition body name every picked edge in input 0 lies on, when all picked edges belong to
-/// one body (#25467). Used to pass `body` explicitly when more than one sheet exists so coincident
-/// edges on a hidden or inactive component are never targeted instead of the picked sheet.
-fn picked_edge_body(s: &solidcraft_engine::Session, inputs: &[SelInput]) -> Option<String> {
+/// The world body name every picked edge in input 0 lies on, when all picked edges belong to one
+/// occurrence (#25467). Keeping the world name preserves the exact occurrence frame in
+/// `solidcraft_engine::frames` (for nested or repeated placements) and ensures coincident edges on
+/// a hidden or inactive component are never targeted instead of the picked sheet.
+fn picked_edge_body(inputs: &[SelInput]) -> Option<String> {
     let mut names = items(inputs, 0).iter().filter_map(|sel| match sel {
         Sel::Edge { body, .. } if !body.is_empty() => Some(body.as_str()),
         _ => None,
     });
     let first = names.next()?;
-    let world = crate::open_meshing::session_world(s);
-    let def_name = |name: &str| world.body(name).and_then(|b| b.source_name.as_deref()).unwrap_or(name).to_string();
-    let target = def_name(first);
-    names.all(|n| def_name(n) == target).then_some(target)
+    names.all(|n| n == first).then(|| first.to_string())
 }
 
 /// The body a dialog's picks are on: the body picked, or the one its faces or edges are on.
@@ -1977,7 +1975,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                     let mut p = json!({"type": "edge", "edges": flange_edges_segmented(inputs, own, segments)?, "height": height, "angle": angle,
                         "position": POSITIONS.get(*position).copied().unwrap_or("inside")});
                     if (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body"))
-                        && let Some(body) = picked_edge_body(s, inputs)
+                        && let Some(body) = picked_edge_body(inputs)
                     {
                         p["body"] = json!(body);
                     }
@@ -2079,7 +2077,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             let mut p = json!({"edges": edges});
             if (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body"))
-                && let Some(body) = picked_edge_body(s, inputs)
+                && let Some(body) = picked_edge_body(inputs)
             {
                 p["body"] = json!(body);
             }
@@ -2124,7 +2122,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             let sketch = crate::dialogs::picks_sketch(app, picks, None).ok_or("the path's sketch is gone")?;
             let mut p = json!({"edge": edge, "sketch": sketch, "curves": curves});
             if (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body"))
-                && let Some(body) = picked_edge_body(s, inputs)
+                && let Some(body) = picked_edge_body(inputs)
             {
                 p["body"] = json!(body);
             }

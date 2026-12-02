@@ -9904,11 +9904,18 @@ pub(crate) fn edge_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 }
 
 /// [`edge_sel`], searching only the body called `only` when given (a pick saved on that body).
+/// Matches the exact world name when present, else any placed occurrence whose definition name is
+/// `only` (for bodies under a nested or repeated occurrence such as `Sheet (Assembly/Leaf)`).
 pub(crate) fn edge_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<Sel> {
     let st = crate::open_meshing::session_world(s);
     let frames = stored_frames(s);
+    let exact_world = only.is_some_and(|n| st.bodies.iter().any(|b| b.name == n));
     let mut best: Option<(f64, Sel)> = None;
-    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+    for b in st.bodies.iter().filter(|b| match only {
+        None => true,
+        Some(n) if exact_world => b.name == n,
+        Some(n) => b.definition_name() == n,
+    }) {
         let p = stored_on(&frames, &b.name, p0);
         let m = b.mesh();
         for (i, e) in m.edges.iter().enumerate() {

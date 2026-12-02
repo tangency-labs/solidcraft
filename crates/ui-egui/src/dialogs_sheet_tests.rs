@@ -3130,4 +3130,27 @@ fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
     let st = app.session.model.state();
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap().sheet.panels.len(), 1);
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap().sheet.panels.len(), 2);
+
+    // A second translated occurrence of Child keeps its qualified world body name so frames.rs
+    // converts its world edge pick through the second placement's transform, not the first's.
+    app.run("occurrence.copy", json!({"component": "Child", "translate": [200, 0, 0]})).unwrap();
+    let world = crate::open_meshing::session_world(&app.session);
+    let second = world
+        .bodies
+        .iter()
+        .find(|b| b.definition_name() == "ChildSheet" && b.name != "ChildSheet")
+        .expect("second placement of ChildSheet")
+        .name
+        .clone();
+    app.start("sheet.flange");
+    let edge2 = crate::dialogs::edge_sel_on(&app.session, Some(&second), Vec3::new(200.0, 30.0, 0.0)).expect("second occurrence edge");
+    app.dialog.as_mut().unwrap().inputs[0].items.push(edge2);
+    let cmds2 = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds2[0].1["body"], second, "must preserve qualified occurrence name: {}", cmds2[0].1);
+    run_all(&mut app, cmds2);
+    assert_eq!(
+        app.session.model.state().surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap().sheet.panels.len(),
+        3,
+        "flange picked on the translated second occurrence must transform into ChildSheet's definition frame"
+    );
 }

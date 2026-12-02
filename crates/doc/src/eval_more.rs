@@ -933,17 +933,23 @@ fn surface_sheet_at(
         return st.surface_sheets.iter().position(|s| &s.body == n);
     }
     let p = pick?;
-    let find_in = |allowed: &dyn Fn(&crate::SurfaceSheet) -> bool| -> Option<usize> {
-        if let Some(n) = name.filter(|n| !n.is_empty())
-            && let Some(i) = st.surface_sheets.iter().position(|s| allowed(s) && named_free_edge(st, s, n, p).is_some())
-        {
-            return Some(i);
-        }
-        // A sheet that refuses the pick (a bend line, not a free edge) is the pick's, so its reason
-        // is the feature's.
-        st.surface_sheets.iter().position(|s| allowed(s) && !matches!(s.free_edge_at(p), Ok(None)))
-    };
-    find_in(&|s| sheet_in_exact_component(doc, st, s, owner)).or_else(|| find_in(&|s| sheet_within_component(doc, st, s, owner)))
+    let exact = |s: &crate::SurfaceSheet| sheet_in_exact_component(doc, st, s, owner);
+    let within = |s: &crate::SurfaceSheet| sheet_within_component(doc, st, s, owner);
+    if let Some(n) = name.filter(|n| !n.is_empty())
+        && let Some(i) = st
+            .surface_sheets
+            .iter()
+            .position(|s| exact(s) && named_free_edge(st, s, n, p).is_some())
+            .or_else(|| st.surface_sheets.iter().position(|s| within(s) && named_free_edge(st, s, n, p).is_some()))
+    {
+        return Some(i);
+    }
+    // A sheet that refuses the pick (a bend line, not a free edge) is the pick's, so its reason
+    // is the feature's.
+    st.surface_sheets
+        .iter()
+        .position(|s| exact(s) && !matches!(s.free_edge_at(p), Ok(None)))
+        .or_else(|| st.surface_sheets.iter().position(|s| within(s) && !matches!(s.free_edge_at(p), Ok(None))))
 }
 
 /// The sheet made from surfaces an edge flange on `edges` works on: the one [`surface_sheet_at`]
