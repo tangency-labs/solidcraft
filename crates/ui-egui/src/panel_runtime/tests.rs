@@ -645,8 +645,11 @@ fn fully_valid_saved_record_restores_without_a_notice() {
     assert!(restored.status.is_none(), "nothing was reset, so nothing is reported");
 }
 
+/// A saved production layout restored in a window too small for its panels is applied as it was
+/// saved: the small window hides the panels that have no room, so nothing fails, nothing waits for
+/// a retry and nothing is reported. In a large window afterwards the layout is the saved one.
 #[test]
-fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
+fn saved_production_layout_starts_in_a_small_window_without_a_recovery_notice() {
     for keep_status in [false, true] {
         let mut h = crate::scenario::Harness::new();
         let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
@@ -657,8 +660,8 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
         let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
         h.frame();
         let runtime = h.app.panel_runtime.as_ref().unwrap();
-        assert_eq!(runtime.last_error().unwrap().rule, Rule::NoSpace);
-        assert!(runtime.preferences.as_ref().unwrap().pending.is_some());
+        assert!(runtime.last_error().is_none(), "{:?}", runtime.last_error());
+        assert!(runtime.preferences.as_ref().unwrap().pending.is_none(), "nothing waits for a larger window");
         if keep_status {
             h.app.set_status("An unrelated message", false);
         }
