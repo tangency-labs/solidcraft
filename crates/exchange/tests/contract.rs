@@ -160,6 +160,7 @@ fn materials_carry_density_and_card_properties() {
     doc.user_materials.push(UserMaterial {
         name: "Alloy X".into(),
         density: 7.5,
+        origin: None,
         appearance: None,
         physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(&card).unwrap()),
     });
