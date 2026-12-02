@@ -266,13 +266,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nurbs-grid-mesh"
-version = "0.1.0"
-dependencies = [
- "solidcore",
-]
-
-[[package]]
 name = "ordered-float"
 version = "2.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -428,6 +421,7 @@ dependencies = [
  "solidcore-blend",
  "solidcore-kernel",
  "solidcore-offset",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -436,6 +430,7 @@ version = "1.0.1"
 dependencies = [
  "serde_json",
  "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -478,6 +473,7 @@ dependencies = [
  "serde_json",
  "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -519,6 +515,13 @@ dependencies = [
  "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]

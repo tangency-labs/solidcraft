@@ -44,8 +44,7 @@ from pathlib import Path
 
 LIST = Path("scripts/ci/panic-sites.tsv")
 # solidcore and the STEP crates SolidCraft links (solidcore-step: SolidCraft's STEP reader,
-# moved in by tangency-labs/solidcraft#13979). nurbs-grid-mesh is not here: nothing depends on
-# it, and docs/layers.md has it merged into solidcore-tess and then deleted.
+# moved in by tangency-labs/solidcraft#13979).
 CRATES = ["solidcore", "solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "step-export", "solidcore-step", "solidcore-cadir"]
 COLUMNS = ["file", "fn", "pattern", "n", "status", "code", "reason"]
 

@@ -572,7 +572,7 @@ pub fn read_public(root: &std::path::Path) -> Result<String, String> {
 /// Package names that are solidcore's, whichever way they come in. Anything else from
 /// tangency-labs/solidcore is caught by its source (`Dep::from_solidcore`).
 pub fn is_solidcore_name(name: &str) -> bool {
-    name == "solidcore" || name.starts_with("solidcore-") || name == "ssi" || name.starts_with("step-") || name == "nurbs-grid-mesh"
+    name == "solidcore" || name.starts_with("solidcore-") || name == "ssi" || name.starts_with("step-")
 }
 
 /// The seam rule: SolidCraft crosses into solidcore only through the public crates ([`SEAM_PUBLIC`]). Every other
@@ -1155,7 +1155,7 @@ mod tests {
             assert!(e[0].contains("crates/smlib") && e[0].contains("`solidcore`"), "{}", e[0]);
             assert!(e[0].contains("call solidcore-ops or solidcore-tess instead (solidcore docs/layers.md") && e[0].contains("solidcore_ops::Order"));
         }
-        for dep in ["solidcore-convert", "solidcore-ssi", "ssi", "step-import", "step-reader", "nurbs-grid-mesh"] {
+        for dep in ["solidcore-convert", "solidcore-ssi", "ssi", "step-import", "step-reader"] {
             assert_eq!(seam_check(&[seam_crate(dep, Normal, false)], "", PUB).len(), 1, "{dep}");
         }
         // a solidcore crate with a name this list does not know, found by where it comes from
