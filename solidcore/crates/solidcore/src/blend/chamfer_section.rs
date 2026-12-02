@@ -66,7 +66,9 @@ impl Support {
         let (along, towards) = if k.abs() < STRAIGHT {
             (s, 0.5 * k * s * s)
         } else {
-            (det::sin(k * s) / k, (1.0 - det::cos(k * s)) / k)
+            // 1 - cos(ks) as 2 sin^2(ks / 2): no cancellation for a small bend
+            let half = det::sin(0.5 * k * s);
+            (det::sin(k * s) / k, 2.0 * half * half / k)
         };
         add(scale(self.t, along), scale(self.m, towards))
     }
@@ -263,5 +265,15 @@ mod tests {
         let pa = add(a.point(0.3), scale(a.inward(0.3), ra));
         let pb = add(b.point(0.3), scale(b.inward(0.3), rb));
         assert!(close(pa[0], pb[0]) && close(pa[1], pb[1]));
+    }
+
+    /// A face that bends very little keeps its rise off the tangent: 10 along a bend of
+    /// 1e-10 rises k s^2 / 2 = 5e-9 (less 2e-28), where 1 - cos(k s) would cancel to nothing.
+    #[test]
+    fn a_slight_bend_keeps_its_rise() {
+        let [a, _] = supports(1.0, [1e-10, 0.0]);
+        let p = a.point(10.0);
+        assert!((p[1] - 5e-9).abs() <= 1e-12 * 5e-9, "{}", p[1]);
+        assert!((p[0] - 10.0).abs() <= 1e-12, "{}", p[0]);
     }
 }

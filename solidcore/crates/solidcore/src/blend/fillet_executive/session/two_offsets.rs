@@ -837,8 +837,15 @@ impl FilletSession<'_> {
                     let mut all = true;
                     for at in [0.5, 0.1, 0.3, 0.7, 0.9] {
                         let t = interval.evaluate(at);
-                        let here = section_bends(k, target, u0, u1, t)?;
-                        let w = wedge_at(k, target, u0, u1, t)?;
+                        // a station that cannot be evaluated (the faces' binormals parallel
+                        // there, a face without curvatures) is a section that varies
+                        let (Ok(here), Ok(w)) = (
+                            section_bends(k, target, u0, u1, t),
+                            wedge_at(k, target, u0, u1, t),
+                        ) else {
+                            all = false;
+                            break;
+                        };
                         match (here, bends) {
                             (Some(h), None) if all && at == 0.5 => bends = Some(h),
                             (Some(h), Some(b))
@@ -863,14 +870,25 @@ impl FilletSession<'_> {
                         } else {
                             bends
                         };
-                        let along_first = chamfer_section::offsets(wedge, bends, size)
-                            .map_err(|_| refused_size(id, size, wedge))?;
-                        let r = if on_second {
-                            [along_first[1], along_first[0]]
-                        } else {
-                            along_first
-                        };
-                        Some((ChamferDefinition::of_offsets(r, wedge)?, along_first))
+                        // Where the curved section has no chamfer of these sizes (the angle's
+                        // line misses the other face, the distances fold on the faces' curves,
+                        // the chord does not fit), or its offsets make no chamfer the edge's
+                        // definition can hold (setbacks that fold at this wedge), the straight
+                        // section is kept, as it was for every face before: this never refuses
+                        // a chamfer the straight section builds.
+                        chamfer_section::offsets(wedge, bends, size)
+                            .ok()
+                            .and_then(|along_first| {
+                                let r = if on_second {
+                                    [along_first[1], along_first[0]]
+                                } else {
+                                    along_first
+                                };
+                                ChamferDefinition::of_offsets(r, wedge)
+                                    .ok()
+                                    .filter(|c| c.offsets().is_ok())
+                                    .map(|c| (c, along_first))
+                            })
                     }
                     _ => None,
                 }
@@ -883,7 +901,10 @@ impl FilletSession<'_> {
             knife_sizes.push(None);
         }
         // The offsets on curves are taken only by a whole tangent chain: by every edge on it
-        // when each of them has them and they agree (a circle, or one split at a seam). An
+        // when each of them has them and they agree (a circle, or one split at a seam), compared
+        // in the sizes' frame, the first size's face first, as `alike` compares the sizes for the
+        // chain's wedge: an edge's own face order can differ along a chain (a cut face first on
+        // one edge and second on the next), and offsets in that order would never agree there. An
         // edge on a chain whose other edges keep straight sections, or other offsets, would
         // meet them at a smooth join with offsets they do not have, and the chamfer would find
         // no room there: then the whole chain keeps its straight sections. (They agree as the

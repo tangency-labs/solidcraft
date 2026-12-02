@@ -4235,6 +4235,24 @@ mod tests {
         );
     }
 
+    /// A distance along the sphere's arc with a shallow angle to it (0.3 at 5 degrees, 1 at 5
+    /// and at 15 degrees): measured on the faces' curves, its offsets make no chamfer the edge's
+    /// definition can hold (the setbacks they stand for fold at this wedge). So its sizes are
+    /// read on the straight section, as they were before the curves were measured, and it
+    /// builds one valid solid, as it did then, rather than being refused.
+    #[test]
+    fn a_shallow_angle_on_the_sphere_that_folds_on_its_curve_keeps_the_straight_section() {
+        let pin = sphere_ended_pin();
+        let before = crate::measure(&pin).unwrap().volume;
+        for (d, angle) in [(0.3, 5.0_f64), (1.0, 5.0), (1.0, 15.0)] {
+            let out = chamfer_sides(&pin, &[PIN_EDGE], d, ChamferSide::Angle(angle.to_radians()), true)
+                .unwrap_or_else(|e| panic!("{d} at {angle} degrees: {e}"));
+            let m = crate::measure(&out).unwrap();
+            assert!(m.shells == 1 && m.volume < before, "{d} at {angle} degrees");
+            assert!(out.validity().is_empty(), "{d} at {angle} degrees: {:?}", out.validity());
+        }
+    }
+
     /// The same two distances asked of the two faces unequal (0.3 on the cylinder, 0.2 on the
     /// sphere's arc), both ways round.
     #[test]
