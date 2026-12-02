@@ -61,12 +61,12 @@ mod tests {
         assert_eq!(spec, ops::default_spec());
         let field = [square(40.0)];
         let plan = plan_cell_grid(&field, &spec).unwrap();
-        assert_eq!(plan, ops::plan_cell_grid(&field, &spec).unwrap());
+        assert_eq!(plan, ops::plan_cell_grid(&Solidcore, &field, &spec).unwrap());
         let cell = plan.cells.first().unwrap();
-        assert_eq!(cell_regions(cell).unwrap(), ops::cell_regions(cell).unwrap());
+        assert_eq!(cell_regions(cell).unwrap(), ops::cell_regions(&Solidcore, cell).unwrap());
         // a refusal carries solidcore's words whole
         let bad = CellGridSpec { size: f64::NAN, ..spec };
-        let words = ops::plan_cell_grid(&field, &bad).unwrap_err().to_string();
+        let words = ops::plan_cell_grid(&Solidcore, &field, &bad).unwrap_err().to_string();
         assert_eq!(plan_cell_grid(&field, &bad).unwrap_err(), crate::KernelError::Invalid(words));
     }
 
@@ -80,10 +80,10 @@ mod tests {
         let cell = SketchCell { profile: square(8.0), origin: None, pitch_x: 12.0, pitch_y: 12.0, stagger: 0.5, cell_angle: 0.0, flip: false };
         let plan = plan_sketch_cell_grid(&field, &cell, &spec).unwrap();
         assert!(!plan.cells.is_empty());
-        assert_eq!(plan, ops::plan_sketch_cell_grid(&field, &cell, &spec).unwrap());
+        assert_eq!(plan, ops::plan_sketch_cell_grid(&Solidcore, &field, &cell, &spec).unwrap());
         // a refusal carries solidcore's words whole
         let bad = SketchCell { pitch_x: f64::NAN, ..cell };
-        let words = ops::plan_sketch_cell_grid(&field, &bad, &spec).unwrap_err().to_string();
+        let words = ops::plan_sketch_cell_grid(&Solidcore, &field, &bad, &spec).unwrap_err().to_string();
         assert_eq!(plan_sketch_cell_grid(&field, &bad, &spec).unwrap_err(), crate::KernelError::Invalid(words));
     }
 }

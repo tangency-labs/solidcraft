@@ -59,7 +59,7 @@ pub mod threads;
 pub mod topology;
 pub mod tube_cope;
 
-pub use affine::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad, SquareFaceLevel};
+pub use affine::{Affine, AffineRefused, AxisRefusal, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
 pub use cell_grid::{CellGrid, CellGridLimits};
 pub use curves::{CurveRefused, CurveSample, Curves};
 pub use dxf::Dxf;

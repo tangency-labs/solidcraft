@@ -453,7 +453,7 @@ pub(crate) fn keeps_rim(outline: &Region, (fields, keepouts): (bool, bool), piec
 }
 
 /// The cells of a voronoi grid over a field given as closed loops (see the module docs).
-pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
+pub(crate) fn plan<K: solidcraft_kernel_api::Affine>(kernel: &K, field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
     let lat = spec.lattice()?;
     // A voronoi grid has no lattice lines for a field edge to move in along: its snapped rim is
     // one web wide.
@@ -465,7 +465,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
         ));
     }
     let mut warnings = Vec::new();
-    let (loops, edges, flattened) = lattice_loops(field, spec, &mut warnings)?;
+    let (loops, edges, flattened) = lattice_loops(kernel, field, spec, &mut warnings)?;
     let mut field_clip = spec.clip;
     let mut keepout_clip = spec.keepout_clip.unwrap_or(spec.clip);
     // `Snap` fills the field up to a rim of one web: the cells are trimmed to the outline moved

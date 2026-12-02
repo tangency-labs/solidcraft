@@ -366,6 +366,7 @@ pub fn square_plane_offset(placement: &Matrix, origin: [f64; 3], normal: [f64; 3
 mod tests {
     use super::*;
     use solidcore_ops::{affine as ops, prism};
+    use solidcraft_kernel_api::SignedArea;
 
     #[test]
     fn routed_placement_maths_is_solidcores() {
@@ -386,6 +387,18 @@ mod tests {
         assert_eq!(rotation([0.0; 3], [0.0; 3], 1.0), Err(AffineRefused(words)));
         let words = ops::chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0).unwrap_err().to_string();
         assert_eq!(chord_coordinates(Vec2::new(0.5, 0.0), 1.0, 1.0), Err(AffineRefused(words)));
+        // a loop's exact area and a segment's point are solidcore's, its refusal in its words
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), Vec2::new(0.0, 2.0)]);
+        let area = prism::loop_area(&square).unwrap();
+        assert_eq!(Solidcore.loop_signed_area(&square), Ok(SignedArea { value: area.value, bound: area.bound }));
+        assert_eq!(Solidcore.loop_signed_area(&square).unwrap().sign(), Some(true));
+        let bad = Loop2 { segs: vec![Seg2::Arc { center: c, radius: f64::NAN, start: 0.0, sweep: 1.0 }] };
+        let words = prism::loop_area(&bad).unwrap_err().to_string();
+        assert_eq!(Solidcore.loop_signed_area(&bad), Err(AffineRefused(words)));
+        let arc = Seg2::Arc { center: c, radius: 2.0, start: 0.0, sweep: std::f64::consts::PI };
+        assert_eq!(Solidcore.segment_point(&arc, 0.5), prism::segment_point(&arc, 0.5));
+        let cubic = Seg2::Cubic { p0: c, p1: s, p2: e, p3: Vec2::new(1.0, 1.0) };
+        assert_eq!(Solidcore.segment_point(&cubic, 0.25), prism::segment_point(&cubic, 0.25));
         // the axis queries' refusals keep their kinds
         let id = ops::translation([0.0; 3]).unwrap();
         let flat = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];

@@ -9,7 +9,7 @@ use crate::vec::Vec2;
 use solidcraft_kernel_api::{Loop2 as RecordLoop2, Seg2 as RecordSeg2, Vec2 as RecordVec2};
 
 /// The record's point as the planner's.
-fn vec2(v: RecordVec2) -> Vec2 {
+pub(crate) fn vec2(v: RecordVec2) -> Vec2 {
     Vec2::new(v.x, v.y)
 }
 
@@ -30,7 +30,7 @@ fn seg2(s: &RecordSeg2) -> Seg2 {
 }
 
 /// The planner's segment as the record's, field for field.
-fn record_seg2(s: &Seg2) -> RecordSeg2 {
+pub(crate) fn record_seg2(s: &Seg2) -> RecordSeg2 {
     match *s {
         Seg2::Line { a, b } => RecordSeg2::Line { a: record_vec2(a), b: record_vec2(b) },
         Seg2::Arc { center, radius, start, sweep } => RecordSeg2::Arc { center: record_vec2(center), radius, start, sweep },
@@ -51,7 +51,7 @@ fn loop2(l: &RecordLoop2) -> Loop2 {
 }
 
 /// The planner's loop as the record's.
-fn record_loop2(l: &Loop2) -> RecordLoop2 {
+pub(crate) fn record_loop2(l: &Loop2) -> RecordLoop2 {
     RecordLoop2 { segs: l.segs.iter().map(record_seg2).collect() }
 }
 

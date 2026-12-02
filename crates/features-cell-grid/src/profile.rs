@@ -100,6 +100,14 @@ pub struct Loop2 {
     pub segs: Vec<Seg2>,
 }
 
+impl Loop2 {
+    /// Whether each segment ends within `tol` of where the next starts, round the loop.
+    #[must_use]
+    pub fn is_closed(&self, tol: f64) -> bool {
+        !self.segs.is_empty() && self.segs.iter().zip(self.segs.iter().cycle().skip(1)).all(|(a, b)| a.end().distance(b.start()) <= tol)
+    }
+}
+
 /// A planar region: its outer loop (counter-clockwise) less its holes (clockwise).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Region2 {

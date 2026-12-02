@@ -179,6 +179,16 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["develop", "features-plastic"],
 ];
 
+/// Reaches up the layers that only tests make (dev-dependencies): a feature crate's unit tests
+/// run its kernel calls on the solidcore backend (`solidcraft-kernel`'s `Solidcore`), as the app
+/// does; its own code still calls the kernel through kernel-api alone (stage B of #25258).
+pub const DEV_ONLY_UP: &[(&str, &str)] = &[("features-cell-grid", "kernel")];
+
+fn dev_only_allowed(from: &str, to: &str) -> bool {
+    let (from, to) = (short_name(from), short_name(to));
+    DEV_ONLY_UP.iter().any(|&(f, t)| f == from && t == to)
+}
+
 fn intra_layer_allowed(from: &str, to: &str) -> bool {
     let (from, to) = (short_name(from), short_name(to));
     INTRA_LAYER_ORDER.iter().any(|chain| match (chain.iter().position(|n| *n == from), chain.iter().position(|n| *n == to)) {
@@ -391,7 +401,8 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
                     Some(Class::Testkit) => {}
                     Some(dc) => {
                         let to = dc.layer().unwrap_or(u8::MAX);
-                        if to >= layer && !(to == layer && intra_layer_allowed(&c.name, &d.name)) {
+                        let dev_only = d.kind == DepKind::Dev && dev_only_allowed(&c.name, &d.name);
+                        if to >= layer && !(to == layer && intra_layer_allowed(&c.name, &d.name)) && !dev_only {
                             out.push(Violation::Upward {
                                 krate: c.name.clone(),
                                 dep: d.name.clone(),
@@ -953,6 +964,17 @@ mod tests {
     #[test]
     fn upward_dev_dependency_flagged() {
         let v = check(&[c("solidcraft-geom", &[("solidcraft-doc", Dev, true)])]);
+        assert!(matches!(v[..], [Violation::Upward { kind: Dev, .. }]));
+    }
+
+    /// A feature crate's tests may run on the solidcore backend; its own code may not, and no
+    /// other crate's tests may reach up.
+    #[test]
+    fn listed_feature_crate_dev_dependency_on_the_kernel_allowed() {
+        assert!(check(&[c("solidcraft-features-cell-grid", &[("solidcraft-kernel", Dev, true)])]).is_empty());
+        let v = check(&[c("solidcraft-features-cell-grid", &[("solidcraft-kernel", Normal, true)])]);
+        assert!(matches!(v[..], [Violation::Upward { kind: Normal, .. }]));
+        let v = check(&[c("solidcraft-features-holes", &[("solidcraft-kernel", Dev, true)])]);
         assert!(matches!(v[..], [Violation::Upward { kind: Dev, .. }]));
     }
 

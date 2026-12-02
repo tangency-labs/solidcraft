@@ -137,11 +137,11 @@ fn chords_within(chords: &[Vec2], limit: f64, dist: impl Fn(Vec2, Vec2) -> f64) 
 
 impl Edge {
     /// The edge of a segment (in the frame it is given in).
-    pub fn of(seg: &Seg2) -> Option<Edge> {
+    pub fn of<K: solidcraft_kernel_api::Affine>(kernel: &K, seg: &Seg2) -> Option<Edge> {
         Some(match *seg {
             Seg2::Line { a, b } => Edge::Line(a, b),
             Seg2::Arc { center, radius, start, sweep } => Edge::Arc { center, radius, start, sweep },
-            other => Edge::Curve { seg: other, chords: super::flatten(&other, CHORD)? },
+            other => Edge::Curve { seg: other, chords: super::flatten(kernel, &other, CHORD)? },
         })
     }
 

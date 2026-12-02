@@ -798,6 +798,24 @@ pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
 }
 
+/// The signed area of `lp` (positive counter-clockwise), the sum of its segments' Green terms,
+/// with a proved bound on its rounding ([`kp::Loop2::signed_area`]). A join left open within its
+/// tolerance counts as the straight chord across it.
+///
+/// # Errors
+/// The kernel's refusal, in its words: a malformed segment, or an area that is not finite.
+pub fn loop_area(lp: &Loop2) -> std::result::Result<kp::Area, solidcore::SolidError> {
+    convert::loop2(lp).signed_area()
+}
+
+/// The point a fraction `t` of the way along `seg`'s parameter (an arc's angle, a Bézier's own
+/// parameter), exactly as the kernel evaluates it ([`kp::Seg2::point_at`]): a point that is no
+/// number for a malformed segment.
+#[must_use]
+pub fn segment_point(seg: &Seg2, t: f64) -> Vec2 {
+    convert::record_vec2(convert::seg2(seg).point_at(t))
+}
+
 /// Where a point lies against a planar region ([`region_place`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionPlace {

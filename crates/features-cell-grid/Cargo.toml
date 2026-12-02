@@ -13,3 +13,7 @@ workspace = true
 [dependencies]
 solidcraft-kernel-api = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# The unit tests run the planner's kernel calls on the solidcore backend (tests only).
+solidcraft-kernel = { workspace = true }
