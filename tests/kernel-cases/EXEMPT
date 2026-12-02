@@ -301,8 +301,12 @@ library.create                    material libraries: tested in crates/engine/sr
 library.entry.add                 material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.copy                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.edit                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.favorite            material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.list                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.picks               material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.remove              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.status              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.update              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.export                    material and appearance libraries
 library.inspect                   material and appearance libraries
 library.places.add                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
