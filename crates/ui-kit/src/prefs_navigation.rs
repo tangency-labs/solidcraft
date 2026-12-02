@@ -30,6 +30,140 @@ pub enum NavButton {
     Left,
     Middle,
     Right,
+    /// The side "back" button (it still goes Back on a plain click).
+    Extra1,
+    /// The side "forward" button.
+    Extra2,
+    /// A further button of a mouse with many, by its number (6 to 16, as
+    /// [`egui::PointerButton::number`] counts them). Make one with [`NavButton::of_pointer`] or
+    /// [`NavButton::from_id`].
+    Numbered(u8),
+}
+
+/// The setting's names of the further buttons, from button 6.
+const NUMBERED_IDS: [&str; 11] =
+    ["button6", "button7", "button8", "button9", "button10", "button11", "button12", "button13", "button14", "button15", "button16"];
+
+impl NavButton {
+    /// The five buttons every mouse mapping names; the further ones are listed only once mapped.
+    pub const ALL: [NavButton; 5] = [NavButton::Left, NavButton::Middle, NavButton::Right, NavButton::Extra1, NavButton::Extra2];
+
+    /// The name the setting and the control channel use: `left`, `middle`, `right`, `extra1`,
+    /// `extra2`, or `button6` to `button16`.
+    pub fn id(self) -> &'static str {
+        match self {
+            NavButton::Left => "left",
+            NavButton::Middle => "middle",
+            NavButton::Right => "right",
+            NavButton::Extra1 => "extra1",
+            NavButton::Extra2 => "extra2",
+            NavButton::Numbered(n) => usize::from(n).checked_sub(6).and_then(|i| NUMBERED_IDS.get(i)).copied().unwrap_or(""),
+        }
+    }
+
+    /// The button a setting's name names.
+    pub fn from_id(id: &str) -> Option<NavButton> {
+        Self::ALL.into_iter().find(|b| b.id() == id).or_else(|| {
+            let i = NUMBERED_IDS.iter().position(|n| *n == id)?;
+            Some(NavButton::Numbered(u8::try_from(i + 6).ok()?))
+        })
+    }
+
+    /// The button egui reports as `button`.
+    pub fn of_pointer(button: egui::PointerButton) -> NavButton {
+        match button {
+            egui::PointerButton::Primary => NavButton::Left,
+            egui::PointerButton::Secondary => NavButton::Right,
+            egui::PointerButton::Middle => NavButton::Middle,
+            egui::PointerButton::Extra1 => NavButton::Extra1,
+            egui::PointerButton::Extra2 => NavButton::Extra2,
+            further => NavButton::Numbered(u8::try_from(further.number()).unwrap_or(u8::MAX)),
+        }
+    }
+
+    /// The button egui reports for this one.
+    pub fn pointer(self) -> Option<egui::PointerButton> {
+        match self {
+            NavButton::Left => Some(egui::PointerButton::Primary),
+            NavButton::Right => Some(egui::PointerButton::Secondary),
+            NavButton::Middle => Some(egui::PointerButton::Middle),
+            NavButton::Extra1 => Some(egui::PointerButton::Extra1),
+            NavButton::Extra2 => Some(egui::PointerButton::Extra2),
+            NavButton::Numbered(n) => egui::PointerButton::from_number(u16::from(n)).filter(|b| b.number() >= 6),
+        }
+    }
+
+    /// A button no mouse mapping uses: it does nothing until the user maps it.
+    pub fn is_side(self) -> bool {
+        matches!(self, NavButton::Extra1 | NavButton::Extra2 | NavButton::Numbered(_))
+    }
+
+    /// The further buttons the user mapped, in order of their numbers.
+    pub fn mapped_numbered(settings: &NavigationSettings) -> impl Iterator<Item = NavButton> {
+        let mut numbered: Vec<NavButton> =
+            settings.nav_button_map.keys().filter_map(|id| NavButton::from_id(id)).filter(|b| matches!(b, NavButton::Numbered(_))).collect();
+        numbered.sort_by_key(|b| b.pointer().map(egui::PointerButton::number));
+        numbered.into_iter()
+    }
+}
+
+/// A drag the user chose for a button in Preferences › Navigation: the action and the keys that
+/// must be held. `mode: None` is "Nothing".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavChoice {
+    pub keys: NavKeys,
+    pub mode: Option<NavMode>,
+}
+
+impl NavChoice {
+    /// The setting's text: `orbit`, `pan`, `zoom` or `none`, after the keys (`shift+`, `ctrl+`, `alt+`).
+    pub fn parse(text: &str) -> Option<NavChoice> {
+        let mut keys = NavKeys::NONE;
+        let mut rest = text;
+        loop {
+            if let Some(r) = rest.strip_prefix("shift+") {
+                keys.shift = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("ctrl+") {
+                keys.ctrl = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("alt+") {
+                keys.alt = true;
+                rest = r;
+            } else {
+                break;
+            }
+        }
+        let mode = match rest {
+            "orbit" => Some(NavMode::Orbit),
+            "pan" => Some(NavMode::Pan),
+            "zoom" => Some(NavMode::Zoom),
+            "none" => None,
+            _ => return None,
+        };
+        Some(NavChoice { keys, mode })
+    }
+
+    pub fn text(self) -> String {
+        let mut out = String::new();
+        for (on, name) in [(self.keys.shift, "shift+"), (self.keys.ctrl, "ctrl+"), (self.keys.alt, "alt+")] {
+            if on {
+                out.push_str(name);
+            }
+        }
+        out.push_str(match self.mode {
+            Some(NavMode::Orbit) => "orbit",
+            Some(NavMode::Pan) => "pan",
+            Some(NavMode::Zoom) => "zoom",
+            None => "none",
+        });
+        out
+    }
+}
+
+/// What the user chose for dragging `button` in Preferences, if anything (the preset decides otherwise).
+pub fn nav_choice(settings: &NavigationSettings, button: NavButton) -> Option<NavChoice> {
+    settings.nav_button_map.get(button.id()).and_then(|text| NavChoice::parse(text))
 }
 
 /// Modifier keys a binding needs held (others may be held too).
@@ -41,14 +175,14 @@ pub struct NavKeys {
 }
 
 impl NavKeys {
-    const NONE: NavKeys = NavKeys { shift: false, ctrl: false, alt: false };
+    pub const NONE: NavKeys = NavKeys { shift: false, ctrl: false, alt: false };
     const SHIFT: NavKeys = NavKeys { shift: true, ctrl: false, alt: false };
     const CTRL: NavKeys = NavKeys { shift: false, ctrl: true, alt: false };
     const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
     const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
 
     /// All of these keys are held (Ctrl is Cmd on macOS).
-    fn held(self, m: Modifiers) -> bool {
+    pub fn held(self, m: Modifiers) -> bool {
         (!self.shift || m.shift) && (!self.ctrl || m.ctrl || m.command) && (!self.alt || m.alt)
     }
 }
@@ -69,7 +203,7 @@ const fn bind(button: NavButton, keys: NavKeys, mode: NavMode) -> NavBinding {
 /// with all its keys held wins).
 pub struct NavPreset {
     pub id: &'static str,
-    pub label: &'static str,
+    pub label_id: &'static str,
     /// What the mouse does, for the Preferences page.
     pub help: &'static str,
     /// Choosing the preset turns the wheel the other way.
@@ -81,36 +215,15 @@ pub struct NavPreset {
     /// Choosing the preset sets "Right drag orbits" (`None` leaves it as it is).
     pub right_drag_orbits: Option<bool>,
     pub bindings: &'static [NavBinding],
+    /// While the middle button drags, holding one of these buttons too does its mode instead (NX:
+    /// middle + right pans, middle + left zooms, #22063). Empty: a second button changes nothing.
+    pub chords: &'static [(NavButton, NavMode)],
 }
 
 impl NavPreset {
     /// What dragging `button` with `mods` held does, if anything.
     pub fn mode(&self, button: NavButton, mods: Modifiers) -> Option<NavMode> {
         self.bindings.iter().find(|b| b.button == button && b.keys.held(mods)).map(|b| b.mode)
-    }
-
-    /// Button-free motion has exact modifiers, unlike the additive drag bindings.
-    pub fn motion_mode(&self, mods: Modifiers) -> Option<NavMode> {
-        if self.id != TOUCHPAD_NAV || mods.ctrl || mods.command || mods.mac_cmd {
-            return None;
-        }
-        match (mods.shift, mods.alt) {
-            (true, false) => Some(NavMode::Pan),
-            (false, true) => Some(NavMode::Orbit),
-            _ => None,
-        }
-    }
-
-    pub fn translated_label(&self) -> &str {
-        match self.id {
-            "creo" => solidcraft_ui_text::tr("nav.creo.label"),
-            TOUCHPAD_NAV => solidcraft_ui_text::tr("nav.touchpad.label"),
-            _ => solidcraft_ui_text::tr_label(self.label),
-        }
-    }
-
-    pub fn translated_help(&self) -> &str {
-        if self.id == "creo" { solidcraft_ui_text::tr("nav.creo.help") } else { solidcraft_ui_text::tr_label(self.help) }
     }
 }
 
@@ -121,17 +234,32 @@ use NavMode::{Orbit, Pan, Zoom};
 pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
-        label: "Fusion",
+        label_id: "nav.preset.fusion",
         help: "Middle drag pans, Shift+middle orbits, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        chords: &[],
+    },
+    // Public navigation documentation; no product code or assets are used.
+    // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
+    NavPreset {
+        id: "right-drag-orbit",
+        label_id: "nav.right-drag-orbit.label",
+        help: "Right drag orbits; middle drag or Ctrl/Cmd+right drag pans; wheel zooms",
+        reverse_zoom: false,
+        reverse_drag_zoom: false,
+        middle_double_click: None,
+        // Restore orbit even when the previous mapping left the right button to its menu.
+        right_drag_orbits: Some(true),
+        bindings: &[bind(Right, NavKeys::CTRL, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[],
     },
     NavPreset {
         id: "solidworks",
-        label: "SolidWorks",
+        label_id: "nav.preset.solidworks",
         help: "Middle drag orbits, Ctrl+middle pans, Shift+middle zooms, right drag orbits",
         reverse_zoom: true,
         reverse_drag_zoom: false,
@@ -144,35 +272,37 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Orbit),
             bind(Right, NavKeys::NONE, Orbit),
         ],
+        chords: &[],
     },
     // Public Creo Parametric dynamic-viewing bindings; no product code or assets are used.
     // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
     NavPreset {
         id: "creo",
-        label: "Creo",
+        label_id: "nav.preset.creo",
         help: "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",
         reverse_zoom: false,
         reverse_drag_zoom: true,
         middle_double_click: None,
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::NONE, Orbit)],
+        chords: &[],
     },
     NavPreset {
         id: "nx",
-        label: "NX",
+        label_id: "nav.preset.nx",
         // NX's CAD1 scheme drags middle to rotate, middle + left to zoom and middle + right to
-        // pan; the bindings here hold one button at a time, so the two-button drags are the
-        // middle drag with Ctrl (zoom) and Shift (pan).
-        help: "Middle drag orbits, Shift+middle pans (NX's middle + right), Ctrl+middle zooms (NX's middle + left); right drag leaves the camera",
+        // pan (the chords, #22063); Shift and Ctrl with the middle drag do the same.
+        help: "Middle drag orbits, middle + right drag or Shift+middle pans, middle + left drag or Ctrl+middle zooms; right drag leaves the camera",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: Some("fit"),
         right_drag_orbits: Some(false),
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
+        chords: &[(Right, Pan), (Left, Zoom)],
     },
     NavPreset {
         id: "inventor",
-        label: "Inventor",
+        label_id: "nav.preset.inventor",
         help: "Middle drag pans, Shift+middle orbits, Ctrl+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -184,10 +314,11 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
             bind(Right, NavKeys::NONE, Orbit),
         ],
+        chords: &[],
     },
     NavPreset {
         id: "alias",
-        label: "Alias",
+        label_id: "nav.preset.alias",
         help: "Shift+Alt+left drag orbits, Shift+Alt+middle pans, Shift+Alt+right zooms; middle drag also pans and right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -201,10 +332,11 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Middle, NavKeys::NONE, Pan),
             bind(Right, NavKeys::NONE, Orbit),
         ],
+        chords: &[],
     },
     NavPreset {
         id: "maya",
-        label: "Maya",
+        label_id: "nav.preset.maya",
         help: "Alt+left drag orbits, Alt+middle pans, Alt+right zooms; middle drag also pans",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -216,30 +348,33 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::ALT, Zoom),
             bind(Middle, NavKeys::NONE, Pan),
         ],
+        chords: &[],
     },
     NavPreset {
         id: "blender",
-        label: "Blender",
+        label_id: "nav.preset.blender",
         help: "Middle drag orbits, Shift+middle pans, Ctrl+middle zooms; right drag leaves the camera alone",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
+        chords: &[],
     },
     NavPreset {
         id: "tinkercad",
-        label: "Tinkercad",
+        label_id: "nav.preset.tinkercad",
         help: "Right drag orbits, middle or Shift+right drag pans",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
         bindings: &[bind(Right, NavKeys::SHIFT, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
+        chords: &[],
     },
     NavPreset {
         id: OPENSCAD_NAV,
-        label: "OpenSCAD",
+        label_id: "nav.preset.openscad",
         help: "Left drag on empty space orbits, Shift+left drag box-selects, sketch geometry drags edit; right or middle drag pans, Shift+right or Shift+middle drag zooms",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -252,10 +387,11 @@ pub const NAV_PRESETS: &[NavPreset] = &[
             bind(Right, NavKeys::NONE, Pan),
             bind(Middle, NavKeys::NONE, Pan),
         ],
+        chords: &[],
     },
     NavPreset {
         id: "hfss",
-        label: "HFSS",
+        label_id: "nav.preset.hfss",
         help: "Alt+left drag pans, Shift+Alt+left zooms, Ctrl+left drag on empty space orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
@@ -264,18 +400,46 @@ pub const NAV_PRESETS: &[NavPreset] = &[
         // Ctrl+left orbit is the drag from empty space every preset has: as a binding it would
         // also take a Ctrl+click on geometry, which adds to the selection.
         bindings: &[bind(Left, NavKeys::SHIFT_ALT, Zoom), bind(Left, NavKeys::ALT, Pan)],
+        chords: &[],
     },
     NavPreset {
         id: TOUCHPAD_NAV,
-        label: "Touchpad",
+        label_id: "nav.touchpad.label",
         help: "Hold Shift and move the pointer to pan; hold Alt/Option and move it to orbit. No mouse button is needed. Vertical scroll zooms.",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
         bindings: &[bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        chords: &[],
     },
 ];
+
+impl NavPreset {
+    /// Button-free motion has exact modifiers, unlike the additive drag bindings.
+    pub fn motion_mode(&self, mods: Modifiers) -> Option<NavMode> {
+        if self.id != TOUCHPAD_NAV || mods.ctrl || mods.command || mods.mac_cmd {
+            return None;
+        }
+        match (mods.shift, mods.alt) {
+            (true, false) => Some(Pan),
+            (false, true) => Some(Orbit),
+            _ => None,
+        }
+    }
+
+    pub fn translated_label(&self) -> &str {
+        solidcraft_ui_text::tr_by_id(self.label_id)
+    }
+
+    pub fn translated_help(&self) -> &str {
+        match self.id {
+            "creo" => solidcraft_ui_text::tr_by_id("nav.creo.help"),
+            "right-drag-orbit" => solidcraft_ui_text::tr_by_id("nav.right-drag-orbit.help"),
+            _ => solidcraft_ui_text::tr_label(self.help),
+        }
+    }
+}
 
 /// The preset with this id (the first, the default, for an unknown one).
 pub fn nav_preset(id: &str) -> &'static NavPreset {
@@ -320,11 +484,11 @@ impl NavigatorStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorTexture {
-    /// The navigator's colours. Also what a value this version doesn't know reads as
-    /// (`lenient`).
-    #[default]
+    /// The navigator's colours.
     Themed,
-    /// The body's own appearance, as the viewport shows it.
+    /// The body's own appearance, as the viewport shows it (the default). Also what a value this
+    /// version doesn't know reads as (`lenient`).
+    #[default]
     Modeled,
 }
 
@@ -404,12 +568,60 @@ impl MiddleDoubleClick {
     }
 }
 
+/// The key that turns a mouse orbit drag into the other orbit style (`free_orbit_key`), or, as
+/// the Roll key (`roll_key`, #22691), makes it roll the view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeOrbitKey {
+    Off,
+    Alt,
+    Ctrl,
+}
+
+impl FreeOrbitKey {
+    pub const ALL: &[(FreeOrbitKey, &str)] = &[(FreeOrbitKey::Off, "none"), (FreeOrbitKey::Alt, "alt"), (FreeOrbitKey::Ctrl, "ctrl")];
+
+    /// The free-orbit key the settings hold (no key for an unknown one).
+    pub fn of(settings: &NavigationSettings) -> FreeOrbitKey {
+        Self::parse(&settings.free_orbit_key).unwrap_or(FreeOrbitKey::Off)
+    }
+
+    /// The Roll key the settings hold, from the same keys (no key for an unknown one).
+    pub fn roll_of(settings: &NavigationSettings) -> FreeOrbitKey {
+        Self::parse(&settings.roll_key).unwrap_or(FreeOrbitKey::Off)
+    }
+
+    pub fn parse(id: &str) -> Option<FreeOrbitKey> {
+        Self::ALL.iter().find(|(_, i)| *i == id).map(|(k, _)| *k)
+    }
+
+    /// Whether this key is down in `mods` (Ctrl is Cmd on macOS). No key is never held.
+    pub fn held(self, mods: Modifiers) -> bool {
+        match self {
+            FreeOrbitKey::Off => false,
+            FreeOrbitKey::Alt => mods.alt,
+            FreeOrbitKey::Ctrl => mods.ctrl || mods.command,
+        }
+    }
+
+    /// `mods` with this key let go.
+    pub fn released(self, mods: Modifiers) -> Modifiers {
+        match self {
+            FreeOrbitKey::Off => mods,
+            FreeOrbitKey::Alt => Modifiers { alt: false, ..mods },
+            FreeOrbitKey::Ctrl => Modifiers { ctrl: false, command: false, ..mods },
+        }
+    }
+}
+
 /// The keys the settings are stored under, in the order of the struct. A test keeps this list equal
 /// to the struct's serialized keys.
 pub const FIELDS: &[&str] = &[
     "nav",
+    "nav_button_map",
     "touchscreen_navigation",
     "free_orbit",
+    "free_orbit_key",
+    "roll_key",
     "free_orbit_upright",
     "right_drag_orbits",
     "nav_drag_keeps_mode",
@@ -420,11 +632,13 @@ pub const FIELDS: &[&str] = &[
     "navigator_texture",
     "navigator_arrows",
     "navigator_home",
+    "navigator_turn_around",
     "radial_context_menu",
     "quick_menu_after_selection",
     "mouse_gestures",
     "zoom_reverse",
     "maya_horizontal_zoom",
+    "prefer_option_drag_rotation",
     "orbit_around",
     "orbit_cursor",
     "browser_arrow_keys",
@@ -439,6 +653,7 @@ pub const FIELDS: &[&str] = &[
     "pan_reverse_y",
     "orbit_reverse",
     "trackpad_twist_turns",
+    "trackpad_twist_rolls",
     "look_at_anim",
     "look_at_speed",
     "middle_double_click",
@@ -456,10 +671,23 @@ pub const FIELDS: &[&str] = &[
 pub struct NavigationSettings {
     /// Mouse mapping: a preset's id (`fusion`, `solidworks`, ...).
     pub nav: String,
+    /// What dragging a mouse button does when the user has chosen it, by button (`left`, `middle`,
+    /// `right`, `extra1`, `extra2`, `button6` to `button16`): `orbit`, `pan`, `zoom` or `none`,
+    /// after any keys (`shift+`, `ctrl+`, `alt+`). A button that is absent follows the mouse
+    /// mapping. Empty by default.
+    pub nav_button_map: BTreeMap<String, String>,
     /// Touchscreen drags orbit/pan; off preserves the mouse mapping's selection behaviour.
     pub touchscreen_navigation: bool,
     /// Opt in to rotation through both poles with roll, without the Shift axis-snap spring.
     pub free_orbit: bool,
+    /// A key that, held when a mouse orbit drag starts, makes that drag the other orbit style:
+    /// free where the orbit is turntable, turntable where `free_orbit` is on (#20917). `none`
+    /// (default), `alt` or `ctrl`. A key the mouse mapping already needs for that orbit does nothing.
+    pub free_orbit_key: String,
+    /// A key that, held when a mouse orbit drag starts, makes that drag roll the view about the
+    /// line of sight through the orbit point instead, like a dial (#22691). `none` (default), `alt`
+    /// or `ctrl`; while it is the same key as `free_orbit_key`, that one wins.
+    pub roll_key: String,
     /// With free orbit, mouse drags turn sideways about the world's up axis.
     pub free_orbit_upright: bool,
     /// Off: a right drag that the mouse mapping would orbit leaves the camera alone (#6492).
@@ -480,6 +708,8 @@ pub struct NavigationSettings {
     pub navigator_arrows: bool,
     /// The custom view gizmo has the Home button beside it.
     pub navigator_home: bool,
+    /// Show the axes navigator's half-turn button; off restores the previous layout.
+    pub navigator_turn_around: bool,
     /// Show the radial ring and enable hold/flick gestures for viewport context menus.
     pub radial_context_menu: bool,
     /// The quick menu also opens by itself shortly after a click in the viewport selects something (#5501).
@@ -490,6 +720,9 @@ pub struct NavigationSettings {
     pub zoom_reverse: bool,
     /// Maya Alt+right drag uses horizontal motion; off restores the former vertical zoom.
     pub maya_horizontal_zoom: bool,
+    /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding still
+    /// applies when no rotation can start.
+    pub prefer_option_drag_rotation: bool,
     /// What an orbit turns around.
     pub orbit_around: OrbitAround,
     /// The cursor preference as releases before the origin option saved it (`true` = the point
@@ -519,6 +752,9 @@ pub struct NavigationSettings {
     pub orbit_reverse: bool,
     /// A two-finger twist turns the view.
     pub trackpad_twist_turns: bool,
+    /// With the twist on, it rolls the view about the line of sight through the Orbit around point
+    /// instead of turning it about the up axis (#22691).
+    pub trackpad_twist_rolls: bool,
     /// Animate view changes.
     pub look_at_anim: bool,
     /// The view animation's speed, 0.25 to 4.
@@ -539,8 +775,11 @@ impl Default for NavigationSettings {
     fn default() -> Self {
         Self {
             nav: "fusion".into(),
+            nav_button_map: BTreeMap::new(),
             touchscreen_navigation: false,
             free_orbit: false,
+            free_orbit_key: "none".into(),
+            roll_key: "none".into(),
             free_orbit_upright: false,
             right_drag_orbits: true,
             nav_drag_keeps_mode: true,
@@ -551,11 +790,13 @@ impl Default for NavigationSettings {
             navigator_texture: NavigatorTexture::default(),
             navigator_arrows: true,
             navigator_home: true,
+            navigator_turn_around: true,
             radial_context_menu: false,
             quick_menu_after_selection: false,
             mouse_gestures: MouseGestureSettings::default(),
             zoom_reverse: false,
             maya_horizontal_zoom: true,
+            prefer_option_drag_rotation: false,
             orbit_around: OrbitAround::default(),
             orbit_cursor: false,
             browser_arrow_keys: true,
@@ -570,6 +811,7 @@ impl Default for NavigationSettings {
             pan_reverse_y: false,
             orbit_reverse: false,
             trackpad_twist_turns: false,
+            trackpad_twist_rolls: false,
             look_at_anim: true,
             look_at_speed: 1.0,
             middle_double_click: "home".into(),

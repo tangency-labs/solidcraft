@@ -2,9 +2,10 @@
 //! so the edge is found by that name wherever a change of the body takes it, and no other edge
 //! is taken for it when it is split or gone: the sketch fails, naming the projection it lost.
 
-use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::{Vec2, Vec3};
 use solidcraft_sketch::{CurveKind, Link, LinkSource, Shape};
 
 use crate::Session;
@@ -126,13 +127,13 @@ fn lost(s: &Session) -> Option<String> {
     r.error.as_deref().and_then(solidcraft_doc::lost_projection_parts).filter(|t| t.feature == "Top").map(|t| t.listed.to_string())
 }
 
-/// How sketch `Top` names its projected edge: by its body and its curve, never by the edge's
-/// persistent name `name`.
+/// How sketch `Top` names its projected edge: by its body, its curve and the feature that made
+/// the edge (the plate's side and top), never by the edge's persistent name `name`.
 #[track_caller]
 fn assert_lost_edge(s: &Session, name: &str) {
     let sk = s.doc.sketch(s.doc.find_feature("Top").unwrap().id).unwrap();
     let curve = &sk.curves[sk.link_curves(&sk.links[0].id)[0]].id;
-    assert_eq!(lost(s), Some(format!("projected edge of Body1 (curve {curve})")), "{}", trouble(s));
+    assert_eq!(lost(s), Some(format!("projected edge of Body1 (curve {curve}; made by Plate)")), "{}", trouble(s));
     assert!(!trouble(s).contains(name), "{}", trouble(s));
 }
 

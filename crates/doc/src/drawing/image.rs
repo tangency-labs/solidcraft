@@ -242,6 +242,236 @@ impl Drawing {
     }
 }
 
+/// Where a drawing's record keeps its image files, their placements and its logos when it has any:
+/// fields of their own at its top level (also in the drawing reader's record fields), which a release that can't read image parts (0.45.0) sets
+/// aside, keeps as they came and writes back, opening the rest of the drawing. Its logo cells show
+/// their text there; nothing is lost when it saves.
+pub(super) const FILES: &str = "image_files";
+pub(super) const PLACED: &str = "placed_images";
+pub(super) const LOGOS: &str = "logo_cells";
+
+/// A logo's on-disk placement, separate from the text cell it accompanies.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LogoCell {
+    #[serde(with = "crate::ids")]
+    pub sheet: u64,
+    #[serde(rename = "cell")]
+    _cell: String,
+    #[serde(with = "crate::ids")]
+    pub image: u64,
+}
+
+/// Moves a drawing record's image files, placements and logos to the fields of their own above.
+pub(super) fn set_aside(v: &mut serde_json::Value) {
+    use serde_json::{Value, json};
+    let Some(top) = v.as_object_mut() else { return };
+    let files = top.remove("images").unwrap_or(Value::Null);
+    let placed = top.remove("sheet_images").unwrap_or(Value::Null);
+    if files.as_array().is_none_or(Vec::is_empty) {
+        return;
+    }
+    let mut logos = Vec::new();
+    for sheet in top.get_mut("sheets").and_then(Value::as_array_mut).into_iter().flatten() {
+        let id = sheet.get("id").cloned().unwrap_or(Value::Null);
+        for cell in sheet.pointer_mut("/title_block/cells").and_then(Value::as_array_mut).into_iter().flatten() {
+            let name = cell.get("name").cloned().unwrap_or(Value::Null);
+            if let Some(image) = cell.pointer_mut("/kind/text").and_then(Value::as_object_mut).and_then(|text| text.remove("image")) {
+                logos.push(json!({"sheet": id, "cell": name, "image": image}));
+            }
+        }
+    }
+    top.insert(FILES.into(), files);
+    if placed.as_array().is_some_and(|p| !p.is_empty()) {
+        top.insert(PLACED.into(), placed);
+    }
+    if !logos.is_empty() {
+        top.insert(LOGOS.into(), Value::Array(logos));
+    }
+}
+
+/// Puts a record's set-aside image files, placements and logos back where the drawing reads them.
+/// A placement on a sheet the drawing no longer has, or a logo for a cell that is gone or no
+/// longer text (an older release changed the drawing around them), is left out, and so is a file
+/// nothing then uses: the rest of the drawing reads.
+pub(super) fn take_back(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Some(top) = v.as_object_mut() else { return };
+    let Some(files) = top.remove(FILES) else { return };
+    let placed = top.remove(PLACED);
+    let logos = top.remove(LOGOS);
+    let sheet_ids: BTreeSet<String> = top
+        .get("sheets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("id").and_then(Value::as_str).map(String::from))
+        .collect();
+    let mut used = BTreeSet::new();
+    let placed: Vec<Value> = placed
+        .and_then(|p| p.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.get("sheet").and_then(Value::as_str).is_some_and(|s| sheet_ids.contains(s)))
+        .inspect(|p| {
+            if let Some(image) = p.get("image").and_then(Value::as_str) {
+                used.insert(image.to_string());
+            }
+        })
+        .collect();
+    for logo in logos.and_then(|l| l.as_array().cloned()).unwrap_or_default() {
+        let (Some(sheet), Some(cell), Some(image)) =
+            (logo.get("sheet").and_then(Value::as_str), logo.get("cell").and_then(Value::as_str), logo.get("image").and_then(Value::as_str))
+        else {
+            continue;
+        };
+        let text = top
+            .get_mut("sheets")
+            .and_then(Value::as_array_mut)
+            .and_then(|sheets| sheets.iter_mut().find(|s| s.get("id").and_then(Value::as_str) == Some(sheet)))
+            .and_then(|s| s.pointer_mut("/title_block/cells"))
+            .and_then(Value::as_array_mut)
+            .and_then(|cells| cells.iter_mut().find(|c| c.get("name").and_then(Value::as_str) == Some(cell)))
+            .and_then(|c| c.pointer_mut("/kind/text"))
+            .and_then(Value::as_object_mut);
+        if let Some(text) = text {
+            text.insert("image".into(), Value::String(image.to_string()));
+            used.insert(image.to_string());
+        }
+    }
+    let files: Vec<Value> = files
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.get("id").and_then(Value::as_str).is_some_and(|id| used.contains(id)))
+        .collect();
+    if !files.is_empty() {
+        top.insert("images".into(), Value::Array(files));
+    }
+    if !placed.is_empty() {
+        top.insert("sheet_images".into(), Value::Array(placed));
+    }
+}
+
+/// Typed equivalent of [`take_back`] for direct streaming deserialization (no whole-document
+/// `serde_json::Value` tree). Restores set-aside image fields before falling back to any legacy
+/// `images` / `sheet_images` lists so superseded legacy entries are never decoded first.
+pub(super) fn take_back_typed(
+    drawing: &mut Drawing,
+    legacy_images: Option<&serde_json::value::RawValue>,
+    legacy_sheet_images: Option<&serde_json::value::RawValue>,
+    image_files: Option<&serde_json::value::RawValue>,
+    placed_images: Option<&serde_json::value::RawValue>,
+    logo_cells: Option<&serde_json::value::RawValue>,
+) -> Result<()> {
+    let Some(files_raw) = image_files else {
+        if placed_images.is_some() {
+            return Err(DocError::Invalid(format!("unknown field `{PLACED}`")));
+        }
+        if logo_cells.is_some() {
+            return Err(DocError::Invalid(format!("unknown field `{LOGOS}`")));
+        }
+        if let Some(raw) = legacy_images {
+            drawing.images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+        }
+        if let Some(raw) = legacy_sheet_images {
+            drawing.sheet_images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+        }
+        return Ok(());
+    };
+    let sheet_ids: BTreeSet<u64> = drawing.sheets.iter().map(|s| s.id).collect();
+    let mut used: BTreeSet<u64> = BTreeSet::new();
+    let mut placed_out: Vec<Arc<SheetImage>> = Vec::new();
+    if let Some(raw) = placed_images
+        && let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+    {
+        #[derive(Deserialize)]
+        struct SheetPeek {
+            #[serde(default)]
+            sheet: Option<String>,
+        }
+        for item in items {
+            let on_sheet = serde_json::from_str::<SheetPeek>(item.get())
+                .ok()
+                .and_then(|p| p.sheet)
+                .and_then(|s| ids::decode(&s))
+                .is_some_and(|id| sheet_ids.contains(&id));
+            if !on_sheet {
+                continue;
+            }
+            let placed: SheetImage = serde_json::from_str(item.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+            used.insert(placed.image);
+            placed_out.push(Arc::new(placed));
+        }
+    }
+    if let Some(raw) = logo_cells
+        && let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+    {
+        #[derive(Deserialize)]
+        struct LogoPeek {
+            #[serde(default)]
+            sheet: Option<String>,
+            #[serde(default)]
+            cell: Option<String>,
+            #[serde(default)]
+            image: Option<String>,
+        }
+        for item in items {
+            let Ok(LogoPeek { sheet: Some(sheet_s), cell: Some(cell_name), image: Some(image_s) }) = serde_json::from_str(item.get()) else {
+                continue;
+            };
+            let Some(sheet_id) = ids::decode(&sheet_s) else { continue };
+            let Some(sheet) = drawing.sheets.iter_mut().find(|s| s.id == sheet_id) else { continue };
+            let has_text_cell = sheet
+                .title_block
+                .as_ref()
+                .and_then(|block| block.cells.iter().find(|c| c.name == cell_name))
+                .is_some_and(|c| matches!(c.kind, CellKind::Text(_)));
+            if !has_text_cell {
+                continue;
+            }
+            let image_id = ids::decode(&image_s).ok_or_else(|| DocError::Invalid(format!("invalid logo image id `{image_s}`")))?;
+            if let Some(CellKind::Text(text)) =
+                Arc::make_mut(sheet).title_block.as_mut().and_then(|block| block.cells.iter_mut().find(|c| c.name == cell_name)).map(|c| &mut c.kind)
+            {
+                text.image = Some(image_id);
+                used.insert(image_id);
+            }
+        }
+    }
+    let mut files_out: Vec<Arc<ImageFile>> = Vec::new();
+    if let Ok(items) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(files_raw.get()) {
+        #[derive(Deserialize)]
+        struct IdPeek {
+            #[serde(default)]
+            id: Option<String>,
+        }
+        for item in items {
+            let needed =
+                serde_json::from_str::<IdPeek>(item.get()).ok().and_then(|p| p.id).and_then(|s| ids::decode(&s)).is_some_and(|id| used.contains(&id));
+            if !needed {
+                continue;
+            }
+            let file: ImageFile = serde_json::from_str(item.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+            files_out.push(Arc::new(file));
+        }
+    }
+    if !files_out.is_empty() {
+        drawing.images = super::by_id::ById::default();
+        drawing.images.extend(files_out);
+    } else if let Some(raw) = legacy_images {
+        drawing.images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    }
+    if !placed_out.is_empty() {
+        drawing.sheet_images = super::by_id::ById::default();
+        drawing.sheet_images.extend(placed_out);
+    } else if let Some(raw) = legacy_sheet_images {
+        drawing.sheet_images = serde_json::from_str(raw.get()).map_err(|e| DocError::Invalid(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// A file's own rules, from its record alone: what every edit keeps, without decoding it.
 fn check_image(i: &ImageFile) -> Result<()> {
     require(matches!(i.format.as_str(), "png" | "jpeg"), || "it is a PNG or a JPEG".into())?;

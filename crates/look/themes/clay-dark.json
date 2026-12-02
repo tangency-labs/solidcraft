@@ -2,7 +2,7 @@
   "order": 240,
   "provenance": "Original warm paper and charcoal palette",
   "base": "dark",
-  "colors": {
+    "colors": {
     "accent": "#e8845e",
     "accent_soft": "#44281d",
     "agent_busy": "#6daff7",

@@ -121,6 +121,10 @@ impl Target {
         ready: None,
     };
 
+    /// The formats of a slicer that also reads STEP: PrusaSlicer since 2.4 and the slicers built on
+    /// it (SuperSlicer, Bambu Studio and its forks), which mesh the exact bodies themselves.
+    pub const WITH_STEP: &'static [&'static str] = &["3mf", "stl", "3mf-tagged", "step"];
+
     pub fn accepts(&self, format: &str) -> bool {
         self.formats.contains(&format)
     }
@@ -138,6 +142,7 @@ const TARGETS: &[Target] = &[
         name: "PrusaSlicer",
         keys: &["prusaslicer"],
         exes: &["prusa-slicer", "PrusaSlicer", "prusa-slicer.exe"],
+        formats: Target::WITH_STEP,
         single_instance: Some("--single-instance"),
         on_url_swap_below: Some(3),
         ready: Some(PRUSA_READY),
@@ -148,9 +153,17 @@ const TARGETS: &[Target] = &[
         name: "Bambu Studio",
         keys: &["bambustudio"],
         exes: &["bambu-studio", "BambuStudio", "bambu-studio.exe"],
+        formats: Target::WITH_STEP,
         ..Target::SLICER
     },
-    Target { id: "orca", name: "OrcaSlicer", keys: &["orcaslicer"], exes: &["orca-slicer", "OrcaSlicer", "orca-slicer.exe"], ..Target::SLICER },
+    Target {
+        id: "orca",
+        name: "OrcaSlicer",
+        keys: &["orcaslicer"],
+        exes: &["orca-slicer", "OrcaSlicer", "orca-slicer.exe"],
+        formats: Target::WITH_STEP,
+        ..Target::SLICER
+    },
     Target {
         id: "cura",
         name: "UltiMaker Cura",
@@ -164,6 +177,7 @@ const TARGETS: &[Target] = &[
         name: "SuperSlicer",
         keys: &["superslicer"],
         exes: &["superslicer", "SuperSlicer", "superslicer.exe"],
+        formats: Target::WITH_STEP,
         single_instance: Some("--single-instance"),
         ..Target::SLICER
     },
@@ -197,7 +211,14 @@ const TARGETS: &[Target] = &[
         ..Target::SLICER
     },
     // QIDI Studio is a Bambu Studio fork and takes what it takes.
-    Target { id: "qidi", name: "QIDI Studio", keys: &["qidistudio"], exes: &["qidi-studio", "QIDIStudio", "qidi-studio.exe"], ..Target::SLICER },
+    Target {
+        id: "qidi",
+        name: "QIDI Studio",
+        keys: &["qidistudio"],
+        exes: &["qidi-studio", "QIDIStudio", "qidi-studio.exe"],
+        formats: Target::WITH_STEP,
+        ..Target::SLICER
+    },
     // The resin slicers read STL.
     Target {
         id: "chitubox",
@@ -311,6 +332,21 @@ pub fn detect() -> Vec<Slicer> {
 pub(crate) static TEST_DETECTED: std::sync::Mutex<Option<Vec<Slicer>>> = std::sync::Mutex::new(None);
 #[cfg(test)]
 pub(crate) static TEST_BUSCTL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Tests of the commands set how long a started slicer is waited for. [`READY_LIMIT`] is there for a
+/// slicer that hangs; a made-up one on a loaded machine can take longer than that to come up while
+/// nothing is wrong, and what such a test checks is that the file waits for the slicer's own sign.
+#[cfg(test)]
+pub(crate) static TEST_READY_LIMIT: std::sync::Mutex<Option<std::time::Duration>> = std::sync::Mutex::new(None);
+
+/// How long a started slicer is waited for: [`READY_LIMIT`].
+pub(crate) fn ready_limit() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(made_up) = *TEST_READY_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return made_up;
+    }
+    READY_LIMIT
+}
 
 /// The program that is asked what is on the session bus: `busctl`.
 pub(crate) fn busctl_program() -> String {
@@ -786,6 +822,11 @@ pub fn resolve(spec: &str) -> Option<Slicer> {
     resolve_for(TargetKind::Slicer, spec)
 }
 
+/// The ids of the known slicers, in the order they are listed (`prusa`, `bambu`, ...).
+pub fn ids() -> impl Iterator<Item = &'static str> {
+    TARGETS.iter().filter(|t| t.kind == TargetKind::Slicer).map(|t| t.id)
+}
+
 /// [`resolve`] among the targets of one kind.
 pub fn resolve_for(kind: TargetKind, spec: &str) -> Option<Slicer> {
     let chosen = CHOSEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -924,7 +965,10 @@ impl Slicer {
     fn spawn(&self, args: Vec<String>) -> std::io::Result<()> {
         use std::process::{Command, Stdio};
         let program = self.command.first().ok_or_else(|| std::io::Error::other("no program to start"))?;
-        Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+        let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        // A launcher that hands the file to an open slicer exits at once: reap it so it never lingers as a zombie.
+        std::thread::spawn(move || child.wait());
+        Ok(())
     }
 
     /// Start the slicer on its own, with no file. Does not wait for it to exit or to be ready.
@@ -1133,6 +1177,12 @@ pub(crate) fn wait_for_ready_via(slicer: &Slicer, busctl: &str, limit: std::time
 #[cfg(unix)]
 pub(crate) mod test_support {
     use std::path::Path;
+
+    /// `path` as one shell word, whatever it holds (a space, a quote): for paths written into the
+    /// scripts of [`fake_program`].
+    pub(crate) fn sh_quote(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    }
 
     /// A small shell script that can be run. One that was only just written can fail to start (text
     /// file busy) while another test forks, which would read as a `busctl` that is missing; so it is
@@ -1346,6 +1396,7 @@ mod tests {
         let chitubox = found.iter().find(|f| f.base_id() == "chitubox").unwrap();
         assert_eq!(chitubox.target().default_format, "stl");
         assert!(!chitubox.target().accepts("3mf"));
+        assert!(!chitubox.target().accepts("step"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2025,6 +2076,37 @@ mod tests {
         let found = detect_in(&Env { path_dirs: vec![bin.clone()], ..Env::default() });
         assert_eq!(resolve_in(found.clone(), &[], "prusa#prusa29"), None);
         assert!(resolve_in(found, &[], "prusa").is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Bambu Studio's second launch hands over to the open window and exits at once, as does any
+    /// launcher that forwards a file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slicer_that_exits_at_once_is_not_left_a_zombie() {
+        let root = scratch("reaped");
+        let pid_file = root.join("pid");
+        let program = fake_program(&root, "bambu-studio", &format!("echo $$ > {}", super::test_support::sh_quote(&pid_file)));
+        let slicer = Slicer { id: "bambu".into(), name: "Bambu Studio".into(), command: vec![program], icon: None, prusa_major: None };
+        slicer.open("/nowhere/part.stl", false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse().ok()) {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "the slicer never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // Its stat line is `pid (name) state ppid ...`; a pid taken again by another process has another parent.
+        let ours = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let after_name = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+            after_name.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()) == Some(std::process::id())
+        };
+        while ours() {
+            assert!(std::time::Instant::now() < deadline, "process {pid} was left a zombie");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
