@@ -2980,6 +2980,43 @@ fn a_lit_object_with_no_marks_shows_its_box() {
     assert!(rects(&marked).is_empty(), "no box round a view with lines");
 }
 
+/// A selected view that can't be drawn shows its accent box on top of its red crossed box
+/// (#25425): the lit pass paints after the views' state boxes, so the last box painted where it is
+/// is in the accent colour, not hidden under the red one.
+#[test]
+fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
+    let front = front["view"].as_str().unwrap().to_owned();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+    let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
+    // A shaded section can't be drawn yet: the section follows its parent's new style.
+    h.app.run("drawing.view.edit", json!({"view": front, "set": {"visual_style": "shaded"}})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Drawing { drawing, object }]})).unwrap();
+    h.frames(2);
+    let t = Tokens::get();
+    let mut boxes = Vec::new();
+    fn walk(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 => out.push((r.rect, r.stroke.color)),
+            _ => {}
+        }
+    }
+    h.shapes.iter().for_each(|s| walk(&s.shape, &mut boxes));
+    let red = boxes.iter().find(|(_, colour)| *colour == t.error).map(|(rect, _)| *rect).expect("the red crossed box");
+    let last = boxes.iter().rev().find(|(rect, _)| (rect.min - red.min).length() < 1.0 && (rect.max - red.max).length() < 1.0);
+    assert_eq!(last.map(|(_, colour)| *colour), Some(t.accent), "the accent box is painted last: {boxes:?}");
+}
+
 /// Dragging a detail view moves the detail and leaves its callout on the parent where it was, in the
 /// scene the sheet draws after the release (#20981).
 #[test]
