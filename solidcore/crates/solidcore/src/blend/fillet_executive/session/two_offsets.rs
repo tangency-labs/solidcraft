@@ -131,6 +131,16 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
     }
 }
 
+/// One edge's chamfer for [`FilletSession::prepare_chamfers_along`]: on straight sections, and
+/// where its faces bend in the section on their curves, with those offsets in the order first
+/// size, second ([`crate::blend::chamfer_section`]); and whether it is solved at every station.
+#[derive(Clone, Copy)]
+struct Prepared {
+    straight: ChamferDefinition,
+    curved: Option<(ChamferDefinition, [f64; 2])>,
+    stationwise: bool,
+}
+
 /// How far each face of edges uses `u0`, `u1` bends towards the other face in the section square
 /// to the edge at parameter `t` (1/length, [`crate::blend::chamfer_section`]): its normal
 /// curvature along the direction into the face, signed towards the other face. `None` where a
@@ -719,10 +729,10 @@ impl FilletSession<'_> {
                 && matches!(size, ChamferSize::Distances([a, b]) if a == b);
             measured.push((wedge, stationwise));
         }
-        let mut chamfers = Vec::new();
+        // each edge's chamfers (`None` for a knife)
+        let mut built: Vec<Option<Prepared>> = Vec::new();
+        let mut knife_sizes: Vec<Option<f64>> = Vec::new();
         let mut knives = Vec::new();
-        let mut first = Vec::new();
-        let mut second = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             let u0 = self.blendable_edgeuse(k, id)?;
             let target: &crate::Brep = &*self.objects.target;
@@ -763,9 +773,8 @@ impl FilletSession<'_> {
                     return Err(size_invalid(id));
                 }
                 setback_below_resolution(OP_ALONG, id, [d, d2], self.objects.target.tolerance())?;
-                first.push(d);
-                second.push(d);
-                chamfers.push(None);
+                built.push(None);
+                knife_sizes.push(Some(d));
                 knives.push(id);
                 continue;
             }
@@ -813,9 +822,9 @@ impl FilletSession<'_> {
             } else {
                 asked
             };
-            let chamfer = {
-                // a face that bends in the section: the sizes are measured along its curve
-                //, not on the straight section the planar offsets read
+            let curved = {
+                // a face that bends in the section: the sizes are measured along its curve, not
+                // on the straight section the planar offsets read
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let interval = self.objects.target.edge(id)?.interval;
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -854,13 +863,77 @@ impl FilletSession<'_> {
                         } else {
                             bends
                         };
-                        let r = chamfer_section::offsets(wedge, bends, size)
+                        let along_first = chamfer_section::offsets(wedge, bends, size)
                             .map_err(|_| refused_size(id, size, wedge))?;
-                        let r = if on_second { [r[1], r[0]] } else { r };
-                        ChamferDefinition::of_offsets(r, wedge)?
+                        let r = if on_second {
+                            [along_first[1], along_first[0]]
+                        } else {
+                            along_first
+                        };
+                        Some((ChamferDefinition::of_offsets(r, wedge)?, along_first))
                     }
-                    _ => chamfer,
+                    _ => None,
                 }
+            };
+            built.push(Some(Prepared {
+                straight: chamfer,
+                curved,
+                stationwise,
+            }));
+            knife_sizes.push(None);
+        }
+        // The offsets on curves are taken only by a whole tangent chain: by every edge on it
+        // when each of them has them and they agree (a circle, or one split at a seam). An
+        // edge on a chain whose other edges keep straight sections, or other offsets, would
+        // meet them at a smooth join with offsets they do not have, and the chamfer would find
+        // no room there: then the whole chain keeps its straight sections. (They agree as the
+        // stations of one edge must, to 1e-5 relative.)
+        let curved_offsets = |i: usize| -> Option<[f64; 2]> {
+            built
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|p| p.curved)
+                .map(|(_, r)| r)
+        };
+        let mut chamfers = Vec::new();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        for (index, &id) in edges.iter().enumerate() {
+            let entry = built
+                .get(index)
+                .copied()
+                .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            let Some(Prepared {
+                straight,
+                curved,
+                stationwise,
+            }) = entry
+            else {
+                let d = knife_sizes
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| defect(OP_ALONG, "a knife edge's size was kept"))?;
+                first.push(d);
+                second.push(d);
+                chamfers.push(None);
+                continue;
+            };
+            let whole_chain = curved.is_some_and(|(_, own)| {
+                (0..edges.len())
+                    .filter(|&other| chains.get(other) == chains.get(index))
+                    .all(|other| {
+                        curved_offsets(other).is_some_and(|r| {
+                            r.iter()
+                                .zip(own)
+                                .all(|(a, b)| (a - b).abs() <= 1e-5 * (1.0 + b.abs()))
+                        })
+                    })
+            });
+            let chamfer = match curved {
+                Some((c, _)) if whole_chain => c,
+                _ => straight,
             };
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             first.push(r1);
