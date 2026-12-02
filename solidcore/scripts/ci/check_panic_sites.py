@@ -103,7 +103,16 @@ LINTS = [
 # a non-zero literal divisor; the only other type with DivAssign/RemAssign is Vec3, allowed.
 DIVISION = {"/": "int-div", "%": "int-rem"}
 COMPOUND = re.compile(r"^[^=]*?([/%])=")
-SIDE_EFFECTS_ALLOWED = ["Vec3", "geom::vector3d::Vec3", "solidcore::geom::vector3d::Vec3"]
+SIDE_EFFECTS_ALLOWED = [
+    "Vec3",
+    "geom::vector3d::Vec3",
+    "solidcore::geom::vector3d::Vec3",
+    # as the layer crates above the kernel name it
+    "solidcore_kernel::geom::vector3d::Vec3",
+    "solidcore_kernel::Vec3",
+    "solidcore_kernel::math::Vec3",
+    "solidcore_kernel::geom::Vec3",
+]
 
 INT = r"(?:_?(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize))?"
 LIT = r"[1-9][0-9_]*" + INT
