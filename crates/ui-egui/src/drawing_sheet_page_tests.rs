@@ -790,6 +790,54 @@ fn a_pasted_block_of_revision_rows_is_one_undo_step() {
     assert!(status.as_ref().is_some_and(|(text, error)| *error && text.contains("one line")), "{status:?}");
 }
 
+/// A cell typed in and left open when Add row or a row's Remove is clicked keeps its text: the edit
+/// runs first, as its own undo step, then the click's command.
+#[test]
+fn a_cell_left_open_by_add_row_or_remove_keeps_its_text() {
+    let (mut h, table) = sheet_with_revision_table(2);
+    crate::drawing_workspace::edit_object(&mut h.app, "revision_table", table);
+    h.frames(4);
+    let keys = revision_rows(&h).1;
+    let undo = h.app.session.undo.len();
+    let description = |key: &str| format!("grid:drawing_revision_rows:{key}:description");
+    h.run(&json!([{"click": on_revision_grid(&description(&keys[0]))}, {"key": "A", "cmd": true}, {"text": "Typed"}])).unwrap();
+    h.step(&json!({"click": on_revision_grid("dialog:table:drawing_revision_rows:add")})).unwrap();
+    h.frames(3);
+    let (rows, keys) = revision_rows(&h);
+    assert_eq!((rows.len(), rows[0].0.as_str()), (3, "Typed"), "the typed text and the new row both");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "the edit, then the add");
+
+    h.run(&json!([{"click": on_revision_grid(&description(&keys[1]))}, {"key": "A", "cmd": true}, {"text": "Kept"}])).unwrap();
+    h.step(&json!({"click": {"handle": format!("drawing:revision:remove:{}", keys[2])}})).unwrap();
+    h.frames(3);
+    let rows = revision_rows(&h).0;
+    assert_eq!((rows.len(), rows[1].0.as_str()), (2, "Kept"), "the typed text kept and the third row removed");
+}
+
+/// A refused step takes back the steps before it, even with the undo history full: a full history
+/// drops its oldest step as each new one comes, so its length never grows.
+#[test]
+fn a_refused_step_takes_back_the_ones_before_it_with_a_full_undo_history() {
+    let (mut h, _) = sheet_with_revision_table(2);
+    let keys = revision_rows(&h).1;
+    let mut last = h.app.session.undo.len();
+    for n in 0.. {
+        h.app.run("drawing.revision.edit", json!({"row": keys[1], "set": {"designer": format!("D{n}")}})).unwrap();
+        let now = h.app.session.undo.len();
+        if now == last {
+            break;
+        }
+        assert!(n < 10_000, "the history stops growing");
+        last = now;
+    }
+    let steps = [
+        ("drawing.revision.edit", json!({"row": keys[0], "set": {"description": "Changed"}})),
+        ("drawing.revision.edit", json!({"row": keys[0], "set": {"revision": "A\nB"}})),
+    ];
+    assert!(h.app.run_as_one(&steps).is_err(), "a two-line revision is refused");
+    assert_eq!(revision_rows(&h).0[0].0, "First", "the first step is taken back");
+}
+
 /// The Browser's revision table row and the sheet menu's Edit open its window, showing the revision
 /// table (a parts list opens in the same window), and Esc closes it. Shown off hides the row from the table on paper, and its box shows it again.
 /// During a cell edit, Esc cancels the edit first, and with a range of cells it collapses the range:

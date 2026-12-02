@@ -2022,12 +2022,13 @@ impl SolveApp {
     /// undo history, so one Undo takes the whole paste or fill back.
     pub(crate) fn run_as_one(&mut self, steps: &[(&str, Value)]) -> Result<(), String> {
         let before = self.session.doc.clone();
-        let undo = self.session.undo.len();
         for (index, (command, params)) in steps.iter().enumerate() {
             if let Err(error) = self.run(command, params.clone()) {
                 if index > 0 {
-                    while self.session.undo.len() > undo && !std::sync::Arc::ptr_eq(&self.session.doc, &before) {
-                        if self.run("edit.undo", json!({})).is_err() {
+                    // At most one Undo for each step that ran, never by the history's length: a full
+                    // history (MAX_UNDO) drops its oldest step as each new one comes, so it never grows.
+                    for _ in 0..index {
+                        if std::sync::Arc::ptr_eq(&self.session.doc, &before) || self.run("edit.undo", json!({})).is_err() {
                             break;
                         }
                     }

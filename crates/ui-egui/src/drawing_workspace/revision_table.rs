@@ -180,27 +180,33 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
     let overflow = out.overflow;
     let steps = steps(&rows.rows, &out.edits);
     let removed = rows.removed;
-    let ran = if out.add_row {
-        app.run("drawing.revision.add", json!({})).map(|_| ())
-    } else if let Some(row) = removed {
-        app.run("drawing.revision.delete", json!({"row": ids::encode(row)})).map(|_| ())
-    } else if let [(command, params)] = &steps[..] {
+    // A cell left open by a click on Add row or a row's Remove commits in that same frame: its edit
+    // runs first, as its own undo step, then the click's command.
+    let edited = match &steps[..] {
+        [] => Ok(()),
         // One row: its answer may warn that an issued revision's copy keeps what it read.
-        app.run(command, params.clone()).map(|reply| {
+        [(command, params)] => app.run(command, params.clone()).map(|reply| {
             let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !warnings.is_empty() {
                 app.set_status(warnings.join("; "), false);
             }
-        })
-    } else if steps.is_empty() {
-        Ok(())
-    } else {
-        app.run_as_one(&steps)
+        }),
+        _ => app.run_as_one(&steps),
     };
-    if let Err(error) = ran {
-        if !steps.is_empty() {
-            ui_kit::Grid::refuse(ui.ctx(), ui_kit::Grid::state_of(GRID), &error);
+    if let Err(error) = &edited {
+        ui_kit::Grid::refuse(ui.ctx(), ui_kit::Grid::state_of(GRID), error);
+    }
+    // A revision record kept per sheet isn't a drawing's yet (`Drawing::check`), so a new row needs no sheet.
+    let ran = edited.and_then(|()| {
+        if out.add_row {
+            app.run("drawing.revision.add", json!({})).map(|_| ())
+        } else if let Some(row) = removed {
+            app.run("drawing.revision.delete", json!({"row": ids::encode(row)})).map(|_| ())
+        } else {
+            Ok(())
         }
+    });
+    if let Err(error) = ran {
         app.set_status(error, true);
     } else if let Some(why) = out.refused {
         // A cell the record's rule refused before anything was sent.
