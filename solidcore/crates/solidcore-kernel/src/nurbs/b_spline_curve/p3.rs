@@ -1172,6 +1172,199 @@ pub(crate) fn span_bounds(cur: &crate::nurbs::crv_basic::Curve) -> Option<SpanBo
     Some(bounds)
 }
 
+/// Lower bounds on first-derivative speed and radius of curvature over a clamped,
+/// non-rational (or uniform positive weight) degree-2 or degree-3 B-spline curve with
+/// arbitrary interior knot multiplicities (not upstream).
+///
+/// On each non-empty span `[u_j, u_{j+1})`:
+/// - `C'(t)` lies in the convex hull of the `p` active hodograph control vectors `Q_i`,
+///   so `|C'(t)| >= h`, the distance from the origin to that segment (p=2) or triangle (p=3).
+/// - `C''(t)` lies in the convex hull of the `p - 1` active second-derivative control
+///   vectors `R_i`, so `|C''(t)| <= a = max |R_i|` and `|C'(t) x C''(t)| <= c = max |Q_a x R_b|`.
+/// - Hence the radius of curvature `|C'|^3 / |C' x C''|` is at least `max(h^2 / a, h^3 / c)`
+///   (and infinite when `a == 0` or `c == 0`).
+#[allow(clippy::float_cmp)] // exact bit equality of clamped knots and uniform weights
+pub(crate) fn polynomial_bspline_bounds(
+    cur: &crate::nurbs::crv_basic::Curve,
+) -> Option<SpanBounds> {
+    use crate::geom::certified::{gamma, next_down, next_up};
+    let degree = cur.degree();
+    if !(degree == 2 || degree == 3) {
+        return None;
+    }
+    let cpts = cur.cpts();
+    let knots = cur.knots();
+    let n_cpts = cpts.len();
+    if n_cpts <= degree || knots.len() != n_cpts + degree + 1 {
+        return None;
+    }
+    // Non-decreasing finite knots, clamped at both ends (`degree + 1` equal knots).
+    let u0 = *knots.first()?;
+    let un = *knots.last()?;
+    if !u0.is_finite() || !un.is_finite() || un <= u0 {
+        return None;
+    }
+    for i in 0..=degree {
+        if *knots.get(i)? != u0 || *knots.get(n_cpts + i)? != un {
+            return None;
+        }
+    }
+    for pair in knots.windows(2) {
+        let &[a, b] = pair else {
+            return None;
+        };
+        if !a.is_finite() || !b.is_finite() || b < a {
+            return None;
+        }
+    }
+    // Non-rational or uniform positive weight so `C` is a polynomial B-spline.
+    let w0 = {
+        let w = cpts.first()?.w;
+        if w == crate::nurbs::math::NOW {
+            1.0
+        } else {
+            w
+        }
+    };
+    if !w0.is_finite() || w0 <= 0.0 {
+        return None;
+    }
+    let point = |i: usize| -> Option<Vec3> {
+        let (p, w) = cpts.get(i)?.to_euclid_and_w();
+        let w = if w == crate::nurbs::math::NOW { 1.0 } else { w };
+        (w == w0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some(p)
+    };
+    // Verify all control points are uniform-weight and finite before scanning spans.
+    for i in 0..n_cpts {
+        point(i)?;
+    }
+
+    let mut bounds = SpanBounds {
+        speed: f64::INFINITY,
+        radius: f64::INFINITY,
+    };
+    let mut any_span = false;
+    let vec_finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+
+    for j in degree..n_cpts {
+        let uj = *knots.get(j)?;
+        let uj1 = *knots.get(j + 1)?;
+        if uj1 <= uj {
+            continue;
+        }
+        any_span = true;
+        let (h_lo, a_hi, c_hi) = if degree == 2 {
+            let p0 = point(j - 2)?;
+            let p1 = point(j - 1)?;
+            let p2 = point(j)?;
+            let d0 = *knots.get(j + 1)? - *knots.get(j - 1)?;
+            let d1 = *knots.get(j + 2)? - *knots.get(j)?;
+            let d2 = uj1 - uj;
+            if !(d0 > 0.0 && d1 > 0.0 && d2 > 0.0) {
+                return None;
+            }
+            let q0 = (p1 - p0) * (2.0 / d0);
+            let q1 = (p2 - p1) * (2.0 / d1);
+            let r0 = (q1 - q0) * (1.0 / d2);
+            if !(vec_finite(q0) && vec_finite(q1) && vec_finite(r0)) {
+                return None;
+            }
+            let q_max = q0.length().max(q1.length());
+            let h = origin_distance_to_triangle(q0, q1, q1);
+            // Each Q_i rounds within gamma(4) per component (`<= 2 gamma(4) q_max` in norm);
+            // `origin_distance_to_triangle` adds ~20 operations, all in the velocity frame.
+            let h_lo = next_down(h - next_up(gamma(28) * q_max)).max(0.0);
+            let a = r0.length();
+            let a_err = next_up(next_up(gamma(12) * next_up(q_max / d2)) + next_up(gamma(8) * a));
+            let a_hi = next_up(a + a_err);
+            let c = q0.cross(r0).length().max(q1.cross(r0).length());
+            let q_hi = next_up(q_max * next_up(1.0 + gamma(6)));
+            let c_err = next_up(next_up(gamma(16) * next_up(q_hi * a_hi)) + next_up(q_hi * a_err));
+            let c_hi = next_up(c + c_err);
+            (h_lo, a_hi, c_hi)
+        } else {
+            let p0 = point(j - 3)?;
+            let p1 = point(j - 2)?;
+            let p2 = point(j - 1)?;
+            let p3 = point(j)?;
+            let d0 = *knots.get(j + 1)? - *knots.get(j - 2)?;
+            let d1 = *knots.get(j + 2)? - *knots.get(j - 1)?;
+            let d2 = *knots.get(j + 3)? - *knots.get(j)?;
+            let e0 = *knots.get(j + 1)? - *knots.get(j - 1)?;
+            let e1 = *knots.get(j + 2)? - *knots.get(j)?;
+            if !(d0 > 0.0 && d1 > 0.0 && d2 > 0.0 && e0 > 0.0 && e1 > 0.0) {
+                return None;
+            }
+            let q0 = (p1 - p0) * (3.0 / d0);
+            let q1 = (p2 - p1) * (3.0 / d1);
+            let q2 = (p3 - p2) * (3.0 / d2);
+            let r0 = (q1 - q0) * (2.0 / e0);
+            let r1 = (q2 - q1) * (2.0 / e1);
+            if !(vec_finite(q0)
+                && vec_finite(q1)
+                && vec_finite(q2)
+                && vec_finite(r0)
+                && vec_finite(r1))
+            {
+                return None;
+            }
+            let q_max = q0.length().max(q1.length()).max(q2.length());
+            let h = origin_distance_to_triangle(q0, q1, q2);
+            let h_lo = next_down(h - next_up(gamma(28) * q_max)).max(0.0);
+            let a = r0.length().max(r1.length());
+            let inv_e = (2.0 / e0).max(2.0 / e1);
+            let a_err =
+                next_up(next_up(gamma(12) * next_up(q_max * inv_e)) + next_up(gamma(8) * a));
+            let a_hi = next_up(a + a_err);
+            let mut c = 0.0_f64;
+            for q in [q0, q1, q2] {
+                for r in [r0, r1] {
+                    let cross_len = q.cross(r).length();
+                    if !cross_len.is_finite() {
+                        return None;
+                    }
+                    c = c.max(cross_len);
+                }
+            }
+            let q_hi = next_up(q_max * next_up(1.0 + gamma(6)));
+            let c_err = next_up(next_up(gamma(16) * next_up(q_hi * a_hi)) + next_up(q_hi * a_err));
+            let c_hi = next_up(c + c_err);
+            (h_lo, a_hi, c_hi)
+        };
+        if !(h_lo.is_finite()
+            && h_lo >= 0.0
+            && a_hi.is_finite()
+            && a_hi >= 0.0
+            && c_hi.is_finite()
+            && c_hi >= 0.0)
+        {
+            return None;
+        }
+        let radius = if c_hi == 0.0 || a_hi == 0.0 {
+            if h_lo > 0.0 {
+                f64::INFINITY
+            } else {
+                0.0
+            }
+        } else {
+            let h2 = next_down(h_lo * h_lo);
+            let h3 = next_down(h2 * h_lo);
+            let r_a = next_down(h2 / a_hi).max(0.0);
+            let r_c = next_down(h3 / c_hi).max(0.0);
+            if !(r_a.is_finite() && r_c.is_finite()) {
+                return None;
+            }
+            r_a.max(r_c)
+        };
+        if radius.is_nan() || radius < 0.0 {
+            return None;
+        }
+        bounds.speed = bounds.speed.min(h_lo);
+        bounds.radius = bounds.radius.min(radius);
+    }
+    any_span.then_some(bounds)
+}
+
 /// Whether a lower bound of a curve property clears the tolerance a test reads: by a
 /// relative margin of `1e-9`, far above the rounding of the few dozen operations of
 /// [`span_bounds`] and far below any tolerance a test compares with.
@@ -2389,7 +2582,7 @@ impl BSplineCurve {
         // that never changes a result, taken only with `Kernel::memoize_curve_caches`
         // (off, every search runs in full, to check that)
         let bounds = if k.memoize_curve_caches {
-            span_bounds(cur)
+            span_bounds(cur).or_else(|| polynomial_bspline_bounds(cur))
         } else {
             None
         };
@@ -2707,7 +2900,7 @@ impl BSplineCurve {
                     && (copy_curve
                         .nurb
                         .as_ref()
-                        .and_then(span_bounds)
+                        .and_then(|cur| span_bounds(cur).or_else(|| polynomial_bspline_bounds(cur)))
                         .is_some_and(|b| bound_clears(b.radius, radius_tol))
                         || linear_bspline_min_speed(copy_curve, &domain).is_some());
                 let (radii_ok, sols) = if clears {
@@ -3693,6 +3886,63 @@ mod tests {
         )
         .is_none());
         assert!(span_bounds(quad().nurb.as_ref().unwrap()).is_none());
+    }
+
+    #[test]
+    fn polynomial_bspline_bounds_are_lower_bounds() {
+        let cubic_single = curve(
+            3,
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.2],
+                [2.0, 1.0, 0.5],
+                [3.0, 0.0, 0.0],
+            ],
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        let cubic_multi = curve(
+            3,
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.8, 0.0],
+                [2.2, 1.4, 0.3],
+                [3.5, 1.0, 0.6],
+                [4.6, 0.2, 0.2],
+                [5.8, -0.4, 0.0],
+            ],
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+        );
+        let quad_multi = quad();
+        for (name, c) in [
+            ("cubic_single", &cubic_single),
+            ("cubic_multi", &cubic_multi),
+            ("quad_multi", &quad_multi),
+        ] {
+            let b = polynomial_bspline_bounds(c.nurb.as_ref().unwrap()).unwrap();
+            assert!(b.speed > 0.0 && b.radius > 0.0, "{name}: {b:?}");
+            let domain = c.natural_interval();
+            let (mut speed, mut radius) = (f64::INFINITY, f64::INFINITY);
+            for i in 0..=2000 {
+                let t = domain.min() + domain.length() * f64::from(i) / 2000.0;
+                let (s, r) = speed_and_radius(c, t);
+                speed = speed.min(s);
+                radius = radius.min(r);
+            }
+            assert!(
+                b.speed <= speed,
+                "{name}: speed bound {} must not exceed sampled min {speed}",
+                b.speed
+            );
+            assert!(
+                b.radius <= radius,
+                "{name}: radius bound {} must not exceed sampled min {radius}",
+                b.radius
+            );
+        }
+        // Non-uniform rational curve must return None.
+        let mut rat_nurb = quad_multi.nurb.clone().unwrap();
+        rat_nurb.cpts_mut()[1].w = 0.5;
+        assert!(polynomial_bspline_bounds(&rat_nurb).is_none());
     }
 
     /// tangency-labs/solidcraft#11574: no solution of the first-derivative or of the

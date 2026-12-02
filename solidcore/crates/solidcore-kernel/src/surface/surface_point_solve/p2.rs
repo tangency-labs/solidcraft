@@ -1126,6 +1126,22 @@ impl SurfPtGlobalSolver<'_> {
             } else {
                 self.base.test_point()
             };
+            // On a procedural surface whose certified B-spline net closely tracks the exact
+            // definition S, converge the guess cheaply on the net first so exact Newton on S
+            // starts within ~bound of the foot and finishes in 1-2 steps.
+            let use_net_pre_refine = has_certified_exact_net(k, surface);
+            if use_net_pre_refine {
+                uv_guess = pre_refine_uv_on_net(
+                    k,
+                    surface,
+                    surface_obj,
+                    this_domain,
+                    op,
+                    pt_for_local,
+                    uv_guess,
+                    &sol,
+                )?;
+            }
             match local_point_solve(
                 k,
                 surface,
@@ -1186,7 +1202,10 @@ impl SurfPtGlobalSolver<'_> {
 
             if try_again {
                 let save_guess = uv_guess;
-                match self.refine_guess_by_grid(k, uv_guess, best_idx_u, best_idx_v) {
+                // (a guess: a procedural blend's net answers it, as find_rough_guess and refine_guess)
+                match NetScope::with_net(k, || {
+                    self.refine_guess_by_grid(k, uv_guess, best_idx_u, best_idx_v)
+                }) {
                     Ok(refined) => {
                         uv_guess = refined;
                         // eStat is now RefineGuessByGrid's status, even if the
@@ -1198,6 +1217,18 @@ impl SurfPtGlobalSolver<'_> {
                 }
 
                 if stat_ok && !uv_guess.closer_than(EFF_ZERO_SQRT, save_guess) {
+                    if use_net_pre_refine {
+                        uv_guess = pre_refine_uv_on_net(
+                            k,
+                            surface,
+                            surface_obj,
+                            this_domain,
+                            op,
+                            pt_for_local,
+                            uv_guess,
+                            &sol,
+                        )?;
+                    }
                     match local_point_solve(
                         k,
                         surface,
@@ -1303,6 +1334,61 @@ impl SurfPtGlobalSolver<'_> {
         }
 
         Ok(solutions)
+    }
+}
+
+/// Whether `surface` currently evaluates an exact procedural definition (`S`) that has a
+/// certified B-spline net (`N`) with finite error bound, so pre-refining a solver guess on
+/// `N` is safe and fast before polishing on `S`.
+fn has_certified_exact_net(k: &Kernel, surface: &Surface) -> bool {
+    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+        if !pb.net_answers(k) && pb.bound().is_finite() {
+            return true;
+        }
+    }
+    if let Some(sweep) = surface.procedural_sweep() {
+        if !sweep.sweep.net_answers(k) && sweep.bound().is_finite() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Converges `uv_guess` cheaply on `surface`'s certified B-spline net before exact local
+/// solve on `S`. Falls back to `uv_guess` if the net solve does not converge in `domain`.
+#[allow(clippy::too_many_arguments)]
+fn pre_refine_uv_on_net<O: SolutionObject>(
+    k: &Kernel,
+    surface: &Surface,
+    surface_obj: Option<O>,
+    domain: &Extent2d,
+    op: SolverOperation,
+    pt_for_local: Point3,
+    uv_guess: Point2,
+    sol: &Solution<O>,
+) -> Result<Point2> {
+    match NetScope::with_net(k, || {
+        local_point_solve(
+            k,
+            surface,
+            surface_obj,
+            domain,
+            op,
+            pt_for_local,
+            uv_guess,
+            sol,
+        )
+    }) {
+        Ok((true, s)) => {
+            let nuv = Point2::new(s.start.param(0)?, s.start.param(1)?);
+            if nuv.x.is_finite() && nuv.y.is_finite() && domain.contains_point(nuv, 0.0) {
+                Ok(nuv)
+            } else {
+                Ok(uv_guess)
+            }
+        }
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok((false, _)) | Err(_) => Ok(uv_guess),
     }
 }
 

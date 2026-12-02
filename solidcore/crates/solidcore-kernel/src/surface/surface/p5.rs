@@ -98,6 +98,8 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 
+use crate::surface::procedural_blend::NetScope;
+
 use super::p1::{
     evaluate_1st_derivatives, get_surface_cache, FindPsNormalEnfo, SurfaceSolveContext,
 };
@@ -113,6 +115,22 @@ const OP_LPS0: &str = "surface::surface::p5::Surface::local_point_solve_0";
 const OP_DROP: &str = "surface::surface::p5::Surface::drop_point";
 const OP_SP_LOCAL: &str = "surface::surface::p5::sp_local_solve";
 const OP_FILTER: &str = "surface::surface::p5::filter_solution";
+
+/// Whether `surface` currently evaluates an exact procedural definition (`S`) that has a
+/// certified B-spline net (`N`) with finite error bound.
+fn has_certified_exact_net(k: &Kernel, surface: &Surface) -> bool {
+    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+        if !pb.net_answers(k) && pb.bound().is_finite() {
+            return true;
+        }
+    }
+    if let Some(sweep) = surface.procedural_sweep() {
+        if !sweep.sweep.net_answers(k) && sweep.bound().is_finite() {
+            return true;
+        }
+    }
+    false
+}
 
 /// `SM_SS_NONE` (`SmTypes.h`): no singular sides.
 pub const SS_NONE: u64 = 0;
@@ -1224,7 +1242,33 @@ impl Surface {
         let mut moved_foot = false;
         if !success {
             if let Some(g) = guess {
-                match ignored(self.local_point_solve::<O>(k, domain, op, pt_to_drop, g))? {
+                // On a procedural surface with a certified B-spline net, converge the
+                // initial guess cheaply on the net first so exact local_point_solve on S
+                // needs only 1-2 Newton steps. Keep original `g` for `drop_result_verdict`.
+                let start_g = if has_certified_exact_net(k, self) {
+                    match ignored(NetScope::with_net(k, || {
+                        self.local_point_solve::<O>(k, domain, op, pt_to_drop, g)
+                    }))? {
+                        Some(nr) if nr.found => {
+                            let nuv = Point2::new(
+                                nr.solution.start.param(0)?,
+                                nr.solution.start.param(1)?,
+                            );
+                            if nuv.x.is_finite()
+                                && nuv.y.is_finite()
+                                && domain.contains_point(nuv, 0.0)
+                            {
+                                nuv
+                            } else {
+                                g
+                            }
+                        }
+                        _ => g,
+                    }
+                } else {
+                    g
+                };
+                match ignored(self.local_point_solve::<O>(k, domain, op, pt_to_drop, start_g))? {
                     Some(r) => {
                         success = r.found;
                         sol = r.solution;
@@ -2126,8 +2170,22 @@ pub fn sp_local_solve<O: SolutionObject>(
 
     // when asked to find Surface/Point solutions
     if solve_for_surface {
-        // Find a guess point for LocalPointSolve.
-        let guess = load_guesses(k, surface, uv_domain, point, op)?;
+        // Find a guess point for LocalPointSolve (a guess: a procedural surface's certified
+        // net answers it cheaply before exact Newton on S).
+        let mut guess = NetScope::with_net(k, || load_guesses(k, surface, uv_domain, point, op))?;
+        if has_certified_exact_net(k, surface) {
+            if let Some(nr) = ignored(NetScope::with_net(k, || {
+                surface.local_point_solve::<O>(k, uv_domain, op, point, guess)
+            }))? {
+                if nr.found {
+                    let nuv = Point2::new(nr.solution.start.param(0)?, nr.solution.start.param(1)?);
+                    if nuv.x.is_finite() && nuv.y.is_finite() && uv_domain.contains_point(nuv, 0.0)
+                    {
+                        guess = nuv;
+                    }
+                }
+            }
+        }
 
         // for every guess point (there is one)
         // Find NewtonRaphson solution for closest surf point to crPoint

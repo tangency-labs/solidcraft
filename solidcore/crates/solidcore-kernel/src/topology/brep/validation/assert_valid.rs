@@ -507,6 +507,7 @@ pub fn check_brep_local(
         keys: &keys,
         index,
         edge_sets: edge::EdgeSets::default(),
+        certified_gaps: CertifiedGaps::default(),
     };
     // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
@@ -570,6 +571,7 @@ pub(crate) fn edges_read_in_radial_order(
         keys: &keys,
         index,
         edge_sets: edge::EdgeSets::default(),
+        certified_gaps: CertifiedGaps::default(),
     };
     let mut ok = true;
     for &e in edges {
@@ -858,6 +860,7 @@ fn assert_valid_with(
         keys,
         index,
         edge_sets: edge::EdgeSets::default(),
+        certified_gaps: CertifiedGaps::default(),
     };
     brep::brep(k, b, &mut cx, walk, pointers)
 }
@@ -972,6 +975,37 @@ pub fn curve_assert_valid(
     )
 }
 
+/// Upper bounds proven via certified B-spline nets during a validate-only `AssertValid` run,
+/// reused across `brep::tolerances`, Edge test 13, and Vertex test 1 so no procedural
+/// definition `S` needs to be solved when `|P - N(uv)| + bound <= tol` already certifies it.
+#[derive(Default)]
+pub(super) struct CertifiedGaps {
+    pub(super) edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
+    pub(super) vertex_face: BTreeMap<(crate::topology::VertexId, crate::topology::FaceId), f64>,
+}
+
+/// For a procedural surface whose exact definition `S` stays within a certified uniform
+/// bound `B` of its B-spline net `N` (`|S(u, v) - N(u, v)| <= B` over the domain) and
+/// whose evaluations on `k` currently use `S` rather than `N`, returns `Some(B)`.
+pub(super) fn net_certified_bound(
+    k: &Kernel,
+    surface: &crate::surface::surface::Surface,
+) -> Option<f64> {
+    if let crate::surface::surface::SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+        let b = pb.bound();
+        if !pb.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return Some(b);
+        }
+    }
+    if let Some(sweep) = surface.procedural_sweep() {
+        let b = sweep.bound();
+        if !sweep.sweep.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return Some(b);
+        }
+    }
+    None
+}
+
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
 /// owner identities and the list membership index.
 struct Cx<'a> {
@@ -979,6 +1013,7 @@ struct Cx<'a> {
     keys: &'a dyn Fn(EntityRef) -> ObjectRef,
     index: base::Index,
     edge_sets: edge::EdgeSets,
+    certified_gaps: CertifiedGaps,
 }
 
 impl Cx<'_> {

@@ -75,6 +75,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOZ;
+use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p2::B_SPLINE_SURFACE_TYPE;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
@@ -2749,6 +2750,171 @@ impl<'a> GapFunction<'a> {
         }
         Ok(())
     }
+
+    /// Certified-net upper bound for a `CrvSrf` gap function against `limit` (not upstream):
+    /// evaluates the exact sample parameters `sample_normalized_values` would use, checks each
+    /// sample against `other`'s certified B-spline net `N` (whose uniform distance from the
+    /// exact definition `S` is at most `bound`, `|S(u, v) - N(u, v)| <= bound`) using `uv_trim`
+    /// as a zero-drop candidate witness first and falling back to a drop on `N`. By the
+    /// triangle inequality, any in-domain witness `(u, v)` gives
+    /// `min_{uv} |P - S(uv)| <= |P - S(u, v)| <= |P - N(u, v)| + bound`.
+    /// Returns `Ok(Some(max_upper))` only when every sample is proven `<= limit`; returns
+    /// `Ok(None)` as soon as any sample cannot be proven, so the caller falls back to exact `S`.
+    pub(crate) fn certified_crv_srf_upper_bound(
+        &mut self,
+        k: &Kernel,
+        uv_trim: Option<&Curve>,
+        bound: f64,
+        limit: f64,
+    ) -> Result<Option<f64>> {
+        let GapGeometry::CrvSrf { curve, other } = self.geometry else {
+            return Ok(None);
+        };
+        if !(bound.is_finite() && bound >= 0.0 && limit.is_finite() && bound <= limit) {
+            return Ok(None);
+        }
+        let vals = self.sample_normalized_values(k)?;
+        let cu = self.sample_cnt_u;
+        let domain = other.natural_uv_domain_with_nurb(k)?;
+        let tol = self.xsect_tol_3d;
+        let mut max_upper = 0.0_f64;
+        let mut guess: Option<Point2> = None;
+
+        for ii in 0..cu {
+            let this_u = self.sample_ivl_u.evaluate(at(&vals, ii)?);
+            let Some(this_pos) = ignored(curve.evaluate_point(k, this_u))? else {
+                return Ok(None);
+            };
+            if !(this_pos.x.is_finite() && this_pos.y.is_finite() && this_pos.z.is_finite()) {
+                return Ok(None);
+            }
+            let mut sample_upper: Option<f64> = None;
+
+            if let Some(trim) = uv_trim {
+                if trim.natural_interval().contains_value(this_u, EFF_ZERO) {
+                    if let Some(uv_pt) = ignored(trim.evaluate_point(k, this_u))? {
+                        let uv = Point2::new(uv_pt.x, uv_pt.y);
+                        if domain.contains_point(uv, 0.0) {
+                            if let Some(q) =
+                                ignored(NetScope::with_net(k, || other.evaluate_point(k, uv)))?
+                            {
+                                if let Some(upper) = certified_triangle_upper(this_pos, q, bound) {
+                                    if upper <= limit {
+                                        sample_upper = Some(upper);
+                                        guess = Some(uv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if sample_upper.is_none() {
+                let (mut ok, mut uv, mut dist) =
+                    NetScope::with_net(k, || surface_drop(k, other, this_pos, &domain, guess))?;
+                let try_global = guess.is_some()
+                    && (!ok
+                        || dist > tol * 100.0
+                        || (dist > tol && domain.is_point_on_boundary(uv, EFF_ZERO).0));
+                if try_global {
+                    (ok, uv, dist) =
+                        NetScope::with_net(k, || surface_drop(k, other, this_pos, &domain, None))?;
+                }
+                let _ = dist;
+                if ok && domain.contains_point(uv, 0.0) {
+                    if let Some(q) = ignored(NetScope::with_net(k, || other.evaluate_point(k, uv)))?
+                    {
+                        if let Some(upper) = certified_triangle_upper(this_pos, q, bound) {
+                            if upper <= limit {
+                                sample_upper = Some(upper);
+                                guess = Some(uv);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(upper) = sample_upper else {
+                return Ok(None);
+            };
+            max_upper = max_upper.max(upper);
+        }
+
+        Ok(Some(max_upper))
+    }
+}
+
+/// Outward-rounded upper bound on `|a - b| + bound` using [`crate::geom::certified::distance`],
+/// `nurbs::math::gamma`, and `next_up`, so every rounding step moves outward in the object's
+/// own frame (`docs/definitions-and-certificates.md` §7).
+fn certified_triangle_upper(a: Point3, b: Point3, bound: f64) -> Option<f64> {
+    use crate::geom::certified::{distance, gamma, next_up, UNDERFLOW_ROOT};
+    if !(a.x.is_finite()
+        && a.y.is_finite()
+        && a.z.is_finite()
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && b.z.is_finite()
+        && bound.is_finite()
+        && bound >= 0.0)
+    {
+        return None;
+    }
+    let d = distance(a, b);
+    // `gamma(6)` encloses `distance`'s `gamma(5)` plus the rounding of `gamma` itself.
+    let d_err = next_up(next_up(gamma(6) * d.value) + UNDERFLOW_ROOT);
+    let d_hi = next_up(d.value + d_err);
+    let upper = next_up(d_hi + bound);
+    upper.is_finite().then_some(upper)
+}
+
+/// Certified-net upper bound for a point-to-surface gap against `limit` (not upstream):
+/// checks candidate in-domain UV `witnesses` on `surface`'s certified B-spline net `N` first,
+/// then falls back to dropping `point` on `N`. Returns `Ok(Some(upper))` only when the
+/// outward-rounded triangle bound `|point - N(uv)| + bound <= limit`, proving
+/// `min |point - S| <= limit`.
+pub(crate) fn certified_pt_srf_upper_bound(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point3,
+    witnesses: &[Point2],
+    bound: f64,
+    limit: f64,
+) -> Result<Option<f64>> {
+    if !(bound.is_finite()
+        && bound >= 0.0
+        && limit.is_finite()
+        && bound <= limit
+        && point.x.is_finite()
+        && point.y.is_finite()
+        && point.z.is_finite())
+    {
+        return Ok(None);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for &uv in witnesses {
+        if uv.x.is_finite() && uv.y.is_finite() && domain.contains_point(uv, 0.0) {
+            if let Some(q) = ignored(NetScope::with_net(k, || surface.evaluate_point(k, uv)))? {
+                if let Some(upper) = certified_triangle_upper(point, q, bound) {
+                    if upper <= limit {
+                        return Ok(Some(upper));
+                    }
+                }
+            }
+        }
+    }
+    let (ok, uv, _) = NetScope::with_net(k, || surface_drop(k, surface, point, &domain, None))?;
+    if ok && domain.contains_point(uv, 0.0) {
+        if let Some(q) = ignored(NetScope::with_net(k, || surface.evaluate_point(k, uv)))? {
+            if let Some(upper) = certified_triangle_upper(point, q, bound) {
+                if upper <= limit {
+                    return Ok(Some(upper));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -3582,5 +3748,21 @@ mod tests {
         assert!(empty_target.is_empty());
         assert_eq!(empty_target.max_gap_index(), None);
         assert_eq!(empty_target.max_gap_length(), 0.0);
+    }
+
+    #[test]
+    fn certified_triangle_upper_includes_outward_rounding_and_rejects_nan() {
+        let shift = Vec3::new(1.0e6, -2.0e6, 5.0e5);
+        let a = Point3::new(0.0, 0.0, 0.0) + shift;
+        let b = Point3::new(3.0, 4.0, 0.0) + shift;
+        let bound = 1.0e-5;
+        let hi = certified_triangle_upper(a, b, bound).unwrap();
+        assert!(
+            hi > 5.0 + bound && hi < 5.0 + bound + 1.0e-9,
+            "certified_triangle_upper = {hi} should strictly exceed 5 + bound in own frame"
+        );
+        assert!(certified_triangle_upper(a, b, f64::NAN).is_none());
+        assert!(certified_triangle_upper(a, b, -1.0).is_none());
+        assert!(certified_triangle_upper(a, b, f64::INFINITY).is_none());
     }
 }
