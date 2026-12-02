@@ -47,7 +47,8 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
             axis,
             start,
             end,
-            form: _,
+            series: _,
+            class: _,
             hand: _,
             starts: _,
         } = t;
@@ -57,7 +58,8 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
         && a.body == b.body
         && a.designation == b.designation
         && a.internal == b.internal
-        && a.form == b.form
+        && a.series == b.series
+        && a.class == b.class
         && a.hand == b.hand
         && a.starts == b.starts
         && numbers(a).iter().zip(numbers(b).iter()).all(|(x, y)| x.to_bits() == y.to_bits())
