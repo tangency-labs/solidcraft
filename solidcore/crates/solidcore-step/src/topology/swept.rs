@@ -977,7 +977,15 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
         Surface::DegenerateTorus { position, major_radius, minor_radius, .. } => {
             return torus_revolved(position, *major_radius, *minor_radius, ext);
         }
-        Surface::BSpline(b) => super::map_bspline_surface(b)?,
+        Surface::BSpline(b) => {
+            let mapped = super::map_bspline_surface(b)?;
+            if let Some((recognised, flip)) = crate::kernel::recognise_revolved_bspline(&mapped) {
+                *reversed ^= flip;
+                recognised
+            } else {
+                mapped
+            }
+        }
         Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed)?,
         Surface::Revolution { profile, axis } => revolution(profile, axis, ext)?,
         Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext)?,

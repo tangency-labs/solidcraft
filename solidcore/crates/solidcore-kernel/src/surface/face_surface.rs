@@ -579,6 +579,771 @@ pub fn analytic_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Resu
     Ok(None)
 }
 
+/// The analytic surface (cylinder, cone, sphere or ring torus) or canonicalised surface of
+/// revolution (`Record::PlacedRevolution`) that a rational B-spline surface proves over its
+/// domain, together with whether the recognised record's natural normal is opposite the B-spline's.
+///
+/// Analytic surfaces are tried first (certified on the NURBS net by [`AnalyticSupport::derive`] and
+/// [`AnalyticSupport::build`]); where none matches, [`AnalyticSupport::derive_revolution`] checks
+/// for a general rational surface of revolution and canonicalises its axis and meridian half-plane
+/// so two pieces rotated about the same axis share one frame. Multi-turn sweeps (past 360°) and
+/// non-rational splines return `Ok(None)`.
+///
+/// # Errors
+///
+/// Propagates [`SolidError::Unported`], [`SolidError::Cancelled`] and [`SolidError::OutOfFuel`]
+/// from the underlying kernel proofs.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+pub fn recognise_revolved(
+    k: &Kernel,
+    nurbs: &Record,
+    domain: [[f64; 2]; 2],
+) -> Result<Option<(Record, bool)>> {
+    if !matches!(nurbs, Record::RationalSpline { .. }) {
+        return Ok(None);
+    }
+    let stopped = |e: &SolidError| {
+        matches!(
+            e,
+            SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
+        )
+    };
+    let (net, _) = match spline(k, nurbs, domain) {
+        Ok(pair) => pair,
+        Err(e) if stopped(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Ok(src_eval) = crate::eval::SurfaceEval::new(nurbs) else {
+        return Ok(None);
+    };
+    let Some((ref_pt, ref_normal)) = interior_point_and_normal(&src_eval, domain) else {
+        return Ok(None);
+    };
+    let orientation_flips = |candidate: &Record| -> Option<bool> {
+        let cand_eval = crate::eval::SurfaceEval::new(candidate).ok()?;
+        let uv = cand_eval.project(ref_pt, None, f64::INFINITY)?;
+        let (pt, su, sv) = cand_eval.derivs(uv[0], uv[1])?;
+        let scale = 1.0 + ref_pt.length();
+        if !((pt - ref_pt).length() <= 1e-4 * scale) {
+            return None;
+        }
+        let n = su.cross(sv).unitize().ok()?;
+        let dot = n.dot(ref_normal);
+        if !(dot.abs() > 0.99) {
+            return None;
+        }
+        Some(dot < 0.0)
+    };
+
+    for kind in [
+        SupportKind::Cylinder,
+        SupportKind::Cone,
+        SupportKind::Sphere,
+        SupportKind::Torus,
+    ] {
+        let support = match AnalyticSupport::derive(k, kind, &net) {
+            Ok(support) => support,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        let implicit_ok = match crate::surface::implicit::lies_on(&net, &support.implicit()) {
+            Ok(ok) => ok,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        if !implicit_ok {
+            continue;
+        }
+        let sweep_ok = match support.build(k, net.copy()) {
+            Ok(built) => {
+                let sd = built.step_uv_domain();
+                (sd.u_max() - sd.u_min()).abs() <= 360.0 + 1e-6
+                    && (kind != SupportKind::Torus
+                        || (sd.v_max() - sd.v_min()).abs() <= 360.0 + 1e-6)
+            }
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => non_overlapping_sweep(&net, &support),
+        };
+        if !sweep_ok {
+            continue;
+        }
+        let Some(rec) = normalised_analytic_record(support, ref_pt) else {
+            continue;
+        };
+        if let Some(flip) = orientation_flips(&rec) {
+            return Ok(Some((rec, flip)));
+        }
+    }
+
+    recognise_placed_revolution_from_net(k, &net, ref_pt, ref_normal, true)
+}
+
+/// Recognise a rational B-spline surface as a canonical `Record::PlacedRevolution` (without
+/// promoting it to an analytic cylinder/cone/sphere/torus), returning the revolution record and
+/// whether its natural normal opposes the B-spline's.
+pub(crate) fn recognise_placed_revolution(
+    k: &Kernel,
+    nurbs: &Record,
+) -> Result<Option<(Record, bool)>> {
+    let Record::RationalSpline {
+        u_knots, v_knots, ..
+    } = nurbs
+    else {
+        return Ok(None);
+    };
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (
+        u_knots.first(),
+        u_knots.last(),
+        v_knots.first(),
+        v_knots.last(),
+    ) else {
+        return Ok(None);
+    };
+    let domain = [[u0, u1], [v0, v1]];
+    let stopped = |e: &SolidError| {
+        matches!(
+            e,
+            SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
+        )
+    };
+    let (net, _) = match spline(k, nurbs, domain) {
+        Ok(pair) => pair,
+        Err(e) if stopped(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Ok(src_eval) = crate::eval::SurfaceEval::new(nurbs) else {
+        return Ok(None);
+    };
+    let Some((ref_pt, ref_normal)) = interior_point_and_normal(&src_eval, domain) else {
+        return Ok(None);
+    };
+    recognise_placed_revolution_from_net(k, &net, ref_pt, ref_normal, false)
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn recognise_placed_revolution_from_net(
+    k: &Kernel,
+    net: &BSplineSurface,
+    ref_pt: Vec3,
+    ref_normal: Vec3,
+    try_analytic_meridian: bool,
+) -> Result<Option<(Record, bool)>> {
+    let stopped = |e: &SolidError| {
+        matches!(
+            e,
+            SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
+        )
+    };
+    let orientation_flips = |candidate: &Record| -> Option<bool> {
+        let cand_eval = crate::eval::SurfaceEval::new(candidate).ok()?;
+        let uv = cand_eval.project(ref_pt, None, f64::INFINITY)?;
+        let (pt, su, sv) = cand_eval.derivs(uv[0], uv[1])?;
+        let scale = 1.0 + ref_pt.length();
+        if !((pt - ref_pt).length() <= 1e-4 * scale) {
+            return None;
+        }
+        let n = su.cross(sv).unitize().ok()?;
+        let dot = n.dot(ref_normal);
+        if !(dot.abs() > 0.99) {
+            return None;
+        }
+        Some(dot < 0.0)
+    };
+
+    let built = match AnalyticSupport::derive_revolution(k, net) {
+        Ok(surface) => surface,
+        Err(e) if stopped(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let SurfaceKind::SurfOfRevolution(rev) = built.kind() else {
+        return Ok(None);
+    };
+    let sd = rev.step_uv_domain();
+    if !((sd.u_max() - sd.u_min()).abs() <= 360.0 + 1e-6) {
+        return Ok(None);
+    }
+    let Some(gen_curve) = rev.gen_curve() else {
+        return Ok(None);
+    };
+    let gen_ivl = gen_curve.natural_interval();
+    let raw_profile = match crate::curve::from_parameters::record_of(k, gen_curve, &gen_ivl) {
+        Ok(c) => c,
+        Err(e) if stopped(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let profile_curve = raw_profile.nurbs.as_ref().unwrap_or(&raw_profile.curve);
+    let pos = rev.position();
+    let Some((origin, axis, profile)) =
+        canonical_revolution(pos.origin(), pos.z_axis(), profile_curve)
+    else {
+        return Ok(None);
+    };
+    if try_analytic_meridian {
+        // A degree-elevated cylinder/cone or non-canonical sphere/torus can bypass `derive` above
+        // yet still have an exact straight or circular meridian. Propose the analytic candidate
+        // from the canonical meridian and accept it only if `lies_on` proves every Bézier patch
+        // lies on it.
+        if let Some(candidate) = analytic_from_meridian(origin, axis, &profile) {
+            let implicit_ok = match crate::surface::implicit::lies_on(net, &candidate.implicit()) {
+                Ok(ok) => ok,
+                Err(e) if stopped(&e) => return Err(e),
+                Err(_) => false,
+            };
+            if implicit_ok && non_overlapping_sweep(net, &candidate) {
+                if let Some(rec) = normalised_analytic_record(candidate, ref_pt) {
+                    if let Some(flip) = orientation_flips(&rec) {
+                        return Ok(Some((rec, flip)));
+                    }
+                }
+            }
+        }
+    }
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let rec = Record::PlacedRevolution {
+        profile: Box::new(profile),
+        origin: [origin.x, origin.y, origin.z],
+        axis: [axis.x, axis.y, axis.z],
+        matrix: identity,
+        forward: false,
+    };
+    Ok(orientation_flips(&rec).map(|flip| (rec, flip)))
+}
+
+/// Verify that a rational NURBS proved to lie on an analytic surface of revolution does not wrap
+/// past 360° or fold back on itself along its control polygon.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> bool {
+    use core::f64::consts::{PI, TAU};
+    let Some(nurb) = net.gw_nurb() else {
+        return false;
+    };
+    let Some(rows) = nurb
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|c| {
+                    let w = if c.w == crate::nurbs::math::NOW {
+                        1.0
+                    } else {
+                        c.w
+                    };
+                    (w.is_finite()
+                        && w > 0.0
+                        && c.x.is_finite()
+                        && c.y.is_finite()
+                        && c.z.is_finite())
+                    .then(|| Vec3::new(c.x / w, c.y / w, c.z / w))
+                })
+                .collect::<Option<Vec<Vec3>>>()
+        })
+        .collect::<Option<Vec<Vec<Vec3>>>>()
+    else {
+        return false;
+    };
+    let (nu, nv) = (rows.len(), rows.first().map_or(0, Vec::len));
+    if nu < 2 || nv < 2 || rows.iter().any(|r| r.len() != nv) {
+        return false;
+    }
+    let (origin, axis, torus_major) = match support {
+        AnalyticSupport::Cylinder { placement, .. }
+        | AnalyticSupport::Cone { placement, .. }
+        | AnalyticSupport::Sphere { placement, .. } => {
+            let (o, x, y) = placement.canonical();
+            (o, x.cross(y), None)
+        }
+        AnalyticSupport::Torus {
+            placement,
+            major_radius,
+            ..
+        } => {
+            let (o, x, y) = placement.canonical();
+            (o, x.cross(y), Some(*major_radius))
+        }
+        AnalyticSupport::Plane { .. } => return false,
+    };
+
+    let monotone_turn_about = |seq: &[Vec3], o: Vec3, z: Vec3| -> Option<f64> {
+        let mut prev: Option<Vec3> = None;
+        let mut total = 0.0_f64;
+        let mut sign = 0.0_f64;
+        for &p in seq {
+            let d = p - o;
+            let r = d - z * d.dot(z);
+            let len = r.length();
+            if !(len > 1e-9) {
+                continue;
+            }
+            let dir = r * (1.0 / len);
+            if let Some(p_dir) = prev {
+                let sin = z.dot(p_dir.cross(dir));
+                let cos = p_dir.dot(dir);
+                let step = crate::math::det::atan2(sin, cos);
+                if !step.is_finite() || step.abs() >= PI - 1e-6 {
+                    return None;
+                }
+                if step.abs() > 1e-9 {
+                    if sign == 0.0 {
+                        sign = step.signum();
+                    } else if step * sign < -1e-9 {
+                        return None;
+                    }
+                }
+                total += step;
+            }
+            prev = Some(dir);
+        }
+        Some(total.abs())
+    };
+
+    let row_reach = |j: usize| -> f64 {
+        rows.iter()
+            .filter_map(|r| r.get(j))
+            .map(|&p| {
+                let d = p - origin;
+                (d - axis * d.dot(axis)).length()
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let Some(best_j) = (0..nv).max_by(|&a, &b| row_reach(a).total_cmp(&row_reach(b))) else {
+        return false;
+    };
+    let u_seq: Vec<Vec3> = rows.iter().filter_map(|r| r.get(best_j).copied()).collect();
+    let Some(u_turn) = monotone_turn_about(&u_seq, origin, axis) else {
+        return false;
+    };
+    if !(u_turn <= TAU + 1e-6) {
+        return false;
+    }
+
+    let col_reach = |i: usize| -> f64 {
+        rows.get(i).map_or(0.0, |r| {
+            r.iter()
+                .map(|&p| {
+                    let d = p - origin;
+                    (d - axis * d.dot(axis)).length()
+                })
+                .fold(0.0_f64, f64::max)
+        })
+    };
+    let Some(best_i) = (0..nu).max_by(|&a, &b| col_reach(a).total_cmp(&col_reach(b))) else {
+        return false;
+    };
+    let Some(v_seq) = rows.get(best_i) else {
+        return false;
+    };
+    let Some(v_turn) = monotone_turn_about(v_seq, origin, axis) else {
+        return false;
+    };
+    if !(v_turn <= TAU + 1e-6) {
+        return false;
+    }
+
+    if let Some(major) = torus_major {
+        // Check the tube sweep along the meridian direction (the one with smaller axis turn).
+        let meridian = if u_turn >= v_turn { v_seq } else { &u_seq };
+        let Some(e_r) = meridian.iter().find_map(|&p| {
+            let d = p - origin;
+            (d - axis * d.dot(axis)).unitize().ok()
+        }) else {
+            return false;
+        };
+        let tube_centre = origin + e_r * major;
+        let tube_axis = axis.cross(e_r);
+        let Some(tube_turn) = monotone_turn_about(meridian, tube_centre, tube_axis) else {
+            return false;
+        };
+        if !(tube_turn <= TAU + 1e-6) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Propose an analytic candidate (cylinder, cone, sphere or ring torus) from a canonicalised
+/// revolution meridian in the half-plane `(x_ref, axis)`. The caller MUST certify the candidate
+/// against the NURBS net via [`crate::surface::implicit::lies_on`].
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn analytic_from_meridian(
+    origin: Vec3,
+    axis: Vec3,
+    profile: &RecordCurve,
+) -> Option<AnalyticSupport> {
+    use crate::geom::axis2_placement::Axis2Placement;
+    let seed = if axis.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let x_ref = (seed - axis * seed.dot(axis)).unitize().ok()?;
+    let y_ref = axis.cross(x_ref);
+    let eval = crate::eval::CurveEval::new(profile).ok()?;
+    let [t0, t1] = match profile {
+        RecordCurve::Line { .. } => [0.0, 1.0],
+        RecordCurve::Circle { .. } | RecordCurve::Ellipse { .. } => [0.0, core::f64::consts::TAU],
+        RecordCurve::Polyline { points } if points.len() >= 2 => [0.0, (points.len() - 1) as f64],
+        RecordCurve::Spline { knots, .. } | RecordCurve::RationalSpline { knots, .. } => {
+            [*knots.first()?, *knots.last()?]
+        }
+        _ => return None,
+    };
+    if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+        return None;
+    }
+    let rz = |t: f64| -> Option<(f64, f64)> {
+        let p = eval.point(t)? - origin;
+        let r = p.dot(x_ref);
+        let z = p.dot(axis);
+        (r.is_finite() && z.is_finite()).then_some((r, z))
+    };
+    let (r0, z0) = rz(t0)?;
+    let (rm, zm) = rz(0.5 * (t0 + t1))?;
+    let (r1, z1) = rz(t1)?;
+    let (dr, dz) = (r1 - r0, z1 - z0);
+    let chord_sq = dr * dr + dz * dz;
+    if !(chord_sq > 1e-18) {
+        return None;
+    }
+    let chord = chord_sq.sqrt();
+    let cross = (rm - r0) * dz - (zm - z0) * dr;
+    if cross.abs() <= 1e-9 * chord_sq {
+        // Straight meridian: cylinder or cone.
+        if dz.abs() <= 1e-9 * chord {
+            return None;
+        }
+        if dr.abs() <= 1e-9 * (1.0 + r0.abs() + r1.abs() + dz.abs()) {
+            let radius = 0.5 * (r0 + r1);
+            if !(radius > 0.0) {
+                return None;
+            }
+            return Some(AnalyticSupport::Cylinder {
+                placement: Axis2Placement::from_stored(origin, x_ref, y_ref),
+                radius,
+            });
+        }
+        let semi_angle_deg = crate::math::det::atan(dr / dz).to_degrees();
+        let base_origin = origin + axis * z0;
+        return Some(AnalyticSupport::Cone {
+            placement: Axis2Placement::from_stored(base_origin, x_ref, y_ref),
+            base_radius: r0,
+            semi_angle_deg,
+        });
+    }
+    // Curved meridian: circumcircle of the three points `(r0, z0)`, `(rm, zm)`, `(r1, z1)`.
+    let (ar, az) = (rm - r0, zm - z0);
+    let (br, bz) = (r1 - r0, z1 - z0);
+    let denom = 2.0 * (ar * bz - az * br);
+    if !(denom.is_finite() && denom.abs() > 1e-12) {
+        return None;
+    }
+    let a2 = ar * ar + az * az;
+    let b2 = br * br + bz * bz;
+    let rc = r0 + (a2 * bz - b2 * az) / denom;
+    let zc = z0 + (ar * b2 - br * a2) / denom;
+    let (dr0, dz0) = (r0 - rc, z0 - zc);
+    let radius = (dr0 * dr0 + dz0 * dz0).sqrt();
+    if !(rc.is_finite() && zc.is_finite() && radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    let centre_origin = origin + axis * zc;
+    if rc.abs() <= 1e-9 * (1.0 + radius) {
+        Some(AnalyticSupport::Sphere {
+            placement: Axis2Placement::from_stored(centre_origin, x_ref, y_ref),
+            radius,
+        })
+    } else if rc > radius * (1.0 + 1e-9) {
+        Some(AnalyticSupport::Torus {
+            placement: Axis2Placement::from_stored(centre_origin, x_ref, y_ref),
+            major_radius: rc,
+            minor_radius: radius,
+        })
+    } else {
+        None
+    }
+}
+
+/// An interior point and unit natural normal of `eval` over `domain`.
+fn interior_point_and_normal(
+    eval: &crate::eval::SurfaceEval,
+    domain: [[f64; 2]; 2],
+) -> Option<(Vec3, Vec3)> {
+    let ([u0, u1], [v0, v1]) = (domain[0], domain[1]);
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u0 < u1 && v0 < v1)
+    {
+        return None;
+    }
+    for (fu, fv) in [(0.5, 0.5), (0.37, 0.43), (0.63, 0.57), (0.25, 0.75)] {
+        let u = u0 + (u1 - u0) * fu;
+        let v = v0 + (v1 - v0) * fv;
+        if let Some((pt, su, sv)) = eval.derivs(u, v) {
+            if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                if let Ok(n) = su.cross(sv).unitize() {
+                    return Some((pt, n));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Convert a derived analytic support to a record surface valid without a separate NURBS form:
+/// positive cone half-angle in `(0, pi/2)` with non-negative `radius_at_origin`, and ring torus
+/// with `major_radius > minor_radius`.
+fn normalised_analytic_record(support: AnalyticSupport, ref_pt: Vec3) -> Option<Record> {
+    let make_frame = |o: Vec3, x: Vec3, y: Vec3| crate::eval::Frame {
+        origin: [o.x, o.y, o.z],
+        x_axis: [x.x, x.y, x.z],
+        y_axis: [y.x, y.y, y.z],
+    };
+    match support {
+        AnalyticSupport::Cylinder { placement, radius } => {
+            if !(radius.is_finite() && radius > 0.0) {
+                return None;
+            }
+            let (o, x, y) = placement.canonical();
+            Some(Record::Cylinder {
+                frame: make_frame(o, x, y),
+                radius,
+            })
+        }
+        AnalyticSupport::Cone {
+            placement,
+            base_radius,
+            semi_angle_deg,
+        } => {
+            let (mut o, x, mut y) = placement.canonical();
+            let mut z = x.cross(y);
+            let mut half = semi_angle_deg.to_radians();
+            let mut r = base_radius;
+            if !(half.is_finite() && r.is_finite())
+                || half.abs() <= 1e-12
+                || half.abs() >= core::f64::consts::FRAC_PI_2 - 1e-12
+            {
+                return None;
+            }
+            if half < 0.0 {
+                y = -y;
+                z = -z;
+                half = -half;
+            }
+            if r < 0.0 {
+                let h = (ref_pt - o).dot(z);
+                let shifted = r + h * crate::math::det::tan(half);
+                if !(shifted.is_finite() && shifted >= 0.0) {
+                    return None;
+                }
+                o += z * h;
+                r = shifted;
+            }
+            Some(Record::Cone {
+                frame: make_frame(o, x, y),
+                radius_at_origin: r,
+                half_angle: half,
+            })
+        }
+        AnalyticSupport::Sphere { placement, radius } => {
+            if !(radius.is_finite() && radius > 0.0) {
+                return None;
+            }
+            let (o, x, y) = placement.canonical();
+            Some(Record::Sphere {
+                frame: make_frame(o, x, y),
+                radius,
+            })
+        }
+        AnalyticSupport::Torus {
+            placement,
+            major_radius,
+            minor_radius,
+        } => {
+            if !(major_radius.is_finite()
+                && minor_radius.is_finite()
+                && minor_radius > 0.0
+                && major_radius > minor_radius * (1.0 + 1e-9))
+            {
+                return None;
+            }
+            let (o, x, y) = placement.canonical();
+            Some(Record::Torus {
+                frame: make_frame(o, x, y),
+                major_radius,
+                minor_radius,
+                tube_start: 0.0,
+            })
+        }
+        AnalyticSupport::Plane { .. } => None,
+    }
+}
+
+/// Canonical revolution frame `(origin, axis)` and meridian curve rotated about `(origin, axis)`
+/// into a deterministic half-plane fixed solely by `axis`.
+fn canonical_revolution(
+    raw_origin: Vec3,
+    raw_axis: Vec3,
+    profile: &RecordCurve,
+) -> Option<(Vec3, Vec3, RecordCurve)> {
+    let mut axis = raw_axis.unitize().ok()?;
+    for c in [axis.x, axis.y, axis.z] {
+        if c.abs() > 1e-9 {
+            if c < 0.0 {
+                axis = -axis;
+            }
+            break;
+        }
+    }
+    let origin = raw_origin - axis * raw_origin.dot(axis);
+    let seed = if axis.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let x_ref = (seed - axis * seed.dot(axis)).unitize().ok()?;
+    let meridian = meridian_direction(origin, axis, profile)?;
+    let y_m = axis.cross(meridian);
+    let y_ref = axis.cross(x_ref);
+    let rot_vec = |v: Vec3| x_ref * v.dot(meridian) + y_ref * v.dot(y_m) + axis * v.dot(axis);
+    let rot_pt = |p: Vec3| origin + rot_vec(p - origin);
+    let canonical = transform_record_curve(profile, &rot_pt, &rot_vec)?;
+    Some((origin, axis, canonical))
+}
+
+/// Unit radial direction of `profile`'s meridian plane about `(origin, axis)`.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+pub(crate) fn meridian_direction(origin: Vec3, axis: Vec3, profile: &RecordCurve) -> Option<Vec3> {
+    let mut best = Vec3::new(0.0, 0.0, 0.0);
+    let mut best_sq = 0.0_f64;
+    let mut offer = |p: [f64; 3]| {
+        let d = Vec3::new(p[0], p[1], p[2]) - origin;
+        let r = d - axis * d.dot(axis);
+        let sq = r.length_squared();
+        if sq.is_finite() && sq > best_sq {
+            best = r;
+            best_sq = sq;
+        }
+    };
+    match profile {
+        RecordCurve::Line { start, end } => {
+            offer(*start);
+            offer(*end);
+        }
+        RecordCurve::Circle { frame, radius } => {
+            offer(frame.origin);
+            let o = Vec3::new(frame.origin[0], frame.origin[1], frame.origin[2]);
+            let x = Vec3::new(frame.x_axis[0], frame.x_axis[1], frame.x_axis[2]);
+            let y = Vec3::new(frame.y_axis[0], frame.y_axis[1], frame.y_axis[2]);
+            for q in [
+                o + x * *radius,
+                o - x * *radius,
+                o + y * *radius,
+                o - y * *radius,
+            ] {
+                offer([q.x, q.y, q.z]);
+            }
+        }
+        RecordCurve::Ellipse { frame, radii } => {
+            offer(frame.origin);
+            let o = Vec3::new(frame.origin[0], frame.origin[1], frame.origin[2]);
+            let x = Vec3::new(frame.x_axis[0], frame.x_axis[1], frame.x_axis[2]);
+            let y = Vec3::new(frame.y_axis[0], frame.y_axis[1], frame.y_axis[2]);
+            for q in [
+                o + x * radii[0],
+                o - x * radii[0],
+                o + y * radii[1],
+                o - y * radii[1],
+            ] {
+                offer([q.x, q.y, q.z]);
+            }
+        }
+        RecordCurve::Polyline { points } | RecordCurve::Spline { points, .. } => {
+            for &p in points {
+                offer(p);
+            }
+        }
+        RecordCurve::RationalSpline { homogeneous, .. } => {
+            for &h in homogeneous {
+                if !(h[3].is_finite() && h[3] > 0.0) {
+                    return None;
+                }
+                offer([h[0] / h[3], h[1] / h[3], h[2] / h[3]]);
+            }
+        }
+        RecordCurve::SurfaceIntersection { .. } => return None,
+    }
+    if !(best_sq > 1e-18) {
+        return None;
+    }
+    best.unitize().ok()
+}
+
+/// Apply a rigid point/vector map to a record curve.
+pub(crate) fn transform_record_curve(
+    curve: &RecordCurve,
+    map_pt: &impl Fn(Vec3) -> Vec3,
+    map_vec: &impl Fn(Vec3) -> Vec3,
+) -> Option<RecordCurve> {
+    let pt = |a: [f64; 3]| -> [f64; 3] {
+        let p = map_pt(Vec3::new(a[0], a[1], a[2]));
+        [p.x, p.y, p.z]
+    };
+    let vec = |a: [f64; 3]| -> [f64; 3] {
+        let v = map_vec(Vec3::new(a[0], a[1], a[2]));
+        [v.x, v.y, v.z]
+    };
+    let frame = |f: &crate::eval::Frame| crate::eval::Frame {
+        origin: pt(f.origin),
+        x_axis: vec(f.x_axis),
+        y_axis: vec(f.y_axis),
+    };
+    Some(match curve {
+        RecordCurve::Line { start, end } => RecordCurve::Line {
+            start: pt(*start),
+            end: pt(*end),
+        },
+        RecordCurve::Circle { frame: f, radius } => RecordCurve::Circle {
+            frame: frame(f),
+            radius: *radius,
+        },
+        RecordCurve::Ellipse { frame: f, radii } => RecordCurve::Ellipse {
+            frame: frame(f),
+            radii: *radii,
+        },
+        RecordCurve::Polyline { points } => RecordCurve::Polyline {
+            points: points.iter().map(|&p| pt(p)).collect(),
+        },
+        RecordCurve::Spline { knots, points } => RecordCurve::Spline {
+            knots: knots.clone(),
+            points: points.iter().map(|&p| pt(p)).collect(),
+        },
+        RecordCurve::RationalSpline { knots, homogeneous } => {
+            let out = homogeneous
+                .iter()
+                .map(|&h| {
+                    let w = h[3];
+                    (w.is_finite() && w > 0.0).then(|| {
+                        let p = map_pt(Vec3::new(h[0] / w, h[1] / w, h[2] / w));
+                        [p.x * w, p.y * w, p.z * w, w]
+                    })
+                })
+                .collect::<Option<Vec<[f64; 4]>>>()?;
+            RecordCurve::RationalSpline {
+                knots: knots.clone(),
+                homogeneous: out,
+            }
+        }
+        RecordCurve::SurfaceIntersection { .. } => return None,
+    })
+}
+
 /// The most knot spans along u of one piece of a form that winds ([`wound_label`]): the four
 /// quarters of a turn, which [`form::wound_surface`] gives one span each.
 const TURN_SPANS: usize = 4;

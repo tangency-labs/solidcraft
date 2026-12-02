@@ -275,3 +275,22 @@ pub(crate) mod form {
         k::form::extent(&surface_in(label)?, &borrowed, reach).ok().flatten()
     }
 }
+
+/// Recognise a rational B-spline surface that is exactly an analytic surface (cylinder, cone,
+/// sphere, ring torus) or a surface of revolution (`Surface::PlacedRevolution`), returning the
+/// recognised surface and whether its natural normal opposes the B-spline's.
+pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Option<(Surface, bool)> {
+    let Surface::RationalSpline { u_knots, v_knots, .. } = mapped else {
+        return None;
+    };
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (u_knots.first(), u_knots.last(), v_knots.first(), v_knots.last()) else {
+        return None;
+    };
+    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite() && u0 < u1 && v0 < v1) {
+        return None;
+    }
+    let ksurf = c::surface(mapped).ok()?;
+    let kernel = solidcore::kernel::Kernel::default();
+    let (rec, flip) = solidcore::surface::face_surface::recognise_revolved(&kernel, &ksurf, [[u0, u1], [v0, v1]]).ok()??;
+    Some((c::record_surface(rec).ok()?, flip))
+}

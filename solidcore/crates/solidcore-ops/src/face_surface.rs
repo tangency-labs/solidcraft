@@ -442,6 +442,26 @@ pub fn same_surface(
         .map_err(crate::error::status)
 }
 
+/// Whether two `PlacedRevolution` face surfaces are the same surface of revolution with the same
+/// outward side (`a_out`, `b_out`) within `tol` (`solidcore::query::same_surface::same_revolution`).
+///
+/// # Errors
+///
+/// [`Error::Argument`] if either surface cannot convert; [`Error::Refused`] for a negative or
+/// non-finite tolerance.
+pub fn same_revolution(
+    a: &Surface,
+    a_out: bool,
+    b: &Surface,
+    b_out: bool,
+    tol: f64,
+) -> Result<bool> {
+    let a = solidcore_convert::surface(a).map_err(|_| Error::Argument)?;
+    let b = solidcore_convert::surface(b).map_err(|_| Error::Argument)?;
+    solidcore::query::same_surface::same_revolution(&a, a_out, &b, b_out, tol)
+        .map_err(crate::error::status)
+}
+
 /// The analytic surface `found` (a plane, cylinder, cone, sphere or torus a reader recognised in a
 /// face's NURBS) rebuilt on `form`, that NURBS as written, so a written face reads back to the same
 /// numbers (#24663): the kernel's `AnalyticSupport::build`, which proves that `form` lies on `found`

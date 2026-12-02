@@ -1477,14 +1477,22 @@ fn extent_raw(
                         (low <= high).then_some((low, high))
                     })
                     .collect();
-                let range = |k: usize| ranges.get(k).copied().flatten();
+                let first_of = |k: usize| {
+                    let from = starts.get(k).copied()?;
+                    let to = starts.get(k + 1).copied().unwrap_or(bounds.len());
+                    bounds
+                        .get(from..to)?
+                        .iter()
+                        .find(|b| b.1 == d)
+                        .map(|b| placed(b.0, b.2))
+                };
                 let mut start: Option<f64> = None;
                 for (i, (c, t, f)) in l.iter().enumerate() {
                     for (j, (c2, t2, f2)) in l.iter().enumerate().skip(i + 1) {
                         if !(f != f2 && t == t2 && c == c2) {
                             continue;
                         }
-                        let (Some((a, _)), Some((b, _))) = (range(i), range(j)) else {
+                        let (Some(a), Some(b)) = (first_of(i), first_of(j)) else {
                             continue;
                         };
                         if ((b - a) / per).round().abs() == 1.0 {
@@ -1567,7 +1575,12 @@ fn extent_raw(
             let room = per * TURN_ROUNDING + 2.0 * reach_angle;
             *ixm(&mut hi, d) = if span <= 1e-9 * per {
                 ix(&lo, d) + per
-            } else if !may_wind || d != 0 || span <= per + room || back <= per + room {
+            } else if !may_wind
+                || d != 0
+                || span <= per + room
+                || back <= per + room
+                || (ix(&seam, d).is_some() && span < 1.5 * per)
+            {
                 // More than a turn wide, the box is the turn between the two edges that bound
                 // it (its seam's two uses, or the two rulings it goes round between): the other
                 // edges' ends lie within their tolerance of those, on either side, and an end a

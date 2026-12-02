@@ -801,3 +801,95 @@ fn a_wound_forms_pieces_are_the_form_over_their_spans() {
     };
     assert!(turn_pieces(&flat, [0.0, 1.0]).is_none());
 }
+
+#[test]
+fn recognise_revolved_classifies_analytics_and_barrel() {
+    let k = k();
+    let s2 = core::f64::consts::FRAC_1_SQRT_2;
+    let half_surface = |profile: [([f64; 2], f64); 3]| -> Record {
+        let dir_xy = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, s2),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, s2),
+            (-1.0, 0.0, 1.0),
+        ];
+        let homogeneous = dir_xy
+            .iter()
+            .map(|&(ux, uy, wu)| {
+                profile
+                    .iter()
+                    .map(|&([r, z], wv)| {
+                        let w = wu * wv;
+                        [ux * r * w, uy * r * w, z * w, w]
+                    })
+                    .collect()
+            })
+            .collect();
+        Record::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous,
+        }
+    };
+    let domain = [[0.0, 1.0], [0.0, 1.0]];
+    let cyl = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([20.0, 15.0], 1.0), ([20.0, 30.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(cyl, Some((Record::Cylinder { radius, .. }, _)) if (radius - 20.0).abs() < 1e-6),
+        "{cyl:?}"
+    );
+
+    let cone = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([15.0, 15.0], 1.0), ([10.0, 30.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(matches!(cone, Some((Record::Cone { .. }, _))), "{cone:?}");
+
+    let sphere = recognise_revolved(
+        &k,
+        &half_surface([
+            ([20.0 * s2, 20.0 - 20.0 * s2], 1.0),
+            ([20.0 * core::f64::consts::SQRT_2, 20.0], s2),
+            ([20.0 * s2, 20.0 + 20.0 * s2], 1.0),
+        ]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(sphere, Some((Record::Sphere { radius, .. }, _)) if (radius - 20.0).abs() < 1e-6),
+        "{sphere:?}"
+    );
+
+    let torus = recognise_revolved(
+        &k,
+        &half_surface([
+            ([20.0 + 10.0 * s2, 10.0 - 10.0 * s2], 1.0),
+            ([20.0 + 10.0 * core::f64::consts::SQRT_2, 10.0], s2),
+            ([20.0 + 10.0 * s2, 10.0 + 10.0 * s2], 1.0),
+        ]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(torus, Some((Record::Torus { major_radius, minor_radius, .. }, _)) if (major_radius - 20.0).abs() < 1e-6 && (minor_radius - 10.0).abs() < 1e-6),
+        "{torus:?}"
+    );
+
+    let barrel = recognise_revolved(
+        &k,
+        &half_surface([([20.0, 0.0], 1.0), ([24.0, 15.0], 1.0), ([20.0, 30.0], 1.0)]),
+        domain,
+    )
+    .unwrap();
+    assert!(
+        matches!(barrel, Some((Record::PlacedRevolution { .. }, _))),
+        "{barrel:?}"
+    );
+}
