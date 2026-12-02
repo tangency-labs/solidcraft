@@ -250,6 +250,7 @@ fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
         (&["--quality"][..], "--quality needs a value"),
         (&["--quality", "best"][..], "--quality must be standard, fine or finest, not `best`"),
         (&["--quality", "standard", "--quality", "best"][..], "--quality is given more than once"),
+        (&["second.json"][..], "run takes one script or design, and `second.json` is a second one"),
     ];
     for existing in [false, true] {
         let saved = dir.0.join(format!("{existing}.solidcraft"));
@@ -298,6 +299,8 @@ fn eval_and_inspect_reject_invalid_options_before_script_execution_or_reporting(
         (&["--in", "--quiet"][..], "--in needs a value"),
         (&["--out", "part.step"][..], "doesn't take --out"),
         (&["--unknown"][..], "doesn't take --unknown"),
+        // `eval edit.json part.sc` measured the script on an empty design: the design goes after --in.
+        (&["part.sc"][..], "takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in"),
     ];
     for command in ["eval", "inspect"] {
         for existing in [false, true] {
@@ -740,7 +743,11 @@ fn snapshot_runs_its_script_on_the_in_design() {
         }
         Err(e) => panic!("{e}"),
     }
-    for (bad, says) in [(["--frobnicate", "1"], "doesn't take --frobnicate"), (["--width", "wide"], "--width must be 16 to 8192")] {
+    for (bad, says) in [
+        (["--frobnicate", "1"], "doesn't take --frobnicate"),
+        (["--width", "wide"], "--width must be 16 to 8192"),
+        (["second.json", "--no-grid"], "snapshot takes one script or design, and `second.json` is a second one"),
+    ] {
         let output = cli().arg("snapshot").arg(&base).arg("--out").arg(dir.0.join("x.png")).args(bad).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains(says), "{}", String::from_utf8_lossy(&output.stderr));

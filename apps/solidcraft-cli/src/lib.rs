@@ -828,6 +828,22 @@ fn positional_index(args: &[String]) -> Option<usize> {
     None
 }
 
+/// What `run`, `eval` and `snapshot` say about a second file: the design a script starts from goes after `--in`.
+const SCRIPT_ON_A_DESIGN: &str = "; to run a script on a design, give the design with --in";
+
+/// `positional`, for a command that reads one file (`takes` says which): a second plain word is
+/// refused, since the command would otherwise leave it out without a word.
+fn one_positional<'a>(cmd: &str, takes: &str, hint: &str, args: &'a [String]) -> Result<Option<&'a String>, String> {
+    let Some(i) = positional_index(args) else { return Ok(None) };
+    let rest = args.get(i + 1..).unwrap_or_default();
+    match positional_index(rest).and_then(|j| rest.get(j)) {
+        // A short option such as `-o` is no file: say so, as `known_args` does for `--o`.
+        Some(extra) if extra.starts_with('-') && extra != "-" => Err(format!("{cmd} doesn't take {extra}")),
+        Some(extra) => Err(format!("{cmd} takes {takes}, and `{extra}` is a second one{hint}")),
+        None => Ok(args.get(i)),
+    }
+}
+
 /// Is `path` a command script (or a recipe), not a design: a `.json` file of JSON that is no
 /// saved design (`script_path`).
 fn is_script(path: &str) -> bool {
@@ -900,12 +916,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         return Err("run: give --quality or --chord, not both: --chord sets the tolerance --quality would".into());
     }
     let overrides = param_overrides("run", args)?;
+    let path = one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     if args.iter().any(|a| a == "--script-relative") {
         return run_from_script_directory(args);
     }
     install_renderer();
     let base = flag(args, "--in");
-    let path = positional(args);
     if path.is_none() && base.is_none() {
         return Err(usage());
     }
@@ -1422,15 +1438,9 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     )?;
     let validation = validation_flag("eval", args)?;
     let overrides = param_overrides("eval", args)?;
-    let mut s = open_overriding(
-        flag(args, "--in"),
-        positional(args),
-        solidcraft_engine::schema::ParamCheck::Off,
-        validation,
-        "eval",
-        &overrides,
-        &mut Vec::new(),
-    )?;
+    let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
+    let mut s =
+        open_overriding(flag(args, "--in"), path, solidcraft_engine::schema::ParamCheck::Off, validation, "eval", &overrides, &mut Vec::new())?;
     let m = s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?;
     let d = s.execute("document.inspect", &json!({})).map_err(|e| e.to_string())?;
     let mut out = json!({
@@ -1462,7 +1472,8 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
 /// A design's history as a command script (`timeline.export_script`): printed, or written to
 /// `--out`; what the script leaves out goes to stderr.
 fn cmd_script(args: &[String]) -> Result<(), String> {
-    let path = positional(args).ok_or_else(usage)?;
+    known_args("script", args, &["--out"], &[], true)?;
+    let path = one_positional("script", "one design or script", "", args)?.ok_or_else(usage)?;
     let s = &mut load(path)?;
     let out = flag(args, "--out");
     let r = s.execute("timeline.export_script", &json!({"path": out})).map_err(|e| e.to_string())?;
@@ -1487,7 +1498,7 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
         &["--record"],
         true,
     )?;
-    let path = positional(args).ok_or_else(|| command_usage("export-snapshot", &[]))?;
+    let path = one_positional("export-snapshot", "one design", "", args)?.ok_or_else(|| command_usage("export-snapshot", &[]))?;
     let out = flag(args, "--out").ok_or("export-snapshot: --out FILE is required")?;
     let bytes = solidcraft_engine::io::vfs::read(path, solidcraft_engine::io::limits::max_design_bytes())
         .map_err(|e| format!("{path}: {}", solidcraft_engine::io::limits::explain(solidcraft_engine::io::limits::Kind::Design, e)))?;
@@ -1621,7 +1632,8 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
             return Err(format!("snapshot: {option} may be given only once; use a separate call for each picture"));
         }
     }
-    if positional(args).is_none() && flag(args, "--in").is_none() {
+    let path = one_positional("snapshot", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
+    if path.is_none() && flag(args, "--in").is_none() {
         return Err(usage());
     }
     let out = flag(args, "--out").ok_or("snapshot needs --out FILE.png")?;
@@ -1643,7 +1655,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     }
     let mut s = open_overriding(
         flag(args, "--in"),
-        positional(args),
+        path,
         solidcraft_engine::schema::ParamCheck::Off,
         solidcraft_engine::kernel::Validation::default(),
         "snapshot",
@@ -2254,7 +2266,10 @@ mod tests {
     use serde_json::json;
     use solidcraft_engine::Session;
 
-    use super::{MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, export_chord, known_args, parse_exec_args, read_session, skipped_body_lines};
+    use super::{
+        MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, export_chord, known_args, one_positional, parse_exec_args, read_session,
+        skipped_body_lines,
+    };
 
     /// A file removed when the test ends, failed or not.
     struct Temp(std::path::PathBuf);
@@ -2412,6 +2427,36 @@ mod tests {
         assert!(parse_exec_args(&strs(&["--bogus", "file.new"])).unwrap_err().contains("exec doesn't take --bogus"));
         assert!(parse_exec_args(&strs(&["--in", "a.sc", "--in", "b.sc", "file.new"])).unwrap_err().contains("only once"));
         assert!(parse_exec_args(&strs(&["file.new", "{}", "extra"])).unwrap_err().contains("unexpected argument"));
+    }
+
+    /// The file `run`, `eval` and `snapshot` read: options and their values around it are never a
+    /// second file, and a second file or a short option is refused, not left out.
+    #[test]
+    fn one_positional_finds_the_one_file_and_refuses_a_second() {
+        let one = |args: &[&str]| one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, &strs(args)).map(|p| p.cloned());
+        for (args, file) in [
+            (&["part.json"][..], Some("part.json")),
+            (&["--quiet", "part.json"][..], Some("part.json")),
+            (&["part.json", "--in", "base.sc"][..], Some("part.json")),
+            (&["--in", "base.sc", "part.json", "--out", "a.step", "--out", "b.stl"][..], Some("part.json")),
+            (&["--param", "w=3 mm", "part.json", "--results"][..], Some("part.json")),
+            (&["-", "--in", "base.sc"][..], Some("-")),
+            (&["--in", "base.sc"][..], None),
+        ] {
+            assert_eq!(one(args).unwrap().as_deref(), file, "{args:?}");
+        }
+        for (args, says) in [
+            (
+                &["edit.json", "part.sc"][..],
+                "run takes one script or design, and `part.sc` is a second one; to run a script on a design, give the design with --in",
+            ),
+            (&["--quiet", "a.json", "--in", "base.sc", "b.json"][..], "`b.json` is a second one"),
+            (&["a.json", "-"][..], "`-` is a second one"),
+            (&["part.json", "-o", "part.stl"][..], "run doesn't take -o"),
+        ] {
+            let err = one(args).unwrap_err();
+            assert!(err.contains(says), "{args:?}: {err}");
+        }
     }
 }
 
