@@ -10387,6 +10387,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
+            } else if crate::loft_handles::open_menu(app, p) {
+                // A section's outline in a loft dialog: its Add Connector menu (#16528).
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }

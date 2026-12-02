@@ -1,8 +1,8 @@
 //! Loft and Surface Loft shape handles (#16528). While either dialog is open with two or more
 //! sections, every connector the loft shows gets a dot on each section, joined by a line from
 //! section to section. A dot drags along its section's outline and stores that connector where
-//! it is dropped; a double-click on an outline adds a connector there, and Reset in a stored
-//! connector's right-click menu removes it. The first and the last section get two arrows on the
+//! it is dropped. Add Connector in an outline's right-click menu adds one there, and Reset in a
+//! stored connector's right-click menu removes it. The first and the last section get two arrows on the
 //! section curve: one for how strongly the loft leaves the section (its length) and one that
 //! turns the direction it leaves in about the section's tangent (the end's angle).
 //!
@@ -18,6 +18,7 @@ use crate::viewport::Proj;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
 use solidcore_record::Vec3;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandlePoint, LoftHandles};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
@@ -38,6 +39,8 @@ const ARROW_MIN_PX: f64 = 16.0;
 const ANGLE_ARROW: f64 = 0.6;
 /// The square about a dot or an arrow's tip a press takes it in (points).
 const GRIP: f32 = 16.0;
+/// How near an outline (points) a right-click offers Add Connector there.
+const OUTLINE_REACH: f32 = 6.0;
 /// How opaque a connector the loft finds by itself is drawn, against a stored one.
 const GHOST: f32 = 0.4;
 /// The range of a dragged strength and angle (degrees), inside what the command takes.
@@ -58,6 +61,16 @@ pub(crate) struct LoftShape {
     grips: Vec<egui::Rect>,
     /// The handle being dragged.
     drag: Option<Drag>,
+    /// The outline place under the pointer in the last frame (where it was, the section and the
+    /// place along it): a right-click there offers Add Connector.
+    near: Option<(Pos2, usize, f64)>,
+    /// The outline place a right-click opened the menu for.
+    menu_at: Option<(usize, f64)>,
+    /// Which ends showed their arrows in the last frame: their rows show with them.
+    ends_shown: [bool; 2],
+    /// Each end's typed angle and strength (`[end][0 angle, 1 strength]`), with the value each
+    /// text was last written for: the text follows the value while it is not what was typed.
+    typed: [[(String, Option<f64>); 2]; 2],
 }
 
 /// A drag in progress.
@@ -174,36 +187,29 @@ impl Shown {
     }
 
     /// The sketch curve and the fraction of its parameter at place `s` of section `k`, as a
-    /// connector point stores it. Each outline point names the curve of the segment it ends, so
-    /// a step of the polyline lies on the curve of the point it ends at.
+    /// connector point stores it. A step of the polyline lies on the curve of the point it starts
+    /// at (an outline point names the curve that follows it); where the step ends at a joint, the
+    /// point's `before` names the same point as the end of that curve.
     fn on_curve(&self, k: usize, s: f64) -> Option<(String, f64)> {
         let (i, t) = self.outlines.get(k)?.segment(s)?;
         let points = &self.handles.sections.get(k)?.outline;
         let (a, b) = (points.get(i)?, points.get(i + 1)?);
-        let curve = b.curve.as_ref()?;
-        let fraction = if a.curve.as_ref() == Some(curve) {
-            // Across the seam of a closed curve the fraction comes round from 1 to 0.
-            let (mut fa, mut fb) = (a.fraction, b.fraction);
-            if fb - fa > 0.5 {
-                fa += 1.0;
-            } else if fa - fb > 0.5 {
-                fb += 1.0;
+        let curve = a.curve.as_ref()?;
+        let fraction = match &b.before {
+            Some(end) if &end.curve == curve => a.fraction + (end.fraction - a.fraction) * t,
+            _ if b.curve.as_ref() == Some(curve) => {
+                // Across the seam of a closed curve the fraction comes round from 1 to 0.
+                let (mut fa, mut fb) = (a.fraction, b.fraction);
+                if fb - fa > 0.5 {
+                    fa += 1.0;
+                } else if fa - fb > 0.5 {
+                    fb += 1.0;
+                }
+                let f = fa + (fb - fa) * t;
+                if f > 1.0 { f - 1.0 } else { f }
             }
-            let f = fa + (fb - fa) * t;
-            if f > 1.0 { f - 1.0 } else { f }
-        } else {
-            // The step that starts a curve: its fraction where it starts is not given. Carry on
-            // the curve's next step back to it, or (a curve of one step, a line) take the end
-            // of the curve away from the one given.
-            let next = points.get(i + 2).filter(|c| c.curve.as_ref() == Some(curve) && (c.fraction - b.fraction).abs() <= 0.5);
-            let at = |p: &LoftHandlePoint| Vec3::from(p.at);
-            let start = match next {
-                Some(c) if at(c).dist(at(b)) > 0.0 => b.fraction - (c.fraction - b.fraction) * at(b).dist(at(a)) / at(c).dist(at(b)),
-                _ if b.fraction >= 0.5 => 0.0,
-                _ => 1.0,
-            };
-            let start = start.clamp(0.0, 1.0);
-            start + (b.fraction - start) * t
+            // The end of the step is on no label of this curve: only its start is known.
+            _ => a.fraction,
         };
         fraction.is_finite().then(|| (curve.clone(), fraction.clamp(0.0, 1.0)))
     }
@@ -410,6 +416,126 @@ pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnecto
     }
 }
 
+/// A right-click on a section's outline (within [`OUTLINE_REACH`] of it in the last frame): the
+/// viewport's menu offers Add Connector there. False when the click is not on one, or when a
+/// right-click confirms the dialog's input instead (Preferences), as on a Frame Member's tubes.
+pub(crate) fn open_menu(app: &mut SolveApp, at: Pos2) -> bool {
+    if app.preferences.right_click_confirms {
+        return false;
+    }
+    let Some(d) = app.dialog.as_mut().filter(|d| applies(d)) else { return false };
+    let Some((_, k, place)) = d.loft_shape.near.filter(|(p, ..)| p.distance(at) <= OUTLINE_REACH) else { return false };
+    d.loft_shape.menu_at = Some((k, place));
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::LoftOutline);
+    true
+}
+
+/// The outline's menu: Add Connector where it was right-clicked, available while a connector
+/// can go there.
+pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
+    let can = app.dialog.as_ref().is_some_and(|d| added_at_menu(d).is_some());
+    vec![crate::context_menu::act("ui.loftAddConnector", tr!("ui.loft_add_connector"), "").on(can)]
+}
+
+/// Whether the outline's menu still belongs to an open loft dialog.
+pub(crate) fn menu_valid(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_some_and(|d| applies(d) && d.loft_shape.menu_at.is_some())
+}
+
+/// The connector Add Connector would store: its points, one a section.
+fn added_at_menu(d: &Dialog) -> Option<Vec<Value>> {
+    let (k, place) = d.loft_shape.menu_at?;
+    let shown = d.loft_shape.shown.as_ref()?;
+    if connector_list(&d.extra, shown.outlines.len()).len() >= MAX_CONNECTORS {
+        return None;
+    }
+    shown.added(k, place)
+}
+
+/// Add Connector from the outline's menu: a stored connector where the outline was right-clicked,
+/// between the connectors either side of it on every section. Undo takes it back.
+pub(crate) fn add_from_menu(app: &mut SolveApp) {
+    let Some(d) = app.dialog.as_mut().filter(|d| applies(d)) else { return };
+    let points = added_at_menu(d);
+    d.loft_shape.menu_at = None;
+    let (Some(points), Some(count)) = (points, d.loft_shape.shown.as_ref().map(|s| s.outlines.len())) else { return };
+    let before = d.extra.clone();
+    let mut list = connector_list(&d.extra, count);
+    list.push(Value::Array(points));
+    d.extra.insert(CONNECTORS.into(), Value::Array(list));
+    crate::dialog_drag_undo::record(d, before);
+}
+
+/// The first and the last section's Angle and Strength rows, while their arrows show: typed
+/// values move the arrows, dragged arrows rewrite the text. True when Enter was pressed in one.
+pub(crate) fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
+    let doc = &app.session.doc;
+    let mut enter = false;
+    for end in 0..2 {
+        if !d.loft_shape.ends_shown.get(end).copied().unwrap_or(false) {
+            continue;
+        }
+        let labels = if end == 0 { ["ui.loft_start_angle", "ui.loft_start_strength"] } else { ["ui.loft_end_angle", "ui.loft_end_strength"] };
+        for field in 0..2 {
+            let (angle, strength) = leave_of(&d.extra, end);
+            let current = if field == 0 { angle } else { strength };
+            // A text that is empty is the default; anything else must be a value in range.
+            let read = |text: &str| -> Option<f64> {
+                if text.trim().is_empty() {
+                    return Some(if field == 0 { 0.0 } else { 1.0 });
+                }
+                if field == 0 {
+                    let a = crate::length_input::eval(doc, text, ValueKind::Angle).ok()?.to_degrees();
+                    (a.is_finite() && a.abs() <= ANGLE).then_some(a)
+                } else {
+                    let v = crate::length_input::eval(doc, text, ValueKind::Unitless).ok()?;
+                    (v.is_finite() && (STRENGTH.0..=STRENGTH.1).contains(&v)).then_some(v)
+                }
+            };
+            let Some(slot) = d.loft_shape.typed.get_mut(end).and_then(|f| f.get_mut(field)) else { continue };
+            // The value moved (an arrow, Reset, Undo): the text shows it, unless it already reads so.
+            if slot.1 != Some(current) && read(&slot.0) != Some(current) {
+                slot.0 = shown_value(field, current);
+                slot.1 = Some(current);
+            }
+            let mut text = slot.0.clone();
+            let warning = if read(&text).is_none() {
+                Some(if field == 0 {
+                    tr!("ui.loft_angle_out_of_range", min = &format!("{}", -ANGLE), max = &format!("{ANGLE}"))
+                } else {
+                    tr!("ui.loft_strength_out_of_range", min = &format!("{}", STRENGTH.0), max = &format!("{}", STRENGTH.1))
+                })
+            } else {
+                None
+            };
+            let label = labels.get(field).copied().unwrap_or_default();
+            let hint = if field == 0 { "0 deg" } else { "1" };
+            let (pressed, _) = crate::ui_kit::checked_row(ui, label, &mut text, hint, warning.as_deref());
+            enter |= pressed;
+            if text != slot.0 {
+                if let Some(v) = read(&text).filter(|v| *v != current) {
+                    if field == 0 {
+                        set_leave(&mut d.extra, end, v, strength);
+                    } else {
+                        set_leave(&mut d.extra, end, angle, v);
+                    }
+                    slot.1 = Some(v);
+                }
+                slot.0 = text;
+            }
+        }
+    }
+    enter
+}
+
+/// A value as its row shows it: an angle in degrees with its unit, a strength as a number, with
+/// no trailing zeros.
+fn shown_value(field: usize, v: f64) -> String {
+    let number = format!("{v:.2}");
+    let number = number.trim_end_matches('0').trim_end_matches('.');
+    if field == 0 { format!("{number} deg") } else { number.to_string() }
+}
+
 /// The stored connectors, when each has a point on every one of `sections` sections; else none.
 fn connector_list(extra: &Map<String, Value>, sections: usize) -> Vec<Value> {
     match extra.get(CONNECTORS) {
@@ -510,6 +636,8 @@ fn readout(painter: &egui::Painter, at: Pos2, text: String) {
 /// the canvas while `d` is out of the app).
 pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
     d.loft_shape.grips.clear();
+    d.loft_shape.near = None;
+    d.loft_shape.ends_shown = [false; 2];
     let Some(asked) = loft_params(app, d) else {
         d.loft_shape.drag = None;
         return;
@@ -533,6 +661,7 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     }
+    d.loft_shape.ends_shown = [0, 1].map(|e| ends_ok.get(e).copied().unwrap_or(false) && shown.handles.ends.get(e).is_some());
     let mut held = false;
     connectors(ui, painter, proj, d, &shown, &mut held);
     arrows(ui, painter, proj, d, &shown, ends_ok, &mut held);
@@ -541,14 +670,23 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     }
 }
 
-/// The connectors' dots and lines, the outlines' double-click to add one, and their drags.
+/// The connectors' dots and lines, the outline place a right-click adds one at, and their drags.
 fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, shown: &Shown, held: &mut bool) {
     let t = Tokens::get();
     let count = shown.outlines.len();
     let screens: Vec<Vec<Option<Pos2>>> = shown.outlines.iter().map(|o| o.at.iter().map(|p| proj.to_screen(*p)).collect()).collect();
     let hover = ui.input(|i| i.pointer.hover_pos());
-    // A double-click on an outline adds a connector there. Registered before the dots, which so
-    // take a press on them first.
+    // The outline place under the pointer: a right-click there offers Add Connector (the
+    // viewport's right-click asks [`open_menu`]). No widget, so a left click there still picks.
+    d.loft_shape.near = None;
+    // Each outline's middle, for scenarios to click or right-click on.
+    for (k, (o, screen)) in shown.outlines.iter().zip(&screens).enumerate() {
+        let at = |i: usize| screen.get(i).copied().flatten();
+        let middle = o.segment(o.total() * 0.5).and_then(|(i, t)| Some(at(i)?.lerp(at(i + 1)?, t as f32)));
+        if let Some(at) = middle {
+            crate::scenario::publish_handle(&format!("loft.outline.{k}"), at);
+        }
+    }
     if d.loft_shape.drag.is_none()
         && let Some(p) = hover
     {
@@ -559,19 +697,9 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
             .enumerate()
             .filter_map(|(k, (o, s))| nearest_on_screen(s, o, p).map(|(place, dist)| (k, place, dist)))
             .min_by(|a, b| a.2.total_cmp(&b.2))
-            .filter(|(_, _, dist)| *dist < 6.0);
+            .filter(|(_, _, dist)| *dist < OUTLINE_REACH);
         if let Some((k, place, _)) = near {
-            crate::scenario::publish_handle(&format!("loft.outline.{k}"), p);
-            let r = ui.interact(egui::Rect::from_center_size(p, vec2(12.0, 12.0)), egui::Id::unique(("sc_loft_outline", k)), egui::Sense::click());
-            if r.double_clicked()
-                && let Some(points) = shown.added(k, place)
-            {
-                let mut list = connector_list(&d.extra, count);
-                if list.len() < MAX_CONNECTORS {
-                    list.push(Value::Array(points));
-                    d.extra.insert(CONNECTORS.into(), Value::Array(list));
-                }
-            }
+            d.loft_shape.near = Some((p, k, place));
         }
     }
     // Each connector's dot on each section: where it is drawn, whether it is hot.
@@ -588,6 +716,10 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
                 continue;
             };
             crate::scenario::publish_handle(&format!("loft.connector.{c}.{k}"), pos);
+            // A stored connector also by its place in the dialog's list, which a requery keeps.
+            if let Some(i) = conn.stored {
+                crate::scenario::publish_handle(&format!("loft.stored.{i}.{k}"), pos);
+            }
             let rect = egui::Rect::from_center_size(pos, vec2(GRIP, GRIP));
             d.loft_shape.grips.push(rect);
             let r = ui.interact(rect, egui::Id::unique(("sc_loft_dot", c, k)), egui::Sense::click_and_drag());
@@ -601,8 +733,10 @@ fn connectors(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut D
             {
                 let mut list = connector_list(&d.extra, count);
                 if i < list.len() {
+                    let before = d.extra.clone();
                     list.remove(i);
                     d.extra.insert(CONNECTORS.into(), Value::Array(list));
+                    crate::dialog_drag_undo::record(d, before);
                 }
             }
             if r.drag_started_by(egui::PointerButton::Primary)
@@ -748,7 +882,9 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let s_dragging = sr.dragged_by(egui::PointerButton::Primary);
         let sr = if s_dragging { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
         if Menu::context_items(&sr, &[reset_item(strength != 1.0)]).is_some() {
+            let before = d.extra.clone();
             set_leave(&mut d.extra, e, angle, 1.0);
+            crate::dialog_drag_undo::record(d, before);
         }
         if sr.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = sr.interact_pointer_pos()
@@ -784,7 +920,9 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let a_dragging = ar.dragged_by(egui::PointerButton::Primary);
         let ar = if a_dragging { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
         if Menu::context_items(&ar, &[reset_item(angle != 0.0)]).is_some() {
+            let before = d.extra.clone();
             set_leave(&mut d.extra, e, 0.0, strength_now);
+            crate::dialog_drag_undo::record(d, before);
         }
         let pointer_angle = |p: Pos2| -> Option<f64> {
             let m = l.cross(o);
