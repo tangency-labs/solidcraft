@@ -183,14 +183,44 @@ fn prepare_doc_for_cache(mut doc: Document, path: &str) -> Document {
     doc
 }
 
+/// Wait for asynchronous feature and import SMLib checks on `part` to finish and re-evaluate if
+/// settled heals require it so [`Model::saved`] does not skip cache generation.
+fn settle_model_checks(part: &mut Session, doc: &Document) -> bool {
+    loop {
+        if is_cancelled() {
+            return false;
+        }
+        let mut reevaluate = part.model.settle_feature_checks(true);
+        if is_cancelled() {
+            return false;
+        }
+        let pending_imports: Vec<_> = part.model.results.iter().filter_map(|r| r.import_report.clone()).filter(|rep| rep.checking()).collect();
+        for report in pending_imports {
+            if is_cancelled() || report.settled().is_none() {
+                return false;
+            }
+        }
+        if part.model.settle_import_checks() {
+            reevaluate = true;
+        }
+        if !reevaluate {
+            return !is_cancelled();
+        }
+        if is_cancelled() {
+            return false;
+        }
+        part.model.evaluate(doc);
+    }
+}
+
 fn evaluate_saved_model(
     doc: Document,
     path: &str,
     validation: solidcraft_kernel::Validation,
 ) -> std::result::Result<solidcraft_doc::SavedModel, (bool, String)> {
     let doc_for_cache = prepare_doc_for_cache(doc, path);
-    let (part, _repairs) = Session::opened_at_validating_with_repairs(doc_for_cache.clone(), None, Some(path), validation);
-    if is_cancelled() {
+    let (mut part, _repairs) = Session::opened_at_validating_with_repairs(doc_for_cache.clone(), None, Some(path), validation);
+    if !settle_model_checks(&mut part, &doc_for_cache) {
         return Err((true, "cancelled".into()));
     }
     if let Some(saved) = part.model.saved(&doc_for_cache) {

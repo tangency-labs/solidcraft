@@ -382,10 +382,10 @@ fn three_level_synthetic_assembly_inspect_partial_and_warm() {
 
 #[test]
 fn warms_multi_wave_diamond_hierarchy_in_parallel_waves() {
-    let dir = temp_dir("multi-wave-diamond");
-    let leaf_paths: Vec<PathBuf> = (0..4).map(|i| dir.path().join(format!("leaf_{i}.sc"))).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let leaf_paths: Vec<std::path::PathBuf> = (0..4).map(|i| dir.path().join(format!("leaf_{i}.sc"))).collect();
     for (i, p) in leaf_paths.iter().enumerate() {
-        save_box_part(p, 10.0 + f64::from(i as u32) * 3.0, false);
+        save_box_part(p, 10 + (i as u32) * 3, false);
         strip_all_caches(p);
     }
 
@@ -427,4 +427,40 @@ fn warms_multi_wave_diamond_hierarchy_in_parallel_waves() {
     let mut reopened = Session::default();
     run(&mut reopened, "doc.open", json!({"path": &top}));
     assert_eq!(reopened.model.last_recomputed, 0);
+}
+
+#[test]
+fn warms_linked_design_with_embedded_step_import_after_settling_import_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let step_path = dir.path().join("washer.step");
+    std::fs::write(&step_path, solidcraft_kernel::STEP_WASHER).unwrap();
+
+    let child = dir.path().join("child_step.sc");
+    let mut child_s = Session::default();
+    run(&mut child_s, "file.insert_step", json!({"path": &step_path, "link": false}));
+    run(&mut child_s, "file.save", json!({"path": &child, "cache": false}));
+    strip_all_caches(&child);
+
+    let top = dir.path().join("top_step.sc");
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &child, "name": "StepChild"}));
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &top}));
+    let before = crate::inspect_linked_caches(&opened);
+    assert_eq!(before.total_linked, 1);
+    assert_eq!(before.needs_cache, 1);
+
+    let res = run(&mut opened, "component.warm_caches", json!({}));
+    assert_eq!(res["cached_count"], 2, "child_step + active top_step: {res}");
+    assert_eq!(res["skipped_count"], 0, "{res}");
+    assert_eq!(res["error_count"], 0, "{res}");
+
+    let after = crate::inspect_linked_caches(&opened);
+    assert_eq!(after.total_linked, 1);
+    assert_eq!(after.needs_cache, 0);
+    assert_eq!(after.already_current, 1);
+    assert_eq!(cache_standing_of(&child), Some(CacheStanding::Current));
 }
