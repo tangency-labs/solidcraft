@@ -46,6 +46,7 @@ pub mod points;
 pub mod profiles;
 pub mod projection;
 pub mod query;
+pub mod regions;
 pub mod runtime;
 pub mod sections;
 pub mod shaft_spline;
@@ -76,6 +77,7 @@ pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Po
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint};
+pub use regions::Regions;
 pub use runtime::{ErrorClass, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
 pub use shaft_spline::ShaftSplines;
