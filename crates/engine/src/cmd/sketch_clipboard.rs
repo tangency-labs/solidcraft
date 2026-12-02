@@ -19,7 +19,7 @@ use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Sketch}
 use super::sketch::edit;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, string_list, vec2};
+use crate::params::{bad, move2, string_list, vec2};
 use crate::schema::sketch_clipboard::{Copied, CopyParams, CutParams, PasteParams, Pasted, ReplaceParams, Replaced};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
@@ -393,7 +393,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let t = if let Some(v) = p.get("at") {
         vec2(v).ok_or_else(|| bad(cmd, "`at` must be [x, y]"))? - clip.center
     } else if let Some(v) = p.get("translate") {
-        vec2(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y]"))?
+        move2(v).ok_or_else(|| bad(cmd, "`translate` must be [x, y]"))?
     } else if target == clip.sketch {
         let d = paste_step(clip.extent) * f64::from(clip.pastes.saturating_add(1));
         Vec2::new(d, -d)

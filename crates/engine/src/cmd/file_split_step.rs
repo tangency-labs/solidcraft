@@ -38,6 +38,9 @@ pub(crate) struct Written {
     pub system: String,
     /// SHA-256 of the STEP file's exact bytes (`file.insert_step`'s `content_sha256`).
     pub content_sha256: String,
+    /// The imported bodies that fell back to open surfaces, as `file.insert_step` replies list them
+    /// (`surface_bodies`); empty when none did.
+    pub surface_bodies: Vec<Value>,
 }
 
 /// Import `path` into a temporary session, then write leaf parts and nested assemblies under
@@ -71,6 +74,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     let top = imported["component"].as_u64().ok_or_else(|| EngineError::Other(format!("{path}: the import has no component")))?;
     let system = imported["system"].as_str().unwrap_or("").to_string();
     let content_sha256 = imported["content_sha256"].as_str().unwrap_or("").to_string();
+    let surface_bodies: Vec<Value> = imported["surface_bodies"].as_array().cloned().unwrap_or_default();
     let step_meta = |warnings: Vec<String>| Written {
         step_path: path.to_string(),
         root: PathBuf::new(),
@@ -79,6 +83,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         warnings,
         system: system.clone(),
         content_sha256: content_sha256.clone(),
+        surface_bodies: surface_bodies.clone(),
     };
 
     let mut warnings: Vec<String> =
@@ -627,6 +632,9 @@ fn matrix_param(m: &Mat) -> Value {
 pub(super) fn annotate(reply: &mut Value, written: &Written) {
     reply["split_root"] = json!(written.root.to_string_lossy());
     reply["split_files"] = json!(written.files.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
+    if !written.surface_bodies.is_empty() {
+        reply["surface_bodies"] = json!(written.surface_bodies);
+    }
     if !written.warnings.is_empty() {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {
             Some(list) => list.extend(written.warnings.iter().cloned().map(Value::from)),

@@ -141,4 +141,8 @@ inside corners (an edge of one part on a face of the other: T, corner and lap jo
 and flush joints (an edge of each side by side, the faces beside them flush: butt and
 edge joints), each with its faces, its straight run and the signed gap at the run's
 ends (negative where the parts overlap). It proposes no weld type. The default reach is
-5 mm. Curved faces and edges are not searched yet.
+5 mm. Curved faces and edges are not searched yet. Two plates set edge to edge give two
+joints along their common line, the inside and the outside corner, each once. With more
+than two parts picked, `weld_joints::find_joints_among` cuts each run where another of
+the picked parts stands on it (a plate standing in a wall's corner, a gusset), so no run
+goes through a third part.

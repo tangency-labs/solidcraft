@@ -1,59 +1,129 @@
 //! What a perforation field's holes take out of a sheet made from surfaces (#6748, #732). The
-//! holes are not cut into the body: the sheet's physical properties take them off its measure.
+//! holes are not cut into the body: the sheet's physical properties take them off its measure,
+//! but those of a field cut into the solid (`cut: model`) that go through a flat panel, which the
+//! body has ([`modelled_holes`]).
 //! A hole lies where its field's grid puts it on the developed flat, clear of the bends the sheet
 //! had when the field was made (see [`SurfaceSheet::perforation_holes`]). On a flat panel it is a
 //! cylinder through the thickness; a bend made after the field runs through it and bends it with
 //! the sheet; a hole on a tab a cut left of a zone rides flat with the tab's panel. What each hole
-//! takes out is solidcore's ([`solidcraft_develop::hole_masses`]): here the sheet's panels, their
-//! material in the flat and its bends' zones are gathered for it, and its refusals are worded.
+//! takes out, and which go into the solid, is solidcore's ([`solidcraft_develop::hole_masses`],
+//! [`solidcraft_develop::cut_holes`]): here the sheet's panels, their material in the flat and its
+//! bends' zones are gathered for it, and its refusals are worded.
 
-use solidcore_record::{Region2, Vec2};
+use std::collections::HashSet;
+
+use solidcore_record::{Loop2, Region2, Vec2};
 use solidcraft_develop::prelude::*;
-use solidcraft_develop::{HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
+use solidcraft_develop::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
 
 use crate::{DocError, Result, SurfaceSheet};
 
-/// Every hole of `sk`'s perforation fields as what it takes out of the body, in the sheet's frame
-/// at unit density. Refused: a field's numbers that make no grid, a hole on a roll, a hole two
-/// bends reach, and one a bend's end runs through (not supported yet).
-pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
-    let invalid = || DocError::Invalid(format!("invalid perforation physical properties for `{}`", sk.body));
-    let t = sk.thickness;
-    if !(t.is_finite() && t > 0.0) {
-        return Err(invalid());
-    }
-    // Each field's numbers before its grid is laid out: a pitch no wider than a hole makes none.
-    let shown = sk.shown();
-    for p in &shown.perforations {
-        if !([p.diameter, p.pitch, p.margin].iter().all(|v| v.is_finite()) && p.diameter > 0.0 && p.pitch > p.diameter && p.margin >= 0.0) {
-            return Err(invalid());
-        }
-    }
-    // The holes in the flat as the sheet lays it out: the flat as it is read, mirrored back.
-    let holes: Vec<(Vec2, f64)> = shown
-        .perforations
-        .iter()
-        .flat_map(|p| shown.perforation_holes(p).into_iter().map(move |h| (Vec2::new(h.x, -h.y), p.diameter / 2.0)))
-        .collect();
-    if holes.is_empty() {
+/// The least margin of a perforation cut into the solid (mm): no hole touches an edge, a cut-out
+/// or a bend's zone there.
+pub(crate) const MODEL_MARGIN: f64 = 0.01;
+
+/// The most holes one sheet's solid takes cut into it (#732). A round hole is two walls of four edges
+/// and an edge on each cap, twelve edges as the faces use them, and the kernel's sew takes 500 000
+/// (`solidcraft_kernel::sew`), with room left for the sheet's own faces.
+pub(crate) const MAX_CUT_HOLES: usize = 40_000;
+
+/// A hole of a perforation field cut into the solid (`cut: model`): the field's feature, the
+/// hole's place in the field's grid, the flat panel it goes through, and its centre and outline
+/// (a cut-out's loop, as solidcore gives it) in the developed flat.
+#[derive(Clone, Debug)]
+pub(crate) struct ModelledHole {
+    pub(crate) feature: u64,
+    pub(crate) index: usize,
+    pub(crate) panel: usize,
+    pub(crate) centre: Vec2,
+    pub(crate) outline: Loop2,
+}
+
+/// The holes of `sk`'s fields that go into its solid (#732), in the flat of `dev`: each hole of a
+/// field cut into the solid that lies in a flat panel's material clear of every bend's zone
+/// (solidcore's [`solidcraft_develop::cut_holes`] says which). One on a loose piece stays out, as
+/// one on a bend does: the solid adds the piece whole after its panels. Refused: holes of two such
+/// fields that meet, and one that meets a region of `keep_out` (a bead's footprint).
+pub(crate) fn modelled_holes(sk: &SurfaceSheet, dev: &Development, keep_out: &[Region2]) -> Result<Vec<ModelledHole>> {
+    if !sk.perforations.iter().any(|p| p.model) {
         return Ok(Vec::new());
     }
-    let refused = |r: HoleRefusal| match r {
-        HoleRefusal::Thickness | HoleRefusal::Hole | HoleRefusal::NoPanel => invalid(),
+    let holes = flat_holes(sk);
+    let (panels, material, bends) = hole_sheet(sk, dev, false)?;
+    let asked: Vec<((Vec2, f64), u64, bool)> = holes.iter().map(|h| ((h.centre, h.radius), h.feature, h.model)).collect();
+    let on = solidcraft_develop::cut_holes(&panels, &material, &bends, &asked, keep_out).map_err(|r| refused(sk, r))?;
+    let n = on.iter().filter(|p| p.is_some()).count();
+    if n > MAX_CUT_HOLES {
+        return Err(DocError::Invalid(format!(
+            "the perforations cut into the solid of `{}` put {n} holes in it, more than one solid takes ({MAX_CUT_HOLES}): cut fewer into the solid, or leave a field in the flat pattern only (cut: annotate)",
+            sk.body
+        )));
+    }
+    Ok(holes
+        .iter()
+        .zip(on)
+        .filter_map(|(h, on)| {
+            let (panel, outline) = on?;
+            Some(ModelledHole { feature: h.feature, index: h.index, panel, centre: h.centre, outline })
+        })
+        .collect())
+}
+
+/// A hole of a perforation field in the developed flat: its field, its place in the field's grid,
+/// whether the field is cut into the solid, and its circle.
+struct FlatHole {
+    feature: u64,
+    index: usize,
+    model: bool,
+    centre: Vec2,
+    radius: f64,
+}
+
+/// Every hole of `sk`'s fields in the developed flat: the flat as it is read, mirrored back.
+fn flat_holes(sk: &SurfaceSheet) -> Vec<FlatHole> {
+    let shown = sk.shown();
+    shown
+        .perforations
+        .iter()
+        .flat_map(|p| {
+            shown.perforation_holes(p).into_iter().enumerate().map(move |(index, h)| FlatHole {
+                feature: p.feature,
+                index,
+                model: p.model,
+                centre: Vec2::new(h.x, -h.y),
+                radius: p.diameter / 2.0,
+            })
+        })
+        .collect()
+}
+
+/// Why `sk`'s holes have no masses or cannot go into its solid, worded.
+fn refused(sk: &SurfaceSheet, r: HoleRefusal) -> DocError {
+    match r {
+        HoleRefusal::Thickness | HoleRefusal::Hole | HoleRefusal::NoPanel => {
+            DocError::Invalid(format!("invalid perforation physical properties for `{}`", sk.body))
+        }
         HoleRefusal::OnRoll => DocError::Invalid(format!("not supported yet: perforation physical properties of a hole on a roll of `{}`", sk.body)),
         HoleRefusal::AcrossBendEnd => DocError::Invalid(format!("not supported yet: a perforation hole across the end of a bend of `{}`", sk.body)),
         HoleRefusal::TwoBends => DocError::Invalid(format!("not supported yet: a perforation hole two bends reach on `{}`", sk.body)),
         HoleRefusal::Unreadable => DocError::Invalid("a perforation hole in a bend can't be read".into()),
         HoleRefusal::NoVolume => DocError::Invalid("a perforation hole in a bend has no volume".into()),
-    };
-    // Laid out flat, the flat is one plane, the sheet's own flat frame (never a panel's, which a
-    // cut can take away): every hole is a cylinder through it.
-    if sk.unfolded {
-        return solidcraft_develop::flat_hole_masses(&sk.flat, &holes, t).map_err(refused);
+        HoleRefusal::Meet { fields: [a, b] } => {
+            DocError::Invalid(format!("the perforations F{a} and F{b} are both cut into the solid and their holes meet: keep their fields apart"))
+        }
+        HoleRefusal::KeepOut { field } => {
+            DocError::Invalid(format!("the perforation F{field} is cut into the solid and a hole of it meets a bead: keep the field off the bead"))
+        }
     }
-    let dev = sk.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
-    let fold = crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places)?;
-    let frames = crate::sheet_surface_cuts::frames(sk, &dev)?;
+}
+
+/// `sk`'s panels, their material in the flat of `dev` and its bends' zones, as solidcore takes
+/// them for the holes: the panels' material, with the loose pieces where `loose` says (the
+/// measure's, which has them all).
+fn hole_sheet(sk: &SurfaceSheet, dev: &Development, loose: bool) -> Result<(Vec<HolePanel>, Vec<(usize, Region2)>, Vec<HoleBend>)> {
+    let invalid = || DocError::Invalid(format!("invalid perforation physical properties for `{}`", sk.body));
+    let fold = crate::sheet_surface_convert::fold_onto(&sk.sheet, dev, &sk.places)?;
+    let frames = crate::sheet_surface_cuts::frames(sk, dev)?;
     let mut bends = Vec::with_capacity(dev.zones.len());
     for z in &dev.zones {
         let Some(bent) = fold.bends.get(z.joint).copied().flatten() else { continue };
@@ -71,12 +141,13 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
         bends.push(HoleBend { zone: z.clone(), bent, tabs });
     }
     // Each panel's material in the flat, and the loose pieces with the panels they lie in.
+    let loose = sk.loose.iter().filter(|_| loose);
     let material: Vec<(usize, Region2)> = dev
         .panels
         .iter()
         .enumerate()
         .filter_map(|(i, p)| p.as_ref().map(|p| (i, p.region.clone())))
-        .chain(sk.loose.iter().filter_map(|l| dev.placements.get(l.panel).copied().flatten().map(|at| (l.panel, at.region(&l.region)))))
+        .chain(loose.filter_map(|l| dev.placements.get(l.panel).copied().flatten().map(|at| (l.panel, at.region(&l.region)))))
         .collect();
     // Each panel: whether it lies on a plane, where its chart lies in space, and where the flat
     // lays the chart.
@@ -90,14 +161,55 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
             place: frames.get(i).copied().flatten().zip(dev.placements.get(i).copied().flatten()),
         })
         .collect();
-    solidcraft_develop::hole_masses(&panels, &material, &bends, &holes, t).map_err(refused)
+    Ok((panels, material, bends))
+}
+
+/// Every hole of `sk`'s perforation fields as what it takes out of the body, in the sheet's frame
+/// at unit density, but those the solid has ([`modelled_holes`]). Refused: a field's numbers that
+/// make no grid, a hole on a roll, a hole two bends reach, and one a bend's end runs through (not
+/// supported yet).
+pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
+    let invalid = || DocError::Invalid(format!("invalid perforation physical properties for `{}`", sk.body));
+    let t = sk.thickness;
+    if !(t.is_finite() && t > 0.0) {
+        return Err(invalid());
+    }
+    // Each field's numbers before its grid is laid out: a pitch no wider than a hole makes none.
+    let shown = sk.shown();
+    for p in &shown.perforations {
+        if !([p.diameter, p.pitch, p.margin].iter().all(|v| v.is_finite()) && p.diameter > 0.0 && p.pitch > p.diameter && p.margin >= 0.0) {
+            return Err(invalid());
+        }
+    }
+    let mut holes = flat_holes(sk);
+    if holes.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Laid out flat with nothing cut into the solid, the sheet needs no development.
+    let dev = match !sk.unfolded || holes.iter().any(|h| h.model) {
+        true => Some(sk.develop().map_err(|e| DocError::Invalid(e.to_string()))?),
+        false => None,
+    };
+    // The body has the holes cut into it: only the others come off its measure.
+    if let Some(dev) = dev.as_ref().filter(|_| holes.iter().any(|h| h.model)) {
+        let cut: HashSet<(u64, usize)> = modelled_holes(sk, dev, &[])?.into_iter().map(|h| (h.feature, h.index)).collect();
+        holes.retain(|h| !cut.contains(&(h.feature, h.index)));
+    }
+    let circles: Vec<(Vec2, f64)> = holes.iter().map(|h| (h.centre, h.radius)).collect();
+    // Laid out flat, the flat is one plane, the sheet's own flat frame (never a panel's, which a
+    // cut can take away): every hole is a cylinder through it.
+    let Some(dev) = dev.filter(|_| !sk.unfolded) else {
+        return solidcraft_develop::flat_hole_masses(&sk.flat, &circles, t).map_err(|r| refused(sk, r));
+    };
+    let (panels, material, bends) = hole_sheet(sk, &dev, true)?;
+    solidcraft_develop::hole_masses(&panels, &material, &bends, &circles, t).map_err(|r| refused(sk, r))
 }
 
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
 
-    use solidcore_record::{Loop2, Plane, Vec3};
+    use solidcore_record::{Plane, Vec3};
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel::{BoolOp, boolean, extrude};
 
@@ -156,7 +268,8 @@ mod tests {
             convert_surfaces(&mb, &|_| Ok(rule), &[Vec3::new(0.0, 0.0, 50.0)], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY)
                 .unwrap();
         let (mut sheet, _) = SurfaceSheet::converted("PerfBracket", "T1", &conv, 1).unwrap();
-        let perf = SheetPerforation { feature: 10, diameter: 4.0, pitch: 10.0, margin: 3.0, square: true, from_right: false, outline: None };
+        let perf =
+            SheetPerforation { feature: 10, diameter: 4.0, pitch: 10.0, margin: 3.0, square: true, from_right: false, outline: None, model: false };
         sheet.perforation_joints.push((10, sheet.sheet.joints.len()));
         sheet.perforations.push(perf.clone());
 
@@ -168,5 +281,53 @@ mod tests {
         for m in &masses {
             assert!((m.volume - expected_vol).abs() < 1e-9, "volume {}", m.volume);
         }
+    }
+
+    /// #732: a hole on a loose piece (one a cut parted from its panel, which stays where it was)
+    /// stays out of the solid, which adds the piece whole after its panels: it stays in the flat
+    /// pattern and comes off the measure, as a hole on a bend does.
+    #[test]
+    fn a_hole_on_a_loose_piece_stays_out_of_the_solid() {
+        // A 100 x 60 x 1 plate with a 40 x 40 window, and in the window a loose 30 x 30 piece.
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+        let plate = Region2 { outer: rect(0.0, 0.0, 100.0, 60.0), holes: vec![rect(30.0, 10.0, 70.0, 50.0).reversed()] };
+        let solid = extrude(&Plane::XY, std::slice::from_ref(&plate), 0.0, 1.0).unwrap().remove(0);
+        let mb = ModelBody::new("Window".into(), solid, 1);
+        let rule = ConvertRule {
+            thickness: 1.0,
+            k_factor: 0.5,
+            bend_radius: 1.0,
+            gap: 0.1,
+            corner_relief: ReliefShape::Notch,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: BendReliefShape::Rectangular,
+        };
+        let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+        let (mut sheet, _) = SurfaceSheet::converted("Window", "T1", &conv, 1).unwrap();
+        // The loose piece in the panel's chart, 5 inside the window's edges.
+        let window = sheet.sheet.panels[0].region.holes[0].segs.iter().map(|g| g.point_at(0.0)).collect::<Vec<_>>();
+        let lo = window.iter().fold(Vec2::new(f64::MAX, f64::MAX), |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)));
+        let hi = window.iter().fold(Vec2::new(f64::MIN, f64::MIN), |m, p| Vec2::new(m.x.max(p.x), m.y.max(p.y)));
+        let piece = Region2 { outer: rect(lo.x + 5.0, lo.y + 5.0, hi.x - 5.0, hi.y - 5.0), holes: Vec::new() };
+        let dev = sheet.develop().unwrap();
+        let at = dev.placements[0].unwrap();
+        let in_flat = at.region(&piece);
+        sheet.loose.push(crate::Loose { panel: 0, region: piece });
+        sheet.regions.push(in_flat.clone());
+        let perf =
+            SheetPerforation { feature: 10, diameter: 2.0, pitch: 5.0, margin: 1.0, square: true, from_right: false, outline: None, model: true };
+        sheet.perforation_joints.push((10, sheet.sheet.joints.len()));
+        sheet.perforations.push(perf);
+
+        let all = flat_holes(&sheet);
+        let on_piece = |c: Vec2| in_flat.contains(c);
+        let loose = all.iter().filter(|h| on_piece(h.centre)).count();
+        assert!(loose > 0, "the field reaches the loose piece");
+        let cut = modelled_holes(&sheet, &dev, &[]).unwrap();
+        assert_eq!(cut.len(), all.len() - loose, "every hole but the loose piece's in the solid");
+        assert!(cut.iter().all(|h| !on_piece(h.centre)));
+        assert_eq!(hole_masses(&sheet).unwrap().len(), loose, "the loose piece's holes come off the measure");
     }
 }
