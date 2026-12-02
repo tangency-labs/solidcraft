@@ -6,6 +6,7 @@
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, Expr, FeatureKind, MAX_CUT_SLOTS, ProfileSel, SketchId};
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::living_hinge::{HingeClip, Loop2};
 
 use super::CommandSpec;
@@ -25,7 +26,7 @@ const MAX_SIZE: f64 = 1e9;
 /// A slot's width when none is given (mm).
 const DEFAULT_SLOT_WIDTH: f64 = 0.2;
 
-const HELP_HEAD: &str = "slot_length: expr (a slot's length tip to tip, as cut); bridge: expr (the material between two slots in one row); row_spacing: expr (center line to center line between rows); slot_width?: expr (the cut's width, about a laser's kerf; default 0.2 mm); angle?: expr (the slots' direction, which is the bend axis, from the sketch's X axis; default 0); anchor?: [x,y,z] (a slot's center, projected onto the sketch plane; default: the pattern centered on the area); clip?: run_out|shorten|whole (slots the edges cross: every other row runs out through the plate's edge and the rest are shortened; all shortened, leaving a solid border; or only whole slots; default run_out); margin?: expr (the least material between a slot's end and every edge of the area and its keep-outs; default 0); sketch?: id|name (default: active or last sketch; its closed profiles hold the area: a loop inside another is a keep-out); profiles?: as solid.extrude; targets?: [body] (the plate; default: the one body with a face in the sketch's plane under the area, found when the feature is made and stored in it); name?. Cuts through the plate, at most ";
+const HELP_HEAD: &str = "slot_length: expr (a slot's length tip to tip, as cut); bridge: expr (the material between two slots in one row); row_spacing: expr (center line to center line between rows); slot_width?: expr (the cut's width, about a laser's kerf; default 0.2 mm); angle?: expr (the slots' direction, which is the bend axis, from the sketch's X axis; default: along the area's longer side, 0 or 90 deg, stored in the feature); anchor?: [x,y,z] (a slot's center, projected onto the sketch plane; default: the pattern centered on the area); clip?: run_out|shorten|whole (slots the edges cross: every other row runs out through the plate's edge and the rest are shortened; all shortened, leaving a solid border; or only whole slots; default run_out); margin?: expr (the least material between a slot's end and every edge of the area and its keep-outs; default 0); sketch?: id|name (default: active or last sketch; its closed profiles hold the area: a loop inside another is a keep-out); profiles?: as solid.extrude; targets?: [body] (the plate; default: the one body with a face in the sketch's plane under the area, found when the feature is made and stored in it); name?. Cuts through the plate, at most ";
 const HELP_TAIL: &str =
     " slots in one operation (more are refused with their count). Not for sheet metal yet. The faces cut have no stable names yet";
 /// The parameter help, with the cap read from [`MAX_CUT_SLOTS`] so the text cannot drift from the limit.
@@ -102,6 +103,10 @@ fn living_hinge(s: &mut Session, p: &Value) -> Result<Value> {
     if targets.is_empty() {
         targets = resolve_plate(s, sketch, &profiles, cmd)?;
     }
+    let angle = match angle {
+        Some(a) => Some(a),
+        None => longer_side_angle(s, sketch, &profiles, cmd)?,
+    };
     let mut reply = add_feature(
         s,
         p,
@@ -154,6 +159,21 @@ fn resolve_plate(s: &Session, sketch: u64, profiles: &ProfileSel, cmd: &str) -> 
             Err(bad(cmd, format!("the area lies over {} and {last}: name the plate to cut with \"targets\"", found.join(", "))))
         }
     }
+}
+
+/// The slots' direction when none is given, as the dialog's Bend axis (design 13.2 row 4): along
+/// the area's longer side, so a band 40 wide and 80 tall gets slots along Y, across the way the
+/// plate bends. Stored in the feature when it is made, like its plate. `None` (along X) when the
+/// area is at least as wide as tall.
+fn longer_side_angle(s: &Session, sketch: u64, profiles: &ProfileSel, cmd: &str) -> Result<Option<Expr>> {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(sketch) else { return Ok(None) };
+    let regions = solidcraft_sketch::merge_regions(&solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?);
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for q in regions.iter().flat_map(|r| r.outer.polyline(1e-2).into_vec()) {
+        (lo[0], lo[1], hi[0], hi[1]) = (lo[0].min(q.x), lo[1].min(q.y), hi[0].max(q.x), hi[1].max(q.y));
+    }
+    Ok((lo[0] <= hi[0] && hi[1] - lo[1] > hi[0] - lo[0]).then(|| Expr::new("90 deg")))
 }
 
 /// Adds the feature's report (what the evaluation cut) to its reply.

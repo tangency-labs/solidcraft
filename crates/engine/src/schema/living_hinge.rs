@@ -31,7 +31,8 @@ pub struct HingePattern {
     /// The cut's width, about a laser's kerf, at least 0.001 mm. Default: 0.2 mm.
     #[serde(default)]
     pub slot_width: Option<LengthExpr>,
-    /// The slots' direction, which is the bend axis, from the sketch's X axis. Default: 0.
+    /// The slots' direction, which is the bend axis, from the sketch's X axis. Default: along the
+    /// area's longer side (0 or 90 deg), stored in the feature when it is made.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// A slot of row 0 is centered on this point, projected onto the sketch plane. Default: the
