@@ -55,6 +55,10 @@ thread_local! {
 /// The 3D Line command: its tool draws in a plane that Tab steps through.
 const LINE3D: &str = "sketch.line3d";
 
+/// The least cosine between a sketch plane's normal and an axis for the plane to count as
+/// square to that axis: within a millionth of a radian.
+const ALONG: f64 = 1.0 - 1e-12;
+
 /// A plane the 3D Line tool draws in: parallel to two of the X, Y and Z axes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawPlane {
@@ -91,18 +95,13 @@ impl DrawPlane {
         }
     }
 
-    /// The one a plane with unit normal `n` is parallel to, if it is parallel to any.
+    /// The one a plane with unit normal `n` is parallel to, if it is parallel to any: the kernel
+    /// says whether the normal runs along the plane's own axis, either way round.
     fn parallel_to(n: Vec3) -> Option<Self> {
-        let zero = |a: f64, b: f64| a.abs() < 1e-9 && b.abs() < 1e-9;
-        if zero(n.x, n.y) {
-            Some(Self::Xy)
-        } else if zero(n.y, n.z) {
-            Some(Self::Yz)
-        } else if zero(n.z, n.x) {
-            Some(Self::Zx)
-        } else {
-            None
-        }
+        [(Self::Xy, [0.0, 0.0, 1.0]), (Self::Yz, [1.0, 0.0, 0.0]), (Self::Zx, [0.0, 1.0, 0.0])]
+            .into_iter()
+            .find(|(_, axis)| solidcraft_kernel::directions_aligned([n.x, n.y, n.z], *axis, ALONG, true))
+            .map(|(plane, _)| plane)
     }
 }
 

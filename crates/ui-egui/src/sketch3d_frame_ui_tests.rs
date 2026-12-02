@@ -877,17 +877,12 @@ fn off_centre(h: &crate::scenario::Harness, dx: f32, dy: f32) -> egui::Pos2 {
     h.app.viewport.rect.unwrap().center() + egui::vec2(dx, dy)
 }
 
-/// Where the view ray under `pos` meets the plane on which coordinate `axis` (0: x, 1: y, 2: z)
-/// is `value`: o + d (value - o[axis]) / d[axis], worked out here by coordinate.
-fn ray_on(h: &crate::scenario::Harness, pos: egui::Pos2, axis: usize, value: f64) -> Vec3 {
-    let (o, d) = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).ray(pos);
-    let (o, d) = ([o.x, o.y, o.z], [d.x, d.y, d.z]);
-    let t = (value - o[axis]) / d[axis];
-    Vec3::new(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t)
-}
-
-fn click_at(h: &mut crate::scenario::Harness, pos: egui::Pos2) {
+/// Clicks at `pos` and gives the view the click was made in, to check afterwards that the point
+/// it placed is drawn under the pointer.
+fn click_at(h: &mut crate::scenario::Harness, pos: egui::Pos2) -> (crate::viewport::Proj, egui::Pos2) {
+    let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
     h.step(&json!({"click": [pos.x, pos.y]})).unwrap();
+    (view, pos)
 }
 
 /// #24156: Tab steps the 3D Line tool's drawing plane through XY, YZ and ZX. The plane passes
@@ -901,44 +896,42 @@ fn tab_steps_the_3d_line_tools_drawing_plane_and_clicks_land_on_it() {
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_plane", plane = "XY").to_string()));
     // Before the first point the plane passes through the sketch origin: z = 0.
     let pos = off_centre(&h, -80.0, 40.0);
-    let a = ray_on(&h, pos, 2, 0.0);
-    click_at(&mut h, pos);
+    let mut clicks = vec![click_at(&mut h, pos)];
     assert_eq!(plane_name(&h), Some("XY"), "a click keeps the plane");
 
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(plane_name(&h), Some("YZ"));
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_plane", plane = "YZ").to_string()));
-    // Turning the view leaves the plane as it is: the click lands on YZ through `a`, x = a.x.
+    // Turning the view leaves the plane as it is: the click lands on YZ through the first point.
     h.step(&json!({"camera": {"yaw": 0.6, "pitch": 0.5}})).unwrap();
     h.frames(2);
     assert_eq!(plane_name(&h), Some("YZ"), "orbit keeps the plane");
     let pos = off_centre(&h, 60.0, -30.0);
-    let b = ray_on(&h, pos, 0, a.x);
-    click_at(&mut h, pos);
+    clicks.push(click_at(&mut h, pos));
 
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(plane_name(&h), Some("ZX"));
     let pos = off_centre(&h, 20.0, -110.0);
-    let c = ray_on(&h, pos, 1, b.y);
-    click_at(&mut h, pos);
+    clicks.push(click_at(&mut h, pos));
 
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(plane_name(&h), Some("XY"), "after ZX comes XY again");
-    // XY through `c`, which is off the sketch plane: the point stays at c's height.
+    // XY through the third point, which is off the sketch plane: the point stays at its height.
     let pos = off_centre(&h, 120.0, 60.0);
-    let d = ray_on(&h, pos, 2, c.z);
-    click_at(&mut h, pos);
+    clicks.push(click_at(&mut h, pos));
 
     h.step(&json!({"key": "Escape"})).unwrap();
     assert_eq!(plane_name(&h), Some("XY"), "finishing the chain keeps the tool and its plane");
     let state = crate::open_meshing::session_world(&h.app.session);
     let wires = &state.sketch(sketch).unwrap().sketch.wires;
     assert_eq!(wires.len(), 3, "four clicks are three joined 3D segments: {:?}", status(&h));
-    for (w, [from, to]) in wires.iter().zip([[a, b], [b, c], [c, d]]) {
-        assert!(w.fit[0].dist(from) < 1e-6 && w.fit[1].dist(to) < 1e-6, "{:?}, want {from:?} to {to:?}", w.fit);
+    let ends: Vec<[Vec3; 2]> = wires.iter().map(|w| [w.fit[0], w.fit[1]]).collect();
+    // The segments join, and each point is drawn where it was clicked, in the view of that click.
+    assert!(ends[0][1] == ends[1][0] && ends[1][1] == ends[2][0], "{ends:?}");
+    for (point, (view, pos)) in [ends[0][0], ends[0][1], ends[1][1], ends[2][1]].into_iter().zip(&clicks) {
+        assert!(view.to_screen(point).is_some_and(|s| s.distance(*pos) < 0.05), "{point:?} is not under {pos:?}");
     }
     // Each segment lies in its plane, and none of them along an axis: a slanted line in the plane.
-    let ends: Vec<[Vec3; 2]> = wires.iter().map(|w| [w.fit[0], w.fit[1]]).collect();
     assert!(ends[0][0].z.abs() < 1e-9 && ends[0][1].x == ends[0][0].x, "{:?}", ends[0]);
     assert!(ends[1][1].y == ends[1][0].y, "{:?}", ends[1]);
     assert!(ends[2][1].z == ends[2][0].z && ends[2][1].z.abs() > 1.0, "{:?}", ends[2]);
@@ -984,7 +977,7 @@ fn the_3d_line_tool_on_a_tilted_sketch_plane_draws_on_it_until_tab() {
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_sketch_plane").to_string()));
     for (dx, dy) in [(-60.0, 30.0), (70.0, -40.0)] {
         let pos = off_centre(&h, dx, dy);
-        click_at(&mut h, pos);
+        let _ = click_at(&mut h, pos);
     }
     h.step(&json!({"key": "Escape"})).unwrap();
     {
