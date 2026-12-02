@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation,
-    PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PointExpr,
+    ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -6576,7 +6576,12 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
 /// give it. Nothing in `s` changes.
-pub(crate) fn loft_handles(s: &Session, command: &str, params: &Value, at: Option<&solidcraft_doc::LoftHandleAt>) -> Result<solidcraft_doc::LoftHandles> {
+pub(crate) fn loft_handles(
+    s: &Session,
+    command: &str,
+    params: &Value,
+    at: Option<&solidcraft_doc::LoftHandleAt>,
+) -> Result<solidcraft_doc::LoftHandles> {
     let mut scratch = s.scratch();
     let kind = match command {
         "solid.loft" => loft_kind(&mut scratch, params)?,

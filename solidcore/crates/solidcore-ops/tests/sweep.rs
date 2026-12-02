@@ -3745,14 +3745,30 @@ fn loft_end_frames_read_the_free_skin_at_its_ends() {
     let up = [-20.0 / chord, 0.0, 80.0 / chord];
     assert!(near(bottom.foot, [50.0, 0.0, 0.0]), "{bottom:?}");
     assert!(near(bottom.leaving, up), "{bottom:?}");
-    assert!((bottom.speed - chord).abs() < 1e-9, "{bottom:?}");
+    // The wall is ruled between a line (weights 1) and a rational quarter arc, whose weight at
+    // its middle is (1 + cos 45°) / 2. A ruled rational wall leaves its first section at the
+    // chord times the far weight over the near one.
+    let weight = 0.5 * (1.0 + (0.5 * FRAC_PI_2).cos());
+    assert!((bottom.speed - chord * weight).abs() < 1e-9, "{bottom:?}");
     assert!((bottom.tangent[1].abs() - 1.0).abs() < 1e-9, "{bottom:?}");
     assert_eq!(bottom.normal.map(|n| near(n, Z)), Some(true), "{bottom:?}");
-    assert_eq!(bottom.outward.map(|n| near(n, [1.0, 0.0, 0.0])), Some(true), "{bottom:?}");
+    assert_eq!(
+        bottom.outward.map(|n| near(n, [1.0, 0.0, 0.0])),
+        Some(true),
+        "{bottom:?}"
+    );
     assert!(near(top.foot, [30.0, 0.0, 80.0]), "{top:?}");
     assert!(near(top.leaving, [-up[0], 0.0, -up[2]]), "{top:?}");
-    assert_eq!(top.normal.map(|n| near(n, [0.0, 0.0, -1.0])), Some(true), "{top:?}");
-    assert_eq!(top.outward.map(|n| near(n, [1.0, 0.0, 0.0])), Some(true), "{top:?}");
+    assert_eq!(
+        top.normal.map(|n| near(n, [0.0, 0.0, -1.0])),
+        Some(true),
+        "{top:?}"
+    );
+    assert_eq!(
+        top.outward.map(|n| near(n, [1.0, 0.0, 0.0])),
+        Some(true),
+        "{top:?}"
+    );
 }
 
 /// A short loft of two circles of radius 0.8, 2 apart, with both ends turned 80 degrees inward
@@ -3774,7 +3790,10 @@ fn a_loft_whose_end_angle_and_strength_fold_its_walls_is_refused() {
         Err(Error::Refused { reason, .. }) => reason,
         other => panic!("{:?}", other.err()),
     };
-    assert!(reason.contains("fold") && reason.contains("both"), "{reason}");
+    assert!(
+        reason.contains("fold") && reason.contains("both"),
+        "{reason}"
+    );
     let mild = loft_leaving(&sections, 1, true, [leave(20.0, 1.2); 2]).unwrap();
     assert!(mild.check(CheckLevel::All).unwrap().is_valid());
 }
@@ -3941,9 +3960,15 @@ fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
                 assert!(angle < 1e-6, "degree {degree}: {angle} degrees at z = {z}");
             } else if (z - 20.0).abs() < 1e-7 {
                 at_corner += 1;
-                assert!((angle - 90.0).abs() < 1e-6, "degree {degree}: {angle} at the square");
+                assert!(
+                    (angle - 90.0).abs() < 1e-6,
+                    "degree {degree}: {angle} at the square"
+                );
             } else if degree == 1 && z < 10.0 {
-                assert!(angle < 1e-6, "ruled: {angle} degrees at z = {z}, between smooth ones");
+                assert!(
+                    angle < 1e-6,
+                    "ruled: {angle} degrees at z = {z}, between smooth ones"
+                );
             }
         }
         assert!(at_smooth > 0 && at_corner > 0, "{profile:?}");

@@ -6048,12 +6048,20 @@ fn square_and_circle() -> Session {
 }
 
 /// The square's lines as drawn anticlockwise: id, start, end.
-const SQUARE: [(&str, [f64; 2], [f64; 2]); 4] =
-    [("s1", [-10.0, -10.0], [10.0, -10.0]), ("s2", [10.0, -10.0], [10.0, 10.0]), ("s3", [10.0, 10.0], [-10.0, 10.0]), ("s4", [-10.0, 10.0], [-10.0, -10.0])];
+const SQUARE: [(&str, [f64; 2], [f64; 2]); 4] = [
+    ("s1", [-10.0, -10.0], [10.0, -10.0]),
+    ("s2", [10.0, -10.0], [10.0, 10.0]),
+    ("s3", [10.0, 10.0], [-10.0, 10.0]),
+    ("s4", [-10.0, 10.0], [-10.0, -10.0]),
+];
 
 /// The same square drawn clockwise.
-const SQUARE_CLOCKWISE: [(&str, [f64; 2], [f64; 2]); 4] =
-    [("s1", [-10.0, -10.0], [-10.0, 10.0]), ("s2", [-10.0, 10.0], [10.0, 10.0]), ("s3", [10.0, 10.0], [10.0, -10.0]), ("s4", [10.0, -10.0], [-10.0, -10.0])];
+const SQUARE_CLOCKWISE: [(&str, [f64; 2], [f64; 2]); 4] = [
+    ("s1", [-10.0, -10.0], [-10.0, 10.0]),
+    ("s2", [-10.0, 10.0], [10.0, 10.0]),
+    ("s3", [10.0, 10.0], [10.0, -10.0]),
+    ("s4", [10.0, -10.0], [-10.0, -10.0]),
+];
 
 /// [`square_and_circle`] with the square's `lines` drawn as given (id, start, end; closing).
 fn square_drawn_and_circle(lines: &[(&str, [f64; 2], [f64; 2]); 4]) -> Session {
@@ -6084,14 +6092,19 @@ fn square_to_circle_params(cmd: &str, extra: Value) -> Value {
 }
 
 /// The loft `cmd` from the square to the circle with `extra`, on a copy of `s`: its volume (a
-/// solid's) or area (a sheet's), its face count and what is wrong with it.
+/// solid's) or area (a sheet's), its face count and what is wrong with it (of a sheet, which
+/// encloses nothing: the faces that do not mesh).
 fn square_to_circle(s: &Session, cmd: &str, extra: Value) -> Result<(f64, usize, Vec<String>), String> {
     let mut copy = s.scratch();
     copy.execute(cmd, &square_to_circle_params(cmd, extra)).map_err(|e| e.to_string())?;
     let st = copy.model.state();
     let body = &st.body("Loft").unwrap().body;
     let m = solidcraft_kernel::measure(body).unwrap();
-    Ok((if cmd == "surface.loft" { m.area } else { m.volume }, body.face_count(), body.validity()))
+    if cmd == "surface.loft" {
+        let wrong = (body.unmeshed_faces() > 0).then(|| format!("{} face(s) don't mesh", body.unmeshed_faces()));
+        return Ok((m.area, body.face_count(), wrong.into_iter().collect()));
+    }
+    Ok((m.volume, body.face_count(), body.validity()))
 }
 
 /// With no connector and no end angle given, or given empty, Loft and Surface Loft build the
@@ -6183,7 +6196,11 @@ fn the_square_to_circle_loft_shows_four_connectors_on_both_sections() {
 fn a_loft_through_a_closed_spline_shows_the_square_corners_on_every_section() {
     let mut s = square_and_circle();
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Spline"}));
-    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 12], [-11.41, 3.71], [-7.05, -9.71], [7.05, -9.71], [11.41, 3.71]], "periodic": true}));
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [[0, 12], [-11.41, 3.71], [-7.05, -9.71], [7.05, -9.71], [11.41, 3.71]], "periodic": true}),
+    );
     run(&mut s, "sketch.finish", json!({}));
     let params = json!({"sections": [{"sketch": "Square"}, {"sketch": "Spline"}, {"sketch": "Circle"}], "operation": "new", "body_name": "Loft"});
     let h = run(&mut s, "solid.loft.handles", json!({"params": params}));

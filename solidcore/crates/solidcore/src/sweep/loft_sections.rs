@@ -2711,22 +2711,22 @@ fn circle_pinned(
     // Today's break of each followed vertex, measured along the travel: increasing over one
     // turn.
     let along: Vec<f64> = angles.iter().map(|a| sign * a).collect();
-    let today: Vec<f64> =
-        if let Some(run) = (along.len() == n).then(|| one_turn(&along)).flatten() {
-            run
+    let today: Vec<f64> = if let Some(run) = (along.len() == n).then(|| one_turn(&along)).flatten()
+    {
+        run
+    } else {
+        let start = along
+            .first()
+            .copied()
+            .filter(|a| a.is_finite())
+            .unwrap_or(0.0);
+        let f: Vec<f64> = if usable_fractions(n, fractions) {
+            fractions.to_vec()
         } else {
-            let start = along
-                .first()
-                .copied()
-                .filter(|a| a.is_finite())
-                .unwrap_or(0.0);
-            let f: Vec<f64> = if usable_fractions(n, fractions) {
-                fractions.to_vec()
-            } else {
-                (0..n).map(|i| i as f64 / nf).collect()
-            };
-            f.iter().map(|f| start + TAU * f).collect()
+            (0..n).map(|i| i as f64 / nf).collect()
         };
+        f.iter().map(|f| start + TAU * f).collect()
+    };
     // Today's angle of a place `x` round the followed loop (any number of turns on): between
     // the breaks of the segment it is on, by the segment's parameter.
     let first_today = today.first().copied().unwrap_or(0.0);

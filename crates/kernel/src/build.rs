@@ -1253,7 +1253,13 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 /// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
 /// rail's point on a section pairs with its point on the next: the rails turn the pairing of
 /// smooth sections without cutting any.
-pub(crate) fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
+pub(crate) fn loft_with_rails_shaped(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    rails: &[Vec<Vec3>],
+    fit: RailFit,
+    shape: &LoftShape,
+) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, shape)
 }
 
@@ -1457,7 +1463,8 @@ fn smlib_loft_regions_by(
     joins: LoftJoins,
     leaves: [solidcore_ops::sweep::LoftLeave; 2],
 ) -> Result<Body> {
-    let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> = loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
+    let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> =
+        loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
     let holes = numbered.first().map_or(0, |r| r.holes.len());
     for i in 0..holes {
         let secs = planes

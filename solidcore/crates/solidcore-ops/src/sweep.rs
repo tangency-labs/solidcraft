@@ -2597,7 +2597,15 @@ pub fn loft_sheet_end_frames(
         return Err(Error::Argument);
     }
     let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
-    end_frames("loft_sheet_end_frames", sections, &all, degree, false, at, true)
+    end_frames(
+        "loft_sheet_end_frames",
+        sections,
+        &all,
+        degree,
+        false,
+        at,
+        true,
+    )
 }
 
 /// The kernel's end frames of the skin through `all` (the curves of `sections`, as the loft

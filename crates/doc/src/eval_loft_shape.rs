@@ -65,7 +65,11 @@ pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEnd
 
 /// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
 /// place of each in `connectors`, and why each other one is left out.
-fn kernel_shape_kept(connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2], sections: &[ShapeSection]) -> (kernel::LoftShape, Vec<usize>, Vec<String>) {
+fn kernel_shape_kept(
+    connectors: &[LoftConnector],
+    leave: &[Option<LoftEndLeave>; 2],
+    sections: &[ShapeSection],
+) -> (kernel::LoftShape, Vec<usize>, Vec<String>) {
     let (mut kept, mut places, mut problems) = (Vec::new(), Vec::new(), Vec::new());
     for (c, connector) in connectors.iter().enumerate() {
         match resolved_connector(c, connector, sections) {
@@ -487,7 +491,9 @@ fn handles_of(
         .flatten()
         .collect();
     let proposed = at.and_then(|at| match proposed(sections, &secs, joins, rails, &shape, at) {
-        Ok(points) => Some(LoftHandleConnector { stored: None, points: points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect() }),
+        Ok(points) => {
+            Some(LoftHandleConnector { stored: None, points: points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect() })
+        }
         Err(why) => {
             problems.push(format!("a new connector: {why}"));
             None

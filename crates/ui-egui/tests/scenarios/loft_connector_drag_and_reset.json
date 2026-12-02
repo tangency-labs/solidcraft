@@ -12,7 +12,7 @@
   {"frames": 3},
   {"note": "The square's profile outside the circle's shadow, then the circle's (nearer the camera)."},
   {"click": {"world": [9, 9, 0]}},
-  {"click": {"world": [0, 0, 40]}},
+  {"click": {"world": [3, 0, 40]}},
   {"call": "ui.view", "params": {"view": "iso"}},
   {"frames": 30},
   {"expect": {"shown_handles": ["loft.connector.0.0", "loft.connector.0.1", "loft.strength.0", "loft.angle.0"]}},

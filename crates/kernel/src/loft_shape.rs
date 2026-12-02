@@ -51,7 +51,11 @@ impl LoftLeave {
     /// Whether its numbers are in range: a finite angle within [`Self::MOST_ANGLE`] either way,
     /// a strength above 0 and below [`Self::STRENGTH_BELOW`].
     pub fn in_range(&self) -> bool {
-        self.angle.is_finite() && self.angle.abs() <= Self::MOST_ANGLE && self.strength.is_finite() && self.strength > 0.0 && self.strength < Self::STRENGTH_BELOW
+        self.angle.is_finite()
+            && self.angle.abs() <= Self::MOST_ANGLE
+            && self.strength.is_finite()
+            && self.strength > 0.0
+            && self.strength < Self::STRENGTH_BELOW
     }
 
     /// As solidcore takes it: the angle in radians. The one place degrees become radians.
@@ -212,12 +216,9 @@ pub(crate) fn refusal(r: &LoftPointRefusal, count: usize, reversed: bool) -> Ker
         LoftPointRefusal::RailOffSection { rail, section: s } => {
             format!("guide rail {} does not meet section {} where the loft can pair it", rail + 1, section(s))
         }
-        LoftPointRefusal::ConnectorsCoincide { first, second, section: s } => format!(
-            "loft connectors {} and {} meet on section {} but not on every section: move one of them",
-            first + 1,
-            second + 1,
-            section(s)
-        ),
+        LoftPointRefusal::ConnectorsCoincide { first, second, section: s } => {
+            format!("loft connectors {} and {} meet on section {} but not on every section: move one of them", first + 1, second + 1, section(s))
+        }
         LoftPointRefusal::ConnectorsCross { first, second, section: s } => format!(
             "loft connectors {} and {} come round section {} in another order than round the first section, so the walls would cross: move one of them",
             first + 1,
@@ -230,12 +231,9 @@ pub(crate) fn refusal(r: &LoftPointRefusal, count: usize, reversed: bool) -> Ker
             rail + 1,
             section(s)
         ),
-        LoftPointRefusal::RailsCross { first, second, section: s } => format!(
-            "guide rails {} and {} come round section {} in another order than round the first section",
-            first + 1,
-            second + 1,
-            section(s)
-        ),
+        LoftPointRefusal::RailsCross { first, second, section: s } => {
+            format!("guide rails {} and {} come round section {} in another order than round the first section", first + 1, second + 1, section(s))
+        }
         LoftPointRefusal::ConnectorsTooLarge { first, second, most } => format!(
             "loft connectors are not taken on sections this large ({first} and {second} segments, more than {most} pairings): remove the connectors or draw the sections with fewer segments"
         ),
@@ -282,7 +280,9 @@ pub(crate) fn leave_refused(e: &solidcore_ops::Error, reversed: bool) -> Option<
 /// solidcore-ops' error in a loft section query, as the kernel's.
 fn query_error(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
-        solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: a section or a point that is not finite, or a fraction not in 0 to 1")),
+        solidcore_ops::Error::Argument => {
+            KernelError::Invalid(format!("{what}: a section or a point that is not finite, or a fraction not in 0 to 1"))
+        }
         e => KernelError::Failed(format!("{what}: {e}")),
     }
 }

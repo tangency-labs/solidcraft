@@ -60,7 +60,9 @@ fn loft_handles(s: &mut Session, p: &Value, cmd: &str, loft: &str) -> Result<Val
         Some(v) => Some(
             serde_json::from_value::<solidcraft_doc::LoftHandleAt>(v.clone())
                 .ok()
-                .filter(|a| a.section < 50 && !a.curve.is_empty() && a.curve.len() <= 256 && a.fraction.is_finite() && (0.0..=1.0).contains(&a.fraction))
+                .filter(|a| {
+                    a.section < 50 && !a.curve.is_empty() && a.curve.len() <= 256 && a.fraction.is_finite() && (0.0..=1.0).contains(&a.fraction)
+                })
                 .ok_or_else(|| bad(cmd, "`at` must be {section: index from 0, curve: a curve id of that section's sketch, fraction: 0…1}"))?,
         ),
     };

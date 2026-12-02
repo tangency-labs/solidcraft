@@ -3735,7 +3735,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             // The sections the redefine gives, read as the command reads them (on a copy: a face
             // section adds its sketch).
             let mut probe = s.scratch();
-            let made = if cid == "solid.loft" { super::features::loft_kind(&mut probe, &params)? } else { super::surface::surface_loft_kind(&mut probe, &params)? };
+            let made = if cid == "solid.loft" {
+                super::features::loft_kind(&mut probe, &params)?
+            } else {
+                super::surface::surface_loft_kind(&mut probe, &params)?
+            };
             let same = match (&old.kind, &made) {
                 (FeatureKind::Loft { sections: was, .. }, FeatureKind::Loft { sections: is, .. }) => was == is,
                 (FeatureKind::SurfaceLoft { sections: was, .. }, FeatureKind::SurfaceLoft { sections: is, .. }) => was == is,
@@ -3744,13 +3748,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             if !same && keep_connectors {
                 return Err(bad(
                     cmd,
-                    format!("{} has connectors on its old sections, and the sections changed: give `connectors` for the new sections, or `[]` to remove them", old.name),
+                    format!(
+                        "{} has connectors on its old sections, and the sections changed: give `connectors` for the new sections, or `[]` to remove them",
+                        old.name
+                    ),
                 ));
             }
             if !same {
                 return Err(bad(
                     cmd,
-                    format!("{} has an end angle or strength on its old sections, and the sections changed: give `leave` for the new first and last sections, or `[null, null]` to remove it", old.name),
+                    format!(
+                        "{} has an end angle or strength on its old sections, and the sections changed: give `leave` for the new first and last sections, or `[null, null]` to remove it",
+                        old.name
+                    ),
                 ));
             }
             if let Some(parameters) = params.as_object_mut() {

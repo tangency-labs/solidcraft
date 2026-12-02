@@ -788,9 +788,11 @@ fn write_dot(d: &mut Dialog, shown: &Shown, c: usize, k: usize, stored: &mut Opt
             .points
             .iter()
             .enumerate()
-            .map(|(j, p)| {
-                if j == k { Some(point.clone()) } else { p.curve.as_ref().map(|id| json!({"curve": id, "at": p.fraction.clamp(0.0, 1.0)})) }
-            })
+            .map(
+                |(j, p)| {
+                    if j == k { Some(point.clone()) } else { p.curve.as_ref().map(|id| json!({"curve": id, "at": p.fraction.clamp(0.0, 1.0)})) }
+                },
+            )
             .collect();
         let Some(points) = points else { return };
         if list.len() >= MAX_CONNECTORS {

@@ -643,7 +643,8 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
 /// a section is [`rail`]'s error.
 pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Result<Vec<Vec<crate::LoftPoint>>> {
     let fail = |m: &str| KernelError::Failed(format!("loft rails: {m}"));
-    let secs = sections.iter().map(|(plane, segs)| Section::of(plane, segs, (0..segs.len()).map(|i| vec![i]).collect())).collect::<Result<Vec<_>>>()?;
+    let secs =
+        sections.iter().map(|(plane, segs)| Section::of(plane, segs, (0..segs.len()).map(|i| vec![i]).collect())).collect::<Result<Vec<_>>>()?;
     let ctrl: Vec<Vec<Vec<Vec3>>> = secs.iter().map(|s| s.curves.iter().map(|c| points(c).0).collect()).collect();
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
     for p in ctrl.iter().flatten().flatten() {

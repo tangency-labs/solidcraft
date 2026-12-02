@@ -1,6 +1,11 @@
 //! Helpers the fillet test binaries share: the fix set, entity indices read back through the
 //! kernel, and bodies the kernel builds turned into ops bodies.
-#![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)] // test helpers
 
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{Kernel, UpstreamFixes};

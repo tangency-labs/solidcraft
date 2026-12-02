@@ -146,14 +146,26 @@ impl From<solidcraft_doc::LoftHandlePoint> for LoftHandlePoint {
 impl From<solidcraft_doc::LoftHandles> for LoftHandles {
     fn from(h: solidcraft_doc::LoftHandles) -> Self {
         let solidcraft_doc::LoftHandles { sections, connectors, ends, proposed, problems } = h;
-        let connector = |c: solidcraft_doc::LoftHandleConnector| LoftHandleConnector { stored: c.stored, points: c.points.into_iter().map(Into::into).collect() };
+        let connector =
+            |c: solidcraft_doc::LoftHandleConnector| LoftHandleConnector { stored: c.stored, points: c.points.into_iter().map(Into::into).collect() };
         LoftHandles {
             sections: sections.into_iter().map(|s| LoftHandleSection { outline: s.outline.into_iter().map(Into::into).collect() }).collect(),
             connectors: connectors.into_iter().map(connector).collect(),
             ends: ends
                 .into_iter()
                 .map(|e| {
-                    let solidcraft_doc::LoftHandleEnd { foot, leaving, speed, tangent, normal, outward, angle, strength, angle_refused, strength_refused } = e;
+                    let solidcraft_doc::LoftHandleEnd {
+                        foot,
+                        leaving,
+                        speed,
+                        tangent,
+                        normal,
+                        outward,
+                        angle,
+                        strength,
+                        angle_refused,
+                        strength_refused,
+                    } = e;
                     LoftHandleEnd { foot: foot.into(), leaving, speed, tangent, normal, outward, angle, strength, angle_refused, strength_refused }
                 })
                 .collect(),
