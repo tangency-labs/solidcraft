@@ -7,7 +7,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 
-use solidcore_ops::pcurve::{SURFACE_GAP_MARGIN, TrimFace, Trims};
+use crate::pcurve::{SURFACE_GAP_MARGIN, TrimFace, Trims};
 use solidcore_record::brep::{self as b, Curve2, EdgeUseRef, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex};
 
 /// [`Trims`] by SMLib, with #18166's proved raise: every caller, the repair of a face included.
@@ -37,8 +37,8 @@ impl Trims for SmlibImportTrims {
 /// ([`SmlibImportTrims`]); else by #18166's proved one ([`SmlibTrims`]).
 fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String> {
     let (record, bare) = sheet(face)?;
-    let mut arrays = crate::import::arrays_with_bare_uses(&record, &bare).map_err(|e| e.to_string())?;
-    let import = |a: &crate::import::Arrays| crate::Brep::from_arrays(a).map_err(|e| e.to_string());
+    let mut arrays = crate::isolated::import::arrays_with_bare_uses(&record, &bare).map_err(|e| e.to_string())?;
+    let import = |a: &crate::isolated::import::Arrays| crate::isolated::Brep::from_arrays(a).map_err(|e| e.to_string());
     let mut body = import(&arrays)?;
     if cover_gaps(&body, face, &bare, &mut arrays)? {
         body = import(&arrays)?;
@@ -47,7 +47,7 @@ fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String>
     // off it than its tolerance never drops well enough: each span fails its test again at every
     // halving, over every edge and retry, without end. The work is limited, by its own count.
     let limit = work_limit(face);
-    let (made, spent) = crate::stop::within_polls(limit, || if sampled { body.to_native_ordered_sampled_trims() } else { body.to_native_ordered() });
+    let (made, spent) = crate::isolated::stop::within_polls(limit, || if sampled { body.to_native_ordered_sampled_trims() } else { body.to_native_ordered() });
     let (out, order) = made.map_err(|e| {
         if spent {
             "the face's edges lie too far off its surface for SMLib to make their trims within the work allowed".to_string()
@@ -74,7 +74,7 @@ fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String>
     let at = edge_of(once.edge)?;
     let reversed = made_uses.iter().find(|m| m.edge as usize == at).ok_or("a use SMLib did not keep")?.forward != once.forward;
     // Each edge's tolerance as SMLib held it (raised where it lies off the surface).
-    let held = arrays.reals.get(&crate::flat::EDGE_TOLERANCE).ok_or("edge tolerances")?;
+    let held = arrays.reals.get(&crate::isolated::flat::EDGE_TOLERANCE).ok_or("edge tolerances")?;
     let mut result = Vec::with_capacity(face.loops.len());
     for l in &face.loops {
         let mut pcs = Vec::with_capacity(l.len());
@@ -122,7 +122,7 @@ fn work_limit(face: &TrimFace<'_>) -> u64 {
 /// an edge whole when making its trim only when its zone tolerance (half that) covers the gap, and
 /// otherwise trims the edge back to the patch. Whether any was raised; an edge farther off than
 /// SMLib's tolerances reach is refused with how far.
-fn cover_gaps(body: &crate::Brep, face: &TrimFace<'_>, bare: &HashSet<(u32, u32, u32)>, arrays: &mut crate::import::Arrays) -> Result<bool, String> {
+fn cover_gaps(body: &crate::isolated::Brep, face: &TrimFace<'_>, bare: &HashSet<(u32, u32, u32)>, arrays: &mut crate::isolated::import::Arrays) -> Result<bool, String> {
     let mut edges: Vec<usize> = Vec::new();
     for (li, l) in face.loops.iter().enumerate() {
         for (p, u) in l.iter().enumerate() {
@@ -136,12 +136,12 @@ fn cover_gaps(body: &crate::Brep, face: &TrimFace<'_>, bare: &HashSet<(u32, u32,
     for e in edges {
         let gap = body.edge_face_distance(e, 0).map_err(|e| e.to_string())?;
         let need = SURFACE_GAP_MARGIN * gap;
-        let tolerances = arrays.reals.get_mut(&crate::flat::EDGE_TOLERANCE).ok_or("edge tolerances")?;
+        let tolerances = arrays.reals.get_mut(&crate::isolated::flat::EDGE_TOLERANCE).ok_or("edge tolerances")?;
         let given = tolerances.get_mut(e).ok_or("edge reference")?;
         if need <= *given {
             continue;
         }
-        if !(need <= crate::flat::MAX_TOLERANCE) {
+        if !(need <= crate::isolated::flat::MAX_TOLERANCE) {
             return Err(format!("an edge lies {gap} mm off the face's surface"));
         }
         *given = need;
@@ -163,7 +163,7 @@ fn cover_gaps(body: &crate::Brep, face: &TrimFace<'_>, bare: &HashSet<(u32, u32,
 /// trimming the edge, refused with how far.
 pub(crate) fn on_our_interval(
     pc: Curve2,
-    ours: &solidcore_ops::pcurve::TrimEdge<'_>,
+    ours: &crate::pcurve::TrimEdge<'_>,
     theirs: [f64; 2],
     tolerance: f64,
     reach: [f64; 2],

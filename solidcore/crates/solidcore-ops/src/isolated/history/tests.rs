@@ -1,5 +1,5 @@
 use super::*;
-use crate::Error;
+use crate::isolated::Error;
 use solidcore_record::brep::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 
 fn face(operand: usize, face: usize) -> FaceOrigin {

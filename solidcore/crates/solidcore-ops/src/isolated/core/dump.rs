@@ -18,7 +18,7 @@ use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use super::convert::key_of;
 
 use super::Body;
-use crate::{Error, Result};
+use crate::isolated::{Error, Result};
 
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -44,7 +44,7 @@ fn serialise(k: &Kernel, b: &Brep) -> std::result::Result<Vec<u8>, String> {
     bytes(k, b).map_err(|e| e.to_string())
 }
 
-/// `b` as the contents of a binary `.smb` file, the bytes [`solidcore_ops::Body::to_smb`] writes.
+/// `b` as the contents of a binary `.smb` file, the bytes [`crate::Body::to_smb`] writes.
 /// Kept on the kernel the failed call ran on, with the session: a body a panic left unfinished is
 /// still written, where solidcore-ops refuses to read it.
 fn bytes(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<u8>> {
@@ -152,15 +152,15 @@ plain!(
     Vec<[f64; 3]>,
     Brep,
     solidcore::geom::vector3d::Point3,
-    crate::history::Raw,
-    crate::MassProperties,
-    Vec<crate::trace::Pick>
+    crate::isolated::history::Raw,
+    crate::isolated::MassProperties,
+    Vec<crate::isolated::trace::Pick>
 );
 
 impl<T> Answer for Option<T> {}
 
 /// Points classified one by one ([`super::classify_points`]): the first point's refusal is the call's.
-impl Answer for Vec<Result<crate::PointClass>> {
+impl Answer for Vec<Result<crate::isolated::PointClass>> {
     fn refusal(&self) -> Option<String> {
         self.iter().find_map(|r| r.as_ref().err().map(Error::to_string))
     }

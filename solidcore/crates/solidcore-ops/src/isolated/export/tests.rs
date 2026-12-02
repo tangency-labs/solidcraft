@@ -2,7 +2,7 @@ use super::*;
 
 mod native_tests {
     use super::*;
-    use crate::{CheckLevel, MEASURE_ACCURACY};
+    use crate::isolated::{CheckLevel, MEASURE_ACCURACY};
     use std::f64::consts::PI;
 
     /// SMLib's primitives with their closed-form volumes.
@@ -27,8 +27,8 @@ mod native_tests {
             let v = b.mass_properties(MEASURE_ACCURACY).unwrap().volume;
             assert!((v - exact).abs() < 1e-6 * exact, "{name}: SMLib volume {v}, closed form {exact}");
             let (native, report) = b.to_native_report().unwrap_or_else(|e| panic!("{name}: {e}"));
-            solidcore_ops::record_check::validate(&native).unwrap();
-            solidcore_ops::record_check::agreement(&native).unwrap_or_else(|e| panic!("{name}: {e}"));
+            crate::record_check::validate(&native).unwrap();
+            crate::record_check::agreement(&native).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(report, Report { nurbs_edges: report.nurbs_edges, ..Report::default() }, "{name}: every face agrees");
             let [f, e, n] = b.counts().unwrap();
             assert_eq!((native.faces.len(), native.edges.len(), native.vertices.len()), (f, e, n), "{name}");
@@ -63,7 +63,7 @@ mod native_tests {
         let mids: Vec<[f64; 3]> = [(0.0, 0.0), (a, 0.0), (0.0, a), (a, a)].iter().flat_map(|&(p, q)| [[h, p, q], [p, h, q], [p, q, h]]).collect();
         let f = Brep::make_box([0.0; 3], [a; 3]).unwrap().fillet(&mids, 0.1, r).unwrap();
         let record = f.to_native().unwrap();
-        solidcore_ops::record_check::validate(&record).unwrap();
+        crate::record_check::validate(&record).unwrap();
         let corners: Vec<([f64; 3], f64)> = record
             .faces
             .iter()
@@ -143,7 +143,7 @@ mod native_tests {
                 assert!((p - Vec3::new(q[0], q[1], q[2])).len() < 1e-9, "{:?} at {t}", e.curve);
             }
             if let b::Curve::Circle { radius, .. } = e.curve {
-                let [a, z] = solidcore_ops::label::edge_curve_interval(e).unwrap();
+                let [a, z] = crate::label::edge_curve_interval(e).unwrap();
                 assert!((radius - 5.0).abs() < 1e-12 && (z - a - TAU).abs() < 1e-9);
             }
         }
@@ -160,7 +160,7 @@ mod native_tests {
         let near = Brep::make_cone([0.0; 3], 4.0, 4.0 - 1e-12, 10.0).unwrap().to_native().unwrap();
         assert!(near.faces.iter().any(|f| matches!(f.surface, b::Surface::Cylinder { .. })));
         assert!(!near.faces.iter().any(|f| matches!(f.surface, b::Surface::Cone { .. })));
-        solidcore_ops::record_check::validate(&near).unwrap();
+        crate::record_check::validate(&near).unwrap();
     }
 
     /// A hole tangent to the block's outline from inside: the material touches itself along the
@@ -172,14 +172,14 @@ mod native_tests {
     fn a_hole_tangent_to_the_outline_comes_back_as_a_manifold_boundary() {
         let block = Brep::make_box([0.0; 3], [31.0, 29.0, 10.0]).unwrap();
         let hole = Brep::make_cylinder([5.0, 14.5, -1.0], 5.0, 12.0).unwrap();
-        let r = block.boolean(&hole, crate::BooleanOp::Subtract).unwrap().unwrap();
+        let r = block.boolean(&hole, crate::isolated::BooleanOp::Subtract).unwrap().unwrap();
         assert!(!r.is_manifold_solid().unwrap(), "SMLib keeps the touching boundary as one non-manifold shell");
         let (record, order) = r.to_native_ordered().unwrap();
         let [f, e, v] = r.counts().unwrap();
         assert_eq!((record.faces.len(), record.edges.len(), record.vertices.len()), (f, e + 1, v));
         assert_eq!((record.shells.len(), record.regions.len()), (1, 2));
         assert!(record.edges.iter().all(|e| e.uses.len() == 2));
-        solidcore_ops::record_check::agreement(&record).unwrap();
+        crate::record_check::agreement(&record).unwrap();
         let on_line = |e: &b::Edge| {
             e.vertices.iter().all(|v| {
                 let p = record.vertices[*v as usize].point;
@@ -224,10 +224,10 @@ mod native_tests {
     fn a_blind_hole_tangent_to_a_side_leaves_the_side_a_crack() {
         let block = Brep::make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
         let hole = Brep::make_cylinder([10.0, 15.0, 2.0], 5.0, 9.0).unwrap();
-        let r = block.boolean(&hole, crate::BooleanOp::Subtract).unwrap().unwrap();
+        let r = block.boolean(&hole, crate::isolated::BooleanOp::Subtract).unwrap().unwrap();
         let (record, _) = r.to_native_ordered().unwrap();
         assert!(record.edges.iter().all(|e| e.uses.len() == 2));
-        solidcore_ops::record_check::agreement(&record).unwrap();
+        crate::record_check::agreement(&record).unwrap();
         let on_line = |e: &b::Edge| {
             e.vertices.iter().all(|v| {
                 let p = record.vertices[*v as usize].point;
@@ -263,23 +263,23 @@ mod native_tests {
     /// pocket is part of the empty space once the solids' shared edges are split), and no void.
     #[test]
     fn solids_touching_round_a_pocket_have_one_shell_each_and_no_void() {
-        use crate::sweeps::Curve;
+        use crate::isolated::sweeps::Curve;
         let block = Brep::make_box([0.0; 3], [100.0, 60.0, 30.0]).unwrap();
         let rect = |pts: [[f64; 3]; 4]| -> Vec<Curve> { (0..4).map(|i| Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect() };
         let pad = rect([[2.0, 2.0, 11.0], [12.0, 2.0, 11.0], [12.0, 12.0, 11.0], [2.0, 12.0, 11.0]]);
         let top = rect([[0.0, 0.0, 20.0], [100.0, 0.0, 20.0], [100.0, 60.0, 20.0], [0.0, 60.0, 20.0]]);
         let tool = Brep::loft(&[pad, top], 1, true).unwrap();
-        let r = block.boolean(&tool, crate::BooleanOp::Subtract).unwrap().unwrap();
+        let r = block.boolean(&tool, crate::isolated::BooleanOp::Subtract).unwrap().unwrap();
         assert!(r.check(CheckLevel::All).unwrap().is_valid());
         let arrays = r.arrays().unwrap();
-        let types = arrays.ints.get(&crate::flat::REGION_TYPE).cloned().unwrap_or_default();
+        let types = arrays.ints.get(&crate::isolated::flat::REGION_TYPE).cloned().unwrap_or_default();
         assert_eq!(types.iter().skip(1).filter(|t| **t != 0).count(), 1, "SMLib keeps the pocket as a void: {types:?}");
         let record = r.to_native().unwrap();
         assert_eq!(record.shells.len(), 2);
         assert_eq!(record.regions.len(), 3);
         assert!(record.regions.iter().all(|g| !g.void));
         assert_eq!(record.regions[0].shells.len(), 2, "the infinite region lists both solids");
-        solidcore_ops::record_check::agreement(&record).unwrap();
+        crate::record_check::agreement(&record).unwrap();
         // V = 180000 - h/6 (A0 + 4 Am + A1), h = 9, Am = 55 x 35.
         let want = 180000.0 - 9.0 / 6.0 * (100.0 + 4.0 * 55.0 * 35.0 + 6000.0);
         let back = Brep::from_record(&record, true).unwrap();
@@ -327,10 +327,10 @@ mod native_tests {
             a
         };
         let (record, _) = native(&shifted(7e-15)).unwrap();
-        solidcore_ops::record_check::validate(&record).unwrap();
+        crate::record_check::validate(&record).unwrap();
         assert!(record.edges.iter().any(|x| x.interval[0] == first && x.interval[1] <= last), "an interval on the NURBS's first knot");
         assert!(
-            native(&shifted(1e-3)).map(|(r, _)| solidcore_ops::record_check::validate(&r)).map_or(true, |v| v.is_err()),
+            native(&shifted(1e-3)).map(|(r, _)| crate::record_check::validate(&r)).map_or(true, |v| v.is_err()),
             "a real overshoot is not moved"
         );
     }
@@ -361,7 +361,7 @@ mod native_tests {
             let [a, z] = edges.get(e as usize).unwrap().interval;
             let Some([lo, hi]) = pc.interval() else { continue };
             let mut run: Vec<[f64; 2]> = (0..=32)
-                .filter_map(|i| solidcore_ops::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
+                .filter_map(|i| crate::pcurve::eval(pc, (if i == 32 { z } else { a + (z - a) * f64::from(i) / 32.0 }).clamp(lo, hi)))
                 .collect();
             if !forward {
                 run.reverse();
@@ -381,7 +381,7 @@ mod native_tests {
         let hole = Brep::make_cylinder([12.0, 14.5, -1.0], 5.0, 12.0).unwrap();
         let rounded = Brep::make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap().fillet(&[[60.0, 40.0, 10.0]], 0.1, 5.0).unwrap();
         let mut bodies: Vec<(&str, Brep)> = primitives().into_iter().map(|(name, b, _)| (name, b)).collect();
-        bodies.push(("box minus cylinder", block.boolean(&hole, crate::BooleanOp::Subtract).unwrap().unwrap()));
+        bodies.push(("box minus cylinder", block.boolean(&hole, crate::isolated::BooleanOp::Subtract).unwrap().unwrap()));
         bodies.push(("rounded box", rounded));
         for (name, body) in bodies {
             let record = body.to_native().unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -460,7 +460,7 @@ mod native_tests {
 /// `mapped`: SMLib's UV trim moved onto the edge record's parameter (solidcraft#12365).
 mod mapped_tests {
     use super::*;
-    use solidcore_ops::pcurve::eval;
+    use crate::pcurve::eval;
     use solidcore_record::brep::{Budget, check_curve2};
 
     /// A cubic trim on [3, 5]: clamped, one interior knot.
@@ -603,7 +603,7 @@ mod mapped_tests {
             points: vec![[0.0, 0.0, 0.0], [6.0, 1.0, 0.0], [6.0, 9.0, 0.0], [0.0, 10.0, 0.0]],
         };
         assert!((k0 + edge[1]) - edge[1] < k0, "the rounding this case is about");
-        let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&curve).unwrap();
+        let edge_eval = crate::pcurve::EdgePointEval::new(&curve).unwrap();
         let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
             (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= 2.5e-3,
             _ => false,
@@ -650,7 +650,7 @@ mod mapped_tests {
                 .collect(),
         };
         let end = 1.0 + 1.2e-7;
-        let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&circle).unwrap();
+        let edge_eval = crate::pcurve::EdgePointEval::new(&circle).unwrap();
         let (p, q) = (edge_eval.point(1.0).unwrap(), edge_eval.point(end).unwrap());
         assert!(((p[0] - 0.0).abs() + (p[1] - r).abs()) < 1e-9, "{p:?}");
         let gap = (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt();
@@ -685,7 +685,7 @@ mod mapped_tests {
         let line = b::Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
         let edge = [0.0, 0.5];
         let reach = 1e-6;
-        let line_eval = solidcore_ops::pcurve::EdgePointEval::new(&line).unwrap();
+        let line_eval = crate::pcurve::EdgePointEval::new(&line).unwrap();
         let along = |c: &b::Curve2| along_edge(c, &plane, Some(&line_eval), edge, reach);
         let unit = |to: f64| b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [to, 0.0]] };
         // The edge's own unit trim: the plane's x runs 0 to 0.5 along it.
@@ -803,8 +803,8 @@ mod spline_point_tests {
             let rational2 = b::Curve2::RationalSpline { knots: k.clone(), homogeneous: h3.clone() };
             let w3: Vec<[f64; 4]> = p3.iter().map(|q| [q[0], q[1], q[2], 1.0]).collect();
             let w2: Vec<[f64; 3]> = p2.iter().map(|q| [q[0], q[1], 1.0]).collect();
-            let spline_eval = solidcore_ops::pcurve::EdgePointEval::new(&spline3);
-            let rational_eval = solidcore_ops::pcurve::EdgePointEval::new(&rational3);
+            let spline_eval = crate::pcurve::EdgePointEval::new(&spline3);
+            let rational_eval = crate::pcurve::EdgePointEval::new(&rational3);
             if p > solidcore_record::brep::MAX_SPLINE_DEGREE {
                 assert!(spline_eval.is_none() && rational_eval.is_none(), "unsupported record degree {p}");
             } else {
@@ -817,8 +817,8 @@ mod spline_point_tests {
                     assert_same_point(rational.point(t).map(|q| q.to_vec()), reference(&k, &h4, t, false), p, t);
                 }
                 let clamped = t.clamp(0.0, 3.0);
-                assert_same_point(solidcore_ops::pcurve::eval(&spline2, clamped).map(|q| q.to_vec()), reference(&k, &w2, t, true), p, t);
-                assert_same_point(solidcore_ops::pcurve::eval(&rational2, clamped).map(|q| q.to_vec()), reference(&k, &h3, t, true), p, t);
+                assert_same_point(crate::pcurve::eval(&spline2, clamped).map(|q| q.to_vec()), reference(&k, &w2, t, true), p, t);
+                assert_same_point(crate::pcurve::eval(&rational2, clamped).map(|q| q.to_vec()), reference(&k, &h3, t, true), p, t);
             }
         }
     }

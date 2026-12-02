@@ -3,14 +3,14 @@
 //! validates.
 //!
 //! The body is a 10 mm cube [0, 10]^3 on solidcore; the tools are described as
-//! [`crate::ssi::Surface`] describes them.
+//! [`crate::isolated::ssi::Surface`] describes them.
 
 use super::split::{split_body, split_body_by_sheet, split_faces};
 use super::{Body, area, counts, make_box, to_arrays, volume};
-use crate::Error;
-use crate::export::native;
-use crate::ssi::Spec;
-use solidcore_ops::sweep::{Curve, SweepFrame, sweep_placed};
+use crate::isolated::Error;
+use crate::isolated::export::native;
+use crate::isolated::ssi::Spec;
+use crate::sweep::{Curve, SweepFrame, sweep_placed};
 use solidcore_record::brep::{Face, Surface};
 
 const X: [f64; 3] = [1.0, 0.0, 0.0];
@@ -79,7 +79,7 @@ fn rel(a: f64, b: f64) -> f64 {
 
 fn valid(name: &str, b: &Body) {
     let (rec, _) = native(&to_arrays(b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-    solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+    crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
 }
 
 fn judge(name: &str, who: &str, got: Got) -> Got {
@@ -213,7 +213,7 @@ fn lid(side: bool) -> Body {
     let at_5 = |f: &Face, axis: usize| matches!(&f.surface, Surface::Plane { origin, u_axis, v_axis } if origin[axis] == 5.0 && u_axis[axis] == 0.0 && v_axis[axis] == 0.0);
     let gone: Vec<usize> = (0..rec.faces.len()).filter(|&i| !(at_5(&rec.faces[i], 2) || (side && at_5(&rec.faces[i], 0)))).collect();
     assert_eq!(gone.len(), if side { 4 } else { 5 });
-    solidcore_ops::trim::remove_faces(&slab, &order, &gone).unwrap()
+    crate::trim::remove_faces(&slab, &order, &gone).unwrap()
 }
 
 /// The capi's test of `smlib_split_body_by_sheet` (fork 2fc375f): a cube 0..10 cut by an L of two
@@ -265,7 +265,7 @@ fn a_spline_sheet_is_cut_by_strips_inside_it() {
         knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
         points: curve.iter().map(|[x, z]| [*x, y, *z]).collect(),
     };
-    let rec = solidcore_ops::surface::ruled(&at(0.0), &at(40.0), false).unwrap();
+    let rec = crate::surface::ruled(&at(0.0), &at(40.0), false).unwrap();
     let sheet = Body::from_record(&rec, true).unwrap().0;
     assert_eq!(counts(&sheet).unwrap(), [1, 4, 4]);
     let whole = area(&sheet, 1e-8).unwrap();

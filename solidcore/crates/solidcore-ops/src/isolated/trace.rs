@@ -3,7 +3,7 @@
 //! operation (its name, its operand bodies, its parameters with every pick by points also given
 //! as the topology index it picked, and the bodies it made or why it failed), and each body
 //! written back as a record. A failed operation's event keeps its kernel call's stable code
-//! ([`crate::failure`]) beside its error.
+//! ([`crate::isolated::failure`]) beside its error.
 //!
 //! A trace is one run's ([`Run`]): the work [`Run::within`] it, on this thread and on the
 //! threads that work hands it to ([`current`], [`scoped`]), and nothing another thread runs at the
@@ -11,7 +11,7 @@
 //! never mix. Off unless a run is over the thread; while off it costs a thread-local read per
 //! operation. [`start`] and [`finish`] trace a run over the calling thread.
 //!
-//! Bodies are named by a number each gets when it is made ([`crate::Brep`]'s id), so a trace
+//! Bodies are named by a number each gets when it is made ([`crate::isolated::Brep`]'s id), so a trace
 //! says which operation's output went into which operation, and which record each became.
 
 use std::cell::RefCell;
@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{Value, json};
 use solidcore_record::brep as b;
 
-use crate::sweeps::{Affine, Curve};
-use crate::{Brep, Result};
+use crate::isolated::sweeps::{Affine, Curve};
+use crate::isolated::{Brep, Result};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -107,13 +107,13 @@ pub enum Event {
     Import { id: u64, record: Box<b::Brep>, trusted: bool, keeping_splines: bool },
     /// An operation: its name, its operand bodies, its parameters, and the bodies it made
     /// (`Ok`) or its error's message (`Err`); for a failed one, the stable code of the kernel
-    /// call it failed with ([`crate::failure`]), when one failed in it.
+    /// call it failed with ([`crate::isolated::failure`]), when one failed in it.
     Call {
         op: &'static str,
         inputs: Vec<u64>,
         params: Value,
         outputs: std::result::Result<Vec<u64>, String>,
-        code: Option<crate::failure::FailureCode>,
+        code: Option<crate::isolated::failure::FailureCode>,
     },
     /// Body `id` was written as `record` ([`Brep::to_native`] and its kin).
     Export { id: u64, record: Box<b::Brep> },
@@ -133,7 +133,7 @@ pub fn finish() -> Vec<Event> {
 /// The names of solidcore's upstream fixes this crate turns on: the fix set every traced
 /// operation ran with.
 pub fn fixes() -> Vec<&'static str> {
-    crate::core::fixes().flags().filter(|&(_, on)| on).map(|(name, _)| name).collect()
+    crate::isolated::core::fixes().flags().filter(|&(_, on)| on).map(|(name, _)| name).collect()
 }
 
 pub(crate) fn on() -> bool {
@@ -180,7 +180,7 @@ pub(crate) fn call<T>(op: &'static str, inputs: &[&Brep], r: &Result<T>, outputs
         // operation's error is that call's or was made from it
         Err(e) => {
             let message = e.to_string();
-            let code = crate::failure::last().filter(|(_, m)| !m.is_empty() && message.contains(m.as_str())).map(|(c, _)| c);
+            let code = crate::isolated::failure::last().filter(|(_, m)| !m.is_empty() && message.contains(m.as_str())).map(|(c, _)| c);
             (Err(message), code)
         }
     };
@@ -240,7 +240,7 @@ impl Pick {
 /// The points of a pick on `body` and what each picked: `{"points", "tolerance", "picked"}`,
 /// each of `picked` `{"index", "at"}` or `{"miss"}`.
 pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance: f64) -> Value {
-    let picked = match crate::core::picked::picks(body.core(), kind, points, tolerance) {
+    let picked = match crate::isolated::core::picked::picks(body.core(), kind, points, tolerance) {
         Ok(p) => Value::Array(
             p.into_iter()
                 .map(|p| match (p.index, p.miss) {
@@ -279,8 +279,8 @@ pub(crate) fn affine(a: &Affine) -> Value {
 }
 
 /// A split tool's surface as data.
-pub(crate) fn surface(s: &crate::ssi::Spec) -> Value {
-    use crate::ssi::Spec;
+pub(crate) fn surface(s: &crate::isolated::ssi::Spec) -> Value {
+    use crate::isolated::ssi::Spec;
     match s {
         Spec::Plane { origin, xaxis, yaxis, u, v } => json!({"plane": {"origin": origin, "xaxis": xaxis, "yaxis": yaxis, "u": u, "v": v}}),
         Spec::Cylinder { origin, xaxis, yaxis, radius, angle_deg, height } => {
@@ -340,7 +340,7 @@ mod tests {
         let block = Brep::make_box([0.0; 3], [10.0; 3]).unwrap();
         let index = block.face_points().unwrap().iter().position(|p| p[2] == 10.0).unwrap();
         // A pick on the rim: record the face supplied by the caller, never an ambiguous re-pick.
-        let face = crate::PickedFace { index, at: [5.0, 0.0, 10.0], tolerance: 0.02 };
+        let face = crate::isolated::PickedFace { index, at: [5.0, 0.0, 10.0], tolerance: 0.02 };
         let origin = [0.0, 0.0, 10.0];
         let axis = [1.0, 0.0, 0.0];
         let angle = std::f64::consts::FRAC_PI_4;
@@ -394,14 +394,14 @@ mod tests {
     }
 
     /// A traced operation that fails keeps the stable code of the kernel call it failed with:
-    /// the code the thread's last failure has ([`crate::failure`]).
+    /// the code the thread's last failure has ([`crate::isolated::failure`]).
     #[test]
     fn a_failed_call_keeps_its_kernel_code() {
         let wall = Brep::make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
         start();
         let e = wall.fillet(&[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3, 1.5).unwrap_err();
         let events = finish();
-        let (code, _) = crate::failure::last().unwrap();
+        let (code, _) = crate::isolated::failure::last().unwrap();
         let traced = events.iter().find_map(|ev| match ev {
             Event::Call { op: "fillet", outputs: Err(m), code, .. } => Some((m.clone(), *code)),
             _ => None,

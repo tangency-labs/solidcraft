@@ -8,9 +8,9 @@ use solidcore_record::brep as b;
 
 use super::boolean::boolean;
 use super::{Body, counts, from_arrays, make_box, make_cone, make_cylinder, make_sphere, make_torus, to_arrays, volume};
-use crate::BooleanOp;
-use crate::export::native;
-use crate::import::{self, Arrays};
+use crate::isolated::BooleanOp;
+use crate::isolated::export::native;
+use crate::isolated::import::{self, Arrays};
 
 /// A primitive: solidcore's body and its analytic volume.
 struct Case {
@@ -38,8 +38,8 @@ fn rel(a: f64, b: f64) -> f64 {
 /// The record of solidcore's arrays, validated and its geometry checked.
 fn record(a: &Arrays) -> b::Brep {
     let (rec, _) = native(a).unwrap();
-    solidcore_ops::record_check::validate(&rec).unwrap();
-    solidcore_ops::record_check::agreement(&rec).unwrap();
+    crate::record_check::validate(&rec).unwrap();
+    crate::record_check::agreement(&rec).unwrap();
     rec
 }
 
@@ -154,7 +154,7 @@ fn a_parabola_gives_its_nurb_or_says_it_cannot() {
     use solidcore::geom::extent1d::Extent1d;
     use solidcore::geom::vector3d::{Point3, Vec3};
     let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-    let part = |lo: f64, hi: f64| -> crate::Result<bool> {
+    let part = |lo: f64, hi: f64| -> crate::isolated::Result<bool> {
         let c = Curve::from(Parabola::new(Point3::new(0.0, 0.0, 0.0), x, y, Extent1d::from_min_max(lo, hi), 1.0, 3));
         let k = solidcore::kernel::Kernel::default();
         Ok(super::convert::bspline_curve_part(&k, &c)?.is_some_and(|b| b.gw_nurb().is_some()))
@@ -171,7 +171,7 @@ fn a_parabola_gives_its_nurb_or_says_it_cannot() {
 /// whole body's tolerance fourfold per blend (fillets/2341).
 #[test]
 fn tolerances_cross_the_arrays_per_entity() {
-    use crate::flat::{EDGE_TOLERANCE, TOLERANCE, VERTEX_TOLERANCE};
+    use crate::isolated::flat::{EDGE_TOLERANCE, TOLERANCE, VERTEX_TOLERANCE};
     let mut a = to_arrays(&case("box").body).unwrap();
     let base = a.reals[&TOLERANCE][0];
     assert!(a.reals[&EDGE_TOLERANCE].iter().chain(&a.reals[&VERTEX_TOLERANCE]).all(|&t| t == base), "{a:?}");
@@ -228,7 +228,7 @@ fn outer_first(a: &Arrays, at: &str) {
 /// The arrays with every region's shells listed in reverse: each shell's block (its counts and
 /// its face uses) moved, nothing else touched.
 fn shells_reversed(a: &Arrays) -> Arrays {
-    use crate::flat::{FACEUSE_FACE, FACEUSE_ORIENTATION, REGION_SHELL_COUNT, SHELL_FACEUSE_COUNT, SHELL_POINT_TYPE, SHELL_WIRE_EDGE_COUNT};
+    use crate::isolated::flat::{FACEUSE_FACE, FACEUSE_ORIENTATION, REGION_SHELL_COUNT, SHELL_FACEUSE_COUNT, SHELL_POINT_TYPE, SHELL_WIRE_EDGE_COUNT};
     let mut p = a.clone();
     let blocks = [SHELL_FACEUSE_COUNT, SHELL_WIRE_EDGE_COUNT, SHELL_POINT_TYPE, FACEUSE_FACE, FACEUSE_ORIENTATION];
     for id in blocks {
@@ -275,10 +275,10 @@ fn a_sealed_void_crosses_the_arrays_outer_shell_first() {
 #[test]
 fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
     let unordered = shells_reversed(&to_arrays(&sealed_void()).unwrap());
-    let imported = crate::Brep::from_arrays(&unordered).unwrap();
+    let imported = crate::isolated::Brep::from_arrays(&unordered).unwrap();
     let (record, _, prepared, _) = imported.to_native_prepared().unwrap();
     let prepared = prepared.expect("the exact containment test established the outer shell");
-    let rebuilt = crate::Brep::from_record(&record, true).unwrap();
+    let rebuilt = crate::isolated::Brep::from_record(&record, true).unwrap();
     assert_eq!(prepared.to_native_ordered().unwrap().0, rebuilt.to_native_ordered().unwrap().0);
     assert!(rel(prepared.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
 }
@@ -420,7 +420,7 @@ fn a_drafted_circle_far_from_the_origin_comes_back_as_written() {
 /// The equator's other piece, 96 long, is still written as a circle of radius 1900.
 #[test]
 fn a_hole_cut_a_hair_across_a_torus_seam_comes_back() {
-    use crate::flat::{CURVE_CIRCLE, EDGE_CIRCLE_RADIUS, EDGE_CURVE_TYPE};
+    use crate::isolated::flat::{CURVE_CIRCLE, EDGE_CIRCLE_RADIUS, EDGE_CURVE_TYPE};
     let torus = make_torus([0.0; 3], 1500.0, 400.0).unwrap();
     let hole = make_cylinder([1899.3937162045017, 47.9949043425656, -200.0], 48.0, 200.0).unwrap();
     let cut = boolean(&torus, &hole, BooleanOp::Subtract).unwrap().unwrap();
@@ -450,7 +450,7 @@ fn a_hole_cut_a_hair_across_a_torus_seam_comes_back() {
 fn run_out_tool(arc_deg: f64, cutter_radius: f64) -> Body {
     use std::f64::consts::FRAC_PI_2;
 
-    use crate::sweeps::Curve;
+    use crate::isolated::sweeps::Curve;
     let (root, out_to, z) = (13.725_f64, 16.0_f64, 40.0);
     let half = (0.5 * arc_deg).to_radians();
     let at = |a: f64| [root * a.cos(), root * a.sin(), z];
@@ -498,8 +498,8 @@ enum Floor {
 /// form.
 #[test]
 fn a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body() {
-    use crate::check::CheckLevel;
-    use crate::flat::{FACE_TORUS_AXIS, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS, FACE_TORUS_ORIGIN, FACE_TORUS_REF_DIRECTION};
+    use crate::isolated::check::CheckLevel;
+    use crate::isolated::flat::{FACE_TORUS_AXIS, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS, FACE_TORUS_ORIGIN, FACE_TORUS_REF_DIRECTION};
     let cases = [
         (5.0, 25.0, Floor::Any),
         (2.0, 25.0, Floor::Any),
@@ -542,7 +542,7 @@ fn a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body() {
 /// body comes back with the torus its form is (major radius 10), as before.
 #[test]
 fn a_torus_named_off_its_form_is_not_put_on_the_form() {
-    use crate::flat::FACE_TORUS_MAJOR_RADIUS;
+    use crate::isolated::flat::FACE_TORUS_MAJOR_RADIUS;
     let mut arrays = to_arrays(&make_torus([1.0, -1.0, 0.5], 10.0, 3.0).unwrap()).unwrap();
     for r in arrays.reals.get_mut(&FACE_TORUS_MAJOR_RADIUS).unwrap() {
         *r += 1e-3;
@@ -589,7 +589,7 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
         for (i, &f) in b.face_list().iter().enumerate() {
             let face = b.face(f)?;
             let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else { continue };
-            let Some((net, bound)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
+            let Some((net, bound)) = crate::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
             let d = face.uv_domain;
             let mut grid = Vec::new();
             for a in 0..=60 {
@@ -625,7 +625,7 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
 
 /// The largest edge tolerance `body`'s record writes (EDGE_TOLERANCE is twice the tolerance).
 fn largest_edge_tolerance(body: &Body) -> f64 {
-    to_arrays(body).unwrap().reals[&crate::flat::EDGE_TOLERANCE].iter().fold(0.0, |m: f64, &t| m.max(t / 2.0))
+    to_arrays(body).unwrap().reals[&crate::isolated::flat::EDGE_TOLERANCE].iter().fold(0.0, |m: f64, &t| m.max(t / 2.0))
 }
 
 /// #21926: the fin of `examples/regressions/fins_joined_into_their_hub.json` without its trim, a
@@ -639,7 +639,7 @@ fn largest_edge_tolerance(body: &Body) -> f64 {
 /// body, whose spline was within its face's tolerance before (1.8e-6 sampled), is the control.
 #[test]
 fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
-    use crate::sweeps::Curve;
+    use crate::isolated::sweeps::Curve;
     let line = |start: [f64; 3], end: [f64; 3]| vec![Curve::Line { start, end }];
     let sheet = super::sweep::loft(
         &[
@@ -684,7 +684,7 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
 /// Once imported, its record must be a fixed point, including the UV trims and domains.
 #[test]
 fn a_planar_body_record_stabilizes_after_one_import() {
-    use crate::Brep;
+    use crate::isolated::Brep;
     let (s, c) = 0.37_f64.sin_cos();
     let matrix = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
     let body = Brep::make_box([1., -2., 3.], [10., 20., 30.]).unwrap().transformed(&matrix).unwrap();
@@ -756,7 +756,7 @@ fn a_planar_body_record_stabilizes_after_one_import() {
 /// `pi h / 3 (R^2 + R r + r^2)`.
 #[test]
 fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
-    use crate::Brep;
+    use crate::isolated::Brep;
     let (r, big, h) = (3.15, 6.5, 3.35);
     let body = Brep::make_cone([3620.0, 30.0, 5.65], r, big, h).unwrap();
     let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();

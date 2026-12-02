@@ -1,6 +1,6 @@
 //! Schema 4 records (`solidcore_record::brep::Brep`) into SMLib: the record is laid out as the C
 //! API's flat arrays (`capi/include/smlib.h`, "Flat B-rep arrays"), which solidcore builds into
-//! its B-rep ([`crate::core::from_arrays`]).
+//! its B-rep ([`crate::isolated::core::from_arrays`]).
 //!
 //! The two models differ in four places, and the mapping takes care of each:
 //! - A closed shell is one record listed by the two regions it separates; SMLib keeps one shell
@@ -13,14 +13,14 @@
 //!   for angles; the C side converts them to SMLib's own pointwise.
 //!
 //! Solids touching each other along an edge or at a vertex keep a copy each of what they share in
-//! the record (`crate::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
+//! the record (`crate::isolated::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
 //! through [`arrays_touching`], which gives them back to SMLib shared (`touching`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore_record::brep as b;
 
-use crate::flat;
+use crate::isolated::flat;
 
 /// Why a record cannot go to SMLib.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,9 +48,9 @@ pub struct Arrays {
     pub ints: BTreeMap<i32, Vec<i64>>,
     pub reals: BTreeMap<i32, Vec<f64>>,
     /// The faces the laid-out record's open shells use backward
-    /// ([`solidcore_ops::backward_sheet_faces`]): the arrays give an open shell both uses of each
+    /// ([`crate::backward_sheet_faces`]): the arrays give an open shell both uses of each
     /// face, so the body built from them takes these faces' sides by turning them over
-    /// ([`crate::Brep::from_record`]).
+    /// ([`crate::isolated::Brep::from_record`]).
     pub backward: Vec<u32>,
 }
 
@@ -96,7 +96,7 @@ fn z_axis(f: &b::Frame) -> [f64; 3] {
 /// The record as flat arrays. `trusted`: the record comes from a modeller that keeps SMLib's
 /// rules (SMLib then skips its healer); otherwise SMLib heals it on import.
 pub fn arrays(brep: &b::Brep, trusted: bool) -> R<Arrays> {
-    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
+    crate::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
     let brep = analytic::analytic(brep)?;
     laid_out(brep.as_ref(), trusted, true, &HashSet::new(), &[])
 }
@@ -109,7 +109,7 @@ pub fn arrays_touching(brep: &b::Brep, trusted: bool) -> R<Option<Arrays>> {
     if !touching::may_share(brep) {
         return Ok(None);
     }
-    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
+    crate::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
     let brep = analytic::analytic(brep)?;
     let Some(glued) = touching::shared(brep.as_ref())? else { return Ok(None) };
     laid_out(&glued.brep, trusted, true, &HashSet::new(), &glued.joined).map(Some)
@@ -120,13 +120,13 @@ pub fn arrays_touching(brep: &b::Brep, trusted: bool) -> R<Option<Arrays>> {
 /// bilinear patch, to compare what SMLib makes of splines with what it makes of its own analytic
 /// surfaces. A revolution is still refused (SMLib has no such surface).
 pub fn arrays_keeping_splines(brep: &b::Brep, trusted: bool) -> R<Arrays> {
-    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
+    crate::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
     laid_out(brep, trusted, false, &HashSet::new(), &[])
 }
 
 /// The flat arrays of a record whose uses in `bare` (face, loop, position) go without their
 /// UV trims, for SMLib to make (their pcurves in the record are not read): what
-/// [`crate::pcurves`] hands SMLib. Not validated, as its bare uses have no pcurves.
+/// [`crate::isolated::pcurves`] hands SMLib. Not validated, as its bare uses have no pcurves.
 pub(crate) fn arrays_with_bare_uses(brep: &b::Brep, bare: &HashSet<(u32, u32, u32)>) -> R<Arrays> {
     laid_out(brep, true, true, bare, &[])
 }
@@ -164,7 +164,7 @@ fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32)]) -> Vec<
 /// orthogonal axes, as the bilinear patch it is). The uses in `bare` go without UV trims. The
 /// shells `joined` pairs are one runtime shell on their empty side ([`runtime_shells`]).
 fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32)]) -> R<Arrays> {
-    let mut a = Arrays { backward: solidcore_ops::backward_sheet_faces(brep), ..Arrays::default() };
+    let mut a = Arrays { backward: crate::backward_sheet_faces(brep), ..Arrays::default() };
 
     // Regions and shells. Each region gets its own copy of each shell it lists.
     let enclosed_by: HashMap<u32, usize> =
@@ -742,19 +742,19 @@ mod touching;
 #[cfg(test)]
 mod tests;
 
-impl crate::Brep {
+impl crate::isolated::Brep {
     /// A body from flat arrays.
     /// A body built from `record` (its faces in the record's order, each blend face on its net),
     /// with its blend faces given their definitions back, rebuilt and their nets certified again
-    /// (`solidcore_ops::blend_definition::adopt`). A net its definition does not certify refuses
+    /// (`crate::blend_definition::adopt`). A net its definition does not certify refuses
     /// the body.
-    fn adopt(self, record: &b::Brep) -> crate::Result<crate::Brep> {
+    fn adopt(self, record: &b::Brep) -> crate::isolated::Result<crate::isolated::Brep> {
         self.adopt_unchecked(record, &[])
     }
 
     /// [`Self::adopt`], the blend faces `unchecked` names (record indices, sorted) taken as built
-    /// with "Certify geometry" off: unproved and marked ([`crate::core::definition::adopt_unchecked`]).
-    fn adopt_unchecked(self, record: &b::Brep, unchecked: &[usize]) -> crate::Result<crate::Brep> {
+    /// with "Certify geometry" off: unproved and marked ([`crate::isolated::core::definition::adopt_unchecked`]).
+    fn adopt_unchecked(self, record: &b::Brep, unchecked: &[usize]) -> crate::isolated::Result<crate::isolated::Brep> {
         let all: Vec<(usize, &solidcore_record::brep::blend::BlendDefinition)> = record
             .faces
             .iter()
@@ -777,22 +777,22 @@ impl crate::Brep {
         if faces.is_empty() && marked.is_empty() && sweeps.is_empty() {
             return Ok(self);
         }
-        if crate::core::counts(self.core())?[0] != record.faces.len() {
+        if crate::isolated::core::counts(self.core())?[0] != record.faces.len() {
             // A sweep's definition is only its label: a body whose faces the build changed (a
             // healed record) goes on without them, as it did before records kept them.
             if faces.is_empty() && marked.is_empty() {
                 return Ok(self);
             }
-            return Err(crate::Error::Record(Unsupported::Invalid("the body built has another number of faces than its record")));
+            return Err(crate::isolated::Error::Record(Unsupported::Invalid("the body built has another number of faces than its record")));
         }
         if !faces.is_empty() {
-            crate::core::definition::adopt(self.core(), &faces)?;
+            crate::isolated::core::definition::adopt(self.core(), &faces)?;
         }
         if !marked.is_empty() {
-            crate::core::definition::adopt_unchecked(self.core(), &marked)?;
+            crate::isolated::core::definition::adopt_unchecked(self.core(), &marked)?;
         }
         if !sweeps.is_empty() {
-            crate::core::definition::adopt_sweeps(self.core(), &sweeps)?;
+            crate::isolated::core::definition::adopt_sweeps(self.core(), &sweeps)?;
         }
         Ok(self)
     }
@@ -800,101 +800,101 @@ impl crate::Brep {
     /// This body, built from `a` (and its blend faces given their definitions), with the faces its
     /// record uses backward in an open shell given that side (`Arrays::backward`): SMLib uses
     /// every face of an open shell forward and keeps a sheet face's side in its surface, so each
-    /// is turned over (`solidcore_ops::Body::turn_over_listed`). The arrays list the faces in the
+    /// is turned over (`crate::Body::turn_over_listed`). The arrays list the faces in the
     /// record's order, which the body built from them keeps; a body whose healer changed its
     /// faces has no such order, and a backward face of it is refused rather than its side lost.
-    fn sided(self, a: &Arrays) -> crate::Result<crate::Brep> {
+    fn sided(self, a: &Arrays) -> crate::isolated::Result<crate::isolated::Brep> {
         if a.backward.is_empty() {
             return Ok(self);
         }
         let faces = a.i_len(flat::FACE_LOOP_COUNT);
-        if crate::core::counts(self.core())?[0] != faces {
-            return Err(crate::Error::Record(Unsupported::NotYet("a healed sheet with faces its record uses backward")));
+        if crate::isolated::core::counts(self.core())?[0] != faces {
+            return Err(crate::isolated::Error::Record(Unsupported::NotYet("a healed sheet with faces its record uses backward")));
         }
-        self.core().turn_over_listed(&a.backward).map_err(|e| crate::Error::Solidcore(e.to_string()))?;
+        self.core().turn_over_listed(&a.backward).map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))?;
         Ok(self)
     }
 
-    pub(crate) fn from_arrays(a: &Arrays) -> crate::Result<crate::Brep> {
+    pub(crate) fn from_arrays(a: &Arrays) -> crate::isolated::Result<crate::isolated::Brep> {
         Self::from_arrays_with_shell_order(a, false)
     }
 
-    fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::Result<crate::Brep> {
-        let (body, proven) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
+    fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::isolated::Result<crate::isolated::Brep> {
+        let (body, proven) = crate::isolated::core::from_arrays_with_shell_order(a, shell_order_proven)?;
         Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
     }
 
     /// Rebuild only the canonical record of a body whose enclosing shells were checked.
-    pub(crate) fn from_proven_shell_order(record: &b::Brep) -> crate::Result<Self> {
-        let arrays = arrays(record, true).map_err(crate::Error::Record)?;
-        let (body, proven) = crate::core::from_arrays_with_shell_order(&arrays, true)?;
+    pub(crate) fn from_proven_shell_order(record: &b::Brep) -> crate::isolated::Result<Self> {
+        let arrays = arrays(record, true).map_err(crate::isolated::Error::Record)?;
+        let (body, proven) = crate::isolated::core::from_arrays_with_shell_order(&arrays, true)?;
         let rebuilt = Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) }.adopt(record).and_then(|b| b.sided(&arrays));
-        crate::trace::imported(&rebuilt, record, true, false);
+        crate::isolated::trace::imported(&rebuilt, record, true, false);
         rebuilt
     }
 
     /// The SMLib B-rep of a schema 4 record. `trusted` as in [`arrays`].
-    pub fn from_record(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
-        crate::Brep::from_record_unchecked(brep, trusted, &[])
+    pub fn from_record(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<crate::isolated::Brep> {
+        crate::isolated::Brep::from_record_unchecked(brep, trusted, &[])
     }
 
-    /// [`crate::Brep::from_record`] of a record whose blend faces `unchecked` (record face
+    /// [`crate::isolated::Brep::from_record`] of a record whose blend faces `unchecked` (record face
     /// indices, sorted) were built with "Certify geometry" off: they are taken with their stated
-    /// bounds and marked, never refused for want of a proof ([`crate::Brep::unchecked_faces`]).
-    pub fn from_record_unchecked(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<crate::Brep> {
+    /// bounds and marked, never refused for want of a proof ([`crate::isolated::Brep::unchecked_faces`]).
+    pub fn from_record_unchecked(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::isolated::Result<crate::isolated::Brep> {
         let r = arrays(brep, trusted)
-            .map_err(crate::Error::Record)
-            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
-        crate::trace::imported(&r, brep, trusted, false);
+            .map_err(crate::isolated::Error::Record)
+            .and_then(|a| crate::isolated::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
+        crate::isolated::trace::imported(&r, brep, trusted, false);
         r
     }
 
-    /// [`crate::Brep::from_record`] of a record whose regions already list their enclosing shell
+    /// [`crate::isolated::Brep::from_record`] of a record whose regions already list their enclosing shell
     /// first (a STEP solid with voids, its outer shell certified to face out and each void into
     /// its cavity; or a moved copy of a body whose order was proven): the order is kept as given,
     /// not proven again by casting rays (`PutEnclosingShellsFirst`), and the body says it is
     /// proven. The modelling check still tests that every void lies inside its outer shell.
-    pub fn from_record_enclosing_first(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
+    pub fn from_record_enclosing_first(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<crate::isolated::Brep> {
         let r = arrays(brep, trusted)
-            .map_err(crate::Error::Record)
+            .map_err(crate::isolated::Error::Record)
             .and_then(|a| Self::from_arrays_with_shell_order(&a, true).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
-        crate::trace::imported(&r, brep, trusted, false);
+        crate::isolated::trace::imported(&r, brep, trusted, false);
         r
     }
 
     /// Whether this body's regions list their enclosing shell first by proof (SMLib's ray test,
-    /// or [`crate::Brep::from_record_enclosing_first`]).
+    /// or [`crate::isolated::Brep::from_record_enclosing_first`]).
     pub fn enclosing_shell_order_proven(&self) -> bool {
         self.enclosing_shell_order_proven
     }
 
-    /// [`crate::Brep::from_record`] for a boolean's operand, through [`arrays_touching`]: solids
+    /// [`crate::isolated::Brep::from_record`] for a boolean's operand, through [`arrays_touching`]: solids
     /// the record keeps apart where they touch each other go to SMLib sharing what they touch
     /// along, as SMLib's own boolean makes them. `None` where the record has nothing to share:
-    /// [`crate::Brep::from_record`] is the operand.
-    pub fn from_record_touching(brep: &b::Brep, trusted: bool) -> crate::Result<Option<crate::Brep>> {
-        let Some(a) = arrays_touching(brep, trusted).map_err(crate::Error::Record)? else { return Ok(None) };
-        let r = crate::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a));
-        crate::trace::imported(&r, brep, trusted, false);
+    /// [`crate::isolated::Brep::from_record`] is the operand.
+    pub fn from_record_touching(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<Option<crate::isolated::Brep>> {
+        let Some(a) = arrays_touching(brep, trusted).map_err(crate::isolated::Error::Record)? else { return Ok(None) };
+        let r = crate::isolated::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a));
+        crate::isolated::trace::imported(&r, brep, trusted, false);
         r.map(Some)
     }
 
-    /// [`crate::Brep::from_record`] through [`arrays_keeping_splines`].
-    pub fn from_record_keeping_splines(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
+    /// [`crate::isolated::Brep::from_record`] through [`arrays_keeping_splines`].
+    pub fn from_record_keeping_splines(brep: &b::Brep, trusted: bool) -> crate::isolated::Result<crate::isolated::Brep> {
         let r = arrays_keeping_splines(brep, trusted)
-            .map_err(crate::Error::Record)
-            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
-        crate::trace::imported(&r, brep, trusted, true);
+            .map_err(crate::isolated::Error::Record)
+            .and_then(|a| crate::isolated::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+        crate::isolated::trace::imported(&r, brep, trusted, true);
         r
     }
 }
 
-impl crate::Brep {
+impl crate::isolated::Brep {
     /// The faces, in the record order `order` gives (empty: SMLib's own order is the record's),
     /// that are blends built with "Certify geometry" off: their bounds sampled, not proved.
     /// Sorted.
-    pub fn unchecked_faces(&self, order: &crate::history::Order) -> crate::Result<Vec<usize>> {
-        let own = self.core().unchecked_faces().map_err(|e| crate::Error::Solidcore(e.to_string()))?;
+    pub fn unchecked_faces(&self, order: &crate::isolated::history::Order) -> crate::isolated::Result<Vec<usize>> {
+        let own = self.core().unchecked_faces().map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))?;
         let mut out: Vec<usize> = if order.faces.is_empty() { own } else { own.iter().filter_map(|i| order.faces.get(*i).copied()).collect() };
         out.sort_unstable();
         Ok(out)
@@ -902,8 +902,8 @@ impl crate::Brep {
 
     /// Proves the blends built with "Certify geometry" off of this body as imported from its
     /// record (whose face order it keeps), `faces` of them or every one: each face looked at,
-    /// with what its proof gave (`solidcore_ops::Body::prove_unchecked`). Nothing is refused.
-    pub fn prove_unchecked(&self, faces: Option<&[usize]>) -> crate::Result<Vec<(usize, solidcore_ops::blend_definition::FaceProof)>> {
-        self.core().prove_unchecked(faces).map_err(|e| crate::Error::Solidcore(e.to_string()))
+    /// with what its proof gave (`crate::Body::prove_unchecked`). Nothing is refused.
+    pub fn prove_unchecked(&self, faces: Option<&[usize]>) -> crate::isolated::Result<Vec<(usize, crate::blend_definition::FaceProof)>> {
+        self.core().prove_unchecked(faces).map_err(|e| crate::isolated::Error::Solidcore(e.to_string()))
     }
 }

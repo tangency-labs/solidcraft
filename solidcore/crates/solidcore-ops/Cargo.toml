@@ -52,6 +52,9 @@ solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }
 # The hidden-line drawing's types are written out as JSON by the apps (`hlr`).
 serde = { version = "1", features = ["derive"] }
+# The isolated calls log a refused record and write a failure's dump as JSON.
+log = "0.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [features]
 # Each ops call's kernel profile (`session::profiled`): the kernel's profiler (solidcore's
@@ -62,7 +65,6 @@ profile = ["solidcore/profile"]
 # (tests/kernel_cases.rs) and by the unit tests' corpus cases (src/test_corpus.rs).
 [dev-dependencies]
 flate2 = "1.1"
-serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

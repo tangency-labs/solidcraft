@@ -10,7 +10,7 @@
 
 use super::Body;
 use super::call::ops_as;
-use crate::{Error, Result};
+use crate::isolated::{Error, Result};
 
 /// `smlib_brep_copy`: `SmApiBrepCopy`.
 pub(crate) fn copy(body: &Body) -> Result<Body> {

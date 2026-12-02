@@ -62,7 +62,7 @@ fn area(c: &SurfaceConversion) -> f64 {
     c.flat().unwrap_or_else(|e| panic!("{e}")).iter().map(|r| r.area()).sum()
 }
 
-/// A body's volume, integrated on its exact faces (to `solidcraft_smlib::MEASURE_ACCURACY`), so
+/// A body's volume, integrated on its exact faces (to `solidcore_ops::isolated::MEASURE_ACCURACY`), so
 /// however its faces happen to be split it measures alike.
 fn fine_volume(b: &solidcraft_kernel::Body) -> f64 {
     solidcraft_kernel::measure_mass(b).map_or(f64::NAN, |m| m.volume)

@@ -5,8 +5,8 @@
 
 use serde_json::json;
 
-use crate::trace;
-use crate::{Brep, Result, core};
+use crate::isolated::trace;
+use crate::isolated::{Brep, Result, core};
 
 impl Brep {
     /// The faces sewn along the vertices and edges that coincide within `tolerance` mm, oriented
@@ -27,7 +27,7 @@ impl Brep {
     }
 
     /// This sheet with every face moved onto its surface's offset by `distance` along its normal
-    /// (negative: against it). A closed solid is [`crate::Error::Argument`].
+    /// (negative: against it). A closed solid is [`crate::isolated::Error::Argument`].
     pub fn offset_sheet(&self, distance: f64) -> Result<Brep> {
         let r = core::offset::offset_sheet(self.core(), distance).map(Brep::made_core);
         trace::made("offset_sheet", &[self], &r, || json!({"distance": distance}));

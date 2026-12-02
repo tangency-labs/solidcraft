@@ -8,8 +8,8 @@
 
 use serde_json::json;
 
-use crate::trace;
-use crate::{Brep, Result, core};
+use crate::isolated::trace;
+use crate::isolated::{Brep, Result, core};
 
 /// Screw-sweep topology and its approximation tolerance.
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +23,7 @@ pub struct ScrewSweepOptions<'a> {
 }
 
 /// A 3D curve of a profile, path or section.
-pub use solidcore_ops::sweep::Curve;
+pub use crate::sweep::Curve;
 
 /// How a drafted [`Brep::extrude`] closes the gap its offset opens at a sharp corner of the
 /// profile. Where the offsets overlap instead, all three trim them where they cross.
@@ -136,18 +136,18 @@ impl Brep {
     fn revolve_profile(profile: &[Curve], origin: [f64; 3], direction: [f64; 3], angle: f64, cap: bool, join_arcs: bool) -> Result<Brep> {
         let revolve = |curves: &[Curve]| core::sweep::revolve(curves, origin, direction, angle, cap);
         let (result, joined) = if join_arcs {
-            let join = || solidcore_ops::sweep::join_profile_arcs(profile);
-            let joined = match crate::stop::token() {
-                Some(stop) => solidcore_ops::cancel::within(&stop, join),
+            let join = || crate::sweep::join_profile_arcs(profile);
+            let joined = match crate::isolated::stop::token() {
+                Some(stop) => crate::cancel::within(&stop, join),
                 None => join(),
             };
             match joined {
                 Ok(curves) => (revolve(&curves), Some(curves)),
                 Err(e) => (
                     Err(match e {
-                        solidcore_ops::Error::Argument => crate::Error::Argument,
-                        solidcore_ops::Error::Cancelled => crate::Error::Cancelled("smlib_revolve"),
-                        e => crate::Error::Refused(e),
+                        crate::Error::Argument => crate::isolated::Error::Argument,
+                        crate::Error::Cancelled => crate::isolated::Error::Cancelled("smlib_revolve"),
+                        e => crate::isolated::Error::Refused(e),
                     }),
                     None,
                 ),

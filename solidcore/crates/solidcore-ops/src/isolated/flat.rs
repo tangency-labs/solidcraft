@@ -1,8 +1,8 @@
 //! SMLib's flat B-rep arrays (`capi/include/smlib.h`, "Flat B-rep arrays"): a B-rep as plain
 //! int64 and double arrays laid out like a member of USD's BrepArray schema, which solidcore's body
-//! is converted to and from ([`crate::import::Arrays`]).
+//! is converted to and from ([`crate::isolated::import::Arrays`]).
 
-use crate::{Brep, Result};
+use crate::isolated::{Brep, Result};
 
 // Array ids and kind values, as in smlib.h.
 pub const REGION_SHELL_COUNT: i32 = 1;
@@ -132,6 +132,6 @@ pub const CURVE_ELLIPSE: u8 = 3;
 impl Brep {
     /// Whether SMLib finds this body one closed, manifold solid.
     pub fn is_manifold_solid(&self) -> Result<bool> {
-        crate::core::is_manifold_solid(self.core())
+        crate::isolated::core::is_manifold_solid(self.core())
     }
 }

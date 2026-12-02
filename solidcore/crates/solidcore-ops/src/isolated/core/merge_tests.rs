@@ -27,8 +27,8 @@ use solidcore::topology::brep::p8::create_face_from_surface;
 use super::merge::{merge_faces, stitch};
 use super::sweep::build_faces;
 use super::{Body, area, bounds, counts, make_box, run, to_arrays, volume};
-use crate::export::native;
-use crate::{BooleanOp, Error};
+use crate::isolated::export::native;
+use crate::isolated::{BooleanOp, Error};
 
 const TOL: f64 = 0.01;
 
@@ -75,7 +75,7 @@ fn two_boxes() -> Body {
 
 /// The cube with its four faces across x = 5 cut there (`split_faces`): ten faces.
 fn split_cube() -> Body {
-    let plane = crate::ssi::Spec::Plane { origin: [5.0, 0.0, 0.0], xaxis: [0.0, 1.0, 0.0], yaxis: [0.0, 0.0, 1.0], u: [-1.0, 11.0], v: [-1.0, 11.0] };
+    let plane = crate::isolated::ssi::Spec::Plane { origin: [5.0, 0.0, 0.0], xaxis: [0.0, 1.0, 0.0], yaxis: [0.0, 0.0, 1.0], u: [-1.0, 11.0], v: [-1.0, 11.0] };
     let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
     super::split::split_faces(&cube, &[0, 1, 2, 3, 4, 5], &[&plane]).unwrap().unwrap().0
 }
@@ -192,7 +192,7 @@ fn solidcore_case(name: &str) -> Got {
     };
     let got = r.map(|(b, closed)| {
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-        solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+        crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         let size = if is_sheet(name) { area(&b, 1e-8) } else { volume(&b, 1e-8) }.unwrap();
         Measured { size, counts: counts(&b).unwrap(), closed, bounds: bounds(&b).unwrap(), kinds: kinds(&rec) }
     });
@@ -235,7 +235,7 @@ fn hostile_arguments_are_refused() {
         assert_eq!(merge_faces(&b, &[], t).err(), Some(Error::Argument), "merge tolerance {t}");
     }
     assert_eq!(merge_faces(&b, &[[f64::NAN, 0.0, 0.0]], TOL).err(), Some(Error::Argument));
-    let many = vec![[0.0; 3]; crate::MAX_POINTS + 1];
+    let many = vec![[0.0; 3]; crate::isolated::MAX_POINTS + 1];
     assert_eq!(merge_faces(&b, &many, TOL).err(), Some(Error::Argument));
 }
 
@@ -370,7 +370,7 @@ fn merge_faces_keeping_edges_keeps_named_edges_and_exceeds_max_points() {
         .find(|&idx| counts(&merge_faces_keeping_edges(&split, &[idx]).unwrap()).unwrap()[0] == 7)
         .expect("split cube must have a topological seam edge");
     // Duplicates (even exceeding MAX_POINTS entries) deduplicate and keep the seam.
-    let dupes = vec![seam; crate::MAX_POINTS + 17];
+    let dupes = vec![seam; crate::isolated::MAX_POINTS + 17];
     assert_eq!(counts(&merge_faces_keeping_edges(&split, &dupes).unwrap()).unwrap()[0], 7);
     // Out-of-range indices are refused without modifying or panicking.
     assert_eq!(merge_faces_keeping_edges(&split, &[edge_count]).err(), Some(Error::Argument));
@@ -393,7 +393,7 @@ fn merge_faces_keeping_edges_keeps_named_edges_and_exceeds_max_points() {
     .unwrap();
     let n_edges = counts(&many_boxes).unwrap()[1];
     assert_eq!(n_edges, 350 * 12);
-    assert!(n_edges > crate::MAX_POINTS);
+    assert!(n_edges > crate::isolated::MAX_POINTS);
     let all_indices: Vec<usize> = (0..n_edges).collect();
     let merged = merge_faces_keeping_edges(&many_boxes, &all_indices).unwrap();
     assert_eq!(counts(&merged).unwrap(), [350 * 6, 350 * 12, 350 * 8]);
@@ -406,8 +406,8 @@ fn merge_faces_keeping_edges_keeps_named_edges_and_exceeds_max_points() {
 #[test]
 fn routed_merges_are_solidcore_ops() {
     use super::merge::merge_faces_keeping_edges;
-    use solidcore_ops::stitch::{KeptEdges, MergeOptions, merge_faces_with};
-    let capi = MergeOptions { contract: solidcore_ops::Contract::Closed, grow_tolerances: true };
+    use crate::stitch::{KeptEdges, MergeOptions, merge_faces_with};
+    let capi = MergeOptions { contract: crate::Contract::Closed, grow_tolerances: true };
     let bytes = |b: &Body| b.to_smb(false).unwrap();
     let direct = |body: &Body, keep: KeptEdges<'_>| merge_faces_with(body.copy().unwrap(), keep, capi);
     let mut merged = 0;
@@ -421,7 +421,7 @@ fn routed_merges_are_solidcore_ops() {
                     assert_eq!(bytes(&ours), bytes(&ops), "edge {i}");
                     merged += 1;
                 }
-                (Err(Error::Argument), Err(solidcore_ops::Error::Argument)) => assert_eq!(i, edges),
+                (Err(Error::Argument), Err(crate::Error::Argument)) => assert_eq!(i, edges),
                 (ours, ops) => panic!("edge {i}: {:?} against {:?}", ours.map(|b| counts(&b)), ops.map(|r| r.map(|b| counts(&b).unwrap()))),
             }
         }
@@ -432,8 +432,8 @@ fn routed_merges_are_solidcore_ops() {
                     assert_eq!(bytes(&ours.unwrap()), bytes(&ops), "{points:?}");
                     merged += 1;
                 }
-                Err(solidcore_ops::pick::Miss::None(point)) => assert_eq!(ours.err(), Some(Error::NoMatch { point })),
-                Err(solidcore_ops::pick::Miss::Ambiguous(point)) => assert_eq!(ours.err(), Some(Error::Ambiguous { point })),
+                Err(crate::pick::Miss::None(point)) => assert_eq!(ours.err(), Some(Error::NoMatch { point })),
+                Err(crate::pick::Miss::Ambiguous(point)) => assert_eq!(ours.err(), Some(Error::Ambiguous { point })),
             }
         }
     }

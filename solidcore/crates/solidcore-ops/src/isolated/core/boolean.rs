@@ -1,14 +1,14 @@
-//! Booleans: solidcore-ops' ([`solidcore_ops::boolean`]), on copies of the operands.
+//! Booleans: solidcore-ops' ([`crate::boolean`]), on copies of the operands.
 //!
 //! solidcore-ops' booleans take their operands by value, as the kernel does: it edits the first
 //! and consumes the second. A SolidCraft body never changes, so every operation here copies its
 //! operands first ([`Body::copy`], `SmApiBrepCopy`).
 
-use solidcore_ops::boolean as ops;
+use crate::boolean as ops;
 
 use super::Body;
 use super::call;
-use crate::{BooleanOp, Error, Result};
+use crate::isolated::{BooleanOp, Error, Result};
 
 fn operation(op: BooleanOp) -> ops::BooleanOp {
     match op {
@@ -144,7 +144,7 @@ pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::
 }
 
 /// The union of copies of `bodies`, pairwise, level by level (an odd one carried to the next
-/// level as it is): at least one body and at most [`crate::MAX_UNION_BREPS`].
+/// level as it is): at least one body and at most [`crate::isolated::MAX_UNION_BREPS`].
 ///
 /// Not upstream: when the level-by-level union fails with the classification's own typed
 /// refusal ([`Error::NotOneFoot`], `compute_point_parameters` finding no single nearest point
@@ -157,7 +157,7 @@ pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::
 /// such as the solid leak, an unported step, a cancellation — keeps its own error; so does a
 /// failure of the retry.
 pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
-    if bodies.is_empty() || bodies.len() > crate::MAX_UNION_BREPS {
+    if bodies.is_empty() || bodies.len() > crate::isolated::MAX_UNION_BREPS {
         return Err(Error::Argument);
     }
     usable("smlib_boolean_union_all", bodies)?;
@@ -226,7 +226,7 @@ fn boolean_pair(a: &Body, b: &Body) -> Result<Option<Body>> {
 /// radial-sector one-by-one retries (#16552) on fresh tagged copies. A failure's dump gets
 /// `bodies`.
 pub(crate) fn union_all_tagged(bodies: &[&Body]) -> Result<Body> {
-    if bodies.is_empty() || bodies.len() > crate::MAX_UNION_BREPS {
+    if bodies.is_empty() || bodies.len() > crate::isolated::MAX_UNION_BREPS {
         return Err(Error::Argument);
     }
     usable("smlib_boolean_union_all", bodies)?;

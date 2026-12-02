@@ -661,7 +661,7 @@ mod smlib {
     #[test]
     fn a_refused_shell_names_only_a_wall_that_builds() {
         use crate::offset_backend::{thinner_shell_hint, thinner_walls};
-        use solidcraft_smlib::Error as SmError;
+        use solidcore_ops::isolated::Error as SmError;
         let walls = thinner_walls(2.0, Some(0.8));
         assert_eq!(walls.len(), 3);
         assert!(walls.iter().all(|w| *w < 0.8 && *w > 0.0), "{walls:?}");
@@ -681,7 +681,7 @@ mod smlib {
     #[test]
     fn a_folding_shell_no_thinner_wall_fixes_says_so_in_its_words() {
         use crate::offset_backend::thinner_shell_hint;
-        use solidcraft_smlib::Error as SmError;
+        use solidcore_ops::isolated::Error as SmError;
         let folds = SmError::WallFolds { largest: None };
         let e = thinner_shell_hint(1.5875, &folds, crate::KernelError::Invalid("fold".into()), |_| false);
         assert_eq!(
@@ -702,7 +702,7 @@ mod smlib {
     #[test]
     fn a_shell_refused_at_every_wall_for_another_reason_keeps_the_kernels_refusal() {
         use crate::offset_backend::thinner_shell_hint;
-        use solidcraft_smlib::Error as SmError;
+        use solidcore_ops::isolated::Error as SmError;
         let not_solid = SmError::RefusedWithDiagnostic {
             refusal: solidcore_ops::Error::NotSolid,
             diagnostic: "offset::offset_executive::p2::shell_brep: the body built is not a manifold solid, as its input was".into(),
@@ -731,7 +731,7 @@ mod smlib {
     fn a_shell_hint_names_the_kernels_own_cause() {
         use crate::offset_backend::thinner_shell_hint;
         use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
-        use solidcraft_smlib::Error as SmError;
+        use solidcore_ops::isolated::Error as SmError;
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
@@ -755,7 +755,7 @@ mod smlib {
     }
 
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.
-    fn closed_shell_refusal(b: &Body, t: f64) -> solidcraft_smlib::Error {
+    fn closed_shell_refusal(b: &Body, t: f64) -> solidcore_ops::isolated::Error {
         let (sb, _) = crate::native::smlib_body_ordered(b).unwrap();
         sb.tagged(0).unwrap().shell(&[], 1e-3, -t).err().unwrap_or_else(|| panic!("a closed shell of {t} builds"))
     }
@@ -782,7 +782,7 @@ mod smlib {
             )
         };
         assert!(
-            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if not_manifold(refusal)),
+            matches!(&refusal, solidcore_ops::isolated::Error::RefusedWithDiagnostic { refusal, .. } | solidcore_ops::isolated::Error::Refused(refusal) if not_manifold(refusal)),
             "{refusal:?}"
         );
         let e = offset_backend::shell(&b, &[], 2.0).unwrap_err().to_string();
@@ -814,7 +814,7 @@ mod smlib {
         let vanishes =
             |r: &solidcore_ops::Error| matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes, .. });
         assert!(
-            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
+            matches!(&refusal, solidcore_ops::isolated::Error::RefusedWithDiagnostic { refusal, .. } | solidcore_ops::isolated::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"
         );
         let e = offset_backend::shell(&b, &[], 3.0).unwrap_err().to_string();

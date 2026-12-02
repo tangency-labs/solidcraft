@@ -1,12 +1,12 @@
 //! Surface/surface intersection on solidcore (`smlib_ssi.cpp`'s `smlib_ssi`, `smlib_surface_domain`,
-//! `smlib_surface_evaluate`): solidcore-ops' ([`solidcore_ops::surface_intersection`]), on the
+//! `smlib_surface_evaluate`): solidcore-ops' ([`crate::surface_intersection`]), on the
 //! patches a [`Spec`] describes, its results read as the capi reads them.
 
-use solidcore_ops::surface_intersection as ops;
+use crate::surface_intersection as ops;
 
 use super::call::ops_as;
-use crate::ssi::{CurveType, Method, Spec, SsiCurve, SsiPoint, SsiResult};
-use crate::{Error, Result};
+use crate::isolated::ssi::{CurveType, Method, Spec, SsiCurve, SsiPoint, SsiResult};
+use crate::isolated::{Error, Result};
 
 /// A surface as solidcore holds it, over its natural UV domain (`smlib_surface`'s `s` and
 /// `domain`).
@@ -15,8 +15,8 @@ pub(crate) type Tool = ops::Patch;
 /// solidcore-ops' error as the capi's: a status the surface or the intersector answered with as
 /// that status, a curve that is no B-spline as [`Error::Unsupported`], a point that is not
 /// finite as before; a failure of the kernel's in its own words ([`super::call::error`]).
-fn ssi_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
-    use solidcore_ops::Error as Ops;
+fn ssi_error(call: &'static str, e: crate::Error, detail: Option<String>) -> Error {
+    use crate::Error as Ops;
     match (e, detail) {
         (Ops::Status(status), None) => Error::Status(status),
         (Ops::Unsupported(ops::CURVE_NOT_BSPLINE), None) => Error::Unsupported,

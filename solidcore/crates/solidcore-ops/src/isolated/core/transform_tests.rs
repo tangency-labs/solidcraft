@@ -7,8 +7,8 @@ use std::f64::consts::PI;
 
 use super::transform::{copy, transform};
 use super::{Body, bounds, counts, make_box, make_cylinder, to_arrays, volume};
-use crate::Error;
-use crate::export::native;
+use crate::isolated::Error;
+use crate::isolated::export::native;
 
 /// The identity, as the capi reads a matrix: rows 0-2 the images of x, y and z, row 3 the move.
 const ID: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -168,7 +168,7 @@ fn solidcore_case(name: &str) -> Got {
     let c = case(name);
     let got = transform(&c.shape.core(), &c.matrix).map(|b| {
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
-        solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
+        crate::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         Measured { volume: volume(&b, 1e-8).unwrap(), bounds: bounds(&b).unwrap(), counts: counts(&b).unwrap(), kinds: kinds(&rec) }
     });
     judge(name, "solidcore", got)

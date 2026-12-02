@@ -8,14 +8,14 @@
 //! cancelled and when the design closes.
 //!
 //! A stopped operation is an error like any other, and the caller's bodies are as they were: only
-//! operations that build on copies stop. Calls that answer from a body itself ([`crate::core::with_body`],
+//! operations that build on copies stop. Calls that answer from a body itself ([`crate::isolated::core::with_body`],
 //! measuring, say) always run to their end, since solidcore may leave what a stopped call borrows
 //! half-changed.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, Weak};
 
-use solidcore_ops::cancel::CancelToken;
+use crate::cancel::CancelToken;
 
 thread_local! {
     static CURRENT: RefCell<Option<Stop>> = const { RefCell::new(None) };
@@ -136,7 +136,7 @@ pub fn unstoppable<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// solidcore's token of the work on this thread: for work that runs solidcore through another
-/// door (solidcore-ops' calls, `solidcore_ops::cancel::within`), so it stops with this work too.
+/// door (solidcore-ops' calls, `crate::cancel::within`), so it stops with this work too.
 pub fn token() -> Option<CancelToken> {
     CURRENT.with(|c| c.borrow().as_ref().map(|s| s.0.cancel.clone()))
 }
