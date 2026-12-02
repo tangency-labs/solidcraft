@@ -831,6 +831,34 @@ fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
 }
 
 #[test]
+fn editing_fillet_size_preserves_the_physical_weld_when_switching_dimension() {
+    use solidcraft_engine::geom::weld::Size;
+    let ctx = context();
+    let mut state = WeldPanelState::default();
+    let type_dimension = |state: &mut WeldPanelState, letter, input: &str| {
+        state.size_by_leg = letter == "z";
+        if state.size_by_leg {
+            state.size.z.clear();
+        } else {
+            state.size.a.clear();
+        }
+        state.focus_dimension = Some(letter);
+        render(&ctx, state, false, vec![]);
+        render(&ctx, state, false, vec![Event::Text(input.into())]);
+    };
+    type_dimension(&mut state, "a", "10");
+    assert_eq!(state.size.a, "10");
+    state.size_by_leg = true;
+    assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().size, Some(Size::Leg(10.0 * std::f64::consts::SQRT_2)));
+    type_dimension(&mut state, "z", "8");
+    assert_eq!(state.size.z, "8");
+    state.size_by_leg = false;
+    assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().size, Some(Size::Throat(8.0 / std::f64::consts::SQRT_2)));
+    type_dimension(&mut state, "a", "plate/2");
+    assert_eq!((&*state.size.a, &*state.size.z), ("plate/2", "8"));
+}
+
+#[test]
 fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
     let ctx = context();
     let mut state = WeldPanelState { advanced_open: true, ..WeldPanelState::default() };

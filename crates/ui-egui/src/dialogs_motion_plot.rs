@@ -488,7 +488,7 @@ mod tests {
                 vec![crate::dialogs_motion::Track {
                     card: Default::default(),
                     drafts: Default::default(),
-                    joint: 0,
+                    joint: h.app.session.doc.assembly.joints[0].id,
                     index: 0,
                     points: vec![(0, "10 mm".into()), (15, "-5 mm".into())],
                     easings: Vec::new(),

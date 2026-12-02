@@ -4,11 +4,16 @@ use crate::tool_form::{Content, Field, Report, render};
 
 use solidcraft_panel_layout::form::weld::SizeRow;
 
+fn equal_leg(source: &str, by_leg: bool) -> Option<f64> {
+    let source = crate::ui_kit::parse_number(source).filter(|v| *v > 0.0)?;
+    let value = if by_leg { source / std::f64::consts::SQRT_2 } else { source * std::f64::consts::SQRT_2 };
+    value.is_finite().then_some(value)
+}
+
 pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> {
-    let value = if state.size_by_leg { &state.size.z } else { &state.size.a };
-    let value = crate::ui_kit::parse_number(value).filter(|v| *v > 0.0)?;
-    let (letter, value) = if state.size_by_leg { ("a", value / std::f64::consts::SQRT_2) } else { ("z", value * std::f64::consts::SQRT_2) };
-    value.is_finite().then(|| tr!("ui.weld.size.equal_leg", letter = tr(&format!("ui.weld.dim.{letter}")), value = &format!("{value:.3}")))
+    let (source, letter) = if state.size_by_leg { (&state.size.z, "a") } else { (&state.size.a, "z") };
+    let value = equal_leg(source, state.size_by_leg)?;
+    Some(tr!("ui.weld.size.equal_leg", letter = tr(&format!("ui.weld.dim.{letter}")), value = &format!("{value:.3}")))
 }
 
 pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements) {
@@ -36,6 +41,8 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
         let figure_state = crate::weld_figures::from_panel(state);
         let mut rows = Vec::new();
         let values = &mut state.size;
+        let by_leg = state.size_by_leg;
+        let before = (state.weld_type == WeldType::Fillet).then(|| if by_leg { values.z.clone() } else { values.a.clone() });
         let figure = match state.weld_type {
             WeldType::Fillet => {
                 if state.size_by_leg {
@@ -102,6 +109,16 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
                 }),
             )],
         );
+        // A and z describe the same equal-leg fillet. Convert only on an actual numeric edit;
+        // merely opening a design or selecting a dimension preserves its authored text.
+        if let Some(before) = before {
+            let (source, other) = if by_leg { (&values.z, &mut values.a) } else { (&values.a, &mut values.z) };
+            if *source != before
+                && let Some(value) = equal_leg(source, by_leg)
+            {
+                *other = value.to_string();
+            }
+        }
         if state.weld_type == WeldType::Fillet
             && let Some(letter @ ("a" | "z")) = selected
         {
@@ -115,7 +132,6 @@ pub(super) fn show(ui: &mut Ui, state: &mut WeldPanelState, m: &mut Measurements
             m.fields.extend(solidcraft_ui_registry::rect_of(&format!("weld:size:row:{index}")));
         }
         if state.weld_type == WeldType::Fillet {
-            // The converted equal-leg value is an annotation; each dimension keeps its authored expression.
             if let Some(hint) = leg_hint(state) {
                 let rows = [Report::Note("equal_leg".into(), hint)];
                 render(ui, [Field::content("equal_leg", Content::Report(&rows))]);

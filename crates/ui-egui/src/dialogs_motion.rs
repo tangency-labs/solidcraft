@@ -32,8 +32,8 @@ pub mod plot;
 #[derive(Clone, Debug)]
 pub struct Track {
     card: crate::tool_form::draft_id::DraftId,
-    /// Index into the design's joints.
-    pub joint: usize,
+    /// Stable document identity; the chooser's position can change while the editor is open.
+    pub joint: u64,
     pub index: usize,
     /// (step, value expression), in step order.
     pub points: Vec<(u32, String)>,
@@ -42,7 +42,7 @@ pub struct Track {
     /// Per-segment `step`/`t` formulas preserved across dialog edits.
     pub curves: Vec<Option<String>>,
     /// Each target keeps its key values and timing rather than changing the units of existing keys.
-    drafts: BTreeMap<(usize, usize), KeyDraft>,
+    drafts: BTreeMap<(u64, usize), KeyDraft>,
 }
 
 // Dialog identity is transient. Track comparisons concern only editable motion data.
@@ -66,14 +66,14 @@ impl Track {
         for ((joint, index), points) in std::iter::once(((self.joint, self.index), &mut self.points))
             .chain(self.drafts.iter_mut().map(|(target, draft)| (*target, &mut draft.points)))
         {
-            if doc.assembly.joints.get(joint).is_some_and(|j| !j.kind.is_angle(index)) {
+            if doc.joint(joint).is_some_and(|j| !j.kind.is_angle(index)) {
                 fields.extend(points.iter_mut().map(|(_, value)| value));
             }
         }
         fields
     }
 
-    fn select_target(&mut self, joint: usize, index: usize) {
+    fn select_target(&mut self, joint: u64, index: usize) {
         if (self.joint, self.index) == (joint, index) {
             return;
         }
@@ -350,9 +350,9 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
     let tracks = m
         .keys
         .iter()
-        .filter_map(|k| {
-            let joint = s.doc.assembly.joints.iter().position(|j| j.id == k.joint)?;
-            let angle = s.doc.assembly.joints.get(joint)?.kind.is_angle(k.index);
+        .map(|k| {
+            let joint = s.doc.joint(k.joint).ok_or_else(|| tr!("motion.missing_track_joint").to_owned())?;
+            let angle = joint.kind.is_angle(k.index);
             let value = |v: f64| {
                 if !angle {
                     return crate::length_input::model(&s.doc, v);
@@ -369,17 +369,17 @@ pub fn study_tracks(s: &Session, key: &str, id_first: bool) -> Result<(u64, Stri
                 .enumerate()
                 .map(|(i, (st, v))| (st.round().clamp(0.0, f64::from(m.steps)) as u32, k.expr(i).map(str::to_string).unwrap_or_else(|| value(*v))))
                 .collect();
-            Some(Track {
+            Ok(Track {
                 card: Default::default(),
                 drafts: BTreeMap::new(),
-                joint,
+                joint: joint.id,
                 index: k.index,
                 points,
                 easings: k.easings.clone(),
                 curves: k.curves.clone(),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     Ok((m.id, m.name.clone(), m.steps.to_string(), tracks))
 }
 
@@ -428,7 +428,8 @@ pub fn study_params(
         .iter()
         .filter(|t| !t.points.is_empty())
         .map(|t| {
-            let j = s.doc.assembly.joints.get(t.joint).ok_or("no such joint")?;
+            let j =
+                s.doc.joint(t.joint).filter(|joint| t.index < joint.kind.dofs().len()).ok_or_else(|| tr!("motion.missing_track_joint").to_owned())?;
             let kind = if j.kind.is_angle(t.index) { solidcraft_engine::doc::expr::Kind::Angle } else { solidcraft_engine::doc::expr::Kind::Length };
             let points: Vec<_> = t.points.iter().map(|(st, v)| json!([st, crate::length_input::expression(&s.doc, v, kind)])).collect();
             let segs = t.points.len().saturating_sub(1);
@@ -774,16 +775,8 @@ fn preview_explode(
 
 // ---- rows ----
 
-fn joints_moving(app: &SolveApp) -> Vec<(usize, &str, JointKind)> {
-    app.session
-        .doc
-        .assembly
-        .joints
-        .iter()
-        .enumerate()
-        .filter(|(_, j)| j.kind != JointKind::Rigid)
-        .map(|(i, j)| (i, j.name.as_str(), j.kind))
-        .collect()
+fn joints_moving(app: &SolveApp) -> Vec<(u64, &str, JointKind)> {
+    app.session.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, j.name.as_str(), j.kind)).collect()
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
@@ -950,7 +943,9 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     let moving = joints_moving(app);
     if moving.is_empty() {
         render(ui, [Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
-        return enter;
+        if tracks.is_empty() {
+            return enter;
+        }
     }
     // Playback: to start, step back, play/stop, step on, to end; loop and speed.
     use solidcraft_panel_layout::form::Transport;
@@ -1009,9 +1004,10 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     // Each keyed joint value owns a track card and its strip of keyframes.
     let now = step.round() as u32;
     let mut remove: Option<usize> = None;
-    let joint_names: Vec<_> = moving.iter().map(|(_, name, _)| *name).collect();
+    let mut joint_names: Vec<_> = moving.iter().map(|(_, name, _)| *name).collect();
+    joint_names.push(tr!("motion.missing_track_joint"));
     for (ti, tr) in tracks.iter_mut().enumerate() {
-        let before = moving.iter().position(|(i, _, _)| *i == tr.joint).unwrap_or(0);
+        let before = moving.iter().position(|(id, _, _)| *id == tr.joint).unwrap_or(moving.len());
         let mut pos = before;
         let dofs = moving.get(before).map_or(&[][..], |(_, _, kind)| kind.dofs());
         let mut index = tr.index.min(dofs.len().saturating_sub(1));
@@ -1022,7 +1018,9 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         let value_id = format!("value:{}:{}:{now}", tr.joint, tr.index);
         let add_help = solidcraft_ui_text::tr_label("Add a key at this step with the joint's value now");
         let remove_help = solidcraft_ui_text::tr_label("Remove the track");
-        let mut fields = vec![Field::choice("joint", "Joint", &mut pos, &joint_names)];
+        let resolved = before < moving.len();
+        let options = if resolved { &joint_names[..moving.len()] } else { &joint_names };
+        let mut fields = vec![Field::choice("joint", "Joint", &mut pos, options)];
         if dofs.len() > 1 {
             fields.push(Field::choice("dof", "Of", &mut index, dofs));
         }
@@ -1034,7 +1032,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
             fields.push(Field::expr(&value_id, "Value", value, ""));
         }
         fields.extend([
-            Field::action("add_key", "Key here", true, &mut add_key).with_help(add_help),
+            Field::action("add_key", "Key here", resolved, &mut add_key).with_help(add_help),
             Field::action("delete_key", "Delete key", true, &mut delete_key),
         ]);
         enter |= render(
@@ -1052,15 +1050,11 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
         if let Some((joint, _, _)) = moving.get(pos) {
             tr.select_target(*joint, if pos == before { index } else { 0 });
         }
-        if add_key && !tr.points.iter().any(|(s, _)| *s == now) {
-            let unit = app
-                .session
-                .doc
-                .assembly
-                .joints
-                .get(tr.joint)
-                .map(|j| if j.kind.is_angle(tr.index) { "deg" } else { crate::length_input::unit(&app.session.doc) })
-                .unwrap_or(crate::length_input::unit(&app.session.doc));
+        if add_key
+            && !tr.points.iter().any(|(s, _)| *s == now)
+            && let Some(j) = app.session.doc.joint(tr.joint)
+        {
+            let unit = if j.kind.is_angle(tr.index) { "deg" } else { crate::length_input::unit(&app.session.doc) };
             tr.insert_point(now, format!("0 {unit}"));
         }
         if delete_key {
@@ -1075,7 +1069,7 @@ fn motion_study_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo, inputs: 
     render(
         ui,
         [
-            Field::action("ms_add_track", "Add Key", true, &mut add_track)
+            Field::action("ms_add_track", "Add Key", !moving.is_empty(), &mut add_track)
                 .with_help(solidcraft_ui_text::tr_label("Key a joint's value at this step")),
             Field::action("ms_export_animation", "Export Animation…", true, &mut export)
                 .with_help(solidcraft_ui_text::tr_label("Save the study as an animated GIF, seen as the viewport shows it")),
@@ -1254,7 +1248,7 @@ mod tests {
             *tracks = vec![Track {
                 card: Default::default(),
                 drafts: BTreeMap::new(),
-                joint: 0,
+                joint: h.app.session.doc.assembly.joints[0].id,
                 index: 0,
                 points: vec![(0, "0 deg".into()), (1000, "90 deg".into())],
                 easings: Vec::new(),
@@ -1305,7 +1299,7 @@ mod tests {
             *tracks = vec![Track {
                 card: Default::default(),
                 drafts: BTreeMap::new(),
-                joint: 0,
+                joint: h.app.session.doc.assembly.joints[0].id,
                 index: 0,
                 points: vec![(0, "90 deg".into()), (10, "0 deg".into())],
                 easings: Vec::new(),
@@ -1837,7 +1831,7 @@ mod tests {
         *tracks = vec![Track {
             card: Default::default(),
             drafts: BTreeMap::new(),
-            joint: 0,
+            joint: h.app.session.doc.assembly.joints[0].id,
             index: 0,
             points: vec![(0, "0 deg".into()), (4, "90 deg".into())],
             easings: Vec::new(),
@@ -1886,7 +1880,7 @@ mod tests {
         let tracks = vec![Track {
             card: Default::default(),
             drafts: BTreeMap::new(),
-            joint: 0,
+            joint: s.doc.assembly.joints[0].id,
             index: 0,
             points: vec![(0, "0 deg".into()), (30, "90 deg".into())],
             easings: Vec::new(),
@@ -1898,6 +1892,57 @@ mod tests {
         assert_eq!(p["keys"][0]["points"], json!([[0, "0 deg"], [30, "90 deg"]]));
         assert!(study_params(&s, "S", None, "x", &tracks, &[], &[]).is_err());
         assert!(study_params(&s, "S", None, "10", &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn deleting_earlier_joints_keeps_active_and_parked_study_keys_on_their_joint() {
+        let mut h = crate::scenario::Harness::new();
+        for (pair, kind) in [("First", "revolute"), ("Rail", "slider"), ("Hinge", "revolute")] {
+            for (end, x) in [("A", 0), ("B", 30)] {
+                h.app.run("component.activate", json!({"component": "root"})).unwrap();
+                h.app.run("component.create", json!({"name": format!("{pair}{end}")})).unwrap();
+                h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]})).unwrap();
+            }
+            h.app
+                .run(
+                    "joint.create",
+                    json!({"name":pair,"type":kind,
+                "a":{"occurrence":format!("{pair}A:1"),"face":[10,10,10]},
+                "b":{"occurrence":format!("{pair}B:1"),"face":[40,10,0]}}),
+                )
+                .unwrap();
+        }
+        let rail = h.app.session.doc.assembly.joints[1].id;
+        let hinge = h.app.session.doc.assembly.joints[2].id;
+        h.app.start("motion.study");
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no editor") };
+        let mut track = Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: rail,
+            index: 0,
+            points: vec![(0, "12 mm".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        };
+        track.select_target(hinge, 0);
+        track.points.push((0, "30 deg".into()));
+        *tracks = vec![track];
+        h.app.run("joint.delete", json!({"joint":"First"})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no editor") };
+        assert_eq!(study_params(&h.app.session, "Test", None, "20", tracks, &[], &[]).unwrap()["keys"][0]["joint"], hinge);
+        assert_eq!(tracks[0].length_fields(&h.app.session.doc).into_iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["12 mm"]);
+        tracks[0].select_target(rail, 0);
+        assert_eq!(tracks[0].points[0].1, "12 mm");
+        h.app.run("joint.delete", json!({"joint":"Rail"})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(Mo::MotionStudy { tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no editor") };
+        assert_eq!(tracks[0].joint, rail);
+        assert!(study_params(&h.app.session, "Test", None, "20", tracks, &[], &[]).is_err());
+        tracks[0].select_target(hinge, 0);
+        assert_eq!(tracks[0].points[0].1, "30 deg");
+        assert_eq!(study_params(&h.app.session, "Test", None, "20", tracks, &[], &[]).unwrap()["keys"][0]["joint"], hinge);
     }
 
     #[test]

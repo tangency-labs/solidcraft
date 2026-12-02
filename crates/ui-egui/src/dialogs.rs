@@ -1432,7 +1432,7 @@ impl Dialog {
                     start_fraction: String::new(),
                     fraction: false,
                 },
-                vec![SelInput::new("Objects", BODIES, true), SelInput::new("Path", CURVES | EDGES, true).chains()],
+                path_pattern_inputs(),
             ),
             "mesh.convert" => Dialog::new(
                 Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05) },
@@ -4254,6 +4254,10 @@ fn placement_row(d: &mut Dialog, ui: &mut egui::Ui, app: &SolveApp) {
     }
 }
 
+fn path_pattern_inputs() -> Vec<SelInput> {
+    vec![SelInput::new("Objects", BODIES, true), SelInput::new("Path", CURVES | EDGES, true).chains()]
+}
+
 /// Keep the feature draft and selection references for each pattern method while sharing its objects.
 fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize) {
     // Same objects, the new pattern's other inputs.
@@ -4288,7 +4292,7 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
                 start_fraction: String::new(),
                 fraction: false,
             },
-            vec![SelInput::new("Objects", BODIES, true), SelInput::new("Path", CURVES, true)],
+            path_pattern_inputs(),
         ),
     };
     let mut next = d.pattern_drafts.remove(&ty).unwrap_or_else(|| PatternDraft { kind, inputs, extra: Map::new() });
@@ -6298,6 +6302,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if applied && apply_again {
+        d.other_hole_placement = None;
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
         }

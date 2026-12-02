@@ -527,6 +527,38 @@ fn move_and_hole_recall_rebuild_the_inputs_of_the_remembered_mode() {
 }
 
 #[test]
+fn applying_a_hole_clears_the_inactive_placement_for_the_next_hole() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point":[15,10],"id":"p"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("solid.hole");
+    let face = face_sel(&h.app.session, Vec3::new(20.0, 15.0, 20.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    set_hole_placement(d, true);
+    d.pick(&h.app.session, Sel::SketchPoint { id: format!("{sketch}:p") });
+    assert_eq!(d.inputs[0].items.len(), 1);
+    set_hole_placement(d, false);
+    d.pick(&h.app.session, face);
+    let before = h.app.session.doc.features.len();
+    h.frames_after_preview(3);
+    h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+    if let Some(job) = h.app.applying.as_mut()
+        && job.ready.is_none()
+    {
+        job.ready = Some(job.done.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
+    }
+    h.frames(3);
+    assert_eq!(h.app.session.doc.features.len(), before + 1);
+    let d = h.app.dialog.as_mut().expect("Apply starts a fresh hole");
+    assert!(d.inputs[0].items.is_empty());
+    set_hole_placement(d, true);
+    assert!(d.inputs[0].items.is_empty(), "the preceding hole's sketch points must not return");
+}
+
+#[test]
 fn command_dialog_value_memory_is_off_by_default_and_resets_each_time() {
     let mut h = Harness::new();
     assert!(!h.app.preferences.remember_dialog_values);
@@ -2478,6 +2510,23 @@ fn solid_pattern_quantity_arrows_step_the_count_the_command_receives() {
         assert_eq!(sent(&h), json!("copies + 1"), "{command}");
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         h.settle();
+    }
+}
+
+#[test]
+fn path_pattern_accepts_edges_and_offers_tangent_chain_from_each_entry() {
+    let h = Harness::new();
+    let direct = Dialog::for_command(&h.app, "solid.pattern.path").unwrap();
+    let path = &direct.inputs[1];
+    assert_eq!((path.accept, path.multi, path.chain), (CURVES | EDGES, true, Some(false)));
+    for (mode, command) in [(0, "solid.pattern.rectangular"), (1, "solid.pattern.circular")] {
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        switch_pattern_type(&mut d, &h.app.session, mode, 2);
+        assert_eq!(&d.inputs[1], path);
+        d.inputs[1].chain = Some(true);
+        switch_pattern_type(&mut d, &h.app.session, 2, mode);
+        switch_pattern_type(&mut d, &h.app.session, mode, 2);
+        assert_eq!(d.inputs[1].chain, Some(true));
     }
 }
 
