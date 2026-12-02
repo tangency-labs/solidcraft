@@ -2808,7 +2808,7 @@ impl SolveApp {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
         request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
         request.note = note;
-        request.choose_configuration = self.preferences.ask_insert_design_configuration;
+        request.choose_configuration = true;
         request.tab = Some(self.docs.active_tab());
         for (key, on) in options {
             request.options.insert((*key).into(), json!(on));

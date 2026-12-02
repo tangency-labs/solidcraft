@@ -455,7 +455,7 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
 /// as Insert Design's file dialog allows it.
 pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
     let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path.to_string_lossy()).into_iter().collect();
-    if app.preferences.ask_insert_design_configuration && Kind::of(path) == Some(Kind::Design) {
+    if Kind::of(path) == Some(Kind::Design) {
         let mut request = crate::file_load::Request::new(&path.to_string_lossy(), crate::file_load::Kind::InsertDesign);
         request.allow_hosts = hosts;
         request.options.insert("translate".into(), json!([at.x, at.y, at.z]));
@@ -501,7 +501,7 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
     if ctx.input(|i| i.pointer.primary_released())
         && let Some(d) = egui::DragAndDrop::take_payload::<Dragged>(ctx)
     {
-        let deferred = app.preferences.ask_insert_design_configuration && Kind::of(&d.0) == Some(Kind::Design);
+        let deferred = Kind::of(&d.0) == Some(Kind::Design);
         match insert(app, &d.0, at) {
             Ok(()) if !deferred => say_inserted(app, &d.0),
             Ok(()) => {}
@@ -1290,7 +1290,7 @@ mod tests {
     }
 
     /// A card's insertion chooses a saved row while keeping its drop position and reused
-    /// definition. The control route keeps inserting without a question, even when enabled.
+    /// definition. The control route inserts the file's saved state directly.
     #[test]
     fn insert_design_configuration_library_choice_keeps_placement_and_control_stays_nonmodal() {
         let mut h = crate::scenario::Harness::new();
@@ -1311,13 +1311,6 @@ mod tests {
         }
         let long = source.doc.configs.rows.iter().find(|row| row.name == "Long").unwrap().id;
         let saved = std::fs::read(&path).unwrap();
-        h.app.preferences.ask_insert_design_configuration = false;
-        insert(&mut h.app, &path, Vec3::ZERO).unwrap();
-        assert!(h.app.insert_design_options.is_none(), "the preference can restore direct insertion");
-        assert_eq!(h.app.session.doc.links.values().next().unwrap().configuration, None);
-        h.app.run("edit.undo", json!({})).unwrap();
-
-        h.app.preferences.ask_insert_design_configuration = true;
         let inserted = tr!(h.app, "parts_library.inserted", name = "family");
         for x in [50.0, 100.0] {
             h.app.status = None;

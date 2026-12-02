@@ -206,9 +206,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("prefs:right_click_confirms", right_click.rect);
             let import_options = setting::ask_import_options(app, ui);
             crate::scenario::publish_target("prefs:ask_import_options", import_options.rect);
-            let insert_configuration =
-                setting::ask_insert_design_configuration(app, ui).backing_on_hover_text(tr!(app, "settings.ask_insert_design_configuration_help"));
-            crate::scenario::publish_target("prefs:ask_insert_design_configuration", insert_configuration.rect);
             let first_letter =
                 setting::dialog_first_letter_buttons(app, ui).backing_on_hover_text(tr!(app, "prefs.dialog_first_letter_buttons_help"));
             crate::scenario::publish_target("prefs:dialog_first_letter_buttons", first_letter.rect);

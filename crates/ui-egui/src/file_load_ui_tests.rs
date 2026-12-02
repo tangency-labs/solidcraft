@@ -2135,7 +2135,6 @@ fn insert_design_configuration_picker_uses_the_chosen_row_or_the_saved_state() {
 fn insert_design_configuration_picker_can_be_used_in_clean_view() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    h.app.preferences.ask_insert_design_configuration = true;
     h.app.preferences.language = "en".into();
     let (_, long) = insert_design_configuration_source(&h.dir.join("family.sc"));
     h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
@@ -2179,7 +2178,6 @@ fn insert_design_configuration_cancel_and_escape_leave_the_design_and_source_unc
     for escape in [false, true] {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.ask_insert_design_configuration = true;
         let path = h.dir.join("family.solidcraft");
         insert_design_configuration_source(&path);
         let source = std::fs::read(&path).unwrap();
@@ -2205,7 +2203,6 @@ fn insert_design_configuration_cancel_and_escape_leave_the_design_and_source_unc
 fn insert_design_configuration_picker_keeps_the_saved_rows_of_an_unsaved_open_source() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    h.app.preferences.ask_insert_design_configuration = true;
     let path = h.dir.join("family.sc");
     let (mut source, _) = insert_design_configuration_source(&path);
     source.execute("config.row", &json!({"name": "Unsaved", "values": {"L": "40 mm"}})).unwrap();
@@ -2229,7 +2226,6 @@ fn insert_design_configuration_picker_keeps_the_saved_rows_of_an_unsaved_open_so
 fn insert_design_configuration_list_errors_do_not_fall_back_to_inserting() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    h.app.preferences.ask_insert_design_configuration = true;
     let path = h.dir.join("bad.sc");
     std::fs::write(&path, "not a design").unwrap();
     let before = h.app.session.doc.clone();
@@ -2244,7 +2240,6 @@ fn insert_design_configuration_list_errors_do_not_fall_back_to_inserting() {
 fn insert_design_configuration_picker_refuses_a_row_replaced_after_it_was_offered() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    h.app.preferences.ask_insert_design_configuration = true;
     let path = h.dir.join("family.sc");
     let (mut source, _) = insert_design_configuration_source(&path);
     source.execute("config.row", &json!({"name": "Victim", "values": {"L": "35 mm"}})).unwrap();
@@ -2276,7 +2271,6 @@ fn insert_design_configuration_picker_preserves_user_row_names_in_a_translated_w
     for name in ["Open".to_string(), format!("{}Open", "Long configuration name ".repeat(5))] {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.ask_insert_design_configuration = true;
         h.app.preferences.language = "ja".into();
         h.call("ui.resize", json!({"width": 800, "height": 600}));
         let path = h.dir.join("family.sc");
@@ -2299,7 +2293,6 @@ fn insert_design_configuration_picker_preserves_user_row_names_in_a_translated_w
 fn insert_design_configuration_programmatic_insertion_never_opens_the_picker() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    h.app.preferences.ask_insert_design_configuration = true;
     let path = h.dir.join("family.sc");
     let (_, long) = insert_design_configuration_source(&path);
     let reply = h.call("engine.execute", json!({"command": "component.insert_design", "params": {"path": path, "configuration": long}}));
@@ -2309,33 +2302,9 @@ fn insert_design_configuration_programmatic_insertion_never_opens_the_picker() {
 }
 
 #[test]
-fn insert_design_configuration_preference_can_restore_direct_insertion() {
+fn insert_design_configuration_picker_skips_a_design_without_saved_rows() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    assert!(h.app.preferences.ask_insert_design_configuration);
-    let path = h.dir.join("family.sc");
-    insert_design_configuration_source(&path);
-    h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
-    h.settle();
-    assert!(h.app.insert_design_options.is_some(), "the default offers the saved rows");
-    h.step(&json!({"click": {"handle": "insert_design:cancel"}})).unwrap();
-    assert!(h.app.session.doc.links.is_empty());
-
-    let disabled = h.call("ui.prefs", json!({"ask_insert_design_configuration": false}));
-    assert_eq!(disabled["ok"], true, "{disabled}");
-    assert!(!h.app.preferences.ask_insert_design_configuration);
-    h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
-    h.settle();
-    assert!(h.app.insert_design_options.is_none());
-    assert_eq!(h.app.session.doc.links.len(), 1);
-    assert_eq!(h.app.session.doc.links.values().next().unwrap().configuration, None);
-}
-
-#[test]
-fn insert_design_configuration_option_does_not_ask_for_a_design_without_rows() {
-    let mut h = crate::scenario::Harness::new();
-    h.app.home.open = false;
-    h.app.preferences.ask_insert_design_configuration = true;
     let path = h.dir.join("ordinary.sc");
     let mut source = Session::default();
     source.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
@@ -2344,7 +2313,7 @@ fn insert_design_configuration_option_does_not_ask_for_a_design_without_rows() {
     h.app.insert_design_async(&path.to_string_lossy(), None, &[]);
     h.settle();
     assert!(h.app.insert_design_options.is_none() && h.app.file_load.idle());
-    assert_eq!(h.app.session.doc.links.len(), 1, "the enabled option does not add an empty question");
+    assert_eq!(h.app.session.doc.links.len(), 1, "a design without saved rows inserts directly");
 }
 
 #[test]
