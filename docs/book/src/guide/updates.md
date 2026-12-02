@@ -21,6 +21,11 @@ up straight away, and again once a day while it stays open.
 
 **Preferences ▸ General ▸ Updates** has **Check for updates automatically** (on by default) and
 **Check now**, which checks right away and shows the window even for a version you skipped.
+Below them, **Include pre-releases** (off by default) offers release candidates and the other
+releases GitHub marks as pre-releases too; the window then says **(pre-release)** after the
+version. Nightly builds are never offered. Turning the box off again never offers an older
+version: you are offered the next stable release newer than the one you have. While an
+organization's update feed (`UpdateFeedUrl`) is set, the feed decides and the box is not shown.
 
 **Help ▸ Check for updates** runs the same check, including from the macOS menu bar. The window
 shows progress, offers the installation or download when a newer version exists, or says
@@ -75,6 +80,10 @@ User-Agent: SolidCraft-update-check
 Accept: application/vnd.github+json
 X-GitHub-Api-Version: 2022-11-28
 ```
+
+With **Include pre-releases** on, the one request asks for the ten newest releases instead,
+`GET https://api.github.com/repos/tangency-labs/solidcraft/releases?per_page=10`, with the same
+headers.
 
 **Update now** then downloads `SHA256SUMS.txt` (and its signature) and the one package from the
 release's own `github.com/tangency-labs/solidcraft/releases/download/…` links, with the same

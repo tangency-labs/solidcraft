@@ -219,7 +219,9 @@ pub fn run(
     // organization has not approved and the user has not seen. When a feed is set and fails, the
     // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
     // is refreshed from GitHub.
-    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
+    // The refresh asks for the latest stable release: one newer than the release shown replaces
+    // it, and a pre-release shown is installed as shown.
+    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref(), super::Stream::Stable) {
         Ok(latest) if latest.from_feed => {
             if !super::is_newer(&latest.tag, super::current_version()) {
                 return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));

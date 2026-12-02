@@ -294,16 +294,16 @@ fn skip_and_remind_later() {
     let r = release();
     let mut m = Memo::default();
     let now = 1_800_000_000.0;
-    assert!(m.offers(&r, "0.9.0", now));
-    assert!(!m.offers(&r, "0.10.0", now));
+    assert!(m.offers(&r, "0.9.0", now, Stream::Stable));
+    assert!(!m.offers(&r, "0.10.0", now, Stream::Stable));
     m.remind_later(now);
-    assert!(!m.offers(&r, "0.9.0", now + 3600.0));
-    assert!(m.offers(&r, "0.9.0", now + REMIND_DELAY_S + 1.0));
+    assert!(!m.offers(&r, "0.9.0", now + 3600.0, Stream::Stable));
+    assert!(m.offers(&r, "0.9.0", now + REMIND_DELAY_S + 1.0, Stream::Stable));
     m.skip(&r);
-    assert!(!m.offers(&r, "0.9.0", now + REMIND_DELAY_S + 1.0), "a skipped version stays hidden");
+    assert!(!m.offers(&r, "0.9.0", now + REMIND_DELAY_S + 1.0, Stream::Stable), "a skipped version stays hidden");
     let mut next = r.clone();
     next.tag = "v0.11.0".into();
-    assert!(m.offers(&next, "0.9.0", now + REMIND_DELAY_S + 1.0), "a later version shows again");
+    assert!(m.offers(&next, "0.9.0", now + REMIND_DELAY_S + 1.0, Stream::Stable), "a later version shows again");
 }
 
 #[test]
@@ -1588,7 +1588,7 @@ fn a_feed_may_spell_https_in_any_case() {
 fn the_check_asks_the_feed_and_never_github_while_the_feed_works() {
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
-    let r = fetch_latest(None, Some(&get), Some(FEED)).unwrap();
+    let r = fetch_latest(None, Some(&get), Some(FEED), Stream::Stable).unwrap();
     assert_eq!(r.tag, "v1.2.3");
     assert_eq!(*asked.lock().unwrap(), [FEED]);
 }
@@ -1597,7 +1597,7 @@ fn the_check_asks_the_feed_and_never_github_while_the_feed_works() {
 fn without_a_feed_the_check_asks_github_exactly_as_before() {
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
-    assert_eq!(fetch_latest(None, Some(&get), None).unwrap().tag, "v9.9.9");
+    assert_eq!(fetch_latest(None, Some(&get), None, Stream::Stable).unwrap().tag, "v9.9.9");
     assert_eq!(*asked.lock().unwrap(), [LATEST_API]);
 }
 
@@ -1614,7 +1614,7 @@ fn a_failed_feed_fails_the_check_and_github_is_never_asked() {
     ] {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let get = fetcher(feed, br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
-        assert!(fetch_latest(None, Some(&get), Some(FEED)).is_err(), "{case}: the feed's failure is reported");
+        assert!(fetch_latest(None, Some(&get), Some(FEED), Stream::Stable).is_err(), "{case}: the feed's failure is reported");
         assert_eq!(*asked.lock().unwrap(), [FEED], "{case}: GitHub is never asked");
     }
 }
@@ -1626,7 +1626,7 @@ fn the_test_feed_file_wins_over_the_policy_feed() {
     std::fs::write(&file, br#"{"tag_name":"v3.0.0","assets":[]}"#).unwrap();
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
-    assert_eq!(fetch_latest(Some(&file), Some(&get), Some(FEED)).unwrap().tag, "v3.0.0");
+    assert_eq!(fetch_latest(Some(&file), Some(&get), Some(FEED), Stream::Stable).unwrap().tag, "v3.0.0");
     assert!(asked.lock().unwrap().is_empty());
 }
 
@@ -1642,4 +1642,141 @@ fn a_check_started_by_the_app_reads_the_policy_feed() {
     wait_for_check(&mut h);
     assert_eq!(*asked.lock().unwrap(), [FEED]);
     assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some("v1.2.3"));
+}
+
+// ---- pre-releases (#25433) ----------------------------------------------------------------------
+
+/// One entry of GitHub's `releases` list.
+fn listed(tag: &str, prerelease: bool, draft: bool) -> Value {
+    json!({"tag_name": tag, "prerelease": prerelease, "draft": draft, "assets": []})
+}
+
+/// A list with only these entries, read as the pre-release stream reads it.
+fn one_of(entries: &[Value]) -> Release {
+    Release::parse_list(serde_json::to_vec(entries).unwrap().as_slice()).unwrap()
+}
+
+/// The list the pre-release stream reads, as GitHub orders it (newest first), with today's kinds:
+/// a nightly, a draft, a release candidate, a plain version tag GitHub flags as a pre-release, and
+/// a stable release.
+fn release_list() -> Vec<u8> {
+    json!([
+        listed("v0.56.0-nightly.20261202.1.1", true, false),
+        listed("v0.60.0", false, true),
+        listed("v0.55.0-rc.1", true, false),
+        listed("v0.54.0", true, false),
+        listed("v0.53.0", false, false),
+    ])
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn the_list_offers_its_highest_release_and_never_a_draft_or_a_nightly() {
+    let r = Release::parse_list(&release_list()).unwrap();
+    assert_eq!((r.tag.as_str(), r.prerelease), ("v0.55.0-rc.1", true));
+    // The highest, wherever it sits in the list.
+    assert_eq!(
+        one_of(&[listed("v0.53.0", false, false), listed("v0.55.0-rc.2", true, false), listed("v0.55.0-rc.1", true, false)]).tag,
+        "v0.55.0-rc.2"
+    );
+    // Only drafts and nightlies: nothing to offer.
+    let none = json!([listed("v0.60.0", false, true), listed("v0.56.0-nightly.20261202.1.1", true, false)]);
+    assert!(Release::parse_list(none.to_string().as_bytes()).is_err());
+    // An entry that isn't a release is passed over; the answer as a whole is still checked.
+    assert_eq!(one_of(&[json!({"tag_name": "nightly"}), json!(7), listed("v0.53.0", false, false)]).tag, "v0.53.0");
+    assert!(Release::parse_list(b"<html>").is_err());
+    assert!(Release::parse_list(br#"{"tag_name":"v0.53.0"}"#).is_err(), "one release is not a list");
+    let mut huge = release_list();
+    huge.extend(std::iter::repeat_n(b' ', MAX_RELEASE_BYTES));
+    assert!(Release::parse_list(&huge).is_err(), "an answer over the cap is refused");
+    // `releases/latest` keeps refusing what GitHub flags, and marks nothing as a pre-release.
+    assert!(!Release::parse(&serde_json::to_vec(&listed("v0.53.0", false, false)).unwrap()).unwrap().prerelease);
+}
+
+#[test]
+fn a_pre_release_is_offered_only_on_the_pre_release_stream() {
+    let rc = Release::parse_list(&release_list()).unwrap();
+    assert!(rc.newer_on("0.53.0", Stream::PreRelease));
+    assert!(!rc.newer_on("0.53.0", Stream::Stable));
+    // A plain version tag GitHub flags as a pre-release is one too.
+    let flagged = one_of(&[listed("v0.54.0", true, false)]);
+    assert!(flagged.newer_on("0.53.0", Stream::PreRelease) && !flagged.newer_on("0.53.0", Stream::Stable));
+    // A stable release is offered on both streams.
+    let stable = one_of(&[listed("v0.54.1", false, false)]);
+    assert!(stable.newer_on("0.53.0", Stream::Stable) && stable.newer_on("0.53.0", Stream::PreRelease));
+    // A nightly build counts as its release: the next release's candidate is newer, its own isn't.
+    assert!(rc.newer_on("0.54.0-nightly.20261201.3.1", Stream::PreRelease));
+    assert!(!rc.newer_on("0.55.0-nightly.20261201.3.1", Stream::PreRelease));
+    // A nightly is never offered, even when one reaches a release from elsewhere.
+    let mut nightly = rc.clone();
+    nightly.tag = "v0.56.0-nightly.20261202.1.1".into();
+    assert!(!nightly.newer_on("0.53.0", Stream::PreRelease) && !nightly.newer_on("0.53.0", Stream::Stable));
+    // Plugin updates keep the stable rule.
+    assert!(!is_newer("v0.55.0-rc.1", "0.53.0"));
+}
+
+#[test]
+fn turning_pre_releases_off_never_offers_an_older_version() {
+    let on_rc = "0.55.0-rc.1";
+    let older = one_of(&[listed("v0.54.0", false, false)]);
+    let same = one_of(&[listed("v0.55.0-rc.1", true, false)]);
+    let final_release = one_of(&[listed("v0.55.0", false, false)]);
+    for stream in [Stream::Stable, Stream::PreRelease] {
+        assert!(!older.newer_on(on_rc, stream), "{stream:?}: no downgrade");
+        assert!(!same.newer_on(on_rc, stream), "{stream:?}: not the version already installed");
+        assert!(final_release.newer_on(on_rc, stream), "{stream:?}: the release itself is newer than its candidate");
+    }
+}
+
+#[test]
+fn the_pre_release_stream_asks_for_the_list_and_the_feed_still_answers_alone() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let get: HttpGet = Arc::new(move |url: &str| {
+        log.lock().unwrap().push(url.to_string());
+        match url {
+            RELEASES_API => Ok(release_list()),
+            FEED => Ok(feed_json(true)),
+            other => Err(FetchError::Failed(format!("unexpected {other}"))),
+        }
+    });
+    assert_eq!(fetch_latest(None, Some(&get), None, Stream::PreRelease).unwrap().tag, "v0.55.0-rc.1");
+    assert_eq!(*asked.lock().unwrap(), [RELEASES_API], "one request, as on the stable stream");
+    asked.lock().unwrap().clear();
+    assert_eq!(fetch_latest(None, Some(&get), Some(FEED), Stream::PreRelease).unwrap().tag, "v1.2.3");
+    assert_eq!(*asked.lock().unwrap(), [FEED], "the organization's feed is asked alone");
+    // The test feed file stands in for GitHub's answer on either stream.
+    let dir = scratch();
+    let file = dir.0.join("list.json");
+    std::fs::write(&file, release_list()).unwrap();
+    assert_eq!(fetch_latest(Some(&file), None, None, Stream::PreRelease).unwrap().tag, "v0.55.0-rc.1");
+}
+
+#[test]
+fn the_box_chooses_the_stream_unless_the_organization_names_a_feed() {
+    let mut h = crate::scenario::Harness::new();
+    assert_eq!(stream(&h.app), Stream::Stable, "off by default");
+    h.app.preferences.update_prereleases = true;
+    assert_eq!(stream(&h.app), Stream::PreRelease);
+    h.app.policy = crate::policy::Policy::from_json(&format!(r#"{{"UpdateFeedUrl": "{FEED}"}}"#));
+    assert_eq!(stream(&h.app), Stream::Stable, "the feed decides what it offers");
+}
+
+#[test]
+fn a_pre_release_found_earlier_goes_when_the_box_is_turned_off() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.update_prereleases = true;
+    h.app.updater.release = Some(one_of(&[listed("v999.1.0-rc.1", true, false)]));
+    assert_eq!(offered_or_newer(&h.app).map(|r| r.version().to_string()).as_deref(), Some("999.1.0-rc.1"));
+    assert!(offered(&h.app).is_some());
+    h.app.preferences.update_prereleases = false;
+    assert!(offered_or_newer(&h.app).is_none() && offered(&h.app).is_none());
+    // The next check's stable answer replaces it, though its version number is lower.
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.rx = Some((rx, false));
+    tx.send(Ok(one_of(&[listed("v999.0.0", false, false)]))).unwrap();
+    poll(&mut h.app);
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some("v999.0.0"));
+    assert!(offered(&h.app).is_some());
 }
