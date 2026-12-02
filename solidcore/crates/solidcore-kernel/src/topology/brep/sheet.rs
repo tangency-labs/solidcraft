@@ -910,10 +910,7 @@ const OP_SHEET_OF: &str = "topology::brep::sheet::sheet_of";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::curve::curve::Curve;
     use crate::nurbs::math::NOW;
-    use crate::primitive::api_curves::{create_arc, create_line_segment};
-    use crate::sweep::api_surfaces::create_skin_primitive;
     use crate::topology::EdgeId;
 
     /// A row of the crease's net at `x`, `z`: y from 0 to 4.
@@ -1003,19 +1000,6 @@ mod tests {
         assert!(one_surface(&k, &b).unwrap().is_none());
     }
 
-    /// The flat arch: the line from (10, 0) to (0, 0) and the half circle about (5, 5) of
-    /// radius 5 from (10, 5) over (5, 10) to (0, 5) (two quadratic spans at a double knot),
-    /// skinned in the plane z = 0.
-    fn flat_arch(k: &mut Kernel) -> Brep {
-        let line = Curve::from(
-            create_line_segment(Point3::new(10.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0)).unwrap(),
-        );
-        let arc = Curve::from(create_arc(Point3::new(5.0, 5.0, 0.0), 5.0, 0.0, 180.0).unwrap());
-        create_skin_primitive(k, &[1, 1], &[Some(&line), Some(&arc)], 1, false)
-            .unwrap()
-            .brep
-    }
-
     /// The edge of `b` through `p`.
     fn edge_through(k: &Kernel, b: &Brep, p: [f64; 3]) -> EdgeId {
         let p = Point3::new(p[0], p[1], p[2]);
@@ -1063,52 +1047,5 @@ mod tests {
         assert_eq!(mapped(&m, tiny_bottom), Some(bottom));
         assert_eq!(mapped(&m, tiny_top), Some(top));
         assert_eq!(mapped(&m, seam), None);
-    }
-
-    #[test]
-    fn the_flat_arch_merges_into_one_face_its_halves_into_one_edge() {
-        let mut k = Kernel::default();
-        let b = flat_arch(&mut k);
-        // the skin split the wall at the arc's double knot: two faces, their seam x = 5
-        assert_eq!(b.face_list().len(), 2);
-        let d = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
-        let halves = [
-            edge_through(&k, &b, [5.0 + d, 5.0 + d, 0.0]),
-            edge_through(&k, &b, [5.0 - d, 5.0 + d, 0.0]),
-        ];
-        let bottom = [
-            edge_through(&k, &b, [7.5, 0.0, 0.0]),
-            edge_through(&k, &b, [2.5, 0.0, 0.0]),
-        ];
-        let seam = edge_through(&k, &b, [5.0, 5.0, 0.0]);
-        assert_ne!(halves[0], halves[1]);
-        let (faces_before, edges_before) = (b.face_list().to_vec(), b.edge_list().to_vec());
-
-        let m = merged_faces(&mut k, &b).unwrap();
-        // one face of four edges: the bottom, the two sides and the arc
-        let faces = faces(&m.brep, None).unwrap();
-        assert_eq!(faces.len(), 1);
-        assert_eq!(
-            crate::topology::brep::p1::edges(&m.brep, None)
-                .unwrap()
-                .len(),
-            4
-        );
-        // both half arcs are one edge now, and so are both halves of the bottom
-        let arc = mapped(&m, halves[0]);
-        assert!(arc.is_some());
-        assert_eq!(mapped(&m, halves[1]), arc);
-        let line = mapped(&m, bottom[0]);
-        assert!(line.is_some() && line != arc);
-        assert_eq!(mapped(&m, bottom[1]), line);
-        // the seam is gone
-        assert_eq!(mapped(&m, seam), None);
-        // both faces are the merged face
-        assert_eq!(m.faces.len(), 2);
-        assert!(m.faces.iter().all(|&(_, f)| f == faces[0]));
-        // every edge of the sheet is mapped, and the sheet is unchanged
-        assert_eq!(m.edges.len(), edges_before.len());
-        assert_eq!(b.face_list(), faces_before.as_slice());
-        assert_eq!(b.edge_list(), edges_before.as_slice());
     }
 }

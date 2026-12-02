@@ -137,6 +137,7 @@ pub use par::map_on_threads;
 pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
+mod foot_blend;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -191,6 +192,7 @@ mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
 pub mod tab_slot;
+pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
 #[cfg(test)]
