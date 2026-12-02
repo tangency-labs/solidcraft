@@ -2667,6 +2667,17 @@ mod tests {
         };
         assert!(chamfer_sides(&body, &[BOSS_EDGE], 5.5, ChamferSide::Distance(12.0), false).is_ok(), "SMLib builds 5.5 and 12");
         let fits = added(5.5, 12.0);
+        // 6 and 12, which SMLib failed inside the blend while the sizes were offsets, builds
+        // measured along the faces, to the same closed form.
+        // 6 and 12, which SMLib failed inside the blend (status 1001) while the sizes were
+        // offsets, is refused as too large now that they are measured along the faces, plain and
+        // carried on. 5 and 16 is the two-sided chamfer that still fails inside the blend
+        // (`a_two_sided_chamfer_that_is_not_carried_on_keeps_smlibs_error`).
+        assert!(matches!(chamfer_sides(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false), Err(KernelError::TooLarge(_))), "6 and 12");
+        assert!(
+            matches!(chamfer_sides_carrying_face(&body, &[BOSS_EDGE], 6.0, ChamferSide::Distance(12.0), false), Err(KernelError::TooLarge(_))),
+            "6 and 12 carried on"
+        );
         for (d1, d2) in [(10.0, 12.0), (11.0, 13.0), (12.0, 14.0)] {
             assert!(
                 matches!(chamfer_sides(&body, &[BOSS_EDGE], d1, ChamferSide::Distance(d2), false), Err(KernelError::TooLarge(_))),
