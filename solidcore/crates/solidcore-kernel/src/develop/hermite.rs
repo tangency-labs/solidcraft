@@ -22,6 +22,8 @@
 //! Deviations: none (no upstream counterpart). No recursion: [`nodes`] halves on an explicit
 //! stack, at most `MAX_PIECES` pieces.
 
+#![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
+
 use crate::eval::query::bezier_spans;
 use crate::eval::vec::{v3, VecExt};
 use crate::eval::{Curve, Frame};

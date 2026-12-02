@@ -15,6 +15,26 @@
 //! GlobalSurfaceIntersect (via `solidcore_ops::isolated::ssi`, as the corpus runner calls it) and checks
 //! that every case SMLib passed passes.
 
+// The corpus runner and its scorer are a port of the corpus's Python (numpy's order of operations,
+// its indexing and `numpy`-style helpers), kept as ported so their numbers match score.py's.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::doc_markdown,
+    clippy::or_fun_call,
+    clippy::single_match_else,
+    clippy::items_after_statements,
+    clippy::redundant_closure_for_method_calls,
+    clippy::map_unwrap_or,
+    clippy::collapsible_if,
+    clippy::format_push_string,
+    clippy::default_trait_access
+)]
+
 mod ssi_score;
 
 use serde_json::Value;

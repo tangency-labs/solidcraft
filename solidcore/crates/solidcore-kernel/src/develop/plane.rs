@@ -21,21 +21,17 @@ pub(crate) const Y: Vec2 = Vec2::new(0.0, 1.0);
 /// The vector measures of the plane on [`Vec2`].
 #[allow(clippy::len_without_is_empty)] // a vector's length, not a count
 pub(crate) trait Planar: Sized {
-    /// The z component of the cross product.
-    fn cross(self, o: Self) -> f64;
     /// The length.
     fn len(self) -> f64;
-    /// The squared length.
-    fn len2(self) -> f64;
     /// The distance to `o`.
+    #[cfg(test)]
     fn dist(self, o: Self) -> f64;
     /// The unit vector, `None` when not longer than [`DIRECTION_TOL`] or not finite.
     fn normalized(self) -> Option<Self>;
     /// Turned a quarter turn counter-clockwise.
     fn perp(self) -> Self;
-    /// Its angle from x, in radians.
-    fn angle(self) -> f64;
     /// The point a fraction `t` of the way to `o`.
+    #[cfg(test)]
     fn lerp(self, o: Self, t: f64) -> Self;
     /// Each coordinate divided by `d`.
     fn over(self, d: f64) -> Self;
@@ -45,15 +41,10 @@ pub(crate) trait Planar: Sized {
 }
 
 impl Planar for Vec2 {
-    fn cross(self, o: Vec2) -> f64 {
-        self.x * o.y - self.y * o.x
-    }
     fn len(self) -> f64 {
         det::hypot(self.x, self.y)
     }
-    fn len2(self) -> f64 {
-        self.dot(self)
-    }
+    #[cfg(test)]
     fn dist(self, o: Vec2) -> f64 {
         (self - o).len()
     }
@@ -64,9 +55,7 @@ impl Planar for Vec2 {
     fn perp(self) -> Vec2 {
         Vec2::new(-self.y, self.x)
     }
-    fn angle(self) -> f64 {
-        det::atan2(self.y, self.x)
-    }
+    #[cfg(test)]
     fn lerp(self, o: Vec2, t: f64) -> Vec2 {
         self + (o - self) * t
     }
@@ -100,71 +89,12 @@ impl Box2 {
         max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
     };
 
-    /// Whether it holds nothing.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        !(self.min.x <= self.max.x && self.min.y <= self.max.y)
-    }
-
     /// Grown to hold `p`; a point that is not finite is left out.
     pub fn add(&mut self, p: Vec2) {
         if p.is_finite() {
             self.min = Vec2::new(self.min.x.min(p.x), self.min.y.min(p.y));
             self.max = Vec2::new(self.max.x.max(p.x), self.max.y.max(p.y));
         }
-    }
-
-    /// The box that holds both.
-    #[must_use]
-    pub fn union(&self, o: &Box2) -> Box2 {
-        if self.is_empty() {
-            return *o;
-        }
-        if o.is_empty() {
-            return *self;
-        }
-        Box2 {
-            min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)),
-            max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)),
-        }
-    }
-
-    /// Its sides, nothing for an empty box.
-    #[must_use]
-    pub fn size(&self) -> Vec2 {
-        if self.is_empty() {
-            Vec2::ZERO
-        } else {
-            self.max - self.min
-        }
-    }
-
-    /// The length of its diagonal.
-    #[must_use]
-    pub fn diagonal(&self) -> f64 {
-        self.size().len()
-    }
-
-    /// Grown by `by` every way; an empty box stays empty.
-    #[must_use]
-    pub fn inflated(&self, by: f64) -> Box2 {
-        if self.is_empty() {
-            return *self;
-        }
-        let d = Vec2::new(by, by);
-        Box2 {
-            min: self.min - d,
-            max: self.max + d,
-        }
-    }
-
-    /// Whether the two boxes share a point.
-    #[must_use]
-    pub fn meets(&self, o: &Box2) -> bool {
-        self.min.x <= o.max.x
-            && o.min.x <= self.max.x
-            && self.min.y <= o.max.y
-            && o.min.y <= self.max.y
     }
 }
 
