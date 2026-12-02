@@ -568,6 +568,9 @@ pub enum Growth {
     /// Faces the pick leaves standing with at most one other face to meet: the last side of a
     /// wall whose top, ends and other side are picked.
     Stranded,
+    /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
+    /// short of a side or its top.
+    Lump,
 }
 
 /// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
@@ -597,10 +600,11 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let enclosed = || vec![enclosed_faces(&rec, &del)];
     let emptied = || emptied_rounds(body, &rec, &del);
     let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(&rec, &del)] } else { Vec::new() };
+    let lump = || fallen_lump(body, &rec, &del).into_iter().collect();
     // The faces an open-gap refusal names are tried before the corner solve's guess: the
     // refusal has already healed with them.
-    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 3] =
-        [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied)];
+    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 4] =
+        [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied), (Growth::Lump, &lump)];
     for (growth, sets) in rules {
         for added in sets() {
             if added.is_empty() {
@@ -676,6 +680,87 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
         "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
         points.join(", ")
     )))
+}
+
+/// The rest of the boss or pocket the picks are on, where what is left of it cannot stand: its
+/// faces reached from the picks across edges, never across a footprint (an edge of an inner loop
+/// of the face across), bounded by whole inner loops of faces outside it (its bases), and no
+/// longer closing round with them ([`solidcore_ops::lump::stands`]). It stays well inside the
+/// body: at most half its size across, leaving it at least 4 faces. `None` where any of that fails.
+fn fallen_lump(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Option<Vec<usize>> {
+    use solidcore_ops::lump::Bound;
+
+    let n = rec.faces.len();
+    let edge_loops = |f: usize| -> Vec<(usize, Vec<u32>)> {
+        rec.faces[f]
+            .loops
+            .iter()
+            .enumerate()
+            .filter_map(|(k, l)| match l {
+                Loop::Edges { edges } => Some((k, edges.iter().map(|u| u.edge).collect())),
+                Loop::Vertex { .. } => None,
+            })
+            .collect()
+    };
+    let mut owners: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    for f in 0..n {
+        for (k, edges) in edge_loops(f) {
+            for e in edges {
+                owners.entry(e).or_default().push((f, k));
+            }
+        }
+    }
+    let mut lump: BTreeSet<usize> = del.clone();
+    let mut bases: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut todo: Vec<usize> = del.iter().copied().collect();
+    while let Some(f) = todo.pop() {
+        for e in crate::offset::face_edges(rec, f) {
+            for &(g, k) in owners.get(&e).into_iter().flatten() {
+                if g == f || lump.contains(&g) {
+                    continue;
+                }
+                if k > 0 {
+                    bases.insert((g, k));
+                } else if lump.insert(g) {
+                    if lump.len() + 4 > n {
+                        return None;
+                    }
+                    todo.push(g);
+                }
+            }
+        }
+    }
+    let foot_free = bases.iter().all(|(g, k)| {
+        !lump.contains(g)
+            && edge_loops(*g)
+                .iter()
+                .filter(|(j, _)| j == k)
+                .flat_map(|(_, es)| es)
+                .all(|e| owners.get(e).is_some_and(|os| os.iter().any(|(h, _)| lump.contains(h))))
+    });
+    if bases.is_empty() || !foot_free || lump.len() == del.len() {
+        return None;
+    }
+    // By the edges' curves, not their ends: a circle edge has one vertex.
+    let mut span = Aabb3::EMPTY;
+    for e in lump.iter().flat_map(|&f| crate::offset::face_edges(rec, f)).filter_map(|e| rec.edges.get(e as usize)) {
+        crate::body::curve_hull(e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, &mut span);
+    }
+    if span.diagonal() > 0.5 * body.size() {
+        return None;
+    }
+    let bound = |f: usize, base: bool| match surf_of(rec, f) {
+        Some(Surf::Plane { n, .. }) if base => Bound::Base { n: arr(n) },
+        Some(Surf::Plane { n, .. }) => Bound::Plane { n: arr(n) },
+        Some(Surf::Cylinder { a, .. }) if !base => Bound::Axis { a: arr(a) },
+        _ => Bound::Closed,
+    };
+    let bounds: Vec<Bound> =
+        lump.iter().filter(|f| !del.contains(f)).map(|&f| bound(f, false)).chain(bases.iter().map(|&(g, _)| bound(g, true))).collect();
+    if solidcore_ops::lump::stands(&bounds, 1e-6) {
+        return None;
+    }
+    Some(lump.difference(del).copied().collect())
 }
 
 /// The faces `del` leaves bordering it with at most one other face to meet.
@@ -3483,6 +3568,110 @@ mod tests {
                 (Err(plain), Err(e)) => assert_eq!(e.to_string(), plain.to_string(), "{at:?}"),
                 (Ok(_), Err(e)) => panic!("{at:?}: {e}"),
             }
+        }
+    }
+
+    /// What is left of a boss or pocket that no longer closes round goes whole: a box boss short
+    /// of a side or its top, a ramp short of a side, a truncated pyramid short of a side, a pin
+    /// short of its top, a pocket short of a wall or its floor. Each gives the plate back; the
+    /// plain pick stays refused.
+    #[test]
+    fn a_boss_or_pocket_that_cannot_stand_goes_whole() {
+        use super::{Growth, delete_faces_grown};
+
+        let plate = || box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let join = |b: &crate::Body| boolean(&plate(), b, BoolOp::Union).unwrap().unwrap();
+        let boss = join(&box_solid(Vec3::new(20.0, 10.0, 10.0), Vec3::new(40.0, 30.0, 20.0)).unwrap());
+        let ramp = join(
+            &convex_polyhedron(&[
+                half(-Vec3::Z, -9.0),
+                half(Vec3::X, 40.0),
+                half(-Vec3::Y, -10.0),
+                half(Vec3::Y, 30.0),
+                half(Vec3::new(-1.0, 0.0, 2.0), 0.0),
+            ])
+            .unwrap(),
+        );
+        let frustum = join(
+            &convex_polyhedron(&[
+                half(-Vec3::Z, -9.0),
+                half(Vec3::Z, 15.0),
+                half(Vec3::new(-1.0, 0.0, 1.0), -10.0),
+                half(Vec3::new(1.0, 0.0, 1.0), 50.0),
+                half(Vec3::new(0.0, -1.0, 1.0), 0.0),
+                half(Vec3::new(0.0, 1.0, 1.0), 40.0),
+            ])
+            .unwrap(),
+        );
+        let pin = join(&cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 5.0, 10.0).unwrap());
+        let pocket = boolean(&plate(), &box_solid(Vec3::new(20.0, 10.0, 5.0), Vec3::new(40.0, 30.0, 11.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let cases = [
+            ("box boss side", &boss, Vec3::new(20.0, 20.0, 15.0), 4),
+            ("box boss top", &boss, Vec3::new(30.0, 20.0, 20.0), 4),
+            ("ramp side", &ramp, Vec3::new(35.0, 10.0, 12.0), 3),
+            ("truncated pyramid side", &frustum, Vec3::new(22.5, 20.0, 12.5), 4),
+            ("pin top", &pin, Vec3::new(30.0, 20.0, 20.0), 1),
+            ("pocket wall", &pocket, Vec3::new(20.0, 20.0, 7.0), 4),
+            ("pocket floor", &pocket, Vec3::new(30.0, 20.0, 5.0), 4),
+        ];
+        for (name, body, at, added) in cases {
+            let face = body.nearest_face(at).unwrap().1;
+            assert!(delete_faces(body, &[face]).is_err(), "{name}");
+            let grown = delete_faces_grown(body, &[face]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((grown.added.len(), grown.growth), (added, Some(Growth::Lump)), "{name}");
+            assert!((grown.body.volume_at(1e-8).unwrap() - 24000.0).abs() < 1e-6, "{name}");
+            assert_eq!(grown.body.face_count(), 6, "{name}");
+            sound(&grown.body);
+        }
+    }
+
+    /// A lump that still closes round, or is not a lump on a base, keeps the plain refusal word
+    /// for word: a boss flush with the plate's edge (no footprint loop), and a boss or a low wide
+    /// disc over half the body's size. A truncated pyramid's top and a hex boss's side heal plain and grow nothing.
+    #[test]
+    fn a_lump_past_the_bounds_keeps_the_plain_refusal() {
+        use super::delete_faces_grown;
+
+        let plate = || box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let join = |b: &crate::Body| boolean(&plate(), b, BoolOp::Union).unwrap().unwrap();
+        let flush = join(&box_solid(Vec3::new(0.0, 10.0, 10.0), Vec3::new(20.0, 30.0, 20.0)).unwrap());
+        let big = join(&box_solid(Vec3::new(5.0, 5.0, 10.0), Vec3::new(55.0, 35.0, 40.0)).unwrap());
+        let disc = join(&cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 19.0, 5.0).unwrap());
+        for (name, body, at) in [
+            ("flush side", &flush, Vec3::new(20.0, 20.0, 15.0)),
+            ("flush top", &flush, Vec3::new(10.0, 20.0, 20.0)),
+            ("big side", &big, Vec3::new(5.0, 20.0, 25.0)),
+            ("wide disc top", &disc, Vec3::new(30.0, 20.0, 15.0)),
+        ] {
+            let face = body.nearest_face(at).unwrap().1;
+            let plain = delete_faces(body, &[face]).unwrap_err().to_string();
+            let grown = delete_faces_grown(body, &[face]).unwrap_err().to_string();
+            assert_eq!(grown, plain, "{name}");
+        }
+
+        let frustum = join(
+            &convex_polyhedron(&[
+                half(-Vec3::Z, -9.0),
+                half(Vec3::Z, 15.0),
+                half(Vec3::new(-1.0, 0.0, 1.0), -10.0),
+                half(Vec3::new(1.0, 0.0, 1.0), 50.0),
+                half(Vec3::new(0.0, -1.0, 1.0), 0.0),
+                half(Vec3::new(0.0, 1.0, 1.0), 40.0),
+            ])
+            .unwrap(),
+        );
+        let hex: Vec<crate::HalfSpace> = (0..6)
+            .map(|k| f64::from(k) * std::f64::consts::FRAC_PI_3)
+            .map(|t| half(Vec3::new(t.cos(), t.sin(), 0.0), 30.0 * t.cos() + 20.0 * t.sin() + 8.0))
+            .chain([half(-Vec3::Z, -9.0), half(Vec3::Z, 20.0)])
+            .collect();
+        let hex = join(&convex_polyhedron(&hex).unwrap());
+        for (name, body, at) in [("frustum top", &frustum, Vec3::new(30.0, 20.0, 15.0)), ("hex side", &hex, Vec3::new(38.0, 20.0, 15.0))] {
+            let face = body.nearest_face(at).unwrap().1;
+            let plain = delete_faces(body, &[face]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let grown = delete_faces_grown(body, &[face]).unwrap();
+            assert!(grown.added.is_empty(), "{name}");
+            assert_eq!(grown.body.face_count(), plain.face_count(), "{name}");
         }
     }
 }

@@ -5,7 +5,9 @@
     "diagnostic.delete_face_grew_emptied": "Delete Face: also removed {count} faces (the faces the heal shrank to nothing)",
     "diagnostic.delete_face_grew_emptied_one": "Delete Face: also removed 1 face (the face the heal shrank to nothing)",
     "diagnostic.delete_face_grew_stranded": "Delete Face: also removed {count} faces (the faces left with nothing to close against)",
-    "diagnostic.delete_face_grew_stranded_one": "Delete Face: also removed 1 face (the face left with nothing to close against)"
+    "diagnostic.delete_face_grew_stranded_one": "Delete Face: also removed 1 face (the face left with nothing to close against)",
+    "diagnostic.delete_face_grew_lump": "Delete Face: also removed {count} faces (the rest of this boss or pocket)",
+    "diagnostic.delete_face_grew_lump_one": "Delete Face: also removed 1 face (the rest of this boss or pocket)"
   },
   "de": {
     "diagnostic.delete_face_grew_enclosed": "Fläche löschen: {count} weitere Flächen entfernt (die von der Auswahl eingeschlossenen Flächen)",
@@ -13,7 +15,9 @@
     "diagnostic.delete_face_grew_emptied": "Fläche löschen: {count} weitere Flächen entfernt (die Flächen, die die Heilung auf nichts schrumpfen ließ)",
     "diagnostic.delete_face_grew_emptied_one": "Fläche löschen: 1 weitere Fläche entfernt (die Fläche, die die Heilung auf nichts schrumpfen ließ)",
     "diagnostic.delete_face_grew_stranded": "Fläche löschen: {count} weitere Flächen entfernt (die Flächen, die nichts mehr zum Schließen hatten)",
-    "diagnostic.delete_face_grew_stranded_one": "Fläche löschen: 1 weitere Fläche entfernt (die Fläche, die nichts mehr zum Schließen hatte)"
+    "diagnostic.delete_face_grew_stranded_one": "Fläche löschen: 1 weitere Fläche entfernt (die Fläche, die nichts mehr zum Schließen hatte)",
+    "diagnostic.delete_face_grew_lump": "Fläche löschen: {count} weitere Flächen entfernt (der Rest dieses Vorsprungs oder dieser Tasche)",
+    "diagnostic.delete_face_grew_lump_one": "Fläche löschen: 1 weitere Fläche entfernt (der Rest dieses Vorsprungs oder dieser Tasche)"
   },
   "ar": {
     "diagnostic.delete_face_grew_enclosed": "حذف وجه: أُزيلت أيضًا {count} وجوه (الوجوه التي يحيط بها الاختيار)",
@@ -21,7 +25,9 @@
     "diagnostic.delete_face_grew_emptied": "حذف وجه: أُزيلت أيضًا {count} وجوه (الوجوه التي قلّصها الإصلاح إلى لا شيء)",
     "diagnostic.delete_face_grew_emptied_one": "حذف وجه: أُزيل أيضًا وجه واحد (الوجه الذي قلّصه الإصلاح إلى لا شيء)",
     "diagnostic.delete_face_grew_stranded": "حذف وجه: أُزيلت أيضًا {count} وجوه (الوجوه التي لم يبقَ ما تُغلق عليه)",
-    "diagnostic.delete_face_grew_stranded_one": "حذف وجه: أُزيل أيضًا وجه واحد (الوجه الذي لم يبقَ ما يُغلق عليه)"
+    "diagnostic.delete_face_grew_stranded_one": "حذف وجه: أُزيل أيضًا وجه واحد (الوجه الذي لم يبقَ ما يُغلق عليه)",
+    "diagnostic.delete_face_grew_lump": "حذف وجه: أُزيلت أيضًا {count} وجوه (بقية هذا البروز أو هذا الجيب)",
+    "diagnostic.delete_face_grew_lump_one": "حذف وجه: أُزيل أيضًا وجه واحد (بقية هذا البروز أو هذا الجيب)"
   },
   "he": {
     "diagnostic.delete_face_grew_enclosed": "מחיקת פאה: הוסרו גם {count} פאות (הפאות שהבחירה סוגרת עליהן)",
@@ -29,7 +35,9 @@
     "diagnostic.delete_face_grew_emptied": "מחיקת פאה: הוסרו גם {count} פאות (הפאות שהריפוי כיווץ לכלום)",
     "diagnostic.delete_face_grew_emptied_one": "מחיקת פאה: הוסרה גם פאה אחת (הפאה שהריפוי כיווץ לכלום)",
     "diagnostic.delete_face_grew_stranded": "מחיקת פאה: הוסרו גם {count} פאות (הפאות שלא נותר מול מה להיסגר)",
-    "diagnostic.delete_face_grew_stranded_one": "מחיקת פאה: הוסרה גם פאה אחת (הפאה שלא נותר מול מה להיסגר)"
+    "diagnostic.delete_face_grew_stranded_one": "מחיקת פאה: הוסרה גם פאה אחת (הפאה שלא נותר מול מה להיסגר)",
+    "diagnostic.delete_face_grew_lump": "מחיקת פאה: הוסרו גם {count} פאות (שאר הבליטה או הכיס)",
+    "diagnostic.delete_face_grew_lump_one": "מחיקת פאה: הוסרה גם פאה אחת (שאר הבליטה או הכיס)"
   },
   "ja": {
     "diagnostic.delete_face_grew_enclosed": "面を削除: さらに {count} 個の面を削除しました (選択に囲まれた面)",
@@ -37,7 +45,9 @@
     "diagnostic.delete_face_grew_emptied": "面を削除: さらに {count} 個の面を削除しました (修復で消えた面)",
     "diagnostic.delete_face_grew_emptied_one": "面を削除: さらに 1 個の面を削除しました (修復で消えた面)",
     "diagnostic.delete_face_grew_stranded": "面を削除: さらに {count} 個の面を削除しました (閉じる相手のない面)",
-    "diagnostic.delete_face_grew_stranded_one": "面を削除: さらに 1 個の面を削除しました (閉じる相手のない面)"
+    "diagnostic.delete_face_grew_stranded_one": "面を削除: さらに 1 個の面を削除しました (閉じる相手のない面)",
+    "diagnostic.delete_face_grew_lump": "面を削除: さらに {count} 個の面を削除しました (このボスまたはポケットの残り)",
+    "diagnostic.delete_face_grew_lump_one": "面を削除: さらに 1 個の面を削除しました (このボスまたはポケットの残り)"
   },
   "vi": {
     "diagnostic.delete_face_grew_enclosed": "Xóa mặt: đã xóa thêm {count} mặt (các mặt bị vùng chọn bao quanh)",
@@ -45,7 +55,9 @@
     "diagnostic.delete_face_grew_emptied": "Xóa mặt: đã xóa thêm {count} mặt (các mặt bị thu nhỏ về không khi vá)",
     "diagnostic.delete_face_grew_emptied_one": "Xóa mặt: đã xóa thêm 1 mặt (mặt bị thu nhỏ về không khi vá)",
     "diagnostic.delete_face_grew_stranded": "Xóa mặt: đã xóa thêm {count} mặt (các mặt không còn gì để khép lại)",
-    "diagnostic.delete_face_grew_stranded_one": "Xóa mặt: đã xóa thêm 1 mặt (mặt không còn gì để khép lại)"
+    "diagnostic.delete_face_grew_stranded_one": "Xóa mặt: đã xóa thêm 1 mặt (mặt không còn gì để khép lại)",
+    "diagnostic.delete_face_grew_lump": "Xóa mặt: đã xóa thêm {count} mặt (phần còn lại của phần lồi hoặc hốc này)",
+    "diagnostic.delete_face_grew_lump_one": "Xóa mặt: đã xóa thêm 1 mặt (phần còn lại của phần lồi hoặc hốc này)"
   },
   "zh": {
     "diagnostic.delete_face_grew_enclosed": "删除面：另外删除了 {count} 个面（被所选面围住的面）",
@@ -53,7 +65,9 @@
     "diagnostic.delete_face_grew_emptied": "删除面：另外删除了 {count} 个面（修复时缩为零的面）",
     "diagnostic.delete_face_grew_emptied_one": "删除面：另外删除了 1 个面（修复时缩为零的面）",
     "diagnostic.delete_face_grew_stranded": "删除面：另外删除了 {count} 个面（无处闭合的面）",
-    "diagnostic.delete_face_grew_stranded_one": "删除面：另外删除了 1 个面（无处闭合的面）"
+    "diagnostic.delete_face_grew_stranded_one": "删除面：另外删除了 1 个面（无处闭合的面）",
+    "diagnostic.delete_face_grew_lump": "删除面：另外删除了 {count} 个面（此凸台或凹槽的其余部分）",
+    "diagnostic.delete_face_grew_lump_one": "删除面：另外删除了 1 个面（此凸台或凹槽的其余部分）"
   },
   "ko": {
     "diagnostic.delete_face_grew_enclosed": "면 삭제: 면 {count}개를 추가로 삭제함 (선택에 둘러싸인 면)",
@@ -61,6 +75,8 @@
     "diagnostic.delete_face_grew_emptied": "면 삭제: 면 {count}개를 추가로 삭제함 (복구 중 사라진 면)",
     "diagnostic.delete_face_grew_emptied_one": "면 삭제: 면 1개를 추가로 삭제함 (복구 중 사라진 면)",
     "diagnostic.delete_face_grew_stranded": "면 삭제: 면 {count}개를 추가로 삭제함 (닫을 곳이 없는 면)",
-    "diagnostic.delete_face_grew_stranded_one": "면 삭제: 면 1개를 추가로 삭제함 (닫을 곳이 없는 면)"
+    "diagnostic.delete_face_grew_stranded_one": "면 삭제: 면 1개를 추가로 삭제함 (닫을 곳이 없는 면)",
+    "diagnostic.delete_face_grew_lump": "면 삭제: 면 {count}개를 추가로 삭제함 (이 보스나 포켓의 나머지)",
+    "diagnostic.delete_face_grew_lump_one": "면 삭제: 면 1개를 추가로 삭제함 (이 보스나 포켓의 나머지)"
   }
 }

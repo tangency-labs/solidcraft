@@ -1561,6 +1561,7 @@ impl GrownFaces {
         let why = match (self.growth, n) {
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
+            (kernel::Growth::Lump, _) => "the rest of this boss or pocket",
             (kernel::Growth::Stranded, 1) => "the face left with nothing to close against",
             (kernel::Growth::Stranded, _) => "the faces left with nothing to close against",
             (kernel::Growth::Emptied, 1) => "the face the heal shrank to nothing",
