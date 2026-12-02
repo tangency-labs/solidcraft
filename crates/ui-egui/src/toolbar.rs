@@ -7622,8 +7622,8 @@ mod fill_width_tests {
             let rect = Rect::from_min_size(pos2(0.0, 42.0), vec2(900.0, 650.0));
             let expected = crate::shell::panel_bounds(&h.app, rect);
             for fraction in [0.0, 0.2, 1.0, 0.0] {
-                let _ =
-                    h.ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_max(egui::Pos2::ZERO, rect.max)), ..Default::default() }, |ui| {
+                h.ctx
+                    .run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_max(egui::Pos2::ZERO, rect.max)), ..Default::default() }, |ui| {
                         pop_out_ribbon(&mut h.app, ui, rect, fraction, false, None);
                         assert_eq!(crate::shell::panel_bounds(&h.app, rect), expected);
                         assert_eq!(h.app.shell.ribbon_overlay.is_some(), fraction > 0.0);
@@ -7637,7 +7637,8 @@ mod fill_width_tests {
                                 assert_eq!(overlay.right(), rect.right() - gap);
                             }
                         }
-                    });
+                    })
+                    .drop_without_applying_deltas();
             }
         }
     }
