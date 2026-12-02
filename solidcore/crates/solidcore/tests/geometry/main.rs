@@ -255,7 +255,11 @@ fn endpoint_incidence_preserves_tolerance_and_distinct_edge_degree() {
     // Negative and positive cells meet across zero. Coincidence is inclusive,
     // but not transitive: the third edge is near the second, not the query.
     let index = EndpointIncidence2::new(
-        [edge(7, p(-0.5, 0.)), edge(8, p(0.5, 0.)), edge(9, p(1.5, 0.))],
+        [
+            edge(7, p(-0.5, 0.)),
+            edge(8, p(0.5, 0.)),
+            edge(9, p(1.5, 0.)),
+        ],
         1.,
     );
     assert_eq!(index.degree_two(p(-0.5, 0.)), Some([7, 8]));
@@ -266,16 +270,18 @@ fn endpoint_incidence_preserves_tolerance_and_distinct_edge_degree() {
     // Sharing a cell does not imply coincidence: its diagonal is longer than
     // the tolerance. Closed edges still count once at the query.
     let index = EndpointIncidence2::new(
-        [edge(1, p(0., 0.)), edge(2, p(0.5, 0.)), edge(3, p(0.9, 0.9))],
+        [
+            edge(1, p(0., 0.)),
+            edge(2, p(0.5, 0.)),
+            edge(3, p(0.9, 0.9)),
+        ],
         1.,
     );
     assert_eq!(index.degree_two(p(0., 0.)), Some([1, 2]));
 
     // Keep hypot semantics: squared distance would underflow to zero here.
-    let index = EndpointIncidence2::new(
-        [edge(1, p(0., 0.)), edge(2, p(0.8e-200, 0.8e-200))],
-        1e-200,
-    );
+    let index =
+        EndpointIncidence2::new([edge(1, p(0., 0.)), edge(2, p(0.8e-200, 0.8e-200))], 1e-200);
     assert_eq!(index.degree_two(p(0., 0.)), None);
 }
 
@@ -298,7 +304,10 @@ fn endpoint_incidence_matches_pairwise_distance_queries() {
                 let point = Vec2::new(point.x + offset, point.y);
                 let expected: Vec<_> = edges
                     .iter()
-                    .filter(|(_, ends)| ends.iter().any(|p| (p.x - point.x).hypot(p.y - point.y) <= 1.))
+                    .filter(|(_, ends)| {
+                        ends.iter()
+                            .any(|p| (p.x - point.x).hypot(p.y - point.y) <= 1.)
+                    })
                     .map(|(id, _)| *id)
                     .collect();
                 let actual = index.degree_two(point).map(|mut ids| {

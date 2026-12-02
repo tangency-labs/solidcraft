@@ -11,7 +11,9 @@ impl EndpointIncidence2 {
     /// Index labelled endpoint pairs with a positive finite distance tolerance.
     pub fn new(edges: impl IntoIterator<Item = (usize, [Vec2; 2])>, tolerance: f64) -> Self {
         Self(KernelIndex::new(
-            edges.into_iter().map(|(edge, points)| (edge, points.map(vec2))),
+            edges
+                .into_iter()
+                .map(|(edge, points)| (edge, points.map(vec2))),
             tolerance,
         ))
     }
