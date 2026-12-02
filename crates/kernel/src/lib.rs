@@ -137,6 +137,7 @@ pub use par::map_on_threads;
 pub use par::map_with_local_pools;
 #[cfg(test)]
 mod display_plan_tests;
+mod foot_blend;
 #[cfg(test)]
 mod pinch_tests;
 mod placement;
@@ -191,6 +192,7 @@ mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
 pub mod tab_slot;
+pub use foot_blend::foot_blend_body;
 mod tangent_edge;
 mod text;
 #[cfg(test)]
@@ -473,7 +475,7 @@ pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
-pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history};
+pub use prism::{BoundaryLoop, InputBoundary, RegionWithHistory, planar_regions_boolean, planar_regions_boolean_with_history, region_place};
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
