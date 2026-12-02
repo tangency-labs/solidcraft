@@ -79,10 +79,10 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, face_section, loft, loft_centerline, loft_curves,
-    loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain,
-    path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, skin_sections, sphere, sweep,
-    sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
+    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
+    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, skin_sections, sphere,
+    sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -861,6 +861,49 @@ mod imp {
     /// The unit normal of a profile's plane.
     fn profile_normal(plane: &Plane) -> Result<Vec3> {
         plane.x.cross(plane.y).normalized().ok_or_else(|| KernelError::Invalid("profile plane".into()))
+    }
+
+    /// The construction sources [`extrude`] gives its own faces, for another kernel's straight
+    /// extrusion of `pieces` (as [`crate::build::extrusion_plans`] plans it) from `from` by
+    /// `distance`, read from the history that kernel gives, renumbered (each wall's profile
+    /// segments, each cap's end) instead of from the faces' geometry: a face whose history is
+    /// none of those has none.
+    pub(crate) fn extrusion_sources(
+        history: &crate::history::History,
+        plane: &Plane,
+        pieces: &[Piece],
+        region: &Region2,
+        from: f64,
+        distance: f64,
+    ) -> Result<Vec<Option<crate::FaceSource>>> {
+        use crate::history::FaceOrigin;
+        let base = plane.offset(from);
+        let pieces = &broken_at_seams(&base, pieces)?;
+        let top = plane.offset(from + distance);
+        let roles: Vec<Role> = history
+            .faces
+            .iter()
+            .map(|f| match f.origins[..] {
+                [FaceOrigin::Cap { end: false }] => Role::Start,
+                [FaceOrigin::Cap { end: true }] => Role::End,
+                ref origins => {
+                    let segments: BTreeSet<usize> =
+                        origins.iter().map_while(|o| if let FaceOrigin::Profile { segment } = o { Some(*segment) } else { None }).collect();
+                    if segments.is_empty() || segments.len() != origins.len() {
+                        return Role::Unknown;
+                    }
+                    // The pieces swept from those segments, and from no other.
+                    let set: BTreeSet<usize> = pieces
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, x)| !x.numbers.is_empty() && x.numbers.iter().all(|n| segments.contains(n)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if set.is_empty() { Role::Unknown } else { Role::Wall(set) }
+                }
+            })
+            .collect();
+        Ok(extrude_sources(&roles, pieces, Some(region), plane, &base, &top))
     }
 
     /// `body`, another kernel's extrusion of [`extrusion_curves`] by `distance`, with the roles,

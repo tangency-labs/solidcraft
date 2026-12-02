@@ -2563,7 +2563,7 @@ pub struct LoftEndAt {
 
 /// What a loft with no end condition does at a point of an end section: what
 /// [`loft_leaving`]'s angle and strength act on there (the kernel's
-/// `sweep::skin_ends::EndFrame`).
+/// `sweep::loft_end_frames::EndFrame`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoftEndFrame {
     /// The point, on the loft.
@@ -2584,7 +2584,7 @@ pub struct LoftEndFrame {
 }
 
 impl LoftEndFrame {
-    fn of(f: solidcore::sweep::skin_ends::EndFrame) -> Self {
+    fn of(f: solidcore::sweep::loft_end_frames::EndFrame) -> Self {
         let a = |v: Vec3| [v.x, v.y, v.z];
         Self {
             foot: a(f.foot),
@@ -2660,7 +2660,7 @@ fn end_frames(
     at: [LoftEndAt; 2],
     unit: bool,
 ) -> Result<[LoftEndFrame; 2]> {
-    use solidcore::sweep::skin_ends::{loft_end_frames as frames, EndAt};
+    use solidcore::sweep::loft_end_frames::{loft_end_frames as frames, EndAt};
     run(name, |k| -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
         let mut made = parsed!(parse(k, all));
         if unit {
