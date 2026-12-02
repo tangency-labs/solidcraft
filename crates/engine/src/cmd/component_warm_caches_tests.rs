@@ -379,3 +379,52 @@ fn three_level_synthetic_assembly_inspect_partial_and_warm() {
     run(&mut reopened, "doc.open", json!({"path": &top}));
     assert_eq!(reopened.model.last_recomputed, 0);
 }
+
+#[test]
+fn warms_multi_wave_diamond_hierarchy_in_parallel_waves() {
+    let dir = temp_dir("multi-wave-diamond");
+    let leaf_paths: Vec<PathBuf> = (0..4).map(|i| dir.path().join(format!("leaf_{i}.sc"))).collect();
+    for (i, p) in leaf_paths.iter().enumerate() {
+        save_box_part(p, 10.0 + f64::from(i as u32) * 3.0, false);
+        strip_all_caches(p);
+    }
+
+    let sub_a = dir.path().join("sub_a.sc");
+    let sub_b = dir.path().join("sub_b.sc");
+    let top = dir.path().join("top.sc");
+
+    let mut sub_a_s = Session::default();
+    run(&mut sub_a_s, "component.insert_design", json!({"path": &leaf_paths[0], "name": "Leaf0"}));
+    run(&mut sub_a_s, "component.insert_design", json!({"path": &leaf_paths[1], "name": "Leaf1", "translate": [20, 0, 0]}));
+    run(&mut sub_a_s, "component.insert_design", json!({"path": &leaf_paths[2], "name": "Leaf2", "translate": [40, 0, 0]}));
+    run(&mut sub_a_s, "file.save", json!({"path": &sub_a, "cache": false}));
+    strip_all_caches(&sub_a);
+
+    // SubB shares Leaf2 in a diamond and adds Leaf3.
+    let mut sub_b_s = Session::default();
+    run(&mut sub_b_s, "component.insert_design", json!({"path": &leaf_paths[2], "name": "Leaf2Shared"}));
+    run(&mut sub_b_s, "component.insert_design", json!({"path": &leaf_paths[3], "name": "Leaf3", "translate": [20, 0, 0]}));
+    run(&mut sub_b_s, "file.save", json!({"path": &sub_b, "cache": false}));
+    strip_all_caches(&sub_b);
+
+    let mut top_s = Session::default();
+    run(&mut top_s, "component.insert_design", json!({"path": &sub_a, "name": "SubA", "structure": true}));
+    run(&mut top_s, "component.insert_design", json!({"path": &sub_b, "name": "SubB", "structure": true, "translate": [0, 50, 0]}));
+    run(&mut top_s, "file.save", json!({"path": &top, "cache": false}));
+    strip_all_caches(&top);
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": &top}));
+    let res = run(&mut opened, "component.warm_caches", json!({}));
+    assert_eq!(res["cached_count"], 7, "4 leaves + 2 subs + active top: {res}");
+    assert_eq!(res["error_count"], 0, "{res}");
+    assert_eq!(res["already_current_count"], 0, "{res}");
+
+    for p in leaf_paths.iter().chain([&sub_a, &sub_b, &top]) {
+        assert_eq!(cache_standing_of(p), Some(CacheStanding::Current), "{}", p.display());
+    }
+
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": &top}));
+    assert_eq!(reopened.model.last_recomputed, 0);
+}

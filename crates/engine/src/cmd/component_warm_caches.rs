@@ -1,8 +1,10 @@
 //! Bottom-up model and display cache warming for linked design hierarchies (`component.warm_caches`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::Value;
 use solidcraft_doc::{DesignLink, Document};
@@ -29,12 +31,14 @@ struct WarmState {
 struct DiscoveredDesign {
     shown: String,
     abs: PathBuf,
+    depth: usize,
 }
 
 struct DiscoveryGraph<'a> {
     active_key: Option<&'a PathBuf>,
     visiting: HashSet<PathBuf>,
     visited: HashSet<PathBuf>,
+    depths: HashMap<PathBuf, usize>,
     failed: HashSet<PathBuf>,
     refused_paths: HashSet<String>,
     edges: usize,
@@ -48,6 +52,7 @@ impl<'a> DiscoveryGraph<'a> {
             active_key,
             visiting: HashSet::new(),
             visited: HashSet::new(),
+            depths: HashMap::new(),
             failed: HashSet::new(),
             refused_paths: HashSet::new(),
             edges: 0,
@@ -106,21 +111,24 @@ fn record_refused_link(raw: &str, err: &EngineError, state: &mut WarmState, grap
     }
 }
 
-fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut WarmState, graph: &mut DiscoveryGraph<'_>) {
+fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut WarmState, graph: &mut DiscoveryGraph<'_>) -> Option<usize> {
     if is_cancelled() {
-        return;
+        return None;
     }
     let key = canonical_key(&abs);
     if graph.active_key == Some(&key) || graph.visiting.contains(&key) {
         state.warnings.push(format!("dependency cycle detected at {shown}; skipping back-edge"));
-        return;
+        return None;
     }
-    if graph.visited.contains(&key) || graph.failed.contains(&key) {
-        return;
+    if graph.visited.contains(&key) {
+        return graph.depths.get(&key).copied();
+    }
+    if graph.failed.contains(&key) {
+        return None;
     }
     if graph.edges >= MAX_LINK_EDGES {
         state.warnings.push(format!("link traversal stopped after {MAX_LINK_EDGES} edges at {shown}"));
-        return;
+        return None;
     }
     graph.edges += 1;
     graph.visiting.insert(key.clone());
@@ -131,16 +139,17 @@ fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut 
             state.warnings.push(format!("link inspection budget exceeded before {shown}"));
             graph.visiting.remove(&key);
             graph.failed.insert(key);
-            return;
+            return None;
         }
         Err(e) => {
             state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
             graph.visiting.remove(&key);
             graph.failed.insert(key);
-            return;
+            return None;
         }
     };
 
+    let mut max_child_depth: Option<usize> = None;
     for raw in links {
         if raw.is_empty() {
             continue;
@@ -154,12 +163,17 @@ fn discover_design(from: Option<&str>, shown: String, abs: PathBuf, state: &mut 
         if !solidcraft_io::is_design_path(&child_shown) {
             continue;
         }
-        discover_design(Some(&shown), child_shown, child_abs, state, graph);
+        if let Some(child_depth) = discover_design(Some(&shown), child_shown, child_abs, state, graph) {
+            max_child_depth = Some(max_child_depth.map_or(child_depth, |d| d.max(child_depth)));
+        }
     }
 
+    let depth = max_child_depth.map_or(0, |d| d + 1);
     graph.visiting.remove(&key);
-    graph.visited.insert(key);
-    graph.post_order.push(DiscoveredDesign { shown, abs });
+    graph.visited.insert(key.clone());
+    graph.depths.insert(key, depth);
+    graph.post_order.push(DiscoveredDesign { shown, abs, depth });
+    Some(depth)
 }
 
 fn prepare_doc_for_cache(mut doc: Document, path: &str) -> Document {
@@ -216,8 +230,23 @@ fn write_updated_caches(
         let denied = e.kind() == std::io::ErrorKind::PermissionDenied || solidcraft_io::safe_write::is_write_denied(&e);
         (denied, if denied { "read-only file".into() } else { e.to_string() })
     })?;
-    forget_file_digests();
     Ok(true)
+}
+
+enum WarmOutcome {
+    Cached(String),
+    AlreadyCurrent(String),
+    Skipped(WarmCacheSkipped),
+    Error(WarmCacheError),
+    Cancelled,
+}
+
+fn outcome_for(path: String, skip: bool, message: String) -> WarmOutcome {
+    if skip {
+        WarmOutcome::Skipped(WarmCacheSkipped { path, reason: message })
+    } else {
+        WarmOutcome::Error(WarmCacheError { path, error: message })
+    }
 }
 
 fn push_outcome(path: String, skip: bool, message: String, state: &mut WarmState) {
@@ -228,80 +257,57 @@ fn push_outcome(path: String, skip: bool, message: String, state: &mut WarmState
     }
 }
 
-fn warm_dependency(entry: DiscoveredDesign, validation: solidcraft_kernel::Validation, generate_preview: bool, state: &mut WarmState) {
-    let shown = entry.shown;
+fn warm_dependency_one(entry: &DiscoveredDesign, validation: solidcraft_kernel::Validation, generate_preview: bool) -> WarmOutcome {
+    if is_cancelled() {
+        return WarmOutcome::Cancelled;
+    }
+    let shown = entry.shown.clone();
     if let Err(e) = solidcraft_io::vfs::check(&shown) {
-        state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
-        return;
+        return WarmOutcome::Error(WarmCacheError { path: shown, error: e.to_string() });
     }
     let bytes = match solidcraft_io::limits::read(&shown, solidcraft_io::limits::Kind::Design) {
         Ok(bytes) => bytes,
-        Err(e) => {
-            state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
-            return;
-        }
+        Err(e) => return WarmOutcome::Error(WarmCacheError { path: shown, error: e.to_string() }),
     };
     if !solidcraft_io::is_design_container(&bytes) {
-        state.skipped.push(WarmCacheSkipped { path: shown, reason: "plain JSON design has no container cache".into() });
-        return;
+        return WarmOutcome::Skipped(WarmCacheSkipped { path: shown, reason: "plain JSON design has no container cache".into() });
     }
     let mut reader = match DesignContainerReader::new(Cursor::new(&bytes[..])) {
         Ok(reader) => reader,
-        Err(e) => {
-            state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
-            return;
-        }
+        Err(e) => return WarmOutcome::Error(WarmCacheError { path: shown, error: e.to_string() }),
     };
     match reader.is_drawing() {
-        Ok(true) => {
-            state.skipped.push(WarmCacheSkipped { path: shown, reason: "drawing files have no design model cache".into() });
-            return;
-        }
+        Ok(true) => return WarmOutcome::Skipped(WarmCacheSkipped { path: shown, reason: "drawing files have no design model cache".into() }),
         Ok(false) => {}
-        Err(e) => {
-            state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
-            return;
-        }
+        Err(e) => return WarmOutcome::Error(WarmCacheError { path: shown, error: e.to_string() }),
     }
     if reader.has_provenance() {
-        state.skipped.push(WarmCacheSkipped { path: shown, reason: "signed container".into() });
-        return;
+        return WarmOutcome::Skipped(WarmCacheSkipped { path: shown, reason: "signed container".into() });
     }
     if reader.cache_standing() == Some(CacheStanding::Current) {
-        state.already_current.push(shown);
-        return;
+        return WarmOutcome::AlreadyCurrent(shown);
     }
     if let Err((skip, msg)) = check_writable_target(&shown, &entry.abs) {
-        push_outcome(shown, skip, msg, state);
-        return;
+        return outcome_for(shown, skip, msg);
     }
     let doc = match reader.read_document() {
         Ok(doc) => doc,
-        Err(e) => {
-            state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
-            return;
-        }
+        Err(e) => return WarmOutcome::Error(WarmCacheError { path: shown, error: e.to_string() }),
     };
     if doc.linked_bodies_left_out && !doc.links.is_empty() {
-        state.skipped.push(WarmCacheSkipped { path: shown, reason: "saved without linked bodies".into() });
-        return;
+        return WarmOutcome::Skipped(WarmCacheSkipped { path: shown, reason: "saved without linked bodies".into() });
     }
     if doc.features.is_empty() {
-        state.skipped.push(WarmCacheSkipped { path: shown, reason: "design has no features to cache".into() });
-        return;
+        return WarmOutcome::Skipped(WarmCacheSkipped { path: shown, reason: "design has no features to cache".into() });
     }
     let saved = match evaluate_saved_model(doc, &shown, validation) {
         Ok(saved) => saved,
-        Err((skip, msg)) => {
-            push_outcome(shown, skip, msg, state);
-            return;
-        }
+        Err((skip, msg)) => return outcome_for(shown, skip, msg),
     };
     if let Err((skip, msg)) = write_updated_caches(&shown, &entry.abs, &bytes, None, &saved, generate_preview) {
-        push_outcome(shown, skip, msg, state);
-        return;
+        return outcome_for(shown, skip, msg);
     }
-    state.cached.push(shown);
+    WarmOutcome::Cached(shown)
 }
 
 fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation, generate_preview: bool, state: &mut WarmState) {
@@ -413,6 +419,7 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
         push_outcome(shown, skip, msg, state);
         return;
     }
+    forget_file_digests();
     s.disk = solidcraft_io::design_lock::stamp(&active_raw);
     state.cached.push(shown);
 }
@@ -483,6 +490,19 @@ pub fn inspect_linked_caches(s: &Session) -> LinkedCacheSummary {
     inspect_linked_caches_from_links(s.path.as_deref(), &s.doc.links)
 }
 
+fn wave_workers(depth: usize, wave_len: usize) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (depth, wave_len);
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cap = if depth == 0 { std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6)) } else { 2 };
+        cap.min(wave_len).max(1)
+    }
+}
+
 /// Recursively discover linked `.sc` dependencies bottom-up and populate missing or stale
 /// model/preview caches without altering authoritative document content or session dirty state.
 pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
@@ -494,19 +514,78 @@ pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
     let mut state = WarmState::default();
     let discovered = collect_discovered_designs(s.path.as_deref(), &s.doc.links, &mut state);
     let total_deps = discovered.len();
+    let max_depth = discovered.iter().map(|entry| entry.depth).max().unwrap_or(0);
+    let mut waves: Vec<Vec<DiscoveredDesign>> = (0..=max_depth).map(|_| Vec::new()).collect();
+    for entry in discovered {
+        waves[entry.depth].push(entry);
+    }
 
-    for (idx, entry) in discovered.into_iter().enumerate() {
+    let progress = solidcraft_doc::progress::current();
+    let watch = solidcraft_kernel::watch::current();
+    let allowed_hosts = solidcraft_io::vfs::current_allowed_hosts();
+    let scope = solidcraft_io::vfs::current_scope();
+    let done = AtomicUsize::new(0);
+    let cancelled_any = AtomicBool::new(false);
+
+    for (depth, wave) in waves.into_iter().enumerate() {
+        if wave.is_empty() {
+            continue;
+        }
         if is_cancelled() {
-            state.warnings.push("cache warming cancelled".into());
+            cancelled_any.store(true, Ordering::Relaxed);
             break;
         }
-        let item_name = entry.abs.file_name().map_or_else(|| entry.shown.clone(), |n| n.to_string_lossy().into_owned());
-        solidcraft_doc::progress::item(Some((&item_name, idx, total_deps)));
-        warm_dependency(entry, validation, generate_preview, &mut state);
+        let workers = wave_workers(depth, wave.len());
+        let outcomes = solidcraft_kernel::map_on_threads(&wave, workers, |entry| -> WarmOutcome {
+            let run = || {
+                if is_cancelled() {
+                    cancelled_any.store(true, Ordering::Relaxed);
+                    return WarmOutcome::Cancelled;
+                }
+                let item_name = entry.abs.file_name().map_or_else(|| entry.shown.clone(), |n| n.to_string_lossy().into_owned());
+                let idx = done.fetch_add(1, Ordering::Relaxed).min(total_deps.saturating_sub(1));
+                solidcraft_doc::progress::item(Some((&item_name, idx, total_deps)));
+                let outcome = warm_dependency_one(entry, validation, generate_preview);
+                if matches!(outcome, WarmOutcome::Cancelled) {
+                    cancelled_any.store(true, Ordering::Relaxed);
+                }
+                outcome
+            };
+            solidcraft_io::vfs::scoped(scope.clone(), || {
+                solidcraft_io::vfs::allowing_hosts(&allowed_hosts, || {
+                    solidcraft_doc::progress::watch_nested(progress.clone(), || match watch.as_ref() {
+                        Some(w) => solidcraft_kernel::watch::watching(Arc::clone(w), run),
+                        None => run(),
+                    })
+                })
+            })
+        });
+        let mut wave_cached = false;
+        for outcome in outcomes {
+            match outcome {
+                Some(WarmOutcome::Cached(path)) => {
+                    wave_cached = true;
+                    state.cached.push(path);
+                }
+                Some(WarmOutcome::AlreadyCurrent(path)) => state.already_current.push(path),
+                Some(WarmOutcome::Skipped(skip)) => state.skipped.push(skip),
+                Some(WarmOutcome::Error(err)) => state.errors.push(err),
+                Some(WarmOutcome::Cancelled) | None => cancelled_any.store(true, Ordering::Relaxed),
+            }
+        }
+        if wave_cached {
+            forget_file_digests();
+        }
+        if cancelled_any.load(Ordering::Relaxed) {
+            break;
+        }
     }
     solidcraft_doc::progress::item(None);
+    if cancelled_any.load(Ordering::Relaxed) {
+        state.warnings.push("cache warming cancelled".into());
+    }
 
-    if include_active && !is_cancelled() {
+    if include_active && !cancelled_any.load(Ordering::Relaxed) && !is_cancelled() {
         warm_active_design(s, validation, generate_preview, &mut state);
     }
 
