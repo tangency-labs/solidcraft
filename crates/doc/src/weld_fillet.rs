@@ -225,8 +225,10 @@ fn face_width(size: Size, angle: f64) -> f64 {
 /// - ISO documents: ISO 5817 Table 1, excess convexity of a fillet weld (reference 503 of ISO
 ///   6520-1): level B `1 + 0.1 b`, at most 3 mm; C `1 + 0.15 b`, at most 4 mm; D `1 + 0.25 b`, at
 ///   most 5 mm;
-/// - AWS documents: AWS D1.1 fillet weld convexity, by face width W: up to 5/16 in (8 mm) 1/16 in
-///   (1.6 mm); up to 1 in (25 mm) 1/8 in (3.2 mm); past that 3/16 in (4.8 mm).
+/// - AWS documents: AWS D1.1 fillet weld convexity, by face width W (D1.1:2006 5.24.3, as AWS
+///   Inspection Trends, July 2010, tabulates it): W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm);
+///   W past 5/16 in and under 1 in (25 mm) 1/8 in (3.2 mm); W of 1 in and more 3/16 in (4.8 mm).
+///   So a face exactly 25 mm wide is in the widest band.
 fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static str) {
     match family {
         Family::Iso => {
@@ -358,5 +360,17 @@ mod tests {
         // the web's left side and the base's bottom do not touch
         let apart = weld(&part, vec![FilletPick::Faces([[45.0, 50.0, 30.0], [50.0, 50.0, 0.0]])], legs, flat);
         assert_eq!(fillet_weld(&apart).unwrap_err(), FilletRefusal::FacesApart { joint: 1 });
+    }
+
+    /// AWS D1.1's convexity bands by face width W: 1/16 in up to and at 5/16 in (8 mm), 1/8 in
+    /// past it and under 1 in (25 mm), 3/16 in from 1 in on. A face exactly 25 mm wide is in the
+    /// widest band (W >= 1 in), one just under it in the middle band.
+    #[test]
+    fn the_aws_convexity_bands_change_just_past_8_mm_and_at_25_mm() {
+        let aws = |w: f64| convexity_limit(Family::Aws, Level::C, w).0;
+        for (w, want) in [(8.0, 1.6), (8.001, 3.2), (24.999, 3.2), (25.0, 4.8), (40.0, 4.8)] {
+            let got = aws(w);
+            assert!((got - want).abs() < 1e-12, "W {w}: {got}, want {want}");
+        }
     }
 }

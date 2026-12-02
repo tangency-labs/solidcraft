@@ -58,7 +58,7 @@ use solidcore::blend::fillet_exact::ClassInputs;
 use solidcore::blend::fillet_executive::NoRoomReason;
 use solidcore::blend::fillet_executive::p1::is_radius_supported;
 pub use solidcore::blend::foot_blend::bead_end::BeadEnd;
-use solidcore::blend::foot_blend::bead_end::{OP, bead_pair, dropped, face_holds};
+use solidcore::blend::foot_blend::bead_end::{OP, bead_pair, dropped, face_holds, read_edge_use};
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::curve::curve::p2::CurveKind;
@@ -693,7 +693,6 @@ pub fn bead_body(
     spans: &[BeadSpan],
     ends: [BeadEnd; 2],
 ) -> Result<Brep> {
-    use solidcore::error::blend::{BlendFailure, WeldGap};
     use solidcore::error::{Failure, Site, TargetVertex};
     if edges.is_empty() || sizes.len() != edges.len() {
         return Err(SolidError::invalid_input(OP, "a weld bead takes edges and one size per edge"));
@@ -1057,11 +1056,21 @@ pub fn pair_angle(k: &Kernel, target: &Brep, edge_id: EdgeId, pair: Option<[Face
 /// (none on an outside or tangent edge); a T of sheets (three faces at one edge) gives two, one each side of its stem. Only reads
 /// `target`.
 ///
+/// Every edge use of the edge on a face is read first ([`read_edge_use`]) and a read that fails is this call's error: after that a
+/// pair's invalid input is [`bead_pair`]'s statement that the pair bounds no corner (an outside or a tangent edge, another face in the
+/// corner, a face with no use on the void's side), and only that is "no corner here".
+///
 /// # Errors
 ///
-/// Those of the edge uses and the faces' reads.
+/// Those of the edge uses and of the faces' reads ([`read_edge_use`]: an edge with no curve, a face with no surface, a point that does
+/// not drop onto its face, a zero tangent or normal), and any error of a pair that is not invalid input.
 pub fn inside_corners(k: &Kernel, target: &Brep, edge_id: EdgeId) -> Result<Vec<[FaceId; 2]>> {
     let middle = edge::interval(target, edge_id)?.evaluate(0.5);
+    for eu in edge::edgeuses(target, edge_id, None, None)? {
+        if solidcore::topology::edgeuse::p1::face(target, eu)?.is_some() {
+            read_edge_use(k, target, eu, middle)?;
+        }
+    }
     let order = target.face_list();
     let mut sorted = edge_faces(target, edge_id)?;
     sorted.sort_by_key(|f| order.iter().position(|g| g == f));

@@ -399,10 +399,17 @@ fn a_bead_on_a_turned_tee_is_the_bead_in_place() {
         let run = Run { edge: e, faces: None, size: Size::Legs([LEG, LEG]) };
         let bead = weld_body(&moved, &order, &[run], 0.0, &[], [End::Square; 2]).unwrap_or_else(|err| panic!("{name}: {err:?}"));
         bead.check_solid().unwrap();
-        // the feet at the joint's ends are met to twice the ends' gap (nanometres) off the turned
-        // faces, so the volume is the one in place to the bead's area (about 2000 mm^2) times that:
-        // 1e-5 mm^3 holds a gap up to 2.5 nm
+        // a foot at the joint's end is taken at its face's edge, within twice the end's gap
+        // (nanometres) of the solved foot, so the volume is the one in place to the bead's area
+        // (about 2000 mm^2) times that: 1e-5 mm^3 holds a gap up to 2.5 nm
         let v = bead.volume(1e-12).unwrap();
         assert!((v - triangle * LENGTH).abs() <= 1e-5, "{name}: {v}");
+        // a leg past the base's 45 mm is still refused on the turned part, with a leg that fits:
+        // only a foot past its face's edge by the edge's own rounding is taken at that edge
+        let long = Run { edge: e, faces: None, size: Size::Legs([60.0, 60.0]) };
+        match weld_body(&moved, &order, &[long], 0.0, &[], [End::Square; 2]) {
+            Err(Error::TooLarge { size, .. }) => assert!(size > 0.0 && size < 60.0, "{name}: fits at {size}"),
+            other => panic!("{name}: a leg of 60 gave {:?}", other.map(|_| "a bead")),
+        }
     }
 }

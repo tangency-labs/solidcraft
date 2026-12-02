@@ -166,7 +166,9 @@ pub struct FootStation {
     pub root: Point3,
     /// The leader's unit tangent there, the station plane's normal.
     pub tangent: Vec3,
-    /// The feet on support 1 and support 2.
+    /// The feet on support 1 and support 2: solved to rounding, except a foot taken at the
+    /// edge of its support's domain (`rim_foot`), which is the support's point there, within
+    /// twice `FOOT_ROOT_GAP` (a micrometre) of the foot its equations name.
     pub feet: [Point3; 2],
     /// Each foot's parameters on its support.
     pub uv: [Point2; 2],
@@ -3193,14 +3195,21 @@ struct RimEdge<'a> {
 }
 
 /// The foot at `uv`, where a solve stopped on the edge of the support's domain, where the
-/// foot is past that edge by no more than the root is off the support: a part moved or made
-/// in other coordinates holds its edge on its faces to its rounding, not exactly, so the
-/// root at an end of the edge can lie past the face's end by that much, and its foot with
-/// it. The point at `uv` (held to the domain) is the foot where it meets the foot's
-/// equations to the solve's tolerance plus twice the root's gap (the gap and the solve's own
-/// rounding) and lies on the face's side; a root off the support by more than
-/// [`FOOT_ROOT_GAP`] gets none. Inside the domain the feet stay solved to rounding: this
-/// reads only the edge.
+/// foot lies past that edge by no more than the root lies off the support: a part moved or
+/// made in other coordinates holds its edge on its faces to its rounding, not exactly, so the
+/// root at an end of the edge can lie past the face's end by that much, and its foot with it.
+///
+/// The point returned is the support's point at `uv` held to the domain. It is not judged by
+/// how nearly it meets the foot's equations but by how far it is from the foot they name:
+/// their Newton correction from that point, as a length on the support (`|S_u su + S_v sv|`),
+/// is that distance to first order, the remainder of the order of its square over the leg.
+/// The point is the foot only where the root is off the support by at most
+/// [`FOOT_ROOT_GAP`], that correction is at most twice the root's gap plus the solve's
+/// tolerance (the gap moves the foot by as much; the factor is the margin for the two not
+/// being parallel), and the point lies on the face's side. So a foot taken here is within
+/// `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely on
+/// ([`FootStation::feet`]); a foot further past the edge is no toe, as before. Inside the
+/// domain the feet stay solved to rounding: this reads only the edge.
 ///
 /// # Errors
 ///
@@ -3211,14 +3220,12 @@ fn rim_foot(
     edge: &RimEdge<'_>,
     uv: Point2,
 ) -> Result<Option<(Point3, Point2)>> {
-    let at = |uv: Point2| -> Result<Option<Point3>> {
-        Ok(surface
-            .evaluate(k, uv, 0, 0, EvaluateFlags::default())?
-            .first()
-            .and_then(|r| r.first())
-            .copied())
-    };
-    let Some(on) = at(edge.root_uv)? else {
+    let Some(on) = surface
+        .evaluate(k, edge.root_uv, 0, 0, EvaluateFlags::default())?
+        .first()
+        .and_then(|r| r.first())
+        .copied()
+    else {
         return Ok(None);
     };
     let gap = on.distance(edge.root);
@@ -3227,15 +3234,30 @@ fn rim_foot(
     }
     let (lo, hi) = (edge.domain.min(), edge.domain.max());
     let uv = Point2::new(uv.x.max(lo.x).min(hi.x), uv.y.max(lo.y).min(hi.y));
-    let Some(p) = at(uv)? else {
+    let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
+    let (Some(&p), Some(&du), Some(&dv)) = (
+        d.first().and_then(|r| r.first()),
+        d.get(1).and_then(|r| r.first()),
+        d.first().and_then(|r| r.get(1)),
+    ) else {
         return Ok(None);
     };
+    // the equations and their Newton step at the point, as [`newton`] takes it
     let w = p - edge.root;
-    let reach = edge.tol + 2.0 * gap;
-    let met = w.dot(edge.tangent).abs() <= reach
-        && (w.dot(w) - edge.z * edge.z).abs() <= reach * edge.z
-        && w.dot(edge.b) > 0.0;
-    Ok(met.then_some((p, uv)))
+    let f1 = w.dot(edge.tangent);
+    let f2 = w.dot(w) - edge.z * edge.z;
+    let (a11, a12) = (du.dot(edge.tangent), dv.dot(edge.tangent));
+    let (a21, a22) = (2.0 * w.dot(du), 2.0 * w.dot(dv));
+    let det = a11 * a22 - a12 * a21;
+    if det.abs() <= f64::EPSILON * (a11.abs() + a12.abs()) * (a21.abs() + a22.abs()) {
+        return Ok(None);
+    }
+    let su = (f1 * a22 - f2 * a12) / det;
+    let sv = (a11 * f2 - a21 * f1) / det;
+    // how far the point is from the foot the equations name
+    let off = (du * su + dv * sv).length();
+    let near = off.is_finite() && off <= 2.0 * gap + edge.tol;
+    Ok((near && w.dot(edge.b) > 0.0).then_some((p, uv)))
 }
 
 /// How far from the root [`FootBlend::of_faces`] steps along a side to read whether the face
