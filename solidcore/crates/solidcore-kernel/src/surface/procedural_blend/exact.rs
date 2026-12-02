@@ -31,7 +31,7 @@
 //! round, as a corner ball's rounds are, keeps its definition on its own face), so they
 //! are walked one level.
 
-use crate::blend::fillet_exact::{
+use crate::blend::fillet_exact::class::{
     arc_section_implicit, class_surface, classify_supports, BlendSpine, ClassInputs, QuadricKind,
 };
 use crate::error::{Result, SolidError};
@@ -203,7 +203,7 @@ impl ExactClass {
 #[derive(Debug, Clone)]
 pub struct ExactRound {
     /// The class.
-    pub(crate) class: ExactClass,
+    pub class: ExactClass,
     /// The supports S1, S2 the ball rolls on (the faces the class was read off).
     pub(crate) supports: [Box<Surface>; 2],
     /// The ball's radius (0 for the chord, whose offsets are its inputs').

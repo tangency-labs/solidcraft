@@ -53,11 +53,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::blend::fillet_executive::p3::NoRoomReason;
-use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_overflow::{PLANAR_NORMAL, PLANE_AXIS};
+use crate::blend::ids::FilletErrorType;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
+use crate::error::blend::NoRoomReason;
 use crate::error::blend::{BlendFailure, OverflowDrop, OverflowInput};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
@@ -185,7 +185,7 @@ fn add_curve(
 }
 
 /// `sm_EdgeCurve`: a copy of the edge's curve over the edge's interval.
-pub(crate) fn edge_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Curve> {
+pub fn edge_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Curve> {
     let curve = edge::curve(b, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
     let mut copy = curve.copy(k)?;
     let mut ivl = edge::interval(b, e)?;

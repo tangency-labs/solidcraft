@@ -83,6 +83,10 @@ pub(crate) struct Ask {
     pub tangent_edges: bool,
     /// Each line keeps its placement and its edge or silhouette face.
     pub sources: bool,
+    /// A join whose faces only share a tangent plane (a fillet's boundary, a plane tangent to a
+    /// cylinder) is a tangent edge too, as a drawing view counts them (#24560); otherwise only the
+    /// smooth joins the shaded view leaves out are.
+    pub tangent_joins: bool,
 }
 
 impl Scene {
@@ -273,7 +277,7 @@ fn prepare_limited(
         }
         let Some(item) = items.get(index) else { return Ok(Err(Refused::Invalid("missing export body"))) };
         let mut mesh = mesh_body(item, &tolerance)?;
-        let edges = prepared_edges(&mesh, mesh.triangle_count(), ask);
+        let edges = prepared_edges(&item.body.body, &mesh, mesh.triangle_count(), ask);
         let geometry = if item.first {
             let shared = trim_mesh(&mut mesh, keeps_adjacency.get(index) == Some(&true));
             let geometry = buffer_bytes(&mesh);
@@ -327,10 +331,10 @@ fn prepare_limited(
                 ..Mesh::default()
             };
             item.body.body.flag_mesh_edges(&mut mesh);
-            prepared_edges(&mesh, source.triangle_count(), ask)
+            prepared_edges(&item.body.body, &mesh, source.triangle_count(), ask)
         } else {
             let mesh = mesh_body(item, &tolerance)?;
-            prepared_edges(&mesh, mesh.triangle_count(), ask)
+            prepared_edges(&item.body.body, &mesh, mesh.triangle_count(), ask)
         };
         if let Err(refused) = progress.advance(1) {
             return Ok(Err(refused));
@@ -387,8 +391,8 @@ fn shares_edge_order(source: &ModelBody, follower: &ModelBody) -> bool {
         && follower.body.display_share().is_none()
 }
 
-fn prepared_edges(mesh: &Mesh, triangle_count: usize, ask: Ask) -> Prepared {
-    let (visibility, tangent) = drawn_edges(mesh, ask);
+fn prepared_edges(body: &solidcraft_kernel::Body, mesh: &Mesh, triangle_count: usize, ask: Ask) -> Prepared {
+    let (visibility, tangent) = drawn_edges(body, mesh, ask);
     let joins = drawn_joins(mesh, &visibility);
     Prepared { visibility, tangent, joins, triangle_count }
 }
@@ -435,15 +439,22 @@ pub(crate) fn placed<'a>(s: &Session, world: &'a ModelState, shown: impl Fn(&Mod
     Ok(items)
 }
 
-/// Which of `mesh`'s edges a view draws, by index, and with `ask.sources` which of them are tangent
-/// edges (else none). Every edge a pick can name is drawn when `ask.tangent_edges` asks for them;
-/// otherwise only those the shaded view draws, so a smooth join is a tangent edge, and a fillet's
-/// boundary, tangent but a crease in curvature, is drawn as any other edge.
-pub(crate) fn drawn_edges(mesh: &Mesh, ask: Ask) -> (Vec<bool>, Vec<bool>) {
-    let drawn = |i: usize| if ask.tangent_edges { mesh.edge_pickable(i) } else { mesh.shaded_edge_visible(i) };
+/// Which of `mesh`'s edges (`body`'s) a view draws, by index, and with `ask.sources` which of them
+/// are tangent edges (else none). A tangent edge is a smooth join the shaded view leaves out, and
+/// with `ask.tangent_joins` also one whose faces only share a tangent plane, as a fillet's boundary
+/// ([`solidcraft_kernel::Body::tangent_joins`]); an authored split never is. Every edge a pick can
+/// name is drawn when `ask.tangent_edges` asks for them; otherwise those the shaded view draws
+/// that are not tangent edges.
+pub(crate) fn drawn_edges(body: &solidcraft_kernel::Body, mesh: &Mesh, ask: Ask) -> (Vec<bool>, Vec<bool>) {
+    let joins = if ask.tangent_joins && (ask.sources || !ask.tangent_edges) { body.tangent_joins(mesh) } else { Vec::new() };
+    let joined = |i: usize| joins.get(i) == Some(&true);
+    let drawn = |i: usize| if ask.tangent_edges { mesh.edge_pickable(i) } else { mesh.shaded_edge_visible(i) && !joined(i) };
     let visibility = (0..mesh.edges.len()).map(drawn).collect();
-    let tangent =
-        if ask.sources { (0..mesh.edges.len()).map(|i| mesh.edge_pickable(i) && !mesh.shaded_edge_visible(i)).collect() } else { Vec::new() };
+    let tangent = if ask.sources {
+        (0..mesh.edges.len()).map(|i| mesh.edge_pickable(i) && (!mesh.shaded_edge_visible(i) || joined(i))).collect()
+    } else {
+        Vec::new()
+    };
     (visibility, tangent)
 }
 
@@ -514,7 +525,7 @@ mod tests {
         run(&mut s, "component.activate", serde_json::json!({"component": 0}));
         let world = s.world_state().unwrap();
         let items = placed(&s, &world, |_| true, "test").unwrap();
-        let ask = Ask { tangent_edges: true, sources: true };
+        let ask = Ask { tangent_edges: true, sources: true, tangent_joins: true };
         let calls = AtomicUsize::new(0);
         let counted = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| {
             calls.fetch_add(1, Ordering::Relaxed);

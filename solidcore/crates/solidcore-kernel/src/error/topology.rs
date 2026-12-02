@@ -1973,7 +1973,7 @@ impl core::fmt::Display for TopologyFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a topology routine that fails with `failure`.
     #[must_use]
-    pub(crate) fn topology(operation: &'static str, failure: TopologyFailure) -> Self {
+    pub fn topology(operation: &'static str, failure: TopologyFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 
