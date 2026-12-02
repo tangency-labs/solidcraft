@@ -189,7 +189,6 @@ pub const SHEETMETAL_REFERENCE: &str = include_str!(concat!(env!("OUT_DIR"), "/p
 pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/solidcraft-sheetmetal/reference.md");
 pub mod api;
 mod backend;
-pub mod convert;
 pub mod flat;
 pub mod ops;
 pub mod route;
