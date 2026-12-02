@@ -2776,6 +2776,29 @@ fn perf_measure_5000_faces() {
     assert!(t.elapsed().as_secs_f64() < 1.5, "{:?}", t.elapsed());
 }
 
+/// A body wholly on the kept side of a plane is kept without a boolean, with the history the intersection with the
+/// half-space box reports: over the body and the box, each face and edge the body's own, so the names of a body a
+/// later step keeps whole come from that body, not from the step that built it.
+#[test]
+fn a_half_space_keeping_all_of_a_body_reports_its_faces_as_the_bodys_own() {
+    use crate::history::BodyHistory;
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    // A step of its own first, so its history is not already an identity over one operand.
+    let notch = box_solid(Vec3::new(4.0, -1.0, 25.0), Vec3::new(6.0, 21.0, 31.0)).unwrap();
+    let body = boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap();
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let (kept, tool) = half_space(&body, &below, true).unwrap();
+    let kept = kept.unwrap();
+    let history = kept.history().unwrap();
+    assert_eq!(history.operands, 2);
+    assert_eq!(history.faces.len(), body.face_count());
+    for (k, face) in history.faces.iter().enumerate() {
+        assert_eq!(face.origins, vec![crate::history::FaceOrigin::Face { operand: 0, face: k }]);
+    }
+    history.check(&kept, &[&body, &tool]).unwrap();
+    assert!(half_space(&body, &below, false).unwrap().0.is_none());
+}
+
 #[test]
 fn orientation_mesh_reuses_missing_face_check_at_matching_tolerance() {
     for scale in [0.001, 1.0, 1000.0] {

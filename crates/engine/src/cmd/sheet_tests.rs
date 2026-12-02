@@ -12742,3 +12742,79 @@ fn flat_pattern_reports_blank_size_angle_and_axes() {
     assert_eq!(fd["blank_angle_deg"].as_f64().unwrap(), 0.0, "{fd}");
     assert_eq!(fd["blank_axes"], "min_area", "{fd}");
 }
+
+/// #25467: when an active sheet metal component has geometry projected from an inactive (and
+/// hidden) component so both sheets share an edge coordinate, `sheet.flange` and `sheet.hem`
+/// must act on the active component's sheet — never the inactive component's — and must refuse
+/// edges or explicit bodies that belong only to an inactive component.
+#[test]
+fn edge_flange_targets_active_component_and_ignores_hidden_or_inactive_coincident_sheet() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Parent", "activate": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ParentSk"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "ParentSk", "body_name": "ParentSheet"}));
+
+    run(&mut s, "component.create", json!({"name": "Child", "parent": "root", "activate": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ChildSk"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "ParentSheet", "face": [50, 30, 0]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "ChildSk", "body_name": "ChildSheet"}));
+    s.visibility.hidden_bodies.push("ParentSheet".into());
+    s.doc_mut().visibility.hidden_bodies.push("ParentSheet".into());
+
+    // Without explicit `body`, an edge flange at the shared edge must land on ChildSheet.
+    let flange_id = run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 30, 0]], "height": 20}))["feature"].as_u64().unwrap();
+    let st = s.model.state();
+    let parent_sheet = st.surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap();
+    let child_sheet = st.surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap();
+    assert_eq!(parent_sheet.sheet.panels.len(), 1, "hidden inactive ParentSheet must stay untouched");
+    assert_eq!(child_sheet.sheet.panels.len(), 2, "active ChildSheet must receive the flange");
+    let flange_feat = s.doc.feature(flange_id).unwrap();
+    let child_base_id = s.model.state().body("ChildSheet").unwrap().feature;
+    assert!(
+        flange_feat.edge_names.first().is_some_and(|n| n.starts_with(&format!("F{child_base_id}:"))),
+        "edge name should belong to ChildSheet (F{child_base_id}), got {:?}",
+        flange_feat.edge_names
+    );
+
+    // Same for sheet.hem on another shared edge of ChildSheet.
+    run(&mut s, "sheet.hem", json!({"edges": [[0, 30, 0]], "length": 8}));
+    let st = s.model.state();
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap().sheet.panels.len(), 1);
+    assert!(st.surface_sheets.iter().find(|sh| sh.body == "ChildSheet").unwrap().sheet.panels.len() > 2);
+
+    // When a third component with no sheets is active, neither implicit edge picks nor an explicit
+    // body name may modify an inactive component's sheet.
+    run(&mut s, "component.create", json!({"name": "Empty", "parent": "root", "activate": true}));
+    let implicit_err = s.execute("sheet.flange", &json!({"type": "edge", "edges": [[50, 0, 0]], "height": 15})).unwrap_err().to_string();
+    assert!(!implicit_err.is_empty());
+    let explicit_err =
+        s.execute("sheet.flange", &json!({"type": "edge", "body": "ParentSheet", "edges": [[50, 0, 0]], "height": 15})).unwrap_err().to_string();
+    assert!(explicit_err.contains("activate"), "{explicit_err}");
+    assert_eq!(s.model.state().surface_sheets.iter().find(|sh| sh.body == "ParentSheet").unwrap().sheet.panels.len(), 1);
+
+    // A feature owned by an assembly component targeting a descendant sheet by saved edge name
+    // must keep resolving that descendant sheet even if a coincident sheet is added in the assembly
+    // component itself.
+    let mut asm = Session::default();
+    run(&mut asm, "component.create", json!({"name": "Sub", "activate": true}));
+    run(&mut asm, "sketch.create", json!({"plane": "XY", "name": "SubSk"}));
+    run(&mut asm, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 40]}));
+    run(&mut asm, "sketch.finish", json!({}));
+    run(&mut asm, "sheet.flange", json!({"type": "base", "sketch": "SubSk", "body_name": "SubSheet"}));
+    run(&mut asm, "component.activate", json!({"component": "root"}));
+    let sub_flange_id = run(&mut asm, "sheet.flange", json!({"type": "edge", "edges": [[80, 20, 0]], "height": 12}))["feature"].as_u64().unwrap();
+    // Insert a coincident sheet owned directly by root *before* the flange in the timeline.
+    run(&mut asm, "timeline.rollback", json!({"to": sub_flange_id - 1}));
+    run(&mut asm, "sketch.create", json!({"plane": "XY", "name": "RootSk"}));
+    run(&mut asm, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 40]}));
+    run(&mut asm, "sketch.finish", json!({}));
+    run(&mut asm, "sheet.flange", json!({"type": "base", "sketch": "RootSk", "body_name": "RootSheet"}));
+    run(&mut asm, "timeline.roll_to_end", json!({}));
+    assert!(no_errors_or_warnings(&asm), "saved descendant edge name must still resolve: {:?}", asm.model.results);
+    let st = asm.model.state();
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "RootSheet").unwrap().sheet.panels.len(), 1);
+    assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "SubSheet").unwrap().sheet.panels.len(), 2);
+}

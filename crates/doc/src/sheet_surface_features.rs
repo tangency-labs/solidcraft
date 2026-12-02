@@ -1754,6 +1754,38 @@ impl SurfaceSheet {
         }
     }
 
+    /// Three 3D reference points `(mid, moving_side, bend_direction)` capturing the orientation of
+    /// a fold on its panel, so Pattern and Mirror can transform them by any rigid motion or
+    /// reflection and replay the fold with the matching side and bend direction (#25429).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fold_markers(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, flip: bool, stays: FoldSide) -> Result<[Vec3; 3]> {
+        let f = self.fold_setup(a, b, angle, radius, flip)?;
+        let mid = (f.line[0] + f.line[1]) * 0.5;
+        let n = if stays == FoldSide::Left { f.across } else { -f.across };
+        let z_face = f.place.inverse().point(a).z;
+        Ok([
+            f.place.point(Vec3::new(mid.x, mid.y, z_face)),
+            f.place.point(Vec3::new(mid.x + n.x, mid.y + n.y, z_face)),
+            f.place.point(Vec3::new(mid.x, mid.y, z_face + if flip { 1.0 } else { -1.0 })),
+        ])
+    }
+
+    /// Replay a patterned or mirrored fold on `a`..`b`, recovering its `stays` side and `flip`
+    /// from the transformed [`Self::fold_markers`] in the target panel's frame (#25429).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_copied_fold(&mut self, a: Vec3, b: Vec3, angle: f64, radius: f64, position: &str, markers: [Vec3; 3]) -> Result<usize> {
+        let mut f = self.fold_setup(a, b, angle, radius, false)?;
+        let back = f.place.inverse();
+        let (qm, qn, qb) = (back.point(markers[0]), back.point(markers[1]), back.point(markers[2]));
+        f.bend.toward_material = qb.z > qm.z;
+        let stays = if (qn.x - qm.x) * f.across.x + (qn.y - qm.y) * f.across.y > 0.0 { FoldSide::Left } else { FoldSide::Right };
+        let n = if stays == FoldSide::Left { f.across } else { -f.across };
+        match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
+            Ok(plan) => Ok(self.apply_fold(f.i, plan)),
+            Err(why) => err(why),
+        }
+    }
+
     /// Which side of the fold line from `a` to `b` stays put (see [`SurfaceSheet::add_fold`]),
     /// decided once, when a fold is made: the side `fixed` lies on; else the side with more of the
     /// sheet joined to it, the panel's own material there and every panel bends and seams join to
@@ -3368,7 +3400,11 @@ impl SurfaceSheet {
             let (a2, b2) = (Vec2::new(qa.x, qa.y), Vec2::new(qb.x, qb.y));
             on_face(qa.z)
                 && on_face(qb.z)
-                && (b2 - a2).normalized().is_some_and(|d| crate::sheet_surface_convert::extent_across(&panel.region, (a2, d)).is_some())
+                && (qa.z - qb.z).abs() < 1e-4
+                && (b2 - a2).normalized().is_some_and(|d| {
+                    crate::sheet_surface_convert::extent_across(&panel.region, (a2, d))
+                        .is_some_and(|(lo, hi)| hi >= -1e-9 && lo <= a2.dist(b2) + 1e-9)
+                })
         })
     }
 
