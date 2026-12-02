@@ -89,7 +89,7 @@ pub const MAX_EDGES: usize = 1 << 20;
 /// How far a curve may lie from a face it bounds, as a share of its edge's tolerance: SMLib
 /// holds an edge's tolerance to at least twice that gap (`SmEdgeuse::SetUVTrimCurve` raises it
 /// to twice the gap it is given).
-const GAP_SHARE: f64 = 0.5;
+pub(super) const GAP_SHARE: f64 = 0.5;
 
 /// Why an edit was not made: the proof it needs was not found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,6 +172,10 @@ pub struct Healed {
     pub squeezed: Vec<Squeezed>,
     /// The two-edge faces collapsed, each with the certified bound of its edges' distance.
     pub collapsed: Vec<(FaceId, f64)>,
+    /// Coincident consecutive edge hairpins folded out of a face, with their certified bound.
+    pub folded_hairpins: Vec<(FaceId, f64)>,
+    /// Valid-length edges whose degenerate UV trims were rebuilt cleanly.
+    pub rebuilt_trims: Vec<EdgeId>,
     /// Pieces of no length cut out of edge curves: the edge and the certified bound of how far
     /// its cuts, together, moved the curve.
     pub cut_pieces: Vec<(EdgeId, f64)>,
@@ -180,6 +184,18 @@ pub struct Healed {
     pub refused_edges: Vec<(EdgeId, Refusal)>,
     /// Two-edge faces that were left, with why.
     pub refused_faces: Vec<(FaceId, Refusal)>,
+}
+
+impl Healed {
+    /// Whether any certified healing edit changed the B-rep.
+    #[must_use]
+    pub fn any_edit(&self) -> bool {
+        !self.squeezed.is_empty()
+            || !self.collapsed.is_empty()
+            || !self.folded_hairpins.is_empty()
+            || !self.rebuilt_trims.is_empty()
+            || !self.cut_pieces.is_empty()
+    }
 }
 
 impl Refusal {
@@ -193,11 +209,11 @@ impl Refusal {
     }
 }
 
-fn invalid(what: &'static str) -> SolidError {
+pub(super) fn invalid(what: &'static str) -> SolidError {
     SolidError::invalid_input(OP, what)
 }
 
-fn curve_of(b: &Brep, e: EdgeId) -> Result<&Curve> {
+pub(super) fn curve_of(b: &Brep, e: EdgeId) -> Result<&Curve> {
     edge::curve(b, e)?.ok_or_else(|| invalid("an edge without a curve"))
 }
 
@@ -221,12 +237,12 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
 }
 
 /// `x <= bound`, false for a NaN.
-fn within(x: f64, bound: f64) -> bool {
+pub(super) fn within(x: f64, bound: f64) -> bool {
     x <= bound
 }
 
 /// `x > 0`, false for a NaN.
-fn positive(x: f64) -> bool {
+pub(super) fn positive(x: f64) -> bool {
     x > 0.0
 }
 
@@ -359,7 +375,7 @@ pub fn squeeze_targets(k: &Kernel, b: &Brep) -> Result<Vec<(VertexId, Point3)>> 
 
 /// The B-spline that [`curve_face_gap_bound`] encloses for `c`: a line's own B-spline part, a
 /// B-spline curve itself.
-fn b_spline_of(c: &Curve) -> Option<&BSplineCurve> {
+pub(super) fn b_spline_of(c: &Curve) -> Option<&BSplineCurve> {
     match c.kind() {
         CurveKind::BSpline(s) => Some(s),
         CurveKind::Line(l) => Some(&l.base),
@@ -367,12 +383,16 @@ fn b_spline_of(c: &Curve) -> Option<&BSplineCurve> {
     }
 }
 
-/// Edge `n`'s curve re-ended at `p` at its start (`at_start`) or its end: a line rebuilt
+/// Re-ends `c` (over `ivl`) at `p` at its start (`at_start`) or its end: a line rebuilt
 /// through its other end, any other curve's trimmed B-spline form with that end's control
 /// point moved onto `p`. `None` for a curve with neither.
-fn re_ended(k: &Kernel, b: &Brep, n: EdgeId, at_start: bool, p: Point3) -> Result<Option<Curve>> {
-    let c = curve_of(b, n)?;
-    let ivl = edge::interval(b, n)?;
+pub(super) fn re_end_curve(
+    k: &Kernel,
+    c: &Curve,
+    ivl: crate::geom::extent1d::Extent1d,
+    at_start: bool,
+    p: Point3,
+) -> Result<Option<Curve>> {
     if let CurveKind::Line(_) = c.kind() {
         let (start, end) = if at_start {
             (p, c.evaluate_point(k, ivl.max())?)
@@ -383,7 +403,7 @@ fn re_ended(k: &Kernel, b: &Brep, n: EdgeId, at_start: bool, p: Point3) -> Resul
             .ok()
             .map(Curve::from));
     }
-    let Some(mut t) = edge::create_trimmed_nurbs_curve(k, b, n)? else {
+    let Some(mut t) = edge::create_trimmed_nurbs_curve_in_interval(k, c, ivl)? else {
         return Ok(None);
     };
     let CurveKind::BSpline(s) = t.kind_mut() else {
@@ -402,17 +422,41 @@ fn re_ended(k: &Kernel, b: &Brep, n: EdgeId, at_start: bool, p: Point3) -> Resul
     Ok(Some(t))
 }
 
+/// Edge `n`'s curve re-ended at `p` at its start (`at_start`) or its end.
+fn re_ended(k: &Kernel, b: &Brep, n: EdgeId, at_start: bool, p: Point3) -> Result<Option<Curve>> {
+    re_end_curve(k, curve_of(b, n)?, edge::interval(b, n)?, at_start, p)
+}
+
 /// The certified gap of curve `c` (over its natural interval) to each face edge `n` bounds,
 /// each within [`GAP_SHARE`] of the edge's tolerance: `Err(face, bound)` for the first that is
 /// not.
-fn face_gaps(
+pub(super) fn face_gaps(
     k: &Kernel,
     b: &Brep,
     n: EdgeId,
     c: &Curve,
 ) -> Result<std::result::Result<Gaps, (FaceId, Option<f64>)>> {
+    face_gaps_in_interval(k, b, n, c, c.natural_interval())
+}
+
+/// The certified gap of edge `n`'s current curve over `edge::interval(b, n)` to each face it
+/// bounds.
+pub(super) fn face_gaps_on_edge(
+    k: &Kernel,
+    b: &Brep,
+    n: EdgeId,
+) -> Result<std::result::Result<Gaps, (FaceId, Option<f64>)>> {
+    face_gaps_in_interval(k, b, n, curve_of(b, n)?, edge::interval(b, n)?)
+}
+
+fn face_gaps_in_interval(
+    k: &Kernel,
+    b: &Brep,
+    n: EdgeId,
+    c: &Curve,
+    range: crate::geom::extent1d::Extent1d,
+) -> Result<std::result::Result<Gaps, (FaceId, Option<f64>)>> {
     let tol = edge::tolerance(b, n)?;
-    let range = c.natural_interval();
     let mut gaps = Vec::new();
     for f in edge::faces(b, n, None)? {
         let gap = match b_spline_of(c) {
@@ -435,7 +479,7 @@ type ReEnded = (EdgeId, Curve, Vec<(FaceId, f64)>);
 
 /// Whether curve `c` at parameter `t` is certified within vertex `x`'s tolerance of its point:
 /// `Err(bound)` when it is not (infinite when no bound was found).
-fn end_on_vertex(
+pub(super) fn end_on_vertex(
     b: &Brep,
     x: Option<VertexId>,
     c: &Curve,
@@ -554,12 +598,33 @@ fn plane_map(
     Ok(Some((o, su, sv, Point2::new(u0, v0))))
 }
 
-/// The trim of curve `c` on a plane given as an affine map ([`plane_map`]): its control points
-/// mapped into the plane's parameters, on its own knots and weights, so the trim's points are
-/// the curve's points projected onto the plane.
-fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<Curve>> {
-    let Some(s) = b_spline_of(c) else {
-        return Ok(None);
+/// The trim of curve `c` over `ivl` on a plane given as an affine map ([`plane_map`]): its
+/// trimmed B-spline control points mapped into the plane's parameters, on its own knots and
+/// weights, so the trim's points are the curve's points projected onto the plane.
+fn planar_trim(
+    k: &Kernel,
+    c: &Curve,
+    ivl: crate::geom::extent1d::Extent1d,
+    map: &(Point3, Vec3, Vec3, Point2),
+) -> Result<Option<Curve>> {
+    let owned;
+    let s = match c.kind() {
+        CurveKind::BSpline(bs)
+            if c.natural_interval().min() == ivl.min()
+                && c.natural_interval().max() == ivl.max() =>
+        {
+            bs
+        }
+        _ => {
+            let Some(trimmed) = edge::create_trimmed_nurbs_curve_in_interval(k, c, ivl)? else {
+                return Ok(None);
+            };
+            owned = trimmed;
+            let Some(bs) = b_spline_of(&owned) else {
+                return Ok(None);
+            };
+            bs
+        }
     };
     let (o, su, sv, base) = *map;
     let nurb = s.nurb_ref()?;
@@ -591,10 +656,51 @@ fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Result<Option<C
     Ok(Some(Curve::from(BSplineCurve::from_nurb(trim, 2, false))))
 }
 
+/// Expands a planar face's `uv_domain` and its plane's analytical domain when a rebuilt UV
+/// trim's control points lie slightly outside the face's current domain (without altering the
+/// plane's origin, axes, or UV scale).
+pub(super) fn grow_plane_domain_for_trim(b: &mut Brep, f: FaceId, trim: &Curve) -> Result<()> {
+    let Some(s) = b_spline_of(trim) else {
+        return Ok(());
+    };
+    let nurb = s.nurb_ref()?;
+    let mut trim_box = Extent2d::new();
+    for q in nurb.cpts() {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        if !positive(w) {
+            return Ok(());
+        }
+        trim_box.add_point(Point2::new(q.x / w, q.y / w));
+    }
+    if trim_box.is_init() || trim_box.has_negative_area() {
+        return Ok(());
+    }
+    let cur = b.face(f)?.uv_domain;
+    if trim_box.is_contained_by(&cur, 0.0) {
+        return Ok(());
+    }
+    let grown = cur.union(&trim_box);
+    face2::set_uv_domain(b, f, &grown)?;
+    if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+        if let SurfaceKind::Plane(plane) = surface.kind_mut() {
+            let basis = plane.natural_uv_domain();
+            if !grown.is_contained_by(&basis, 0.0) {
+                plane.update_analytical_domain(&grown.union(&basis));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Makes the trims of edge `e`'s uses again from its curve, after its old ones are deleted:
 /// on a plane exactly ([`planar_trim`]), attached with its certified gap to the plane; on any
 /// other surface by SMLib's trim maker. A use on no face (a wire's) has no trim.
-fn remake_trims(k: &Kernel, b: &mut Brep, e: EdgeId, gaps: &[(FaceId, f64)]) -> Result<()> {
+pub(super) fn remake_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    gaps: &[(FaceId, f64)],
+) -> Result<()> {
     for eu in edge::edgeuses(b, e, None, None)? {
         eu1::delete_uv_trim_curve(b, eu)?;
     }
@@ -608,29 +714,32 @@ fn remake_trims(k: &Kernel, b: &mut Brep, e: EdgeId, gaps: &[(FaceId, f64)]) -> 
         let rec = b.face(f)?;
         let exact = match rec.surface.as_ref() {
             Some(surface) => match plane_map(k, surface, &rec.uv_domain)? {
-                Some(map) => planar_trim(curve_of(b, e)?, &map)?.map(|t| (f, t)),
+                Some(map) => {
+                    planar_trim(k, curve_of(b, e)?, edge::interval(b, e)?, &map)?.map(|t| (f, t))
+                }
                 None => None,
             },
             None => None,
         };
-        match exact {
-            Some((f, trim)) => {
-                let gap = gaps
-                    .iter()
-                    .find(|(g, _)| *g == f)
-                    .map(|(_, d)| *d)
-                    .ok_or_else(|| invalid("a trim on a face whose gap was not certified"))?;
-                eu1::set_uv_trim_curve(
-                    b,
-                    eu,
-                    eu1::UvTrimCurveArg::New(Box::new(trim)),
-                    gap,
-                    true,
-                    None,
-                )?;
-            }
-            None => {
-                eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        if let Some((f, trim)) = exact {
+            let gap = gaps
+                .iter()
+                .find(|(g, _)| *g == f)
+                .map(|(_, d)| *d)
+                .ok_or_else(|| invalid("a trim on a face whose gap was not certified"))?;
+            grow_plane_domain_for_trim(b, f, &trim)?;
+            eu1::set_uv_trim_curve(
+                b,
+                eu,
+                eu1::UvTrimCurveArg::New(Box::new(trim)),
+                gap,
+                true,
+                None,
+            )?;
+        } else {
+            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+            if let Some(trim) = eu1::uv_trim_curve(b, eu)?.0.cloned() {
+                grow_plane_domain_for_trim(b, f, &trim)?;
             }
         }
     }
@@ -935,7 +1044,7 @@ pub fn collapse_coincident_two_edge_faces(
         }
         // a reversed other edge gets exact trims again before the collapse: its gaps
         let gone_gaps = if reversed {
-            match face_gaps(k, b, gone, curve_of(b, gone)?)? {
+            match face_gaps_on_edge(k, b, gone)? {
                 Ok(g) => Some((gone, g)),
                 Err((g, gap)) => {
                     healed.refused_faces.push((f, Refusal::KeptOffFace(g, gap)));
@@ -962,8 +1071,36 @@ pub fn collapse_coincident_two_edge_faces(
             remake_trims(k, b, *gone, gone_gaps)?;
         }
     }
-    let faces: Vec<FaceId> = proved.iter().map(|(f, ..)| *f).collect();
-    crate::topology::brep::p3::collapse_zero_area_two_edge_faces_among(k, b, env, &faces)?;
+    let mut planar_faces = Vec::new();
+    let mut curved_faces = Vec::new();
+    for (f, ..) in &proved {
+        let is_plane = b
+            .face(*f)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+        if is_plane {
+            planar_faces.push(*f);
+        } else {
+            curved_faces.push(*f);
+        }
+    }
+    if !planar_faces.is_empty() {
+        crate::topology::brep::p3::collapse_certified_two_edge_faces_among(
+            k,
+            b,
+            env,
+            &planar_faces,
+        )?;
+    }
+    if !curved_faces.is_empty() {
+        crate::topology::brep::p3::collapse_zero_area_two_edge_faces_among(
+            k,
+            b,
+            env,
+            &curved_faces,
+        )?;
+    }
     let live = p1::faces(b, None)?;
     let mut any = false;
     for (f, d, keep, gone, gaps) in proved {
@@ -1232,10 +1369,12 @@ pub fn heal_short_edges_and_slivers(
         let squeezed = collapse_short_edges(k, b, env, &targets, &mut healed)?;
         healed.refused_faces.clear();
         let collapsed = collapse_coincident_two_edge_faces(k, b, env, &mut healed)?;
-        if !squeezed && !collapsed {
+        let folded = super::coincident_edges::heal_coincident_hairpins(k, b, env, &mut healed)?;
+        if !squeezed && !collapsed && !folded {
             break;
         }
     }
+    super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
     (healed.tightened_edges, healed.tightened_vertices) =
         super::bad_gaps::tighten_wide_tolerances(k, b)?;
     Ok(healed)
