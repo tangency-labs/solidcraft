@@ -1807,62 +1807,6 @@ pub fn side_edgeuse_across_end_face_run_on(
     Ok(None)
 }
 
-/// Not the fork's (#23834): whether the rail's end at fillet vertex `fv` lies on an edge N
-/// that continues a side edge at `corner`'s vertex across its far end P where the end face
-/// runs on tangentially into another face ([`side_edgeuse_across_end_face_run_on`]): the
-/// rail ran past P, and its end was looked for and found on N. `false` for a vertex not
-/// processed or not on an edge use.
-///
-/// # Errors
-/// Those of the topology walks and of [`side_edgeuse_across_end_face_run_on`].
-fn rail_end_across_end_face_run_on(
-    k: &Kernel,
-    target: &mut Brep,
-    pseudo: &FilletBrep,
-    corner: &FilletCorner,
-    fv: VertexId,
-) -> Result<bool> {
-    let record = pseudo.fillet_vertex(fv)?;
-    if !record.is_processed() || record.point_class() != PointClassType::Edgeuse {
-        return Ok(false);
-    }
-    let Some(EntityRef::Edgeuse(on)) = record.point_class_object() else {
-        return Ok(false);
-    };
-    let n = edge_of(target, on)?;
-    // the rail's end is placed on N's use on the rail's face
-    let Some(rail_face) = eu1::face(target, on)? else {
-        return Ok(false);
-    };
-    let vertex = corner_vertex(corner)?;
-    let tol_deg = rad_to_deg(corner.tangency_tol_radians);
-    let (s, z) = edge::start_end_vertices(target, n)?;
-    for p in [s, z].into_iter().flatten() {
-        if p == vertex {
-            continue;
-        }
-        for x in vertex::edges(target, p, None)? {
-            if x == n {
-                continue;
-            }
-            let (xs, xz) = edge::start_end_vertices(target, x)?;
-            if xs != Some(vertex) && xz != Some(vertex) {
-                continue;
-            }
-            for u in edge::edgeuses(target, x, None, None)? {
-                if let Some(next) =
-                    side_edgeuse_across_end_face_run_on(k, target, u, p, rail_face, tol_deg)?
-                {
-                    if eu1::edge(target, next)? == Some(n) {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// The fork's `SmBlendCorner::SideEdgeChainTo` (63c7962): the side edge at the corner's
 /// vertex continued across seams' vertices ([`side_edgeuse_across_seam_vertex`]) up to
 /// `last`, the side edge use the rail's end was last looked for on: its edge uses in order
@@ -3608,10 +3552,20 @@ pub fn calc_end_edge_geom(
     // ([`side_edgeuse_across_end_face_run_on`]), ends where the round meets G and H, which
     // are one smooth surface there: no single end face holds the End's rib. The end rib is
     // deleted and the global merge cuts the round on G and H, as where the end face runs on
-    // past a side edge the rail runs past (below).
+    // past a side edge the rail runs past (below). Only where the rail's search took that
+    // step (`FilletVertex::end_face_run_on`): a rail end reached on such an edge another way
+    // (a half-arc rim's halves across their seam) keeps its End.
     if !cliff_overflow && miss_fv.is_none() && end_rib.is_some() {
         for fv in [start_fv, end_fv] {
-            if rail_end_across_end_face_run_on(k, target, pseudo, corner, fv)? {
+            let record = pseudo.fillet_vertex(fv)?;
+            let on = match record.point_class_object() {
+                Some(EntityRef::Edgeuse(on)) => Some(on),
+                _ => None,
+            };
+            if record.point_class() == PointClassType::Edgeuse
+                && on.is_some()
+                && record.end_face_run_on() == on
+            {
                 let rib = rib_of(end_rib)?;
                 pseudo.delete_wire_fillet_edge(k, rib)?;
                 corner.edges.clear();

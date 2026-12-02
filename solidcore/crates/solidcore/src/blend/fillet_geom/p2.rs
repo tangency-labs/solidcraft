@@ -3300,6 +3300,9 @@ impl FilletBrep {
     /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
     /// where a lookup fails: the run-on is then not taken, the path before #23834.
     ///
+    /// # Errors
+    /// Only an unported or cancelled step's.
+    ///
     /// [`side_edgeuse_across_end_face_run_on`]:
     ///     crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on
     #[allow(clippy::too_many_arguments)]
@@ -3312,7 +3315,7 @@ impl FilletBrep {
         solvers: &RailSolvers<'_>,
         g1: FilletGeomId,
         rail_index: usize,
-    ) -> Option<FaceId> {
+    ) -> Result<Option<FaceId>> {
         let mut find = || -> Result<Option<FaceId>> {
             let the_corner = corners.corner(corner)?;
             if !the_corner
@@ -3326,7 +3329,10 @@ impl FilletBrep {
                 Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
                 _ => return Ok(None),
             }
-            let Some(eu) = the_corner.solver_eus.as_deref().and_then(|eus| eus.first().copied())
+            let Some(eu) = the_corner
+                .solver_eus
+                .as_deref()
+                .and_then(|eus| eus.first().copied())
             else {
                 return Ok(None);
             };
@@ -3343,7 +3349,11 @@ impl FilletBrep {
                 None => Ok(None),
             }
         };
-        find().ok().flatten()
+        match find() {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+            Ok(face) => Ok(face),
+        }
     }
 
     fn calc_rail_int_edgeuse_with_solvers(
@@ -3681,7 +3691,7 @@ impl FilletBrep {
                         crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
                     let rail_face = self.end_face_run_on_rail_face(
                         k, target, corners, corner, solvers, g1, rail_index,
-                    );
+                    )?;
                     let runs_on = match (far, rail_face) {
                         (Some(far), Some(rail_face)) => {
                             crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
@@ -3744,10 +3754,11 @@ impl FilletBrep {
                 // Not upstream (#23834): where the end face runs on tangentially past the side
                 // edge's far end into a face H (a rib's side into the fillet at its foot), the
                 // rail that runs past that end ends on the edge between the rail's face and H
+                let mut run_on = None;
                 if next.is_none() {
                     let rail_face = self.end_face_run_on_rail_face(
                         k, target, corners, corner, solvers, g1, rail_index,
-                    );
+                    )?;
                     next = match (far, rail_face) {
                         (Some(far), Some(rail_face)) => {
                             crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
@@ -3756,6 +3767,7 @@ impl FilletBrep {
                         }
                         _ => None,
                     };
+                    run_on = next;
                 }
                 if let (Some(next), Some(far)) = (next, far) {
                     if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
@@ -3766,10 +3778,12 @@ impl FilletBrep {
                             },
                         ));
                     }
-                    self.fillet_vertex_mut(v)?.set_point_class(
+                    let record = self.fillet_vertex_mut(v)?;
+                    record.set_point_class(
                         crate::intersect::point_class::PointClassType::Edgeuse,
                         Some(EntityRef::Edgeuse(next)),
                     );
+                    record.set_end_face_run_on(run_on);
                     return self.calc_rail_int_edgeuse_with_solvers(
                         k,
                         v,
