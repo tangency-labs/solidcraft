@@ -4746,14 +4746,17 @@ mod home_tests {
             let name = if cmd { format!("Ctrl+{key}") } else { key.to_string() };
             actions.push((name, Box::new(move |h| drop(h.call("ui.key", json!({"key": key, "cmd": cmd}))))));
         }
-        // The entire Insert and Export submenus are disabled on Home.
-        for item in ["file.menu.insert", "save", "save_as", "file.menu.export"] {
+        for item in ["Insert STEP…", "Insert Mesh…", "Save", "Save As…", "Export STL…", "Export STEP…", "Export 3MF…", "Export OBJ…", "Export URDF…"]
+        {
             actions.push((
                 format!("File › {item}"),
                 Box::new(move |h| {
                     h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_file_menu"), false));
-                    click(h, "appbar:file");
-                    click(h, &format!("menu:{item}"));
+                    click(h, "appbar:folder");
+                    // A same-named File navigation action is now present: target the menu row explicitly.
+                    if let Some(at) = crate::scenario::handle_at(&format!("menu:{item}")) {
+                        h.call("ui.click", json!({"x":at.x,"y":at.y}));
+                    }
                 }),
             ));
         }
