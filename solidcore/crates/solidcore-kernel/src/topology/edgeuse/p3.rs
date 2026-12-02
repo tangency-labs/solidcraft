@@ -5044,6 +5044,62 @@ mod tests {
         );
     }
 
+    /// tangency-labs/solidcore#3513: copies of one body placed each by its own rigid move (an
+    /// assembly's instances) prove the distance of their trims before the move once. The
+    /// trims before the move are the same data bit for bit in every copy; only the move's
+    /// rounding (`room`) and `‖A‖` differ, and for a move that rounds by less than the
+    /// bisection's own resolution ([`TRIM_BOUND_FLOOR`] of `T`) the proof asked before it is
+    /// the same, so the second copy's move reads it back and bisects no piece. Its tolerances
+    /// are those the same move gives with no memo at all.
+    #[test]
+    fn rigid_moves_of_copies_prove_the_trims_before_the_move_once() {
+        let centre = Point3::new(1.5, -2.25, 3.125);
+        let place = |angle: f64, shift: f64| {
+            let (s, c) = (det::sin(angle), det::cos(angle));
+            // (a turn by `angle` about the oblique axis (0, -0.8, 0.6), then a shift)
+            let x = Vec3::new(c, s * 0.6, s * 0.8);
+            let y = Vec3::new(-s, c * 0.6, c * 0.8);
+            Axis2Placement::new(Point3::new(shift, -0.4 * shift, 0.25 * shift), x, y)
+        };
+        let first_move = place(0.47, 100.0);
+        let second_move = place(0.84, 200.0);
+        let tolerances = |b: &Brep| -> Vec<(EdgeId, u64)> {
+            b.edges()
+                .iter()
+                .map(|(e, rec)| (e, rec.tolerance.to_bits()))
+                .collect()
+        };
+
+        let (mut k, mut first, _) = sphere_edges(centre);
+        let (_, mut second, _) = sphere_edges(centre);
+        k.caches.clear();
+        k.work_counters.reset();
+        crate::topology::brep::p5::transform(&mut k, &mut first, &first_move, None, false).unwrap();
+        let first_pieces = k.work_counters.move_trim_bisection_pieces();
+        assert!(
+            first_pieces > 0,
+            "the first move bisected no trim: nothing to prove once"
+        );
+        k.work_counters.reset();
+        crate::topology::brep::p5::transform(&mut k, &mut second, &second_move, None, false)
+            .unwrap();
+        let second_pieces = k.work_counters.move_trim_bisection_pieces();
+
+        let (mut fresh_k, mut fresh, _) = sphere_edges(centre);
+        fresh_k.memoize_curve_caches = false;
+        crate::topology::brep::p5::transform(&mut fresh_k, &mut fresh, &second_move, None, false)
+            .unwrap();
+        assert_eq!(
+            tolerances(&second),
+            tolerances(&fresh),
+            "the second copy's tolerances differ from the same move without a memo"
+        );
+        assert_eq!(
+            second_pieces, 0,
+            "the second copy's move bisected {second_pieces} pieces again (first: {first_pieces})"
+        );
+    }
+
     #[test]
     fn no_edge_is_an_error() {
         let (mut b, eu) = lone();
