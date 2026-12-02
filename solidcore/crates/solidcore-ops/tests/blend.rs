@@ -5031,6 +5031,109 @@ fn a_round_is_carried_on_between_a_flat_end_and_a_sloped_one() {
         .is_empty());
 }
 
+/// A block 60 x 25 x 40 at (-30, 0, 0) less a groove of radius 10 about z through the origin,
+/// its top arc and both upright edges chamfered 0.5 (SolidCraft #12316). The top front edges
+/// either side of the groove lie on one line, y = 0, z = 40.
+fn chamfered_groove() -> Body {
+    let b = make_box([-30.0, 0.0, 0.0], [60.0, 25.0, 40.0]).unwrap();
+    let c = make_cylinder([0.0, 0.0, -1.0], 10.0, 42.0).unwrap();
+    let b = solidcore_ops::boolean::boolean(b, c, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let groove: Vec<usize> = [[0.0, 10.0, 40.0], [-10.0, 0.0, 20.0], [10.0, 0.0, 20.0]]
+        .iter()
+        .map(|&p| edge_at(&b, p))
+        .collect();
+    blend(&b, Blend::Chamfer, &groove, &[0.5], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The groove's two top front edges chamfered 0.5 together (SolidCraft #12316): the kernel
+/// refuses each End at the groove (its side edge is a 0.017 sliver where the groove's chamfers
+/// meet), and both are carried on past it as one prism. Together they build what chamfering
+/// them one after the other builds; main refused them, naming 0.0119.
+#[test]
+fn collinear_chamfers_either_side_of_a_groove_run_out_together() {
+    all_fixes();
+    let both = chamfered_groove();
+    let edges = [
+        edge_at(&both, [-20.0, 0.0, 40.0]),
+        edge_at(&both, [20.0, 0.0, 40.0]),
+    ];
+    blend(&both, Blend::Chamfer, &edges, &[0.5], &[], Corners::Filled).unwrap();
+    assert!(both.check(CheckLevel::All).unwrap().is_valid());
+    let in_turn = chamfered_groove();
+    for p in [[-20.0, 0.0, 40.0], [20.0, 0.0, 40.0]] {
+        let e = edge_at(&in_turn, p);
+        blend(&in_turn, Blend::Chamfer, &[e], &[0.5], &[], Corners::Filled).unwrap();
+    }
+    assert!(
+        rel(volume(&both), volume(&in_turn)) < 1e-9,
+        "{} vs {}",
+        volume(&both),
+        volume(&in_turn)
+    );
+}
+
+/// The run-out plan of the groove's top front edges: one prism for the two at one size; none
+/// for two sizes, or where the front face right of the groove's middle is tilted 30 degrees
+/// about their line (the two prisms would cut into each other's band), though each alone has one.
+#[test]
+fn collinear_edges_share_a_run_out_only_as_one_prism() {
+    use solidcore::blend::run_out::{plan, RunOutKind};
+    all_fixes();
+    let flat = chamfered_groove();
+    let tan = det::tan(PI / 6.0);
+    let wedge = extrude(
+        &[
+            Curve::Line {
+                start: [0.0, 0.0, 40.0],
+                end: [0.0, 41.0 * tan, -1.0],
+            },
+            Curve::Line {
+                start: [0.0, 41.0 * tan, -1.0],
+                end: [0.0, -1.0, -1.0],
+            },
+            Curve::Line {
+                start: [0.0, -1.0, -1.0],
+                end: [0.0, -1.0, 40.0],
+            },
+            Curve::Line {
+                start: [0.0, -1.0, 40.0],
+                end: [0.0, 0.0, 40.0],
+            },
+        ],
+        [1.0, 0.0, 0.0],
+        31.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tilted = solidcore_ops::boolean::boolean(
+        chamfered_groove(),
+        wedge,
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let planned = |b: &Body, at: &[[f64; 3]], each: &[f64]| {
+        let picked: Vec<usize> = at.iter().map(|&p| edge_at(b, p)).collect();
+        let (k, mut brep) = kernel_copy(b);
+        let edges: Vec<EdgeId> = picked.iter().map(|&i| brep.edge_list()[i]).collect();
+        plan(&k, &mut brep, &edges, RunOutKind::Chamfer, each)
+            .unwrap()
+            .map(|p| p.len())
+    };
+    let (l, r) = ([-20.0, 0.0, 40.0], [20.0, 0.0, 40.0]);
+    assert_eq!(planned(&flat, &[l, r], &[0.5, 0.5]), Some(2));
+    assert_eq!(planned(&flat, &[l, r], &[0.5, 0.4]), None);
+    assert_eq!(planned(&flat, &[r], &[0.4]), Some(1));
+    assert_eq!(planned(&tilted, &[l], &[0.5]), Some(1));
+    assert_eq!(planned(&tilted, &[r], &[0.5]), Some(1));
+    assert_eq!(planned(&tilted, &[l, r], &[0.5, 0.5]), None);
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {
