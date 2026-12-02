@@ -7,6 +7,7 @@ mod app_geometry;
 mod app_icons;
 mod assets;
 mod book;
+mod build_jobs;
 mod ci;
 mod external_corpus;
 mod fast;
@@ -351,10 +352,28 @@ fn cmd_plugin_ui() -> Result<(), String> {
     run(c, "cargo test -p solidcraft-ui-kit (writes crates/ui-kit/plugin-ui)")
 }
 
+/// Cargo, run from the workspace root, with its parallel jobs sized to this machine's memory
+/// ([`build_jobs`]).
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
+    if let Some(jobs) = build_jobs::jobs() {
+        c.env("CARGO_BUILD_JOBS", jobs.to_string());
+    }
     c
+}
+
+/// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
+/// directory of its own (`<target>/clippy`). Sharing the tests' target directory, a clippy run
+/// after a test build (or the other way round) sometimes found `ring` changed and rebuilt it and
+/// everything above it, `ureq` to the engine and the UI: about 5 minutes of clippy and 25 of test
+/// build on a run that changed nothing.
+pub fn clippy_workspace() -> (Command, &'static str) {
+    let mut c = cargo();
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root().join("target"));
+    c.env("CARGO_TARGET_DIR", target.join("clippy"));
+    c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
+    (c, "cargo clippy --workspace --all-targets --profile ci -- -D warnings")
 }
 
 pub(crate) fn run(mut cmd: Command, what: &str) -> Result<(), String> {

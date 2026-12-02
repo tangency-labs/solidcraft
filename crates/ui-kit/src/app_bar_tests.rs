@@ -2811,51 +2811,93 @@ fn app_bar_hostile_measurements_are_finite_and_bounded() {
 }
 
 /// Every combination of the real bar's options, including transient reservations, uses the
-/// same no-overlap contract as the plain engine. Check each integer width, including captions.
+/// same no-overlap contract as the plain engine, at every width from 200 to 3840 where the bar can
+/// change. It checks every [`WIDTH_STEP`]th width, and wherever what the bar shows (which items
+/// are placed, which overflow, how many quick buttons) differs between two of those, every width
+/// between them: an item that comes or goes is where an overlap starts. Between two such widths
+/// that show the same items, each item only slides with the width. The combinations are split
+/// between threads.
 #[test]
 fn app_bar_application_never_overlaps_at_any_width() {
+    let mut combinations = Vec::new();
     for left in [0.0, 78.0] {
         for quick in [0, 5, 24] {
             for bits in 0..1024 {
-                for width in 200..=3840 {
-                    let has = |bit| bits & (1 << bit) != 0;
-                    let mut m = measured_bar();
-                    m.name = if has(6) { 380.0 } else { 50.0 };
-                    m.quick = quick;
-                    m.search = has(0).then_some((160.0, 42.0));
-                    m.report_icon_only = has(1);
-                    m.version = has(2).then_some(30.0);
-                    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
-                    m.assistant = has(4);
-                    m.offered = has(5).then_some(110.0);
-                    m.managed = has(8).then_some(160.0);
-                    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
-                    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
-                    let placed = layout(&spec);
-                    assert_sound(&spec, &placed);
-                    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
-                        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
-                        // The same four-point gap also separates the End stack from chrome.
-                        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
-                            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
-                        }
-                    }
-                    let g = placed.application.as_ref().expect("geometry");
-                    assert!(g.quick_count <= quick);
-                    // Actual painted slots must stay inside their corresponding engine allocation.
-                    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
-                        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
-                            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
-                            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
-                        }
-                    }
-                    if placed.overflow.iter().any(|id| id == "offered") {
-                        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
-                    }
-                }
+                combinations.push((left, quick, bits));
             }
         }
     }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = combinations.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for part in combinations.chunks(chunk) {
+            scope.spawn(move || {
+                for &(left, quick, bits) in part {
+                    let mut last = (200, application_bar_at(left, quick, bits, 200));
+                    for width in (200 + WIDTH_STEP..=3840).step_by(WIDTH_STEP as usize).chain([3840]) {
+                        if width <= last.0 {
+                            continue;
+                        }
+                        let shown = application_bar_at(left, quick, bits, width);
+                        if shown != last.1 {
+                            for between in last.0 + 1..width {
+                                application_bar_at(left, quick, bits, between);
+                            }
+                        }
+                        last = (width, shown);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The widths [`app_bar_application_never_overlaps_at_any_width`] checks between the ones where
+/// what the bar shows changes.
+const WIDTH_STEP: u32 = 8;
+
+/// What the application bar shows at one width: which items are placed, which overflow, and how
+/// many quick buttons it keeps.
+type Shown = (Vec<bool>, Vec<String>, usize);
+
+/// Lays out the application bar for one combination of options (`bits`) at `width`, checks it,
+/// and says what it shows.
+fn application_bar_at(left: f32, quick: usize, bits: u32, width: u32) -> Shown {
+    let has = |bit| bits & (1 << bit) != 0;
+    let mut m = measured_bar();
+    m.name = if has(6) { 380.0 } else { 50.0 };
+    m.quick = quick;
+    m.search = has(0).then_some((160.0, 42.0));
+    m.report_icon_only = has(1);
+    m.version = has(2).then_some(30.0);
+    m.pills = if has(3) { vec![100.0, 106.0] } else { Vec::new() };
+    m.assistant = has(4);
+    m.offered = has(5).then_some(110.0);
+    m.managed = has(8).then_some(160.0);
+    let mut spec = crate::app_bar_layout::application::spec(width as f32, left, if has(7) { 138.0 } else { 0.0 }, m);
+    crate::app_bar_layout::application::set_editing(&mut spec, has(9));
+    let placed = layout(&spec);
+    assert_sound(&spec, &placed);
+    for item in spec.items.iter().filter(|i| i.locked || i.never_overflow) {
+        assert!(!placed.overflow.contains(&item.id), "locked {} at {width}/{bits}/{quick}", item.id);
+        // The same four-point gap also separates the End stack from chrome.
+        if spec.width - spec.captions_left - spec.captions_right - spec.gap >= 232.0 {
+            assert!(placed.placements[index_of(&spec, &item.id)].is_some(), "locked {} fits at {width}/{bits}/{quick}", item.id);
+        }
+    }
+    let g = placed.application.as_ref().expect("geometry");
+    assert!(g.quick_count <= quick);
+    // Actual painted slots must stay inside their corresponding engine allocation.
+    for (id, span) in [("search", g.search), ("assistant", g.assistant), ("managed", g.managed)] {
+        if let Some(span) = span.filter(|_| id != "managed" || g.reserved_offers) {
+            let slot = placed.placements[index_of(&spec, id)].expect("visible slot");
+            assert!(span.left >= slot.x - EPS && span.right <= slot.right() + EPS);
+        }
+    }
+    if placed.overflow.iter().any(|id| id == "offered") {
+        assert_eq!(g.offer.left, g.offer.right, "hidden update cannot paint over tabs");
+    }
+    (placed.placements.iter().map(Option::is_some).collect(), placed.overflow.clone(), g.quick_count)
 }
 
 #[test]

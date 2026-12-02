@@ -1391,6 +1391,10 @@ fn script_runs_commands() {
     assert!(s.run_script(&json!([{"command": "Nope"}])).is_err());
 }
 
+/// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
+/// with a contract alongside its own keys.
+const UNKNOWN_KEYS: [&str; 2] = ["", "not_a_key_of_any_command"];
+
 pub(crate) fn hostile_values() -> Vec<Value> {
     vec![
         Value::Null,
@@ -1456,8 +1460,11 @@ fn a_copy_with_history_undoes_like_the_session_it_copies() {
     assert!(std::sync::Arc::ptr_eq(&original.doc, &before) && original.active_sketch.is_some(), "the copied session is untouched");
 }
 
-/// Every command, every parameter name it documents, every hostile value: no panic escapes and
-/// no command panics internally.
+/// Every command, every parameter name it takes, every hostile value: no panic escapes and no
+/// command panics internally. A command with a contract gets the keys its contract allows and a
+/// few it doesn't ([`UNKNOWN_KEYS`]); one without gets every key in the list below. A key a
+/// contract doesn't allow reaches the handler as any unknown key does, so trying each of the
+/// others' keys on it (about 170, nearly all unknown to it) checked the same thing 170 times.
 #[test]
 fn hostile_params_never_panic() {
     // `file.slicers` gets every hostile value like every command, but lists made-up slicers (none)
@@ -1467,7 +1474,8 @@ fn hostile_params_never_panic() {
     let _turn = mesh_convert::CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let _reset = mesh_convert::MadeUp;
     *crate::slicers::TEST_DETECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
-    let keys = [
+    // Keys a command without a contract may read: its parameter text doesn't say exactly.
+    let keys_without_contract = [
         "a",
         "add",
         "anchor",
@@ -1644,14 +1652,23 @@ fn hostile_params_never_panic() {
         "with",
     ];
     // Commands are independent; worker threads take them one at a time (their costs vary a lot).
-    let ids: Vec<&str> = command_specs()
+    let commands: Vec<(&str, Vec<String>)> = command_specs()
         .iter()
-        .map(|spec| spec.id)
-        .filter(|id| {
-            !matches!(*id, "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg")
+        .filter(|spec| {
+            !matches!(
+                spec.id,
+                "doc.open" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh" | "sketch.export_dxf" | "sketch.export_svg"
+            )
         }) // file system side effects are covered by their own tests
+        .map(|spec| {
+            let keys: Vec<String> = match spec.contract {
+                Some(contract) => contract.allowed_keys().iter().cloned().chain(UNKNOWN_KEYS.iter().map(|k| k.to_string())).collect(),
+                None => keys_without_contract.iter().map(|k| k.to_string()).collect(),
+            };
+            (spec.id, keys)
+        })
         .collect();
-    assert!(ids.contains(&"inspect.classify_points"), "exact point inspection must receive every hostile value");
+    assert!(commands.iter().any(|(id, _)| *id == "inspect.classify_points"), "exact point inspection must receive every hostile value");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let internal: Vec<String> = std::thread::scope(|scope| {
@@ -1659,7 +1676,8 @@ fn hostile_params_never_panic() {
             .map(|_| {
                 scope.spawn(|| {
                     let mut internal = Vec::new();
-                    while let Some(&id) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    while let Some((id, keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let id = *id;
                         // A model with a sketch, a body and an active sketch, so most commands get far.
                         // Built once per command and copied for each call: SMLib serialises every
                         // call behind one lock, so building the box for each of the ~3000 calls
@@ -1676,12 +1694,14 @@ fn hostile_params_never_panic() {
                         let _ = start.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [5, 5]}));
                         for v in hostile_values() {
                             for k in keys {
+                                let k = k.as_str();
                                 if k == "path"
                                     && (id.starts_with("parameters.")
                                         || id == "timeline.export_script"
                                         || matches!(
                                             id,
                                             "file.export_3mf"
+                                                | "file.package"
                                                 | "file.export_mjcf"
                                                 | "file.export_obj"
                                                 | "file.export_sdf"
@@ -1691,17 +1711,18 @@ fn hostile_params_never_panic() {
                                                 | "file.export_urdf_options"
                                         ))
                                 {
-                                    continue; // parameter, script and export files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, package and export files: covered by their own tests (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });
                                 if let Err(EngineError::Internal(id, msg)) = s.execute(id, &p) {
                                     internal.push(format!("{id} {p}: {msg}"));
                                 }
-                                // Whole-value hostility too.
-                                if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
-                                    internal.push(format!("{id} {v}: {msg}"));
-                                }
+                            }
+                            // Whole-value hostility too, once per value: it names no key.
+                            let mut s = copy_with_history(&start);
+                            if let Err(EngineError::Internal(id, msg)) = s.execute(id, &v) {
+                                internal.push(format!("{id} {v}: {msg}"));
                             }
                         }
                     }

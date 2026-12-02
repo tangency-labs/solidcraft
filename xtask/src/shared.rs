@@ -29,7 +29,26 @@ const SCRATCH_TARGET: &str = "target/xtask-shared-target";
 /// The vendored solidcore tree, whose crates a shared crate may depend on.
 const SOLIDCORE: &str = "solidcore";
 
+/// `cargo xtask shared`: every shared crate, its tests built and run (CI's "Shared crates build
+/// on their own" job).
 pub fn run(root: &Path) -> Result<(), String> {
+    check(root, None, Tests::Run)
+}
+
+/// Whether a shared crate's scratch workspace runs its tests or only builds them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tests {
+    Run,
+    /// Build them only (`cargo test --no-run`): the checks before a push run every shared crate's
+    /// tests in the workspace anyway, and CI runs them on their own too.
+    Build,
+}
+
+/// The rule checks for every shared crate, then the scratch-workspace build of each one that
+/// `changed` (paths from the repository root) can affect; `None`: every one. A shared crate is
+/// affected by a change to any crate it copies along, to the root manifest or lockfile, to
+/// solidcore/ (which it may use) or to this check.
+pub fn check(root: &Path, changed: Option<&[String]>, tests: Tests) -> Result<(), String> {
     let meta = crate::metadata()?;
     let crates = layers::from_metadata(&meta, None)?;
     let dirs = manifest_dirs(&meta)?;
@@ -54,8 +73,16 @@ pub fn run(root: &Path) -> Result<(), String> {
 
     let root_manifest = read_toml(&root.join("Cargo.toml"))?;
     let shared_dirs: BTreeMap<PathBuf, &str> = shared.iter().map(|&n| Ok((canonical(&dir_of(n)?)?, n))).collect::<Result<_, String>>()?;
+    let mut skipped = Vec::new();
     for &name in &shared {
         let closure = shared_closure(name, &crates);
+        if let Some(paths) = changed {
+            let dirs: Vec<String> = closure.iter().map(|m| Ok(relative(root, &dir_of(m)?))).collect::<Result<_, String>>()?;
+            if !affected(&dirs, paths) {
+                skipped.push(name);
+                continue;
+            }
+        }
         let scratch = root.join(SCRATCH).join(layers::short_name(name));
         if scratch.exists() {
             std::fs::remove_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
@@ -80,11 +107,37 @@ pub fn run(root: &Path) -> Result<(), String> {
         }
         let mut c = crate::cargo();
         c.current_dir(&scratch).env("CARGO_TARGET_DIR", root.join(SCRATCH_TARGET)).args(["test", "--profile", "ci", "-p", name]);
-        crate::run(c, &format!("cargo test --profile ci -p {name} (shared crate {name} on its own: {})", members.join(", ")))
+        let no_run = if tests == Tests::Build { " --no-run" } else { "" };
+        c.args(no_run.split_whitespace());
+        crate::run(c, &format!("cargo test --profile ci -p {name}{no_run} (shared crate {name} on its own: {})", members.join(", ")))
             .map_err(|e| format!("shared crate {name} does not build and test on its own: {e}"))?;
     }
-    println!("shared: {} shared crate(s) build and test on their own", shared.len());
+    let checked = shared.len() - skipped.len();
+    let what = if tests == Tests::Build { "build with their tests" } else { "build and test" };
+    println!("shared: {checked} shared crate(s) {what} on their own");
+    if !skipped.is_empty() {
+        println!("shared: the change touches nothing these build from, so not built: {}", skipped.join(", "));
+    }
     Ok(())
+}
+
+/// `dir` relative to `root`, with `/` between folders and a trailing `/`.
+fn relative(root: &Path, dir: &Path) -> String {
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    let rel: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    format!("{}/", rel.join("/"))
+}
+
+/// Whether a change to `paths` can affect a shared crate built from the crates in `dirs` (each
+/// relative, ending in `/`): see [`check`].
+fn affected(dirs: &[String], paths: &[String]) -> bool {
+    paths.iter().any(|p| {
+        p == "Cargo.toml"
+            || p == "Cargo.lock"
+            || p.starts_with("solidcore/")
+            || p == "xtask/src/shared.rs"
+            || dirs.iter().any(|d| p.starts_with(d.as_str()))
+    })
 }
 
 /// Package name to the directory holding its Cargo.toml.
@@ -367,6 +420,26 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shared_crate_is_checked_when_its_crates_the_manifests_solidcore_or_this_check_change() {
+        let dirs = ["crates/color/".to_string(), "crates/display-units/".to_string()];
+        let touches = |path: &str| affected(&dirs, &[path.to_string()]);
+        for path in [
+            "crates/color/src/lib.rs",
+            "crates/display-units/Cargo.toml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "solidcore/crates/x/src/a.rs",
+            "xtask/src/shared.rs",
+        ] {
+            assert!(touches(path), "{path}");
+        }
+        for path in ["crates/colour/src/lib.rs", "crates/engine/src/lib.rs", "crates/engine/Cargo.toml", "docs/layers.md", "xtask/src/ci.rs"] {
+            assert!(!touches(path), "{path}");
+        }
+        assert_eq!(relative(Path::new("/r"), Path::new("/r/crates/color")), "crates/color/");
+    }
+
     use super::*;
 
     fn found(src: &str, base: &str, crate_dir: &str) -> Vec<(String, bool)> {
