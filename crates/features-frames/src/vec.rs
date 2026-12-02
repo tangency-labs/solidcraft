@@ -286,7 +286,7 @@ pub fn record_v3(p: Vec3) -> solidcraft_kernel_api::Vec3 {
 }
 
 /// A plane's frame: its origin and its in-plane axes, as given (unit and square when made so).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
     /// Its origin.
     pub origin: [f64; 3],
