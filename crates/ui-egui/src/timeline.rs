@@ -18,6 +18,19 @@ use solidcraft_engine::doc::Document;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
+/// Whether the History timeline bar is open now. The panel layout holds the effective state (a
+/// panel closed from its host menu keeps its instance with `requested_open` false), and the
+/// window's flag is the fallback for a layout without a History instance yet. While History is
+/// shown inside the Browser, the separate timeline bar is hidden.
+pub(crate) fn panel_open(app: &SolveApp) -> bool {
+    if app.preferences.history_in_browser {
+        return false;
+    }
+    app.panel_runtime()
+        .and_then(|runtime| runtime.layout().layout().instances.iter().find(|panel| panel.id.0 == "history").map(|panel| panel.requested_open))
+        .unwrap_or(app.ui.show_timeline)
+}
+
 /// Apply transport actions from the current marker; endpoints stay bounded, including an
 /// empty design. All orientations reach the same rollback command.
 pub(crate) fn run_transport(app: &mut SolveApp, control: crate::ui_kit::HistoryTransport) {
@@ -219,20 +232,59 @@ fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u
     face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
 }
 
-/// The feature of the face, edge or vertex under the pointer in the view.
+/// The sketch feature `id`, when the design has one.
+fn sketch_feature(app: &SolveApp, id: u64) -> Option<u64> {
+    app.session.doc.feature(id).filter(|feature| matches!(feature.kind, FeatureKind::Sketch { .. })).map(|feature| feature.id)
+}
+
+/// The construction plane, axis or point feature named `name`; an origin plane or axis has none.
+fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
+    app.session
+        .doc
+        .features
+        .iter()
+        .find(|feature| {
+            feature.name == name
+                && matches!(
+                    feature.kind,
+                    FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. }
+                )
+        })
+        .map(|feature| feature.id)
+}
+
+/// The feature of what is under the pointer in the view: the feature that made a face, edge or
+/// vertex, the sketch of a sketch curve, point or profile, or a construction plane, axis or point.
 pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
+    use crate::viewport::Hit;
     match &app.viewport.hover {
-        Some(crate::viewport::Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
-        Some(crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
+        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(
+            Hit::SketchPoint { sketch, .. }
+            | Hit::SketchPoint3d { sketch, .. }
+            | Hit::PlacedSketchPoint { sketch, .. }
+            | Hit::SketchMidpoint { sketch, .. }
+            | Hit::SketchCurve { sketch, .. }
+            | Hit::Profile { sketch, .. },
+        ) => sketch_feature(app, *sketch),
+        Some(Hit::Plane { name, .. } | Hit::Axis { name } | Hit::ConstructionPoint { name }) => construction_feature(app, name),
         _ => None,
     }
 }
 
-/// The feature of the first face or edge picked in the view.
+/// The feature of the first face, edge, sketch profile or curve, or construction plane, axis or
+/// point picked in the view.
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
+    use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
-        solidcraft_engine::Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
-        solidcraft_engine::Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
+        Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Profile { sketch, .. }
+        | Sel::ExternalSketchCurve { sketch, .. }
+        | Sel::ExternalSketchPoint { sketch, .. }
+        | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => construction_feature(app, name),
         _ => None,
     })
 }
@@ -878,6 +930,9 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    if reply.get("link_warning").is_some() {
+        return None;
+    }
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
         Some(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")))
@@ -989,6 +1044,36 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
     // The chat's picker takes the step into Features whichever list is active (#11318).
     if let Some(d) = app.dialog.as_mut() {
         d.activate_input_taking(crate::selection::FEATURES);
+    }
+    // A construction plane, axis or point clicked in History or Browser Features stands for its
+    // construction geometry for non-Chat dialogs (#25338): route it through `Dialog::candidate`
+    // like a Browser Construction click, and never put it in a pattern/mirror's Features list.
+    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, crate::dialogs::Kind::ChatContext))
+        && let Some(construction) = viewport_sel_of_feature(&app.session.doc, id)
+    {
+        let hit = match &construction {
+            solidcraft_engine::Sel::Plane { name } => Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default() }),
+            solidcraft_engine::Sel::Axis { name } => Some(crate::viewport::Hit::Axis { name: name.clone() }),
+            solidcraft_engine::Sel::ConstructionPoint { name } => Some(crate::viewport::Hit::ConstructionPoint { name: name.clone() }),
+            _ => None,
+        };
+        if let Some(sel) = app.dialog.as_ref().zip(hit.as_ref()).and_then(|(d, hit)| d.candidate(&app.session, hit)) {
+            if matches!(sel, solidcraft_engine::Sel::Plane { .. })
+                && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
+                && let Some(d) = app.dialog.take()
+            {
+                crate::command_sketch::begin(app, d, Some(sel));
+                return true;
+            }
+            if let Some(d) = app.dialog.as_mut() {
+                let toggle = modifiers.command || modifiers.ctrl;
+                if toggle || !d.active_input().is_some_and(|i| i.items.contains(&sel)) {
+                    d.pick(&app.session, sel);
+                }
+            }
+            return true;
+        }
+        return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
     }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
@@ -1384,8 +1469,19 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
     let strip_rect = Rect::from_min_max(pos2(x, r.top()), r.right_bottom());
     let rows = BarRows::cached(app, ui);
     let mut heads = Vec::new();
+    let mut tails = Vec::new();
     let out = {
-        let mut steps = BarSteps { app: &mut *app, history: &history, strip: &strip, rows: &rows, reveal, marker, marker_view, heads: &mut heads };
+        let mut steps = BarSteps {
+            app: &mut *app,
+            history: &history,
+            strip: &strip,
+            rows: &rows,
+            reveal,
+            marker,
+            marker_view,
+            heads: &mut heads,
+            tails: &mut tails,
+        };
         history_bar::strip(ui, &bar, r, strip_rect, ("history_strip", history.within), &mut steps)
     };
     crate::semantic_content::set_timeline_feature_hover(app, out.hovered);
@@ -1425,11 +1521,13 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
                 let _ = app.run_heavy("timeline.roll_to", if slot >= n { json!({}) } else { json!({ "position": slot }) });
             }
             // Crossing the marker rolls the feature back or forward, in the same step.
-            // Dropped on an open folder's chip or past it, a feature may join it at its start.
+            // Dropped on an open folder's chip or past it, a feature may join it at its start; in
+            // its tray right of its last feature, at its end (#24332).
             history_bar::Action::Reorder { step, slot, before } => {
                 let x = ui.input(|i| i.pointer.hover_pos()).map_or(f32::NEG_INFINITY, |p| p.x);
                 let past: Vec<u64> = heads.iter().filter(|(_, left)| *left <= x).map(|(id, _)| *id).collect();
-                crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n), &past);
+                let within: Vec<u64> = tails.iter().filter(|(_, right)| x <= *right).map(|(id, _)| *id).collect();
+                crate::timeline_folders::drop_feature(app, &history.folders, step, position(slot, before), before, marker.min(n), &past, &within);
             }
         }
     }
@@ -1465,6 +1563,8 @@ struct BarSteps<'a> {
     marker_view: usize,
     /// Each open folder's id and its chip's left edge, as drawn.
     heads: &'a mut Vec<(u64, f32)>,
+    /// Each open folder's id and its tray's right edge, as drawn.
+    tails: &'a mut Vec<(u64, f32)>,
 }
 
 impl history_bar::Contents for BarSteps<'_> {
@@ -1489,6 +1589,8 @@ impl history_bar::Contents for BarSteps<'_> {
             .chain(app.dialog.as_ref().map(|dialog| dialog.items()).unwrap_or_default().iter().filter_map(feature_of))
             .collect();
         let editing = crate::timeline_scope::focus(app).unwrap_or(0);
+        // The open runs and folders the entries are in, innermost last: a folder's id, a run's none.
+        let mut open: Vec<Option<u64>> = Vec::new();
         for entry in history.entries.iter().copied() {
             let i = match entry {
                 crate::timeline_fold::Entry::Feature(i) => i,
@@ -1496,6 +1598,9 @@ impl history_bar::Contents for BarSteps<'_> {
                     let rect = s.chip(group.start, group.end, group.open, group.depth, |ui, p, at| {
                         crate::timeline_fold::group_chip(app, ui, p, at, &group, history, strip)
                     });
+                    if group.open {
+                        open.push(None);
+                    }
                     let holds = self.reveal.is_some_and(|k| group.start <= k && k < group.end && (!group.open || group.component == editing));
                     if reveal_once(s.ui(), &mut self.reveal, holds, rect, egui::Align::Min) {
                         app.tree.timeline_reveal = None;
@@ -1508,6 +1613,7 @@ impl history_bar::Contents for BarSteps<'_> {
                     });
                     if folder.open {
                         self.heads.push((folder.id, rect.left()));
+                        open.push(Some(folder.id));
                     }
                     let holds = self.reveal.is_some_and(|k| folder.start <= k && k < folder.end && !folder.open);
                     if reveal_once(s.ui(), &mut self.reveal, holds, rect, egui::Align::Min) {
@@ -1522,7 +1628,10 @@ impl history_bar::Contents for BarSteps<'_> {
                     continue;
                 }
                 crate::timeline_fold::Entry::End(_) => {
-                    s.end_tray();
+                    let right = s.end_tray();
+                    if let (Some(Some(id)), Some(right)) = (open.pop(), right) {
+                        self.tails.push((id, right));
+                    }
                     continue;
                 }
             };
@@ -2040,6 +2149,7 @@ mod tests {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
             body_name_template: None,
+            body_name_start: None,
             features: Vec::new(),
             bodies: Vec::new(),
             placements: Vec::new(),
@@ -2059,6 +2169,7 @@ mod tests {
                 start: None,
                 start_fraction: None,
                 follow_frame: true,
+                from_seed: true,
             },
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
@@ -3046,6 +3157,36 @@ mod tests {
             assert!(shown(&h), "left={left}: Find in Timeline scrolled the found feature into the timeline");
             assert!(h.app.tree.timeline_reveal.is_none(), "left={left}: the request is done once drawn");
         }
+    }
+
+    /// A sketch or construction plane under the pointer or picked in the view lights its own
+    /// timeline item, as a face lights the feature that made it (#25290); an origin plane has none.
+    #[test]
+    fn a_sketch_or_construction_plane_hovered_or_picked_in_the_view_lights_its_timeline_item() {
+        use crate::viewport::Hit;
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Outline").unwrap().id;
+        let shelf = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.viewport.hover_feature = None;
+
+        h.app.viewport.hover = Some(Hit::Profile { sketch, index: 0 });
+        assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered profile lights its sketch");
+        h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "x".into(), straight: true, point: Default::default(), ink_frame: None });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(sketch), "a hovered curve lights its sketch");
+        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default() });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(shelf), "a hovered construction plane lights itself");
+        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default() });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), None, "an origin plane is in no timeline");
+        h.app.viewport.hover = None;
+
+        h.app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+        assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a picked profile lights its sketch");
+        h.app.run("select.set", json!({"items": [{"type": "plane", "name": "Shelf"}]})).unwrap();
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(shelf), "a picked construction plane lights itself");
     }
 
     /// A face picked in the view lights the feature that made it, the hole rather than the block
@@ -4206,6 +4347,34 @@ mod tests {
         h.settle();
         assert_eq!(order(&h), ["B", "D", "A", "C"]);
         assert!(folder_names(&h, &[("One", &["A", "C"])]), "dropped left of the folder, it stays out: {:?}", folders(&h));
+    }
+
+    /// A feature dropped on the right half of an open folder's last feature, inside its tray,
+    /// joins the folder at its end; dropped past the tray, before the next feature, it stays out
+    /// (#24332).
+    #[test]
+    fn a_feature_dropped_after_an_open_folders_last_feature_joins_it_at_its_end() {
+        use crate::scenario::handle_at;
+        let mut h = boxes(&["A", "B", "C", "D", "E"]);
+        assert_eq!(h.call("ui.prefs", json!({"history_bar_groups": true}))["ok"], true);
+        h.app.run("timeline.group", json!({"name": "Mid", "features": ["B", "C"]})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "timeline-folder-chip:Mid"}})).unwrap();
+        let order = |h: &Harness| h.app.session.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+
+        // Past the tray, on D's left half: after the folder, as before.
+        let (d, e) = (handle_at("timeline:D").unwrap(), handle_at("timeline:E").unwrap());
+        h.step(&json!({"drag": [[e.x, e.y], [d.x - 12.0, d.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "C", "E", "D"]);
+        assert!(folder_names(&h, &[("Mid", &["B", "C"])]), "dropped past the tray, it stays out: {:?}", folders(&h));
+
+        // On C's right half, inside the tray: last in the folder.
+        let (c, d) = (handle_at("timeline:C").unwrap(), handle_at("timeline:D").unwrap());
+        h.step(&json!({"drag": [[d.x, d.y], [c.x + 12.0, c.y]]})).unwrap();
+        h.settle();
+        assert_eq!(order(&h), ["A", "B", "C", "D", "E"]);
+        assert!(folder_names(&h, &[("Mid", &["B", "C", "D"])]), "dropped after the last feature in the tray, it joins it: {:?}", folders(&h));
     }
 
     /// An assembly's STEP file (here one cylinder placed twice) shows as one folded chip named

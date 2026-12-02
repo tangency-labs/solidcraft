@@ -410,3 +410,32 @@ fn fix_keeps_the_generic_constraint_hint_with_projection_ui_off_or_on() {
         assert_eq!(h.app.status.as_ref().unwrap().0, tr!(h.app, "sketch.hint.constraint.generic"));
     }
 }
+
+/// #24334: two points and the Y axis selected in the view, in any order, then the Symmetry
+/// button: the points are mirrored in the axis at once. Before, nothing was applied and the tool
+/// started without picks, though a selected line in place of the axis was taken.
+#[test]
+fn two_points_and_a_selected_origin_axis_apply_symmetry_at_once() {
+    // p, q, and the Y axis away from the origin point.
+    let at = [[10.0, 5.0], [-12.0, -3.0], [0.0, 6.0]];
+    for order in ORDERS {
+        let mut h = Harness::new();
+        h.app.set_origin_shown(true);
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.point", json!({"point":[10,5],"id":"p"})).unwrap();
+        h.app.run("sketch.point", json!({"point":[-12,-3],"id":"q"})).unwrap();
+        h.app.cam.distance = 120.0;
+        h.settle();
+        for (n, i) in order.iter().enumerate() {
+            let xy = at[*i];
+            let spot = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+            h.step(&json!({ "click": spot, "shift": n > 0 })).unwrap();
+        }
+        assert!(h.app.session.selection.contains(&solidcraft_engine::Sel::Axis { name: "Y".into() }), "{order:?}: {:?}", h.app.session.selection);
+        assert_eq!(h.app.session.selection.len(), 3, "{order:?}: {:?}", h.app.session.selection);
+        h.step(&json!({ "start": "sketch.constraint.symmetry" })).unwrap();
+        let (p, q) = (point(&h, "p"), point(&h, "q"));
+        assert!((p.x + q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "{order:?}: mirrored in the Y axis: {p:?} {q:?} ({:?})", h.app.status);
+        assert!(h.app.tool.is_none(), "{order:?}: no tool is left waiting for picks");
+    }
+}

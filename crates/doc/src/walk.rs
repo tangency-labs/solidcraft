@@ -83,6 +83,7 @@ impl Walk for solidcraft_kernel::DraftCorner {}
 impl Walk for crate::MorphMapMode {}
 impl Walk for crate::MorphProjection {}
 impl Walk for crate::document::Direction {}
+impl Walk for crate::document::HoleMeasure {}
 impl Walk for crate::document::PatternDistance {}
 // A sheet pick names a sheet metal joint, not a body, sketch or feature, and holds no expression.
 impl Walk for crate::document::SheetPick {}
@@ -97,6 +98,7 @@ impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::MeshData {}
 impl Walk for crate::document::RevolveConvention {}
+impl Walk for crate::document::LoftTip {}
 impl Walk for crate::document::RailFit {}
 impl Walk for crate::document::DomeShape {}
 impl Walk for crate::document::CoilSection {}
@@ -115,7 +117,7 @@ impl Walk for crate::shaft_spline::SplineForm {}
 impl Walk for crate::shaft_spline::SplineMake {}
 impl Walk for crate::shaft_spline::SplineCorner {}
 impl Walk for crate::shaft_spline::SplineMaster {}
-impl Walk for crate::thread_forms::ThreadForm {}
+impl Walk for crate::thread_forms::ThreadItem {}
 impl Walk for crate::thread_forms::ThreadHand {}
 impl Walk for crate::thread_forms::ThreadTip {}
 impl Walk for crate::thread_forms::SteepFlank {}

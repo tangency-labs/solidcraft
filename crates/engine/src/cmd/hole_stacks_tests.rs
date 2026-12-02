@@ -1,7 +1,8 @@
 //! Tests for `inspect.hole_stacks`: holes that line up through touching bodies. The expected
 //! values are derived by hand from each fixture's geometry.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 

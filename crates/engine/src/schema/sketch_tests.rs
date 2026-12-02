@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     AxisAlignParams, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, ConstraintResult, EqualParams, EqualResult, FixParams,
@@ -70,7 +71,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MidpointParams>(), &["a", "b", "if_redundant", "line", "point", "sketch"]);
     assert_keys(input_schema_for::<ParallelParams>(), &["a", "b", "if_redundant", "sketch"]);
     assert_keys(input_schema_for::<PerpendicularParams>(), &["a", "b", "if_redundant", "sketch"]);
-    assert_keys(input_schema_for::<SymmetryParams>(), &["a", "b", "line", "point", "sketch"]);
+    assert_keys(input_schema_for::<SymmetryParams>(), &["a", "b", "line", "mode", "point", "sketch"]);
     assert_keys(input_schema_for::<TangentParams>(), &["a", "b", "if_redundant", "sketch"]);
 }
 

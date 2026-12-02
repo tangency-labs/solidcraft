@@ -20,6 +20,7 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
     cut_tint: true,
     replaced_ghost: true,
     glass_new: false,
+    wireframe: false,
 };
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).

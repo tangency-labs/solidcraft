@@ -41,6 +41,7 @@ mod ui_containers;
 mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
+mod web_size;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -110,13 +111,14 @@ commands:
                   kernel operations, operand records, fix set and expected values in
                   DIR/<area>/<case>.json and DIR/manifest.json, every case not expressible as
                   kernel input listed with its reasons; with --ladder too
-  known-failing --junit PATH... [--list FILE] [--quarantine FILE]
+  known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
                   tests/KNOWN_FAILING_TESTS (or FILE): fails
                   on a test that failed and is not listed, and on a listed test that passed
-                  (fixed: take its line off); a listed test that did not run is neither. CI's
-                  test jobs run it after nextest
+                  (fixed: take its line off); a listed test that did not run is neither. An empty
+                  or cut-short report fails, and with --nextest-exit (nextest's exit code) so does
+                  a report that disagrees with it. CI's test jobs run it after nextest
   action-matrix [--bless] [--results FILE] [--from DIR]
                   try every ordinary action on every face, edge, vertex and body of the design
                   corpus and compare with tests/action_matrix/baseline.json (--bless rewrites it;
@@ -180,6 +182,11 @@ commands:
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
+  web-size [--site DIR] [--budget FILE]
+                  the web build's wasm files (default: dist/web): raw, gzip and code-section sizes,
+                  code by crate when a name section is left, against xtask/web-size-budget.toml;
+                  fails on a wasm over its budget and prints the table to commit. Pages runs it on
+                  the release build it publishes
   perf-big [-- TEST ARGS]
                   the big-design benchmark: a generated robot of about 2,500 bodies opened in
                   the headless app, each common interaction timed frame by frame (stalls over
@@ -269,6 +276,7 @@ fn main() -> ExitCode {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied();
             web_offline_test::run(&root(), site, true)
         }
+        Some("web-size") => web_size::run(&root(), &rest),
         Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");
@@ -421,6 +429,8 @@ fn cmd_layers() -> Result<(), String> {
     let adapter = std::fs::read_to_string(root().join(layers::ADAPTER_LIST)).map_err(|e| format!("{}: {e}", layers::ADAPTER_LIST))?;
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
+    let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
+    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;

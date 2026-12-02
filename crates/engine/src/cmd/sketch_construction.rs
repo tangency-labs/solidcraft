@@ -6,7 +6,7 @@ use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
-use super::sketch::{CONNECT_TOL, add_c, curve_ref, edit, ids_of, line_or_axis_ref, line_pts, req_parg, result};
+use super::sketch::{CONNECT_TOL, add_c, curve_ref, edit, ids_of, line_or_axis_ref, line_pts, req_parg, result, untie_offset_corners};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, expr, num, str_, vec2};
 use crate::schema::sketch_create::{ConstructionLineParams, ConstructionLineResult, CrosshairsParams};
@@ -453,7 +453,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             c.infinite = length.is_none();
             c.construction = construction;
         }
-        let mut cons = Vec::new();
+        let (_, mut cons) = untie_offset_corners(sk, l)?;
         let kind = match (mode, reference) {
             ("horizontal", _) => Some(ConstraintKind::Horizontal { l }),
             ("vertical", _) => Some(ConstraintKind::Vertical { l }),

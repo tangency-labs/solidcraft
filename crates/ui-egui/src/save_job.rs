@@ -4,7 +4,7 @@
 //! a file picker, and the outcome is taken up as running the command here would have left it.
 
 use serde_json::Value;
-use solidcraft_engine::Session;
+use solidcraft_engine::{EngineError, Session};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::SolveApp;
@@ -12,7 +12,7 @@ use crate::SolveApp;
 /// A save being written on a worker thread.
 pub struct Saving {
     command: &'static str,
-    done: std::sync::mpsc::Receiver<(Session, Result<Value, String>, bool)>,
+    done: Receiver<(Session, solidcraft_engine::Result<Value>)>,
     /// How far the file is written, and its Cancel: until the file is replaced, a cancelled save
     /// leaves the file and its backup as they were, and the design unsaved.
     pub(crate) progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
@@ -65,7 +65,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {
-        app.set_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
+        app.set_localized_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
@@ -96,18 +96,18 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let job = std::thread::Builder::new().name("save".into()).spawn(move || {
-            let r = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
-            // A cancelled save is the engine's cancellation, not an error: carry it as such
-            // rather than reading the message again (the panel's outcome depends on it).
-            let cancelled = matches!(&r, Err(solidcraft_engine::EngineError::Cancelled(_)));
-            let r = r.map_err(|e| e.to_string());
-            let _ = tx.send((copy, r, cancelled));
+            let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
+            let _ = tx.send((copy, result));
         });
         if job.is_ok() {
             app.saving = Some(Saving { command, done: rx, progress });
             return true;
         }
-        // No thread to write on: save here, as before.
+        // No worker could start: check before the synchronous save so it can still offer a copy.
+        if command == "file.save" && params.get("overwrite").and_then(Value::as_bool) != Some(true) && app.session.disk_changed() {
+            app.disk_prompt = true;
+            return false;
+        }
     }
     let r = app.run(command, params);
     offer_container(app, &r);
@@ -189,11 +189,11 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
         app.home.add_recent(path);
         crate::home::remember_session(&mut app.home, &copy);
         let status = tr!(app, "ui.design_saved", path = crate::display_user_path(path));
-        app.set_status(status, false);
+        app.set_localized_status(status, false);
     }
     if dirty && let Some(path) = copy.path.as_deref() {
         let status = tr!(app, "ui.browser_saved_earlier", path = crate::display_user_path(path));
-        app.set_status(status, false);
+        app.set_localized_status(status, false);
     }
     show_warning(app, &result);
     if active {
@@ -237,13 +237,24 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     };
     let Some(Saving { command, .. }) = app.saving.take() else { return };
     let (r, cancelled) = match outcome {
-        Some((copy, Ok(v), _)) => {
+        Some((copy, Ok(v))) => {
             let previous = app.session.path.clone();
             app.session.adopt_save(&copy);
             crate::control::post_design_saved(app, &copy.document_id, previous);
             (Ok(v), false)
         }
-        Some((_, Err(e), cancelled)) => (Err(e), cancelled),
+        // Checking the bytes can take time on a synced drive. The worker asks here only for
+        // the interactive Save of the design still on screen. A close waits for the answer.
+        Some((copy, Err(EngineError::FileChangedOnDisk(path))))
+            if command == "file.save"
+                && app.session.uid == copy.uid
+                && app.session.document_id == copy.document_id
+                && app.session.path.as_deref() == Some(path.as_str()) =>
+        {
+            app.disk_prompt = true;
+            return;
+        }
+        Some((_, Err(e))) => (Err(e.to_string()), matches!(e, EngineError::Cancelled(_))),
         None => (Err(format!("{command}: the save stopped")), false),
     };
     let outcome = match &r {
@@ -276,6 +287,7 @@ fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::tr;
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -291,6 +303,40 @@ mod tests {
             receive
         }));
         writes
+    }
+
+    #[test]
+    fn browser_save_refusals_leave_the_document_dirty_and_keep_its_path() {
+        let mut h = crate::scenario::Harness::new();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let original = h.app.session.doc.to_json();
+        for path in ["/x/part.sc", "/upload/part.sc", "/opfs/folder/part.sc", "/disk/unknown/part.sc"] {
+            assert!(super::start(&mut h.app, "file.save_as", json!({"path":path})));
+            let (sent_path, _, done) = writes.borrow_mut().pop().unwrap();
+            assert_eq!(sent_path, path);
+            done.send(Err("use Save As to choose the file again".into())).unwrap();
+            super::tick(&mut h.app, false);
+            assert!(h.app.session.is_dirty());
+            assert!(h.app.session.path.is_none());
+            assert_eq!(h.app.session.doc.to_json(), original);
+            assert!(h.app.home.recent.is_empty());
+            assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        }
+        let allowed = h.dir.join("part.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path":allowed})));
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(h.app.session.path.as_deref(), allowed.to_str());
+        h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"operation":"new"})).unwrap();
+        assert!(super::start(&mut h.app, "file.save", json!({})));
+        let (sent_path, _, done) = writes.borrow_mut().pop().unwrap();
+        assert_eq!(Some(sent_path.as_str()), allowed.to_str());
+        done.send(Err("permission denied".into())).unwrap();
+        super::tick(&mut h.app, false);
+        assert!(h.app.session.is_dirty());
+        assert_eq!(h.app.session.path.as_deref(), allowed.to_str());
     }
 
     #[test]
@@ -316,6 +362,103 @@ mod tests {
         assert!(!h.app.session.is_dirty(), "the shown tab is unaffected");
         assert!(h.app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains("quota exceeded")));
         assert!(h.app.home.recent.is_empty());
+    }
+
+    /// A design file named like an English engine sentence, which German must not rewrite.
+    #[cfg(unix)]
+    const STITCH_FILE: &str = "Stitch result `A` remains open (boundary edges: 2).sc";
+
+    #[cfg(unix)]
+    fn said(app: &crate::SolveApp) -> String {
+        app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
+    }
+
+    /// A template saved as `.scdwg` names the file, and a design's name in the wait for an
+    /// assembly's links is its name: neither is an engine sentence, so both stay as they are in German.
+    #[cfg(unix)]
+    #[test]
+    fn rt_german_template_saved_as_scdwg_keeps_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let file = format!("{sentence}scdwg");
+        let path = h.dir.join(&file).to_string_lossy().into_owned();
+        h.app.finish_command("drawing.template.save", &Ok(json!({"path": path, "renamed_from": "t.json"})));
+        let status = said(&h.app);
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        assert_eq!(status, tr!(language, "drawing.template_saved_as_scdwg", name = &file));
+        assert!(!status.contains(&stitch), "{status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rt_german_save_wait_keeps_a_stitch_diagnostic_design_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence);
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let path = h.dir.join("a.scad").to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = sentence.to_string();
+        crate::edit_in_place::fake_refresh(&mut h.app, &path);
+        assert!(!super::start(&mut h.app, "file.save", json!({})));
+        let status = said(&h.app);
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        assert_eq!(status, tr!(language, "ui.edit_in_place_save_waits", name = sentence));
+        assert!(!status.contains(&stitch), "{status}");
+    }
+
+    /// A save says where the file went, and the file's name is shown as it is in German: for the
+    /// shown tab (`file.save`), for a tab behind that was saved, and for a tab whose changes came
+    /// after the file was written.
+    #[cfg(unix)]
+    #[test]
+    fn german_save_statuses_keep_a_stitch_diagnostic_file_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let stitch = crate::i18n::tr_diagnostic("Stitch result `A` remains open (boundary edges: 2).");
+        assert_ne!(stitch, "Stitch result `A` remains open (boundary edges: 2).", "the sample is a known engine sentence");
+        // The shown tab, saved on this thread.
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let path = h.dir.join(STITCH_FILE).to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        h.app.finish_command("file.save", &Ok(json!({"path": path})));
+        assert_eq!(said(&h.app), tr!("ui.design_saved", path = &path));
+        assert!(!said(&h.app).contains(&stitch), "{}", said(&h.app));
+        // A tab behind, saved by the host.
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let path = h.dir.join(STITCH_FILE).to_string_lossy().into_owned();
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path})));
+        crate::documents::new_tab(&mut h.app);
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(said(&h.app), tr!("ui.design_saved", path = &path));
+        assert!(!said(&h.app).contains(&stitch), "{}", said(&h.app));
+        // The shown tab, changed while the host wrote.
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        let writes = browser_writes(&mut h.app);
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let path = h.dir.join(STITCH_FILE).to_string_lossy().into_owned();
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path})));
+        h.app.run("solid.sphere", json!({"diameter":5})).unwrap();
+        let (_, _, done) = writes.borrow_mut().pop().unwrap();
+        done.send(Ok(())).unwrap();
+        super::tick(&mut h.app, false);
+        assert_eq!(said(&h.app), tr!("ui.browser_saved_earlier", path = &path));
+        assert!(!said(&h.app).contains(&stitch), "{}", said(&h.app));
     }
 
     #[test]
@@ -507,7 +650,7 @@ mod tests {
         h.app.drain_control(&h.ctx);
         assert!(reply.try_recv().is_err(), "held while the save is written");
         assert_eq!(h.app.session.doc.features.len(), 1);
-        finish.send((copy, Ok(json!({})), false)).unwrap();
+        finish.send((copy, Ok(json!({})))).unwrap();
         super::tick(&mut h.app, false);
         assert!(h.app.saving.is_none() && !h.app.session.is_dirty());
         h.app.drain_control(&h.ctx);
@@ -530,11 +673,31 @@ mod tests {
         h.app.saving = Some(super::Saving { command: "file.save_as", done, progress: Default::default() });
         // A change that reaches the session past the window's guards.
         h.app.session.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
-        finish.send((copy, Ok(json!({})), false)).unwrap();
+        finish.send((copy, Ok(json!({})))).unwrap();
         super::tick(&mut h.app, false);
         assert_eq!(h.app.session.path.as_deref(), path.to_str());
         assert_eq!(h.app.session.doc.name, "Plate");
         assert!(h.app.session.is_dirty(), "the sphere is not in the file");
+    }
+
+    #[test]
+    fn closing_a_design_waits_for_the_save_workers_overwrite_prompt() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("Part.sc");
+        h.app.run("file.save_as", json!({"path": path})).unwrap();
+        h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        std::fs::write(&path, b"other writer").unwrap();
+        crate::documents::close(&mut h.app, 0, false);
+        crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+        assert!(h.app.saving.is_some() && !h.app.disk_prompt);
+        super::tick(&mut h.app, true);
+        assert!(h.app.disk_prompt && crate::documents::saving_to_close(&h.app));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other writer");
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::Overwrite);
+        super::tick(&mut h.app, true);
+        assert!(h.app.session.path.is_none(), "the saved tab has closed");
+        let saved = std::fs::read(path).unwrap();
+        assert_eq!(solidcraft_engine::io::read_design(&saved).unwrap().features.len(), 1);
     }
 
     /// #3044: Save writes on a worker while the window keeps drawing; the design waits (commands
@@ -627,7 +790,7 @@ mod tests {
         };
         assert_eq!(shown(&h), Some(solidcraft_ui_text::tr_by_id("operations.cancelling").to_string()), "drawn while it stops");
         // The worker stops before replacing the file: cancelled, not an error, still unsaved.
-        finish.send((h.app.session.scratch(), Err(format!("{}: save cancelled", path.display())), true)).unwrap();
+        finish.send((h.app.session.scratch(), Err(solidcraft_engine::EngineError::Cancelled("file.save_as".into())))).unwrap();
         super::tick(&mut h.app, false);
         assert!(h.app.saving.is_none() && h.app.session.is_dirty() && !path.exists());
         assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| !error), "{:?}", h.app.status);

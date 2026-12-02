@@ -38,7 +38,8 @@ view.
   `Bracket — SolidCraft`. Unsaved changes add an asterisk: `Bracket * — SolidCraft`.
   Taskbars and window switchers use this title; the application bar itself is unchanged.
   With no design open, the title is `SolidCraft`.
-- **Toolbar.** The workspace switcher (DESIGN) sits on the left. The tabs (MODEL, SURFACE,
+- **Toolbar.** The workspace switcher (DESIGN) sits on the left: click it to change workspace,
+  or right-click it to pick, save or reset the workspace's panel layout. The tabs (MODEL, SURFACE,
   ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW and SHEET METAL) hold sections of commands. SKETCH appears while
   editing a sketch; SHEET METAL is always there and is highlighted for the active sheet body. Both select automatically
   when entered, and the other tabs remain available. Click a
@@ -560,19 +561,21 @@ malformed values are refused with the overlay's one-based position. An overlay m
 `colors`, `radii`, `borders` and `icon_palette`; all their existing key and value checks apply.
 Overlays only select literal tables: there are no scripts, expressions or interpolation.
 
-The optional boolean `accepts_accent` (default `false`) lets the Accent preference apply over the
-theme. Under the themes, **Accent** then puts another accent colour over it: the theme's own (the
-default), one of eight presets, or any colour from the colour picker. It recolours the accent, the
-selected row, the primary buttons, the selection in the view and the File view's primary action;
-the Sketch, Surface and other tabs keep their own colours. A theme without the field shows the
-row disabled, with the reason "This theme keeps its own accent", and ignores a saved accent, which
-is kept for a theme that accepts one. The built-in Light and Dark accept an accent, as do the
-built-in themes Akari, Blueprint, Catppuccin Mocha, Clay, Clay Dark, Cupertino, Graphite, Gruvbox
-Dark and Light, Nord, Nosferatu, Okibi, One Dark, Onyx and Tokyo Night. The others keep their own
-accent: the 1-bit themes, CGA, High Contrast, the green and amber phosphor themes, Platinum 9,
-SolidCraft 95 and the Solarized themes, whose colours are the theme's identity or a fixed standard.
+Every theme has an **Accent** option among its theme options. Its colour buttons are the theme's own
+accent (first, and the default), a neutral, four hues and **Custom**, whose popover has a hue strip and a
+vividness slider. The theme sets the lightness, so every choice keeps text on the accent and on the selected
+row at 4.5:1 and the accent itself at 3:1 on the panel; error, warning, axis and tab colours are never
+touched. A choice recolours the accent, the selected row, the primary buttons, the selection and manipulators
+in the view, the icons' base colour and the File view's primary action. A theme opts out with
+`{"id": "accent", "type": "none"}` in `options`, or overrides any part with
+`{"id": "accent", "type": "accent", ...}`: `swatches` (up to 8: `"own"`, `"#rrggbb"`, `{"hue", "vividness"}`
+or `{"colour", "colors", "icon_palette"}` with overlays for that swatch), `custom` (`false`, or limits
+`hue`, `vividness`, `lightness` and `default`), `default`, `reach` (`controls`, `selection`, `viewport`,
+`logo`, `icons`, `file`), `recipe`, `pin` and `floors` (raise only). The saved value is a swatch position or
+`{"hue", "vividness"}`. The 1-bit themes, CGA and the phosphor themes opt out; High Contrast, Platinum 9,
+SolidCraft 95 and Onyx override.
 
-The optional integer `requires` defaults to 1; this app supports levels through 2. A larger level
+The optional integer `requires` defaults to 1; this app supports levels through 3. A larger level
 loads the authored base value tables, disables options and overlays, and exposes a
 `needs_newer` flag through the theme API for future UI. The theme-definition API can export
 options and overlays intact; the existing token snapshot export keeps its previous shape.
