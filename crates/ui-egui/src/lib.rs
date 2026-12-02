@@ -5384,7 +5384,10 @@ impl SolveApp {
         // A bare tip's press gets more room to slide than a mouse click, from the frame it lands in
         // to the frame it lifts in; then the old distance comes back. egui uses the same distance
         // for a double click's nearness, so a pen's double tap gets the room too. The distance is
-        // egui's one setting for its one pointer, so a mouse pressed while the pen is down gets it too.
+        // egui's one setting for its one pointer, so while the pen is down a mouse or finger click
+        // gets it too, and so does anything else that reads it (Select Other's hold-still slop).
+        // Judging the tap from the pen contact's own travel would mean holding back its moves until
+        // it went 12 points, which would make every pen drag start late.
         let (pressing, after) = self.pointers.bare_tip_press(self.tip_pressing);
         self.tip_pressing = after;
         match (pressing, self.click_dist_before_pen) {

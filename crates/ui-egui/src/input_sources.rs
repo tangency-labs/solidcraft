@@ -628,8 +628,8 @@ mod tests {
         // A barrel button let go while the tip stays down: the bare press goes on.
         let barrel_up = PointerEvent { buttons: 1, button: Some(2), ..PointerEvent::new(Source::Pen, 7, Phase::Up, P, 0.0) };
         assert_eq!(step(vec![barrel_up], true), (true, true), "a barrel release with the tip down");
-        // egui has one pointer and one click distance: a mouse pressed while the pen is down gets
-        // the pen's room too.
+        // egui has one pointer and one click distance: a mouse or finger pressed while the pen is
+        // down gets the pen's room too.
         let mouse = PointerEvent { buttons: 1, button: Some(0), ..PointerEvent::new(Source::Mouse, 1, Phase::Down, P, 0.0) };
         assert_eq!(step(vec![mouse], true), (true, true), "a mouse press while the pen is down");
     }
