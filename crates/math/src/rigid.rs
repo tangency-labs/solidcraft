@@ -4,11 +4,10 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::plane::Planar;
-use solidcore::eval::vec::VecExt;
-use solidcore::math::det;
-use solidcore::math::{Vec2, Vec3};
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use crate::planar::Planar;
+use crate::Vec3Geom;
+use cad_values::{Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2};
 
 /// How far from a unit vector, or from square to another, a frame's axis may be.
 const FRAME_TOL: f64 = 1e-9;
@@ -32,7 +31,7 @@ impl Rigid2 {
     /// The turn by `angle` radians about the origin.
     #[must_use]
     pub fn turn(angle: f64) -> Rigid2 {
-        Rigid2 { cos: det::cos(angle), sin: det::sin(angle), shift: Vec2::ZERO }
+        Rigid2 { cos: angle.cos(), sin: angle.sin(), shift: Vec2::ZERO }
     }
 
     /// The motion that puts the point `from` on `to` and turns the direction `from_dir` to
@@ -48,7 +47,7 @@ impl Rigid2 {
     /// The turn this motion makes, in radians.
     #[must_use]
     pub fn angle(&self) -> f64 {
-        det::atan2(self.sin, self.cos)
+        self.sin.atan2(self.cos)
     }
 
     /// A vector turned.
@@ -171,6 +170,6 @@ impl Rigid3 {
     #[must_use]
     pub fn angle_to(&self, other: &Rigid3) -> f64 {
         let trace = self.x.dot(other.x) + self.y.dot(other.y) + self.z.dot(other.z);
-        det::acos(((trace - 1.0) / 2.0).clamp(-1.0, 1.0))
+        (((trace - 1.0) / 2.0).clamp(-1.0, 1.0)).acos()
     }
 }
