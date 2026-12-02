@@ -1376,6 +1376,9 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
     if !shape.connectors.is_empty() {
         return Err(loft_shape::refuse_holes());
     }
+    if shape.leave.iter().any(|l| l.angle != 0.0) {
+        return Err(loft_shape::refuse_angle_holes());
+    }
     let regions: Vec<Region2> = sections.iter().map(|(_, r)| r.clone()).collect();
     let mut numbered = numbered::number_regions(&regions);
     let outlines: Vec<_> = sections.iter().map(|(p, _)| *p).zip(numbered.iter().map(|r| r.outer.clone())).collect();
@@ -1599,15 +1602,14 @@ pub(crate) fn loft_numbered_runs_shown(
             e => KernelError::Failed(format!("loft sections could not be paired: {e}")),
         })
     };
-    let mut matched = run(pins)?;
-    // Rails that miss a section where the matching could pair them, or cross, turn nothing: a loft
-    // with no connector is matched as before rails turned the pairing, its stations still made
-    // along the rails.
-    let rails_refused =
-        matches!(&matched, solidcore_ops::sweep::LoftMatched::Refused(r) if pins.connectors.is_empty() && loft_shape::rails_only(r));
-    if rails_refused {
-        matched = run(Pins::default())?;
-    }
+    // Rails only turn the pairing: where the match they turn refuses or fails, a loft with no
+    // connector is matched as before rails turned the pairing, its stations still made along the
+    // rails. A rail never makes a loft fail that built without it.
+    let unguided = pins.connectors.is_empty() && !pins.guides.is_empty();
+    let matched = match run(pins) {
+        Ok(solidcore_ops::sweep::LoftMatched::Refused(_)) | Err(_) if unguided => run(Pins::default())?,
+        other => other?,
+    };
     match matched {
         solidcore_ops::sweep::LoftMatched::Matched(m) => {
             let loops = ordered.iter().zip(m.sections).map(|((p, l), s)| (*p, l.matched(s.segs, &s.from), s.joins)).collect();

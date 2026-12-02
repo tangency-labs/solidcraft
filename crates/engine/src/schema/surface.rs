@@ -853,26 +853,13 @@ fn loft_connectors<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
 
 fn loft_connectors_schema(_: &mut SchemaGenerator) -> Schema {
     let point = json!({
-        "anyOf": [
-            {
-                "type": "object",
-                "properties": {
-                    "curve": {"description": "The id of a curve of the section's sketch.", "type": "string", "minLength": 1, "maxLength": 256},
-                    "at": {"description": "The fraction of the curve's own parameter, 0 at its start and 1 at its end.", "type": "number", "minimum": 0, "maximum": 1}
-                },
-                "required": ["curve", "at"],
-                "additionalProperties": false
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "edge": {"description": "The place of an edge in the section's `edges`, from 0.", "type": "integer", "minimum": 0, "maximum": 9999},
-                    "at": {"description": "The fraction of the edge's own parameter.", "type": "number", "minimum": 0, "maximum": 1}
-                },
-                "required": ["edge", "at"],
-                "additionalProperties": false
-            }
-        ]
+        "type": "object",
+        "properties": {
+            "curve": {"description": "The id of a curve of the section's sketch.", "type": "string", "minLength": 1, "maxLength": 256},
+            "at": {"description": "The fraction of the curve's own parameter in its drawn direction, 0 at its start and 1 at its end.", "type": "number", "minimum": 0, "maximum": 1}
+        },
+        "required": ["curve", "at"],
+        "additionalProperties": false
     });
     json_schema!({
         "description": "Points the walls join (at most 64): each connector one point on every section, in the sections' order. The vertices between two connectors pair as the loft pairs them without connectors. Planar sketch sections, both ends g0.",

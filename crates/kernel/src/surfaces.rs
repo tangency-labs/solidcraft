@@ -2004,7 +2004,7 @@ fn open_runs(
     joins: Option<&[Vec<bool>]>,
     connectors: &[Vec<LoftPoint>],
 ) -> Result<(Vec<OpenGiven>, Vec<Vec<solidcore_ops::sweep::LoftRun>>)> {
-    let given = if connectors.is_empty() { open_given(sections, joins) } else { open_given_connected(sections, joins, connectors)? };
+    let (given, bounds) = if connectors.is_empty() { (open_given(sections, joins), Vec::new()) } else { open_given_connected(sections, joins, connectors)? };
     let pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> = given
         .iter()
         .map(|(plane, segs, joined)| {
@@ -2013,7 +2013,37 @@ fn open_runs(
         })
         .collect::<Result<_>>()?;
     let runs = loft_runs(&pieces, joins.is_some())?;
+    if !connectors.is_empty() {
+        strips_pair(&runs, &bounds, &given)?;
+    }
     Ok((given, runs))
+}
+
+/// Whether the connectors of open sections still pair once solidcore has made the runs: each
+/// section's strip boundaries (`bounds[s]`, piece indices of `given[s]`) must start the same run on
+/// every section. solidcore's runs also break where a section turns a corner inside a curve
+/// drawn as one; a boundary that then no longer pairs is refused rather than left unpaired.
+fn strips_pair(runs: &[Vec<solidcore_ops::sweep::LoftRun>], bounds: &[Vec<usize>], given: &[OpenGiven]) -> Result<()> {
+    let start_of = |runs: &[solidcore_ops::sweep::LoftRun], pieces: usize, b: usize| -> Option<usize> {
+        if b >= pieces {
+            return Some(runs.len());
+        }
+        (0..runs.len()).find(|&k| {
+            runs.get(k).and_then(|r| r.pieces.first()) == Some(&b) && (k == 0 || runs.get(k - 1).and_then(|r| r.pieces.last()) != Some(&b))
+        })
+    };
+    let mut first: Option<Vec<Option<usize>>> = None;
+    for ((section_runs, section_bounds), (_, segs, _)) in runs.iter().zip(bounds).zip(given) {
+        let at: Vec<Option<usize>> = section_bounds.iter().map(|b| start_of(section_runs, segs.len(), *b)).collect();
+        let pairs = at.iter().all(Option::is_some) && first.as_ref().is_none_or(|f| *f == at);
+        if !pairs {
+            return Err(invalid(
+                "a loft connector does not pair: a section turns a corner inside a curve drawn as one, between the connectors; move the connector to the corner, or draw the curve as two",
+            ));
+        }
+        first.get_or_insert(at);
+    }
+    Ok(())
 }
 
 /// The ends of an open section's pieces in space: where it starts and where it ends.
@@ -2073,7 +2103,12 @@ const CONNECTOR_AT_VERTEX: f64 = 1e-5;
 /// runs, the longest of a section with fewer cut in half (at the joint between its pieces nearest
 /// half its length, or a single piece in two halves) until it has them, so each connector's point
 /// is a joint between runs on every section and pairs.
-fn open_given_connected(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, connectors: &[Vec<LoftPoint>]) -> Result<Vec<OpenGiven>> {
+#[allow(clippy::type_complexity)]
+fn open_given_connected(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    connectors: &[Vec<LoftPoint>],
+) -> Result<(Vec<OpenGiven>, Vec<Vec<usize>>)> {
     let count = sections.len();
     // Each section's pieces cut at its connectors' points, which join the one before, and where
     // each connector is: the index of the piece it starts at (the count of pieces at the end).
@@ -2136,23 +2171,33 @@ fn open_given_connected(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<boo
             }
         }
     }
+    // Each section's pieces strip after strip, and where each strip after the first starts.
     Ok(cut
         .into_iter()
         .zip(strips)
         .map(|((plane, _, _, _), strips)| {
             let mut segs = Vec::new();
             let mut joined = Vec::new();
-            for run in strips.into_iter().flatten() {
-                for (i, piece) in run.into_iter().enumerate() {
-                    segs.push(piece);
-                    joined.push(i > 0);
+            let mut bounds = Vec::new();
+            for (j, strip) in strips.into_iter().enumerate() {
+                if j > 0 {
+                    bounds.push(segs.len());
+                }
+                for run in strip {
+                    for (i, piece) in run.into_iter().enumerate() {
+                        segs.push(piece);
+                        joined.push(i > 0);
+                    }
                 }
             }
-            (plane, segs, joined)
+            ((plane, segs, joined), bounds)
         })
-        .collect())
+        .unzip())
 }
 
+/// Geometry in the app (#16528 review): evaluates and splits segments; to move into solidcore-ops with the open
+/// sections' matching (`match_open_loft_sections`).
+///
 /// Section `k` (of `count`) of an open loft, `chain`, cut at the points `connectors` have on it,
 /// its pieces numbered from `offset`; which pieces join the one before (`flags` as given, a cut
 /// joining nothing); and where each connector is, as the index of the piece it starts at.
@@ -2263,6 +2308,9 @@ fn strip_runs(pieces: &[(Seg2, usize)], joined: &[bool]) -> Vec<Vec<(Seg2, usize
     runs
 }
 
+/// Geometry in the app (#16528 review): measures lengths and halves segments; to move into solidcore-ops with the
+/// open sections' matching (`match_open_loft_sections`).
+///
 /// `runs` with the longest cut in half until there are `most`: a run of several pieces at the
 /// joint between them nearest half its length, a run of one piece into its two halves.
 fn halve_runs(runs: &mut Vec<Vec<(Seg2, usize)>>, most: usize) {
@@ -2291,6 +2339,9 @@ fn halve_runs(runs: &mut Vec<Vec<(Seg2, usize)>>, most: usize) {
     }
 }
 
+/// Geometry in the app (#16528 review): reads run ends and projects them onto segments; to move into solidcore-ops
+/// with the open sections' matching (`match_open_loft_sections`, its `shown`).
+///
 /// The connectors an open loft shows ([`crate::loft_shown`]): every connector given, and each
 /// joint between runs that no connector given is at, its point on every section as given (the
 /// end of the run before it, read back onto the segment it lies on).

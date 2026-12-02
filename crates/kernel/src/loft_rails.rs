@@ -634,6 +634,9 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64) -> Result<Rail> {
     }
 }
 
+/// Geometry in the app (#16528 review): the anchors are this module's existing rail search; reading each anchor
+/// back onto its segment is a projection, to move into solidcore-ops (`loft_section_point`).
+///
 /// Where each of `rails` meets each of `sections` (planar sections as given, each its plane and
 /// segments, in loft order): the section's piece and the fraction of that piece's own parameter
 /// there. Found as a railed loft finds the points its rails guide ([`rail`]: where the rail

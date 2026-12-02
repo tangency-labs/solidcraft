@@ -19,6 +19,24 @@ pub struct LoftHandlesParams {
     #[serde(default)]
     #[schemars(schema_with = "loft_params_schema")]
     pub params: Option<Value>,
+    /// A point of one section: the reply then proposes a new connector through it.
+    #[serde(default)]
+    #[schemars(schema_with = "loft_at_schema")]
+    pub at: Option<Value>,
+}
+
+fn loft_at_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "A point of one section, for a new connector through it: the section's place from 0, a curve id of its sketch and the fraction of that curve's own parameter.",
+        "type": ["object", "null"],
+        "properties": {
+            "section": {"type": "integer", "minimum": 0, "maximum": 49},
+            "curve": {"type": "string", "minLength": 1, "maxLength": 256},
+            "fraction": {"type": "number", "minimum": 0, "maximum": 1}
+        },
+        "required": ["section", "curve", "fraction"],
+        "additionalProperties": false
+    })
 }
 
 fn loft_params_schema(_: &mut SchemaGenerator) -> Schema {
@@ -31,7 +49,7 @@ fn loft_params_schema(_: &mut SchemaGenerator) -> Schema {
 /// before it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LoftHandlePoint {
-    /// The point, in the frame the loft is built in, mm.
+    /// The point, mm, where the viewport draws it (through the loft's component placement).
     pub at: [f64; 3],
     /// The id of the sketch curve it lies on.
     pub curve: Option<String>,
@@ -89,9 +107,15 @@ pub struct LoftHandleEnd {
     pub angle: f64,
     /// The end's strength as stored (1 when none).
     pub strength: f64,
+    /// Why this end takes no angle; `null` where it takes one.
+    pub angle_refused: Option<String>,
+    /// Why this end takes no strength; `null` where it takes one.
+    pub strength_refused: Option<String>,
 }
 
-/// The reply of `solid.loft.handles` and `surface.loft.handles` ([`solidcraft_doc::LoftHandles`]).
+/// The reply of `solid.loft.handles` and `surface.loft.handles` ([`solidcraft_doc::LoftHandles`]):
+/// points and directions where the viewport draws them, through the placement the loft's
+/// component is shown at.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LoftHandles {
     /// Each section's outline, in order.
@@ -100,6 +124,8 @@ pub struct LoftHandles {
     pub connectors: Vec<LoftHandleConnector>,
     /// The first section's arrows, then the last's.
     pub ends: Vec<LoftHandleEnd>,
+    /// A new connector through the point `at` asked for, keeping order with those shown.
+    pub proposed: Option<LoftHandleConnector>,
     /// Why connectors are missing, if any are.
     pub problems: Vec<String>,
 }
@@ -117,20 +143,19 @@ impl From<solidcraft_doc::LoftHandlePoint> for LoftHandlePoint {
 
 impl From<solidcraft_doc::LoftHandles> for LoftHandles {
     fn from(h: solidcraft_doc::LoftHandles) -> Self {
-        let solidcraft_doc::LoftHandles { sections, connectors, ends, problems } = h;
+        let solidcraft_doc::LoftHandles { sections, connectors, ends, proposed, problems } = h;
+        let connector = |c: solidcraft_doc::LoftHandleConnector| LoftHandleConnector { stored: c.stored, points: c.points.into_iter().map(Into::into).collect() };
         LoftHandles {
             sections: sections.into_iter().map(|s| LoftHandleSection { outline: s.outline.into_iter().map(Into::into).collect() }).collect(),
-            connectors: connectors
-                .into_iter()
-                .map(|c| LoftHandleConnector { stored: c.stored, points: c.points.into_iter().map(Into::into).collect() })
-                .collect(),
+            connectors: connectors.into_iter().map(connector).collect(),
             ends: ends
                 .into_iter()
                 .map(|e| {
-                    let solidcraft_doc::LoftHandleEnd { foot, leaving, speed, tangent, normal, outward, angle, strength } = e;
-                    LoftHandleEnd { foot: foot.into(), leaving, speed, tangent, normal, outward, angle, strength }
+                    let solidcraft_doc::LoftHandleEnd { foot, leaving, speed, tangent, normal, outward, angle, strength, angle_refused, strength_refused } = e;
+                    LoftHandleEnd { foot: foot.into(), leaving, speed, tangent, normal, outward, angle, strength, angle_refused, strength_refused }
                 })
                 .collect(),
+            proposed: proposed.map(connector),
             problems,
         }
     }

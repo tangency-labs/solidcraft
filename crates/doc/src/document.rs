@@ -4438,26 +4438,16 @@ pub struct LoftConnector {
     pub points: Vec<LoftConnectorPoint>,
 }
 
-/// A loft connector's point on one section, following the design: on what the section is drawn
-/// with ([`LoftConnectorOn`]), at the fraction `at` of that curve's or edge's own parameter (0 at
-/// its start, 1 at its end). A sketch curve's parameter runs piece by piece through the pieces it
-/// is drawn as (a spline's spans, an ellipse's quarters), each piece an equal share of it, and
-/// along each piece by the piece's own parameter.
+/// A loft connector's point on one section, following the design: on the sketch curve `curve` of
+/// the section (its id), at the fraction `at` of that curve's own parameter in its drawn direction
+/// (0 at its start, 1 at its end). A sketch curve's parameter runs piece by piece through the
+/// pieces it is drawn as (a spline's spans, an ellipse's quarters), each piece an equal share of
+/// it, and along each piece by the piece's own parameter. A section picked from a body's edges
+/// takes no connector yet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoftConnectorPoint {
-    #[serde(flatten)]
-    pub on: LoftConnectorOn,
+    pub curve: String,
     pub at: f64,
-}
-
-/// What a loft connector's point is on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LoftConnectorOn {
-    /// A sketch curve of the section, by its id.
-    Curve(String),
-    /// An edge of a section picked from a body, by its place in the section's `edges`.
-    Edge(usize),
 }
 
 /// How a loft leaves its first section or arrives at its last (#16528), against the loft
@@ -4474,6 +4464,19 @@ pub struct LoftEndLeave {
 /// A loft's ends are plain when neither has a [`LoftEndLeave`].
 fn loft_leave_is_plain(l: &[Option<LoftEndLeave>; 2]) -> bool {
     l.iter().all(Option::is_none)
+}
+
+impl LoftEndLeave {
+    /// Whether it leaves as the loft without it does: angle 0 and strength 1.
+    pub fn is_default(&self) -> bool {
+        self.angle == 0.0 && self.strength == 1.0
+    }
+
+    /// Whether either of a loft's ends `leave` differently from the loft without them: a saved
+    /// angle 0 and strength 1 is no leave.
+    pub fn any_set(leave: &[Option<LoftEndLeave>; 2]) -> bool {
+        leave.iter().flatten().any(|l| !l.is_default())
+    }
 }
 
 /// A loft's continuity where a design does not say: both ends G0, the loft of old, which only

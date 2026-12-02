@@ -127,6 +127,7 @@ pub use features::head_counterbore;
 pub use features::head_countersink;
 pub(crate) use features::loft_connectors_form;
 pub(crate) use features::loft_handles;
+pub(crate) use features::loft_handles_of;
 pub(crate) use features::loft_leave_form;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorOn, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation,
     PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, FeatureName, ObjectRef, SketchId, SplitSheet};
@@ -6483,7 +6483,7 @@ pub(crate) const MAX_LOFT_CONNECTORS: usize = 64;
 
 /// A loft's `connectors` as given (not `null`; #16528), checked as far as they can be without the
 /// design: a list of at most [`MAX_LOFT_CONNECTORS`], each a list of 2…50 points (one a section,
-/// in order) `{curve: id, at}` or `{edge: index, at}`, `at` a number from 0 to 1. The error is the
+/// in order) `{curve: id, at}`, `at` a number from 0 to 1. The error is the
 /// message without the command's name.
 pub(crate) fn loft_connectors_form(v: &Value) -> std::result::Result<Vec<LoftConnector>, String> {
     let list = v.as_array().ok_or("`connectors` must be a list of connectors, each a list of points {curve, at}, one on each section in order")?;
@@ -6509,22 +6509,16 @@ pub(crate) fn loft_connectors_form(v: &Value) -> std::result::Result<Vec<LoftCon
 
 /// One point of a loft connector as given. The error says what is wrong with it.
 fn loft_connector_point(v: &Value) -> std::result::Result<LoftConnectorPoint, &'static str> {
-    let o = v.as_object().ok_or("must be {curve: id, at: 0…1} or {edge: index, at: 0…1}")?;
-    if o.keys().any(|k| !matches!(k.as_str(), "curve" | "edge" | "at")) {
-        return Err("takes only `curve` or `edge`, and `at`");
+    let o = v.as_object().ok_or("must be {curve: id, at: 0…1}")?;
+    if o.keys().any(|k| !matches!(k.as_str(), "curve" | "at")) {
+        return Err("takes only `curve` and `at` (a section picked from a body's edges takes no connector yet)");
     }
     let at = o.get("at").and_then(Value::as_f64).filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or("needs `at`: a number from 0 to 1")?;
-    let on = match (o.get("curve"), o.get("edge")) {
-        (Some(Value::String(id)), None) if !id.is_empty() && id.len() <= 256 => LoftConnectorOn::Curve(id.clone()),
-        (None, Some(e)) => LoftConnectorOn::Edge(
-            e.as_u64()
-                .filter(|e| *e < 10_000)
-                .and_then(|e| usize::try_from(e).ok())
-                .ok_or("`edge` must be the place of an edge in the section's `edges`, from 0")?,
-        ),
-        _ => return Err("needs one of `curve` (the id of a curve of the section's sketch) or `edge`"),
+    let curve = match o.get("curve") {
+        Some(Value::String(id)) if !id.is_empty() && id.len() <= 256 => id.clone(),
+        _ => return Err("needs `curve`: the id of a curve of the section's sketch"),
     };
-    Ok(LoftConnectorPoint { on, at })
+    Ok(LoftConnectorPoint { curve, at })
 }
 
 /// A loft's `leave` as given (not `null`; #16528): two entries, the first section's and the
@@ -6582,7 +6576,7 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
 /// give it. Nothing in `s` changes.
-pub(crate) fn loft_handles(s: &Session, command: &str, params: &Value) -> Result<solidcraft_doc::LoftHandles> {
+pub(crate) fn loft_handles(s: &Session, command: &str, params: &Value, at: Option<&solidcraft_doc::LoftHandleAt>) -> Result<solidcraft_doc::LoftHandles> {
     let mut scratch = s.scratch();
     let kind = match command {
         "solid.loft" => loft_kind(&mut scratch, params)?,
@@ -6592,7 +6586,24 @@ pub(crate) fn loft_handles(s: &Session, command: &str, params: &Value) -> Result
     // A section given as a body face is a sketch the copy made: evaluate it.
     scratch.refresh();
     let st = scratch.model.state();
-    Ok(solidcraft_doc::loft_handles(&scratch.doc, &st, &kind, scratch.active_component)?)
+    let component = scratch.active_component;
+    let handles = solidcraft_doc::loft_handles(&scratch.doc, &st, &kind, component, at)?;
+    Ok(handles.placed(&shown_frame(&scratch, component)))
+}
+
+/// [`loft_handles`] of the existing loft or surface loft named `feature`, as it is stored.
+pub(crate) fn loft_handles_of(s: &Session, feature: &str, at: Option<&solidcraft_doc::LoftHandleAt>) -> Result<solidcraft_doc::LoftHandles> {
+    let f = s.doc.find_feature(feature).ok_or_else(|| EngineError::Other(format!("no feature `{feature}`")))?;
+    let st = s.model.state();
+    let handles = solidcraft_doc::loft_handles(&s.doc, &st, &f.kind, f.component, at)?;
+    Ok(handles.placed(&shown_frame(s, f.component)))
+}
+
+/// Where the viewport shows the frame of `component`: the placement the active component is
+/// worked on at, else the component's own placement in the document as shown (uncaptured moves
+/// and previewed poses included), as a mirror reads a named plane's frame.
+fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
+    if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
 /// A point section's `tip` as given (not `null`): pointed or tangent, in any case. The error is
@@ -6611,7 +6622,7 @@ fn loft(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The Loft feature `solid.loft` makes with `p` (a face section adds its sketch to `s`).
-fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
+pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "solid.loft";
     let list = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must be a list"))?;
     if list.len() < 2 || list.len() > 50 {

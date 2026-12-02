@@ -1,7 +1,7 @@
 //! A loft's shape control (#16528). A solid loft (`Loft`) and a surface loft (`SurfaceLoft`) save
 //! `connectors`: a list of `{points: [...]}`, one point on every section in section order, each
-//! `{curve: <sketch curve id>, at: <fraction of the curve's own parameter>}` (or `{edge: <index
-//! into the section's edges>, at}`); the loft's walls join those points. Both also save `leave`:
+//! `{curve: <sketch curve id>, at: <fraction of the curve's own parameter>}`; the loft's walls join
+//! those points. Both also save `leave`:
 //! two entries, the first section's and the last's, each `null` or `{angle: <degrees>,
 //! strength}`, how the loft leaves its first section and arrives at its last. Both fields are
 //! left out when empty, so a loft without them saves exactly as before, and an older design reads

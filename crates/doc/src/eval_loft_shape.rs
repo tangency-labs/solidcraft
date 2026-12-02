@@ -10,14 +10,14 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
 
 use super::{ModelState, SolvedSketch};
 use crate::config::ExactSketchCurves;
-use crate::{DocError, Document, FeatureKind, LoftConnector, LoftConnectorOn, LoftConnectorPoint, LoftEndLeave, Result};
+use crate::{DocError, Document, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, Result};
 
 /// A loft section as its shape control reads it: the sketch it is drawn in (in the frame the loft
 /// is built in) and its segments as the loft hands them to the kernel.
@@ -32,6 +32,8 @@ fn curve_pieces(ss: &SolvedSketch, ci: usize) -> Vec<Seg2> {
     ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci))
 }
 
+/// Geometry in the app (#16528 review): evaluates a curve; to move into solidcore-ops (`profile_curve_point`).
+///
 /// The point of a curve (its `pieces`) at the fraction `at` of its parameter.
 fn on_curve(pieces: &[Seg2], at: f64) -> Option<Vec2> {
     let n = pieces.len();
@@ -43,6 +45,9 @@ fn on_curve(pieces: &[Seg2], at: f64) -> Option<Vec2> {
     pieces.get(k).map(|s| s.point_at((x - k as f64).clamp(0.0, 1.0)))
 }
 
+/// Geometry in the app (#16528 review): projects onto a curve; to move into solidcore-ops
+/// (`profile_curve_fraction`).
+///
 /// The fraction of a curve's parameter (its `pieces`) nearest the point `p`, and how far from `p`
 /// the curve is there.
 fn curve_fraction(pieces: &[Seg2], p: Vec2) -> Option<(f64, f64)> {
@@ -109,15 +114,13 @@ fn resolved_connector(c: usize, connector: &LoftConnector, sections: &[ShapeSect
     connector.points.iter().zip(sections).enumerate().map(|(s, (point, sec))| resolved(c, s, point, sec)).collect()
 }
 
+/// Geometry in the app (#16528 review): projects onto the section's segments; to move into solidcore-ops
+/// (`loft_section_point`).
+///
 /// Connector `c`'s point `point` on section `s`, `sec`, as the kernel takes it: the segment the
 /// curve's point lies on, and the fraction of that segment's own parameter there.
 fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) -> Result<kernel::LoftPoint> {
-    let id = match &point.on {
-        LoftConnectorOn::Curve(id) => id,
-        LoftConnectorOn::Edge(_) => {
-            return Err(DocError::Invalid("not supported yet: a loft connector on a section picked from a body's edges".into()));
-        }
-    };
+    let id = &point.curve;
     if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
         return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));
     }
@@ -201,10 +204,26 @@ pub struct LoftHandleEnd {
     pub outward: Option<[f64; 3]>,
     pub angle: f64,
     pub strength: f64,
+    /// Why this end takes no angle (rails, sections with holes, a section not in a plane, a
+    /// surface loft end above g0); `None` where it takes one.
+    pub angle_refused: Option<String>,
+    /// Why this end takes no strength (rails, a surface loft end above g0); `None` where it takes
+    /// one.
+    pub strength_refused: Option<String>,
 }
 
-/// What the app draws to edit a loft's shape ([`loft_handles`]), all in the frame the loft is
-/// built in (the model's, without the feature's component placement).
+/// A point of one section, as the app asks for a new connector through it: the section's place
+/// (from 0, in the feature's order), the sketch curve and the fraction of its own parameter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoftHandleAt {
+    pub section: usize,
+    pub curve: String,
+    pub fraction: f64,
+}
+
+/// What the app draws to edit a loft's shape ([`loft_handles`]): as [`loft_handles`] gives it, in
+/// the frame the loft is built in (its component's); [`LoftHandles::placed`] puts it where the
+/// viewport draws it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LoftHandles {
     /// Each section's outline, in the feature's section order.
@@ -214,10 +233,39 @@ pub struct LoftHandles {
     pub connectors: Vec<LoftHandleConnector>,
     /// The first section's arrows, then the last's.
     pub ends: Vec<LoftHandleEnd>,
+    /// A new connector through the point asked for ([`LoftHandleAt`]), with its point on every
+    /// section, keeping order with the connectors shown; `None` when none was asked for or it
+    /// cannot be placed (`problems` says why).
+    pub proposed: Option<LoftHandleConnector>,
     /// Why connectors are missing: each stored connector that does not resolve on its sections,
     /// and the loft's refusal of the connectors when it does not match them (the stored ones
     /// are then shown as stored, and none the loft would find by itself).
     pub problems: Vec<String>,
+}
+
+impl LoftHandles {
+    /// The handles carried by `m`, the placement of the loft's component as the viewport shows it
+    /// (rigid): every point moved, every direction turned; fractions, speeds and the stored angle
+    /// and strength unchanged.
+    #[must_use]
+    pub fn placed(mut self, m: &crate::Mat) -> Self {
+        let point = |p: &mut LoftHandlePoint| p.at = <[f64; 3]>::from(crate::assembly::apply_point(m, Vec3::from(p.at)));
+        let turn = |v: &mut Option<[f64; 3]>| *v = v.map(|d| <[f64; 3]>::from(crate::assembly::apply_vector(m, Vec3::from(d))));
+        for s in &mut self.sections {
+            s.outline.iter_mut().for_each(point);
+        }
+        for c in self.connectors.iter_mut().chain(&mut self.proposed) {
+            c.points.iter_mut().for_each(point);
+        }
+        for e in &mut self.ends {
+            point(&mut e.foot);
+            turn(&mut e.leaving);
+            turn(&mut e.tangent);
+            turn(&mut e.normal);
+            turn(&mut e.outward);
+        }
+        self
+    }
 }
 
 /// A section's lookups for its handles: each segment's curve, and each curve's pieces.
@@ -226,6 +274,9 @@ struct Lookup<'a, 'b> {
     /// Whether the section closes: its last segment ends where its first starts.
     closed: bool,
     seg_curves: Vec<Option<String>>,
+    /// For each segment, the piece of its curve it lies on (a region's segment is a whole piece
+    /// of its curve or a part of one): found once, so placing a point is one projection.
+    seg_pieces: Vec<Option<usize>>,
     pieces: BTreeMap<String, Vec<Seg2>>,
 }
 
@@ -242,14 +293,36 @@ impl<'a, 'b> Lookup<'a, 'b> {
                 pieces.insert(id.clone(), curve_pieces(sec.ss, ci));
             }
         }
+        let seg_pieces = sec
+            .segs
+            .iter()
+            .zip(&seg_curves)
+            .map(|(seg, id)| {
+                let pieces = pieces.get(id.as_ref()?)?;
+                let (f, _) = curve_fraction(pieces, seg.point_at(0.5))?;
+                Some(((f * pieces.len() as f64).floor() as usize).min(pieces.len().saturating_sub(1)))
+            })
+            .collect();
         let closed = sec.segs.first().zip(sec.segs.last()).is_some_and(|(a, b)| a.start().dist(b.end()) <= 1e-6);
-        Lookup { sec, closed, seg_curves, pieces }
+        Lookup { sec, closed, seg_curves, seg_pieces, pieces }
+    }
+
+    /// Geometry in the app (#16528 review): projects onto a curve's piece; to move into solidcore-ops
+    /// (`profile_curve_fraction`).
+    ///
+    /// The fraction of curve `id`'s parameter at `p`, a point of segment `seg` (whose piece of the
+    /// curve is known).
+    fn fraction_on(&self, id: &str, seg: usize, p: Vec2) -> Option<f64> {
+        let pieces = self.pieces.get(id)?;
+        let k = self.seg_pieces.get(seg).copied().flatten()?;
+        let t = pieces.get(k)?.closest_param(p).clamp(0.0, 1.0);
+        Some((k as f64 + t) / pieces.len() as f64)
     }
 
     /// The point `p` of segment `piece`, for the app.
     fn point(&self, piece: usize, p: Vec2) -> LoftHandlePoint {
         let curve = self.seg_curves.get(piece).cloned().flatten();
-        let fraction = curve.as_ref().and_then(|id| self.pieces.get(id)).and_then(|pieces| curve_fraction(pieces, p)).map_or(0.0, |(f, _)| f);
+        let fraction = curve.as_deref().and_then(|id| self.fraction_on(id, piece, p)).unwrap_or(0.0);
         LoftHandlePoint { at: <[f64; 3]>::from(self.sec.ss.plane.to_world(p)), curve, fraction, before: None }
     }
 
@@ -268,13 +341,15 @@ impl<'a, 'b> Lookup<'a, 'b> {
     }
 
     /// The point `p` where segment `piece` starts: the start of its curve, and the end of the
-    /// curve of the segment before it where that is another curve.
+    /// curve of the segment before it where that is another curve, or the same curve at another
+    /// fraction (a closed curve's seam: its end, 1, coming round to its start, 0). So every step
+    /// of an outline has a label on its own curve at both its ends.
     fn joint(&self, piece: usize, p: Vec2) -> LoftHandlePoint {
         let mut point = self.point(piece, p);
-        let before = self.previous(piece).and_then(|b| self.seg_curves.get(b).cloned().flatten());
-        if let Some(id) = before
-            && point.curve.as_ref() != Some(&id)
-            && let Some((fraction, _)) = self.pieces.get(&id).and_then(|pieces| curve_fraction(pieces, p))
+        let before = self.previous(piece).and_then(|b| Some((b, self.seg_curves.get(b).cloned().flatten()?)));
+        if let Some((b, id)) = before
+            && let Some(fraction) = self.fraction_on(&id, b, p)
+            && (point.curve.as_ref() != Some(&id) || (fraction - point.fraction).abs() > 1e-9)
         {
             point.before = Some(LoftHandleLabel { curve: id, fraction });
         }
@@ -330,6 +405,9 @@ impl<'a, 'b> Lookup<'a, 'b> {
         LoftHandleSection { outline }
     }
 
+    /// Geometry in the app (#16528 review): projects onto the section's segments; to move into solidcore-ops
+    /// (`loft_section_point`).
+    ///
     /// The point `at` (on the section, in space) placed on the segment nearest it.
     fn place(&self, at: Vec3) -> Option<LoftHandlePoint> {
         let p = self.sec.ss.plane.to_local(at);
@@ -347,9 +425,9 @@ impl<'a, 'b> Lookup<'a, 'b> {
         Some(LoftHandlePoint { at: <[f64; 3]>::from(at), ..self.point(piece, seg.point_at(t)) })
     }
 
-    /// The arrows at this section: the kernel's `frame` there (if it gave one), and its end
-    /// `leave` as stored.
-    fn end(&self, frame: Option<&kernel::LoftEndFrame>, leave: Option<LoftEndLeave>) -> Option<LoftHandleEnd> {
+    /// The arrows at this section: the kernel's `frame` there (if it gave one), its end `leave` as
+    /// stored, and why the loft takes no angle or strength (`refused`).
+    fn end(&self, frame: Option<&kernel::LoftEndFrame>, leave: Option<LoftEndLeave>, refused: &LeaveRefused) -> Option<LoftHandleEnd> {
         let seg = self.sec.segs.first()?;
         let leave = leave.unwrap_or(LoftEndLeave { angle: 0.0, strength: 1.0 });
         let v = |v: Vec3| <[f64; 3]>::from(v);
@@ -366,8 +444,97 @@ impl<'a, 'b> Lookup<'a, 'b> {
             outward: frame.and_then(|f| f.outward).map(v),
             angle: leave.angle,
             strength: leave.strength,
+            angle_refused: refused.angle.clone().or_else(|| {
+                frame.filter(|f| f.normal.is_none()).map(|_| "an end angle needs a section that lies in a plane: this one does not".to_string())
+            }),
+            strength_refused: refused.strength.clone(),
         })
     }
+}
+
+/// Why a loft's ends take no angle or no strength, at both ends alike.
+#[derive(Clone, Debug, Default)]
+struct LeaveRefused {
+    angle: Option<String>,
+    strength: Option<String>,
+}
+
+impl LeaveRefused {
+    /// Both refused, for `why`.
+    fn both(why: &str) -> Self {
+        LeaveRefused { angle: Some(why.to_string()), strength: Some(why.to_string()) }
+    }
+}
+
+/// The sentence a loft along rails is refused an end angle or strength with.
+const RAILS_TAKE_NO_LEAVE: &str = "a loft that follows guide rails takes no end angle or strength: remove the rails to set them";
+
+/// Parameter shares from the shown pairs (#16528 review): the skin's own pairing through the
+/// matched sections is to come from solidcore-ops (`loft_paired_points`); until then this carries
+/// the share of the point between its neighbouring shown connectors, along each section's
+/// segments as given (segment index plus fraction), to the same share between the same
+/// connectors on every other section. Closed sections with three or more connectors shown only.
+///
+/// A new connector through `at` (on `sections`, its point resolved there), keeping order with the
+/// connectors `shown`: its point on every section as the kernel takes it, or why it cannot be
+/// placed.
+fn proposed(shown: &[kernel::LoftShown], sections: &[ShapeSection], lookups: &[Lookup], at: &LoftHandleAt) -> std::result::Result<Vec<kernel::LoftPoint>, String> {
+    let k = at.section;
+    let sec = sections.get(k).ok_or_else(|| format!("the loft has no section {}", k + 1))?;
+    let point = LoftConnectorPoint { curve: at.curve.clone(), at: at.fraction };
+    let q = resolved(0, k, &point, sec).map_err(|e| e.to_string())?;
+    if !lookups.iter().all(|l| l.closed) {
+        return Err("not supported yet: a new connector on open sections".into());
+    }
+    // Each section's place of a point along its segments: segment index plus fraction.
+    let place = |p: &kernel::LoftPoint| p.piece as f64 + p.fraction;
+    let length = |j: usize| sections.get(j).map_or(0.0, |s| s.segs.len() as f64);
+    let forward = |a: f64, b: f64, n: f64| (b - a).rem_euclid(n);
+    // The connectors shown, distinct on section k, in their order round it.
+    let mut order: Vec<&kernel::LoftShown> = shown.iter().filter(|c| c.points.len() == sections.len()).collect();
+    order.sort_by(|a, b| a.points.get(k).map(place).unwrap_or(0.0).total_cmp(&b.points.get(k).map(place).unwrap_or(0.0)));
+    order.dedup_by(|a, b| (a.points.get(k).map(place).unwrap_or(0.0) - b.points.get(k).map(place).unwrap_or(0.0)).abs() <= 1e-12);
+    if order.len() < 3 {
+        return Err("not supported yet: a new connector where fewer than three connectors are shown".into());
+    }
+    let at_k = |c: &kernel::LoftShown| c.points.get(k).map(place).unwrap_or(0.0);
+    let nk = length(k);
+    let qk = place(&q);
+    // The strip the point is in: from connector i to the next round section k.
+    let i = (0..order.len())
+        .find(|&i| {
+            let (a, b) = (order.get(i).copied().map(at_k), order.get((i + 1) % order.len()).copied().map(at_k));
+            matches!((a, b), (Some(a), Some(b)) if forward(a, qk, nk) < forward(a, b, nk) || forward(a, b, nk) == 0.0)
+        })
+        .unwrap_or(0);
+    let (Some(a), Some(b)) = (order.get(i).copied(), order.get((i + 1) % order.len()).copied()) else { return Err("the connectors shown".into()) };
+    let span = forward(at_k(a), at_k(b), nk);
+    let share = if span > 0.0 { forward(at_k(a), qk, nk) / span } else { 0.0 };
+    (0..sections.len())
+        .map(|j| {
+            if j == k {
+                return Ok(q);
+            }
+            let nj = length(j);
+            let at_j = |c: &kernel::LoftShown| c.points.get(j).map(place).unwrap_or(0.0);
+            // Which way round section j the connectors come, in section k's order.
+            let round = |next: &dyn Fn(f64, f64) -> f64| -> f64 {
+                (0..order.len()).filter_map(|m| Some(next(at_j(order.get(m).copied()?), at_j(order.get((m + 1) % order.len()).copied()?)))).sum()
+            };
+            let ahead = round(&|x, y| forward(x, y, nj));
+            let back = round(&|x, y| forward(y, x, nj));
+            let target = if (ahead - nj).abs() <= 1e-9 * nj.max(1.0) {
+                at_j(a) + share * forward(at_j(a), at_j(b), nj)
+            } else if (back - nj).abs() <= 1e-9 * nj.max(1.0) {
+                at_j(a) - share * forward(at_j(b), at_j(a), nj)
+            } else {
+                return Err(format!("the connectors come round section {} in another order", j + 1));
+            };
+            let target = target.rem_euclid(nj);
+            let piece = (target.floor() as usize).min(sections.get(j).map_or(0, |s| s.segs.len().saturating_sub(1)));
+            Ok(kernel::LoftPoint { piece, fraction: (target - piece as f64).clamp(0.0, 1.0) })
+        })
+        .collect()
 }
 
 /// The kernel's frames at the ends of a loft (first section given, then last), from its shape
@@ -385,6 +552,8 @@ fn handles_of(
     connectors: &[LoftConnector],
     leave: &[Option<LoftEndLeave>; 2],
     frames: EndFrames,
+    refused: &LeaveRefused,
+    at: Option<&LoftHandleAt>,
 ) -> Result<LoftHandles> {
     let (shape, places, mut problems) = kernel_shape_kept(connectors, leave, sections);
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
@@ -406,8 +575,18 @@ fn handles_of(
             points: c.points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect(),
         })
         .collect();
-    let ends = [lookups.first().and_then(|l| l.end(first, leave[0])), lookups.last().and_then(|l| l.end(last, leave[1]))].into_iter().flatten().collect();
-    Ok(LoftHandles { sections: lookups.iter().map(Lookup::outline).collect(), connectors, ends, problems })
+    let ends = [lookups.first().and_then(|l| l.end(first, leave[0], refused)), lookups.last().and_then(|l| l.end(last, leave[1], refused))]
+        .into_iter()
+        .flatten()
+        .collect();
+    let proposed = at.and_then(|at| match proposed(&shown, sections, &lookups, at) {
+        Ok(points) => Some(LoftHandleConnector { stored: None, points: points.iter().zip(&lookups).map(|(p, l)| l.at(p.piece, p.fraction)).collect() }),
+        Err(why) => {
+            problems.push(format!("a new connector: {why}"));
+            None
+        }
+    });
+    Ok(LoftHandles { sections: lookups.iter().map(Lookup::outline).collect(), connectors, ends, proposed, problems })
 }
 
 /// What the app draws to edit the shape of a loft described by `kind` (a [`FeatureKind::Loft`] or
@@ -421,7 +600,8 @@ fn handles_of(
 /// A loft to a point or along a centerline, a surface loft through 3D sketch curves or a body's
 /// edges (not supported yet), a section that is not one profile or chain, and whatever the loft
 /// itself refuses of its connectors.
-pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64) -> Result<LoftHandles> {
+/// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
+pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
         FeatureKind::Loft { sections, rails, centerline, connectors, leave, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
@@ -458,9 +638,16 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 let outlines: Vec<(Plane, Loop2)> = secs.iter().map(|(p, segs)| (*p, Loop2 { segs: segs.clone() })).collect();
                 kernel::loft_end_frames(&outlines, &flat, shape).ok()
             });
-            handles_of(&sections, &joins, &rails, connectors, leave, frames)
+            let refused = if !rails.is_empty() {
+                LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
+            } else if holes {
+                LeaveRefused { angle: Some("a loft through sections with holes takes no end angle yet".into()), strength: None }
+            } else {
+                LeaveRefused::default()
+            };
+            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, .. } => {
             let mut found = Vec::with_capacity(sections.len());
             for sec in sections {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {
@@ -483,7 +670,14 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
                 kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, shape).ok()
             });
-            handles_of(&sections, &joins, &rails, connectors, leave, frames)
+            let refused = if !rails.is_empty() {
+                LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
+            } else if continuity.iter().any(|c| *c != kernel::Continuity::G0) {
+                LeaveRefused::both("an end angle or strength needs both ends of the surface loft at g0")
+            } else {
+                LeaveRefused::default()
+            };
+            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
         _ => Err(DocError::Invalid("only a loft or a surface loft has connectors".into())),
     }

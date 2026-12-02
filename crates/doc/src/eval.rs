@@ -16007,7 +16007,7 @@ fn feature_tools_with_constructor(
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: a centerline on a loft to a point".into()));
             }
-            if !connectors.is_empty() || leave.iter().any(Option::is_some) {
+            if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
                 return Err(DocError::Invalid(
                     "a loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a profile".into(),
                 ));
@@ -16267,7 +16267,7 @@ fn feature_tools_with_constructor(
                 if !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
                 }
-                if !connectors.is_empty() || leave.iter().any(Option::is_some) {
+                if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
                     return Err(DocError::Invalid(
                         "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
                     ));
@@ -16287,7 +16287,7 @@ fn feature_tools_with_constructor(
                 if rails.is_empty() {
                     kernel::loft_regions_shaped(&secs, &joins, &shape)?
                 } else {
-                    if leave.iter().any(Option::is_some) {
+                    if crate::LoftEndLeave::any_set(leave) {
                         return Err(DocError::Invalid(
                             "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"
                                 .into(),

@@ -867,7 +867,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let planar = !in_space && sketch_only;
             // Connectors and end angles (#16528) go where the plain loft does: planar sketch
             // sections, both ends g0.
-            let leaving = leave.iter().any(Option::is_some);
+            let leaving = crate::LoftEndLeave::any_set(leave);
             if !connectors.is_empty() || leaving {
                 if !planar {
                     return Err(DocError::Invalid(

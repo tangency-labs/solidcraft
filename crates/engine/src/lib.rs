@@ -5132,17 +5132,27 @@ impl Session {
     /// or `surface.loft`) would make with `params` (a dialog's preview parameters, or those of an
     /// existing feature), every section's outline, every connector the loft shows with its point
     /// on every section (as a connector point stores it), and the arrows at the first and the last
-    /// section ([`doc::LoftHandles`]). Read only: the work is done on a scratch copy.
+    /// section ([`doc::LoftHandles`]), in the space the viewport draws: through the placement the
+    /// loft's component is shown at. Read only: the work is done on a scratch copy.
     pub fn loft_handles(&self, command: &str, params: &serde_json::Value) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params)
+        cmd::loft_handles(self, command, params, None)
+    }
+
+    /// [`Session::loft_handles`] that also proposes a new connector through `at`, a point of one
+    /// section ([`doc::LoftHandles::proposed`]).
+    pub fn loft_handles_at(&self, command: &str, params: &serde_json::Value, at: Option<&doc::LoftHandleAt>) -> Result<doc::LoftHandles> {
+        cmd::loft_handles(self, command, params, at)
     }
 
     /// [`Session::loft_handles`] of the existing loft or surface loft named `feature`, as it is
     /// stored, read against the model after it is built.
     pub fn loft_handles_of(&self, feature: &str) -> Result<doc::LoftHandles> {
-        let f = self.doc.find_feature(feature).ok_or_else(|| EngineError::Other(format!("no feature `{feature}`")))?;
-        let st = self.model.state();
-        Ok(doc::loft_handles(&self.doc, &st, &f.kind, f.component)?)
+        cmd::loft_handles_of(self, feature, None)
+    }
+
+    /// [`Session::loft_handles_of`] that also proposes a new connector through `at`.
+    pub fn loft_handles_of_at(&self, feature: &str, at: Option<&doc::LoftHandleAt>) -> Result<doc::LoftHandles> {
+        cmd::loft_handles_of(self, feature, at)
     }
 
     /// Live preview: run `commands` (id, parameters) on a scratch copy and return the model

@@ -199,12 +199,6 @@ pub(crate) fn shown(list: Vec<LoftShownConnector>, reversed: bool) -> Vec<LoftSh
         .collect()
 }
 
-/// Whether the matching's refusal is of the guide rails alone: a loft with no connector then
-/// matches as it did before rails turned the pairing.
-pub(crate) fn rails_only(r: &LoftPointRefusal) -> bool {
-    matches!(r, LoftPointRefusal::RailOffSection { .. } | LoftPointRefusal::RailsCross { .. })
-}
-
 /// The matching's refusal as a sentence, sections numbered as the app gives them (`count` of
 /// them, matched `reversed`), connectors and rails by their place in the lists, from 1.
 pub(crate) fn refusal(r: &LoftPointRefusal, count: usize, reversed: bool) -> KernelError {
@@ -259,6 +253,13 @@ pub(crate) fn refuse_resplit() -> KernelError {
 /// The refusal of connectors on sections with holes.
 pub(crate) fn refuse_holes() -> KernelError {
     KernelError::Invalid("loft connectors are not taken on sections with holes yet: remove the connectors or the holes".into())
+}
+
+/// The refusal of an end angle on sections with holes.
+pub(crate) fn refuse_angle_holes() -> KernelError {
+    KernelError::Invalid(
+        "a loft through sections with holes takes no end angle yet: set both ends' angle back to 0 (a strength is taken), or remove the holes".into(),
+    )
 }
 
 /// The refusal of connectors on a loft along three or more guide rails.

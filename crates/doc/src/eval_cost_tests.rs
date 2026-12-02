@@ -10893,7 +10893,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
 
 /// A connector point on a curve of the circle loft's sections.
 fn on_curve(curve: &str, at: f64) -> LoftConnectorPoint {
-    LoftConnectorPoint { on: LoftConnectorOn::Curve(curve.into()), at }
+    LoftConnectorPoint { curve: curve.into(), at }
 }
 
 /// A loft connector names its sections' curves: when the curve one point names is deleted (the

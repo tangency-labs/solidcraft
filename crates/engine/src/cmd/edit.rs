@@ -3719,24 +3719,49 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
     }
-    // A redefine that names no connectors or end leaves keeps the stored ones (#16528), the
-    // connectors where the sections are as many: a window that does not show them never drops
-    // them.
-    let shape = match &old.kind {
-        FeatureKind::Loft { sections, connectors, leave, .. } if cid == "solid.loft" => Some((sections.len(), connectors, leave)),
-        FeatureKind::SurfaceLoft { sections, connectors, leave, .. } if cid == "surface.loft" => Some((sections.len(), connectors, leave)),
+    // A redefine that names no connectors or end leaves keeps the stored ones (#16528), only
+    // where the loft's sections stay as they were, in order: a connector's points name the curves
+    // of each section by its place. A redefine that changes the sections and names none is
+    // refused, so stored points are never put on other sections, and never dropped.
+    let stored = match &old.kind {
+        FeatureKind::Loft { connectors, leave, .. } if cid == "solid.loft" => Some((connectors.clone(), *leave)),
+        FeatureKind::SurfaceLoft { connectors, leave, .. } if cid == "surface.loft" => Some((connectors.clone(), *leave)),
         _ => None,
     };
-    if let Some((count, connectors, leave)) = shape
-        && let Some(parameters) = params.as_object_mut()
-    {
-        let same_sections = parameters.get("sections").and_then(Value::as_array).is_some_and(|a| a.len() == count);
-        if same_sections && !connectors.is_empty() {
-            let points: Vec<&Vec<solidcraft_doc::LoftConnectorPoint>> = connectors.iter().map(|c| &c.points).collect();
-            parameters.entry("connectors").or_insert_with(|| json!(points));
-        }
-        if leave.iter().any(Option::is_some) {
-            parameters.entry("leave").or_insert_with(|| json!(leave));
+    if let Some((connectors, leave)) = stored {
+        let keep_connectors = !connectors.is_empty() && params.get("connectors").is_none();
+        let keep_leave = solidcraft_doc::LoftEndLeave::any_set(&leave) && params.get("leave").is_none();
+        if keep_connectors || keep_leave {
+            // The sections the redefine gives, read as the command reads them (on a copy: a face
+            // section adds its sketch).
+            let mut probe = s.scratch();
+            let made = if cid == "solid.loft" { super::features::loft_kind(&mut probe, &params)? } else { super::surface::surface_loft_kind(&mut probe, &params)? };
+            let same = match (&old.kind, &made) {
+                (FeatureKind::Loft { sections: was, .. }, FeatureKind::Loft { sections: is, .. }) => was == is,
+                (FeatureKind::SurfaceLoft { sections: was, .. }, FeatureKind::SurfaceLoft { sections: is, .. }) => was == is,
+                _ => false,
+            };
+            if !same && keep_connectors {
+                return Err(bad(
+                    cmd,
+                    format!("{} has connectors on its old sections, and the sections changed: give `connectors` for the new sections, or `[]` to remove them", old.name),
+                ));
+            }
+            if !same {
+                return Err(bad(
+                    cmd,
+                    format!("{} has an end angle or strength on its old sections, and the sections changed: give `leave` for the new first and last sections, or `[null, null]` to remove it", old.name),
+                ));
+            }
+            if let Some(parameters) = params.as_object_mut() {
+                if keep_connectors {
+                    let points: Vec<&Vec<solidcraft_doc::LoftConnectorPoint>> = connectors.iter().map(|c| &c.points).collect();
+                    parameters.insert("connectors".into(), json!(points));
+                }
+                if keep_leave {
+                    parameters.insert("leave".into(), json!(leave));
+                }
+            }
         }
     }
     // A redefine keeps what the feature's result was (#21969): a surface body where it closes,
