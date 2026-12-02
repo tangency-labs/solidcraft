@@ -93,64 +93,118 @@ struct Held {
 #[derive(Debug, Default)]
 pub struct State {
     held: [Option<Held>; 3],
-    /// How far the pen moved with an Orbit button held in this frame: the view turns by it.
+    /// How many held buttons press the synthetic right button: it goes down with the first and
+    /// up with the last, so two buttons on Right-click make one press.
+    right: u8,
+    /// The keyboard's modifiers, kept from frame to frame (egui sends them only when they change).
+    modifiers: egui::Modifiers,
+    /// How far the pen moved with an Orbit button held in this frame: the view turns by it, once.
     pub(crate) orbit: Vec2,
+}
+
+impl State {
+    /// Where the Orbit button held now went down: only the view under that point turns.
+    pub(crate) fn orbit_from(&self) -> Option<Pos2> {
+        self.held.iter().flatten().find(|h| h.job == PenJob::Orbit).map(|h| h.from)
+    }
+
+    /// Let go of the hold in `slot`, releasing its part of the synthetic right button at `at`.
+    fn end(&mut self, slot: usize, at: Option<Pos2>, out: &mut Vec<Event>) {
+        let Some(h) = self.held.get_mut(slot).and_then(Option::take) else { return };
+        if h.job == PenJob::RightClick {
+            self.right = self.right.saturating_sub(1);
+            if self.right == 0 {
+                let at = at.filter(|p| p.is_finite()).unwrap_or(h.at);
+                out.extend([Event::PointerMoved(at), secondary(at, false)]);
+            }
+        }
+    }
+
+    /// Let go of every hold, as when the pen's contact is lost or the jobs are cleared.
+    fn end_all(&mut self, out: &mut Vec<Event>) {
+        for slot in 0..self.held.len() {
+            self.end(slot, None, out);
+        }
+    }
 }
 
 /// Before the frame: do the jobs of this frame's pen buttons, and take out the mouse buttons the
 /// platform made of a button with a job. Nothing at all without a job.
 pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
-    app.pen_buttons.orbit = Vec2::ZERO;
+    let state = &mut app.pen_buttons;
+    state.orbit = Vec2::ZERO;
+    if let Some(m) = raw.events.iter().rev().find_map(|e| if let Event::ModifiersChanged(m) = e { Some(*m) } else { None }) {
+        state.modifiers = m;
+    }
+    // A hold whose job was removed or changed ends here: its release would never come otherwise.
+    // Its release goes before this frame's own events.
+    let mut ended = Vec::new();
+    for (slot, button) in PenButton::ALL.iter().enumerate() {
+        let job = app.preferences.pen_buttons.get(button);
+        if state.held.get(slot).and_then(Option::as_ref).is_some_and(|h| Some(&h.job) != job) {
+            state.end(slot, None, &mut ended);
+        }
+    }
     if app.preferences.pen_buttons.is_empty() {
-        app.pen_buttons = State::default();
+        ended.append(&mut raw.events);
+        raw.events = ended;
         return;
     }
+    let mut out = Vec::new();
     let jobs: Vec<(usize, PenButton, PenJob)> = PenButton::ALL
         .iter()
         .enumerate()
         .filter_map(|(slot, &button)| Some((slot, button, app.preferences.pen_buttons.get(&button)?.clone())))
         .collect();
-    let events: Vec<PointerEvent> = app.pointers.frame().events.iter().filter(|e| e.is_pen()).cloned().collect();
+    let frame = app.pointers.frame();
+    let lost = frame.lost;
+    let events: Vec<PointerEvent> = frame.events.iter().filter(|e| e.is_pen()).cloned().collect();
     // A button held since an earlier frame is the pen's whatever this frame says.
-    let mut heard = app.pen_buttons.held.iter().any(Option::is_some);
-    let mut eraser = app.pen_buttons.held.get(2).is_some_and(Option::is_some);
-    let (mut out, mut run) = (Vec::new(), Vec::new());
+    let mut heard = state.held.iter().any(Option::is_some);
+    let mut eraser = state.held.get(2).is_some_and(Option::is_some);
+    let mut run = Vec::new();
     for e in &events {
         let pos = e.sample.pos;
         for (slot, button, job) in &jobs {
-            let state = &mut app.pen_buttons;
-            let Some(entry) = state.held.get_mut(*slot) else { continue };
-            match (entry.as_mut(), button.held(e)) {
-                (None, true) => {
-                    *entry = Some(Held { job: job.clone(), from: pos, at: pos, moved: false });
+            let held = state.held.get(*slot).is_some_and(Option::is_some);
+            match (held, button.held(e)) {
+                (false, true) => {
+                    if let Some(entry) = state.held.get_mut(*slot) {
+                        *entry = Some(Held { job: job.clone(), from: pos, at: pos, moved: false });
+                    }
                     heard = true;
                     eraser |= *button == PenButton::Eraser;
                     match job {
-                        PenJob::RightClick => out.extend([Event::PointerMoved(pos), secondary(pos, true)]),
+                        PenJob::RightClick => {
+                            state.right = state.right.saturating_add(1);
+                            if state.right == 1 {
+                                out.extend([Event::PointerMoved(pos), secondary(pos, true)]);
+                            }
+                        }
                         PenJob::Run(job) => run.push(job.clone()),
                         PenJob::Orbit | PenJob::Nothing => {}
                     }
                 }
-                (Some(h), true) => {
-                    h.moved |= beyond_slop(h.from, pos);
-                    if h.job == PenJob::Orbit && h.moved {
-                        state.orbit += pos - h.at;
+                (true, true) => {
+                    if let Some(h) = state.held.get_mut(*slot).and_then(Option::as_mut) {
+                        h.moved |= beyond_slop(h.from, pos);
+                        if h.job == PenJob::Orbit && h.moved {
+                            state.orbit += pos - h.at;
+                        }
+                        h.at = pos;
                     }
-                    h.at = pos;
                 }
-                (Some(h), false) => {
-                    if h.job == PenJob::RightClick {
-                        let at = if pos.is_finite() { pos } else { h.at };
-                        out.extend([Event::PointerMoved(at), secondary(at, false)]);
-                    }
-                    *entry = None;
-                }
-                (None, false) => {}
+                (true, false) => state.end(*slot, Some(pos), &mut out),
+                (false, false) => {}
             }
         }
     }
-    if !app.pen_buttons.orbit.is_finite() {
-        app.pen_buttons.orbit = Vec2::ZERO;
+    // Every contact was lost (the window lost focus, the page was hidden): no release will come.
+    if lost {
+        state.end_all(&mut out);
+    }
+    if !state.orbit.is_finite() {
+        state.orbit = Vec2::ZERO;
     }
     // shortcut: the platform's right and middle presses can't be told apart by pen button, so
     // while one button with a job is held, the other button's presses are dropped too; tell them
@@ -163,9 +217,11 @@ pub(crate) fn apply(app: &mut SolveApp, raw: &mut RawInput) {
             _ => true,
         });
     }
+    // The synthetic events go in after that, so it never takes them out.
+    ended.append(&mut raw.events);
+    raw.events = ended;
     raw.events.extend(out);
-    // The keyboard's modifiers as egui last heard them this frame, for a key job's events.
-    let modifiers = raw.events.iter().rev().find_map(|e| if let Event::ModifiersChanged(m) = e { Some(*m) } else { None }).unwrap_or_default();
+    let modifiers = state.modifiers;
     for job in run {
         crate::space_mouse::run_button_job(app, &job, modifiers, raw);
     }

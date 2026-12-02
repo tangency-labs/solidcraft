@@ -161,3 +161,78 @@ fn pen_page_lists_only_the_buttons_the_pen_has() {
     h.frames(5);
     assert!(crate::scenario::rect_of("dialog:row:Eraser").is_some());
 }
+
+/// Clearing the last job while its button holds the synthetic right button lets go of it.
+#[test]
+fn clearing_the_jobs_releases_a_held_right_click() {
+    let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    let down = run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
+    assert_eq!(presses(&down, PointerButton::Secondary), [true]);
+    h.app.preferences.pen_buttons.clear();
+    let after = run(&mut h, vec![pen(Phase::Move, AT, 2)], vec![]);
+    assert_eq!(presses(&after, PointerButton::Secondary), [false]);
+}
+
+/// A held button whose job is removed ends its hold: its right press is let go, and the mouse's
+/// own right and middle clicks are no longer dropped.
+#[test]
+fn removing_a_held_buttons_job_ends_its_hold() {
+    let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    h.app.preferences.pen_buttons.insert(PenButton::Side, PenJob::Orbit);
+    run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
+    h.app.preferences.pen_buttons.remove(&PenButton::Barrel);
+    let after = run(&mut h, vec![], vec![button(PointerButton::Secondary, true)]);
+    assert_eq!(presses(&after, PointerButton::Secondary), [false, true], "the synthetic release, then the mouse's own press");
+}
+
+/// A lost frame (the window lost focus, the page was hidden) ends every hold: no release comes.
+#[test]
+fn a_lost_frame_ends_the_holds() {
+    let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
+    let mut raw = RawInput::default();
+    h.app.pointers.begin_frame(PointerFrame { lost: true, ..PointerFrame::default() }, &raw.events);
+    apply(&mut h.app, &mut raw);
+    assert_eq!(presses(&raw.events, PointerButton::Secondary), [false]);
+    let mouse = run(&mut h, vec![], vec![button(PointerButton::Middle, true)]);
+    assert_eq!(presses(&mouse, PointerButton::Middle), [true], "the mouse's middle click is its own again");
+}
+
+/// Two buttons on Right-click make one right press: it lasts until the last of them is let go.
+#[test]
+fn two_buttons_on_right_click_share_one_press() {
+    let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    h.app.preferences.pen_buttons.insert(PenButton::Side, PenJob::RightClick);
+    let mut all = run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
+    all.extend(run(&mut h, vec![pen(Phase::Move, AT, 2 | 4)], vec![]));
+    all.extend(run(&mut h, vec![pen(Phase::Move, AT, 4)], vec![]));
+    assert_eq!(presses(&all, PointerButton::Secondary), [true], "still held by the side button");
+    let up = run(&mut h, vec![pen(Phase::Up, AT, 0)], vec![]);
+    assert_eq!(presses(&up, PointerButton::Secondary), [false]);
+}
+
+/// A key job carries the keyboard's modifiers even in a frame where they didn't change.
+#[test]
+fn a_key_job_keeps_the_held_modifiers() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Run(ButtonJob::Key(crate::space_mouse::ButtonKey::Tab)));
+    run(&mut h, vec![], vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+    let events = run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
+    let tab = events.iter().find_map(|e| match e {
+        Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } => Some(*modifiers),
+        _ => None,
+    });
+    assert_eq!(tab, Some(Modifiers::SHIFT), "Shift+Tab stays Shift+Tab");
+}
+
+/// An Orbit hold that starts off the view, over the toolbar, turns nothing.
+#[test]
+fn orbit_turns_only_the_view_the_hold_started_on() {
+    let mut h = with_job(PenButton::Barrel, PenJob::Orbit);
+    h.frames(3);
+    let before = h.app.cam.back();
+    for x in [0.0, 30.0, 60.0, 90.0] {
+        let at = pos2(40.0 + x, 8.0);
+        h.frame_with_input(vec![Event::PointerMoved(at)], stream(vec![pen(Phase::Move, at, 2)]));
+    }
+    assert_eq!(h.app.cam.back(), before, "a hold started over the toolbar");
+}
