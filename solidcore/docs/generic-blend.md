@@ -422,6 +422,14 @@ that predates it can take a bead for a chamfer (as one that predates `ChamferRec
 **Corners (#17916).** Beads whose edges meet at a vertex are each built alone and joined; beads
 that meet no other are built together in one body, as without corners; the part is not touched.
 Each bead's end at the vertex is read from the edge's own vertices (two edges may share both).
+One weld can join several parts (`beads_among`: each joint an edge of one part, or a face of one
+part and a face of another along the line where they meet): there beads meet where their joints'
+ends lie within the weld's fit tolerance of each other (ends linked through others but not all
+within it of each other are refused at the point, whatever the joints' order), a face is a part's
+face (two beads share a floor on the same face of the same part), and the corners are built and
+refused as below. Known limits there, as for the two-body bead: a bead between two parts is not
+checked for faces beyond its toes, and its strips are proved over the whole joint at the full
+legs, not narrowed to its spans, shaped ends or wall cuts (stricter than needed, never looser).
 Where two beads share a face at the vertex (the floor of two walls), the second bead's direction
 away from the vertex on the first one's side of that face makes an inside corner, on the other
 side an outside one: a sign, decided at zero, as the smooth case below is taken out first.
