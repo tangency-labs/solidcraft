@@ -38,6 +38,25 @@ pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: Boo
     })
 }
 
+/// Where `p` lies against `region`, decided exactly by each loop's even–odd test; on a loop or
+/// within rounding of it is the boundary. solidcore's
+/// ([`solidcore_ops::prism::region_place`]).
+pub fn region_place(region: &Region2, p: Vec2) -> Result<solidcraft_kernel_api::RegionPlace> {
+    use solidcore_ops::prism::RegionPlace as Place;
+    use solidcraft_kernel_api::RegionPlace;
+    let place = crate::guard("region place", || {
+        solidcore_ops::prism::region_place(region, p).map_err(|e| match e {
+            solidcore_ops::Error::Argument => KernelError::Invalid("region place: a point that is not finite".into()),
+            e => planar_error(e),
+        })
+    })?;
+    Ok(match place {
+        Place::Inside => RegionPlace::Inside,
+        Place::Outside => RegionPlace::Outside,
+        Place::Boundary => RegionPlace::Boundary,
+    })
+}
+
 fn planar_operation(op: BoolOp) -> solidcore_ops::BooleanOp {
     match op {
         BoolOp::Union => solidcore_ops::BooleanOp::Union,
@@ -93,7 +112,27 @@ pub fn fill_margin(left: &[Seg2], right: &[Seg2]) -> Result<f64> {
     })
 }
 
-pub use solidcore_ops::prism::{ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+/// `left` and `right` (each one line or one arc, in a plane's coordinates) cut back to the line
+/// touching both from `up`'s side, the face `below` that line, solidcore's
+/// ([`solidcore_ops::prism::bridge_walls`]): each wall from where the line touches it (its toe)
+/// down to where the walls meet or come nearest, ready for [`fill_channel`]. The inner `Err` is
+/// a pair the kernel refuses with a reason ([`FillFailure::NoTouchingLine`],
+/// [`FillFailure::FaceBelowRoot`] with the depth that builds).
+///
+/// # Errors
+/// [`KernelError::Invalid`] for walls, a side or a depth the kernel refuses as input;
+/// [`KernelError::Failed`] for the kernel's other failures.
+pub fn bridge_walls(left: &Seg2, right: &Seg2, up: Vec2, below: f64) -> Result<std::result::Result<BridgedWalls, FillRefusal>> {
+    crate::guard("bridge walls", || {
+        solidcore_ops::prism::bridge_walls(left, right, up, below).map_err(|e| match e {
+            solidcore_ops::Error::Refused { .. } | solidcore_ops::Error::Argument => KernelError::Invalid(format!("bridge walls: {e}")),
+            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("bridge walls: {message}")),
+            e => KernelError::Failed(format!("bridge walls: {e}")),
+        })
+    })
+}
+
+pub use solidcore_ops::prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
 
 /// Each loop closed within ten times `tol` and within the segment budget, each segment finite
 /// and of some length (a line's ends apart, an arc of a positive radius turning at most once).

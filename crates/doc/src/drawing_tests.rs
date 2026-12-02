@@ -56,7 +56,7 @@ pub(crate) fn plate() -> Drawing {
     let (assembly, bolt_sheet) = (d.sheets[0].id, d.sheets[1].id);
     let mut add = |d: &mut Drawing, sheet, kind, place, settings, reference_shown_percent| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None })]);
+        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None, rotation: 0.0 })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -1287,6 +1287,40 @@ fn sheet_sketch_records_round_trip_in_paper_millimetres() {
 }
 
 #[test]
+fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
+    use solidcraft_sketch::{CurveKind, Sketch};
+    let mut sketch = Sketch::new();
+    for (x, y) in [(10.0, 10.0), (30.0, 20.0), (15.0, 15.0), (25.0, 20.0)] {
+        sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap();
+    }
+    sketch
+        .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
+        .unwrap();
+    let line = sketch.add_line_pts(1, 3, Some("h1")).unwrap();
+    sketch.curves[line].construction = true;
+    sketch.curves[line].spline_handle_of = Some("s1".into());
+    assert!(sketch.validate_spline_handles().is_err());
+    let mut input = paper_sketch_file();
+    input["sketches"][0]["sketch"] = json!(sketch);
+    let expected = format!("{} sketch: spline s1 was missing 1 tangent line; it was restored", input["sheets"][0]["name"].as_str().unwrap());
+    let loaded = read(&input).unwrap();
+    assert_eq!(loaded.load_warnings, std::slice::from_ref(&expected));
+    let repaired = &loaded.sketches[0].sketch;
+    repaired.validate_spline_handles().unwrap();
+    assert!(repaired.curves.iter().any(|curve| {
+        curve.construction && curve.spline_handle_of.as_deref() == Some("s1") && matches!(curve.kind, CurveKind::Line { a: 2, b: 4 })
+    }));
+    assert!(read(&file(&loaded)).unwrap().load_warnings.is_empty());
+
+    // Embedded drawings report the same repair through the design's load warnings.
+    let mut design = serde_json::to_value(crate::Document::new("Sheet repair")).unwrap();
+    design["drawings"] = json!([input]);
+    let design = crate::format::read(&design.to_string()).unwrap();
+    assert_eq!(design.load_warnings, [expected]);
+    design.drawings[0].sketches[0].sketch.validate_spline_handles().unwrap();
+}
+
+#[test]
 fn sheet_sketch_records_are_ordered_by_id_without_reordering_sheets_or_geometry() {
     let mut input = paper_sketch_file();
     let mut second = input["sketches"][0].clone();
@@ -2361,4 +2395,60 @@ fn a_drawing_saved_with_the_old_smallest_symbol_cell_opens() {
     let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     let layout = read.sheets[0].title_block_layout().unwrap().unwrap();
     assert_eq!(layout.cells.iter().filter_map(|c| c.symbol_mm).collect::<Vec<_>>(), [2.5]);
+}
+
+/// Issue #21257: current-version drawings take the direct streaming path without building a
+/// whole-document `serde_json::Value` tree, while keeping legacy v1 upgrades and error contracts.
+#[test]
+fn current_version_drawing_direct_path_matches_round_trip_and_errors() {
+    assert!(!DRAWING.needs_upgrade(DRAWING.current(), None));
+    assert!(DRAWING.needs_upgrade(1, None));
+
+    let d = plate();
+    let text = d.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&text).unwrap(), d);
+
+    // Format 1 drawing still upgrades cleanly via the bounded Value path.
+    let f1 = DRAWING.format_string(1);
+    let legacy = format!(
+        r#"{{"format":"{f1}","id":"0000000000002","name":"Legacy","sources":[],"language":"en","sheets":[{{"id":"0000000000003","name":"S","sheet":{{"size":{{"standard":"a4"}}}}}}]}}"#,
+    );
+    let upgraded = Drawing::from_json(&legacy).unwrap();
+    assert_eq!(upgraded.format, DRAWING.format_string(DRAWING.current()));
+    assert_eq!(upgraded.name, "Legacy");
+
+    // Current-version unknown fields, deep nesting, and out-of-range floats keep exact errors.
+    let current = DRAWING.format_string(DRAWING.current());
+    let deep = format!(r#"{{"format":"{current}","annotations":{}1{}}}"#, "[".repeat(70), "]".repeat(70));
+    assert_eq!(Drawing::from_json(&deep).unwrap_err().to_string(), "damaged drawing: nested too deeply");
+    let huge = format!(r#"{{"format":"{current}","annotations":1e10}}"#);
+    let why = Drawing::from_json(&huge).unwrap_err().to_string();
+    assert!(why.starts_with("damaged drawing: the number ") && why.ends_with(" is out of range"), "{why}");
+
+    // `"images": null` without `image_files` is rejected (matching `from_value`), while
+    // set-aside `image_files` + `placed_images` still restore cleanly when `"images": null` is present.
+    let mut null_images: Value = serde_json::from_str(&text).unwrap();
+    null_images["images"] = Value::Null;
+    assert!(Drawing::from_json(&null_images.to_string()).is_err());
+
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(16u32.to_be_bytes());
+    png.extend(16u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    let mut with_image = plate();
+    let mut id_source = IdSource::seeded(SEED + 99);
+    let img_id = with_image.allocate_id(&mut id_source).unwrap();
+    let placed_id = with_image.allocate_id(&mut id_source).unwrap();
+    with_image.images.add([Arc::new(image::ImageFile::from_file(img_id, &png).unwrap())]);
+    with_image.sheet_images.add([Arc::new(image::SheetImage {
+        id: placed_id,
+        sheet: with_image.sheets[0].id,
+        rect_mm: [10.0, 20.0, 40.0, 50.0],
+        image: img_id,
+    })]);
+    let (saved, parts) = crate::blob::collecting_parts(|| with_image.to_json());
+    let mut with_null_legacy: Value = serde_json::from_str(&saved.unwrap()).unwrap();
+    with_null_legacy["images"] = Value::Null;
+    let restored = crate::blob::with_parts(parts.into_iter().collect(), || Drawing::from_json(&with_null_legacy.to_string())).unwrap();
+    assert_eq!(restored, with_image);
 }

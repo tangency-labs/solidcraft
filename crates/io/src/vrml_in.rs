@@ -10,10 +10,11 @@
 //! 3D frame); the footprint transform is applied by the caller.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use solidcore_record::Vec3;
 use solidcraft_doc::{Mat, mat_mul, rigid};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, Result};
 
@@ -176,17 +177,17 @@ fn tokenize(source: &str) -> Result<Vec<Token<'_>>> {
     Ok(tokens)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Value {
     Number(f64),
     Text(String),
     Word(String),
     List(Vec<Value>),
-    Node(Box<Node>),
+    Node(Rc<Node>),
     Flag,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Node {
     kind: String,
     fields: Vec<(String, Value)>,
@@ -230,8 +231,9 @@ struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     next: usize,
     nodes: usize,
-    /// Each `DEF`'s node and how many nodes its subtree holds, so a `USE` costs what it reuses.
-    defs: HashMap<String, (Node, usize)>,
+    /// Each definition shares an immutable node with its uses. The expanded
+    /// node count still charges the work of traversing each referenced subtree.
+    defs: HashMap<String, (Rc<Node>, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -255,7 +257,7 @@ impl<'a> Parser<'a> {
     }
 
     /// A node, `DEF`/`USE`, or `None` for a stray token that is skipped.
-    fn node(&mut self, depth: usize) -> Result<Option<Node>> {
+    fn node(&mut self, depth: usize) -> Result<Option<Rc<Node>>> {
         if depth > MAX_DEPTH {
             return Err(IoError::Invalid(format!("VRML model nesting exceeds {MAX_DEPTH}")));
         }
@@ -271,13 +273,13 @@ impl<'a> Parser<'a> {
             let Some(name) = self.word() else { return Ok(None) };
             let before = self.nodes;
             let node = self.node(depth + 1)?.ok_or_else(|| IoError::Invalid("DEF without a node in VRML model".into()))?;
-            self.defs.insert(name, (node.clone(), self.nodes.saturating_sub(before)));
+            self.defs.insert(name, (Rc::clone(&node), self.nodes.saturating_sub(before)));
             return Ok(Some(node));
         }
         if first.eq_ignore_ascii_case("USE") {
             let Some(name) = self.word() else { return Ok(None) };
-            // A `USE` materializes the whole referenced subtree again, so it costs as many
-            // nodes as the definition held: a file cannot repeat one subtree to blow the limit.
+            // Sharing avoids copying potentially large point and index lists.
+            // Still charge the expanded subtree to bound the later traversal.
             let Some((node, size)) = self.defs.get(&name).cloned() else { return Ok(None) };
             self.nodes = self.nodes.saturating_add(size);
             if self.nodes > MAX_NODES {
@@ -315,7 +317,7 @@ impl<'a> Parser<'a> {
             }
             // Some primitives may appear bare (`Box { }` always has braces, but a definition
             // may end here); treat a missing body as empty.
-            _ => return Ok(Some(node)),
+            _ => return Ok(Some(Rc::new(node))),
         }
         loop {
             match self.peek() {
@@ -344,7 +346,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Some(node))
+        Ok(Some(Rc::new(node)))
     }
 
     fn value(&mut self, depth: usize) -> Result<Value> {
@@ -382,7 +384,7 @@ impl<'a> Parser<'a> {
                     || matches!(self.tokens.get(self.next), Some(Token::Word(w)) if w.eq_ignore_ascii_case("DEF") || w.eq_ignore_ascii_case("USE"));
                 if starts_node {
                     match self.node(depth + 1)? {
-                        Some(n) => Ok(Value::Node(Box::new(n))),
+                        Some(n) => Ok(Value::Node(n)),
                         None => Ok(Value::Flag),
                     }
                 } else {
