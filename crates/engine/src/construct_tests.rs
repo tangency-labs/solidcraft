@@ -550,6 +550,13 @@ fn point_where_a_sketch_curve_crosses_a_plane() {
     assert!(twice.contains("more than once"), "{twice}");
     let none = refused(&mut s, curve("s1"), x(100.0));
     assert!(none.contains("does not cross"), "{none}");
+    // Two of three crossings close together are still counted.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, -2.925], [10, 8.25], [20, -18.7416666666667], [30, 16.1]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let second = s.doc.features.last().unwrap().id;
+    let thrice = refused(&mut s, json!({"sketch": second, "curve": "s1"}), json!({"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    assert!(thrice.contains("more than once"), "{thrice}");
     // A circle touching the plane meets it at one point.
     run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(55.0), "name": "T"}));
     assert!(near(point(&s, "T"), Vec3::new(55.0, 0.0, 0.0)), "{:?}", point(&s, "T"));
