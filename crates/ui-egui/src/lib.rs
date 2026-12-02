@@ -87,6 +87,7 @@ pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
 pub mod dialogs_motion;
 pub mod dialogs_move;
+pub mod dialogs_package;
 pub mod dialogs_part_size;
 pub mod dialogs_parts;
 pub mod dialogs_plastic;
@@ -169,6 +170,8 @@ mod length_input;
 pub mod link_folders_prompt;
 mod linked_source;
 pub mod links;
+#[cfg(test)]
+mod loft_centerline_dialog_tests;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
 pub mod log_file;
@@ -309,6 +312,9 @@ pub mod plugin_install;
 pub(crate) mod plugin_menu;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_panels;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_screen_shader;
+pub(crate) mod plugin_screens;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_shaders;
 mod plugin_slots;
@@ -1111,6 +1117,8 @@ pub struct SolveApp {
     pub(crate) insert_design_keeps_components: bool,
     /// The Plugins menu and the open plugin entry dialog (`plugin_menu`).
     pub(crate) plugin_menu: plugin_menu::State,
+    /// Running live plugin screens (`screen@0.1`) and where their faces are.
+    pub(crate) plugin_screens: plugin_screens::State,
     /// The view background a plugin draws (`shaders@0.1`), when one is chosen.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) plugin_shaders: plugin_shaders::State,
@@ -1484,6 +1492,7 @@ impl SolveApp {
             import_options_waiting: Default::default(),
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
+            plugin_screens: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_shaders: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2079,6 +2088,9 @@ impl SolveApp {
         if id == "document.close" {
             return documents::close_clean(self, &params);
         }
+        if matches!(id, "view.next_tab" | "view.previous_tab") && self.agent_chat.following_document && !self.preferences.agent_shared_session {
+            return Err(documents::per_tab_cycle_refusal(id));
+        }
         // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
         if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
             return documents::run_in_new_tab(self, id, params);
@@ -2292,6 +2304,7 @@ impl SolveApp {
             }
             match id {
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
+                "plugin.screen_run" => plugin_screens::run_command(self, v),
                 "sketch.create" | "sketch.edit" => {
                     let before = self.settled_cam();
                     let named = std::mem::take(&mut self.sketch_view_named);
@@ -5211,7 +5224,10 @@ impl SolveApp {
         // key must build its translated hint in the user's language, not in English.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         panel_runtime::tick_app(self, ctx);
+        // A plugin screen with the keys takes them before any shortcut sees them.
+        plugin_screens::tick(self, ctx);
         render_ui::focus_shortcut(self, ctx);
+        sketch_modify_ui::tab_between_picks(self, ctx);
         // Sleep/wake often skips frames without a device-lost signal; refresh egui GPU textures
         // when the frame clock jumps so the chrome is not stuck blank (#8749).
         let frame_time = ctx.input(|i| i.time);
@@ -5800,8 +5816,7 @@ impl SolveApp {
 
         control_joint_drive::poll(self, ctx);
         agent_chat::bridge::poll_waits(self, ctx);
-        let has_background_chat =
-            !self.preferences.agent_shared_session && self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
+        let has_background_chat = self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
         // Held requests (and the agent chat's, which it hands over here) run even when the app
         // has no control channel of its own.
         if self.control_rx.is_none() && self.control_held.is_empty() && self.chat_jobs.held.is_empty() && !has_background_chat {
@@ -5847,6 +5862,7 @@ impl SolveApp {
                 continue;
             }
             if (waits && control_job::changes_the_design(&req.method) && !control_job::lists_designs(&req))
+                || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
                 || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
                 // A screenshot shows the whole design: it waits until an opened one is meshed.
                 || (open_meshing::active(self) && req.method == "ui.screenshot")
@@ -5935,9 +5951,7 @@ impl SolveApp {
             self.run_control(ctx, req);
             control::post_request_open_close(self);
         }
-        if !self.preferences.agent_shared_session {
-            self.drain_background_chat_jobs(ctx);
-        }
+        self.drain_background_chat_jobs(ctx);
     }
 
     /// Run a control request here, now, and reply (or queue the screenshot it asks for).
@@ -5993,11 +6007,21 @@ impl SolveApp {
 
 /// Drop pointer, wheel and gesture events that carry a non-finite number: egui 0.37 asserts on them.
 fn finite_input(raw: &mut egui::RawInput) {
+    // A touch's force is only extra: one that isn't a number goes, and the touch stays. A browser
+    // can report NaN for a touchscreen that measures no force (Chrome on Linux does), and dropping
+    // the whole touch for it left every finger out of the app there.
+    for event in &mut raw.events {
+        if let egui::Event::Touch { force, .. } = event
+            && force.is_some_and(|f| !f.is_finite())
+        {
+            *force = None;
+        }
+    }
     raw.events.retain(|event| match event {
         egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } | egui::Event::MiddleClickPaste { pos, .. } => pos.is_finite(),
         egui::Event::MouseMoved(delta) | egui::Event::MouseWheel { delta, .. } => delta.is_finite(),
         egui::Event::Zoom(amount) | egui::Event::Rotate(amount) => amount.is_finite(),
-        egui::Event::Touch { pos, force, .. } => pos.is_finite() && force.is_none_or(f32::is_finite),
+        egui::Event::Touch { pos, .. } => pos.is_finite(),
         _ => true,
     });
 }

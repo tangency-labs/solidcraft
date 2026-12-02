@@ -272,7 +272,9 @@ pub enum ProfileSel {
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
-/// centre or away from it), left or right of a line seen from its start to its end.
+/// centre or away from it), left or right of a line seen from its start to its end, or both
+/// sides, where the region's outline runs along the curve on one side and on the other (a ring
+/// a line cuts open).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CurveSide {
@@ -280,6 +282,7 @@ pub enum CurveSide {
     Outside,
     Left,
     Right,
+    Both,
 }
 
 /// A curve of a profile's outer loop and the side of it the profile lies on.
@@ -1400,6 +1403,12 @@ pub enum FeatureKind {
         /// on both sides and it stays centred (#14487).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         centred: bool,
+        /// The box turned about its `corner` point (the centre when `centred`) by this rotation
+        /// (a [`Mat`] with no translation); `None` leaves it square to the component's axes.
+        /// Moving or pasting the box into a component placed turned sets it, so the box keeps
+        /// its place in the world.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_box_turn")]
+        turn: Option<crate::Mat>,
     },
     Cylinder {
         #[serde(with = "point_expr")]
@@ -1626,6 +1635,10 @@ pub enum FeatureKind {
         /// Hole keeps it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_surface_start: bool,
+        /// Where `depth` and a counterbore's `cb_depth` are measured from: the entry face (the
+        /// default, as before) or the hole's `position` along its axis (#21556).
+        #[serde(default, skip_serializing_if = "HoleMeasure::is_default")]
+        measure_from: HoleMeasure,
         /// Press-in hardware this hole is the mounting hole of (#17752): a self-clinching nut,
         /// stud or standoff in a sheet. The hole is a plain through hole of the hardware's
         /// size; it has no `thread` of its own, the hardware has the thread.
@@ -1724,6 +1737,12 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
+        /// A centerline the loft follows between its sections like a sweep along its path: one
+        /// chain of lines and arcs of a sketch, crossing the plane of every section. The
+        /// sections between stay square to it while the loft blends from one profile to the
+        /// next (#20229; `format/pending/loft-centerline.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        centerline: Option<SweepRail>,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -4408,6 +4427,26 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+/// Where a hole's depths (`depth`, a counterbore's `cb_depth`) are measured from (#21556).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleMeasure {
+    /// The face the hole enters, where the position is snapped onto the surface: as holes always
+    /// measured.
+    #[default]
+    EntryFace,
+    /// The hole's own position, along its axis: above the entry face the depths reach that much
+    /// less far into the material, below it (inside the body) that much further.
+    Position,
+}
+
+impl HoleMeasure {
+    /// Whether this is the default, which a hole leaves out of its saved form.
+    pub fn is_default(&self) -> bool {
+        *self == Self::EntryFace
+    }
+}
+
 /// Hole shapes.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -4690,6 +4729,18 @@ pub fn unit_direction(v: Vec3) -> Option<Vec3> {
 
 fn z_axis_expr() -> DirExpr {
     dir_expr(Vec3::Z)
+}
+
+/// Reads a box's `turn`: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
+/// numbers is refused in words that name `turn`, instead of a bare shape error.
+fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::Mat>, D::Error> {
+    use serde::Deserialize;
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(v) => crate::Mat::deserialize(v)
+            .map(Some)
+            .map_err(|e| serde::de::Error::custom(format!("a box's `turn` must be a rotation: a 4 x 4 matrix of numbers ({e})"))),
+    }
 }
 
 /// Stored as `[x, y, z]`: plain numbers as numbers (as points were before they took
@@ -5769,6 +5820,10 @@ pub struct Document {
     /// The flat face per body (by body name) that a slicer export lays on the print bed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub print_faces: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
+    /// The face each live-canvas plugin draws on (`plugin.screen`), by plugin id: held by the
+    /// target a face's look holds, so it is found again after edits, or reported gone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plugin_screens: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
     /// What a body looks like to a simulator, by body name; a body not listed is `Auto`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub collision_shapes: std::collections::BTreeMap<String, CollisionShape>,
@@ -6185,6 +6240,7 @@ impl Document {
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
             print_faces: Default::default(),
+            plugin_screens: Default::default(),
             user_materials: Vec::new(),
             appearances: Default::default(),
             favorites: Default::default(),
@@ -6873,6 +6929,10 @@ impl Document {
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));
         }
+        // A box's turn must be a rotation: another one would open as a wrong body.
+        for f in &mut d.features {
+            crate::normalise_box_turn(&mut f.kind)?;
+        }
         // A test build's Coped corner type is Butt with Coped (#17854).
         for f in &mut d.features {
             if let FeatureKind::FrameMember { corner, corners, coped, .. } = &mut f.kind {
@@ -7050,11 +7110,12 @@ impl Document {
     }
 
     /// Insert a feature at the marker (or the end) and return its id.
-    pub fn add_feature(&mut self, kind: FeatureKind, name: Option<&str>) -> Result<u64> {
+    pub fn add_feature(&mut self, mut kind: FeatureKind, name: Option<&str>) -> Result<u64> {
         if self.features.len() >= MAX_FEATURES {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&kind)?;
+        crate::normalise_box_turn(&mut kind)?;
         let component = if let FeatureKind::BodyTransfer { bodies, from, to, transform } = &kind {
             crate::validate_body_transfer(self, &crate::plain(bodies), *from, *to, transform)?;
             *to
@@ -7111,6 +7172,7 @@ impl Document {
             return Err(DocError::Invalid("too many features".into()));
         }
         self.check_form_pattern_order(&f.kind)?;
+        crate::normalise_box_turn(&mut f.kind)?;
         if f.id == 0 {
             f.id = self.next_id.max(1);
         } else if f.id > MAX_FEATURE_ID {
@@ -7326,6 +7388,12 @@ impl Document {
         }
         used.extend(self.assembly.exprs().into_iter().flat_map(|(_, _, e)| expr::references(e)));
         used.extend(self.assembly.study_curve_exprs().into_iter().flat_map(expr::references).filter(|name| name != "step" && name != "t"));
+        for study in &self.assembly.studies {
+            for pk in &study.params {
+                used.push(pk.name.clone());
+                used.extend(expr::references(&pk.value));
+            }
+        }
         for p in &self.params {
             used.extend(expr::references(&p.expr));
         }
@@ -7947,9 +8015,13 @@ impl Document {
         // Offsets always require another solve after refresh. Only that last report is
         // published; the first report only decides which state the second solve starts from.
         let first_analysis = if offsets { solidcraft_sketch::Analysis::StatusOnly } else { analysis };
-        // A linked or fixed point is not where the stored sketch has it.
-        let given_moved = moved_from
-            .is_some_and(|from| sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos));
+        // A linked or fixed point is not where the stored sketch has it, or a linked circle's
+        // radius is not the stored one (a projected face border grew or shrank about a centre
+        // that stays put: the walk steps such radii too).
+        let given_moved = moved_from.is_some_and(|from| {
+            sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos)
+                || sk.curves.iter().zip(&from.curves).any(|(c, s)| c.link.is_some() && c.id == s.id && linked_radius(c) != linked_radius(s))
+        });
         let mut report = solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), first_analysis);
         // Links that moved far (a large change of a size upstream): when the jump fails, or
         // lands on the mirror image of a side or turn the stored sketch has, or turns a line
@@ -7998,6 +8070,14 @@ impl Document {
             report.wires = Some(sk.solve_wires_with(None, analysis != solidcraft_sketch::Analysis::StatusOnly));
         }
         Ok(report)
+    }
+}
+
+/// A circle's or ellipse's radius, which a linked one keeps as a constant (other curves: none).
+fn linked_radius(c: &solidcraft_sketch::Curve) -> Option<f64> {
+    match c.kind {
+        solidcraft_sketch::CurveKind::Circle { r, .. } | solidcraft_sketch::CurveKind::Ellipse { r, .. } => Some(r),
+        _ => None,
     }
 }
 

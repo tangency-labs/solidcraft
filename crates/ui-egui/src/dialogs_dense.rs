@@ -20,6 +20,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::PartSize(_) => Some("parts.resize"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export"),
+        Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
@@ -604,6 +605,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, ui, k),
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, ui, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(ui, f),
+        Kind::Package(f) => crate::dialogs_package::rows(ui, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, ui, dashed, tolerance, zero_origin),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, ui, form, &d.inputs),
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, ui, p),
@@ -1699,13 +1701,17 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) -> boo
             }
             crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc);
         }
-        Kind::Loft { operation, rail_fit, tip } => {
+        Kind::Loft { operation, rail_fit, rail_type, tip } => {
             crate::op_auto::op_row(ui, "lf_op", operation);
             // How the loft closes at a sketch point, once one is among the profiles (#12195).
             if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
                 choice_row(ui, "ui.loft_tip", "lf_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"]);
             }
-            crate::dialogs_sweep::rail_fit_row(ui, "lf", rail_fit);
+            crate::dialogs_sweep::rail_type_row(ui, "lf", rail_type);
+            // A centerline carries the sections as they are: it has no fit.
+            if !crate::dialogs_sweep::is_centerline(*rail_type) {
+                crate::dialogs_sweep::rail_fit_row(ui, "lf", rail_fit);
+            }
         }
         Kind::Sweep { operation, opts } => {
             enter |= crate::dialogs_sweep::rows_with(ui, opts, "sw", |ui| {

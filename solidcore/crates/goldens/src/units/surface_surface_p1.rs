@@ -1622,4 +1622,28 @@ mod tests {
             }
         }
     }
+
+    /// The join of `find_uv_curve_ivl_in_domain` takes a neighbouring piece only where it lies
+    /// inside the domain by the same rule as the domain test, within `scaled_zero` (1.1e-11 for
+    /// the domain [0, 10]^2). The curve runs (5, 5), (10, 5), (10 + d, 9) over [0, 2], with the
+    /// split at the vertex x = 10 (t = 1) and the point asked for at t = 0.5: the neighbour
+    /// [1, 2] ends d outside. For d = 0 and d = `scaled_zero` it is inside, so the interval is
+    /// joined to [0, 2]; for d = 2 `scaled_zero` and d = 1e-9 its end is outside the domain by
+    /// more than the tolerance (d - `scaled_zero` > 0), so the piece stays alone, [0, 1].
+    #[test]
+    fn find_ivl_joins_a_neighbour_only_inside_the_domain_tolerance() {
+        use solidcore::geom::extent2d::Extent2d;
+        use solidcore::geom::tol::ScaledZero as _;
+        let dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let sz = dom.scaled_zero();
+        let k = Kernel::default();
+        for (d, joined) in [(0.0, true), (sz, true), (2.0 * sz, false), (1e-9, false)] {
+            let cpts = vec![[5.0, 5.0, 0.0, 1.0], [10.0, 5.0, 0.0, 1.0], [10.0 + d, 9.0, 0.0, 1.0]];
+            let c = SmCurve::from(curve_of(&CrvIn { dim: 2, cpts, p: 1, u: vec![0.0, 0.0, 1.0, 2.0, 2.0] }).expect("curve"));
+            let got = find_uv_curve_ivl_in_domain::<Handle>(&k, &c, &Extent1d::from_min_max(0.0, 2.0), 0.5, &dom)
+                .expect("interval");
+            let want = if joined { 2.0 } else { 1.0 };
+            assert_eq!((got.min(), got.max()), (0.0, want), "end {d} outside");
+        }
+    }
 }

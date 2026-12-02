@@ -13,6 +13,7 @@ pub mod curves;
 pub mod develop;
 pub mod dxf;
 pub mod hatch;
+pub mod held_kernel;
 pub mod mesh;
 pub mod planar;
 pub mod points;

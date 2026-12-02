@@ -3772,4 +3772,63 @@ mod tests {
         assert!(!report.ticket["body"].as_str().unwrap().contains(q), "{}", report.ticket["body"]);
         assert_ne!(report.ticket["title"].as_str(), Some(q));
     }
+
+    #[test]
+    fn issue_report_attach_image_sends_the_persons_png_and_jpeg_and_refuses_anything_else() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let mut draft = draft_for(&app, None, None);
+        let t = ticket::new_ticket(&mut app, &draft, None);
+        draft.ticket = Some(Box::new(t));
+        app.issue_report.draft = Some(draft);
+        let dir = temp_dir("image");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let png = [&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..], b"annotated"].concat();
+        let jpeg = [&[0xFF, 0xD8, 0xFF, 0xE0][..], b"photo"].concat();
+        ticket::attach_image(&mut app, &file("arrows.png", &png));
+        ticket::attach_image(&mut app, &file("photo.jpg", &jpeg));
+        // Named as a picture but not one, and a picture over the limit: neither is attached.
+        ticket::attach_image(&mut app, &file("notes.png", b"just text"));
+        let ticket = app.issue_report.draft.as_ref().unwrap().ticket.as_ref().unwrap();
+        assert!(ticket.image_refused.as_deref().is_some_and(|w| w.contains("notes.png")), "{:?}", ticket.image_refused);
+        let mut big = png.clone();
+        big.resize(payload::MAX_IMAGE_BYTES + 1, 0);
+        ticket::attach_image(&mut app, &file("huge.png", &big));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Ok(path) = std::env::var("SOLIDCRAFT_REPORT_IMAGE_EVIDENCE") {
+            let ctx = crate::fonts::test_context();
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 1400.0));
+            let mut textures = Default::default();
+            for frame in 0..6 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
+                crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+                output.textures_delta.clear();
+                if frame == 5 {
+                    crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures).save(&path).unwrap();
+                }
+            }
+        }
+
+        // Sent as they are, as screenshots, with the consent saying so even with the view's own
+        // screenshot unticked.
+        let draft = app.issue_report.draft.as_mut().unwrap();
+        let mut ticket = draft.ticket.take().unwrap();
+        assert!(ticket.image_refused.as_deref().is_some_and(|w| w.contains("huge.png")));
+        ticket.ticks.screenshot = false;
+        let report = ticket::outgoing(draft, &ticket);
+        let sent: Vec<_> =
+            report.files.iter().filter(|f| f.kind == "screenshot").map(|f| (f.name.as_str(), f.content_type.as_str(), f.bytes.clone())).collect();
+        assert_eq!(sent, [("arrows.png", "image/png", png), ("photo.jpg", "image/jpeg", jpeg)]);
+        assert!(report.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("screenshot")));
+
+        // Taken off again: nothing of it is sent.
+        ticket.images.clear();
+        let report = ticket::outgoing(draft, &ticket);
+        assert!(report.files.iter().all(|f| f.kind != "screenshot"));
+        assert!(!report.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("screenshot")));
+    }
 }

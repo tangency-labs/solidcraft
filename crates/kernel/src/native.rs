@@ -119,7 +119,10 @@ fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Result<B
     if kernel == crate::loopback::NAME {
         return crate::loopback::restore(stored);
     }
-    let _ = stored;
+    // A kernel the composition root registered reads back what it stored.
+    if let Some(held) = crate::route::held_kernel::run("restore a stored body", |k| if k.backend().0 == kernel { k.restore(stored) } else { None }) {
+        return Ok(Body::held(held));
+    }
     Err(invalid(format!("a body of the kernel `{kernel}`, which this build does not have")))
 }
 
@@ -146,7 +149,9 @@ fn check_held_metadata(saved: &solidcore_record::brep::envelope::Metadata, faces
 }
 
 /// The schema 4 record of a solid body, in canonical order with its pcurves: the body itself.
-/// Mesh bodies have none.
+/// Mesh bodies have none. A body another kernel holds makes its record (counted where this is
+/// asked from).
+#[track_caller]
 pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
     let _span = solidcraft_profile::span("kernel", "brep_record");
     if body.mesh.is_some() {
@@ -161,7 +166,7 @@ pub(crate) fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore
     if body.mesh.is_some() {
         return Err(invalid("mesh bodies are source blobs, not B-rep"));
     }
-    Ok(body.record.arc().clone())
+    Ok(body.kernel_record().clone())
 }
 
 /// The body in SMLib (see [`Body::smlib`]), as an owned copy.
@@ -225,7 +230,7 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let brep = smlib_body(body)?;
-    let record = body.record();
+    let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
@@ -254,7 +259,7 @@ fn operand_ordered(
     brep: std::sync::Arc<solidcraft_smlib::Brep>,
 ) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");
-    let record = body.record();
+    let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
@@ -272,9 +277,9 @@ fn operand_ordered(
 /// [`smlib_body_ordered`] is then the operand.
 pub(crate) fn smlib_shared_operand_ordered(body: &Body) -> Result<Option<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)>> {
     body.require_brep("a boolean")?;
-    match solidcraft_smlib::Brep::from_record_touching(body.record(), true) {
+    match solidcraft_smlib::Brep::from_record_touching(body.kernel_record(), true) {
         Ok(Some(brep)) => {
-            let order = numbering(body.record(), &brep);
+            let order = numbering(body.kernel_record(), &brep);
             Ok(Some((brep, order)))
         }
         Ok(None) => Ok(None),

@@ -5,7 +5,7 @@
 use std::f64::consts::PI;
 use std::path::Path;
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::{run, volume};
 use crate::Session;
