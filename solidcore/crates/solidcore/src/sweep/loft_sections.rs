@@ -3217,8 +3217,9 @@ pub fn match_loft_section_runs(
 }
 
 /// The connectors the matched loops `out` (each with its section's index, all started alike)
-/// show: at every vertex pinned to a connector, and at every vertex where each loop that is not
-/// a full circle has a hard vertex of its own (every vertex, with circles only).
+/// show: at every vertex pinned to a connector, and at every vertex that is a hard vertex of its
+/// own on at least one loop that is not a full circle (every vertex, with circles only). So a
+/// corner of one section shows its connector through the smooth sections it pairs with.
 fn shown_connectors(
     sections: &[LoftSection],
     wound: &[Wound],
@@ -3232,11 +3233,12 @@ fn shown_connectors(
     let mut shown = Vec::new();
     for k in 0..count {
         let connector = out.iter().find_map(|(_, t)| t.mark(k).pin);
-        let pairs = out
-            .iter()
-            .zip(&round)
-            .filter(|(_, r)| !**r)
-            .all(|((_, t), _)| t.is_hard(k) && t.mark(k).own);
+        let pairs = round.iter().all(|r| *r)
+            || out
+                .iter()
+                .zip(&round)
+                .filter(|(_, r)| !**r)
+                .any(|((_, t), _)| t.is_hard(k) && t.mark(k).own);
         if connector.is_none() && !pairs {
             continue;
         }
