@@ -157,7 +157,7 @@ impl Chain {
             r += 1;
         }
         let want = r + pad + 1 + p + 1;
-        let mut units = Vec::with_capacity(want);
+        let mut units = Vec::new();
         let mut at = start;
         while at != NONE && units.len() < want {
             units.push(at);
