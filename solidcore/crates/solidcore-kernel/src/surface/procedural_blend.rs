@@ -244,16 +244,21 @@ impl Drop for NetScope<'_> {
 /// are one allocation ([`Arc::ptr_eq`]). The memo holds one while it keeps a station, so
 /// an identity is never reused while a station is kept for it.
 ///
-/// Not upstream: it also keeps what a station reads of the definition's leader and law that
-/// is the same at every station, their distinct knots, multiplicities and degree
-/// ([`DefinitionIdentity::knots`]): a definition whose leader or law changes is made anew or
-/// renewed, which gives it a new identity, as the memo's stations need.
+/// Not upstream: it also keeps what a station reads of the definition's leader, law and
+/// first seed that is the same at every station, their distinct knots, multiplicities and
+/// degree ([`DefinitionIdentity::knots`], [`DefinitionIdentity::seed_knots`]): a definition
+/// whose leader or law changes is made anew or renewed, which gives it a new identity, as
+/// the memo's stations need. The seeds' knots are the stations' and stay with the
+/// identity: moving the seeds rewrites their control points only, a definition carried to
+/// other supports keeps its seeds, and a continued definition is renewed.
 #[derive(Default)]
 pub struct DefinitionIdentity {
     /// The leader's knots, multiplicities and degree, once read.
     leader_knots: std::sync::OnceLock<CurveKnots>,
     /// The law's, once read.
     law_knots: std::sync::OnceLock<CurveKnots>,
+    /// The first seed's (the seeds share the stations' knots), once read.
+    seeds: std::sync::OnceLock<CurveKnots>,
 }
 
 /// A curve's distinct knots, their multiplicities and its degree
@@ -278,11 +283,29 @@ impl DefinitionIdentity {
     ///
     /// Those of [`BSplineCurve::knots`] and [`BSplineCurve::degree`].
     pub(crate) fn knots(&self, curve: &BSplineCurve, law: bool) -> Result<&CurveKnots> {
-        let cell = if law {
-            &self.law_knots
-        } else {
-            &self.leader_knots
-        };
+        Self::kept(
+            curve,
+            if law {
+                &self.law_knots
+            } else {
+                &self.leader_knots
+            },
+        )
+    }
+
+    /// [`DefinitionIdentity::knots`] of the definition's first seed, `curve`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineCurve::knots`] and [`BSplineCurve::degree`].
+    pub(crate) fn seed_knots(&self, curve: &BSplineCurve) -> Result<&CurveKnots> {
+        Self::kept(curve, &self.seeds)
+    }
+
+    fn kept<'a>(
+        curve: &BSplineCurve,
+        cell: &'a std::sync::OnceLock<CurveKnots>,
+    ) -> Result<&'a CurveKnots> {
         if let Some(kept) = cell.get() {
             return Ok(kept);
         }

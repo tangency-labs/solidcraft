@@ -16,8 +16,8 @@ use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_holds,
-    planar_regions_boolean, prism_equivalent, prism_section, region_area, Contour, FillFailure,
-    FillOptions, FillSide, PrismSection,
+    planar_regions_boolean, prism_equivalent, prism_section, region_area, region_place, Contour,
+    FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
 use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -3242,4 +3242,37 @@ fn regions_apart_are_made_at_once_not_united_one_by_one() {
     assert_eq!(out.len(), 16, "{out:?}");
     assert!((out.iter().map(area).sum::<f64>() - 16.0 * 24.0).abs() < 1e-6);
     assert_eq!(scope_runs(&calls, "primitive::boolean_2d"), 1);
+}
+
+/// A square with a round hole: a point in the material is inside, one in the hole or past the
+/// square outside, one on the square's side or on the hole's rim on the boundary, whichever loop
+/// it lies on; a point that is no number is refused.
+#[test]
+fn region_place_tells_material_hole_outside_and_boundary() {
+    let r = Region2 {
+        outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
+        holes: vec![Loop2::circle(v(5.0, 5.0), 2.0)],
+    };
+    assert_eq!(region_place(&r, v(1.0, 1.0)).unwrap(), RegionPlace::Inside);
+    assert_eq!(region_place(&r, v(5.0, 5.0)).unwrap(), RegionPlace::Outside);
+    assert_eq!(
+        region_place(&r, v(11.0, 5.0)).unwrap(),
+        RegionPlace::Outside
+    );
+    assert_eq!(
+        region_place(&r, v(10.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(0.0, 0.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert_eq!(
+        region_place(&r, v(7.0, 5.0)).unwrap(),
+        RegionPlace::Boundary
+    );
+    assert!(matches!(
+        region_place(&r, v(f64::NAN, 1.0)),
+        Err(Error::Argument)
+    ));
 }

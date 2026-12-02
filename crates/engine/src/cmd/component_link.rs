@@ -2316,13 +2316,13 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     let inputs: Vec<solidcraft_kernel::NativeRecordBody<'_>> =
         record_bodies.iter().map(|(body_name, body)| solidcraft_kernel::NativeRecordBody { name: body_name.clone(), body }).collect();
     let mut feature = solidcraft_io::native_records_import_feature(&name, &inputs, shown).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
-    let meshes: Vec<MeshData> =
-        world.bodies.iter().filter(|b| b.body.is_mesh() && linked(b)).map(|b| super::file::mesh_data(&part.doc, b, &b.mesh())).collect();
-    // Each kept body's component and the frame that takes it from where the design shows it into
-    // that component's own frame, in the order the Import feature builds them.
+    let mesh_sources: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| b.body.is_mesh() && linked(b)).collect();
+    let meshes: Vec<MeshData> = mesh_sources.iter().map(|b| super::file::mesh_data(&part.doc, b, &b.mesh())).collect();
+    // Each kept solid and mesh body's component and the frame that takes it from where the design
+    // shows it into that component's own frame, in the order its feature builds it (#25326).
     if !source.is_empty() {
         let mut frames: std::collections::BTreeMap<u64, solidcraft_doc::Mat> = std::collections::BTreeMap::new();
-        for body in &sources {
+        let mut body_owner = |body: &solidcraft_doc::ModelBody| -> Result<(u64, solidcraft_doc::Mat)> {
             let component = owners.get(&body.name).map_or(0, |(component, _)| *component);
             let frame = match frames.get(&component) {
                 Some(frame) => *frame,
@@ -2334,7 +2334,13 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                     frame
                 }
             };
-            source.bodies.push((component, frame));
+            Ok((component, frame))
+        };
+        for body in &sources {
+            source.bodies.push(body_owner(body)?);
+        }
+        for body in &mesh_sources {
+            source.mesh_bodies.push(body_owner(body)?);
         }
     }
     let mut properties: Vec<SourceProperties> = sources
@@ -3636,8 +3642,15 @@ fn apply_evaluated_link(
             kept.source_names = eval.body_names;
         }
         // The same bodies: the design may still place, name or count its parts differently.
+        // If the design's meshes changed, wait until after Phase 4's refresh builds the updated
+        // Mesh Import feature so `tree::sync` sees the new mesh bodies (#25326).
         let moved = if keep.structure() {
-            tree::sync(ctx.s, comp, link.feature, &eval.source, keep, None, &mut ctx.link_warnings[slot])?.changed
+            if mesh_changed {
+                ctx.tree_queue.push((slot, comp, link.feature, eval.source, keep, None));
+                false
+            } else {
+                tree::sync(ctx.s, comp, link.feature, &eval.source, keep, None, &mut ctx.link_warnings[slot])?.changed
+            }
         } else {
             false
         };
