@@ -1937,7 +1937,7 @@ pub enum BlendRef<'a> {
     /// A drafted face's surface ([`crate::offset::draft`]) and its definition.
     Draft {
         /// The definition.
-        draft: &'a crate::offset::draft::DraftDefinition,
+        draft: &'a crate::offset::draft::definition::DraftDefinition,
         /// The surface, its net.
         net: &'a Surface,
     },
@@ -1971,7 +1971,7 @@ pub enum KeptDefinition {
     /// A swept wall's.
     Sweep(crate::surface::procedural_sweep::ProceduralSweep),
     /// A drafted face's ([`crate::offset::draft`]).
-    Draft(crate::offset::draft::DraftDefinition),
+    Draft(crate::offset::draft::definition::DraftDefinition),
     /// A multi-section blend's ([`crate::sweep::section_blend`], #3140).
     SectionBlend(crate::sweep::section_blend::SectionBlendDefinition),
     /// A foot blend's section face's ([`crate::blend::foot_blend`], a weld bead's, #15129).
@@ -2002,7 +2002,7 @@ impl KeptDefinition {
     /// Moves the definition with its net ([`exact::ExactRound::transform`],
     /// [`corner::CornerDefinition::transform`],
     /// [`crate::surface::procedural_sweep::ProceduralSweep::transform`],
-    /// [`crate::offset::draft::DraftDefinition::transform`],
+    /// [`crate::offset::draft::definition::DraftDefinition::transform`],
     /// [`crate::sweep::section_blend::SectionBlendDefinition::transform`]).
     ///
     /// # Errors
@@ -2156,7 +2156,7 @@ impl<'a> BlendRef<'a> {
 
     /// The drafted face's definition, for a drafted face.
     #[must_use]
-    pub const fn draft(&self) -> Option<&'a crate::offset::draft::DraftDefinition> {
+    pub const fn draft(&self) -> Option<&'a crate::offset::draft::definition::DraftDefinition> {
         match *self {
             Self::Draft { draft, .. } => Some(draft),
             Self::Procedural(_)

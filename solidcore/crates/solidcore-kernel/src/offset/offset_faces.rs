@@ -155,6 +155,8 @@ use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
+pub use crate::error::offset::OffsetFacesRefusal;
+
 const OP: &str = "offset::offset_faces";
 
 /// The face move's failure for `cause`, with the status of the cause (that of the site it
@@ -229,32 +231,6 @@ const MARK_STANDS: i64 = -4;
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {
     MARK_ONTO.saturating_sub(code_term(index))
-}
-
-/// Why [`OffsetFacesExecutive`] refused (`SmOffsetFacesRefusal`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OffsetFacesRefusal {
-    /// `SM_OFR_NONE`: not refused (it succeeded, or failed for another reason: see the
-    /// status).
-    #[default]
-    None,
-    /// `SM_OFR_NO_ROOM`: a blend that follows a moved face no longer fits the faces it
-    /// rolls on.
-    NoRoom,
-    /// `SM_OFR_UNSUPPORTED`: a blend on a moved face SMLib cannot take off and put back as
-    /// it was.
-    Unsupported,
-    /// `SM_OFR_NOT_EXACT`: following a blend needs a surface or edge continued that SMLib
-    /// cannot continue exactly.
-    NotExact,
-    /// `SM_OFR_NO_EFFECT`: the local operation reported success but moved no face.
-    NoEffect,
-    /// Not in the fork (its `SER(eStat)` passes the fillet's status on untyped): the
-    /// blends were taken off and the faces moved, but putting the blends back failed in
-    /// the fillet executive for a reason other than room (a corner or a rollover it
-    /// cannot build, #2020). The reason carries the fillet's error comment; the status is
-    /// the fillet's. Also a put-back that left a closed solid open (`SM_ERR`, WR-212).
-    NotPutBack,
 }
 
 // ---- SmFollowedBlendMark ---------------------------------------------------------------

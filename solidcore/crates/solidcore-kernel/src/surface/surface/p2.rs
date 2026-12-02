@@ -1440,7 +1440,10 @@ impl Surface {
 
     /// Keeps `draft` as the definition of this surface, a drafted face's
     /// ([`crate::offset::draft`]).
-    pub(crate) fn set_draft_definition(&mut self, draft: crate::offset::draft::DraftDefinition) {
+    pub(crate) fn set_draft_definition(
+        &mut self,
+        draft: crate::offset::draft::definition::DraftDefinition,
+    ) {
         self.definition = Some(Box::new(KeptDefinition::Draft(draft)));
     }
 

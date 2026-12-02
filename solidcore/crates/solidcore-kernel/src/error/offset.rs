@@ -77,7 +77,6 @@ use super::{
     SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER, SM_ERR_OFFSET_EDGE_VANISHES,
     SM_ERR_OFFSET_WALLS_TOUCH,
 };
-use crate::offset::offset_faces::OffsetFacesRefusal;
 use crate::topology::{EdgeId, EdgeuseId, FaceId, FaceuseId, ShellId, VertexId};
 
 /// Why an offset, shell, thicken or local operation is refused.
@@ -2040,6 +2039,32 @@ impl crate::SolidError {
             _ => None,
         }
     }
+}
+
+/// Why [`OffsetFacesExecutive`](crate::offset::offset_faces::OffsetFacesExecutive) refused (`SmOffsetFacesRefusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OffsetFacesRefusal {
+    /// `SM_OFR_NONE`: not refused (it succeeded, or failed for another reason: see the
+    /// status).
+    #[default]
+    None,
+    /// `SM_OFR_NO_ROOM`: a blend that follows a moved face no longer fits the faces it
+    /// rolls on.
+    NoRoom,
+    /// `SM_OFR_UNSUPPORTED`: a blend on a moved face SMLib cannot take off and put back as
+    /// it was.
+    Unsupported,
+    /// `SM_OFR_NOT_EXACT`: following a blend needs a surface or edge continued that SMLib
+    /// cannot continue exactly.
+    NotExact,
+    /// `SM_OFR_NO_EFFECT`: the local operation reported success but moved no face.
+    NoEffect,
+    /// Not in the fork (its `SER(eStat)` passes the fillet's status on untyped): the
+    /// blends were taken off and the faces moved, but putting the blends back failed in
+    /// the fillet executive for a reason other than room (a corner or a rollover it
+    /// cannot build, #2020). The reason carries the fillet's error comment; the status is
+    /// the fillet's. Also a put-back that left a closed solid open (`SM_ERR`, WR-212).
+    NotPutBack,
 }
 
 #[cfg(test)]

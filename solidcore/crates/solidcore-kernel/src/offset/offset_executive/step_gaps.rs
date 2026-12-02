@@ -3470,8 +3470,15 @@ impl OffsetExecutive {
         at: Option<Point3>,
     ) -> Site {
         Site {
-            edge: edgeuse.and_then(|u| TargetEdge::of_offset_edgeuse(self, original, offset, u)),
-            face: TargetFace::of_offset_face(self, original, face),
+            edge: edgeuse.and_then(|u| {
+                self.original_edge(original, offset, u)
+                    .ok()
+                    .flatten()
+                    .map(TargetEdge::of_target)
+            }),
+            face: self
+                .original_face(original, face)
+                .map(TargetFace::of_target),
             at,
             ..Site::default()
         }

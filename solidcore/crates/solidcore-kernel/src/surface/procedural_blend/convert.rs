@@ -1759,21 +1759,22 @@ pub fn draft_from_record(k: &Kernel, rec: &DraftRecord) -> Result<Surface> {
         )
     })?;
     let p = |a: [f64; 3]| Point3::new(a[0], a[1], a[2]);
-    let draft = crate::offset::draft::Draft::from_parts(
+    let draft = crate::offset::draft::definition::Draft::from_parts(
         p(rec.neutral_origin),
         p(rec.neutral_normal),
         p(rec.pull),
         rec.angle,
     )?;
     let source = corner_surface_of(k, &rec.source)?;
-    let definition = crate::offset::draft::DraftDefinition::create(k, &source, rec.outward, draft)?;
+    let definition =
+        crate::offset::draft::definition::DraftDefinition::create(k, &source, rec.outward, draft)?;
     let mut net = corner_surface_of(k, &rec.net)?;
     net.set_draft_definition(definition);
     Ok(net)
 }
 
 /// [`draft_from_record`] and the net re-certified against the definition
-/// ([`crate::offset::draft::DraftDefinition::recertify`]), refused unless it is.
+/// ([`crate::offset::draft::definition::DraftDefinition::recertify`]), refused unless it is.
 ///
 /// # Errors
 ///
