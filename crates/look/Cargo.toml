@@ -23,5 +23,6 @@ log = { workspace = true }
 tiny-skia = { workspace = true }
 
 [build-dependencies]
-# Reads icons/design/palette.toml and aliases.toml into compiled tables.
+solidcraft-color = { workspace = true }
+# Reads solidcraft-color's palette and aliases.toml into compiled tables.
 toml = { workspace = true }

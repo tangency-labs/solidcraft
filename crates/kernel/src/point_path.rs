@@ -163,10 +163,15 @@ impl PointPath {
     /// lines between its points, starting where the piece before it ended (as [`Self::points`]
     /// chains them).
     pub(crate) fn segs(&self) -> Result<Vec<PathSeg>> {
-        let mut out: Vec<PathSeg> = Vec::new();
-        for piece in &self.pieces {
+        Ok(self.segs_by_piece()?.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// [`Self::segs`], each with the index of the piece (the drawn 3D sketch curve) it comes from.
+    pub(crate) fn segs_by_piece(&self) -> Result<Vec<(PathSeg, usize)>> {
+        let mut out: Vec<(PathSeg, usize)> = Vec::new();
+        for (k, piece) in self.pieces.iter().enumerate() {
             if let Some(spans) = piece.spans()? {
-                out.extend(spans);
+                out.extend(spans.into_iter().map(|s| (s, k)));
                 continue;
             }
             let mut pts = piece.points();
@@ -175,10 +180,10 @@ impl PointPath {
             if !pts.iter().all(|p| p.is_finite()) {
                 return Err(KernelError::Invalid("the sweep path has a bad point".into()));
             }
-            if let (Some(end), Some(first)) = (out.last().map(PathSeg::end), pts.first_mut()) {
+            if let (Some(end), Some(first)) = (out.last().map(|(s, _)| s.end()), pts.first_mut()) {
                 *first = end;
             }
-            out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| PathSeg::Line { a: w[0], b: w[1] }));
+            out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
         }
         Ok(out)
     }

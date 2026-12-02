@@ -1209,3 +1209,102 @@ fn a_groove_weld_follows_its_parts_when_they_move() {
         assert!(left <= 1e-6 * volume, "{left} of {volume}");
     }
 }
+
+// ---- a groove on a backing strip (T50) ----
+
+/// A 60° V with no root face and a gap 4 on 8 mm plates, and each one's bevel.
+fn v_on_backing() -> ([Body; 2], [Vec<usize>; 2]) {
+    let top = 2.0 + 8.0 * 30.0_f64.to_radians().tan();
+    let left = plate(&[(-40.0, 0.0), (-40.0, -8.0), (-2.0, -8.0), (-top, 0.0)]);
+    let right = plate(&[(top, 0.0), (2.0, -8.0), (40.0, -8.0), (40.0, 0.0)]);
+    let t = 30.0_f64.to_radians().tan();
+    let faces = [facing(&left, unit(1.0, t)), facing(&right, unit(-1.0, t))];
+    assert_eq!((faces[0].len(), faces[1].len()), (1, 1), "{faces:?}");
+    ([left, right], faces)
+}
+
+/// A strip 6 thick under the plates, from `x0` to `x1`, `length` long, and its face up.
+fn strip(x0: f64, x1: f64, length: f64) -> (Body, usize) {
+    let strip = swept_by(&Plane::XY, &[(x0, -14.0), (x1, -14.0), (x1, -8.0), (x0, -8.0)], length);
+    let up = facing(&strip, UP)[0];
+    (strip, up)
+}
+
+fn on_backing(parts: &[Body; 2], faces: &[Vec<usize>; 2], backing: Backing<'_>, options: &FillOptions) -> Result<GrooveWeld> {
+    groove_weld_on_backing([&pick(&parts[0], &faces[0]), &pick(&parts[1], &faces[1])], options, backing)
+}
+
+/// The V filled flat through the gap down to the strip: the gap 4 by 8 and the two bevels' 8 by
+/// 8 tan 30° halves, over 120; none of it inside the strip.
+#[test]
+fn a_groove_on_a_backing_strip_is_filled_through_to_it() {
+    let (parts, faces) = v_on_backing();
+    let (bar, face) = strip(-15.0, 15.0, 120.0);
+    let got = on_backing(&parts, &faces, Backing { part: &bar, face }, &flat()).unwrap();
+    let volume = got.body.volume_at(1e-9).unwrap();
+    let want = 120.0 * (32.0 + 64.0 * 30.0_f64.to_radians().tan());
+    assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
+    let inside = boolean(&got.body, &bar, BoolOp::Intersect).unwrap().map_or(0.0, |b| b.volume_at(1e-9).unwrap());
+    assert!(inside <= 1e-6 * want, "{inside}");
+}
+
+/// A strip narrower than the gap, shorter than the joint, or picked by its face away from the
+/// plates is not under the root; a depth or a T joint is no groove on a strip.
+#[test]
+fn a_backing_strip_not_under_the_root_is_refused() {
+    let (parts, faces) = v_on_backing();
+    let narrow = strip(-1.5, 1.5, 120.0);
+    let short = strip(-15.0, 15.0, 100.0);
+    let wide = strip(-15.0, 15.0, 120.0);
+    let under = facing(&wide.0, [0.0, -1.0, 0.0])[0];
+    for (bar, face) in [(&narrow.0, narrow.1), (&short.0, short.1), (&wide.0, under)] {
+        let got = on_backing(&parts, &faces, Backing { part: bar, face }, &flat()).unwrap_err();
+        assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
+    }
+    let backing = Backing { part: &wide.0, face: wide.1 };
+    let deep = FillOptions { depth: Some(4.0), ..flat() };
+    assert!(matches!(on_backing(&parts, &faces, backing, &deep), Err(GrooveRefusal::Invalid(_))));
+    assert!(matches!(on_backing(&parts, &faces, Backing { face: 999, ..backing }, &flat()), Err(GrooveRefusal::Invalid(_))));
+}
+
+/// CodeRabbit on #24131: a strip in the gap, from the roots up to y = -6, picked by its face
+/// down at the roots' level (both roots on it, but it faces away from the groove), and a strip
+/// whose face is a cylinder through both roots rising into the gap, are refused.
+#[test]
+fn a_backing_face_facing_away_or_curved_is_refused() {
+    let (parts, faces) = v_on_backing();
+    let inside = plate(&[(-2.0, -8.0), (2.0, -8.0), (2.0, -6.0), (-2.0, -6.0)]);
+    let down = facing(&inside, [0.0, -1.0, 0.0])[0];
+    let r = 8.0_f64.sqrt();
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let outline = Loop2 {
+        segs: vec![
+            arc((0.0, -10.0), r, quarter, 2.0 * quarter),
+            line((-2.0, -8.0), (-2.0, -14.0)),
+            line((-2.0, -14.0), (2.0, -14.0)),
+            line((2.0, -14.0), (2.0, -8.0)),
+        ],
+    };
+    let round = swept_loop(&Plane::XY, outline, 120.0);
+    let crown = (0..round.record().faces.len()).find(|&f| round.face_plane_normal(f).unwrap().is_none()).unwrap();
+    for (bar, face) in [(&inside, down), (&round, crown)] {
+        let got = on_backing(&parts, &faces, Backing { part: bar, face }, &flat()).unwrap_err();
+        assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
+    }
+}
+
+/// CodeRabbit on #24131: the drafted right plate of [`drafted_right`] (its root drifting from
+/// x = 0.5 to about 4.5 over the 120, past [`DRIFT`]) on a strip out to x = 3.5 has its middle
+/// roots on the strip but its root at z = 120 off it: refused. A strip out to x = 10 takes it.
+#[test]
+fn a_backing_strip_under_a_drifting_root_at_only_one_end_is_refused() {
+    let a = (4.0_f64 / 120.0).atan();
+    let ([left, _], [lf, _]) = y_groove();
+    let (right, rf) = drafted_right(a);
+    let (parts, faces) = ([left, right], [lf, rf]);
+    let short = strip(-5.0, 3.5, 120.0);
+    let got = on_backing(&parts, &faces, Backing { part: &short.0, face: short.1 }, &flat()).unwrap_err();
+    assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face: short.1 });
+    let wide = strip(-5.0, 10.0, 120.0);
+    assert!(on_backing(&parts, &faces, Backing { part: &wide.0, face: wide.1 }, &flat()).is_ok());
+}

@@ -253,7 +253,7 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::Vec3;
     use solidcraft_kernel::{BoolOp, box_solid};
 
     /// A web 10 thick and 50 high standing on a base plate 100 wide and 10 thick, 100 long along

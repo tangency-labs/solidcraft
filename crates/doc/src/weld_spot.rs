@@ -86,10 +86,11 @@
 //! its marks tilted on it, but a pin's end there stays square to the spot's line (off the face by
 //! at most its radius times the tilt's tangent). [`spot_site_curved`] keeps the rule of #21144: a
 //! gap or an overlap past the zone tolerance is refused there, as on [`spot_site`]. On curved
-//! sheets only planes, cylinders, cones, spheres and ring tori are proved single-valued: a spot on
-//! a free-form face (B-spline, extrusion, revolution) is refused as not proved until the kernel's
-//! angle interval covers those surfaces. A ball only for two sheets: in a stack every faying face
-//! has its own nugget, which no look draws.
+//! sheets the kernel's angle interval proves planes, cylinders, cones, spheres, ring tori, ball
+//! patches, B-spline faces and extrusions of a B-spline curve (#24081); a face it proves nothing
+//! on (a revolution, an offset, a blend, a swept wall kept as a fitted net) is refused as not
+//! proved, [`SpotRefusal::FaceNotSingleValued`] with no diameter that fits. A ball only for two
+//! sheets: in a stack every faying face has its own nugget, which no look draws.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 

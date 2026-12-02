@@ -216,8 +216,8 @@ fn component_origin_datums_are_drawn_like_the_design_origin() {
     h.step(&json!({"click":{"handle":format!("fold:occurrence:{occurrence}")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("fold:o:{occurrence}/origin")}})).unwrap();
     h.step(&json!({"click":{"handle":format!("eye:o:{occurrence}/origin")}})).unwrap();
-    let size = crate::selection::origin_size(h.app.cam.half_height());
     let at = Vec3::new(20., 30., 40.);
+    let size = crate::viewport::origin_axis_size_at(&h.app, at);
     for (name, _, q) in crate::viewport::construction_quads(&h.app) {
         assert!(q[0].dist(at) < 1e-8, "{name} starts at the placement's origin, not a square around it");
         assert!((q[1].dist(at) - size).abs() < 1e-8, "{name} spans one origin size along its own axis");
@@ -355,7 +355,7 @@ fn folder_visibility_shortcut_targets_only_the_clicked_placement() {
     h.settle();
     let first_body = h.app.session.occurrence_bodies(&[first], false).unwrap()[0].clone();
     let second_body = h.app.session.occurrence_bodies(&[second], false).unwrap()[0].clone();
-    for (label, key) in [("Bodies", format!("o:{second}/bodies")), ("Group (1)", format!("o:{second}/g{group}"))] {
+    for (label, key) in [("Bodies", format!("o:{second}/bodies")), ("Group", format!("o:{second}/g{group}"))] {
         h.step(&json!({"click":{"handle":format!("row:{label}")}})).unwrap();
         h.step(&json!({"key":"V"})).unwrap();
         assert_eq!(h.app.session.visibility.hidden_folders, vec![key]);

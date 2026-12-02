@@ -7,7 +7,9 @@
 //! tolerances and passes on its refusals.
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
-pub use solidcore::nurbs::network::{Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal};
+pub use solidcore::nurbs::network::{
+    Continuity, CurveId, Family, Fitted, NetworkSurfaceRefusal, MAX_STRENGTH, MIN_STRENGTH,
+};
 
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
@@ -133,6 +135,10 @@ pub enum BoundaryCurve {
         pieces: Vec<EdgePiece>,
         /// The continuity with the faces beside them.
         continuity: Continuity,
+        /// The tangent strength with G1 or G2: a factor on the length of the surface's tangent
+        /// across the chain, 1 for the kernel's own, from [`MIN_STRENGTH`] to [`MAX_STRENGTH`]
+        /// (`solidcore::nurbs::network::Condition::strength`).
+        strength: f64,
     },
     /// A side collapsed to a point (a three-sided patch).
     Point([f64; 3]),
@@ -190,7 +196,11 @@ fn net_curve<'k>(
             let pts: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
             Box::new(sourced!(sources::Polyline::new(&pts)?, at))
         }
-        BoundaryCurve::Edges { pieces, continuity } => {
+        BoundaryCurve::Edges {
+            pieces,
+            continuity,
+            strength,
+        } => {
             let mut chain = Vec::new();
             let mut sides = Vec::new();
             for e in pieces {
@@ -214,7 +224,11 @@ fn net_curve<'k>(
             }
             if *continuity != Continuity::G0 {
                 let faces = sourced!(sources::EdgeFaces::new(k, sides)?, at);
-                condition = Some((*continuity, Box::new(faces) as Box<dyn net::CrossFace + 'k>));
+                condition = Some(net::Condition {
+                    continuity: *continuity,
+                    face: Box::new(faces) as Box<dyn net::CrossFace + 'k>,
+                    strength: *strength,
+                });
             }
             Box::new(sourced!(
                 sources::CurveChain::new(k, chain, sources::Measure::Sampled, false)?,
@@ -251,7 +265,7 @@ pub fn boundary_surface(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface(nu, nv, net::Tolerances { cross, fit })? {
+        match net::network_surface(k, nu, nv, net::Tolerances { cross, fit })? {
             Ok(s) => {
                 Ok(record_surface(spline_record(&s)?).map_err(|e| Error::Record(e.0.to_owned())))
             }
@@ -397,7 +411,11 @@ mod tests {
     }
 
     fn edges(pieces: Vec<EdgePiece>, continuity: Continuity) -> BoundaryCurve {
-        BoundaryCurve::Edges { pieces, continuity }
+        BoundaryCurve::Edges {
+            pieces,
+            continuity,
+            strength: 1.0,
+        }
     }
 
     fn edge(curve: Curve, interval: [f64; 2], beside: Option<Beside>) -> EdgePiece {
@@ -463,6 +481,53 @@ mod tests {
         assert_eq!(
             boundary_surface(&[bare, far], &[], 0.01, 1e-4),
             Err(Error::Argument)
+        );
+    }
+
+    /// A G1 edge's tangent strength reaches the kernel (#24168): the edge along x on the plane
+    /// z = 0 (the face on y < 0, its loop running the edge against the chain), the far line at
+    /// (y, z) = (10, 5). Across two curves the section is the quadratic with the edge's value
+    /// and tangent and the far line's value; the tangent is `σ` times the step's length along
+    /// +y, `σ √125`, so at mid-section `y = σ √125 / 4 + 10 / 4` (and `z = 5 / 4`). Lines and a
+    /// constant tangent lie in the fitting space: exact to rounding. A strength out of range is
+    /// the kernel's refusal, passed on.
+    #[test]
+    fn a_tangent_strength_reaches_the_kernel() {
+        let plane = Beside {
+            surface: Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[0.0, 10.0], [-10.0, 0.0]],
+            along: false,
+        };
+        let edge = |strength: f64| BoundaryCurve::Edges {
+            pieces: vec![edge(
+                line([0.0; 3], [10.0, 0.0, 0.0]),
+                [0.0, 1.0],
+                Some(plane.clone()),
+            )],
+            continuity: Continuity::G1,
+            strength,
+        };
+        let far = || points([0.0, 10.0, 5.0], [10.0, 10.0, 5.0]);
+        for sigma in [0.5, 1.0, 2.0] {
+            let s = boundary_surface(&[edge(sigma), far()], &[], 0.01, 1e-4).unwrap();
+            let mid = grid(&s, 2)[4];
+            let want = sigma * 125.0_f64.sqrt() / 4.0 + 2.5;
+            assert!(
+                (mid.y - want).abs() < 1e-9 && (mid.z - 1.25).abs() < 1e-9,
+                "σ = {sigma}: {mid:?}, want y = {want}"
+            );
+        }
+        let r = boundary_surface(&[edge(5.0), far()], &[], 0.01, 1e-4);
+        assert_eq!(
+            r,
+            Err(Error::Boundary(NetworkSurfaceRefusal::StrengthOutOfRange {
+                curve: U0,
+                strength: 5.0
+            }))
         );
     }
 

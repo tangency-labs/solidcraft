@@ -3,8 +3,8 @@
 //! corners at an edge ([`corners`]) and the angle of one ([`angle`]). The part is only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{End, Run, Size};
 use solidcore_record::Vec3;
+pub use solidcraft_features_weld::ops::bead::{End, Run, Size};
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
@@ -44,7 +44,7 @@ pub fn edges_at(body: &Body, points: &[[f64; 3]]) -> Result<Vec<usize>> {
 pub fn corners(body: &Body, edge: usize) -> Result<Vec<[usize; 2]>> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    guard(WHAT, || solidcore_ops::bead::inside_corners(ops, order, edge).map_err(kernel_error))
+    guard(WHAT, || solidcraft_features_weld::ops::bead::inside_corners(ops, order, edge).map_err(kernel_error))
 }
 
 /// The angle (radians) between the two faces a bead on record edge `edge` of `body` lies
@@ -55,7 +55,7 @@ pub fn corners(body: &Body, edge: usize) -> Result<Vec<[usize; 2]>> {
 pub fn angle(body: &Body, edge: usize, faces: Option<[usize; 2]>) -> Result<f64> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    guard(WHAT, || solidcore_ops::bead::pair_angle(ops, order, edge, faces).map_err(kernel_error))
+    guard(WHAT, || solidcraft_features_weld::ops::bead::pair_angle(ops, order, edge, faces).map_err(kernel_error))
 }
 
 /// One weld's beads along `runs` of `body`, as one body: profile `sagitta` (`> 0` convex, `< 0`
@@ -69,7 +69,7 @@ pub fn angle(body: &Body, edge: usize, faces: Option<[usize; 2]>) -> Result<f64>
 pub fn weld(body: &Body, runs: &[Run], sagitta: f64, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    let bead = guard(WHAT, || solidcore_ops::bead::weld_body(ops, order, runs, sagitta, spans, ends).map_err(kernel_error))?;
+    let bead = guard(WHAT, || solidcraft_features_weld::ops::bead::weld_body(ops, order, runs, sagitta, spans, ends).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Body::from_record(record)
 }
