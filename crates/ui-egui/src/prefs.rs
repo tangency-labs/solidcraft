@@ -12926,10 +12926,12 @@ mod tests {
         // The row is drawn where the preference exists only.
         let mut h = crate::scenario::Harness::new();
         for available in [false, true] {
-            let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-                crate::scenario::clear_handles();
-                super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
-            });
+            h.ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    crate::scenario::clear_handles();
+                    super::interface::windows_smooth_window_drag_row(&mut h.app, ui, available);
+                })
+                .drop_without_applying_deltas();
             assert_eq!(crate::scenario::handle_at("prefs:windows_smooth_window_drag").is_some(), available, "available: {available}");
         }
     }

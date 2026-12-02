@@ -4717,7 +4717,7 @@ fn review_alignment_marker(app: &mut SolveApp, hit: crate::viewport::Hit) -> Opt
     app.viewport.hover = Some(hit);
     let mut d = app.dialog.take().unwrap();
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    ctx.run_ui(Default::default(), |ui| {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
         let proj = crate::viewport::Proj {
             cam: app.cam,
@@ -4726,7 +4726,8 @@ fn review_alignment_marker(app: &mut SolveApp, hit: crate::viewport::Hit) -> Opt
             bounds: None,
         };
         overlay(app, &painter, &proj, &mut d);
-    });
+    })
+    .drop_without_applying_deltas();
     let result = match &d.kind {
         Kind::Assembly(Asm::Joint(f)) => f.hover.as_ref().and_then(|(_, s)| s.clone()),
         _ => None,

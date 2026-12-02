@@ -16171,17 +16171,19 @@ mod tests {
         let mut cached_ms = 0.0;
         let mut built_before = 0;
         let mut built_after = 0;
-        let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = crate::timeline_fold::cached(&h.app, ui, &strip);
-            built_before = crate::timeline_fold::plan_built_count();
-            let t1 = std::time::Instant::now();
-            for _ in 0..iters {
-                let kept = crate::timeline_fold::cached(&h.app, ui, &strip);
-                std::hint::black_box(kept.entries.len());
-            }
-            cached_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
-            built_after = crate::timeline_fold::plan_built_count();
-        });
+        h.ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                let _ = crate::timeline_fold::cached(&h.app, ui, &strip);
+                built_before = crate::timeline_fold::plan_built_count();
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let kept = crate::timeline_fold::cached(&h.app, ui, &strip);
+                    std::hint::black_box(kept.entries.len());
+                }
+                cached_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                built_after = crate::timeline_fold::plan_built_count();
+            })
+            .drop_without_applying_deltas();
         assert_eq!(built_after, built_before, "steady frames must never rebuild History grouping");
         eprintln!(
             "[wt112] History grouping (3,324 features): before={uncached_ms:.4} ms/frame, after={cached_ms:.4} ms/frame ({:.1}x)",
