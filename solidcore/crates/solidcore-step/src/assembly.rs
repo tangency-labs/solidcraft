@@ -2508,7 +2508,7 @@ impl<'t> Assembly<'t> {
             });
             self.loops_joined += joins.gone.iter().filter(|g| **g).count();
         }
-        let domain = face_domain(&surface, &pcs)?;
+        let domain = face_domain(&surface, &pcs, OPEN_DOMAIN_SPAN.max(2.0 * self.tol))?;
         Ok((pcs, domain, flip, if wound { None } else { form }))
     }
 
@@ -2958,6 +2958,7 @@ fn seating_shift(eval: &SurfaceEval, d: usize, [lo, hi]: [f64; 2], period: f64, 
 /// (a cut almost touching the next turn of a coil) and leave the loop a period short. On the line,
 /// the seam stands as the file wrote it. Returns how many trims were moved.
 fn seat_seam_trims(brep: &mut Brep) -> usize {
+    let brep_tol = brep.tolerance;
     let tolerances: Vec<f64> = brep.edges.iter().map(|e| e.tolerance).collect();
     let mut seated = 0;
     for face in &mut brep.faces {
@@ -3042,7 +3043,7 @@ fn seat_seam_trims(brep: &mut Brep) -> usize {
                     Loop::Vertex { .. } => None,
                 })
                 .collect();
-            if let Ok(domain) = face_domain(face.parameters(), &pcs) {
+            if let Ok(domain) = face_domain(face.parameters(), &pcs, OPEN_DOMAIN_SPAN.max(2.0 * brep_tol)) {
                 face.domain = domain;
             }
         }
@@ -3779,8 +3780,11 @@ fn control_points(c: &Curve2) -> Vec<[f64; 2]> {
 }
 
 /// The parameter box around every pcurve's control points, padded a little, within the
-/// surface's natural domain (at most one turn where periodic).
-pub(crate) fn face_domain(surface: &BSurface, pcs: &[Vec<Curve2>]) -> R<[[f64; 2]; 2]> {
+/// surface's natural domain (at most one turn where periodic), widening non-periodic open
+/// directions narrower than `min_span` (at least [`OPEN_DOMAIN_SPAN`]) so sliver faces on
+/// coarse-tolerance imports stay wider than the surface approximation tolerance.
+pub(crate) fn face_domain(surface: &BSurface, pcs: &[Vec<Curve2>], min_span: f64) -> R<[[f64; 2]; 2]> {
+    let min_open_span = min_span.max(OPEN_DOMAIN_SPAN);
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for c in pcs.iter().flatten() {
@@ -3820,11 +3824,11 @@ pub(crate) fn face_domain(surface: &BSurface, pcs: &[Vec<Curve2>]) -> R<[[f64; 2
             Some(Natural::Range(n0, n1)) => {
                 x = x.max(*n0);
                 y = y.min(*n1);
-                if x < y && y - x < OPEN_DOMAIN_SPAN {
-                    let span = OPEN_DOMAIN_SPAN.min(*n1 - *n0);
+                if x < y && y - x < min_open_span {
+                    let span = min_open_span.min(*n1 - *n0);
                     // the box's latest start: the range's own where the range is narrower than
                     // the span (`n1 - span` there is `n0`, which rounding may put below it)
-                    let last = if span < OPEN_DOMAIN_SPAN { *n0 } else { *n1 - span };
+                    let last = if span < min_open_span { *n0 } else { *n1 - span };
                     // the range is the surface's, from the file: refused where it leaves no
                     // room (crossed, or not a number), never clamped into one
                     if !(*n0 <= last) {

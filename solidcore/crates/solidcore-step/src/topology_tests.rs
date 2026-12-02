@@ -4259,12 +4259,12 @@ fn face_domain_sliver_at_a_natural_bound() {
         (-FRAC_PI_2, -FRAC_PI_2 + 1e-6, [-FRAC_PI_2, -FRAC_PI_2 + OPEN_DOMAIN_SPAN]),
         (FRAC_PI_2 - 1e-6, FRAC_PI_2, [FRAC_PI_2 - OPEN_DOMAIN_SPAN, FRAC_PI_2]),
     ] {
-        let d = face_domain(&ball, &loop_at(v0, v1)).unwrap();
+        let d = face_domain(&ball, &loop_at(v0, v1), OPEN_DOMAIN_SPAN).unwrap();
         assert!((d[1][0] - want[0]).abs() < 1e-12 && (d[1][1] - want[1]).abs() < 1e-12, "{v0} {v1}: {d:?}");
     }
-    let mid = face_domain(&ball, &loop_at(0.0, 1e-6)).unwrap();
+    let mid = face_domain(&ball, &loop_at(0.0, 1e-6), OPEN_DOMAIN_SPAN).unwrap();
     assert!((mid[1][1] - mid[1][0] - OPEN_DOMAIN_SPAN).abs() < 1e-12 && mid[1][0] < 0.0 && mid[1][1] > 1e-6, "{mid:?}");
-    assert!(face_domain(&ball, &loop_at(FRAC_PI_2 + 1e-4, FRAC_PI_2 + 2e-4)).is_err());
+    assert!(face_domain(&ball, &loop_at(FRAC_PI_2 + 1e-4, FRAC_PI_2 + 2e-4), OPEN_DOMAIN_SPAN).is_err());
 }
 
 /// A prism over a closed periodic cubic (an octagon's uniform B-spline, written unclamped with
@@ -7969,4 +7969,47 @@ fn a_shell_with_a_net_past_4096_controls_is_oriented_within_a_work_budget() {
     let small = one_solid(&spline_lid_block(1_000));
     assert!(!crate::kernel::sign_cells_estimate(&small.brep, 0).0);
     assert_eq!(crate::kernel::shell_volume_positive(&small.brep, 0), Ok(true));
+}
+
+#[test]
+fn coarse_tolerance_narrow_plane_sliver_imports_without_test5() {
+    // A skewed prism whose top and bottom faces have a 0.0015 mm span along Y (wider than
+    // OPEN_DOMAIN_SPAN = 1e-3, narrower than the 0.01 mm stated uncertainty's approx_tol)
+    // while every edge is at least 0.5 mm long so the solid stays at uncertainty = 0.01.
+    let corners: [V; 8] = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.5, 0.0015, 0.0],
+        [0.5, 0.0015, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.5, 0.0015, 10.0],
+        [0.5, 0.0015, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6], &[3, 0, 4, 7]];
+    let mut w = W::default();
+    let vertices: Vec<u64> = corners.iter().map(|&p| w.vertex(p)).collect();
+    let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
+    let mut faces = Vec::new();
+    for cycle in cycles {
+        let mut oes = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let e = *edges.entry((lo, hi)).or_insert_with(|| w.line_edge((vertices[lo], corners[lo]), (vertices[hi], corners[hi]), true, 1.0));
+            oes.push(w.oe(e, a == lo));
+        }
+        let [p, q, r] = [corners[cycle[0]], corners[cycle[1]], corners[cycle[2]]];
+        let x = sub3(q, p);
+        let normal = crate::geom::cross(x, sub3(r, q));
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane(p, normal, x);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('sliver',#{shell})"));
+    let s = one_solid(&w.file_with_uncertainty(&[solid], 0.01));
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(!report.text.contains("SmSurface::Test #5"), "{report}");
 }

@@ -145,6 +145,9 @@ pub struct RepairReport {
     /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
     /// repaired within `gap`.
     pub gap_repaired: Option<crate::GapRepair>,
+    /// Near-singular surface boundary poles tightened or narrow unbounded analytic face domains
+    /// widened (`SmSurface::Test #5`) within `gap`.
+    pub poles_repaired: Option<crate::PoleRepair>,
     /// The heal of those defects failed inside the kernel (a panic it caught), and this is
     /// why: the repair went on without it, from the part as it was.
     pub heal_failed: Option<String>,
@@ -159,6 +162,7 @@ impl RepairReport {
         self.reoriented
             || self.healed.is_some()
             || self.gap_repaired.is_some()
+            || self.poles_repaired.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
             || self.holes.iter().any(|h| h.patched)
@@ -256,6 +260,42 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             std::borrow::Cow::Owned(repaired)
         }
         None => std::borrow::Cow::Borrowed(body_step0),
+    };
+    let body_step0b: &Body = &body;
+
+    // 0c. A part SMLib takes whose check still fails: tighten near-singular spline boundary
+    // poles and widen narrow unbounded analytic face domains (`SmSurface::Test #5`) within `opts.gap`.
+    let still_failing = match report.gap_repaired.as_ref() {
+        Some(gap) => gap.check.is_some(),
+        None => report.healed.as_ref().is_none_or(|h| h.check.is_some()),
+    };
+    let poles_repaired = if body_step0b.smlib().is_ok() && still_failing {
+        let own = report.gap_repaired.as_ref().and_then(|g| g.check.as_ref()).or_else(|| report.healed.as_ref().and_then(|h| h.check.as_ref()));
+        match crate::tolerance_heal::repair_surface_poles(body_step0b, opts.gap, own) {
+            Ok(crate::tolerance_heal::PoleRepairOutcome::Healed(repaired, pole_report)) => Some((*repaired, pole_report)),
+            Ok(crate::tolerance_heal::PoleRepairOutcome::Unchanged) => None,
+            Err(e @ KernelError::Heal(crate::HealFailure::Stopped)) => return Err(e),
+            Err(KernelError::Internal(e)) => {
+                log::warn!(target: "repair", "the surface pole repair failed: kernel internal error: {e}");
+                if report.heal_failed.is_none() {
+                    report.heal_failed = Some(format!("kernel internal error: {e}"));
+                }
+                None
+            }
+            Err(e) => {
+                log::debug!(target: "repair", "the surface pole repair could not run: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let body = match poles_repaired {
+        Some((repaired, pole_report)) => {
+            report.poles_repaired = Some(pole_report);
+            std::borrow::Cow::Owned(repaired)
+        }
+        None => std::borrow::Cow::Borrowed(body_step0b),
     };
     let body: &Body = &body;
 
@@ -909,5 +949,180 @@ mod tests {
         assert!(matches!(err, KernelError::Repair(RepairRefusal::GapRepairRefused { .. })), "expected typed GapRepairRefused, got {err:?}");
         let msg = err.to_string();
         assert!(msg.contains("could not be certified within repair limit"), "expected gap refusal reason in error: {msg}");
+    }
+
+    #[test]
+    fn repair_tightens_near_singular_spline_pole_without_growing_tolerances() {
+        let p00 = [0.0, 0.0, 0.0];
+        let p01 = [0.002, 0.002, 0.0];
+        let p10 = [10.0, 0.0, 0.0];
+        let p11 = [10.0, 10.0, 0.0];
+        let mid_diag = [0.5 * (p01[0] + p10[0]), 0.5 * (p01[1] + p10[1]), 0.0];
+        let tol = 0.02;
+        let rec = b::Brep {
+            version: b::VERSION,
+            tolerance: tol,
+            vertices: vec![
+                b::Vertex { point: p00, tolerance: tol },
+                b::Vertex { point: p10, tolerance: tol },
+                b::Vertex { point: p11, tolerance: tol },
+            ],
+            edges: vec![
+                b::Edge {
+                    curve: b::Curve::Line { start: p00, end: p10 },
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: [0, 1],
+                    tolerance: tol,
+                    uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: 0, upper: false }],
+                },
+                b::Edge {
+                    curve: b::Curve::Line { start: p10, end: p11 },
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: [1, 2],
+                    tolerance: tol,
+                    uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: 1, upper: false }],
+                },
+                b::Edge {
+                    curve: b::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![p11, mid_diag, p00] },
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: [2, 0],
+                    tolerance: tol,
+                    uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: 2, upper: false }],
+                },
+            ],
+            faces: vec![b::Face {
+                nurbs: None,
+                surface: b::Surface::Spline {
+                    u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                    v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![vec![p00, p01], vec![p10, p11]],
+                },
+                domain: [[0.0, 1.0], [0.0, 1.0]],
+                loops: vec![b::Loop::Edges {
+                    edges: vec![
+                        b::OrientedEdge {
+                            edge: 0,
+                            forward: true,
+                            pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [1.0, 0.0]] },
+                        },
+                        b::OrientedEdge {
+                            edge: 1,
+                            forward: true,
+                            pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[1.0, 0.0], [1.0, 1.0]] },
+                        },
+                        b::OrientedEdge {
+                            edge: 2,
+                            forward: true,
+                            pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[1.0, 1.0], [0.0, 0.0]] },
+                        },
+                    ],
+                }],
+            }],
+            shells: vec![b::Shell::Faces { faces: vec![b::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+            regions: vec![b::Region { shells: vec![0], void: false }],
+        };
+        let bad = Body::from_record(rec).unwrap();
+        let before = crate::validation::failing_check(&bad).unwrap().expect("near-singular pole triggers Test #5");
+        assert!(before.tests.iter().any(|t| t.name.contains("SmSurface::Test #5")), "{before:?}");
+
+        let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.05, patch_holes: false, heal_first: false }).unwrap();
+        let poles = report.poles_repaired.as_ref().expect("poles_repaired populated");
+        assert_eq!(poles.collapsed_poles, 1, "{poles:?}");
+        assert!(poles.largest_deviation > 0.0 && poles.largest_deviation <= 0.05, "{poles:?}");
+        assert_eq!(poles.failed[1], 0, "{poles:?}");
+        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "check passes after pole tightening");
+        assert!(report.largest_edge_tolerance[1] <= report.largest_edge_tolerance[0] + 1e-15, "edge tolerances must not grow");
+    }
+
+    #[test]
+    fn repair_widens_narrow_plane_domain_without_growing_tolerances() {
+        let strip = b::Brep {
+            version: b::VERSION,
+            tolerance: 0.02,
+            vertices: vec![
+                b::Vertex { point: [0.0, 0.0, 0.0], tolerance: 0.02 },
+                b::Vertex { point: [10.0, 0.0, 0.0], tolerance: 0.02 },
+                b::Vertex { point: [10.5, 0.002, 0.0], tolerance: 0.02 },
+                b::Vertex { point: [0.5, 0.002, 0.0], tolerance: 0.02 },
+            ],
+            edges: vec![
+                b::Edge {
+                    curve: b::Curve::Line { start: [0.0, 0.0, 0.0], end: [10.0, 0.0, 0.0] },
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: [0, 1],
+                    tolerance: 0.02,
+                    uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: 0, upper: false }],
+                },
+                b::Edge {
+                    curve: b::Curve::Line { start: [10.0, 0.0, 0.0], end: [10.5, 0.002, 0.0] },
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: [1, 2],
+                    tolerance: 0.02,
+                    uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: 1, upper: false }],
+                },
+                b::Edge {
+                    curve: b::Curve::Line { start: [10.5, 0.002, 0.0], end: [0.5, 0.002, 0.0] },
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: [2, 3],
+                    tolerance: 0.02,
+                    uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: 2, upper: false }],
+                },
+                b::Edge {
+                    curve: b::Curve::Line { start: [0.5, 0.002, 0.0], end: [0.0, 0.0, 0.0] },
+                    nurbs: None,
+                    interval: [0.0, 1.0],
+                    vertices: [3, 0],
+                    tolerance: 0.02,
+                    uses: vec![b::EdgeUseRef { face: 0, r#loop: 0, position: 3, upper: false }],
+                },
+            ],
+            faces: vec![b::Face {
+                nurbs: None,
+                surface: b::Surface::Plane { origin: [0.0, 0.0, 0.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+                domain: [[0.0, 10.5], [0.0, 0.002]],
+                loops: vec![b::Loop::Edges {
+                    edges: vec![
+                        b::OrientedEdge {
+                            edge: 0,
+                            forward: true,
+                            pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [10.0, 0.0]] },
+                        },
+                        b::OrientedEdge {
+                            edge: 1,
+                            forward: true,
+                            pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[10.0, 0.0], [10.5, 0.002]] },
+                        },
+                        b::OrientedEdge {
+                            edge: 2,
+                            forward: true,
+                            pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[10.5, 0.002], [0.5, 0.002]] },
+                        },
+                        b::OrientedEdge {
+                            edge: 3,
+                            forward: true,
+                            pcurve: b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.5, 0.002], [0.0, 0.0]] },
+                        },
+                    ],
+                }],
+            }],
+            shells: vec![b::Shell::Faces { faces: vec![b::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+            regions: vec![b::Region { shells: vec![0], void: false }],
+        };
+        let bad = Body::from_record(strip).unwrap();
+        let before = crate::validation::failing_check(&bad).unwrap().expect("narrow plane triggers Test #5");
+        assert!(before.tests.iter().any(|t| t.name.contains("SmSurface::Test #5")), "{before:?}");
+
+        let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.1, patch_holes: false, heal_first: false }).unwrap();
+        let poles = report.poles_repaired.as_ref().expect("poles_repaired populated");
+        assert_eq!(poles.widened_domains, 1, "{poles:?}");
+        let after = crate::validation::failing_check(&repaired).unwrap();
+        assert!(after.as_ref().is_none_or(|c| !c.tests.iter().any(|t| t.name.contains("SmSurface::Test #5"))), "Test #5 cleared: {after:?}");
+        assert!(report.largest_edge_tolerance[1] <= report.largest_edge_tolerance[0] + 1e-15, "edge tolerances must not grow");
     }
 }
