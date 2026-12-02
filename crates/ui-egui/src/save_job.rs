@@ -24,7 +24,7 @@ enum SaveDone {
 }
 
 enum SaveFinished {
-    Single(Option<(Session, solidcraft_engine::Result<Value>)>),
+    Single(Box<Option<(Session, solidcraft_engine::Result<Value>)>>),
     All { outcomes: Option<Vec<SaveAllOutcome>>, skipped: Vec<SaveAllSkippedEntry> },
 }
 
@@ -113,7 +113,7 @@ impl Saving {
                         Err(TryRecvError::Disconnected) => None,
                     }
                 };
-                Ok(SaveFinished::Single(outcome))
+                Ok(SaveFinished::Single(Box::new(outcome)))
             }
             SaveDone::All { done, skipped } => {
                 let outcomes = if wait {
@@ -311,7 +311,7 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
     };
     match finished {
         SaveFinished::Single(outcome) => {
-            let (r, cancelled) = match outcome {
+            let (r, cancelled) = match *outcome {
                 Some((copy, Ok(v))) => {
                     let previous = app.session.path.clone();
                     app.session.adopt_save(&copy);
@@ -638,7 +638,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
             app.saving = Some(Saving { command: "file.save_all", done: SaveDone::All { done: rx, skipped }, progress });
             return true;
         }
-        return false;
+        false
     }
     #[cfg(target_arch = "wasm32")]
     {
