@@ -1,5 +1,6 @@
 use super::*;
 use crate::Session;
+use solidcraft_derive::json;
 
 fn fresh_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("solidcraft-crash-test-{name}-{}", std::process::id()));

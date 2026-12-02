@@ -257,13 +257,14 @@ pub fn seam_diagnostics(body: &Body, edges: &[usize], samples: usize, tolerances
 /// bounds one), and per face whether its surface's natural normal points out of the material;
 /// refused past the caps.
 struct Topology {
-    record: b::Brep,
+    record: std::sync::Arc<b::Brep>,
     adjacent: Vec<Vec<usize>>,
     outward: Vec<bool>,
 }
 
 fn topology(body: &Body) -> Result<Topology> {
-    let record = crate::native::brep_record(body)?;
+    // Measured on solidcore's own form of the body: its faces' parameters and edges' pcurves.
+    let record = crate::native::shared_brep_record(body)?;
     if record.faces.len() > MAX_FACES {
         return Err(KernelError::TooLarge(format!("the body has more than {MAX_FACES} faces")));
     }
