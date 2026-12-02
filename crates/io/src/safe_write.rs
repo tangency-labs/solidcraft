@@ -112,11 +112,28 @@ fn flush(f: &fs::File) -> std::io::Result<()> {
 }
 
 fn flush_with(f: &fs::File, full: impl FnOnce(&fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
-    match full(f) {
+    let flushed = match full(f) {
         #[cfg(target_vendor = "apple")]
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(45) => rustix::fs::fsync(f).map_err(std::io::Error::from),
         r => r,
+    };
+    match flushed {
+        Err(e) if flush_refused(&e) => {
+            log::debug!("ignoring flush refused by filesystem: {e}");
+            Ok(())
+        }
+        r => r,
     }
+}
+
+/// Whether `error` says the filesystem has no flush at all, not that this flush failed. A FUSE
+/// bridge to a network share (KDE's kio-fuse) answers `fsync` with "Inappropriate ioctl for device"
+/// (ENOTTY, os error 25), and `fsync` documents EINVAL (22) for a file that cannot be synchronised;
+/// a save there failed before it replaced anything (#25302). The bytes are written by then, and
+/// the file still replaces the old one in one rename, so the save goes on without the flush. A
+/// failed write-back (EIO), a full drive or a refusal of this file still fails it.
+fn flush_refused(error: &std::io::Error) -> bool {
+    (refused_by_the_drive(error) && error.raw_os_error() != Some(1)) || (cfg!(unix) && error.raw_os_error() == Some(22))
 }
 
 /// Flush the directory entry (the rename) to disk where the platform allows it.
@@ -724,7 +741,7 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Whether `error` says the drive lacks the step itself (the no-replace rename, or the hard link
 /// tempfile tries where the system lacks the rename's flag), not that it refuses this file now: the
 /// system's "not supported" (`Unsupported`: ENOSYS), EOPNOTSUPP or ENOTSUP, Windows'
-/// ERROR_NOT_SUPPORTED, and os error 1 (EPERM from Linux's `link` on a file system without links,
+/// ERROR_NOT_SUPPORTED, ENOTTY from a FUSE bridge without the call, and os error 1 (EPERM from Linux's `link` on a file system without links,
 /// ERROR_INVALID_FUNCTION from a Windows share without the call). A held file, a missing folder or a
 /// full or read-only drive are not.
 fn refused_by_the_drive(error: &std::io::Error) -> bool {
@@ -736,7 +753,10 @@ fn refused_by_the_drive(error: &std::io::Error) -> bool {
     } else {
         50
     };
-    error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(1 | NOT_SUPPORTED))
+    // ENOTTY ("Inappropriate ioctl for device", 25 on every Unix): a FUSE bridge to a network share
+    // without the call, such as KDE's kio-fuse (#25302). On Windows 25 is a seek error.
+    let not_a_tty = cfg!(unix) && error.raw_os_error() == Some(25);
+    not_a_tty || error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(1 | NOT_SUPPORTED))
 }
 
 /// Give `tmp` the name `path` in one step that fails if anything has the name: tempfile's
@@ -1239,6 +1259,14 @@ mod tests {
         } else {
             45
         };
+        #[cfg(unix)]
+        let refusals: [fn() -> std::io::Error; 4] = [
+            drive_refuses,
+            || std::io::Error::from_raw_os_error(NOT_SUPPORTED),
+            || std::io::Error::from_raw_os_error(1),
+            || std::io::Error::from_raw_os_error(25),
+        ];
+        #[cfg(not(unix))]
         let refusals: [fn() -> std::io::Error; 3] =
             [drive_refuses, || std::io::Error::from_raw_os_error(NOT_SUPPORTED), || std::io::Error::from_raw_os_error(1)];
         for (i, refusal) in refusals.into_iter().enumerate() {
@@ -1442,12 +1470,40 @@ mod tests {
         #[cfg(not(target_vendor = "apple"))]
         assert!(flush_with(&f, refused).is_err(), "elsewhere sync_all is the plain flush already");
         let unsupported = |_: &fs::File| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-        assert_eq!(flush_with(&f, unsupported).is_ok(), cfg!(target_vendor = "apple"));
+        flush_with(&f, unsupported).unwrap();
         let broken = |_: &fs::File| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(flush_with(&f, broken).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         flush_with(&f, |_| Ok(())).unwrap();
         drop(f);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A FUSE bridge to a network share (KDE's kio-fuse) answers calls it lacks with "Inappropriate
+    /// ioctl for device" (ENOTTY, 25), and `fsync` documents EINVAL (22) for a file it cannot
+    /// synchronise. Those skip the optional step, so the save still succeeds (#25302); a failed
+    /// write-back, a full drive or a refused file still fail it.
+    #[test]
+    fn a_fuse_share_without_a_flush_or_rename_flag_still_saves() {
+        let os = std::io::Error::from_raw_os_error;
+        assert_eq!(flush_refused(&os(25)), cfg!(unix), "ENOTTY");
+        assert_eq!(flush_refused(&os(22)), cfg!(unix), "EINVAL from fsync");
+        assert_eq!(refused_by_the_drive(&os(25)), cfg!(unix), "a rename flag or chmod the bridge lacks");
+        assert!(flush_refused(&std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        for code in [5, 28, 13] {
+            assert!(!flush_refused(&os(code)), "os error {code} still fails the save");
+        }
+        assert!(!flush_refused(&os(1)), "EPERM is a refusal of this file, not a missing flush");
+        #[cfg(unix)]
+        {
+            let d = dir("fuse-flush");
+            let p = d.join("a.solidcraft");
+            fs::write(&p, b"saved").unwrap();
+            let f = fs::File::open(&p).unwrap();
+            flush_with(&f, |_| Err(os(25))).unwrap();
+            assert_eq!(flush_with(&f, |_| Err(os(5))).unwrap_err().raw_os_error(), Some(5));
+            drop(f);
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
