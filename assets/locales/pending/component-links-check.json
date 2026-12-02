@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.component_links_check": "Check Links"
+  },
+  "ar": {
+    "cmd.component_links_check": "فحص الروابط"
+  },
+  "he": {
+    "cmd.component_links_check": "בדיקת קישורים"
+  },
+  "ja": {
+    "cmd.component_links_check": "リンクを確認"
+  },
+  "vi": {
+    "cmd.component_links_check": "Kiểm tra liên kết"
+  },
+  "zh": {
+    "cmd.component_links_check": "检查链接"
+  },
+  "de": {
+    "cmd.component_links_check": "Verknüpfungen prüfen"
+  },
+  "ko": {
+    "cmd.component_links_check": "링크 확인"
+  }
+}

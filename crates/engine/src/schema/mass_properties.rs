@@ -12,12 +12,44 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AssemblyMassParams {
+    /// Use the mass values saved with `component.physical_override` (a catalogue or weighed mass,
+    /// optionally with its centre of mass and inertia) in place of, or added to, those worked out
+    /// from each component's own bodies, for every occurrence at any depth. Also lists the bodies
+    /// a total cannot weigh (`mass_complete`, `incomplete_mass_bodies`): an open body without a
+    /// replacing override, which adds 0 kg, and any body on the Default material, whose density is
+    /// a placeholder, which makes `mass_complete` false. Default false: the
+    /// reply is the bodies' alone, as before.
+    #[serde(default)]
+    pub apply_overrides: Option<bool>,
     /// List an occurrence inside a subassembly that is placed more than once at each of its
     /// placements, by its `path`, so the subassembly weighs what it holds wherever it is placed.
     /// Default: false: such an occurrence is listed at the subassembly's first placement only,
     /// and a warning says so.
     #[serde(default)]
     pub every_placement: Option<bool>,
+}
+
+/// A body whose mass a total cannot count properly (only with `apply_overrides`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IncompleteMassBody {
+    /// The component that owns the body (0: the design).
+    pub component: u64,
+    pub body: String,
+    /// Why: `open body: adds 0 kg` or `default material: its density is a placeholder`.
+    pub reason: String,
+}
+
+/// The mass values applied to an occurrence's component (only with `apply_overrides`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MassOverrideApplied {
+    /// `replace` (the values stand for the component's own bodies) or `add` (they come on top).
+    pub mode: String,
+    /// `catalogue`, `weighed` or `computed`, when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The saved reference text, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
 /// A placed coordinate frame in world coordinates (mm): its origin and its unit axes.
@@ -104,6 +136,10 @@ pub struct OccurrenceMass {
     pub inertia_omitted_bodies: Vec<String>,
     /// Its own bodies' totals in its frame; `null` when it holds no closed body.
     pub mass: Option<RigidMass>,
+    /// With `apply_overrides`: the saved mass values `mass` was worked out with, when its
+    /// component has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_override: Option<MassOverrideApplied>,
 }
 
 /// Occurrences that move as one body.
@@ -140,6 +176,14 @@ pub struct AssemblyMassResult {
     /// Approximations made (open bodies, repeated subassemblies, scaled frames).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// With `apply_overrides`, present (false) only when a total leaves a body out or guesses its
+    /// density: `incomplete_mass_bodies` lists them. Left out when every body is weighed, and
+    /// without `apply_overrides`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_complete: Option<bool>,
+    /// The bodies behind `mass_complete: false`, in model order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_mass_bodies: Vec<IncompleteMassBody>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

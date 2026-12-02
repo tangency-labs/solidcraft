@@ -359,6 +359,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod twin_readiness;
 mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
@@ -756,6 +757,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
+    v.extend(twin_readiness::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(motion_simulate::load_case::COMMANDS.iter());

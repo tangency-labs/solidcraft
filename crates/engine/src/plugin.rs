@@ -400,9 +400,11 @@ const FILE_COMMANDS: &[&str] = &[
     "canvas.insert",
     "component.insert_design",
     "component.links",
+    "component.links_check",
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
+    "inspect.twin_readiness",
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",
@@ -455,9 +457,11 @@ fn input_only_command(id: &str) -> bool {
         id,
         "component.insert_design"
             | "component.links"
+            | "component.links_check"
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
+            | "inspect.twin_readiness"
             | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"

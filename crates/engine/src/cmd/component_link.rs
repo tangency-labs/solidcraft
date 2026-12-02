@@ -29,8 +29,9 @@ use super::design_link::{
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
-    InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
-    MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, UpdateLinksParams, UpdateLinksResult,
+    InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksCheckParams,
+    LinksCheckResult, LinksParams, LinksResult, MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult,
+    UpdateLinksParams, UpdateLinksResult,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -41,6 +42,8 @@ pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
 
+#[path = "component_link_check.rs"]
+mod check;
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;
 
@@ -48,6 +51,11 @@ pub(super) mod robot_links;
 #[path = "component_relink_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod relink_tests;
+
+#[cfg(test)]
+#[path = "component_link_check_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod check_tests;
 
 #[cfg(test)]
 #[path = "component_link_tree_tests.rs"]
@@ -62,6 +70,7 @@ const EXTRACT_CONTRACT: TypedContract<ExtractParams> = TypedContract::new();
 const COPIES_CONTRACT: TypedContract<CopiesParams> = TypedContract::new();
 const REPLACE_WITH_LINK_CONTRACT: TypedContract<ReplaceWithLinkParams> = TypedContract::new();
 const LINKS_CONTRACT: TypedContract<LinksParams> = TypedContract::new();
+const LINKS_CHECK_CONTRACT: TypedContract<LinksCheckParams> = TypedContract::new();
 const LINK_MODE_CONTRACT: TypedContract<LinkModeParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -103,7 +112,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          files in this design's folder or the linked design's own, and a linked design reaching further is not read) — reads the linked design or STEP files again and replaces \
          their bodies where they changed, and their part properties (part number, revision…) where the design changed them and this \
          design did not, as one undo step; → updated, unchanged, failed ([{component, name, error}]), warnings (also \
-         features that newly fail and joints whose faces are gone or that no longer solve); a file an importer plugin read is read again by that plugin when its bytes changed, not when they did not, and not at all, with no plugin run, while it is outside the design's folder and its folder is not allowed (Preferences, General); a plugin that is gone, turned off or not the one named keeps the bodies and is named in failed; a KiCad board opened from a .kicad_pcb is read again by SolidCraft with the options it was opened with, replacing the component's bodies, under the same folder rule",
+         features that newly fail and joints whose faces are gone or that no longer solve); a file an importer plugin read is read again by that plugin when its bytes changed, not when they did not, and not at all, with no plugin run, while it is outside the design's folder and its folder is not allowed (Preferences, General); a plugin that is gone, turned off or not the one named keeps the bodies and is named in failed; a KiCad board opened from a .kicad_pcb is read again by SolidCraft with the options it was opened with, replacing the component's bodies, under the same folder rule; \
+         realign?: names|materials|all (also bring each linked design's bodies, as this design holds them, back in line with the file, in the same undo step: names makes a body follow the body it is in the file, told by the same unique name, else by its volume and centre of mass in the file's own frame, one to one (also when the file has more or fewer bodies than before), an ambiguous body refused and left as the update places it, then take the file's name for it, swaps and chains of names included; materials gives each body the file's material, also over a material chosen in this design, and imports the material definitions this design lacks; all: both; only for designs, a STEP or importer link is not realigned) → realigned: [{component, name, kind (identity|name|material|material_definition), body, from?, to, matched_by? (name|geometry)}], refused: [{component, name, bodies, reason}]; dry_run?: bool (default false: change nothing, report what the update and realign would change; dry_run: true in the reply)",
     ),
     CommandSpec::new("component.relink", "Relink Source", crate::checked!("component.relink", relink))
         .icon("update")
@@ -182,6 +192,22 @@ pub static COMMANDS: &[CommandSpec] = &[
          network location); state (missing, unreadable, not_allowed: a network location not allowed or outside the folders this \
          agent may use) and reason when the file can't be reached",
     ),
+    CommandSpec::new("component.links_check", "Check Links", crate::checked!("component.links_check", check::links_check))
+        .icon("chain")
+        .noundo()
+        .contract(&LINKS_CHECK_CONTRACT)
+        .output(output_schema_for::<LinksCheckResult>)
+        .params(
+        "component?: id or name (default: every linked component) → links: [{component, name, path, status (clean: the file is what the link \
+         read and the bodies are as it gives them; stale: the file is no longer what the link read, `changed` as component.links says it, also when \
+         only its materials changed; diverged: the file is what the link read but a body here differs from it, or a material it defines is missing \
+         here; unchecked: not compared, see reason), changed, reason?, diverged (names, materials, geometry, bodies), bodies: [{body (as this \
+         design names it), child (as the file names it), matched_by (name: the same unique name; geometry: the same volume and centre of mass, one \
+         to one), differs (name, material, geometry, added, removed, ambiguous), material, child_material, volume_mm3, child_volume_mm3, center_mm, \
+         child_center_mm (in the file's own frame)}], missing_materials: [{name, density_g_cm3, bodies}] (materials the file defines that this \
+         design's library lacks), warnings}]; only designs are compared, a STEP or importer link only says whether its file changed; reads the \
+         files through the same readers and folder rules as component.update_links and changes nothing",
+    ),
 ];
 
 /// Why the file a stored link names may not be reached, from its text alone (`None`: it may): a
@@ -216,7 +242,7 @@ pub fn resolve_design_links(doc: &mut Document, from: Option<&str>) {
 /// Whether `link`, of the component `comp`, has no bodies in `doc`: its Import feature holds
 /// neither STEP text nor records, as a file saved without linked bodies keeps it. That holds
 /// for a linked design and for a linked STEP file (Insert STEP) alike.
-fn left_out(doc: &Document, comp: u64, link: &DesignLink) -> bool {
+pub(super) fn left_out(doc: &Document, comp: u64, link: &DesignLink) -> bool {
     link.importer.is_none()
         && doc
             .feature(link.feature)
@@ -255,7 +281,7 @@ fn step_import_flat(doc: &Document, link: &DesignLink) -> bool {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-struct StepImportMode {
+pub(super) struct StepImportMode {
     /// Keep every placement unskipped (`skip.is_empty()`).
     flat_skip: bool,
     /// Use [`solidcraft_io::flat_body_names`] (`flatten: true`: no child components under the link).
@@ -1668,7 +1694,7 @@ const CONTENT_DIGEST_PREFIX: &str = "content-v1:";
 /// A design's content fingerprint: a SHA-256 of its authored parts, which a save that only
 /// changes caches, signatures or container metadata leaves as it was. `None` when the bytes
 /// are not a design that can be read.
-fn content_fingerprint(bytes: &[u8]) -> Option<String> {
+pub(super) fn content_fingerprint(bytes: &[u8]) -> Option<String> {
     solidcraft_io::design_content_sha256(bytes).ok().map(|digest| format!("{CONTENT_DIGEST_PREFIX}{digest}"))
 }
 
@@ -1964,7 +1990,7 @@ fn update_kicad_link(
 /// General), and the caller did not name it to Insert Design in this session. A design received
 /// from someone else names what files it likes, and none of them is read, nor any plugin run on
 /// it, until its folder is allowed. `None`: it may be read.
-fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
+pub(super) fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
     let real = real_file(file).unwrap_or_else(|| target.clone());
@@ -3578,6 +3604,8 @@ struct ApplyContext<'a> {
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
     tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
+    /// With `realign`: what to realign, and where the update notes what it decided.
+    realign: Option<&'a mut check::RealignState>,
 }
 
 fn link_threads_for(sources: &[SourceProperties]) -> Vec<Vec<solidcraft_doc::ThreadInfo>> {
@@ -3634,7 +3662,7 @@ fn apply_evaluated_link(
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = keep.structure().then(|| ctx.s.model.state());
-    ctx.kept_imports.push(eval.import);
+    ctx.kept_imports.push(std::sync::Arc::clone(&eval.import));
     ctx.link_warnings[slot].extend(eval.warnings);
     ctx.link_warnings[slot].extend(eval.repair_notes);
     let (took, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
@@ -3701,6 +3729,16 @@ fn apply_evaluated_link(
     } else {
         None
     };
+    let identity_places = if !same && !old_names.is_empty() {
+        match ctx.realign.as_deref_mut() {
+            Some(r) if r.names && link.is_design() => {
+                check::identity_places(r, comp, &cname, old, &eval.import, &file.display().to_string(), &old_names, &eval.body_names)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let new_source_names = eval.body_names.clone();
     if let Some(f) = ctx.s.doc_mut().feature_mut(link.feature) {
         if !same {
@@ -3710,7 +3748,7 @@ fn apply_evaluated_link(
                     realigned = Some((next_inherited, Vec::new()));
                 }
             } else {
-                let out = realign_linked_bodies(
+                let out = realign_linked_bodies_by(
                     &link.source_names,
                     &old.0,
                     old.1.as_deref(),
@@ -3721,6 +3759,7 @@ fn apply_evaluated_link(
                     &link.inherited,
                     &eval.body_names,
                     &other_bodies,
+                    identity_places.as_deref(),
                 );
                 f.body_names = out.body_names;
                 realigned = Some((out.inherited, out.removed));
@@ -3766,6 +3805,44 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "component.update_links";
+    let (mut state, dry_run) = check::realign_request(p, cmd)?;
+    // Without `realign` or `dry_run`: the update, as it always was.
+    if !(state.names || state.materials || dry_run) {
+        return reply(cmd, update_links_run(s, p, None)?);
+    }
+    let mut result = if dry_run {
+        // The update and its realign run on a copy of the session, which is then dropped: nothing
+        // here changes. The copy has no file of its own, so it is given this design's.
+        let mut copy = s.scratch();
+        copy.path.clone_from(&s.path);
+        let mut result = update_links_run(&mut copy, p, Some(&mut state))?;
+        let (realigned, refused) = check::realign_after(&mut copy, std::mem::take(&mut state))?;
+        (result.realigned, result.refused) = (realigned, refused);
+        result
+    } else {
+        let mut result = update_links_run(s, p, Some(&mut state))?;
+        let (realigned, refused) = check::realign_after(s, std::mem::take(&mut state))?;
+        (result.realigned, result.refused) = (realigned, refused);
+        result
+    };
+    // A component the realign changed was updated, whatever the update itself found.
+    let realigned: Vec<String> = result.realigned.iter().map(|change| change.name.clone()).collect();
+    for name in realigned {
+        if let Some(at) = result.unchanged.iter().position(|n| *n == name) {
+            result.unchanged.remove(at);
+            if !result.updated.contains(&name) {
+                result.updated.push(name);
+            }
+        }
+    }
+    result.dry_run = dry_run;
+    reply(cmd, result)
+}
+
+/// `component.update_links` without its `realign` and `dry_run`: with a `realign` state it also
+/// notes what it decided about each link's bodies, for [`check::realign_after`].
+fn update_links_run(s: &mut Session, p: &Value, mut realign: Option<&mut check::RealignState>) -> Result<UpdateLinksResult> {
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -4173,6 +4250,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     read_components: &mut read_components,
                     needs_first_refresh: &mut needs_first_refresh,
                     tree_queue: &mut tree_queue,
+                    realign: realign.as_deref_mut(),
                 };
                 let keep = tree::Keep::of(link.tree.as_ref());
                 apply_evaluated_link(
@@ -4307,6 +4385,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     read_components: &mut read_components,
                     needs_first_refresh: &mut needs_first_refresh,
                     tree_queue: &mut tree_queue,
+                    realign: realign.as_deref_mut(),
                 };
                 apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, eval, tree::Keep::of(link.tree.as_ref()))?;
             }
@@ -4365,6 +4444,9 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             PostRefreshEntry::Inherit { comp, cname, properties, changed } => {
+                if let Some(r) = realign.as_mut() {
+                    r.captured.push((comp, properties.clone()));
+                }
                 let changed = inherit_properties(s, comp, &properties)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
                 if changed {
                     updated.push(cname);
@@ -4414,7 +4496,16 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         warnings.extend(sol.errors.iter().chain(&sol.conflicts).map(|(_, name, why)| format!("joint {name}: {why}")));
     }
     crate::plugin::record_link_reads(s, &read_components);
-    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
+    Ok(UpdateLinksResult {
+        updated,
+        unchanged,
+        warnings,
+        failed,
+        param_warnings: Vec::new(),
+        realigned: Vec::new(),
+        refused: Vec::new(),
+        dry_run: false,
+    })
 }
 
 /// What an Import feature's bodies are made from: its STEP text and its records.
@@ -4625,6 +4716,39 @@ fn realign_linked_bodies(
     new_names: &[String],
     other_bodies: &std::collections::HashSet<String>,
 ) -> RealignedBodies {
+    realign_linked_bodies_by(
+        old_source_names,
+        old_step,
+        old_records,
+        file,
+        naming,
+        flat_names,
+        old_names,
+        old_inherited,
+        new_names,
+        other_bodies,
+        None,
+    )
+}
+
+/// [`realign_linked_bodies`], with `identity` (for each new body, the place its body had in
+/// `old_names`, told by its name or its geometry: `realign: names`) taking the place of source-name
+/// matching. When the body count is unchanged, any unmatched slot keeps its positional slot so
+/// refused/ambiguous bodies keep their existing names.
+#[allow(clippy::too_many_arguments)]
+fn realign_linked_bodies_by(
+    old_source_names: &[String],
+    old_step: &str,
+    old_records: Option<&solidcraft_kernel::ImportRecords>,
+    file: &str,
+    naming: solidcraft_io::StepNames,
+    flat_names: bool,
+    old_names: &[String],
+    old_inherited: &[LinkedBodyProperties],
+    new_names: &[String],
+    other_bodies: &std::collections::HashSet<String>,
+    identity: Option<&[Option<usize>]>,
+) -> RealignedBodies {
     let parsed_source: Option<Vec<String>>;
     let old_source: Option<&[String]> = if !old_source_names.is_empty() && old_source_names.len() == old_names.len() {
         Some(old_source_names)
@@ -4633,7 +4757,8 @@ fn realign_linked_bodies(
         parsed_source.as_deref()
     };
 
-    if let Some(src) = old_source
+    if identity.is_none()
+        && let Some(src) = old_source
         && src == new_names
     {
         return RealignedBodies {
@@ -4660,7 +4785,7 @@ fn realign_linked_bodies(
     } else {
         false
     };
-    if old_source.is_none() && old_names.len() == new_names.len() && !same_name_permutation {
+    if identity.is_none() && old_source.is_none() && old_names.len() == new_names.len() && !same_name_permutation {
         return RealignedBodies {
             body_names: old_names.to_vec(),
             inherited: old_inherited.to_vec(),
@@ -4669,6 +4794,13 @@ fn realign_linked_bodies(
             matched_count: 0,
         };
     }
+
+    let positional_fallback: Option<Vec<Option<usize>>> = identity.filter(|places| places.len() == old_names.len()).map(|places| {
+        let taken: std::collections::HashSet<usize> = places.iter().flatten().copied().collect();
+        let mut free = (0..old_names.len()).filter(|k| !taken.contains(k));
+        places.iter().map(|place| place.or_else(|| free.next())).collect()
+    });
+    let effective_identity = positional_fallback.as_deref().or(identity);
 
     let source = old_source.unwrap_or(old_names);
     let mut old_slots: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
@@ -4687,16 +4819,21 @@ fn realign_linked_bodies(
     // Pass 1: resolve every surviving body first so its stored assembly name is reserved before
     // any unmatched new body is named. Deterministic nth-occurrence matching pairs duplicate
     // source names (e.g. multiple bodies named "Bolt") in order.
-    for name in new_names {
-        let occ = if name.is_empty() {
-            None
-        } else {
-            let entry = seen_new.entry(name.as_str()).or_insert(0);
-            let current = *entry;
-            *entry += 1;
-            Some(current)
+    for (index, name) in new_names.iter().enumerate() {
+        let matched = match effective_identity {
+            Some(places) => places.get(index).copied().flatten().filter(|k| claimed.insert(*k)),
+            None => {
+                let occ = if name.is_empty() {
+                    None
+                } else {
+                    let entry = seen_new.entry(name.as_str()).or_insert(0);
+                    let current = *entry;
+                    *entry += 1;
+                    Some(current)
+                };
+                occ.and_then(|idx| old_slots.get(name.as_str()).and_then(|slots| slots.get(idx)).copied()).filter(|k| claimed.insert(*k))
+            }
         };
-        let matched = occ.and_then(|idx| old_slots.get(name.as_str()).and_then(|slots| slots.get(idx)).copied()).filter(|k| claimed.insert(*k));
         if let Some(k) = matched {
             let kept_name = old_names.get(k).filter(|n| !n.is_empty()).cloned();
             if let Some(ref kept) = kept_name {
@@ -7082,7 +7219,8 @@ mod tests {
             // The code before its test module.
             text.split("\n#[cfg(test)]\n#[allow(clippy::unwrap_used").next().unwrap_or("").to_string()
         };
-        for file in ["src/cmd/component_link.rs", "src/cmd/component_extract.rs", "src/cmd/component_link_tree.rs"] {
+        for file in ["src/cmd/component_link.rs", "src/cmd/component_extract.rs", "src/cmd/component_link_check.rs", "src/cmd/component_link_tree.rs"]
+        {
             let text = code(file);
             for raw in [
                 "vfs::read(",

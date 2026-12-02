@@ -960,6 +960,13 @@ pub struct PropertiesParams {
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Point3>")]
     pub about: Option<Point3>,
+    /// Count each placed component that has mass values saved with `component.physical_override`
+    /// by them (replacing, or added to, those worked out from its own bodies; with their centre of
+    /// mass and inertia when given) in the totals. Also lists the bodies a total cannot weigh
+    /// (`total.mass_complete`, `total.incomplete_mass_bodies`). Default false: the totals are the
+    /// bodies' alone.
+    #[serde(default)]
+    pub apply_overrides: Option<bool>,
 }
 
 /// A body's box, in world coordinates (mm).
@@ -1046,6 +1053,14 @@ pub struct TotalProperties {
     /// With `about`: the inertia about that point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia_about: Option<InertiaAbout>,
+    /// With `apply_overrides`, present (false) only when the mass total leaves a body out (an
+    /// open one with no replacing mass override) or guesses its density (the default material);
+    /// `incomplete_mass_bodies` lists them. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_complete: Option<bool>,
+    /// The bodies behind `mass_complete: false`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_mass_bodies: Vec<super::mass_properties::IncompleteMassBody>,
 }
 
 /// Physical properties of a placement and what it holds, in world coordinates.
@@ -1092,10 +1107,20 @@ pub struct PropertiesResult {
 }
 
 /// A component's saved physical override (`component.physical_override`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct PhysicalOverrideSaved {
     /// The mass, in kg.
     pub mass: f64,
+    /// `add` when the values come on top of those worked out from the bodies; left out for
+    /// `replace`, which they are otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Where the values come from (`catalogue`, `weighed` or `computed`), when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The saved reference text, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     /// The centre of mass in the component's frame, in mm; left out for the measured one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub com: Option<[f64; 3]>,
@@ -2224,6 +2249,10 @@ pub struct OccurrencePropertiesParams {
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Point3>")]
     pub about: Option<Point3>,
+    /// As `component.properties`: count the mass values saved with `component.physical_override`
+    /// of every placed component, and list the bodies a total cannot weigh. Default false.
+    #[serde(default)]
+    pub apply_overrides: Option<bool>,
 }
 
 /// Where an occurrence sits in one frame, in the forms `occurrence.move` takes.
@@ -2342,7 +2371,8 @@ mod tests;
 
 /// Set or clear the mass values robot exports use for a component's own bodies (a bought motor
 /// modelled as a solid block). Its nested components keep theirs. Give none to clear them.
-/// Properties and the bill of materials keep the mass worked out from the bodies.
+/// Properties, mass properties, the bill of materials and motion simulation keep the mass worked
+/// out from the bodies unless the call asks for `apply_overrides`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PhysicalOverrideParams {
@@ -2358,6 +2388,28 @@ pub struct PhysicalOverrideParams {
     /// Default: worked out from its bodies, scaled by the mass.
     #[serde(default)]
     pub inertia: Option<[f64; 6]>,
+    /// `replace` (the default: the values stand for the component's own bodies) or `add` (they
+    /// come on top of them: a cable, a fluid, a fastener set the model leaves out). Needs `mass`.
+    /// Robot exports add an addition's mass to the link's, by the parallel-axis rule.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Where the values come from: `catalogue`, `weighed` or `computed`. Needs `mass`.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Free text naming the source (a part number, a datasheet, a weighing record): at most 200
+    /// characters, no control characters. Needs `mass`.
+    #[serde(default)]
+    pub reference: Option<String>,
+    /// true also works out the equivalent density from `mass` and the closed volume of the
+    /// component's own bodies (g/cm³), and gives it in the reply: the density a single material
+    /// would need to weigh `mass`. Mode `replace` only. The design's materials are not changed.
+    #[serde(default)]
+    pub fit_density: Option<bool>,
+    /// A new material's name: it is made with the equivalent density (as `material.create`) and
+    /// given to the component's closed bodies, so the mass worked out from the bodies is `mass`
+    /// too. Implies `fit_density`; mode `replace` only. One undo step.
+    #[serde(default)]
+    pub fit_material: Option<String>,
 }
 
 /// What `component.physical_override` returns.
@@ -2368,6 +2420,27 @@ pub struct PhysicalOverrideResult {
     /// The mass now saved in kg. Absent when cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass: Option<f64>,
+    /// `add` when the values were saved as an addition; left out for `replace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The source saved, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The reference saved, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// With `fit_density`: the closed volume of the component's own bodies (mm³).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_volume_mm3: Option<f64>,
+    /// With `fit_density`: `mass` over that volume (g/cm³).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equivalent_density_g_cm3: Option<f64>,
+    /// With `fit_material`: the material made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_material: Option<String>,
+    /// With `fit_material`: the bodies it was given to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fitted_bodies: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -1512,6 +1512,7 @@ fn step_and_component_link_schema_keys_and_replies() {
         input_schema_for::<InsertStepParams>(),
         &[
             "body_index",
+            "catalogue_mass_kg",
             "envelope",
             "flatten",
             "folder",
@@ -1529,7 +1530,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "up",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["component", "components", "dry_run", "linked_bodies", "realign"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
     assert_keys(input_schema_for::<LinksParams>(), &[]);
     let examples = [
