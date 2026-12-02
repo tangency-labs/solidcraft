@@ -411,6 +411,33 @@ mod tests {
         Ok(())
     }
 
+    /// A profile that is one straight line spans no plane, so its normal is taken as the
+    /// path's start direction (x) crossed with the line's tangent, and the orientation
+    /// turns that normal onto x: the line then lies square to the path, whatever angle it
+    /// made with it.
+    #[test]
+    fn a_single_line_profile_is_turned_square_to_the_path() -> Result<()> {
+        let k = Kernel::default();
+        let path = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0))?;
+        let line = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0))?;
+        let options = SweepOptions {
+            orient_profile_perpendicular_to_path: true,
+            ..SweepOptions::default()
+        };
+        let prepared =
+            prepare_curve_sweep(&k, &[Some(Curve::from(line))], &path, None, None, options, false)?;
+        assert!(prepared.orientation.is_some());
+        let profile = prepared
+            .profiles
+            .first()
+            .ok_or_else(|| SolidError::sm_err("test"))?;
+        let span = profile.natural_interval();
+        let along = profile.evaluate_point(span.max())? - profile.evaluate_point(span.min())?;
+        assert!((along.length() - 2.0_f64.sqrt()).abs() < 1e-12, "{along:?}");
+        assert!(along.x.abs() < 1e-12, "{along:?}");
+        Ok(())
+    }
+
     #[test]
     fn preparation_keeps_analytic_scale_reference() -> Result<()> {
         use crate::curve::line::Line;

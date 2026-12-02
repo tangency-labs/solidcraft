@@ -1228,4 +1228,28 @@ mod tests {
             assert!(!is_bad_jacobian(&other), "{other:?}");
         }
     }
+
+    /// The iteration ends as a bad Jacobian on the cause the linear solve gives: a
+    /// singular matrix, found by the decomposition (a zero row) or by the back
+    /// substitution (a zero diagonal). A failure of another cause is not a bad Jacobian,
+    /// though it reports the same `SM_ERR`.
+    #[test]
+    fn bad_jacobian_is_a_singular_matrix() {
+        let decomposed = Matrix::new(2, 2)
+            .solve_linear_system(&[1.0, 1.0])
+            .unwrap_err();
+        assert!(is_bad_jacobian(&decomposed), "{decomposed:?}");
+        let substituted = Matrix::new(2, 2)
+            .solve_with_lu(&[0, 1], &[1.0, 1.0])
+            .unwrap_err();
+        assert!(is_bad_jacobian(&substituted), "{substituted:?}");
+        let other = SolidError::geom(
+            "geom::local_solve_nd::compute_jacobian",
+            GeomFailure::ZeroDifferenceStep {
+                parameter: 0,
+                at: 0.5,
+            },
+        );
+        assert!(!is_bad_jacobian(&other), "{other:?}");
+    }
 }
