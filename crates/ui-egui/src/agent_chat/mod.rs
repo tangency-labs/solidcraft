@@ -2208,7 +2208,7 @@ pub fn light_hovered(app: &mut SolveApp) {
         Hovered::Pill(id) => chat.pills.iter().find(|p| p.id == id).map(|p| p.context.items.iter().collect()).unwrap_or_default(),
         Hovered::Group { sent, at, group } => message(sent, at).map(|c| c.items.iter().filter(|i| i.group == group).collect()).unwrap_or_default(),
         Hovered::Item { sent, at, item } => message(sent, at).and_then(|c| c.items.get(item)).into_iter().collect(),
-        Hovered::Entity(_) => unreachable!(),
+        Hovered::Entity(_) => Vec::new(),
     };
     let sels = lit(&mut cache, &app.session, entries.into_iter());
     app.agent_chat.lit_cache = cache;
