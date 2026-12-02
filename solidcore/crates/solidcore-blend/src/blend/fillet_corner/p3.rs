@@ -620,9 +620,12 @@ impl FilletCorner {
 
     /// Not upstream: an Nx1 cap of more than three edges, built as an end patch: a
     /// turned-back cap ([`FilletCorner::turned_back_cap`]) or a cap across the cliff's tangent
-    /// seam ([`FilletCorner::seam_cap`], four edges, two faces).
+    /// seam ([`FilletCorner::seam_cap`], four edges, two faces), or an end whose
+    /// cap boundary is split where its rolled support changes across a G1 seam.
     pub(crate) fn wide_cap(&self) -> bool {
-        self.turned_back_cap() || self.seam_cap.is_some()
+        self.turned_back_cap()
+            || self.seam_cap.is_some()
+            || (self.is_end_on_end_face() && self.edges.len() > 3)
     }
 
     /// A cap across the cliff's tangent seam ([`FilletCorner::seam_cap`]) is closed only by

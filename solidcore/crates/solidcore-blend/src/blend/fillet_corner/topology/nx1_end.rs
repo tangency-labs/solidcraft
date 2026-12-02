@@ -894,6 +894,130 @@ fn turned_back_vertex(
     Ok(fv)
 }
 
+/// A rolled cap crosses the common seam of its old and new supports. For a planar
+/// end and a straight seam the crossing is a line/plane event, including a crossing
+/// in the interior of the seam (there need not be a target vertex there).
+fn rolled_cap_split(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    solver: &FilletSolver,
+    rail_vertex: VertexId,
+    end_face: FaceId,
+    vertex: VertexId,
+) -> Result<Option<(Point3, FaceId, FaceId)>> {
+    let Some(EntityRef::Edgeuse(side)) = pseudo.fillet_vertex(rail_vertex)?.point_class_object()
+    else {
+        return Ok(None);
+    };
+    let rail = solver.find_index_of_rail_x_side_edgeuse(target, side)?;
+    let Some(rolled) = solver.rolled_faces.get(rail).copied().flatten() else {
+        return Ok(None);
+    };
+    if solver.rolled_edges.get(rail).is_some_and(Option::is_some) {
+        return Ok(None);
+    }
+    let Some(old) = eu1::face(target, side)? else {
+        return Ok(None);
+    };
+    let surface = need(
+        target.face(end_face)?.surface.as_ref(),
+        "cap end has no surface",
+    )?
+    .clone_for_evaluation()?;
+    let tol = target.tolerance();
+    if !surface.is_planar(k, tol)?.is_planar {
+        return Ok(None);
+    }
+    let uv = surface.natural_uv_domain_with_nurb(k)?.mid();
+    let p = surface.evaluate_point(k, uv)?;
+    let n = surface.evaluate_normal(
+        k,
+        uv,
+        crate::nurbs::knots::Side::Left,
+        crate::nurbs::knots::Side::Left,
+    )?;
+    let at = target.vertex(vertex)?.point;
+    let mut nearest: Option<(Point3, f64)> = None;
+    for seam in crate::topology::face::p4::edges(target, old, None, false, None)? {
+        if !edge::faces(target, seam, None)?.contains(&rolled) {
+            continue;
+        }
+        if !crate::blend::fillet_solver::p1::test_manifold_tangent_rollover(
+            k,
+            target,
+            seam,
+            solver.tangency_tolerance,
+        )?
+        .0
+        {
+            continue;
+        }
+        let Some(curve) = edge::curve(target, seam)? else {
+            continue;
+        };
+        let Some((origin, direction)) = curve.is_line(k, 3, tol)? else {
+            continue;
+        };
+        let denominator = n.dot(direction);
+        if !denominator.is_finite() || denominator.abs() <= EFF_ZERO {
+            continue;
+        }
+        let point = origin + direction * (n.dot(p - origin) / denominator);
+        let interval = edge::interval(target, seam)?;
+        let a = curve.evaluate_point(k, interval.min())?;
+        let b = curve.evaluate_point(k, interval.max())?;
+        if (point - a).dot(point - b) > tol * tol {
+            continue;
+        }
+        let distance = point.distance(at);
+        if distance > tol && nearest.is_none_or(|(_, d)| distance < d) {
+            nearest = Some((point, distance));
+        }
+    }
+    Ok(nearest.map(|(point, _)| (point, old, rolled)))
+}
+
+/// Two cap edges sharing the seam event. Each is intersected on its own support;
+/// the original side edge identifies the end face for both requests.
+#[allow(clippy::too_many_arguments)]
+fn split_rolled_cap(
+    k: &Kernel,
+    pseudo: &mut FilletBrep,
+    corner: FilletCornerId,
+    original: EdgeId,
+    ends: [VertexId; 2],
+    split: (Point3, FaceId, FaceId),
+    rail_at_start: bool,
+) -> Result<[EdgeId; 2]> {
+    let (point, old, rolled) = split;
+    let middle = pseudo.brep_mut().add_unlinked_vertex_record(Vertex {
+        point,
+        tolerance: 0.0,
+        ..Vertex::default()
+    })?;
+    pseudo.insert_fillet_vertex(middle, FilletVertex::new(k, Some(corner)));
+    let record = pseudo.fillet_vertex_mut(middle)?;
+    record.set_point_class(PointClassType::Face, Some(EntityRef::Face(old)));
+    record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+    record.set_status(FilStatus::Processed);
+    let [start, end] = ends;
+    let first = pseudo.make_fillet_edge(Some(start), Some(middle), Some(corner))?;
+    let second = pseudo.make_fillet_edge(Some(middle), Some(end), Some(corner))?;
+    let faces = if rail_at_start {
+        [rolled, old]
+    } else {
+        [old, rolled]
+    };
+    for (edge, face) in [first, second].into_iter().zip(faces) {
+        let record = pseudo.fillet_edge_mut(edge)?;
+        record.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+        record.set_original_edge(Some(original));
+        record.set_original_face(Some(face));
+    }
+    Ok([first, second])
+}
+
 /// The live objects of the end of `SmFilletNx1Corner::MakeCornerTopology`.
 pub(crate) struct Nx1End<'a> {
     pub k: &'a Kernel,
@@ -1489,7 +1613,28 @@ impl FilletCorner {
             // edge's vertex ends inside that face; the cap's edge from it runs along the foot
             // edge's continuation to that vertex, then along the side edge (`TurnedBack`)
             self.turned_back_arcs = [None, None];
-            let edge2 = if let Some(tb) = turned_back[1] {
+            let cap_splits = if let Some(end) = end_face {
+                [
+                    if turned_back[0].is_none() {
+                        rolled_cap_split(k, target, pseudo, solver.base(), v0, end, vertex)?
+                    } else {
+                        None
+                    },
+                    if turned_back[1].is_none() {
+                        rolled_cap_split(k, target, pseudo, solver.base(), v1, end, vertex)?
+                    } else {
+                        None
+                    },
+                ]
+            } else {
+                [None, None]
+            };
+            let edge2 = if let Some(split) = cap_splits[1] {
+                let original = need(eu1::edge(target, sides[1])?, "cap side without edge")?;
+                let pieces = split_rolled_cap(k, pseudo, corner, original, [v1, v2], split, true)?;
+                self.edges.extend(pieces);
+                need(pieces.last().copied(), "split cap without edge")?
+            } else if let Some(tb) = turned_back[1] {
                 let f = turned_back_vertex(k, pseudo, corner, tb)?;
                 self.vertices.push(f);
                 let arc = pseudo.make_fillet_edge(Some(v1), Some(f), Some(corner))?;
@@ -1540,7 +1685,12 @@ impl FilletCorner {
                 edge2
             };
 
-            let edge1 = if let Some(tb) = turned_back[0] {
+            let edge1 = if let Some(split) = cap_splits[0] {
+                let original = need(eu1::edge(target, sides[0])?, "cap side without edge")?;
+                let pieces = split_rolled_cap(k, pseudo, corner, original, [v2, v0], split, false)?;
+                self.edges.extend(pieces);
+                need(pieces.first().copied(), "split cap without edge")?
+            } else if let Some(tb) = turned_back[0] {
                 let f = turned_back_vertex(k, pseudo, corner, tb)?;
                 self.vertices.push(f);
                 let line = pseudo.make_fillet_edge(Some(v2), Some(f), Some(corner))?;
@@ -1591,7 +1741,7 @@ impl FilletCorner {
             // The cap's face is oriented at the corner's vertex from the edges before and after
             // it (`MakeFaceBrep` reads the second and third edges): with a turned-back rail 2,
             // the loop starts after the end rib.
-            if turned_back[1].is_some() {
+            if turned_back[1].is_some() || cap_splits[1].is_some() {
                 // the edges from the end rib on, the rib moved to their end
                 let rotated: Vec<EdgeId> = self
                     .edges
